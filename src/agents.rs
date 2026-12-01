@@ -3914,7 +3914,7 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
                 }),
                 None => plan.other.push(range.clone()),
             },
-            Some(Some(directory)) if enter(&directory) => {
+            Some(Some(directory)) if plain_cd_operand(&directory) && enter(&directory) => {
                 entered += 1;
                 skippable |= conditional;
             }
@@ -4008,6 +4008,23 @@ fn directory_change_stage(stage: &str) -> Option<Option<String>> {
         "pushd" | "popd" | "chdir" | "source" | "." | "eval"
     )
     .then_some(None)
+}
+
+/// Whether a `cd` operand can be checked by resolving it on disk: a relative or
+/// absolute path without `..`, `~` or globs. The shell's `cd` removes a `..`
+/// textually, which differs from the resolved path once a symlink is involved,
+/// so any `..` passes the list through.
+fn plain_cd_operand(directory: &str) -> bool {
+    !directory.starts_with('~')
+        && !directory.contains(['*', '?', '['])
+        && Path::new(directory).components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_)
+                    | std::path::Component::CurDir
+                    | std::path::Component::RootDir
+            )
+        })
 }
 
 /// Whether a `cd` operand names a directory below the current one, without `..`,

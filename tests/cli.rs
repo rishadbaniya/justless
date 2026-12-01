@@ -5622,6 +5622,18 @@ fn directory_changes_that_can_leave_the_workspace_pass_through() {
     for agent in ["hook-claude", "hook-codex"] {
         assert_eq!(rewrite(agent, &outside), None, "{agent} {outside}");
     }
+    // `cd` drops a `..` from the path text, so through a symlink it can land
+    // somewhere other than the resolved path: any `..` passes the list through.
+    std::os::unix::fs::symlink(root.join("sub/deeper"), root.join("deep_link")).unwrap();
+    for command in [
+        "cd deep_link/../.. && git status".to_owned(),
+        "cd deep_link && cd ../.. && git status".to_owned(),
+        format!("cd {}/deep_link/.. && git status", root.display()),
+    ] {
+        for agent in ["hook-claude", "hook-codex"] {
+            assert_eq!(rewrite(agent, &command), None, "{agent} {command}");
+        }
+    }
 }
 
 #[test]
