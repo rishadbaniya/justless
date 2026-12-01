@@ -1,4 +1,5 @@
 //! Command selection and line filters shared by explicit runs and agent hooks.
+use crate::view_util::any_eq_ascii_ci;
 use crate::wrappers::{EffectiveWords, effective_words};
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -54,14 +55,43 @@ impl Profile {
     }
 }
 
+#[inline]
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    arg.split_once('=')
+        .map_or((arg, None), |(f, v)| (f, Some(v)))
+}
+
+#[inline]
+fn flag_name(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(f, _)| f)
+}
+
+#[inline]
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[inline]
+fn program_name(program: &str) -> &str {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+}
+
+#[inline]
+fn valid_opt_value(inline: Option<&str>, next: Option<&str>) -> bool {
+    inline
+        .or(next)
+        .is_some_and(|v| !v.is_empty() && !v.starts_with('-'))
+}
+
 // Accept display-oriented options explicitly for resource commands. A new flag or
 // custom output format should reach the original command until we understand it.
 fn display_options(mut args: &[&str], flags: &[&str], valued: &[&str], names: bool) -> bool {
     while let Some((&arg, rest)) = args.split_first() {
         args = rest;
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let (key, inline) = split_flag(arg);
         if valued.contains(&key) {
             if inline.is_none() {
                 let Some((&v, rest)) = args.split_first() else {
@@ -77,6 +107,73 @@ fn display_options(mut args: &[&str], flags: &[&str], valued: &[&str], names: bo
         }
     }
     true
+}
+
+/// Valued prefix option matched before a subcommand: exact names (taking the next
+/// arg), `--long=VAL` for any `--*` name, and optional attached short prefixes.
+struct PrefixValued {
+    names: &'static [&'static str],
+    attached: &'static [&'static str],
+    valid: fn(&str) -> bool,
+}
+
+impl PrefixValued {
+    const fn new(
+        names: &'static [&'static str],
+        attached: &'static [&'static str],
+        valid: fn(&str) -> bool,
+    ) -> Self {
+        Self {
+            names,
+            attached,
+            valid,
+        }
+    }
+}
+
+fn strip_prefix_opts<'a, 'b>(
+    mut args: &'a [&'b str],
+    bools: &[&str],
+    valued: &[PrefixValued],
+    reject_unknown_flag: bool,
+    fail_on_invalid: bool,
+) -> Option<&'a [&'b str]> {
+    'outer: while let Some((&arg, rest)) = args.split_first() {
+        if bools.contains(&arg) {
+            args = rest;
+            continue;
+        }
+        for opt in valued {
+            let extracted = if opt.names.contains(&arg) {
+                let Some((&val, tail)) = rest.split_first() else {
+                    return (!fail_on_invalid).then_some(args);
+                };
+                Some((val, tail))
+            } else if let Some((key, val)) = arg.split_once('=')
+                && key.starts_with("--")
+                && opt.names.contains(&key)
+            {
+                Some((val, rest))
+            } else {
+                opt.attached
+                    .iter()
+                    .find_map(|p| arg.strip_prefix(p).filter(|v| !v.is_empty()))
+                    .map(|val| (val, rest))
+            };
+            if let Some((val, next)) = extracted {
+                if !(opt.valid)(val) {
+                    return (!fail_on_invalid).then_some(args);
+                }
+                args = next;
+                continue 'outer;
+            }
+        }
+        if reject_unknown_flag && arg.starts_with('-') {
+            return None;
+        }
+        break;
+    }
+    Some(args)
 }
 
 /// Whether `arg` is a safe workspace-relative directory or file path:
@@ -142,125 +239,32 @@ pub(crate) fn cargo_args<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
 /// value (such as `-C /tmp`, `--dir ../outside`, `--prefix ~/x`, `--cwd /etc`).
 pub(crate) fn js_workspace_args<'a, 'b>(
     program: &str,
-    mut args: &'a [&'b str],
+    args: &'a [&'b str],
 ) -> Option<&'a [&'b str]> {
+    const PNPM: &[PrefixValued] = &[
+        PrefixValued::new(&["-F", "--filter"], &["-F"], is_workspace_filter),
+        PrefixValued::new(&["-C", "--dir"], &["-C"], is_local_dir),
+    ];
+    const NPM: &[PrefixValued] = &[
+        PrefixValued::new(&["-w", "--workspace"], &[], is_workspace_filter),
+        PrefixValued::new(&["--prefix"], &[], is_local_dir),
+    ];
+    const YARN: &[PrefixValued] = &[PrefixValued::new(&["--cwd"], &[], is_local_dir)];
     match program {
-        "pnpm" => {
-            while let Some((&arg, rest)) = args.split_first() {
-                match arg {
-                    "-r" | "--recursive" => args = rest,
-                    "-F" | "--filter" => {
-                        let (&pkg, tail) = rest.split_first()?;
-                        if !is_workspace_filter(pkg) {
-                            return None;
-                        }
-                        args = tail;
-                    }
-                    "-C" | "--dir" => {
-                        let (&dir, tail) = rest.split_first()?;
-                        if !is_local_dir(dir) {
-                            return None;
-                        }
-                        args = tail;
-                    }
-                    _ if arg.starts_with("--filter=") => {
-                        let (_, pkg) = arg.split_once('=')?;
-                        if !is_workspace_filter(pkg) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    _ if arg.starts_with("-F") && arg.len() > 2 => {
-                        if !is_workspace_filter(&arg[2..]) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    _ if arg.starts_with("--dir=") => {
-                        let (_, dir) = arg.split_once('=')?;
-                        if !is_local_dir(dir) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    _ if arg.starts_with("-C") && arg.len() > 2 => {
-                        if !is_local_dir(&arg[2..]) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    _ => break,
-                }
-            }
-            Some(args)
-        }
-        "npm" => {
-            while let Some((&arg, rest)) = args.split_first() {
-                match arg {
-                    "--workspaces" => args = rest,
-                    "-w" | "--workspace" => {
-                        let (&pkg, tail) = rest.split_first()?;
-                        if !is_workspace_filter(pkg) {
-                            return None;
-                        }
-                        args = tail;
-                    }
-                    "--prefix" => {
-                        let (&dir, tail) = rest.split_first()?;
-                        if !is_local_dir(dir) {
-                            return None;
-                        }
-                        args = tail;
-                    }
-                    _ if arg.starts_with("--workspace=") => {
-                        let (_, pkg) = arg.split_once('=')?;
-                        if !is_workspace_filter(pkg) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    _ if arg.starts_with("--prefix=") => {
-                        let (_, dir) = arg.split_once('=')?;
-                        if !is_local_dir(dir) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    _ => break,
-                }
-            }
-            Some(args)
-        }
+        "pnpm" => strip_prefix_opts(args, &["-r", "--recursive"], PNPM, false, true),
+        "npm" => strip_prefix_opts(args, &["--workspaces"], NPM, false, true),
         "yarn" => {
-            let mut saw_workspace = false;
-            while let Some((&arg, rest)) = args.split_first() {
-                match arg {
-                    "--cwd" => {
-                        let (&dir, tail) = rest.split_first()?;
-                        if !is_local_dir(dir) {
-                            return None;
-                        }
-                        args = tail;
+            let rest = strip_prefix_opts(args, &[], YARN, false, true)?;
+            match rest {
+                ["workspace", after @ ..] => {
+                    let (&pkg, tail) = after.split_first()?;
+                    if !is_workspace_filter(pkg) {
+                        return None;
                     }
-                    _ if arg.starts_with("--cwd=") => {
-                        let (_, dir) = arg.split_once('=')?;
-                        if !is_local_dir(dir) {
-                            return None;
-                        }
-                        args = rest;
-                    }
-                    "workspace" if !saw_workspace => {
-                        let (&pkg, tail) = rest.split_first()?;
-                        if !is_workspace_filter(pkg) {
-                            return None;
-                        }
-                        saw_workspace = true;
-                        args = tail;
-                    }
-                    _ => break,
+                    strip_prefix_opts(tail, &[], YARN, false, true)
                 }
+                _ => Some(rest),
             }
-            Some(args)
         }
         _ => Some(args),
     }
@@ -279,86 +283,26 @@ fn is_compose_name(value: &str) -> bool {
 /// subcommand (`ps`, `logs`, `build`). Enforces `is_local_dir` on `-f`/`--file`,
 /// `--project-directory`, and `--env-file` so files outside the workspace stay
 /// rejected. Returns `None` on invalid, unsafe, or unknown global options.
-pub(crate) fn compose_subcommand<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
-    while let Some((&arg, rest)) = args.split_first() {
-        match arg {
-            "-f" | "--file" | "--project-directory" | "--env-file" => {
-                let (&path, tail) = rest.split_first()?;
-                if !is_local_dir(path) {
-                    return None;
-                }
-                args = tail;
-            }
-            "-p" | "--project-name" | "--profile" => {
-                let (&name, tail) = rest.split_first()?;
-                if !is_compose_name(name) {
-                    return None;
-                }
-                args = tail;
-            }
-            "--ansi" => {
-                let (&mode, tail) = rest.split_first()?;
-                if !matches!(mode, "never" | "always" | "auto") {
-                    return None;
-                }
-                args = tail;
-            }
-            "--progress" => {
-                let (&mode, tail) = rest.split_first()?;
-                if !matches!(mode, "auto" | "tty" | "plain" | "quiet") {
-                    return None;
-                }
-                args = tail;
-            }
-            "--compatibility" => args = rest,
-            _ if arg.starts_with("--file=")
-                || arg.starts_with("--project-directory=")
-                || arg.starts_with("--env-file=") =>
-            {
-                let (_, path) = arg.split_once('=')?;
-                if !is_local_dir(path) {
-                    return None;
-                }
-                args = rest;
-            }
-            _ if arg.starts_with("-f") && arg.len() > 2 => {
-                if !is_local_dir(&arg[2..]) {
-                    return None;
-                }
-                args = rest;
-            }
-            _ if arg.starts_with("--project-name=") || arg.starts_with("--profile=") => {
-                let (_, name) = arg.split_once('=')?;
-                if !is_compose_name(name) {
-                    return None;
-                }
-                args = rest;
-            }
-            _ if arg.starts_with("-p") && arg.len() > 2 => {
-                if !is_compose_name(&arg[2..]) {
-                    return None;
-                }
-                args = rest;
-            }
-            _ if arg.starts_with("--ansi=") => {
-                let (_, mode) = arg.split_once('=')?;
-                if !matches!(mode, "never" | "always" | "auto") {
-                    return None;
-                }
-                args = rest;
-            }
-            _ if arg.starts_with("--progress=") => {
-                let (_, mode) = arg.split_once('=')?;
-                if !matches!(mode, "auto" | "tty" | "plain" | "quiet") {
-                    return None;
-                }
-                args = rest;
-            }
-            _ if arg.starts_with('-') => return None,
-            _ => break,
-        }
-    }
-    Some(args)
+pub(crate) fn compose_subcommand<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    const OPTS: &[PrefixValued] = &[
+        PrefixValued::new(
+            &["-f", "--file", "--project-directory", "--env-file"],
+            &["-f"],
+            is_local_dir,
+        ),
+        PrefixValued::new(
+            &["-p", "--project-name", "--profile"],
+            &["-p"],
+            is_compose_name,
+        ),
+        PrefixValued::new(&["--ansi"], &[], |m| {
+            matches!(m, "never" | "always" | "auto")
+        }),
+        PrefixValued::new(&["--progress"], &[], |m| {
+            matches!(m, "auto" | "tty" | "plain" | "quiet")
+        }),
+    ];
+    strip_prefix_opts(args, &["--compatibility"], OPTS, true, true)
 }
 
 /// Skip package-runner prefixes such as `npx`, `uv run` and `bundle exec` so the
@@ -372,98 +316,41 @@ pub fn unwrap_tool<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
 fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
     let mut fetches = false;
     loop {
-        let (rest, downloads) = match words {
-            ["npx" | "bunx" | "uvx" | "pnpx", rest @ ..] => (rest, true),
-            ["pnpm" | "yarn" | "bun", "dlx", rest @ ..] => (rest, true),
-            ["uv", "run", rest @ ..] => match crate::wrappers::uv_run_rest(rest) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
-            // `hatch run`, `rye run`, `pdm run`, `pixi run`, `volta run`, `fnm exec`,
-            // `fvm`, `corepack`, and `pyenv`/`rbenv exec` sync or switch toolchains.
-            ["pdm", "run", rest @ ..] => match crate::wrappers::pdm_run_rest(rest) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
-            ["hatch" | "rye", "run", rest @ ..] => (rest, true),
-            ["mise", "exec" | "x", "--", rest @ ..] => (rest, true),
-            ["direnv", "exec", dir, rest @ ..] if is_local_dir(dir) => (rest, true),
-            ["pixi", "run", rest @ ..] => match crate::wrappers::pixi_run_rest(rest) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
-            ["fvm", "flutter" | "dart", ..] => match crate::wrappers::fvm_rest(words) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
+        // `uv/pdm/pixi/volta/poetry/pipenv run`, `fnm/asdf/pyenv/rbenv exec`,
+        // `fvm`, and `corepack` sync or switch toolchains.
+        let wrapped = match words {
+            ["uv", "run", rest @ ..] => Some(crate::wrappers::uv_run_rest(rest)),
+            ["pdm", "run", rest @ ..] => Some(crate::wrappers::pdm_run_rest(rest)),
+            ["pixi", "run", rest @ ..] => Some(crate::wrappers::pixi_run_rest(rest)),
+            ["fvm", "flutter" | "dart", ..] => Some(crate::wrappers::fvm_rest(words)),
             ["corepack", "pnpm" | "yarn" | "npm", ..] => {
-                match crate::wrappers::corepack_rest(words) {
-                    Some(inner) => {
-                        fetches = true;
-                        words = inner;
-                        continue;
-                    }
-                    None => return (words, true),
-                }
+                Some(crate::wrappers::corepack_rest(words))
             }
-            ["volta", "run", rest @ ..] => match crate::wrappers::volta_run_rest(rest) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
-            ["fnm", "exec", rest @ ..] => match crate::wrappers::fnm_exec_rest(rest) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
+            ["volta", "run", rest @ ..] => Some(crate::wrappers::volta_run_rest(rest)),
+            ["fnm", "exec", rest @ ..] => Some(crate::wrappers::fnm_exec_rest(rest)),
             ["asdf" | "pyenv" | "rbenv", "exec", rest @ ..] => {
-                match crate::wrappers::shim_exec_rest(rest) {
-                    Some(inner) => {
-                        fetches = true;
-                        words = inner;
-                        continue;
-                    }
-                    None => return (words, true),
-                }
+                Some(crate::wrappers::shim_exec_rest(rest))
             }
-            ["poetry", "run", rest @ ..] => match crate::wrappers::poetry_run_rest(rest) {
+            ["poetry", "run", rest @ ..] => Some(crate::wrappers::poetry_run_rest(rest)),
+            ["pipenv", "run", rest @ ..] => Some(crate::wrappers::pipenv_run_rest(rest)),
+            _ => None,
+        };
+        if let Some(resolved) = wrapped {
+            match resolved {
                 Some(inner) => {
                     fetches = true;
                     words = inner;
                     continue;
                 }
                 None => return (words, true),
-            },
-            ["pipenv", "run", rest @ ..] => match crate::wrappers::pipenv_run_rest(rest) {
-                Some(inner) => {
-                    fetches = true;
-                    words = inner;
-                    continue;
-                }
-                None => return (words, true),
-            },
+            }
+        }
+        let (rest, downloads) = match words {
+            ["npx" | "bunx" | "uvx" | "pnpx", rest @ ..]
+            | ["pnpm" | "yarn" | "bun", "dlx", rest @ ..]
+            | ["hatch" | "rye", "run", rest @ ..]
+            | ["mise", "exec" | "x", "--", rest @ ..] => (rest, true),
+            ["direnv", "exec", dir, rest @ ..] if is_local_dir(dir) => (rest, true),
             // These run a tool the project already installed.
             ["pnpm" | "yarn" | "bun", "exec", rest @ ..] | ["bundle", "exec", rest @ ..] => {
                 (rest, false)
@@ -512,10 +399,7 @@ pub fn tool_label_words(words: &[&str]) -> String {
     let Some((program, rest)) = words.split_first() else {
         return "other".into();
     };
-    let program = Path::new(program)
-        .file_name()
-        .and_then(|p| p.to_str())
-        .unwrap_or(program);
+    let program = program_name(program);
     // A search or listing argument is a pattern or path, never a subcommand.
     if matches!(
         program,
@@ -552,9 +436,7 @@ pub fn tool_label_words(words: &[&str]) -> String {
 fn lint_display(args: &[&str]) -> bool {
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
-        let (flag, value) = arg
-            .split_once('=')
-            .map_or((*arg, None), |(f, v)| (f, Some(v)));
+        let (flag, value) = split_flag(arg);
         match flag {
             // ShellCheck's gcc format is one of the recognized shapes.
             "-f" | "--format" if value.or_else(|| args.peek().copied().copied()) == Some("gcc") => {
@@ -673,8 +555,13 @@ fn is_non_build_target(target: &str) -> bool {
     })
 }
 
+fn build_targets_ok(targets: &[&str]) -> bool {
+    targets.is_empty()
+        || (targets.iter().any(|t| !t.eq_ignore_ascii_case("clean"))
+            && targets.iter().all(|t| !is_non_build_target(t)))
+}
+
 fn make_build_args(args: &[&str]) -> bool {
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let mut targets = Vec::new();
     let mut iter = args.iter().copied().peekable();
     while let Some(arg) = iter.next() {
@@ -682,9 +569,7 @@ fn make_build_args(args: &[&str]) -> bool {
             targets.extend(iter.filter(|a| !a.contains('=')));
             break;
         }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        let (flag, inline) = split_flag(arg);
         if matches!(
             flag,
             "-n" | "--just-print"
@@ -705,7 +590,7 @@ fn make_build_args(args: &[&str]) -> bool {
             flag,
             "-j" | "--jobs" | "-l" | "--load-average" | "--max-load"
         ) {
-            if inline.is_none() && iter.peek().is_some_and(|next| number(next)) {
+            if inline.is_none() && iter.peek().is_some_and(|next| is_digits(next)) {
                 iter.next();
             }
             continue;
@@ -734,16 +619,11 @@ fn make_build_args(args: &[&str]) -> bool {
             }
             continue;
         }
-        if arg.starts_with('-') || arg.contains('=') {
-            continue;
+        if !arg.starts_with('-') && !arg.contains('=') {
+            targets.push(arg);
         }
-        targets.push(arg);
     }
-    if targets.is_empty() {
-        return true;
-    }
-    let has_non_clean = targets.iter().any(|t| !t.eq_ignore_ascii_case("clean"));
-    has_non_clean && targets.iter().all(|t| !is_non_build_target(t))
+    build_targets_ok(&targets)
 }
 
 fn ninja_build_args(args: &[&str]) -> bool {
@@ -759,18 +639,11 @@ fn ninja_build_args(args: &[&str]) -> bool {
         }
         if matches!(arg, "-C" | "-f" | "-j" | "-k" | "-l" | "-d" | "-w") {
             iter.next();
-            continue;
+        } else if !arg.starts_with('-') {
+            targets.push(arg);
         }
-        if arg.starts_with('-') {
-            continue;
-        }
-        targets.push(arg);
     }
-    if targets.is_empty() {
-        return true;
-    }
-    let has_non_clean = targets.iter().any(|t| !t.eq_ignore_ascii_case("clean"));
-    has_non_clean && targets.iter().all(|t| !is_non_build_target(t))
+    build_targets_ok(&targets)
 }
 
 fn cmake_build_args(rest: &[&str]) -> bool {
@@ -784,15 +657,11 @@ fn cmake_build_args(rest: &[&str]) -> bool {
     let mut iter = tail.iter().copied().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--" {
-            let native: Vec<_> = iter.collect();
-            return native
-                .iter()
+            return iter
                 .filter(|a| !a.starts_with('-') && !a.contains('='))
                 .all(|t| !t.eq_ignore_ascii_case("clean") && !is_non_build_target(t));
         }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        let (flag, inline) = split_flag(arg);
         if matches!(flag, "--target" | "-t") {
             if let Some(value) = inline {
                 targets.push(value);
@@ -801,17 +670,60 @@ fn cmake_build_args(rest: &[&str]) -> bool {
                     targets.push(next);
                 }
             }
-            continue;
-        }
-        if matches!(flag, "--config" | "-j" | "--parallel") && inline.is_none() {
+        } else if matches!(flag, "--config" | "-j" | "--parallel") && inline.is_none() {
             iter.next();
         }
     }
-    if targets.is_empty() {
-        return true;
+    build_targets_ok(&targets)
+}
+
+fn jvm_build_args(
+    args: &[&str],
+    extra_reject: &[&str],
+    valued: &[&str],
+    reject_define_test: bool,
+    is_build_task: impl Fn(&str) -> bool,
+) -> bool {
+    let is_test_prop = |prop: &str| matches!(flag_name(prop), "test" | "it.test");
+    let mut has_build = false;
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        if matches!(flag, "--help" | "-h" | "--version" | "-v")
+            || extra_reject.contains(&flag)
+            || (reject_define_test && arg.strip_prefix("-D").is_some_and(is_test_prop))
+        {
+            return false;
+        }
+        if valued.contains(&flag) {
+            if inline.is_none() {
+                let next = iter.next();
+                if reject_define_test
+                    && matches!(flag, "-D" | "--define")
+                    && next.is_some_and(is_test_prop)
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        let task = if reject_define_test {
+            arg
+        } else {
+            arg.rsplit(':').next().unwrap_or(arg)
+        };
+        if task == "clean" {
+            continue;
+        }
+        if !is_build_task(task) {
+            return false;
+        }
+        has_build = true;
     }
-    let has_non_clean = targets.iter().any(|t| !t.eq_ignore_ascii_case("clean"));
-    has_non_clean && targets.iter().all(|t| !is_non_build_target(t))
+    has_build
 }
 
 fn gradle_build_args(args: &[&str]) -> bool {
@@ -841,59 +753,28 @@ fn gradle_build_args(args: &[&str]) -> bool {
         "--dependency-verification",
         "--write-verification-metadata",
     ];
-    let mut has_build = false;
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        if matches!(
-            flag,
-            "--tests"
-                | "--continuous"
-                | "-t"
-                | "--help"
-                | "-h"
-                | "--version"
-                | "-v"
-                | "--dry-run"
-                | "-m"
-        ) {
-            return false;
-        }
-        if VALUED.contains(&flag) {
-            if inline.is_none() {
-                iter.next();
-            }
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        let task = arg.rsplit(':').next().unwrap_or(arg);
-        if task == "clean" {
-            continue;
-        }
-        let is_build = matches!(
-            task,
-            "build"
-                | "assemble"
-                | "classes"
-                | "testClasses"
-                | "jar"
-                | "war"
-                | "ear"
-                | "bootJar"
-                | "bootWar"
-                | "shadowJar"
-        ) || task.starts_with("compile")
-            || task.starts_with("assemble");
-        if !is_build {
-            return false;
-        }
-        has_build = true;
-    }
-    has_build
+    jvm_build_args(
+        args,
+        &["--tests", "--continuous", "-t", "--dry-run", "-m"],
+        VALUED,
+        false,
+        |task| {
+            matches!(
+                task,
+                "build"
+                    | "assemble"
+                    | "classes"
+                    | "testClasses"
+                    | "jar"
+                    | "war"
+                    | "ear"
+                    | "bootJar"
+                    | "bootWar"
+                    | "shadowJar"
+            ) || task.starts_with("compile")
+                || task.starts_with("assemble")
+        },
+    )
 }
 
 fn mvn_build_args(args: &[&str]) -> bool {
@@ -921,43 +802,9 @@ fn mvn_build_args(args: &[&str]) -> bool {
         "-D",
         "--define",
     ];
-    let mut has_build = false;
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        if matches!(flag, "--help" | "-h" | "--version" | "-v") {
-            return false;
-        }
-        if let Some(prop) = arg.strip_prefix("-D") {
-            let key = prop.split_once('=').map_or(prop, |(k, _)| k);
-            if matches!(key, "test" | "it.test") {
-                return false;
-            }
-        }
-        if VALUED.contains(&flag) {
-            if inline.is_none() {
-                if matches!(flag, "-D" | "--define")
-                    && iter.next().is_some_and(|v| {
-                        matches!(v.split_once('=').map_or(v, |(k, _)| k), "test" | "it.test")
-                    })
-                {
-                    return false;
-                } else if !matches!(flag, "-D" | "--define") {
-                    iter.next();
-                }
-            }
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        if arg == "clean" {
-            continue;
-        }
-        if !matches!(
-            arg,
+    jvm_build_args(args, &[], VALUED, true, |task| {
+        matches!(
+            task,
             "validate"
                 | "compile"
                 | "test-compile"
@@ -970,12 +817,42 @@ fn mvn_build_args(args: &[&str]) -> bool {
                 | "process-test-sources"
                 | "process-test-resources"
                 | "prepare-package"
-        ) {
-            return false;
+        )
+    })
+}
+
+const DOCKER_LOG_FLAGS: &[&str] = &[
+    "-t",
+    "--timestamps",
+    "--details",
+    "--no-color",
+    "--no-log-prefix",
+];
+const DOCKER_LOG_VALUED: &[&str] = &["--since", "--until", "--tail", "-n"];
+const KUBECTL_GET_VALUED: &[&str] = &[
+    "-n",
+    "--namespace",
+    "--context",
+    "-l",
+    "--selector",
+    "--field-selector",
+    "--sort-by",
+];
+
+/// Skip `kubectl` namespace/context options given before the verb.
+fn kubectl_subcommand<'a, 'b>(mut args: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, rest)) = args.split_first() {
+        if ["--namespace", "-n", "--context"].contains(&arg)
+            && rest.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            args = &rest[1..];
+        } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
+            args = rest;
+        } else {
+            break;
         }
-        has_build = true;
     }
-    has_build
+    args
 }
 
 pub fn profile(words: &[&str]) -> Option<Profile> {
@@ -989,18 +866,7 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         return lint_display(args).then_some(Profile::Lint);
     }
     if program == "kubectl" {
-        // kubectl permits a namespace or context before or after the verb.
-        while let Some((&arg, rest)) = args.split_first() {
-            if ["--namespace", "-n", "--context"].contains(&arg)
-                && rest.first().is_some_and(|v| !v.starts_with('-'))
-            {
-                args = &rest[1..];
-            } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
-                args = rest;
-            } else {
-                break;
-            }
-        }
+        args = kubectl_subcommand(args);
     }
     match (program, args) {
         (
@@ -1015,69 +881,27 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         {
             Some(Profile::Containers)
         }
-        ("docker", ["compose", rest @ ..]) => match compose_subcommand(rest)? {
+        ("docker" | "podman", ["compose", rest @ ..]) => match compose_subcommand(rest)? {
             ["ps", tail @ ..]
-                if display_options(
-                    tail,
-                    &["-a", "--all", "--no-trunc", "--orphans"],
-                    &["--status", "--filter"],
-                    true,
-                ) =>
+                if program == "docker"
+                    && display_options(
+                        tail,
+                        &["-a", "--all", "--no-trunc", "--orphans"],
+                        &["--status", "--filter"],
+                        true,
+                    ) =>
             {
                 Some(Profile::ComposeContainers)
             }
             ["logs", tail @ ..]
-                if display_options(
-                    tail,
-                    &[
-                        "-t",
-                        "--timestamps",
-                        "--details",
-                        "--no-color",
-                        "--no-log-prefix",
-                    ],
-                    &["--since", "--until", "--tail", "-n"],
-                    true,
-                ) =>
-            {
-                Some(Profile::Logs)
-            }
-            _ => None,
-        },
-        ("podman", ["compose", rest @ ..]) => match compose_subcommand(rest)? {
-            ["logs", tail @ ..]
-                if display_options(
-                    tail,
-                    &[
-                        "-t",
-                        "--timestamps",
-                        "--details",
-                        "--no-color",
-                        "--no-log-prefix",
-                    ],
-                    &["--since", "--until", "--tail", "-n"],
-                    true,
-                ) =>
+                if display_options(tail, DOCKER_LOG_FLAGS, DOCKER_LOG_VALUED, true) =>
             {
                 Some(Profile::Logs)
             }
             _ => None,
         },
         ("kubectl", ["get", resource, tail @ ..])
-            if display_options(
-                tail,
-                &["-A", "--all-namespaces"],
-                &[
-                    "-n",
-                    "--namespace",
-                    "--context",
-                    "-l",
-                    "--selector",
-                    "--field-selector",
-                    "--sort-by",
-                ],
-                true,
-            ) =>
+            if display_options(tail, &["-A", "--all-namespaces"], KUBECTL_GET_VALUED, true) =>
         {
             match *resource {
                 "po" | "pod" | "pods" => Some(Profile::Pods),
@@ -1097,18 +921,7 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
             }
         }
         ("docker" | "podman", ["logs", tail @ ..] | ["container", "logs", tail @ ..])
-            if display_options(
-                tail,
-                &[
-                    "-t",
-                    "--timestamps",
-                    "--details",
-                    "--no-color",
-                    "--no-log-prefix",
-                ],
-                &["--since", "--until", "--tail", "-n"],
-                true,
-            ) =>
+            if display_options(tail, DOCKER_LOG_FLAGS, DOCKER_LOG_VALUED, true) =>
         {
             Some(Profile::Logs)
         }
@@ -1169,9 +982,8 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
 
 fn js_display(args: &[&str]) -> bool {
     !args.iter().any(|a| {
-        let flag = a.split('=').next().unwrap_or(a);
         matches!(
-            flag,
+            flag_name(a),
             "--watch"
                 | "--watchAll"
                 | "--watch-all"
@@ -1344,10 +1156,7 @@ fn gh_api(args: &[&str]) -> bool {
 /// Options of a `gh` list or view command that prints the `--json` fields as they
 /// are, without opening a browser or waiting.
 fn gh_json(args: &[&str]) -> bool {
-    let flags = || {
-        args.iter()
-            .map(|arg| arg.split_once('=').map_or(*arg, |(flag, _)| flag))
-    };
+    let flags = || args.iter().map(|arg| flag_name(arg));
     flags().any(|flag| flag == "--json")
         && !flags().any(|flag| {
             matches!(
@@ -1359,19 +1168,8 @@ fn gh_json(args: &[&str]) -> bool {
 
 /// `kubectl get` with JSON output and only display options, after any namespace
 /// or context given before the verb.
-fn kubectl_json(mut args: &[&str]) -> bool {
-    while let Some((&arg, rest)) = args.split_first() {
-        if ["--namespace", "-n", "--context"].contains(&arg)
-            && rest.first().is_some_and(|v| !v.starts_with('-'))
-        {
-            args = &rest[1..];
-        } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
-            args = rest;
-        } else {
-            break;
-        }
-    }
-    let ["get", rest @ ..] = args else {
+fn kubectl_json(args: &[&str]) -> bool {
+    let ["get", rest @ ..] = kubectl_subcommand(args) else {
         return false;
     };
     let mut json = false;
@@ -1391,20 +1189,11 @@ fn kubectl_json(mut args: &[&str]) -> bool {
             None => others.push(arg),
         }
     }
-    const VALUED: &[&str] = &[
-        "-n",
-        "--namespace",
-        "--context",
-        "-l",
-        "--selector",
-        "--field-selector",
-        "--sort-by",
-    ];
-    json && !operands(&others, VALUED).is_empty()
+    json && !operands(&others, KUBECTL_GET_VALUED).is_empty()
         && display_options(
             &others,
             &["-A", "--all-namespaces", "--ignore-not-found"],
-            VALUED,
+            KUBECTL_GET_VALUED,
             true,
         )
 }
@@ -1465,26 +1254,17 @@ fn docker_json(args: &[&str]) -> bool {
 /// Never allows `core.fsmonitor`, `core.sshCommand`, `credential.helper`,
 /// `diff.external`, `alias.*`, `filter.*`, non-`cat` pagers, or arbitrary keys.
 fn is_safe_git_config(spec: &str) -> bool {
-    let Some((key, value)) = spec.split_once('=') else {
-        return false;
-    };
-    let eq_any =
-        |s: &str, candidates: &[&str]| candidates.iter().any(|c| s.eq_ignore_ascii_case(c));
-    if eq_any(
-        key,
-        &["color.ui", "color.status", "color.diff", "color.branch"],
-    ) {
-        eq_any(value, &["always", "auto", "never", "true", "false"])
-    } else if key.eq_ignore_ascii_case("core.pager") {
-        value == "cat"
-    } else if key.eq_ignore_ascii_case("diff.algorithm") {
-        eq_any(
-            value,
+    const SAFE: &[(&[&str], &[&str])] = &[
+        (
+            &["color.ui", "color.status", "color.diff", "color.branch"],
+            &["always", "auto", "never", "true", "false"],
+        ),
+        (
+            &["diff.algorithm"],
             &["myers", "default", "minimal", "patience", "histogram"],
-        )
-    } else if key.eq_ignore_ascii_case("diff.colormoved") {
-        eq_any(
-            value,
+        ),
+        (
+            &["diff.colormoved"],
             &[
                 "no",
                 "default",
@@ -1496,10 +1276,9 @@ fn is_safe_git_config(spec: &str) -> bool {
                 "true",
                 "false",
             ],
-        )
-    } else if key.eq_ignore_ascii_case("log.date") {
-        eq_any(
-            value,
+        ),
+        (
+            &["log.date"],
             &[
                 "relative",
                 "local",
@@ -1523,99 +1302,50 @@ fn is_safe_git_config(spec: &str) -> bool {
                 "default-local",
                 "auto:human",
             ],
-        )
-    } else if eq_any(key, &["status.short", "status.branch"]) {
-        eq_any(
-            value,
+        ),
+        (
+            &["status.short", "status.branch"],
             &["true", "false", "yes", "no", "on", "off", "1", "0"],
-        )
-    } else {
-        false
+        ),
+    ];
+    let Some((key, value)) = spec.split_once('=') else {
+        return false;
+    };
+    if key.eq_ignore_ascii_case("core.pager") {
+        return value == "cat";
     }
+    SAFE.iter()
+        .any(|(keys, values)| any_eq_ascii_ci(key, keys) && any_eq_ascii_ci(value, values))
 }
+
+const GIT_GLOBAL_FLAGS: &[&str] = &[
+    "--no-pager",
+    "-P",
+    "--no-optional-locks",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+];
 
 /// Skip Git global options that only disable pagers/locks, control pathspec
 /// matching, or set allowlisted display-only `-c` keys without changing
 /// directory or repository.
-pub(crate) fn git_display_subcommand<'a, 'b>(mut args: &'a [&'b str]) -> &'a [&'b str] {
-    while let Some((first, tail)) = args.split_first() {
-        if matches!(
-            *first,
-            "--no-pager"
-                | "-P"
-                | "--no-optional-locks"
-                | "--no-replace-objects"
-                | "--literal-pathspecs"
-                | "--glob-pathspecs"
-                | "--noglob-pathspecs"
-                | "--icase-pathspecs"
-        ) {
-            args = tail;
-        } else if *first == "-c"
-            && let Some((spec, rest)) = tail.split_first()
-            && is_safe_git_config(spec)
-        {
-            args = rest;
-        } else if let Some(spec) = first.strip_prefix("-c")
-            && !spec.is_empty()
-            && is_safe_git_config(spec)
-        {
-            args = tail;
-        } else {
-            break;
-        }
-    }
-    args
+pub(crate) fn git_display_subcommand<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+    const OPTS: &[PrefixValued] = &[PrefixValued::new(&["-c"], &["-c"], is_safe_git_config)];
+    strip_prefix_opts(args, GIT_GLOBAL_FLAGS, OPTS, false, false).unwrap_or(args)
 }
 
 /// Like [`git_display_subcommand`], also skipping `-C <LOCAL_DIR>` (strictly
 /// workspace-relative via [`is_local_dir`]) for non-auto-approved routing.
 /// Returns `None` if a `-C` or `-c` flag has a missing or unsafe value.
-fn git_routed_subcommand<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
-    while let Some((first, tail)) = args.split_first() {
-        if matches!(
-            *first,
-            "--no-pager"
-                | "-P"
-                | "--no-optional-locks"
-                | "--no-replace-objects"
-                | "--literal-pathspecs"
-                | "--glob-pathspecs"
-                | "--noglob-pathspecs"
-                | "--icase-pathspecs"
-        ) {
-            args = tail;
-        } else if *first == "-C" {
-            let (dir, rest) = tail.split_first()?;
-            if !is_local_dir(dir) {
-                return None;
-            }
-            args = rest;
-        } else if let Some(dir) = first.strip_prefix("-C")
-            && !dir.is_empty()
-        {
-            if !is_local_dir(dir) {
-                return None;
-            }
-            args = tail;
-        } else if *first == "-c" {
-            let (spec, rest) = tail.split_first()?;
-            if !is_safe_git_config(spec) {
-                return None;
-            }
-            args = rest;
-        } else if let Some(spec) = first.strip_prefix("-c")
-            && !spec.is_empty()
-        {
-            if !is_safe_git_config(spec) {
-                return None;
-            }
-            args = tail;
-        } else {
-            break;
-        }
-    }
-    Some(args)
+fn git_routed_subcommand<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    const OPTS: &[PrefixValued] = &[
+        PrefixValued::new(&["-C"], &["-C"], is_local_dir),
+        PrefixValued::new(&["-c"], &["-c"], is_safe_git_config),
+    ];
+    strip_prefix_opts(args, GIT_GLOBAL_FLAGS, OPTS, false, true)
 }
 
 fn git_display_match(sub: &[&str]) -> bool {
@@ -1637,8 +1367,7 @@ pub(crate) fn git_local_routed(words: &[&str]) -> bool {
     let Some((&program, rest)) = words.split_first() else {
         return false;
     };
-    Path::new(program).file_name().and_then(|n| n.to_str()) == Some("git")
-        && git_routed_subcommand(rest).is_some_and(git_display_match)
+    program_name(program) == "git" && git_routed_subcommand(rest).is_some_and(git_display_match)
 }
 
 pub fn legacy_hook(words: &[&str]) -> bool {
@@ -1669,10 +1398,19 @@ pub fn legacy_hook(words: &[&str]) -> bool {
     }
 }
 
-/// Whether `git tag` arguments only list tags in display format. Creating,
-/// annotating, signing, verifying, deleting and machine-formatted output
-/// (`--format`) return `false`.
-fn git_tag_display(args: &[&str]) -> bool {
+/// Shared scanner for `git tag` and `git branch` display-listing options.
+/// Positional operands are allowed only once `-l`/`--list` puts the command in
+/// pattern-listing mode.
+fn git_list_display(
+    args: &[&str],
+    bool_longs: &[&str],
+    opt_inline_longs: &[&str],
+    mut short_ok: impl FnMut(
+        &str,
+        &mut bool,
+        &mut std::iter::Peekable<std::iter::Copied<std::slice::Iter<'_, &str>>>,
+    ) -> bool,
+) -> bool {
     let mut list = false;
     let mut iter = args.iter().copied().peekable();
     while let Some(arg) = iter.next() {
@@ -1680,37 +1418,17 @@ fn git_tag_display(args: &[&str]) -> bool {
             .strip_prefix('-')
             .filter(|s| !s.is_empty() && !s.starts_with('-'))
         {
-            let mut chars = short.chars().peekable();
-            while let Some(c) = chars.next() {
-                match c {
-                    'l' => list = true,
-                    'i' => {}
-                    'n' => {
-                        let rest: String = chars.collect();
-                        if !rest.is_empty() {
-                            if !rest.bytes().all(|b| b.is_ascii_digit()) {
-                                return false;
-                            }
-                        } else if iter.peek().is_some_and(|next| {
-                            !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit())
-                        }) {
-                            iter.next();
-                        }
-                        break;
-                    }
-                    _ => return false,
-                }
+            if !short_ok(short, &mut list, &mut iter) {
+                return false;
             }
             continue;
         }
         if arg.starts_with("--") {
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg, None), |(f, v)| (f, Some(v)));
+            let (flag, inline) = split_flag(arg);
             match flag {
                 "--list" if inline.is_none() => list = true,
-                "--ignore-case" | "--no-color" | "--no-column" if inline.is_none() => {}
-                "--color" | "--column" => {
+                _ if inline.is_none() && bool_longs.contains(&flag) => {}
+                _ if opt_inline_longs.contains(&flag) => {
                     if inline.is_some_and(str::is_empty) {
                         return false;
                     }
@@ -1724,20 +1442,15 @@ fn git_tag_display(args: &[&str]) -> bool {
                     }
                 }
                 "--contains" | "--no-contains" | "--points-at" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
+                    if !valid_opt_value(inline, iter.next()) {
                         return false;
                     }
                 }
                 "--sort" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with("--")) {
+                    if inline
+                        .or_else(|| iter.next())
+                        .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+                    {
                         return false;
                     }
                 }
@@ -1745,8 +1458,6 @@ fn git_tag_display(args: &[&str]) -> bool {
             }
             continue;
         }
-        // Positional operands create a tag unless `-l`/`--list` puts `git tag` in
-        // pattern-listing mode.
         if !list {
             return false;
         }
@@ -1754,24 +1465,56 @@ fn git_tag_display(args: &[&str]) -> bool {
     true
 }
 
+/// Whether `git tag` arguments only list tags in display format. Creating,
+/// annotating, signing, verifying, deleting and machine-formatted output
+/// (`--format`) return `false`.
+fn git_tag_display(args: &[&str]) -> bool {
+    git_list_display(
+        args,
+        &["--ignore-case", "--no-color", "--no-column"],
+        &["--color", "--column"],
+        |short, list, iter| {
+            let mut chars = short.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    'l' => *list = true,
+                    'i' => {}
+                    'n' => {
+                        let rest = chars.as_str();
+                        if !rest.is_empty() {
+                            if !is_digits(rest) {
+                                return false;
+                            }
+                        } else if iter.peek().is_some_and(|next| is_digits(next)) {
+                            iter.next();
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        },
+    )
+}
+
+const GIT_MACHINE_FLAGS: &[&str] = &[
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--porcelain",
+    "-z",
+    "--null",
+    "--raw",
+];
+
 /// Whether `git stash list` arguments keep display output without external diff
 /// helpers, file outputs or machine-oriented flags.
 fn git_stash_list_display(args: &[&str]) -> bool {
     !args.iter().any(|arg| {
-        let flag = arg.split_once('=').map_or(*arg, |(k, _)| k);
-        matches!(
-            flag,
-            "--output"
-                | "--ext-diff"
-                | "--textconv"
-                | "--porcelain"
-                | "-z"
-                | "--null"
-                | "--raw"
-                | "--name-only"
-                | "--name-status"
-                | "--numstat"
-        )
+        let flag = flag_name(arg);
+        GIT_MACHINE_FLAGS.contains(&flag)
+            || matches!(flag, "--name-only" | "--name-status" | "--numstat")
     })
 }
 
@@ -1798,20 +1541,13 @@ fn git_blame_display(args: &[&str]) -> bool {
             continue;
         }
         if arg.starts_with("--") {
-            let flag = arg.split_once('=').map_or(arg, |(k, _)| k);
-            if matches!(
-                flag,
-                "--porcelain"
-                    | "--line-porcelain"
-                    | "--incremental"
-                    | "--raw"
-                    | "--null"
-                    | "--output"
-                    | "--ext-diff"
-                    | "--textconv"
-                    | "--contents"
-                    | "--help"
-            ) {
+            let flag = flag_name(arg);
+            if GIT_MACHINE_FLAGS.contains(&flag)
+                || matches!(
+                    flag,
+                    "--line-porcelain" | "--incremental" | "--contents" | "--help"
+                )
+            {
                 return false;
             }
             continue;
@@ -1830,19 +1566,8 @@ fn git_blame_display(args: &[&str]) -> bool {
 fn git_reflog_display(args: &[&str]) -> bool {
     let mut subcommand_checked = false;
     for arg in args.iter().copied().take_while(|a| *a != "--") {
-        let flag = arg.split_once('=').map_or(arg, |(k, _)| k);
-        if matches!(
-            flag,
-            "--output"
-                | "--ext-diff"
-                | "--textconv"
-                | "--porcelain"
-                | "-z"
-                | "--null"
-                | "--raw"
-                | "--format"
-                | "--pretty"
-        ) {
+        let flag = flag_name(arg);
+        if GIT_MACHINE_FLAGS.contains(&flag) || matches!(flag, "--format" | "--pretty") {
             return false;
         }
         if !subcommand_checked && !arg.starts_with('-') {
@@ -1859,65 +1584,103 @@ fn git_reflog_display(args: &[&str]) -> bool {
 /// Creating, deleting, renaming, copying, tracking, editing descriptions and
 /// machine-formatted output (`--format`) return `false`.
 fn git_branch_display(args: &[&str]) -> bool {
-    let mut list = false;
-    let mut iter = args.iter().copied().peekable();
+    git_list_display(
+        args,
+        &[
+            "--all",
+            "--remotes",
+            "--verbose",
+            "--ignore-case",
+            "--show-current",
+            "--no-abbrev",
+            "--no-color",
+            "--no-column",
+        ],
+        &["--color", "--column", "--abbrev"],
+        |short, _, _| short.chars().all(|c| matches!(c, 'a' | 'r' | 'v' | 'i')),
+    )
+}
+
+/// Option specification for a strictly read-only formatter check/diff mode.
+struct FormatSpec {
+    trigger: &'static [&'static str],
+    bools: &'static [&'static str],
+    valued: &'static [&'static str],
+    allow_positional: bool,
+    positional_triggers: bool,
+    shfmt_extras: bool,
+}
+
+impl FormatSpec {
+    const fn check(
+        trigger: &'static [&'static str],
+        bools: &'static [&'static str],
+        valued: &'static [&'static str],
+    ) -> Self {
+        Self {
+            trigger,
+            bools,
+            valued,
+            allow_positional: true,
+            positional_triggers: false,
+            shfmt_extras: false,
+        }
+    }
+
+    const fn flags_only(
+        trigger: &'static [&'static str],
+        bools: &'static [&'static str],
+        valued: &'static [&'static str],
+    ) -> Self {
+        Self {
+            allow_positional: false,
+            ..Self::check(trigger, bools, valued)
+        }
+    }
+}
+
+fn scan_format_args(args: &[&str], spec: &FormatSpec, triggered: &mut bool) -> bool {
+    let mut positional_only = false;
+    let mut iter = args.iter().copied();
     while let Some(arg) = iter.next() {
-        if let Some(short) = arg
-            .strip_prefix('-')
-            .filter(|s| !s.is_empty() && !s.starts_with('-'))
-        {
-            if !short.chars().all(|c| matches!(c, 'a' | 'r' | 'v' | 'i')) {
+        if spec.allow_positional {
+            if positional_only {
+                *triggered |= spec.positional_triggers;
+                continue;
+            }
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                *triggered |= spec.positional_triggers;
+                continue;
+            }
+        }
+        let (flag, inline) = split_flag(arg);
+        if inline.is_none() && spec.trigger.contains(&flag) {
+            *triggered = true;
+        } else if inline.is_none() && spec.bools.contains(&flag) {
+        } else if spec.valued.contains(&flag) {
+            if !valid_opt_value(inline, iter.next()) {
                 return false;
             }
-            continue;
-        }
-        if arg.starts_with("--") {
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg, None), |(f, v)| (f, Some(v)));
-            match flag {
-                "--list" if inline.is_none() => list = true,
-                "--all" | "--remotes" | "--verbose" | "--ignore-case" | "--show-current"
-                | "--no-abbrev" | "--no-color" | "--no-column"
-                    if inline.is_none() => {}
-                "--color" | "--column" | "--abbrev" => {
-                    if inline.is_some_and(str::is_empty) {
-                        return false;
-                    }
-                }
-                "--merged" | "--no-merged" => {
-                    if inline.is_some_and(str::is_empty) {
-                        return false;
-                    }
-                    if inline.is_none() && iter.peek().is_some_and(|next| !next.starts_with('-')) {
-                        iter.next();
-                    }
-                }
-                "--contains" | "--no-contains" | "--points-at" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                        return false;
-                    }
-                }
-                "--sort" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with("--")) {
-                        return false;
-                    }
-                }
-                _ => return false,
+        } else if spec.shfmt_extras && inline.is_none() {
+            if arg.strip_prefix("-i").is_some_and(is_digits) {
+                continue;
             }
-            continue;
-        }
-        // Positional operands create a branch unless `--list` puts `git branch` in
-        // pattern-listing mode.
-        if !list {
+            if let Some(cluster) = arg
+                .strip_prefix('-')
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                && cluster
+                    .chars()
+                    .all(|c| matches!(c, 'd' | 'l' | 's' | 'p' | 'f'))
+            {
+                *triggered |= cluster.contains(['d', 'l']);
+                continue;
+            }
+            return false;
+        } else {
             return false;
         }
     }
@@ -1928,501 +1691,213 @@ fn git_branch_display(args: &[&str]) -> bool {
 /// local paths and display/selection options only (no writes, plugins or config
 /// overrides). Bare formatter invocations stay unapproved.
 fn format_check_only(words: &[&str]) -> bool {
-    cargo_fmt_check(words)
-        || ruff_format_check(words)
-        || prettier_check(words)
-        || deno_fmt_check(words)
-        || biome_format_check(words)
-        || gofmt_check(words)
-        || shfmt_check(words)
-        || black_check(words)
-        || rustfmt_check(words)
-}
-
-/// Whether `words` is a read-only `biome format` invocation with local target
-/// paths (or `--changed`/`--staged`) and no `--write`, `--fix`, `--unsafe` or
-/// `--config-path`. Bare `biome format` stays unapproved.
-fn biome_format_check(words: &[&str]) -> bool {
-    let ["biome", "format", args @ ..] = words else {
-        return false;
+    const BIOME: FormatSpec = FormatSpec {
+        positional_triggers: true,
+        ..FormatSpec::check(
+            &["--changed", "--staged"],
+            &[
+                "--verbose",
+                "--no-errors-on-unmatched",
+                "--error-on-warnings",
+                "--skip-parse-errors",
+                "--vcs-enabled",
+                "--vcs-use-ignore-file",
+                "--files-ignore-unknown",
+            ],
+            &[
+                "--colors",
+                "--indent-style",
+                "--indent-width",
+                "--line-ending",
+                "--line-width",
+                "--quote-style",
+                "--jsx-quote-style",
+                "--semicolons",
+                "--trailing-commas",
+                "--max-diagnostics",
+                "--since",
+            ],
+        )
     };
-    if args.is_empty() || !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut target = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            target = true;
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            target = true;
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--changed" | "--staged" if inline.is_none() => target = true,
-            "--verbose"
-            | "--no-errors-on-unmatched"
-            | "--error-on-warnings"
-            | "--skip-parse-errors"
-            | "--vcs-enabled"
-            | "--vcs-use-ignore-file"
-            | "--files-ignore-unknown"
-                if inline.is_none() => {}
-            "--colors" | "--indent-style" | "--indent-width" | "--line-ending" | "--line-width"
-            | "--quote-style" | "--jsx-quote-style" | "--semicolons" | "--trailing-commas"
-            | "--max-diagnostics" | "--since" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    target
-}
+    const GOFMT: FormatSpec = FormatSpec::check(&["-l", "-d"], &["-s", "-e"], &[]);
+    const SHFMT: FormatSpec = FormatSpec {
+        shfmt_extras: true,
+        ..FormatSpec::check(
+            &["-d", "--diff", "-l", "--list"],
+            &[
+                "-s",
+                "--simplify",
+                "-p",
+                "--posix",
+                "-f",
+                "--find",
+                "-bn",
+                "--binary-next-line",
+                "-ci",
+                "--case-indent",
+                "-sr",
+                "--space-redirects",
+                "-kp",
+                "--keep-padding",
+                "-fn",
+                "--func-next-line",
+                "-mn",
+                "--minify",
+                "--apply-ignore",
+            ],
+            &["-i", "--indent", "-ln", "--language-dialect"],
+        )
+    };
+    const BLACK: FormatSpec = FormatSpec::check(
+        &["--check", "--diff"],
+        &[
+            "-q",
+            "--quiet",
+            "-v",
+            "--verbose",
+            "--color",
+            "--no-color",
+            "--fast",
+            "--safe",
+            "--preview",
+            "--unstable",
+            "-S",
+            "--skip-string-normalization",
+            "-C",
+            "--skip-magic-trailing-comma",
+            "-x",
+            "--skip-source-first-line",
+            "--pyi",
+            "--ipynb",
+        ],
+        &[
+            "-l",
+            "--line-length",
+            "-t",
+            "--target-version",
+            "--include",
+            "--exclude",
+            "--extend-exclude",
+            "--force-exclude",
+            "--required-version",
+        ],
+    );
+    const RUSTFMT_BOOLS: &[&str] = &[
+        "-l",
+        "--files-with-diff",
+        "-v",
+        "--verbose",
+        "-q",
+        "--quiet",
+        "--skip-children",
+    ];
+    const RUSTFMT: FormatSpec = FormatSpec::check(
+        &["--check"],
+        RUSTFMT_BOOLS,
+        &["--edition", "--color", "--style-edition"],
+    );
+    const RUFF_FMT: FormatSpec = FormatSpec::check(
+        &["--check", "--diff"],
+        &[
+            "-q",
+            "--quiet",
+            "-v",
+            "--verbose",
+            "-s",
+            "--silent",
+            "--no-cache",
+            "--respect-gitignore",
+            "--no-respect-gitignore",
+            "--force-exclude",
+            "--no-force-exclude",
+            "--isolated",
+            "--preview",
+            "--no-preview",
+        ],
+        &[
+            "--color",
+            "--line-length",
+            "--target-version",
+            "--exclude",
+            "--extend-exclude",
+            "--range",
+        ],
+    );
+    const PRETTIER: FormatSpec = FormatSpec::check(
+        &["--check", "-c", "--list-different", "-l"],
+        &[
+            "--no-color",
+            "--no-error-on-unmatched-pattern",
+            "--ignore-unknown",
+            "-u",
+            "--cache",
+            "--no-config",
+            "--no-editorconfig",
+            "--with-node-modules",
+        ],
+        &["--log-level"],
+    );
+    const DENO_FMT: FormatSpec = FormatSpec::check(
+        &["--check"],
+        &[
+            "-q",
+            "--quiet",
+            "--use-tabs",
+            "--single-quote",
+            "--no-semicolons",
+            "--no-config",
+        ],
+        &["--ignore", "--line-width", "--indent-width", "--prose-wrap"],
+    );
+    const CARGO_BEFORE: FormatSpec = FormatSpec::flags_only(
+        &["--check"],
+        &[
+            "--all",
+            "-v",
+            "--verbose",
+            "-q",
+            "--quiet",
+            "--offline",
+            "--frozen",
+            "--locked",
+        ],
+        &["-p", "--package", "--manifest-path", "--color"],
+    );
+    const CARGO_AFTER: FormatSpec =
+        FormatSpec::flags_only(&["--check"], RUSTFMT_BOOLS, &["--edition", "--color"]);
 
-/// Whether `words` is a read-only `gofmt -l` or `gofmt -d` invocation with
-/// local paths and no `-w` write flag.
-fn gofmt_check(words: &[&str]) -> bool {
-    let ["gofmt", args @ ..] = words else {
-        return false;
+    if let ["cargo", rest @ ..] = words {
+        let ["fmt", args @ ..] = cargo_args(rest) else {
+            return false;
+        };
+        if !args.iter().all(|arg| local_argument(arg)) {
+            return false;
+        }
+        let (before, after) = match args.iter().position(|arg| *arg == "--") {
+            Some(at) => (&args[..at], &args[at + 1..]),
+            None => (args, &[][..]),
+        };
+        let mut check = false;
+        return scan_format_args(before, &CARGO_BEFORE, &mut check)
+            && scan_format_args(after, &CARGO_AFTER, &mut check)
+            && check;
+    }
+    let (args, spec) = match words {
+        ["biome", "format", args @ ..] => (args, &BIOME),
+        ["gofmt", args @ ..] => (args, &GOFMT),
+        ["shfmt", args @ ..] => (args, &SHFMT),
+        ["black", args @ ..] => (args, &BLACK),
+        ["rustfmt", args @ ..] => (args, &RUSTFMT),
+        ["ruff", "format", args @ ..] => (args, &RUFF_FMT),
+        ["prettier", args @ ..] => (args, &PRETTIER),
+        ["deno", "fmt", args @ ..] => (args, &DENO_FMT),
+        _ => return false,
     };
     if !args.iter().all(|arg| local_argument(arg)) {
         return false;
     }
-    let mut check = false;
-    let mut positional_only = false;
-    for &arg in args {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        match arg {
-            "-l" | "-d" => check = true,
-            "-s" | "-e" => {}
-            _ => return false,
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `shfmt -d` or `shfmt -l` invocation with
-/// local paths and no `-w`/`--write` flag.
-fn shfmt_check(words: &[&str]) -> bool {
-    let ["shfmt", args @ ..] = words else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut check = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "-d" | "--diff" | "-l" | "--list" if inline.is_none() => check = true,
-            "-s" | "--simplify" | "-p" | "--posix" | "-f" | "--find" | "-bn"
-            | "--binary-next-line" | "-ci" | "--case-indent" | "-sr" | "--space-redirects"
-            | "-kp" | "--keep-padding" | "-fn" | "--func-next-line" | "-mn" | "--minify"
-            | "--apply-ignore"
-                if inline.is_none() => {}
-            "-i" | "--indent" | "-ln" | "--language-dialect" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => {
-                if inline.is_none()
-                    && let Some(rest) = arg.strip_prefix("-i")
-                    && !rest.is_empty()
-                    && rest.bytes().all(|b| b.is_ascii_digit())
-                {
-                    continue;
-                }
-                if inline.is_none()
-                    && let Some(cluster) = arg
-                        .strip_prefix('-')
-                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
-                    && cluster
-                        .chars()
-                        .all(|c| matches!(c, 'd' | 'l' | 's' | 'p' | 'f'))
-                {
-                    check |= cluster.contains(['d', 'l']);
-                    continue;
-                }
-                return false;
-            }
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `black --check` or `black --diff` invocation
-/// with local paths and no `--config` override.
-fn black_check(words: &[&str]) -> bool {
-    let ["black", args @ ..] = words else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut check = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" | "--diff" if inline.is_none() => check = true,
-            "-q"
-            | "--quiet"
-            | "-v"
-            | "--verbose"
-            | "--color"
-            | "--no-color"
-            | "--fast"
-            | "--safe"
-            | "--preview"
-            | "--unstable"
-            | "-S"
-            | "--skip-string-normalization"
-            | "-C"
-            | "--skip-magic-trailing-comma"
-            | "-x"
-            | "--skip-source-first-line"
-            | "--pyi"
-            | "--ipynb"
-                if inline.is_none() => {}
-            "-l" | "--line-length" | "-t" | "--target-version" | "--include" | "--exclude"
-            | "--extend-exclude" | "--force-exclude" | "--required-version" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `rustfmt --check` invocation with local paths
-/// and no `--config-path`, `--config`, or `--emit` override.
-fn rustfmt_check(words: &[&str]) -> bool {
-    let ["rustfmt", args @ ..] = words else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut check = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" if inline.is_none() => check = true,
-            "-l" | "--files-with-diff" | "-v" | "--verbose" | "-q" | "--quiet"
-            | "--skip-children"
-                if inline.is_none() => {}
-            "--edition" | "--color" | "--style-edition" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `ruff format --check` or `ruff format --diff`
-/// invocation with local paths and no `--config` override.
-fn ruff_format_check(words: &[&str]) -> bool {
-    let ["ruff", "format", args @ ..] = words else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut check = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" | "--diff" if inline.is_none() => check = true,
-            "-q"
-            | "--quiet"
-            | "-v"
-            | "--verbose"
-            | "-s"
-            | "--silent"
-            | "--no-cache"
-            | "--respect-gitignore"
-            | "--no-respect-gitignore"
-            | "--force-exclude"
-            | "--no-force-exclude"
-            | "--isolated"
-            | "--preview"
-            | "--no-preview"
-                if inline.is_none() => {}
-            "--color" | "--line-length" | "--target-version" | "--exclude" | "--extend-exclude"
-            | "--range" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `prettier --check` or `--list-different`
-/// invocation with local paths and no writes, plugins or config overrides.
-fn prettier_check(words: &[&str]) -> bool {
-    let ["prettier", args @ ..] = words else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut check = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" | "-c" | "--list-different" | "-l" if inline.is_none() => check = true,
-            "--no-color"
-            | "--no-error-on-unmatched-pattern"
-            | "--ignore-unknown"
-            | "-u"
-            | "--cache"
-            | "--no-config"
-            | "--no-editorconfig"
-            | "--with-node-modules"
-                if inline.is_none() => {}
-            "--log-level" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `deno fmt --check` invocation with local paths
-/// and no `--config` override.
-fn deno_fmt_check(words: &[&str]) -> bool {
-    let ["deno", "fmt", args @ ..] = words else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let mut check = false;
-    let mut positional_only = false;
-    let mut iter = args.iter();
-    while let Some(&arg) = iter.next() {
-        if positional_only {
-            continue;
-        }
-        if arg == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" if inline.is_none() => check = true,
-            "-q" | "--quiet" | "--use-tabs" | "--single-quote" | "--no-semicolons"
-            | "--no-config"
-                if inline.is_none() => {}
-            "--ignore" | "--line-width" | "--indent-width" | "--prose-wrap" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    check
-}
-
-/// Whether `words` is a read-only `cargo fmt --check` invocation with local paths
-/// and display/selection options only. Bare `cargo fmt` writes files and stays
-/// unapproved.
-fn cargo_fmt_check(words: &[&str]) -> bool {
-    let ["cargo", rest @ ..] = words else {
-        return false;
-    };
-    let ["fmt", args @ ..] = cargo_args(rest) else {
-        return false;
-    };
-    if !args.iter().all(|arg| local_argument(arg)) {
-        return false;
-    }
-    let (before, after) = match args.iter().position(|arg| *arg == "--") {
-        Some(at) => (&args[..at], &args[at + 1..]),
-        None => (args, &[][..]),
-    };
-    let mut check = false;
-    let mut iter = before.iter();
-    while let Some(&arg) = iter.next() {
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" if inline.is_none() => check = true,
-            "--all" | "-v" | "--verbose" | "-q" | "--quiet" | "--offline" | "--frozen"
-            | "--locked"
-                if inline.is_none() => {}
-            "-p" | "--package" | "--manifest-path" | "--color" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    let mut iter = after.iter();
-    while let Some(&arg) = iter.next() {
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "--check" if inline.is_none() => check = true,
-            "-l" | "--files-with-diff" | "-v" | "--verbose" | "-q" | "--quiet"
-            | "--skip-children"
-                if inline.is_none() => {}
-            "--edition" | "--color" => {
-                let value = match inline {
-                    Some(v) => Some(v),
-                    None => iter.next().copied(),
-                };
-                if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    check
+    let mut triggered = false;
+    scan_format_args(args, spec, &mut triggered) && triggered
 }
 
 /// Whether a routed command may also run without the client asking, for a client
@@ -2452,9 +1927,7 @@ pub fn approvable(words: &[&str]) -> bool {
         return false;
     };
     if !effective.env_assignments.is_empty() {
-        let is_make = Path::new(program)
-            .file_name()
-            .is_some_and(|name| name == "make" || name == "gmake");
+        let is_make = matches!(program_name(program), "make" | "gmake");
         if is_make
             || !effective
                 .env_assignments
@@ -2640,7 +2113,7 @@ pub fn approvable(words: &[&str]) -> bool {
             }
             let cargo_rest = cargo_args(args);
             !cargo_rest.iter().any(|arg| {
-                let flag = arg.split_once('=').map_or(*arg, |(flag, _)| flag);
+                let flag = flag_name(arg);
                 arg.starts_with("-Z")
                     || flag == "--config"
                     || (cargo_rest.first() == Some(&"doc") && *arg == "--open")
@@ -2664,9 +2137,7 @@ pub fn approvable(words: &[&str]) -> bool {
         // an `-extld` or `-extldflags` in `-ldflags` choose the compiler's or
         // linker's helper programs.
         "go" => !args.iter().enumerate().any(|(index, arg)| {
-            let (flag, value) = arg
-                .split_once('=')
-                .map_or((*arg, None), |(flag, value)| (flag, Some(value)));
+            let (flag, value) = split_flag(arg);
             match flag.trim_start_matches('-') {
                 "exec" | "toolexec" | "overlay" | "vettool" | "gccgoflags" => true,
                 "ldflags" => value
@@ -2695,21 +2166,15 @@ pub fn approvable(words: &[&str]) -> bool {
             )
         }),
         // `--install-types` installs packages without asking.
-        "mypy" | "dmypy" => !args
-            .iter()
-            .any(|arg| arg.split('=').next() == Some("--install-types")),
+        "mypy" | "dmypy" => !args.iter().any(|arg| flag_name(arg) == "--install-types"),
         // Biome check/lint/ci and oxlint auto-approve only in read-only mode.
         "biome" => !args.iter().any(|arg| {
             matches!(
-                arg.split('=').next(),
-                Some("--write" | "--unsafe" | "--fix" | "--config-path")
+                flag_name(arg),
+                "--write" | "--unsafe" | "--fix" | "--config-path"
             )
         }),
-        "oxlint" => !args.iter().any(|arg| {
-            arg.split('=')
-                .next()
-                .is_some_and(|f| f.starts_with("--fix"))
-        }),
+        "oxlint" => !args.iter().any(|arg| flag_name(arg).starts_with("--fix")),
         "pnpm" | "npm" | "yarn" => js_workspace_args(program, args).is_some(),
         "docker" | "podman" => {
             args.first() != Some(&"compose") || compose_subcommand(&args[1..]).is_some()
@@ -2740,10 +2205,7 @@ pub fn approvable(words: &[&str]) -> bool {
 ///   `vitest`, `bun test` and a package manager's `test` script may start (see
 ///   `JS_LOADERS`), and an inline JSON `--config`, which can name them.
 fn runs_code(program: &str, args: &[&str]) -> bool {
-    let program = Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(program);
+    let program = program_name(program);
     let named = |names: &[&str]| {
         args.iter()
             .take_while(|arg| **arg != "--")
@@ -2755,30 +2217,34 @@ fn runs_code(program: &str, args: &[&str]) -> bool {
         return true;
     }
     match program {
-        "eslint" => named(&[
+        "pytest" | "py.test" => return pytest_loads_code(args),
+        "python" | "python3" => {
+            return matches!(args, ["-m", "pytest", ..]) && pytest_loads_code(&args[2..]);
+        }
+        "swift" if args.iter().any(|arg| arg.starts_with("-X")) => return true,
+        _ => {}
+    }
+    let blocked: &[&str] = match program {
+        "eslint" => &[
             "--init",
             "--inspect-config",
             "--plugin",
             "--rulesdir",
             "--parser",
             "--resolve-plugins-relative-to",
-        ]),
-        "pytest" | "py.test" => pytest_loads_code(args),
-        "python" | "python3" => {
-            matches!(args, ["-m", "pytest", ..]) && pytest_loads_code(&args[2..])
-        }
-        "pylint" => named(&["--init-hook", "--load-plugins"]),
-        "mypy" | "dmypy" => named(&["--python-executable"]),
-        "pyright" | "basedpyright" => named(&["--pythonpath"]),
-        "ty" => named(&["--python", "--venv"]),
-        "rubocop" => named(&["-r", "--require"]),
-        "npm" | "pnpm" | "yarn" | "bun" => named(&[
+        ],
+        "pylint" => &["--init-hook", "--load-plugins"],
+        "mypy" | "dmypy" => &["--python-executable"],
+        "pyright" | "basedpyright" => &["--pythonpath"],
+        "ty" => &["--python", "--venv"],
+        "rubocop" => &["-r", "--require"],
+        "npm" | "pnpm" | "yarn" | "bun" => &[
             "--script-shell",
             "--node-options",
             "--userconfig",
             "--globalconfig",
-        ]),
-        "node" => named(&[
+        ],
+        "node" => &[
             "-e",
             "--eval",
             "-p",
@@ -2792,19 +2258,17 @@ fn runs_code(program: &str, args: &[&str]) -> bool {
             "--env-file-if-exists",
             "--experimental-config-file",
             "--run",
-        ]),
-        "swift" => {
-            args.iter().any(|arg| arg.starts_with("-X"))
-                || named(&[
-                    "--toolchain",
-                    "--toolset",
-                    "--destination",
-                    "--swift-sdks-path",
-                    "--disable-sandbox",
-                ])
-        }
-        _ => false,
-    }
+        ],
+        "swift" => &[
+            "--toolchain",
+            "--toolset",
+            "--destination",
+            "--swift-sdks-path",
+            "--disable-sandbox",
+        ],
+        _ => return false,
+    };
+    named(blocked)
 }
 
 /// Options of Jest, Vitest and Bun's test runner that load a module they name or
@@ -3011,27 +2475,24 @@ fn build_args(
     valued: &[&str],
     target: impl Fn(&str) -> bool,
 ) -> bool {
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     while let Some((&arg, rest)) = args.split_first() {
         args = rest;
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(key, value)| (key, Some(value)));
+        let (key, inline) = split_flag(arg);
         if flags.contains(&arg) {
             continue;
         }
         if counts.contains(&key) {
             match inline {
-                Some(value) if !number(value) => return false,
+                Some(value) if !is_digits(value) => return false,
                 Some(_) => {}
-                None if args.first().is_some_and(|value| number(value)) => args = &args[1..],
+                None if args.first().is_some_and(|value| is_digits(value)) => args = &args[1..],
                 None => {}
             }
             continue;
         }
         if counts
             .iter()
-            .any(|count| !count.starts_with("--") && arg.strip_prefix(count).is_some_and(number))
+            .any(|count| !count.starts_with("--") && arg.strip_prefix(count).is_some_and(is_digits))
         {
             continue;
         }

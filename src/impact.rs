@@ -683,12 +683,7 @@ fn follow(
             continue;
         }
         // A declaration of another definition explains its own name only.
-        let declared = index
-            .at(&Location {
-                file: mention.file.clone(),
-                start: mention.line,
-                end: mention.line,
-            })
+        let declared = defs_at_line(index, &mention.file, mention.line)
             .into_iter()
             .find(|&id| definitions[id].declaration == mention.line && named(&definitions[id]));
         if occurrences.len() == 1
@@ -721,12 +716,7 @@ fn follow(
     let mut referenced = false;
     let mut outside = Vec::new();
     for ((path, line), doubt) in found {
-        let enclosing = index
-            .at(&Location {
-                file: path.to_owned(),
-                start: line,
-                end: line,
-            })
+        let enclosing = defs_at_line(index, path, line)
             .into_iter()
             .min_by_key(|&id| {
                 let span = &definitions[id].location;
@@ -916,18 +906,77 @@ fn binding(before: &str, name: &str, after: &str) -> bool {
         && !after.starts_with("::")
 }
 
+#[inline]
+pub(crate) fn defs_at_line(index: &Index, file: &str, line: usize) -> Vec<usize> {
+    index.at(&Location {
+        file: file.to_owned(),
+        start: line,
+        end: line,
+    })
+}
+
+/// Whether `c` is an identifier character (`alphanumeric` or `_`).
+#[inline]
+pub(crate) fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Byte offsets where `name` appears in `line` as a whole identifier.
-fn whole_words<'a>(line: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let identifier = |c: char| c.is_alphanumeric() || c == '_';
+pub(crate) fn whole_words<'a>(line: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     line.match_indices(name)
         .map(|(at, _)| at)
         .filter(move |&at| {
-            !line[..at].chars().next_back().is_some_and(identifier)
-                && !line[at + name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(identifier)
+            !line[..at].chars().next_back().is_some_and(is_ident)
+                && !line[at + name.len()..].chars().next().is_some_and(is_ident)
         })
+}
+
+/// Whether `word` appears in `line` as a whole identifier.
+#[inline]
+pub(crate) fn has_word(line: &str, word: &str) -> bool {
+    whole_words(line, word).next().is_some()
+}
+
+#[inline]
+pub(crate) fn file_name(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+#[inline]
+pub(crate) fn file_dir(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+#[inline]
+pub(crate) fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+#[inline]
+pub(crate) fn strip_root<'a>(root: &str, file: &'a str) -> Option<&'a str> {
+    if root.is_empty() {
+        Some(file)
+    } else {
+        file.strip_prefix(root)?.strip_prefix('/')
+    }
+}
+
+/// Whether `file` starts with `dir_slash` or contains `/{dir_slash}`.
+#[inline]
+pub(crate) fn has_dir_segment(file: &str, dir_slash: &str) -> bool {
+    file.starts_with(dir_slash)
+        || file
+            .match_indices(dir_slash)
+            .any(|(at, _)| at > 0 && file.as_bytes()[at - 1] == b'/')
+}
+
+#[inline]
+fn read_source(workspace: &Workspace, file: &str) -> Option<String> {
+    fs::read_to_string(workspace.source_path(file).ok()?).ok()
 }
 
 /// Lines a name search stops at.
@@ -954,14 +1003,11 @@ fn mentions(workspace: &Workspace, index: &Index, name: &str) -> Mentions {
         if !candidate.includes(fingerprint) {
             continue;
         }
-        let Ok(path) = workspace.source_path(file) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_source(workspace, file) else {
             continue;
         };
         for (offset, line) in text.lines().enumerate() {
-            if whole_words(line, name).next().is_some() {
+            if has_word(line, name) {
                 if lines.len() == MENTIONS {
                     return Mentions {
                         lines,
@@ -1273,8 +1319,14 @@ struct TestFileHit {
 type TestFiles = BTreeMap<String, TestFileHit>;
 
 /// Whether a file belongs to the JavaScript/TypeScript/component family.
-fn is_js_file(file: &str) -> bool {
+pub(crate) fn is_js_file(file: &str) -> bool {
     Grammar::for_file(file).is_some_and(|grammar| grammar.family() == Grammar::JavaScript)
+}
+
+/// Whether `file` is a test file by either general or Deno naming conventions.
+#[inline]
+pub(crate) fn is_any_test_file(file: &str) -> bool {
+    is_test_file(file) || crate::runners::is_deno_test_file(file)
 }
 
 /// Test definitions that reach a seed, from the walk and from call chains up to
@@ -1318,23 +1370,22 @@ fn tests(
     let mut all_ids =
         Vec::with_capacity(seeds.len() + walk.levels.iter().map(Vec::len).sum::<usize>());
     let mut seen_ids = HashSet::with_capacity(all_ids.capacity());
-    for &seed in seeds {
-        if seen_ids.insert(seed) {
-            all_ids.push(seed);
-        }
-    }
-    for level in &walk.levels {
-        for reach in level {
-            if let Dependent::Symbol(id) = reach.dependent
-                && seen_ids.insert(id)
-            {
-                all_ids.push(id);
-            }
+    let walk_ids = walk
+        .levels
+        .iter()
+        .flatten()
+        .filter_map(|reach| match reach.dependent {
+            Dependent::Symbol(id) => Some(id),
+            Dependent::Scope(_) => None,
+        });
+    for id in seeds.iter().copied().chain(walk_ids) {
+        if seen_ids.insert(id) {
+            all_ids.push(id);
         }
     }
 
     let mut files = TestFiles::new();
-    let mut insert_file = |file: String, hit: TestFileHit| {
+    let insert_file = |files: &mut TestFiles, file: String, hit: TestFileHit| {
         let entry = files.entry(file).or_insert_with(|| TestFileHit {
             hops: hit.hops,
             possible: hit.possible,
@@ -1347,47 +1398,51 @@ fn tests(
             *entry = hit;
         }
     };
+    let insert_graph_hit = |files: &mut TestFiles, test_file: String, line: usize, why: String| {
+        insert_file(
+            files,
+            test_file.clone(),
+            TestFileHit {
+                hops: 1,
+                possible: false,
+                at: Location {
+                    file: test_file,
+                    start: line,
+                    end: line,
+                },
+                note: Some(why),
+            },
+        );
+    };
+    let files_of = |pred: fn(&str) -> bool| -> Vec<String> {
+        all_ids
+            .iter()
+            .map(|&id| definitions[id].location.file.clone())
+            .filter(|file| pred(file))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
     let mut extra_notes = Vec::new();
 
     // Ruby: match indexed RSpec `describe`/`context`/`it` blocks by subject
     // class/module and follow `require_relative`/`require` links.
-    let ruby_files: Vec<String> = all_ids
-        .iter()
-        .map(|&id| definitions[id].location.file.clone())
-        .filter(|file| file.ends_with(".rb"))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let ruby_files = files_of(|f| f.ends_with(".rb"));
     if !ruby_files.is_empty() {
         for (test_id, hops, inferred) in rspec_subject_tests(index, &all_ids) {
             keep(test_id, hops, inferred);
         }
         let ruby_graph = RubyGraph::build(workspace, index);
-        let reach = ruby_graph.reach_from(&ruby_files);
-        for (spec_file, (line, why)) in reach.test_files {
-            insert_file(
-                spec_file.clone(),
-                TestFileHit {
-                    hops: 1,
-                    possible: false,
-                    at: Location {
-                        file: spec_file,
-                        start: line,
-                        end: line,
-                    },
-                    note: Some(why),
-                },
-            );
+        for (spec_file, (line, why)) in ruby_graph.reach_from(&ruby_files).test_files {
+            insert_graph_hit(&mut files, spec_file, line, why);
         }
-        let touches_shared_ruby = ruby_files.iter().any(|file| is_shared_ruby_helper(file));
-        if touches_shared_ruby {
+        if ruby_files.iter().any(|file| is_shared_ruby_helper(file)) {
             extra_notes.push(
                 "Shared Ruby test helper or config touched; run the full RSpec suite.".into(),
             );
-        } else if !ruby_graph.dynamic_loaders.is_empty()
+        } else if let Some((loader_file, line, kind)) = ruby_graph.dynamic_loaders.first()
             && ruby_files.iter().any(|file| !file.ends_with("_spec.rb"))
         {
-            let (loader_file, line, kind) = &ruby_graph.dynamic_loaders[0];
             extra_notes.push(format!(
                 "Dynamic Ruby loading ({kind} at {loader_file}:{line}); additional specs may be affected."
             ));
@@ -1397,13 +1452,7 @@ fn tests(
     // JS/TS: follow barrel re-exports, static dynamic imports / require(), and
     // widen conservatively to full test files when reached through a barrel or
     // dynamic import (or note full-suite impact for shared configs / computed imports).
-    let js_files: Vec<String> = all_ids
-        .iter()
-        .map(|&id| definitions[id].location.file.clone())
-        .filter(|file| is_js_file(file))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let js_files = files_of(is_js_file);
     let mut widened_files = BTreeSet::<String>::new();
     if !js_files.is_empty() {
         let js_graph = JsGraph::build(workspace, index);
@@ -1412,34 +1461,19 @@ fn tests(
             if widen_whole_file {
                 widened_files.insert(test_file.clone());
             }
-            insert_file(
-                test_file.clone(),
-                TestFileHit {
-                    hops: 1,
-                    possible: false,
-                    at: Location {
-                        file: test_file,
-                        start: line,
-                        end: line,
-                    },
-                    note: Some(why),
-                },
-            );
+            insert_graph_hit(&mut files, test_file, line, why);
         }
-        if !reach.alias_barrels.is_empty() {
-            let (barrel, importer, line, spec) = &reach.alias_barrels[0];
+        if let Some((barrel, importer, line, spec)) = reach.alias_barrels.first() {
             extra_notes.push(format!(
                 "Barrel re-export {barrel} is imported via path alias '{spec}' at {importer}:{line}; run the full suite."
             ));
         }
-        if !reach.unresolved_barrels.is_empty() {
-            let (barrel, line, spec) = &reach.unresolved_barrels[0];
+        if let Some((barrel, line, spec)) = reach.unresolved_barrels.first() {
             extra_notes.push(format!(
                 "Barrel {barrel}:{line} has unresolved re-export '{spec}'; run the full suite."
             ));
         }
-        if !reach.computed_hits.is_empty() {
-            let (importer, line, kind, target) = &reach.computed_hits[0];
+        if let Some((importer, line, kind, target)) = reach.computed_hits.first() {
             extra_notes.push(format!(
                 "Computed {kind} at {importer}:{line} may load {target}; run the full suite."
             ));
@@ -1458,42 +1492,22 @@ fn tests(
     }
 
     // Dart / Flutter: follow `package:` / relative `import`, `export`, and `part` links.
-    let dart_files: Vec<String> = all_ids
-        .iter()
-        .map(|&id| definitions[id].location.file.clone())
-        .filter(|file| file.ends_with(".dart"))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let dart_files = files_of(|f| f.ends_with(".dart"));
     if !dart_files.is_empty() {
         let dart_graph = DartGraph::build(workspace, index);
-        let reach = dart_graph.reach_from(&dart_files);
-        for (test_file, (line, why)) in reach.test_files {
-            insert_file(
-                test_file.clone(),
-                TestFileHit {
-                    hops: 1,
-                    possible: false,
-                    at: Location {
-                        file: test_file,
-                        start: line,
-                        end: line,
-                    },
-                    note: Some(why),
-                },
-            );
+        for (test_file, (line, why)) in dart_graph.reach_from(&dart_files).test_files {
+            insert_graph_hit(&mut files, test_file, line, why);
         }
         if dart_files.iter().any(|file| is_shared_dart_helper(file)) {
             extra_notes.push(
                 "Shared Dart/Flutter test helper or config touched; run the full test suite."
                     .into(),
             );
-        } else if !dart_graph.reflection_sites.is_empty()
+        } else if let Some((site, line)) = dart_graph.reflection_sites.first()
             && dart_files
                 .iter()
                 .any(|file| !crate::runners::is_dart_test_path(file))
         {
-            let (site, line) = &dart_graph.reflection_sites[0];
             extra_notes.push(format!(
                 "Dynamic Dart reflection (dart:mirrors at {site}:{line}); additional tests may be affected."
             ));
@@ -1524,10 +1538,9 @@ fn tests(
     });
     for (location, hops, possible) in seed_files.chain(reached) {
         let file = location.file.as_str();
-        if (is_test_file(file) || crate::runners::is_deno_test_file(file))
-            && !covered.contains(file)
-        {
+        if is_any_test_file(file) && !covered.contains(file) {
             insert_file(
+                &mut files,
                 file.to_owned(),
                 TestFileHit {
                     hops,
@@ -1553,6 +1566,17 @@ enum Runner {
     Go,
 }
 
+fn file_runner_command(
+    workspace: &Workspace,
+    index: &Index,
+    file: &str,
+) -> Option<(Runner, String, String)> {
+    js_command(workspace, index, file)
+        .map(|(p, f)| (Runner::Js, p, f))
+        .or_else(|| dart_command(workspace, index, file).map(|(p, f)| (Runner::Dart, p, f)))
+        .or_else(|| rspec_command(index, file).map(|(p, f)| (Runner::Rspec, p, f)))
+}
+
 /// Commands that run just the given tests, where the file layout makes the
 /// runner and test name unambiguous. Returns the commands and how many
 /// matching tests did not fit in them.
@@ -1563,7 +1587,7 @@ fn commands(
     files: &TestFiles,
 ) -> (Vec<String>, usize) {
     let mut groups = BTreeMap::<(Runner, String), Vec<String>>::new();
-    let mut push = |runner: Runner, prefix: String, filter: String| {
+    let mut push = |(runner, prefix, filter): (Runner, String, String)| {
         let filters = groups.entry((runner, prefix)).or_default();
         if !filters.contains(&filter) {
             filters.push(filter);
@@ -1575,29 +1599,14 @@ fn commands(
             .map(|(prefix, filter)| (Runner::Cargo, prefix, filter))
             .or_else(|| pytest(definition).map(|filter| (Runner::Pytest, "pytest".into(), filter)))
             .or_else(|| go(index, definition).map(|(prefix, filter)| (Runner::Go, prefix, filter)))
-            .or_else(|| {
-                js_command(workspace, index, &definition.location.file)
-                    .map(|(prefix, filter)| (Runner::Js, prefix, filter))
-            })
-            .or_else(|| {
-                dart_command(workspace, index, &definition.location.file)
-                    .map(|(prefix, filter)| (Runner::Dart, prefix, filter))
-            })
-            .or_else(|| {
-                rspec_command(index, &definition.location.file)
-                    .map(|(prefix, filter)| (Runner::Rspec, prefix, filter))
-            });
-        if let Some((runner, prefix, filter)) = selected {
-            push(runner, prefix, filter);
+            .or_else(|| file_runner_command(workspace, index, &definition.location.file));
+        if let Some(item) = selected {
+            push(item);
         }
     }
     for file in files.keys() {
-        if let Some((prefix, filter)) = js_command(workspace, index, file) {
-            push(Runner::Js, prefix, filter);
-        } else if let Some((prefix, filter)) = dart_command(workspace, index, file) {
-            push(Runner::Dart, prefix, filter);
-        } else if let Some((prefix, filter)) = rspec_command(index, file) {
-            push(Runner::Rspec, prefix, filter);
+        if let Some(item) = file_runner_command(workspace, index, file) {
+            push(item);
         }
     }
     let mut left = 0;
@@ -1623,20 +1632,13 @@ fn commands(
 /// Suggests the unambiguous JS/TS runner command for a test file by inspecting
 /// the nearest `package.json`, `bunfig.toml`, or `deno.json`/`deno.jsonc` above `file`.
 fn js_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, String)> {
-    if !is_js_file(file) || !(is_test_file(file) || crate::runners::is_deno_test_file(file)) {
+    if !is_js_file(file) || !is_any_test_file(file) {
         return None;
     }
-    let path = Path::new(file);
-    for directory in path.ancestors().skip(1) {
+    for directory in Path::new(file).ancestors().skip(1) {
         let dir = directory.to_str()?;
-        let rel_path = |name: &str| {
-            if dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{dir}/{name}")
-            }
-        };
-        let pkg_rel = rel_path("package.json");
+        let has = |name: &str| index.files.contains_key(&join_rel(dir, name));
+        let pkg_rel = join_rel(dir, "package.json");
         if index.files.contains_key(&pkg_rel)
             && let Ok(text) = fs::read_to_string(workspace.root.join(&pkg_rel))
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
@@ -1647,14 +1649,10 @@ fn js_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(Strin
                     .any(|key| json[key].get(tool).is_some())
             };
             let configured = |prefix: &str| {
-                index.files.keys().any(|other| {
-                    let parent = other.rsplit_once('/').map_or("", |(p, _)| p);
-                    parent == dir
-                        && other
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|name| name.starts_with(prefix))
-                })
+                index
+                    .files
+                    .keys()
+                    .any(|other| file_dir(other) == dir && file_name(other).starts_with(prefix))
             };
             let jest = listed("jest") || json.get("jest").is_some() || configured("jest.config.");
             let vitest = listed("vitest") || configured("vitest.config.");
@@ -1672,11 +1670,9 @@ fn js_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(Strin
                         "npx playwright test"
                     } else if script.starts_with("deno test") {
                         "deno test"
-                    } else if index.files.contains_key(&rel_path("bunfig.toml")) {
+                    } else if has("bunfig.toml") {
                         "bun test"
-                    } else if index.files.contains_key(&rel_path("deno.json"))
-                        || index.files.contains_key(&rel_path("deno.jsonc"))
-                    {
+                    } else if has("deno.json") || has("deno.jsonc") {
                         "deno test"
                     } else {
                         return None;
@@ -1685,12 +1681,10 @@ fn js_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(Strin
             };
             return Some((prefix.to_owned(), quote(file)));
         }
-        if index.files.contains_key(&rel_path("bunfig.toml")) {
+        if has("bunfig.toml") {
             return Some(("bun test".to_owned(), quote(file)));
         }
-        if index.files.contains_key(&rel_path("deno.json"))
-            || index.files.contains_key(&rel_path("deno.jsonc"))
-        {
+        if has("deno.json") || has("deno.jsonc") {
             return Some(("deno test".to_owned(), quote(file)));
         }
     }
@@ -1702,14 +1696,8 @@ fn dart_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(Str
     if !crate::runners::is_dart_test_path(file) {
         return None;
     }
-    let path = Path::new(file);
-    for directory in path.ancestors().skip(1) {
-        let dir = directory.to_str()?;
-        let pubspec = if dir.is_empty() {
-            "pubspec.yaml".to_owned()
-        } else {
-            format!("{dir}/pubspec.yaml")
-        };
+    for directory in Path::new(file).ancestors().skip(1) {
+        let pubspec = join_rel(directory.to_str()?, "pubspec.yaml");
         if index.files.contains_key(&pubspec) {
             let prefix = if crate::runners::is_flutter_pubspec(workspace, &pubspec) {
                 "flutter test"
@@ -1727,20 +1715,12 @@ fn rspec_command(index: &Index, file: &str) -> Option<(String, String)> {
     if !file.ends_with("_spec.rb") {
         return None;
     }
-    let path = Path::new(file);
-    for directory in path.ancestors().skip(1) {
+    for directory in Path::new(file).ancestors().skip(1) {
         let dir = directory.to_str()?;
-        let rel = |name: &str| {
-            if dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{dir}/{name}")
-            }
-        };
-        if index.files.contains_key(&rel("Gemfile")) {
+        if index.files.contains_key(&join_rel(dir, "Gemfile")) {
             return Some(("bundle exec rspec".to_owned(), quote(file)));
         }
-        if index.files.contains_key(&rel(".rspec")) {
+        if index.files.contains_key(&join_rel(dir, ".rspec")) {
             return Some(("rspec".to_owned(), quote(file)));
         }
     }
@@ -1837,19 +1817,23 @@ fn quote(word: &str) -> String {
 // JS/TS barrel re-exports, dynamic imports, and Ruby RSpec / require graphs
 // ---------------------------------------------------------------------------
 
+const JS_CONFIG_PREFIXES: &[&str] = &[
+    "jest.config.",
+    "vitest.config.",
+    "vite.config.",
+    "playwright.config.",
+];
+
 /// Whether a JS/TS file is a shared test setup or runner configuration file.
 pub(crate) fn is_shared_js_config_or_setup(file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
+    let base = file_name(file);
     let stem = [
         ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".json", ".toml",
     ]
     .iter()
     .find_map(|ext| base.strip_suffix(ext))
     .unwrap_or(base);
-    base.starts_with("jest.config.")
-        || base.starts_with("vitest.config.")
-        || base.starts_with("vite.config.")
-        || base.starts_with("playwright.config.")
+    JS_CONFIG_PREFIXES.iter().any(|p| base.starts_with(p))
         || base.starts_with("jest.setup.")
         || base.starts_with("vitest.setup.")
         || base == "bunfig.toml"
@@ -1870,7 +1854,7 @@ pub(crate) fn is_shared_js_config_or_setup(file: &str) -> bool {
 
 /// Whether a Dart/Flutter file is a shared test harness, helper, or config file.
 pub(crate) fn is_shared_dart_helper(file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
+    let base = file_name(file);
     matches!(
         base,
         "pubspec.yaml"
@@ -1885,25 +1869,21 @@ pub(crate) fn is_shared_dart_helper(file: &str) -> bool {
             | "test_setup.dart"
             | "setup_tests.dart"
     ) || (base.starts_with("build.") && base.ends_with(".yaml"))
-        || (file.ends_with(".dart")
-            && (file.starts_with("test/support/") || file.contains("/test/support/")))
+        || (file.ends_with(".dart") && has_dir_segment(file, "test/support/"))
 }
 
 /// Whether a Ruby file is a shared RSpec/test helper or configuration file.
 pub(crate) fn is_shared_ruby_helper(file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
     matches!(
-        base,
+        file_name(file),
         "spec_helper.rb"
             | "rails_helper.rb"
             | "test_helper.rb"
             | ".rspec"
             | "Gemfile"
             | "Gemfile.lock"
-    ) || file.starts_with("spec/support/")
-        || file.contains("/spec/support/")
-        || file.starts_with("test/support/")
-        || file.contains("/test/support/")
+    ) || has_dir_segment(file, "spec/support/")
+        || has_dir_segment(file, "test/support/")
 }
 
 #[derive(Clone, Debug)]
@@ -1987,22 +1967,26 @@ impl JsGraph {
                 .collect(),
             ..Self::default()
         };
-        for file in index.files.keys() {
-            if !is_js_file(file) {
-                continue;
+        for file in index.files.keys().filter(|f| is_js_file(f)) {
+            if let Some(text) = read_source(workspace, file) {
+                graph.scan_file(index, file, &text);
             }
-            let Ok(path) = workspace.source_path(file) else {
-                continue;
-            };
-            let Ok(text) = fs::read_to_string(path) else {
-                continue;
-            };
-            graph.scan_file(index, file, &text);
         }
         graph
     }
 
     fn scan_file(&mut self, index: &Index, file: &str, text: &str) {
+        const NON_REEXPORT_EXPORTS: &[&str] = &[
+            "export default ",
+            "export function ",
+            "export async function ",
+            "export class ",
+            "export const ",
+            "export let ",
+            "export var ",
+            "export interface ",
+            "export enum ",
+        ];
         let mut in_export_clause = false;
         let mut in_block_comment = false;
         for (offset, raw_line) in text.lines().enumerate() {
@@ -2032,15 +2016,9 @@ impl JsGraph {
 
             // 1. Barrel re-exports: `export ... from '...'` (single-line or multi-line).
             if code_trimmed.starts_with("export ")
-                && !code_trimmed.starts_with("export default ")
-                && !code_trimmed.starts_with("export function ")
-                && !code_trimmed.starts_with("export async function ")
-                && !code_trimmed.starts_with("export class ")
-                && !code_trimmed.starts_with("export const ")
-                && !code_trimmed.starts_with("export let ")
-                && !code_trimmed.starts_with("export var ")
-                && !code_trimmed.starts_with("export interface ")
-                && !code_trimmed.starts_with("export enum ")
+                && !NON_REEXPORT_EXPORTS
+                    .iter()
+                    .any(|kw| code_trimmed.starts_with(kw))
             {
                 if let Some(spec) = extract_from_specifier(code_trimmed) {
                     self.record_reexport(index, file, line_no, &spec);
@@ -2170,8 +2148,8 @@ impl JsGraph {
         &self,
         barrel_file: &str,
     ) -> Option<(String, usize, String)> {
-        let dir = barrel_file.rsplit_once('/').map_or("", |(d, _)| d);
-        let base = barrel_file.rsplit('/').next().unwrap_or(barrel_file);
+        let dir = file_dir(barrel_file);
+        let base = file_name(barrel_file);
         let stem = base.split('.').next().unwrap_or(base);
         let mut keys = Vec::new();
         if stem == "index" && !dir.is_empty() {
@@ -2179,19 +2157,13 @@ impl JsGraph {
             if let Some((_, tail)) = dir.split_once('/') {
                 keys.push(tail.to_owned());
             }
-            if let Some(last) = dir.rsplit('/').next() {
-                keys.push(last.to_owned());
-            }
+            keys.push(file_name(dir).to_owned());
         } else if !stem.is_empty() {
-            let no_ext = if dir.is_empty() {
-                stem.to_owned()
-            } else {
-                format!("{dir}/{stem}")
-            };
-            keys.push(no_ext.clone());
+            let no_ext = join_rel(dir, stem);
             if let Some((_, tail)) = no_ext.split_once('/') {
                 keys.push(tail.to_owned());
             }
+            keys.push(no_ext);
         }
         for (importer, line, spec) in &self.alias_imports {
             if importer == barrel_file {
@@ -2213,24 +2185,42 @@ impl JsGraph {
         None
     }
 
+    fn incoming_static_imports<'a, 'b>(
+        &self,
+        index: &'a Index,
+        current: &'b str,
+    ) -> impl Iterator<Item = (&'a str, usize)> + use<'a, 'b> {
+        self.file_nodes
+            .get(current)
+            .copied()
+            .into_iter()
+            .flat_map(move |node_id| index.incoming(node_id))
+            .filter(move |edge| {
+                edge.kind == Kind::Import
+                    && edge.location.file != current
+                    && is_js_file(&edge.location.file)
+            })
+            .map(|edge| (edge.location.file.as_str(), edge.location.start))
+    }
+
     /// Transitively follows barrel re-exports, static `require`/`import()`/mock
     /// edges, and static `index` file imports starting from `starts`.
-    pub(crate) fn reach_from(&self, index: &Index, starts: &[String]) -> JsReach {
+    pub(crate) fn reach_from<'a>(&'a self, index: &'a Index, starts: &'a [String]) -> JsReach {
         let mut reach = JsReach::default();
-        // Queue entries: (file, via_barrel_or_dynamic, first_line, why_chain).
-        let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
-        let mut queue = VecDeque::<(&str, bool, usize, String)>::new();
+        // Queue entries: (file, via_barrel_or_dynamic, why_chain).
+        let mut visited = HashSet::<&'a str>::with_capacity(starts.len().max(8));
+        let mut queue = VecDeque::<(&'a str, bool, String)>::new();
         for start in starts {
             if visited.insert(start.as_str()) {
                 let is_barrel = self.barrels.contains(start);
                 if is_barrel {
                     reach.touched_barrels.insert(start.clone());
                 }
-                queue.push_back((start.as_str(), is_barrel, 1, String::new()));
+                queue.push_back((start.as_str(), is_barrel, String::new()));
             }
         }
 
-        while let Some((current, widened, _, prefix_why)) = queue.pop_front() {
+        while let Some((current, widened, prefix_why)) = queue.pop_front() {
             for computed in &self.computed_dynamic {
                 if computed.file != current && computed.matches(current, "") {
                     reach.computed_hits.push((
@@ -2241,65 +2231,32 @@ impl JsGraph {
                     ));
                 }
             }
-            // 1. Barrel re-exports of `current`.
-            if let Some(edges) = self.reexports.get(current) {
-                for edge in edges {
-                    reach.touched_barrels.insert(edge.from.clone());
-                    let step_why =
-                        format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line);
-                    let why = join_why(&prefix_why, &step_why);
-                    if is_test_file(&edge.from) || crate::runners::is_deno_test_file(&edge.from) {
-                        reach
-                            .test_files
-                            .entry(edge.from.clone())
-                            .or_insert((edge.line, why, true));
-                    } else if visited.insert(edge.from.as_str()) {
-                        reach.reached_files.insert(edge.from.clone());
-                        queue.push_back((edge.from.as_str(), true, edge.line, why));
-                    }
+            let mut step = |from: &'a str, line: usize, kind: &str| {
+                let why = join_why(&prefix_why, &format!("{kind} at {from}:{line} → {current}"));
+                if is_any_test_file(from) {
+                    reach
+                        .test_files
+                        .entry(from.to_owned())
+                        .or_insert((line, why, true));
+                } else if visited.insert(from) {
+                    reach.reached_files.insert(from.to_owned());
+                    queue.push_back((from, true, why));
                 }
+            };
+            // 1. Barrel re-exports of `current`.
+            for edge in self.reexports.get(current).into_iter().flatten() {
+                reach.touched_barrels.insert(edge.from.clone());
+                step(&edge.from, edge.line, edge.kind);
             }
             // 2. Static `import('./...')`, `require('./...')`, `vi.mock('./...')`.
-            if let Some(edges) = self.dynamic_imports.get(current) {
-                for edge in edges {
-                    let step_why =
-                        format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line);
-                    let why = join_why(&prefix_why, &step_why);
-                    if is_test_file(&edge.from) || crate::runners::is_deno_test_file(&edge.from) {
-                        reach
-                            .test_files
-                            .entry(edge.from.clone())
-                            .or_insert((edge.line, why, true));
-                    } else if visited.insert(edge.from.as_str()) {
-                        reach.reached_files.insert(edge.from.clone());
-                        queue.push_back((edge.from.as_str(), true, edge.line, why));
-                    }
-                }
+            for edge in self.dynamic_imports.get(current).into_iter().flatten() {
+                step(&edge.from, edge.line, edge.kind);
             }
             // 3. Static `import` edges already indexed in `index` (needed once
             //    we have stepped through a barrel or dynamic import!).
-            if widened && let Some(&node_id) = self.file_nodes.get(current) {
-                for edge in index.incoming(node_id) {
-                    if edge.kind != Kind::Import {
-                        continue;
-                    }
-                    let importer = edge.location.file.as_str();
-                    if importer == current || !is_js_file(importer) {
-                        continue;
-                    }
-                    let step_why =
-                        format!("import at {}:{} → {current}", importer, edge.location.start);
-                    let why = join_why(&prefix_why, &step_why);
-                    if is_test_file(importer) || crate::runners::is_deno_test_file(importer) {
-                        reach.test_files.entry(importer.to_owned()).or_insert((
-                            edge.location.start,
-                            why,
-                            true,
-                        ));
-                    } else if visited.insert(importer) {
-                        reach.reached_files.insert(importer.to_owned());
-                        queue.push_back((importer, true, edge.location.start, why));
-                    }
+            if widened {
+                for (importer, line) in self.incoming_static_imports(index, current) {
+                    step(importer, line, "import");
                 }
             }
         }
@@ -2324,60 +2281,39 @@ impl JsGraph {
     /// Follows direct & transitive static `import` / re-export / dynamic-import
     /// edges to discover Deno test files (`*_test.ts`, `*.test.ts`, `test.ts`),
     /// including namespace (`import * as mod`) and side-effect imports.
-    pub(crate) fn reach_deno_tests(
-        &self,
-        index: &Index,
-        starts: &[String],
+    pub(crate) fn reach_deno_tests<'a>(
+        &'a self,
+        index: &'a Index,
+        starts: &'a [String],
     ) -> BTreeMap<String, (usize, String)> {
         let mut test_files = BTreeMap::<String, (usize, String)>::new();
-        let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
-        let mut queue = VecDeque::<(&str, String)>::new();
+        let mut visited = HashSet::<&'a str>::with_capacity(starts.len().max(8));
+        let mut queue = VecDeque::<(&'a str, String)>::new();
         for start in starts {
             if visited.insert(start.as_str()) {
                 queue.push_back((start.as_str(), String::new()));
             }
         }
         while let Some((current, prefix_why)) = queue.pop_front() {
-            if let Some(&node_id) = self.file_nodes.get(current) {
-                for edge in index.incoming(node_id) {
-                    if edge.kind != Kind::Import {
-                        continue;
-                    }
-                    let importer = edge.location.file.as_str();
-                    if importer == current || !is_js_file(importer) {
-                        continue;
-                    }
-                    let step_why =
-                        format!("import at {}:{} → {current}", importer, edge.location.start);
-                    let why = join_why(&prefix_why, &step_why);
-                    if crate::runners::is_deno_test_file(importer) {
-                        test_files
-                            .entry(importer.to_owned())
-                            .or_insert((edge.location.start, why));
-                    } else if visited.insert(importer) {
-                        queue.push_back((importer, why));
-                    }
+            let mut step = |from: &'a str, line: usize, kind: &str| {
+                let why = join_why(&prefix_why, &format!("{kind} at {from}:{line} → {current}"));
+                if crate::runners::is_deno_test_file(from) {
+                    test_files.entry(from.to_owned()).or_insert((line, why));
+                } else if visited.insert(from) {
+                    queue.push_back((from, why));
                 }
+            };
+            for (importer, line) in self.incoming_static_imports(index, current) {
+                step(importer, line, "import");
             }
-            for edges in [
-                self.reexports.get(current),
-                self.dynamic_imports.get(current),
-            ]
-            .into_iter()
-            .flatten()
+            for edge in self
+                .reexports
+                .get(current)
+                .into_iter()
+                .chain(self.dynamic_imports.get(current))
+                .flatten()
             {
-                for edge in edges {
-                    let step_why =
-                        format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line);
-                    let why = join_why(&prefix_why, &step_why);
-                    if crate::runners::is_deno_test_file(&edge.from) {
-                        test_files
-                            .entry(edge.from.clone())
-                            .or_insert((edge.line, why));
-                    } else if visited.insert(edge.from.as_str()) {
-                        queue.push_back((edge.from.as_str(), why));
-                    }
-                }
+                step(&edge.from, edge.line, edge.kind);
             }
         }
         test_files
@@ -2501,7 +2437,7 @@ fn template_static_prefix(from_file: &str, arg: &str) -> Option<String> {
     })
 }
 
-fn resolve_relative_path(from: &str, literal: &str) -> Option<String> {
+pub(crate) fn resolve_relative_path(from: &str, literal: &str) -> Option<String> {
     if literal.is_empty() || literal.starts_with('/') || literal.contains("://") {
         return None;
     }
@@ -2571,27 +2507,21 @@ pub(crate) fn config_reference(
     if is_shared_js_config_or_setup(changed_file) {
         return None;
     }
-    let changed_base = changed_file.rsplit('/').next().unwrap_or(changed_file);
+    let changed_base = file_name(changed_file);
     let changed_stem = changed_base.split('.').next().unwrap_or(changed_base);
     for config in index.files.keys() {
-        if !crate::runners::under(config, runner_root) {
+        if !crate::runners::under(config, runner_root) || config == changed_file {
             continue;
         }
-        let name = config.rsplit('/').next().unwrap_or(config);
+        let name = file_name(config);
         let is_deno_config = matches!(name, "deno.json" | "deno.jsonc");
         let is_config = is_deno_config
-            || name.starts_with("jest.config.")
-            || name.starts_with("vitest.config.")
-            || name.starts_with("vite.config.")
-            || name.starts_with("playwright.config.")
+            || JS_CONFIG_PREFIXES.iter().any(|p| name.starts_with(p))
             || name == "bunfig.toml";
-        if !is_config || config == changed_file {
+        if !is_config {
             continue;
         }
-        let Ok(path) = workspace.source_path(config) else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(path) else {
+        let Some(text) = read_source(workspace, config) else {
             continue;
         };
         if !text.contains(changed_stem) {
@@ -2641,6 +2571,48 @@ pub(crate) fn config_reference(
     None
 }
 
+/// Shared transitive reach result for file-level module graphs (Dart and Ruby).
+#[derive(Default)]
+pub(crate) struct ModuleReach {
+    /// `test_file -> (line, why)`.
+    pub test_files: BTreeMap<String, (usize, String)>,
+    /// Non-test files reached transitively.
+    pub reached_files: BTreeSet<String>,
+}
+
+fn walk_module_edges(
+    edges_map: &BTreeMap<String, Vec<ModuleEdge>>,
+    starts: &[String],
+    is_test: impl Fn(&str) -> bool,
+) -> ModuleReach {
+    let mut reach = ModuleReach::default();
+    let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
+    let mut queue = VecDeque::<(&str, String)>::new();
+    for start in starts {
+        if visited.insert(start.as_str()) {
+            queue.push_back((start.as_str(), String::new()));
+        }
+    }
+    while let Some((current, prefix_why)) = queue.pop_front() {
+        for edge in edges_map.get(current).into_iter().flatten() {
+            let why = join_why(
+                &prefix_why,
+                &format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line),
+            );
+            if is_test(&edge.from) {
+                reach
+                    .test_files
+                    .entry(edge.from.clone())
+                    .or_insert((edge.line, why));
+            } else if visited.insert(edge.from.as_str()) {
+                reach.reached_files.insert(edge.from.clone());
+                queue.push_back((edge.from.as_str(), why));
+            }
+        }
+    }
+    reach
+}
+
 /// Dart / Flutter `import`, `export`, and `part` dependency graph.
 #[derive(Default)]
 pub(crate) struct DartGraph {
@@ -2650,50 +2622,26 @@ pub(crate) struct DartGraph {
     pub reflection_sites: Vec<(String, usize)>,
 }
 
-#[derive(Default)]
-pub(crate) struct DartReach {
-    /// `test_file -> (line, why)`.
-    pub test_files: BTreeMap<String, (usize, String)>,
-    /// Non-test Dart files reached transitively.
-    pub reached_files: BTreeSet<String>,
-}
-
 impl DartGraph {
     pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
         let mut graph = Self::default();
         // Discover local Dart package names from `pubspec.yaml` -> `<dir>/lib`.
         let mut packages = HashMap::<String, String>::new();
-        for file in index.files.keys() {
-            if !(file == "pubspec.yaml" || file.ends_with("/pubspec.yaml")) {
-                continue;
-            }
-            let Ok(path) = workspace.source_path(file) else {
-                continue;
-            };
-            let Ok(text) = fs::read_to_string(path) else {
-                continue;
-            };
-            if let Some(pkg_name) = parse_pubspec_name(&text) {
-                let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
-                let lib_dir = if dir.is_empty() {
-                    "lib".to_owned()
-                } else {
-                    format!("{dir}/lib")
-                };
-                packages.insert(pkg_name, lib_dir);
+        for file in index
+            .files
+            .keys()
+            .filter(|f| *f == "pubspec.yaml" || f.ends_with("/pubspec.yaml"))
+        {
+            if let Some(text) = read_source(workspace, file)
+                && let Some(pkg_name) = parse_pubspec_name(&text)
+            {
+                packages.insert(pkg_name, join_rel(file_dir(file), "lib"));
             }
         }
-        for file in index.files.keys() {
-            if !file.ends_with(".dart") {
-                continue;
+        for file in index.files.keys().filter(|f| f.ends_with(".dart")) {
+            if let Some(text) = read_source(workspace, file) {
+                graph.scan_file(index, &packages, file, &text);
             }
-            let Ok(path) = workspace.source_path(file) else {
-                continue;
-            };
-            let Ok(text) = fs::read_to_string(path) else {
-                continue;
-            };
-            graph.scan_file(index, &packages, file, &text);
         }
         graph
     }
@@ -2746,25 +2694,13 @@ impl DartGraph {
                 }
                 continue;
             }
-            let directive_kind = if code.starts_with("import ")
-                || code.starts_with("import'")
-                || code.starts_with("import\"")
-            {
-                Some("import")
-            } else if code.starts_with("export ")
-                || code.starts_with("export'")
-                || code.starts_with("export\"")
-            {
-                Some("export")
-            } else if code.starts_with("part of ") {
+            let directive_kind = if code.starts_with("part of ") {
                 Some("part of")
-            } else if code.starts_with("part ")
-                || code.starts_with("part'")
-                || code.starts_with("part\"")
-            {
-                Some("part")
             } else {
-                None
+                ["import", "export", "part"].into_iter().find(|&kw| {
+                    code.strip_prefix(kw)
+                        .is_some_and(|rest| rest.starts_with([' ', '\'', '"']))
+                })
             };
             if let Some(kind) = directive_kind {
                 if code.contains(';') {
@@ -2799,63 +2735,28 @@ impl DartGraph {
             if target == file {
                 continue;
             }
+            // A library and its `part` share one compilation unit: edits to
+            // either side affect importers of the other.
             if matches!(kind, "part" | "part of") {
-                // A library and its `part` share one compilation unit: edits to
-                // either side affect importers of the other.
-                self.imports
-                    .entry(target.clone())
-                    .or_default()
-                    .push(ModuleEdge {
-                        from: file.to_owned(),
-                        line,
-                        kind,
-                    });
                 self.imports
                     .entry(file.to_owned())
                     .or_default()
                     .push(ModuleEdge {
-                        from: target,
+                        from: target.clone(),
                         line,
                         kind,
                     });
-            } else {
-                self.imports.entry(target).or_default().push(ModuleEdge {
-                    from: file.to_owned(),
-                    line,
-                    kind,
-                });
             }
+            self.imports.entry(target).or_default().push(ModuleEdge {
+                from: file.to_owned(),
+                line,
+                kind,
+            });
         }
     }
 
-    pub(crate) fn reach_from(&self, starts: &[String]) -> DartReach {
-        let mut reach = DartReach::default();
-        let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
-        let mut queue = VecDeque::<(&str, String)>::new();
-        for start in starts {
-            if visited.insert(start.as_str()) {
-                queue.push_back((start.as_str(), String::new()));
-            }
-        }
-        while let Some((current, prefix_why)) = queue.pop_front() {
-            if let Some(edges) = self.imports.get(current) {
-                for edge in edges {
-                    let step_why =
-                        format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line);
-                    let why = join_why(&prefix_why, &step_why);
-                    if crate::runners::is_dart_test_path(&edge.from) {
-                        reach
-                            .test_files
-                            .entry(edge.from.clone())
-                            .or_insert((edge.line, why));
-                    } else if visited.insert(edge.from.as_str()) {
-                        reach.reached_files.insert(edge.from.clone());
-                        queue.push_back((edge.from.as_str(), why));
-                    }
-                }
-            }
-        }
-        reach
+    pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
+        walk_module_edges(&self.imports, starts, crate::runners::is_dart_test_path)
     }
 }
 
@@ -2924,14 +2825,7 @@ fn resolve_dart_uri(
 /// Maps a changed Dart source file (`lib/<path>.dart` or `lib/src/<path>.dart`)
 /// to any existing matching convention test files (`test/<path>_test.dart`).
 pub(crate) fn dart_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
-    let relative = if root.is_empty() {
-        file
-    } else if let Some(rest) = file
-        .strip_prefix(root)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        rest
-    } else {
+    let Some(relative) = strip_root(root, file) else {
         return Vec::new();
     };
     let Some(lib_rel) = relative
@@ -2940,20 +2834,11 @@ pub(crate) fn dart_convention_tests(index: &Index, root: &str, file: &str) -> Ve
     else {
         return Vec::new();
     };
-    let prefix = if root.is_empty() {
-        String::new()
-    } else {
-        format!("{root}/")
-    };
     let mut matches = Vec::new();
-    let direct = format!("{prefix}test/{lib_rel}_test.dart");
-    if index.files.contains_key(&direct) {
-        matches.push(direct);
-    }
-    if let Some(inner) = lib_rel.strip_prefix("src/") {
-        let flat = format!("{prefix}test/{inner}_test.dart");
-        if index.files.contains_key(&flat) && !matches.contains(&flat) {
-            matches.push(flat);
+    for stem in std::iter::once(lib_rel).chain(lib_rel.strip_prefix("src/")) {
+        let candidate = join_rel(root, &format!("test/{stem}_test.dart"));
+        if index.files.contains_key(&candidate) && !matches.contains(&candidate) {
+            matches.push(candidate);
         }
     }
     matches
@@ -2966,14 +2851,7 @@ pub(crate) fn deno_convention_tests(index: &Index, root: &str, file: &str) -> Ve
     if crate::runners::is_deno_test_file(file) {
         return Vec::new();
     }
-    let relative = if root.is_empty() {
-        file
-    } else if let Some(rest) = file
-        .strip_prefix(root)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        rest
-    } else {
+    let Some(relative) = strip_root(root, file) else {
         return Vec::new();
     };
     let exts = ["ts", "tsx", "mts", "js", "mjs", "jsx", "cjs", "cts"];
@@ -2984,16 +2862,11 @@ pub(crate) fn deno_convention_tests(index: &Index, root: &str, file: &str) -> Ve
     }) else {
         return Vec::new();
     };
-    let prefix = if root.is_empty() {
-        String::new()
-    } else {
-        format!("{root}/")
-    };
     let mut matches = Vec::new();
     let mut try_stem = |base_stem: &str| {
         for cand_ext in std::iter::once(ext).chain(["ts", "tsx", "js", "jsx", "mts", "mjs"]) {
             for suffix in ["_test", ".test"] {
-                let candidate = format!("{prefix}{base_stem}{suffix}.{cand_ext}");
+                let candidate = join_rel(root, &format!("{base_stem}{suffix}.{cand_ext}"));
                 if index.files.contains_key(&candidate) && !matches.contains(&candidate) {
                     matches.push(candidate);
                 }
@@ -3019,14 +2892,6 @@ pub(crate) struct RubyGraph {
     pub dynamic_loaders: Vec<(String, usize, &'static str)>,
 }
 
-#[derive(Default)]
-pub(crate) struct RubyReach {
-    /// `spec_file -> (line, why)`.
-    pub test_files: BTreeMap<String, (usize, String)>,
-    /// Non-spec Ruby files reached transitively via `require_relative`/`require`.
-    pub reached_files: BTreeSet<String>,
-}
-
 impl RubyGraph {
     pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
         let mut graph = Self::default();
@@ -3037,10 +2902,7 @@ impl RubyGraph {
             .cloned()
             .collect();
         for file in &rb_files {
-            let Ok(path) = workspace.source_path(file) else {
-                continue;
-            };
-            let Ok(text) = fs::read_to_string(path) else {
+            let Some(text) = read_source(workspace, file) else {
                 continue;
             };
             for (offset, raw_line) in text.lines().enumerate() {
@@ -3064,35 +2926,30 @@ impl RubyGraph {
                         .dynamic_loaders
                         .push((file.clone(), line_no, "dynamic Dir glob require"));
                 }
-                if let Some(rest) = strip_ruby_keyword(trimmed, "require_relative") {
+                let req = strip_ruby_keyword(trimmed, "require_relative")
+                    .map(|rest| (rest, "require_relative", "dynamic require_relative", true))
+                    .or_else(|| {
+                        strip_ruby_keyword(trimmed, "require")
+                            .map(|rest| (rest, "require", "dynamic require", false))
+                    });
+                if let Some((rest, kind, dyn_kind, is_relative)) = req {
                     if let Some(lit) = extract_ruby_string(rest) {
-                        if let Some(target) = resolve_ruby_relative(index, file, lit) {
+                        let resolved = if is_relative {
+                            resolve_ruby_relative(index, file, lit)
+                        } else {
+                            resolve_ruby_require(index, &rb_files, lit)
+                        };
+                        if let Some(target) = resolved {
                             graph.requires.entry(target).or_default().push(ModuleEdge {
                                 from: file.clone(),
                                 line: line_no,
-                                kind: "require_relative",
+                                kind,
                             });
                         }
-                    } else if !rest.is_empty() {
-                        graph.dynamic_loaders.push((
-                            file.clone(),
-                            line_no,
-                            "dynamic require_relative",
-                        ));
-                    }
-                } else if let Some(rest) = strip_ruby_keyword(trimmed, "require") {
-                    if let Some(lit) = extract_ruby_string(rest) {
-                        if let Some(target) = resolve_ruby_require(index, &rb_files, lit) {
-                            graph.requires.entry(target).or_default().push(ModuleEdge {
-                                from: file.clone(),
-                                line: line_no,
-                                kind: "require",
-                            });
-                        }
-                    } else if !rest.is_empty() && !rest.starts_with('=') {
+                    } else if !rest.is_empty() && (is_relative || !rest.starts_with('=')) {
                         graph
                             .dynamic_loaders
-                            .push((file.clone(), line_no, "dynamic require"));
+                            .push((file.clone(), line_no, dyn_kind));
                     }
                 }
             }
@@ -3100,34 +2957,10 @@ impl RubyGraph {
         graph
     }
 
-    pub(crate) fn reach_from(&self, starts: &[String]) -> RubyReach {
-        let mut reach = RubyReach::default();
-        let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
-        let mut queue = VecDeque::<(&str, String)>::new();
-        for start in starts {
-            if visited.insert(start.as_str()) {
-                queue.push_back((start.as_str(), String::new()));
-            }
-        }
-        while let Some((current, prefix_why)) = queue.pop_front() {
-            if let Some(edges) = self.requires.get(current) {
-                for edge in edges {
-                    let step_why =
-                        format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line);
-                    let why = join_why(&prefix_why, &step_why);
-                    if edge.from.ends_with("_spec.rb") || is_test_file(&edge.from) {
-                        reach
-                            .test_files
-                            .entry(edge.from.clone())
-                            .or_insert((edge.line, why));
-                    } else if visited.insert(edge.from.as_str()) {
-                        reach.reached_files.insert(edge.from.clone());
-                        queue.push_back((edge.from.as_str(), why));
-                    }
-                }
-            }
-        }
-        reach
+    pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
+        walk_module_edges(&self.requires, starts, |file| {
+            file.ends_with("_spec.rb") || is_test_file(file)
+        })
     }
 }
 

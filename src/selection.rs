@@ -15,9 +15,11 @@ use serde::{Deserialize, Serialize};
 use crate::context::{Change, Since, changes, relationship};
 use crate::doctests::{Docs, Group, doc_like, markdown_examples, may_hold_examples, spans_lines};
 use crate::impact::{
-    DartGraph, Dependent, JsGraph, RubyGraph, Walk, config_reference, dart_convention_tests,
-    deno_convention_tests, is_shared_dart_helper, is_shared_js_config_or_setup,
-    is_shared_ruby_helper, rspec_subject_tests, walk,
+    DartGraph, Dependent, JsGraph, ModuleReach, RubyGraph, Walk, config_reference,
+    dart_convention_tests, defs_at_line, deno_convention_tests, file_dir, file_name,
+    has_dir_segment, has_word, is_any_test_file, is_ident, is_js_file, is_shared_dart_helper,
+    is_shared_js_config_or_setup, is_shared_ruby_helper, join_rel, resolve_relative_path,
+    rspec_subject_tests, walk,
 };
 use crate::index::{Definition, Fingerprint, Index};
 use crate::map::{is_test_file, name};
@@ -27,7 +29,7 @@ use crate::runners::{
     is_dart_test_file, is_dart_test_path, is_deno_test_file, is_dot_test_or_spec_file,
     is_node_test_file, under,
 };
-use crate::workspace::{Location, Workspace};
+use crate::workspace::Workspace;
 
 /// Hops followed from each changed symbol. Deep enough to be complete in
 /// practice; a walk that stops at a cap falls back instead of truncating.
@@ -135,10 +137,28 @@ pub(crate) struct Reason {
     pub message: String,
 }
 
+impl Reason {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct Note {
     pub subject: String,
     pub detail: String,
+}
+
+impl Note {
+    fn new(subject: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            detail: detail.into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -191,6 +211,19 @@ pub(crate) struct Step {
     /// A doctest step's name filters, each of which must match a doctest.
     #[serde(skip)]
     pub filters: Vec<String>,
+}
+
+impl Step {
+    fn new(kind: StepKind, argv: Vec<String>) -> Self {
+        Self {
+            kind,
+            argv,
+            names: BTreeMap::new(),
+            widen: BTreeMap::new(),
+            built: Vec::new(),
+            filters: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -249,6 +282,16 @@ struct Hit {
     why: String,
 }
 
+impl Hit {
+    fn direct(why: String) -> Self {
+        Self {
+            hops: 1,
+            possible: false,
+            why,
+        }
+    }
+}
+
 struct Seed {
     /// The changed or otherwise affected definition.
     id: usize,
@@ -268,6 +311,102 @@ struct Seed {
     unused: bool,
     /// Whether the seed itself is a code change the per-symbol rules apply to.
     rules: bool,
+}
+
+impl Seed {
+    fn new(id: usize, origin: String) -> Self {
+        Self {
+            id,
+            origin,
+            tests: BTreeMap::new(),
+            files: BTreeMap::new(),
+            dependents: BTreeMap::new(),
+            capped: None,
+            new: false,
+            unused: false,
+            rules: true,
+        }
+    }
+}
+
+fn insert_better_hit<K: Ord>(map: &mut BTreeMap<K, Hit>, key: K, hit: Hit) {
+    let entry = map.entry(key).or_insert_with(|| Hit {
+        hops: hit.hops,
+        possible: hit.possible,
+        why: String::new(),
+    });
+    if entry.why.is_empty() || (hit.possible, hit.hops) < (entry.possible, entry.hops) {
+        *entry = hit;
+    }
+}
+
+fn insert_better_hit_ref<'a, K: Ord>(map: &mut BTreeMap<K, &'a Hit>, key: K, hit: &'a Hit) {
+    let entry = map.entry(key).or_insert(hit);
+    if (hit.possible, hit.hops) < (entry.possible, entry.hops) {
+        *entry = hit;
+    }
+}
+
+fn record_direct_hits(
+    map: &mut BTreeMap<String, Hit>,
+    hits: impl IntoIterator<Item = (String, String)>,
+) {
+    for (file, why) in hits {
+        map.entry(file).or_insert_with(|| Hit::direct(why));
+    }
+}
+
+fn record_module_hits(map: &mut BTreeMap<String, Hit>, reach: ModuleReach) {
+    record_direct_hits(
+        map,
+        reach.test_files.into_iter().map(|(f, (_, why))| (f, why)),
+    );
+}
+
+fn seed_matching_files(
+    definitions: &[Definition],
+    seed: &Seed,
+    pred: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::<&str>::new();
+    for id in std::iter::once(seed.id).chain(seed.dependents.keys().copied()) {
+        let file = &definitions[id].location.file;
+        if pred(file) && seen.insert(file.as_str()) {
+            files.push(file.clone());
+        }
+    }
+    files
+}
+
+fn build_globs(root: &Path, patterns: &[String]) -> Option<ignore::gitignore::Gitignore> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+    for pattern in patterns {
+        let _ = builder.add_line(None, pattern);
+    }
+    builder.build().ok()
+}
+
+fn sort_dedup_notes(notes: &mut Vec<Note>) {
+    notes.sort_by(|a, b| (&a.subject, &a.detail).cmp(&(&b.subject, &b.detail)));
+    notes.dedup_by(|a, b| a.subject == b.subject && a.detail == b.detail);
+}
+
+fn push_package_flags(
+    flags: &mut Vec<String>,
+    packages: impl IntoIterator<Item = impl AsRef<str>>,
+) {
+    for package in packages {
+        flags.push("-p".into());
+        flags.push(package.as_ref().to_owned());
+    }
+}
+
+fn walk_capped(walk: &Walk) -> bool {
+    walk.full || !walk.fanned.is_empty() || walk.beyond > 0
 }
 
 /// Text of indexed files, and the documentation of Rust files, read once.
@@ -325,7 +464,7 @@ impl<'a> Texts<'a> {
 
     /// Line `line` of `file`, as `str::lines` numbers it. Where each line
     /// starts is found once per file, since the name nets ask for thousands.
-    fn line(&mut self, file: &str, line: usize) -> Option<String> {
+    fn line(&mut self, file: &str, line: usize) -> Option<&str> {
         let at = line.checked_sub(1)?;
         if !self.starts.contains_key(file) {
             let starts = self.get(file).map(|text| {
@@ -347,7 +486,7 @@ impl<'a> Texts<'a> {
         if end.is_some() {
             line = line.strip_suffix('\r').unwrap_or(line);
         }
-        Some(line.to_owned())
+        Some(line)
     }
 
     fn get(&mut self, file: &str) -> Option<&str> {
@@ -363,20 +502,6 @@ impl<'a> Texts<'a> {
     }
 }
 
-fn identifier(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn has_word(line: &str, word: &str) -> bool {
-    line.match_indices(word).any(|(at, _)| {
-        !line[..at].chars().next_back().is_some_and(identifier)
-            && !line[at + word.len()..]
-                .chars()
-                .next()
-                .is_some_and(identifier)
-    })
-}
-
 /// Names a line gives `word` with `as`, such as `cost` in
 /// `pub use inner::price as cost;`. Casts to primitive types and `_` are not
 /// names.
@@ -389,8 +514,8 @@ fn aliases(line: &str, word: &str) -> Vec<String> {
     for (at, _) in line.match_indices(word) {
         let end = at + word.len();
         // `<T as Trait>` names a trait, not another name for `T`.
-        if line[..at].chars().next_back().is_some_and(identifier)
-            || line[end..].chars().next().is_some_and(identifier)
+        if line[..at].chars().next_back().is_some_and(is_ident)
+            || line[end..].chars().next().is_some_and(is_ident)
             || line[..at].trim_end().ends_with('<')
         {
             continue;
@@ -404,7 +529,7 @@ fn aliases(line: &str, word: &str) -> Vec<String> {
         }
         let rest = rest.trim_start();
         let rest = rest.strip_prefix("r#").unwrap_or(rest);
-        let name: String = rest.chars().take_while(|&c| identifier(c)).collect();
+        let name: String = rest.chars().take_while(|&c| is_ident(c)).collect();
         if !name.is_empty() && !PRIMITIVE.contains(&name.as_str()) && name != word {
             found.push(name);
         }
@@ -453,11 +578,7 @@ fn find(
 
 /// The innermost definition at a line, preferring anything over a file or module node.
 fn enclosing(index: &Index, file: &str, line: usize) -> Option<usize> {
-    let ids = index.at(&Location {
-        file: file.to_owned(),
-        start: line,
-        end: line,
-    });
+    let ids = defs_at_line(index, file, line);
     ids.iter()
         .copied()
         .find(|&id| !matches!(index.definitions[id].kind.as_str(), "file" | "module"))
@@ -473,12 +594,7 @@ fn component(index: &Index, file: &str) -> Option<usize> {
     ) {
         return None;
     }
-    index
-        .at(&Location {
-            file: file.to_owned(),
-            start: 1,
-            end: 1,
-        })
+    defs_at_line(index, file, 1)
         .into_iter()
         .find(|&found| index.definitions[found].kind == "file")
 }
@@ -516,12 +632,7 @@ fn components_reached(index: &Index, reached: &Walk) -> BTreeMap<usize, (bool, S
 
 /// The enclosing test definition at a line, if any.
 fn enclosing_test(index: &Index, file: &str, line: usize) -> Option<usize> {
-    index
-        .at(&Location {
-            file: file.to_owned(),
-            start: line,
-            end: line,
-        })
+    defs_at_line(index, file, line)
         .into_iter()
         .find(|&id| index.definitions[id].test)
 }
@@ -540,16 +651,10 @@ fn language(index: &Index, file: &str) -> Option<&'static str> {
 /// A language, with JavaScript, its typed dialects and the Vue, Svelte and
 /// Astro components that import it as one.
 fn language_family(index: &Index, file: &str) -> Option<&'static str> {
-    if javascript(file) {
+    if is_js_file(file) {
         return Some("JavaScript");
     }
     language(index, file)
-}
-
-/// Whether a file is JavaScript, TypeScript or a Vue, Svelte or Astro
-/// component: code that Jest and Vitest tests import.
-fn javascript(file: &str) -> bool {
-    Grammar::for_file(file).is_some_and(|grammar| grammar.family() == Grammar::JavaScript)
 }
 
 fn short(definition: &Definition) -> &str {
@@ -611,7 +716,7 @@ fn tokens(lines: &[&str]) -> BTreeSet<String> {
         {
             continue;
         }
-        for word in line.split(|c: char| !identifier(c)) {
+        for word in line.split(|c: char| !is_ident(c)) {
             if word.len() >= 3
                 && !word.starts_with(|c: char| c.is_ascii_digit())
                 && !SKIP.contains(&word)
@@ -625,12 +730,12 @@ fn tokens(lines: &[&str]) -> BTreeSet<String> {
 
 /// Files that change no test's behavior unless something mentions them.
 fn inert(file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
+    let name = file_name(file);
     let upper = name.to_ascii_uppercase();
     let documentation = [".md", ".rst", ".txt", ".adoc"]
         .iter()
         .any(|extension| name.ends_with(extension))
-        && (!file.contains('/') || file.starts_with("docs/") || file.contains("/docs/"));
+        && (!file.contains('/') || has_dir_segment(file, "docs/"));
     documentation
         || [
             "README",
@@ -699,7 +804,7 @@ fn runner_language(file: &str) -> bool {
         || file.ends_with(".go")
         || file.ends_with(".rb")
         || file.ends_with(".dart")
-        || javascript(file)
+        || is_js_file(file)
 }
 
 /// Whether a Rust line is documentation, whose examples run as doctests.
@@ -723,10 +828,10 @@ fn used_as(line: &str, word: &str, kind: &str) -> bool {
         // `fn main(` defines a function of the same name; it does not call one.
         let defines = before
             .trim_end()
-            .rsplit(|c: char| !identifier(c))
+            .rsplit(|c: char| !is_ident(c))
             .next()
             .is_some_and(|keyword| matches!(keyword, "fn" | "def" | "func" | "function"));
-        !before.chars().next_back().is_some_and(identifier)
+        !before.chars().next_back().is_some_and(is_ident)
             && !defines
             && (after.trim_start().starts_with('(') || after.starts_with("::<"))
     })
@@ -777,23 +882,7 @@ fn literals(line: &str) -> Vec<String> {
 
 /// A path written relative to the file that names it, as a workspace path.
 fn resolve(from: &str, literal: &str) -> Option<String> {
-    if literal.is_empty() || literal.starts_with('/') || literal.contains("://") {
-        return None;
-    }
-    let mut parts: Vec<&str> = match from.rsplit_once('/') {
-        Some((directory, _)) => directory.split('/').collect(),
-        None => Vec::new(),
-    };
-    for part in literal.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    resolve_relative_path(from, literal).filter(|path| !path.is_empty())
 }
 
 /// Files Rust documentation includes, such as a README behind
@@ -806,11 +895,7 @@ fn doc_includes(index: &Index, texts: &mut Texts) -> DocIncludes {
         if !path.ends_with(".rs") {
             continue;
         }
-        let Some(text) = texts
-            .get(&path)
-            .and_then(|text| text.lines().nth(line - 1))
-            .map(str::to_owned)
-        else {
+        let Some(text) = texts.line(&path, line) else {
             continue;
         };
         let trimmed = text.trim_start();
@@ -822,7 +907,7 @@ fn doc_includes(index: &Index, texts: &mut Texts) -> DocIncludes {
         } else {
             documented_item(index, &path, line)
         };
-        for literal in literals(&text) {
+        for literal in literals(text) {
             if let Some(included) = resolve(&path, &literal) {
                 found
                     .entry(included)
@@ -952,7 +1037,7 @@ fn doc_example(
     if !path.ends_with(".rs") {
         return false;
     }
-    let Some(text) = texts.line(path, line) else {
+    let Some(text) = texts.line(path, line).map(str::to_owned) else {
         return false;
     };
     // Most lines that name a symbol are code; only parse for one that may be docs.
@@ -1030,13 +1115,8 @@ fn changed_docs(
 
 /// Which runners a dependency or configuration file belongs to.
 fn concerns(kind: Kind, name: &str, file: &str) -> bool {
-    let cargo = kind.is_cargo();
-    let javascript = kind.is_js();
-    let dart = kind == Kind::DartTest;
-    let deno = kind == Kind::DenoTest;
-    let ruby = kind == Kind::Rspec;
     match name {
-        "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml" => cargo,
+        "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml" => kind.is_cargo(),
         "nextest.toml" => kind == Kind::Nextest,
         "uv.lock" | "poetry.lock" | "Pipfile.lock" | "pyproject.toml" | "setup.py"
         | "setup.cfg" | "pytest.ini" | "tox.ini" | "conftest.py" => kind == Kind::Pytest,
@@ -1050,32 +1130,20 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
         | "pnpm-workspace.yaml"
         | "turbo.json"
         | "nx.json"
-        | "lerna.json" => javascript,
+        | "lerna.json" => kind.is_js(),
         "bunfig.toml" => kind == Kind::Bun,
-        "deno.json" | "deno.jsonc" | "deno.lock" | "import_map.json" | "import-map.json" => deno,
-        "pubspec.yaml"
-        | "pubspec.lock"
-        | "build.yaml"
-        | "analysis_options.yaml"
-        | "dart_test.yaml"
-        | "flutter_test_config.dart"
-        | "l10n.yaml" => dart,
-        "Gemfile" | "Gemfile.lock" | ".rspec" | ".ruby-version" | "spec_helper.rb"
-        | "rails_helper.rb" | "test_helper.rb" => ruby,
+        "deno.json" | "deno.jsonc" | "deno.lock" | "import_map.json" | "import-map.json" => {
+            kind == Kind::DenoTest
+        }
         "go.sum" | "go.mod" | "go.work" => kind == Kind::Go,
         _ if name.starts_with("requirements") && name.ends_with(".txt") => kind == Kind::Pytest,
-        _ if file.starts_with(".cargo/config") || file.contains("/.cargo/config") => cargo,
-        _ if file == ".config/nextest.toml" || file.ends_with("/.config/nextest.toml") => {
-            kind == Kind::Nextest
-        }
-        _ if is_shared_dart_helper(file) => dart,
-        _ if name.ends_with(".gemspec")
-            || file.starts_with("spec/support/")
-            || file.contains("/spec/support/")
-            || file.starts_with("test/support/")
-            || file.contains("/test/support/") =>
+        _ if has_dir_segment(file, ".cargo/config") => kind.is_cargo(),
+        _ if is_shared_dart_helper(file) => kind == Kind::DartTest,
+        _ if is_shared_ruby_helper(file)
+            || name == ".ruby-version"
+            || name.ends_with(".gemspec") =>
         {
-            ruby
+            kind == Kind::Rspec
         }
         _ if name.starts_with("jest.config.") || name.starts_with("jest.setup.") => {
             kind == Kind::Jest
@@ -1092,7 +1160,7 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
             || name.starts_with(".babelrc")
             || is_shared_js_config_or_setup(file) =>
         {
-            javascript
+            kind.is_js()
         }
         _ => true,
     }
@@ -1105,16 +1173,16 @@ fn file_trigger(
     runner: &Runner,
     file: &str,
 ) -> Option<Reason> {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
+    let name = file_name(file);
+    let directory = file_dir(file);
     if !concerns(runner.kind, name, file) {
         return None;
     }
     if LOCKFILES.contains(&name) || (name.starts_with("requirements") && name.ends_with(".txt")) {
-        return Some(Reason {
-            code: "lockfile",
-            message: format!("{file} changed: dependency versions can affect every test"),
-        });
+        return Some(Reason::new(
+            "lockfile",
+            format!("{file} changed: dependency versions can affect every test"),
+        ));
     }
     let at_root = directory == runner.root;
     let workspace_config = match name {
@@ -1142,8 +1210,7 @@ fn file_trigger(
         | "lerna.json"
         | "Gemfile" => at_root,
         _ => {
-            file.starts_with(".cargo/config")
-                || file.contains("/.cargo/config")
+            has_dir_segment(file, ".cargo/config")
                 || (name.starts_with("build.") && name.ends_with(".yaml"))
                 || name.ends_with(".gemspec")
                 || (name.starts_with("tsconfig") && name.ends_with(".json"))
@@ -1152,40 +1219,32 @@ fn file_trigger(
         }
     };
     if workspace_config {
-        return Some(Reason {
-            code: "workspace-config",
-            message: format!("{file} changed: build configuration can affect every test"),
-        });
+        return Some(Reason::new(
+            "workspace-config",
+            format!("{file} changed: build configuration can affect every test"),
+        ));
     }
-    let root_conftest = name == "conftest.py" && at_root;
-    let nextest_config = runner.kind == Kind::Nextest
-        && (name == "nextest.toml"
-            || file == ".config/nextest.toml"
-            || file.ends_with("/.config/nextest.toml"));
-    let js_test_config = runner.kind.is_js() && is_shared_js_config_or_setup(file);
-    let dart_test_config = runner.kind == Kind::DartTest && is_shared_dart_helper(file);
-    let ruby_test_config = runner.kind == Kind::Rspec && is_shared_ruby_helper(file);
     let test_config = matches!(name, "pytest.ini" | "tox.ini")
-        || root_conftest
-        || nextest_config
-        || js_test_config
-        || dart_test_config
-        || ruby_test_config
+        || (name == "conftest.py" && at_root)
+        || (runner.kind == Kind::Nextest && name == "nextest.toml")
+        || (runner.kind.is_js() && is_shared_js_config_or_setup(file))
+        || (runner.kind == Kind::DartTest && is_shared_dart_helper(file))
+        || (runner.kind == Kind::Rspec && is_shared_ruby_helper(file))
         || name == ".env"
         || name.starts_with(".env.");
     if test_config {
-        return Some(Reason {
-            code: "test-config",
-            message: format!("{file} changed: runner configuration"),
-        });
+        return Some(Reason::new(
+            "test-config",
+            format!("{file} changed: runner configuration"),
+        ));
     }
     if runner.kind.is_js()
         && let Some(config) = config_reference(workspace, index, &runner.root, file)
     {
-        return Some(Reason {
-            code: "test-config",
-            message: format!("{file} changed: referenced by runner configuration {config}"),
-        });
+        return Some(Reason::new(
+            "test-config",
+            format!("{file} changed: referenced by runner configuration {config}"),
+        ));
     }
     if name == "Cargo.toml" && runner.kind.is_cargo() {
         let root_manifest = runner
@@ -1198,16 +1257,17 @@ fn file_trigger(
             .as_ref()
             .is_some_and(|cargo| cargo.packages.len() == 1);
         if root_manifest && (text.contains("[workspace") || text.contains("[profile") || single) {
-            return Some(Reason {
-                code: "workspace-config",
-                message: format!("{file} changed: build configuration can affect every test"),
-            });
+            return Some(Reason::new(
+                "workspace-config",
+                format!("{file} changed: build configuration can affect every test"),
+            ));
         }
     }
     None
 }
 
 /// The selection pipeline's shared, runner-independent facts.
+#[derive(Default)]
 struct Analysis {
     seeds: Vec<Seed>,
     /// `definition_id -> index in seeds` for O(1) deduplication and lookup.
@@ -1248,23 +1308,15 @@ struct Analysis {
 
 impl Analysis {
     /// Adds a starting definition once. Returns whether it was new.
-    fn add_seed(&mut self, id: usize, origin: String) -> bool {
+    fn add_seed(&mut self, id: usize, origin: String, rules: bool) -> bool {
         if self.seed_ids.contains_key(&id) {
             return false;
         }
         let pos = self.seeds.len();
         self.seed_ids.insert(id, pos);
-        self.seeds.push(Seed {
-            id,
-            origin,
-            tests: BTreeMap::new(),
-            files: BTreeMap::new(),
-            dependents: BTreeMap::new(),
-            capped: None,
-            new: false,
-            unused: false,
-            rules: true,
-        });
+        let mut seed = Seed::new(id, origin);
+        seed.rules = rules;
+        self.seeds.push(seed);
         true
     }
 }
@@ -1284,15 +1336,7 @@ pub(crate) fn plan(
         anyhow::ensure!(base.is_none(), "--base needs a Git repository");
         let runners = runners
             .into_iter()
-            .map(|runner| {
-                full_plan(
-                    &runner,
-                    vec![Reason {
-                        code: "no-git",
-                        message: "not a Git checkout".into(),
-                    }],
-                )
-            })
+            .map(|runner| full_plan(&runner, vec![Reason::new("no-git", "not a Git checkout")]))
             .collect();
         return Ok(Plan {
             version: 1,
@@ -1360,38 +1404,27 @@ pub(crate) fn plan(
             continue;
         }
         if inert(&file) {
-            analysis.ignored.push(Note {
-                subject: file,
-                detail: "no test impact (documentation or repository metadata)".into(),
-            });
+            analysis.ignored.push(Note::new(
+                file,
+                "no test impact (documentation or repository metadata)",
+            ));
         } else {
-            analysis.unlinked.entry(file.clone()).or_insert(Reason {
-                code: "data-unlinked",
-                message: format!(
-                    "{file} is not mentioned by indexed source, and no runner here runs its language"
-                ),
+            analysis.unlinked.entry(file.clone()).or_insert_with(|| {
+                Reason::new(
+                    "data-unlinked",
+                    format!(
+                        "{file} is not mentioned by indexed source, and no runner here runs its language"
+                    ),
+                )
             });
         }
     }
     let changes_notes: Vec<Note> = analysis
         .files
         .iter()
-        .map(|(file, status)| Note {
-            subject: file.clone(),
-            detail: status.clone(),
-        })
+        .map(|(file, status)| Note::new(file.clone(), status.clone()))
         .collect();
-    let globs = |patterns: &[String]| -> Option<ignore::gitignore::Gitignore> {
-        if patterns.is_empty() {
-            return None;
-        }
-        let mut builder = ignore::gitignore::GitignoreBuilder::new(&workspace.root);
-        for pattern in patterns {
-            let _ = builder.add_line(None, pattern);
-        }
-        builder.build().ok()
-    };
-    let full_on = globs(&settings.full_suite_on);
+    let full_on = build_globs(&workspace.root, &settings.full_suite_on);
     let mut plans = Vec::new();
     for runner in &runners {
         let mut runner_plan = plan_runner(workspace, index, runner, &analysis, no_fallback);
@@ -1401,10 +1434,8 @@ pub(crate) fn plan(
                     && runner_plan.mode != Mode::Full
                     && globs.matched_path_or_any_parents(file, false).is_ignore()
                 {
-                    let reason = Reason {
-                        code: "configured",
-                        message: format!("{file} matches test.full_suite_on"),
-                    };
+                    let reason =
+                        Reason::new("configured", format!("{file} matches test.full_suite_on"));
                     runner_plan = escalate(runner, runner_plan, vec![reason], no_fallback);
                 }
             }
@@ -1434,35 +1465,11 @@ fn analyze(
     let mut texts = Texts::new(workspace);
     let (changed_ids, section) = crate::impact::changed_in(workspace, index, changes);
     let mut analysis = Analysis {
-        seeds: Vec::new(),
-        seed_ids: HashMap::new(),
-        files: Vec::new(),
-        seed_notes: Vec::new(),
-        compile_files: BTreeSet::new(),
-        unlinked: BTreeMap::new(),
-        file_level: BTreeMap::new(),
-        ignored: Vec::new(),
-        mentioned_tests: BTreeMap::new(),
-        mentioned_files: BTreeMap::new(),
-        macros: Vec::new(),
-        deleted: BTreeSet::new(),
-        docs: DocHits::default(),
         run_ignored,
-        unmentioned_code: BTreeSet::new(),
-        js_graph: None,
-        dart_graph: None,
-        ruby_graph: None,
+        ..Analysis::default()
     };
     let doc_includes = doc_includes(index, &mut texts);
-    let ignore_globs = if settings.ignore.is_empty() {
-        None
-    } else {
-        let mut builder = ignore::gitignore::GitignoreBuilder::new(&workspace.root);
-        for pattern in &settings.ignore {
-            let _ = builder.add_line(None, pattern);
-        }
-        builder.build().ok()
-    };
+    let ignore_globs = build_globs(&workspace.root, &settings.ignore);
     // Where each seed came from, as `affected --changes` reports it.
     let mut origins = BTreeMap::<usize, String>::new();
     let mut unknown = Vec::<(String, usize, usize)>::new();
@@ -1505,21 +1512,15 @@ fn analyze(
             _ => {}
         }
     }
-    let add_seed = Analysis::add_seed;
     for &id in &changed_ids {
         let origin = origins
             .get(&id)
             .cloned()
             .unwrap_or_else(|| format!("changed {}", definitions[id].location));
-        let derived = origin.starts_with("references removed");
-        if add_seed(&mut analysis, id, origin)
-            && derived
-            && let Some(seed) = analysis.seeds.last_mut()
-        {
-            // Code that names a removed item: its tests run, and its target is
-            // built, but a name match alone is no reason to fall back.
-            seed.rules = false;
-        }
+        // Code that names a removed item: its tests run, and its target is
+        // built, but a name match alone is no reason to fall back.
+        let rules = !origin.starts_with("references removed");
+        analysis.add_seed(id, origin, rules);
     }
 
     // File-level facts: status, removed definitions, unenclosed changes.
@@ -1568,10 +1569,10 @@ fn analyze(
         if !opaque.is_empty() && !exempt {
             analysis.file_level.insert(
                 (*file).to_owned(),
-                Reason {
-                    code: "no-line-diff",
-                    message: format!("{file} changed without a line diff ({})", opaque.join(", ")),
-                },
+                Reason::new(
+                    "no-line-diff",
+                    format!("{file} changed without a line diff ({})", opaque.join(", ")),
+                ),
             );
         }
         if !exists {
@@ -1600,10 +1601,10 @@ fn analyze(
                     .filter(|name| !current.contains(name))
                     .collect();
                 for removed_name in removed {
-                    analysis.seed_notes.push(Note {
-                        subject: removed_name.to_owned(),
-                        detail: format!("removed from {file}"),
-                    });
+                    analysis.seed_notes.push(Note::new(
+                        removed_name.to_owned(),
+                        format!("removed from {file}"),
+                    ));
                     if file.ends_with(".rs") {
                         doc_words
                             .entry(removed_name.to_owned())
@@ -1616,29 +1617,26 @@ fn analyze(
                     match find(index, &mut texts, removed_name, true) {
                         Some(lines) => {
                             for (path, line) in lines {
-                                if let Some(id) = enclosing(index, &path, line)
-                                    && add_seed(
-                                        &mut analysis,
+                                if let Some(id) = enclosing(index, &path, line) {
+                                    analysis.add_seed(
                                         id,
                                         format!(
                                             "references removed {removed_name} at {path}:{line}"
                                         ),
-                                    )
-                                    && let Some(seed) = analysis.seeds.last_mut()
-                                {
-                                    seed.rules = false;
+                                        false,
+                                    );
                                 }
                             }
                         }
                         None => {
                             analysis.unlinked.insert(
                                 (*file).to_owned(),
-                                Reason {
-                                    code: "walk-capped",
-                                    message: format!(
+                                Reason::new(
+                                    "walk-capped",
+                                    format!(
                                         "{removed_name}, removed from {file}, is named too often to follow"
                                     ),
-                                },
+                                ),
                             );
                         }
                     }
@@ -1689,12 +1687,12 @@ fn analyze(
                 if has_word(line, &word)
                     && let Some(id) = enclosing(index, file, offset + 1)
                 {
-                    add_seed(
-                        &mut analysis,
+                    analysis.add_seed(
                         id,
                         format!(
                             "uses {word}, which a change outside any definition of {file} names"
                         ),
+                        true,
                     );
                 }
             }
@@ -1773,11 +1771,11 @@ fn analyze(
                 // Named too often to follow. Code is traced through its symbols;
                 // data with this many mentions cannot be pinned to a few tests.
                 if language(index, file).is_none() {
-                    analysis.unlinked.entry(file.clone()).or_insert(Reason {
-                        code: "data-unlinked",
-                        message: format!(
-                            "{file} is named too often in indexed source to pin to tests"
-                        ),
+                    analysis.unlinked.entry(file.clone()).or_insert_with(|| {
+                        Reason::new(
+                            "data-unlinked",
+                            format!("{file} is named too often in indexed source to pin to tests"),
+                        )
                     });
                 }
                 continue;
@@ -1792,8 +1790,7 @@ fn analyze(
         // `include_str!("../README.md")`, whatever the base name.
         if base_name.len() >= 3 {
             for (path, line) in find(index, &mut texts, base_name, false).unwrap_or_default() {
-                let Some(text) = texts.get(&path).and_then(|text| text.lines().nth(line - 1))
-                else {
+                let Some(text) = texts.line(&path, line) else {
                     continue;
                 };
                 for literal in literals(text) {
@@ -1843,17 +1840,14 @@ fn analyze(
             if let Some(id) = around
                 && !matches!(definitions[id].kind.as_str(), "file" | "module")
             {
-                let added = add_seed(
-                    &mut analysis,
+                // A mention is data flow, not a code change: no per-symbol rules.
+                analysis.add_seed(
                     id,
                     format!("mentions changed {file} as {candidate} at {path}:{line}"),
+                    false,
                 );
-                // A mention is data flow, not a code change: no per-symbol rules.
-                if added && let Some(&pos) = analysis.seed_ids.get(&id) {
-                    analysis.seeds[pos].rules = false;
-                }
                 mentioned = true;
-            } else if is_test_file(&path) || is_deno_test_file(&path) {
+            } else if is_any_test_file(&path) {
                 analysis
                     .mentioned_files
                     .entry(path.clone())
@@ -1863,35 +1857,30 @@ fn analyze(
                 // Code is traced through its own symbols; a path such as
                 // `#[path = "..."]` or `include!` adds nothing to follow.
                 mentioned = true;
-            } else if !texts
-                .get(&path)
-                .and_then(|text| text.lines().nth(line - 1))
-                .is_none_or(comment_only)
-            {
+            } else if !texts.line(&path, line).is_none_or(comment_only) {
                 // Code at the top level of a non-test file uses the data. Its
                 // importers depend on it; Rust has no such link, so its target
                 // builds and the plan cannot vouch for a subset.
                 mentioned = true;
                 match around {
                     Some(module) if !path.ends_with(".rs") => {
-                        if add_seed(
-                            &mut analysis,
+                        analysis.add_seed(
                             module,
                             format!("mentions changed {file} as {candidate} at {path}:{line}"),
-                        ) && let Some(seed) = analysis.seeds.last_mut()
-                        {
-                            seed.rules = false;
-                        }
+                            false,
+                        );
                     }
                     _ => {
                         if path.ends_with(".rs") {
                             analysis.compile_files.insert(path.clone());
                         }
-                        analysis.unlinked.entry(file.clone()).or_insert(Reason {
-                            code: "data-unlinked",
-                            message: format!(
-                                "{file} is used at the top level of {path}:{line}, which no test definition links to"
-                            ),
+                        analysis.unlinked.entry(file.clone()).or_insert_with(|| {
+                            Reason::new(
+                                "data-unlinked",
+                                format!(
+                                    "{file} is used at the top level of {path}:{line}, which no test definition links to"
+                                ),
+                            )
                         });
                     }
                 }
@@ -1905,20 +1894,21 @@ fn analyze(
             .as_ref()
             .is_some_and(|globs| globs.matched_path_or_any_parents(file, false).is_ignore());
         if ignored {
-            analysis.ignored.push(Note {
-                subject: file.clone(),
-                detail: "no test impact (test.ignore)".into(),
-            });
+            analysis
+                .ignored
+                .push(Note::new(file.clone(), "no test impact (test.ignore)"));
         } else if !code && inert(file) {
-            analysis.ignored.push(Note {
-                subject: file.clone(),
-                detail: "no test impact (documentation or repository metadata)".into(),
-            });
+            analysis.ignored.push(Note::new(
+                file.clone(),
+                "no test impact (documentation or repository metadata)",
+            ));
         } else if !code {
             // Data nothing names, such as a binary fixture: it cannot be traced.
-            analysis.unlinked.entry(file.clone()).or_insert(Reason {
-                code: "data-unlinked",
-                message: format!("{file} is not mentioned by indexed source"),
+            analysis.unlinked.entry(file.clone()).or_insert_with(|| {
+                Reason::new(
+                    "data-unlinked",
+                    format!("{file} is not mentioned by indexed source"),
+                )
             });
         } else {
             // Code nothing names: data too, unless a runner runs its language.
@@ -1930,17 +1920,7 @@ fn analyze(
     let mut name_cache = BTreeMap::<String, Option<Vec<(String, usize)>>>::new();
     for position in 0..analysis.seeds.len() {
         let id = analysis.seeds[position].id;
-        let mut seed = Seed {
-            id,
-            origin: String::new(),
-            tests: BTreeMap::new(),
-            files: BTreeMap::new(),
-            dependents: BTreeMap::new(),
-            capped: None,
-            new: false,
-            unused: false,
-            rules: true,
-        };
+        let mut seed = Seed::new(id, String::new());
         if definitions[id].test {
             seed.tests.insert(
                 id,
@@ -1958,7 +1938,7 @@ fn analyze(
         starts.extend(component(index, &definitions[id].location.file).filter(|&file| file != id));
         let mut started_nodes: HashSet<usize> = starts.iter().copied().collect();
         let reached = walk(index, &starts, DEPTH);
-        if reached.full || !reached.fanned.is_empty() || reached.beyond > 0 {
+        if walk_capped(&reached) {
             seed.capped = Some(name(&definitions[id]).to_owned());
         }
         collect(index, &reached, &BTreeMap::new(), false, &mut seed);
@@ -1981,7 +1961,7 @@ fn analyze(
                 }
                 let from: Vec<usize> = notes.keys().copied().collect();
                 let reached = walk(index, &from, DEPTH);
-                if reached.full || !reached.fanned.is_empty() || reached.beyond > 0 {
+                if walk_capped(&reached) {
                     seed.capped = Some(name(&definitions[from[0]]).to_owned());
                 }
                 collect(index, &reached, &notes, possible, &mut seed);
@@ -2052,10 +2032,7 @@ fn analyze(
                         let scope = around.is_none_or(|enclosing| {
                             matches!(definitions[enclosing].kind.as_str(), "file" | "module")
                         });
-                        if family == Some("JavaScript")
-                            && (is_test_file(&path) || is_deno_test_file(&path))
-                            && scope
-                        {
+                        if family == Some("JavaScript") && is_any_test_file(&path) && scope {
                             // JavaScript tests are calls, not definitions: the file is the unit.
                             seed.files.entry(path.clone()).or_insert(Hit {
                                 hops: 1,
@@ -2068,12 +2045,10 @@ fn analyze(
                             && !definitions[user].test
                             && definitions[user].kind != "import"
                             && !seed.dependents.contains_key(&user)
-                            && texts.get(&path).is_some_and(|text| {
-                                text.lines().nth(line - 1).is_some_and(|text| {
-                                    !comment_only(text)
-                                        && (family == Some("Ruby")
-                                            || used_as(text, word, &definition.kind))
-                                })
+                            && texts.line(&path, line).is_some_and(|text| {
+                                !comment_only(text)
+                                    && (family == Some("Ruby")
+                                        || used_as(text, word, &definition.kind))
                             })
                         {
                             // Code that uses the symbol without an indexed link,
@@ -2105,7 +2080,7 @@ fn analyze(
             }
             let starts: Vec<usize> = further.keys().copied().collect();
             let reached = walk(index, &starts, DEPTH);
-            if reached.full || !reached.fanned.is_empty() || reached.beyond > 0 {
+            if walk_capped(&reached) {
                 seed.capped = Some(name(&definitions[starts[0]]).to_owned());
             }
             let known: HashSet<usize> = seed.dependents.keys().copied().collect();
@@ -2133,97 +2108,61 @@ fn analyze(
         target.capped = seed.capped;
     }
 
+    let changed_matching = |files: &[(String, String)], pred: fn(&str) -> bool| -> Vec<String> {
+        files
+            .iter()
+            .filter(|(f, _)| pred(f))
+            .map(|(f, _)| f.clone())
+            .collect()
+    };
+
     // JS/TS barrel re-exports & static dynamic imports / require() / vi.mock()
     // augmentation: propagate from changed & reached JS/TS files to whole test files.
-    if analysis.files.iter().any(|(file, _)| javascript(file)) {
+    let changed_js = changed_matching(&analysis.files, is_js_file);
+    if !changed_js.is_empty() {
         let js_graph = JsGraph::build(workspace, index);
         for seed in &mut analysis.seeds {
-            let mut js_starts = Vec::new();
-            let mut js_seen = HashSet::<&str>::new();
-            let seed_file = &definitions[seed.id].location.file;
-            if javascript(seed_file) && js_seen.insert(seed_file.as_str()) {
-                js_starts.push(seed_file.clone());
-            }
-            for &dep in seed.dependents.keys() {
-                let dep_file = &definitions[dep].location.file;
-                if javascript(dep_file) && js_seen.insert(dep_file.as_str()) {
-                    js_starts.push(dep_file.clone());
-                }
-            }
-            if js_starts.is_empty() {
-                continue;
-            }
-            let reach = js_graph.reach_from(index, &js_starts);
-            for (test_file, (_line, why, _widened)) in reach.test_files {
-                seed.files.entry(test_file).or_insert(Hit {
-                    hops: 1,
-                    possible: false,
-                    why,
-                });
+            let js_starts = seed_matching_files(definitions, seed, is_js_file);
+            if !js_starts.is_empty() {
+                record_direct_hits(
+                    &mut seed.files,
+                    js_graph
+                        .reach_from(index, &js_starts)
+                        .test_files
+                        .into_iter()
+                        .map(|(f, (_, why, _))| (f, why)),
+                );
             }
         }
         // Also propagate directly from changed JS/TS files that had no symbol seed
         // (such as barrel files holding only `export * from '...'` statements).
-        let changed_js: Vec<String> = analysis
-            .files
-            .iter()
-            .map(|(f, _)| f.clone())
-            .filter(|f| javascript(f))
-            .collect();
-        let reach = js_graph.reach_from(index, &changed_js);
-        for (test_file, (_line, why, _widened)) in reach.test_files {
-            analysis.mentioned_files.entry(test_file).or_insert(Hit {
-                hops: 1,
-                possible: false,
-                why,
-            });
-        }
+        record_direct_hits(
+            &mut analysis.mentioned_files,
+            js_graph
+                .reach_from(index, &changed_js)
+                .test_files
+                .into_iter()
+                .map(|(f, (_, why, _))| (f, why)),
+        );
         analysis.js_graph = Some(js_graph);
     }
 
     // Dart / Flutter `import`, `export`, and `part` augmentation.
-    if analysis
-        .files
-        .iter()
-        .any(|(file, _)| file.ends_with(".dart"))
-    {
+    let changed_dart = changed_matching(&analysis.files, |f| f.ends_with(".dart"));
+    if !changed_dart.is_empty() {
         let dart_graph = DartGraph::build(workspace, index);
         for seed in &mut analysis.seeds {
             let seed_def = &definitions[seed.id];
             if !seed_def.location.file.ends_with(".dart") || seed_def.test {
                 continue;
             }
-            let mut dart_starts = vec![seed_def.location.file.clone()];
-            let mut dart_seen = HashSet::from([seed_def.location.file.as_str()]);
-            for &dep in seed.dependents.keys() {
-                let dep_file = &definitions[dep].location.file;
-                if dep_file.ends_with(".dart") && dart_seen.insert(dep_file.as_str()) {
-                    dart_starts.push(dep_file.clone());
-                }
-            }
-            let reach = dart_graph.reach_from(&dart_starts);
-            for (test_file, (_line, why)) in reach.test_files {
-                seed.files.entry(test_file).or_insert(Hit {
-                    hops: 1,
-                    possible: false,
-                    why,
-                });
-            }
+            let dart_starts = seed_matching_files(definitions, seed, |f| f.ends_with(".dart"));
+            record_module_hits(&mut seed.files, dart_graph.reach_from(&dart_starts));
         }
-        let changed_dart: Vec<String> = analysis
-            .files
-            .iter()
-            .map(|(f, _)| f.clone())
-            .filter(|f| f.ends_with(".dart"))
-            .collect();
-        let reach = dart_graph.reach_from(&changed_dart);
-        for (test_file, (_line, why)) in reach.test_files {
-            analysis.mentioned_files.entry(test_file).or_insert(Hit {
-                hops: 1,
-                possible: false,
-                why,
-            });
-        }
+        record_module_hits(
+            &mut analysis.mentioned_files,
+            dart_graph.reach_from(&changed_dart),
+        );
         analysis.dart_graph = Some(dart_graph);
     }
 
@@ -2235,26 +2174,16 @@ fn analyze(
             if !seed_def.location.file.ends_with(".rb") || seed_def.test {
                 continue;
             }
-            let mut rb_starts = vec![seed_def.location.file.clone()];
-            let mut rb_seen = HashSet::from([seed_def.location.file.as_str()]);
-            let mut rb_ids = vec![seed.id];
-            for &dep in seed.dependents.keys() {
-                let dep_file = &definitions[dep].location.file;
-                if dep_file.ends_with(".rb") {
-                    rb_ids.push(dep);
-                    if rb_seen.insert(dep_file.as_str()) {
-                        rb_starts.push(dep_file.clone());
-                    }
-                }
-            }
-            let reach = ruby_graph.reach_from(&rb_starts);
-            for (spec_file, (_line, why)) in reach.test_files {
-                seed.files.entry(spec_file).or_insert(Hit {
-                    hops: 1,
-                    possible: false,
-                    why,
-                });
-            }
+            let rb_starts = seed_matching_files(definitions, seed, |f| f.ends_with(".rb"));
+            let rb_ids: Vec<usize> = std::iter::once(seed.id)
+                .chain(
+                    seed.dependents
+                        .keys()
+                        .copied()
+                        .filter(|&dep| definitions[dep].location.file.ends_with(".rb")),
+                )
+                .collect();
+            record_module_hits(&mut seed.files, ruby_graph.reach_from(&rb_starts));
             for (test_id, hops, inferred) in rspec_subject_tests(index, &rb_ids) {
                 seed.tests.entry(test_id).or_insert(Hit {
                     hops,
@@ -2315,7 +2244,7 @@ fn analyze(
             } else if let Some(text) = texts.line(&path, line) {
                 // Examples call a re-export by its own name, as `cost` for
                 // `pub use inner::price as cost;`.
-                for alias in aliases(&text, &word) {
+                for alias in aliases(text, &word) {
                     if searched.insert(alias.clone()) {
                         doc_words.insert(alias, files.clone());
                     }
@@ -2371,21 +2300,16 @@ fn analyze(
     }
     for seed in &analysis.seeds {
         let definition = &definitions[seed.id];
-        analysis.seed_notes.push(Note {
-            subject: crate::map::label(definition),
-            detail: if seed.new {
+        analysis.seed_notes.push(Note::new(
+            crate::map::label(definition),
+            if seed.new {
                 format!("{} (new)", seed.origin)
             } else {
                 seed.origin.clone()
             },
-        });
+        ));
     }
-    analysis
-        .seed_notes
-        .sort_by(|a, b| (&a.subject, &a.detail).cmp(&(&b.subject, &b.detail)));
-    analysis
-        .seed_notes
-        .dedup_by(|a, b| a.subject == b.subject && a.detail == b.detail);
+    sort_dedup_notes(&mut analysis.seed_notes);
     Ok(analysis)
 }
 
@@ -2410,7 +2334,7 @@ fn macro_spans(lines: &[String]) -> Vec<(String, usize, usize)> {
         let macro_name: String = rest
             .trim_start()
             .chars()
-            .take_while(|&c| identifier(c))
+            .take_while(|&c| is_ident(c))
             .collect();
         let mut depth = 0i32;
         let mut opened = false;
@@ -2488,53 +2412,39 @@ fn collect(
             let possible = reach.possible || through_type;
             match reach.dependent {
                 Dependent::Symbol(id) if definitions[id].test => {
-                    let hit = Hit {
-                        hops,
-                        possible,
-                        why: chain(reach.dependent),
-                    };
-                    let entry = seed.tests.entry(id).or_insert(Hit {
-                        hops,
-                        possible,
-                        why: String::new(),
-                    });
-                    if entry.why.is_empty()
-                        || (hit.possible, hit.hops) < (entry.possible, entry.hops)
-                    {
-                        *entry = hit;
-                    }
+                    insert_better_hit(
+                        &mut seed.tests,
+                        id,
+                        Hit {
+                            hops,
+                            possible,
+                            why: chain(reach.dependent),
+                        },
+                    );
                 }
                 // A test file's own node: code at its top level, such as
                 // JavaScript `test(...)` calls, reaches the change.
                 Dependent::Symbol(id)
                     if matches!(definitions[id].kind.as_str(), "file" | "module")
-                        && (is_test_file(&definitions[id].location.file)
-                            || is_deno_test_file(&definitions[id].location.file)) =>
+                        && is_any_test_file(&definitions[id].location.file) =>
                 {
-                    let file = definitions[id].location.file.clone();
-                    let hit = Hit {
-                        hops,
-                        possible,
-                        why: chain(reach.dependent),
-                    };
-                    let entry = seed.files.entry(file).or_insert(Hit {
-                        hops,
-                        possible,
-                        why: String::new(),
-                    });
-                    if entry.why.is_empty()
-                        || (hit.possible, hit.hops) < (entry.possible, entry.hops)
-                    {
-                        *entry = hit;
-                    }
+                    insert_better_hit(
+                        &mut seed.files,
+                        definitions[id].location.file.clone(),
+                        Hit {
+                            hops,
+                            possible,
+                            why: chain(reach.dependent),
+                        },
+                    );
                 }
                 Dependent::Symbol(id) => {
                     let distance = seed.dependents.entry(id).or_insert(hops);
                     *distance = (*distance).min(hops);
                 }
                 Dependent::Scope(file) => {
-                    if is_test_file(file) || is_deno_test_file(file) {
-                        seed.files.entry(file.to_owned()).or_insert(Hit {
+                    if is_any_test_file(file) {
+                        seed.files.entry(file.to_owned()).or_insert_with(|| Hit {
                             hops,
                             possible,
                             why: chain(reach.dependent),
@@ -2548,11 +2458,10 @@ fn collect(
 
 /// The plan that runs a runner's base command unchanged.
 fn full_plan(runner: &Runner, reasons: Vec<Reason>) -> RunnerPlan {
-    let cwd = step_cwd(runner);
     RunnerPlan {
         runner: runner.kind,
         root: runner.root.clone(),
-        cwd,
+        cwd: step_cwd(runner),
         base: runner.base.clone(),
         mode: Mode::Full,
         reasons,
@@ -2560,14 +2469,7 @@ fn full_plan(runner: &Runner, reasons: Vec<Reason>) -> RunnerPlan {
         indexed: 0,
         selected: 0,
         targets: None,
-        steps: vec![Step {
-            kind: StepKind::Full,
-            argv: runner.base.clone(),
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        }],
+        steps: vec![Step::new(StepKind::Full, runner.base.clone())],
         tests: Vec::new(),
         skipped: Vec::new(),
     }
@@ -2612,25 +2514,16 @@ fn in_scope(runner: &Runner, file: &str) -> bool {
         return false;
     }
     match runner.kind {
+        Kind::Command => true,
         Kind::Cargo | Kind::Nextest => {
-            file.ends_with(".rs")
+            in_scope_language(runner, file)
                 && runner.cargo.as_ref().is_some_and(|cargo| {
                     cargo
                         .owner(file)
                         .is_some_and(|package| cargo.scope.contains(&package.name))
                 })
         }
-        Kind::Pytest => file.ends_with(".py"),
-        Kind::Jest
-        | Kind::Vitest
-        | Kind::Bun
-        | Kind::NodeTest
-        | Kind::Playwright
-        | Kind::DenoTest => javascript(file),
-        Kind::DartTest => file.ends_with(".dart"),
-        Kind::Rspec => file.ends_with(".rb"),
-        Kind::Go => file.ends_with(".go"),
-        Kind::Command => true,
+        _ => in_scope_language(runner, file),
     }
 }
 
@@ -2661,10 +2554,10 @@ fn plan_runner(
     if let Some(flag) = &runner.selects {
         let mut plan = full_plan(
             runner,
-            vec![Reason {
-                code: "command-selects",
-                message: format!("the command already selects tests ({flag})"),
-            }],
+            vec![Reason::new(
+                "command-selects",
+                format!("the command already selects tests ({flag})"),
+            )],
         );
         plan.mode = Mode::Command;
         return plan;
@@ -2672,20 +2565,14 @@ fn plan_runner(
     if let Some(label) = &runner.unknown {
         return full_plan(
             runner,
-            vec![Reason {
-                code: "unknown-runner",
-                message: format!("{label} cannot be narrowed"),
-            }],
+            vec![Reason::new(
+                "unknown-runner",
+                format!("{label} cannot be narrowed"),
+            )],
         );
     }
     if let Some(error) = &runner.error {
-        return full_plan(
-            runner,
-            vec![Reason {
-                code: "runner-facts",
-                message: error.clone(),
-            }],
-        );
+        return full_plan(runner, vec![Reason::new("runner-facts", error.clone())]);
     }
     if analysis.files.is_empty() {
         let mut plan = full_plan(runner, Vec::new());
@@ -2697,11 +2584,20 @@ fn plan_runner(
     let mut reasons: Vec<Reason> = analysis.file_level.values().cloned().collect();
     let mut package_scope = BTreeMap::<String, Reason>::new();
     let mut triggered_files = BTreeSet::<&str>::new();
+    let mark_dependents = |package_scope: &mut BTreeMap<String, Reason>,
+                           cargo: &Cargo,
+                           package: &str,
+                           reason: Reason| {
+        for dependent in cargo.dependents(&BTreeSet::from([package.to_owned()])) {
+            package_scope
+                .entry(dependent)
+                .or_insert_with(|| reason.clone());
+        }
+    };
     // File-level triggers for files under this runner.
     for (file, _) in &analysis.files {
         let deleted = analysis.deleted.contains(file);
-        let mine = runner.contains(file) || !file.contains('/');
-        if !mine {
+        if !(runner.contains(file) || !file.contains('/')) {
             continue;
         }
         if let Some(reason) = file_trigger(workspace, index, runner, file) {
@@ -2709,20 +2605,24 @@ fn plan_runner(
             reasons.push(reason);
             continue;
         }
-        let name = file.rsplit('/').next().unwrap_or(file);
+        let name = file_name(file);
         if runner.kind.is_cargo()
             && let Some(cargo) = &runner.cargo
             && let Some(package) = cargo.owner(file)
             && cargo.scope.contains(&package.name)
         {
             if name == "Cargo.toml" && file == &package.manifest {
-                package_scope.entry(package.name.clone()).or_insert(Reason {
-                    code: "package-config",
-                    message: format!(
-                        "{file} changed: {} and its dependents run in full",
-                        package.name
-                    ),
-                });
+                package_scope
+                    .entry(package.name.clone())
+                    .or_insert_with(|| {
+                        Reason::new(
+                            "package-config",
+                            format!(
+                                "{file} changed: {} and its dependents run in full",
+                                package.name
+                            ),
+                        )
+                    });
                 continue;
             }
             if package
@@ -2730,13 +2630,17 @@ fn plan_runner(
                 .iter()
                 .any(|target| target.kind == "custom-build" && &target.src == file)
             {
-                package_scope.entry(package.name.clone()).or_insert(Reason {
-                    code: "package-config",
-                    message: format!(
-                        "{file} changed: build scripts can change {} and its dependents",
-                        package.name
-                    ),
-                });
+                package_scope
+                    .entry(package.name.clone())
+                    .or_insert_with(|| {
+                        Reason::new(
+                            "package-config",
+                            format!(
+                                "{file} changed: build scripts can change {} and its dependents",
+                                package.name
+                            ),
+                        )
+                    });
                 continue;
             }
             if package
@@ -2745,12 +2649,15 @@ fn plan_runner(
                 .any(|target| target.kind == "proc-macro")
                 && file.ends_with(".rs")
             {
-                for dependent in cargo.dependents(&BTreeSet::from([package.name.clone()])) {
-                    package_scope.entry(dependent).or_insert(Reason {
-                        code: "proc-macro",
-                        message: format!("{} is a proc-macro crate", package.name),
-                    });
-                }
+                mark_dependents(
+                    &mut package_scope,
+                    cargo,
+                    &package.name,
+                    Reason::new(
+                        "proc-macro",
+                        format!("{} is a proc-macro crate", package.name),
+                    ),
+                );
                 continue;
             }
         }
@@ -2763,13 +2670,13 @@ fn plan_runner(
             && in_scope_language(runner, file)
         {
             if let Some(error) = index.errors.get(file.as_str()) {
-                reasons.push(Reason {
-                    code: "parse-error",
-                    message: format!(
+                reasons.push(Reason::new(
+                    "parse-error",
+                    format!(
                         "{file} has a parse error: {}",
                         crate::summary::short(error, 120)
                     ),
-                });
+                ));
                 continue;
             }
             if !deleted && !index.files.contains_key(file.as_str()) {
@@ -2779,10 +2686,10 @@ fn plan_runner(
                     .get(file.as_str())
                     .cloned()
                     .unwrap_or_else(|| "skipped by the index".into());
-                reasons.push(Reason {
-                    code: "unindexed",
-                    message: format!("{file} is not indexed ({why})"),
-                });
+                reasons.push(Reason::new(
+                    "unindexed",
+                    format!("{file} is not indexed ({why})"),
+                ));
                 continue;
             }
             if deleted {
@@ -2792,20 +2699,23 @@ fn plan_runner(
                     && let Some(package) = cargo.owner(file)
                     && cargo.scope.contains(&package.name)
                 {
-                    for dependent in cargo.dependents(&BTreeSet::from([package.name.clone()])) {
-                        package_scope.entry(dependent).or_insert(Reason {
-                            code: "deleted-file",
-                            message: format!(
+                    mark_dependents(
+                        &mut package_scope,
+                        cargo,
+                        &package.name,
+                        Reason::new(
+                            "deleted-file",
+                            format!(
                                 "{file} was deleted: {} and its dependents run in full",
                                 package.name
                             ),
-                        });
-                    }
+                        ),
+                    );
                 } else if !runner.kind.is_cargo() {
-                    reasons.push(Reason {
-                        code: "deleted-module",
-                        message: format!("{file} was deleted; its importers cannot be traced"),
-                    });
+                    reasons.push(Reason::new(
+                        "deleted-module",
+                        format!("{file} was deleted; its importers cannot be traced"),
+                    ));
                 }
                 continue;
             }
@@ -2822,40 +2732,28 @@ fn plan_runner(
             && let Some(package) = cargo.owner(file)
             && cargo.scope.contains(&package.name)
         {
-            let reason = Reason {
-                code: "macro",
-                message: format!(
+            let reason = Reason::new(
+                "macro",
+                format!(
                     "{file}:{line} is inside macro_rules! {macro_name}; expansions are not indexed"
                 ),
-            };
+            );
             // A macro in an integration test file reaches only that test target.
-            let tests_dir = if package.dir.is_empty() {
-                "tests".to_owned()
-            } else {
-                format!("{}/tests", package.dir)
-            };
-            if under(file, &tests_dir) {
-                let local = package.targets.iter().find(|target| {
+            let tests_dir = join_rel(&package.dir, "tests");
+            if under(file, &tests_dir)
+                && let Some(target) = package.targets.iter().find(|target| {
                     target.kind == "test"
                         && (target.src == *file
                             || target
                                 .src
                                 .strip_suffix("/main.rs")
                                 .is_some_and(|dir| under(file, dir)))
-                });
-                if let Some(target) = local {
-                    whole_targets.insert((package.name.clone(), target.id()), reason);
-                    continue;
-                }
+                })
+            {
+                whole_targets.insert((package.name.clone(), target.id()), reason);
+                continue;
             }
-            for dependent in cargo.dependents(&BTreeSet::from([package.name.clone()])) {
-                package_scope.entry(dependent).or_insert(Reason {
-                    code: "macro",
-                    message: format!(
-                        "{file}:{line} is inside macro_rules! {macro_name}; expansions are not indexed"
-                    ),
-                });
-            }
+            mark_dependents(&mut package_scope, cargo, &package.name, reason);
         }
     }
 
@@ -2909,18 +2807,7 @@ fn plan_runner(
         && let Some(js_graph) = &analysis.js_graph
     {
         for (idx, seed) in analysis.seeds.iter().enumerate() {
-            let mut starts = Vec::new();
-            let mut seen = HashSet::<&str>::new();
-            let seed_file = &definitions[seed.id].location.file;
-            if javascript(seed_file) && seen.insert(seed_file.as_str()) {
-                starts.push(seed_file.clone());
-            }
-            for &dep in seed.dependents.keys() {
-                let dep_file = &definitions[dep].location.file;
-                if javascript(dep_file) && seen.insert(dep_file.as_str()) {
-                    starts.push(dep_file.clone());
-                }
-            }
+            let starts = seed_matching_files(definitions, seed, is_js_file);
             if starts.is_empty() {
                 continue;
             }
@@ -2928,33 +2815,28 @@ fn plan_runner(
             if !reached.is_empty() {
                 let map = deno_seed_files.entry(idx).or_default();
                 for (test_file, (_line, why)) in reached {
-                    map.entry(test_file.clone()).or_insert_with(|| Hit {
-                        hops: 1,
-                        possible: false,
-                        why: why.clone(),
-                    });
-                    deno_extra_files.entry(test_file).or_insert(Hit {
-                        hops: 1,
-                        possible: false,
-                        why,
-                    });
+                    map.entry(test_file.clone())
+                        .or_insert_with(|| Hit::direct(why.clone()));
+                    deno_extra_files
+                        .entry(test_file)
+                        .or_insert_with(|| Hit::direct(why));
                 }
             }
         }
         let changed_js: Vec<String> = analysis
             .files
             .iter()
+            .filter(|(f, _)| is_js_file(f) && runner.contains(f) && !analysis.deleted.contains(f))
             .map(|(f, _)| f.clone())
-            .filter(|f| javascript(f) && runner.contains(f) && !analysis.deleted.contains(f))
             .collect();
         if !changed_js.is_empty() {
-            for (test_file, (_line, why)) in js_graph.reach_deno_tests(index, &changed_js) {
-                deno_extra_files.entry(test_file).or_insert(Hit {
-                    hops: 1,
-                    possible: false,
-                    why,
-                });
-            }
+            record_direct_hits(
+                &mut deno_extra_files,
+                js_graph
+                    .reach_deno_tests(index, &changed_js)
+                    .into_iter()
+                    .map(|(f, (_, why))| (f, why)),
+            );
         }
     }
 
@@ -3008,12 +2890,12 @@ fn plan_runner(
             continue;
         }
         if let Some(capped) = &seed.capped {
-            reasons.push(Reason {
-                code: "walk-capped",
-                message: format!(
+            reasons.push(Reason::new(
+                "walk-capped",
+                format!(
                     "the impact walk from {capped} stopped at its cap; the subset could be incomplete"
                 ),
-            });
+            ));
             continue;
         }
         let label = format!("{} ({})", name(definition), definition.location);
@@ -3021,12 +2903,10 @@ fn plan_runner(
             continue;
         }
         if !tests.is_empty() {
-            reasons.push(Reason {
-                code: "inferred-only",
-                message: format!(
-                    "{label} reaches tests only through inferred links or name matches"
-                ),
-            });
+            reasons.push(Reason::new(
+                "inferred-only",
+                format!("{label} reaches tests only through inferred links or name matches"),
+            ));
         } else if seed.new
             && ((seed.unused && seed.dependents.is_empty())
                 || (!seed.dependents.is_empty()
@@ -3041,10 +2921,10 @@ fn plan_runner(
             // Nothing can call a definition that did not exist and has no
             // users, or only examples, which the plan builds.
         } else {
-            reasons.push(Reason {
-                code: "no-tests",
-                message: format!("no test reaches {label} through indexed links"),
-            });
+            reasons.push(Reason::new(
+                "no-tests",
+                format!("no test reaches {label} through indexed links"),
+            ));
         }
     }
 
@@ -3056,54 +2936,48 @@ fn plan_runner(
     {
         let mut js_seen = HashSet::<&str>::new();
         let mut js_touched = Vec::<String>::new();
-        for (f, _) in &analysis.files {
-            if javascript(f)
-                && runner.contains(f)
-                && !analysis.deleted.contains(f)
-                && js_seen.insert(f.as_str())
-            {
-                js_touched.push(f.clone());
-            }
-        }
-        for seed in &analysis.seeds {
-            for &dep in seed.dependents.keys() {
-                let dep_file = &definitions[dep].location.file;
-                if javascript(dep_file)
-                    && runner.contains(dep_file)
-                    && js_seen.insert(dep_file.as_str())
-                {
-                    js_touched.push(dep_file.clone());
-                }
+        let changed_js = analysis
+            .files
+            .iter()
+            .filter(|(f, _)| is_js_file(f) && runner.contains(f) && !analysis.deleted.contains(f))
+            .map(|(f, _)| f.as_str());
+        let dep_js = analysis.seeds.iter().flat_map(|seed| {
+            seed.dependents
+                .keys()
+                .map(|&dep| definitions[dep].location.file.as_str())
+                .filter(|f| is_js_file(f) && runner.contains(f))
+        });
+        for f in changed_js.chain(dep_js) {
+            if js_seen.insert(f) {
+                js_touched.push(f.to_owned());
             }
         }
         if !js_touched.is_empty() {
             let reach = js_graph.reach_from(index, &js_touched);
             for (barrel, importer, line, spec) in reach.alias_barrels {
                 if runner.contains(&barrel) {
-                    reasons.push(Reason {
-                        code: "barrel-reexport",
-                        message: format!(
+                    reasons.push(Reason::new(
+                        "barrel-reexport",
+                        format!(
                             "barrel {barrel} is imported via path alias '{spec}' at {importer}:{line}"
                         ),
-                    });
+                    ));
                 }
             }
             for (barrel, line, spec) in reach.unresolved_barrels {
                 if runner.contains(&barrel) {
-                    reasons.push(Reason {
-                        code: "barrel-reexport",
-                        message: format!(
-                            "barrel {barrel}:{line} has unresolved re-export '{spec}'"
-                        ),
-                    });
+                    reasons.push(Reason::new(
+                        "barrel-reexport",
+                        format!("barrel {barrel}:{line} has unresolved re-export '{spec}'"),
+                    ));
                 }
             }
             for (importer, line, kind, target) in reach.computed_hits {
                 if runner.contains(&importer) && runner.contains(&target) {
-                    reasons.push(Reason {
-                        code: "dynamic-import",
-                        message: format!("computed {kind} at {importer}:{line} may load {target}"),
-                    });
+                    reasons.push(Reason::new(
+                        "dynamic-import",
+                        format!("computed {kind} at {importer}:{line} may load {target}"),
+                    ));
                 }
             }
             for (file, _) in &analysis.files {
@@ -3111,54 +2985,48 @@ fn plan_runner(
                     && js_graph.barrels.contains(file)
                     && !reach.test_files.keys().any(|test| runnable(test))
                 {
-                    reasons.push(Reason {
-                        code: "barrel-reexport",
-                        message: format!(
+                    reasons.push(Reason::new(
+                        "barrel-reexport",
+                        format!(
                             "{file} is a barrel re-export with no statically traceable test importers"
                         ),
-                    });
+                    ));
                 }
             }
         }
     }
 
-    // Conservative Ruby dynamic-loader guard for RSpec: if non-spec `.rb` code
-    // changed and a dynamic loader (`Zeitwerk`, `autoload`, `Dir.glob` + `require`,
-    // or non-literal `require`) exists under the runner root, widen to full suite.
+    // Conservative Ruby dynamic-loader & Dart reflection guards: widen to full
+    // suite when non-test code changes alongside a dynamic loader / `dart:mirrors`.
     if runner.kind == Kind::Rspec
         && let Some(ruby_graph) = &analysis.ruby_graph
         && analysis.files.iter().any(|(file, _)| {
             file.ends_with(".rb") && runner.contains(file) && !file.ends_with("_spec.rb")
         })
+        && let Some((loader, line, kind)) = ruby_graph
+            .dynamic_loaders
+            .iter()
+            .find(|(loader, _, _)| runner.contains(loader))
     {
-        for (loader, line, kind) in &ruby_graph.dynamic_loaders {
-            if runner.contains(loader) {
-                reasons.push(Reason {
-                    code: "dynamic-import",
-                    message: format!("{kind} at {loader}:{line} loads Ruby files dynamically"),
-                });
-                break;
-            }
-        }
+        reasons.push(Reason::new(
+            "dynamic-import",
+            format!("{kind} at {loader}:{line} loads Ruby files dynamically"),
+        ));
     }
-
-    // Conservative Dart reflection guard: if non-test `.dart` code changed and
-    // any file under the runner imports `dart:mirrors`, widen to the full suite.
     if runner.kind == Kind::DartTest
         && let Some(dart_graph) = &analysis.dart_graph
         && analysis.files.iter().any(|(file, _)| {
             file.ends_with(".dart") && runner.contains(file) && !is_dart_test_path(file)
         })
+        && let Some((site, line)) = dart_graph
+            .reflection_sites
+            .iter()
+            .find(|(site, _)| runner.contains(site))
     {
-        for (site, line) in &dart_graph.reflection_sites {
-            if runner.contains(site) {
-                reasons.push(Reason {
-                    code: "dynamic-import",
-                    message: format!("dart:mirrors at {site}:{line} uses runtime reflection"),
-                });
-                break;
-            }
-        }
+        reasons.push(Reason::new(
+            "dynamic-import",
+            format!("dart:mirrors at {site}:{line} uses runtime reflection"),
+        ));
     }
 
     // Conservative discovery guards: never select a test file that custom runner
@@ -3167,18 +3035,18 @@ fn plan_runner(
     if runner.kind == Kind::DartTest
         && let Some(cfg) = dart_custom_test_config(workspace, runner)
     {
-        reasons.push(Reason {
-            code: "test-config",
-            message: format!("{cfg} configures custom Dart test discovery or tag filters"),
-        });
+        reasons.push(Reason::new(
+            "test-config",
+            format!("{cfg} configures custom Dart test discovery or tag filters"),
+        ));
     }
     if runner.kind == Kind::DenoTest
         && let Some(cfg) = deno_custom_test_config(workspace, index, runner)
     {
-        reasons.push(Reason {
-            code: "test-config",
-            message: format!("{cfg} configures custom Deno test include/exclude rules"),
-        });
+        reasons.push(Reason::new(
+            "test-config",
+            format!("{cfg} configures custom Deno test include/exclude rules"),
+        ));
     }
 
     let mut plan = match runner.kind {
@@ -3210,13 +3078,13 @@ fn plan_runner(
     if plan.indexed > 0 && plan.mode == Mode::Subset {
         let share = plan.selected * 100 / plan.indexed;
         if share >= TOO_BROAD_PERCENT {
-            reasons.push(Reason {
-                code: "too-broad",
-                message: format!(
+            reasons.push(Reason::new(
+                "too-broad",
+                format!(
                     "the subset reaches {share}% of indexed {}s",
                     runner.kind.unit()
                 ),
-            });
+            ));
         }
     }
     reasons.sort_by(|a, b| (a.code, &a.message).cmp(&(b.code, &b.message)));
@@ -3233,7 +3101,7 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
         | Kind::Bun
         | Kind::NodeTest
         | Kind::Playwright
-        | Kind::DenoTest => javascript(file),
+        | Kind::DenoTest => is_js_file(file),
         Kind::DartTest => file.ends_with(".dart"),
         Kind::Rspec => file.ends_with(".rb"),
         Kind::Go => file.ends_with(".go"),
@@ -3244,11 +3112,7 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
 /// Checks if `<runner.root>/dart_test.yaml` defines custom test paths, filename
 /// globs, or tag inclusion/exclusion rules that change what `dart test` runs.
 fn dart_custom_test_config(workspace: &Workspace, runner: &Runner) -> Option<String> {
-    let rel = if runner.root.is_empty() {
-        "dart_test.yaml".to_owned()
-    } else {
-        format!("{}/dart_test.yaml", runner.root)
-    };
+    let rel = join_rel(&runner.root, "dart_test.yaml");
     let text = fs::read_to_string(workspace.root.join(&rel)).ok()?;
     let custom = text.lines().any(|raw| {
         if raw.starts_with([' ', '\t', '#']) {
@@ -3272,11 +3136,7 @@ fn deno_custom_test_config(
     runner: &Runner,
 ) -> Option<String> {
     for name in ["deno.json", "deno.jsonc"] {
-        let rel = if runner.root.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{}/{name}", runner.root)
-        };
+        let rel = join_rel(&runner.root, name);
         let Ok(text) = fs::read_to_string(workspace.root.join(&rel)) else {
             continue;
         };
@@ -3316,91 +3176,77 @@ fn deno_custom_test_config(
     None
 }
 
+/// Copies a JSON string literal starting at `bytes[*i] == b'"'` verbatim into `out`.
+fn copy_json_string(src: &str, bytes: &[u8], i: &mut usize, out: &mut String) {
+    out.push('"');
+    *i += 1;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        let ch = src[*i..].chars().next().unwrap();
+        out.push(ch);
+        if b == b'\\' && *i + 1 < bytes.len() {
+            let next = src[*i + 1..].chars().next().unwrap();
+            out.push(next);
+            *i += 1 + next.len_utf8();
+            continue;
+        }
+        *i += ch.len_utf8();
+        if b == b'"' {
+            break;
+        }
+    }
+}
+
 /// Strips JSONC `//` / `/* */` comments and trailing commas outside string
 /// literals so `serde_json` can parse `deno.jsonc`.
 fn strip_jsonc(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut no_comments = String::with_capacity(text.len());
     let mut i = 0;
-    let mut in_string = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            let ch = text[i..].chars().next().unwrap();
-            no_comments.push(ch);
-            if b == b'\\' && i + 1 < bytes.len() {
-                let next = text[i + 1..].chars().next().unwrap();
-                no_comments.push(next);
-                i += 1 + next.len_utf8();
-                continue;
+        match bytes[i] {
+            b'"' => copy_json_string(text, bytes, &mut i, &mut no_comments),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
             }
-            if b == b'"' {
-                in_string = false;
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
             }
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            no_comments.push('"');
-            i += 1;
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                no_comments.push(ch);
+                i += ch.len_utf8();
             }
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            no_comments.push(ch);
-            i += ch.len_utf8();
         }
     }
     let nb = no_comments.as_bytes();
     let mut out = String::with_capacity(no_comments.len());
     let mut j = 0;
-    in_string = false;
     while j < nb.len() {
-        let b = nb[j];
-        if in_string {
-            let ch = no_comments[j..].chars().next().unwrap();
-            out.push(ch);
-            if b == b'\\' && j + 1 < nb.len() {
-                let next = no_comments[j + 1..].chars().next().unwrap();
-                out.push(next);
-                j += 1 + next.len_utf8();
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            j += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            out.push('"');
-            j += 1;
-        } else if b == b',' {
-            let mut k = j + 1;
-            while k < nb.len() && nb[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k < nb.len() && matches!(nb[k], b'}' | b']') {
+        match nb[j] {
+            b'"' => copy_json_string(&no_comments, nb, &mut j, &mut out),
+            b',' => {
+                let mut k = j + 1;
+                while k < nb.len() && nb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if !matches!(nb.get(k), Some(b'}' | b']')) {
+                    out.push(',');
+                }
                 j += 1;
-                continue;
             }
-            out.push(',');
-            j += 1;
-        } else {
-            let ch = no_comments[j..].chars().next().unwrap();
-            out.push(ch);
-            j += ch.len_utf8();
+            _ => {
+                let ch = no_comments[j..].chars().next().unwrap();
+                out.push(ch);
+                j += ch.len_utf8();
+            }
         }
     }
     out
@@ -3415,22 +3261,15 @@ fn gather<'a>(
     let definitions = &index.definitions;
     let mut tests = BTreeMap::<usize, &Hit>::new();
     let mut files = BTreeMap::<String, &Hit>::new();
-    let better = |new: &Hit, old: &Hit| (new.possible, new.hops) < (old.possible, old.hops);
     for seed in &analysis.seeds {
         for (&id, hit) in &seed.tests {
             if in_scope(runner, &definitions[id].location.file) {
-                let entry = tests.entry(id).or_insert(hit);
-                if better(hit, entry) {
-                    *entry = hit;
-                }
+                insert_better_hit_ref(&mut tests, id, hit);
             }
         }
         for (file, hit) in &seed.files {
             if in_scope(runner, file) {
-                let entry = files.entry(file.clone()).or_insert(hit);
-                if better(hit, entry) {
-                    *entry = hit;
-                }
+                insert_better_hit_ref(&mut files, file.clone(), hit);
             }
         }
     }
@@ -3589,38 +3428,33 @@ fn cargo_plan(
     // reached definition. Test, example and bench code reaches nothing else.
     let mut touched = BTreeSet::new();
     let mut build = BTreeSet::<(String, String)>::new();
-    let add_build = |package: &Package, target: &Target, build: &mut BTreeSet<(String, String)>| {
-        if cargo.scope.contains(&package.name)
+    let shared = |target: &Target| !matches!(target.kind.as_str(), "test" | "example" | "bench");
+    let mut mark_target = |package: &Package, target: &Target, touch: bool, do_build: bool| {
+        if touch && shared(target) {
+            touched.insert(package.name.clone());
+        }
+        if do_build
+            && cargo.scope.contains(&package.name)
             && target.build_flag().is_some()
             && builds(package, target, &user_args)
         {
             build.insert((package.name.clone(), target.id()));
         }
     };
-    let shared = |target: &Target| !matches!(target.kind.as_str(), "test" | "example" | "bench");
     for seed in &analysis.seeds {
         let definition = &definitions[seed.id];
         if !affects(runner, &definition.location.file) {
             continue;
         }
         if let Some((package, target)) = target_of(cargo, definition) {
-            if shared(target) && !definition.test {
-                touched.insert(package.name.clone());
-            }
-            add_build(package, target, &mut build);
+            mark_target(package, target, !definition.test, true);
         }
         for (&dependent, &distance) in &seed.dependents {
             let dependent = &definitions[dependent];
-            if !affects(runner, &dependent.location.file) {
-                continue;
-            }
-            if let Some((package, target)) = target_of(cargo, dependent) {
-                if shared(target) {
-                    touched.insert(package.name.clone());
-                }
-                if distance == 1 {
-                    add_build(package, target, &mut build);
-                }
+            if affects(runner, &dependent.location.file)
+                && let Some((package, target)) = target_of(cargo, dependent)
+            {
+                mark_target(package, target, true, distance == 1);
             }
         }
     }
@@ -3631,20 +3465,14 @@ fn cargo_plan(
         let mut found = false;
         for definition in definitions.iter().filter(|d| &d.location.file == file) {
             if let Some((package, target)) = target_of(cargo, definition) {
-                if shared(target) {
-                    touched.insert(package.name.clone());
-                }
-                add_build(package, target, &mut build);
+                mark_target(package, target, true, true);
                 found = true;
             }
         }
         if !found && let Some(package) = cargo.owner(file) {
             for target in &package.targets {
                 if &target.src == file || (target.is_lib() && !found) {
-                    if shared(target) {
-                        touched.insert(package.name.clone());
-                    }
-                    add_build(package, target, &mut build);
+                    mark_target(package, target, true, true);
                     found = true;
                 }
             }
@@ -3667,19 +3495,17 @@ fn cargo_plan(
         let definition = &definitions[id];
         let Some((package, target)) = target_of(cargo, definition) else {
             if let Some(package) = cargo.owner(&definition.location.file) {
-                plan.reasons.push(Reason {
-                    code: "unmapped-test",
-                    message: format!(
+                plan.reasons.push(Reason::new(
+                    "unmapped-test",
+                    format!(
                         "{} at {} has no Cargo target; {} runs in full",
                         name(definition),
                         definition.location,
                         package.name
                     ),
-                });
-                let mut scope = BTreeSet::from([package.name.clone()]);
-                scope.retain(|name| cargo.scope.contains(name));
-                for name in scope {
-                    unfiltered.extend(package_targets(cargo, &name, &user_args));
+                ));
+                if cargo.scope.contains(&package.name) {
+                    unfiltered.extend(package_targets(cargo, &package.name, &user_args));
                 }
             }
             continue;
@@ -3688,10 +3514,8 @@ fn cargo_plan(
             continue;
         }
         if let Err(why) = runs(package, target, &user_args) {
-            plan.skipped.push(Note {
-                subject: target.describe(&package.name),
-                detail: why,
-            });
+            plan.skipped
+                .push(Note::new(target.describe(&package.name), why));
             continue;
         }
         let test_name = name(definition).to_owned();
@@ -3726,50 +3550,59 @@ fn cargo_plan(
         plain &= !attributes;
         named.entry(key).or_default().push(test_name);
     }
+    let mut select_whole_target = |package: &Package,
+                                   target: &Target,
+                                   conf: &'static str,
+                                   why: String,
+                                   force_select: bool| {
+        match runs(package, target, &user_args) {
+            Ok(()) => {
+                let key = (package.name.clone(), target.id());
+                let inserted = !packages.contains(&package.name) && unfiltered.insert(key);
+                if force_select || inserted {
+                    selected.push(Selected {
+                        id: format!("{} (whole target)", target.src),
+                        target: target.describe(&package.name),
+                        confidence: conf,
+                        why,
+                    });
+                }
+                true
+            }
+            Err(skip) => {
+                plan.skipped
+                    .push(Note::new(target.describe(&package.name), skip));
+                false
+            }
+        }
+    };
     // Test files reached at file scope run in full: their tests use the change
     // in ways the index did not link to a test definition.
     for (file, hit) in &files {
-        for package in &cargo.packages {
-            if !cargo.scope.contains(&package.name) {
-                continue;
-            }
-            for target in &package.targets {
-                if &target.src == file && target.flag().is_some() {
-                    match runs(package, target, &user_args) {
-                        Ok(()) => {
-                            selected.push(Selected {
-                                id: format!("{file} (whole target)"),
-                                target: target.describe(&package.name),
-                                confidence: confidence(hit),
-                                why: hit.why.clone(),
-                            });
-                            if !packages.contains(&package.name) {
-                                unfiltered.insert((package.name.clone(), target.id()));
-                            }
-                        }
-                        Err(why) => plan.skipped.push(Note {
-                            subject: target.describe(&package.name),
-                            detail: why,
-                        }),
-                    }
-                }
+        for package in cargo
+            .packages
+            .iter()
+            .filter(|p| cargo.scope.contains(&p.name))
+        {
+            for target in package
+                .targets
+                .iter()
+                .filter(|t| &t.src == file && t.flag().is_some())
+            {
+                select_whole_target(package, target, confidence(hit), hit.why.clone(), true);
             }
         }
     }
     // Black-box and opaque targets in packages the change reaches.
-    for package in &cargo.packages {
-        if !cargo.scope.contains(&package.name) || packages.contains(&package.name) {
-            continue;
-        }
-        for target in package
-            .targets
-            .iter()
-            .filter(|target| target.kind == "test")
-        {
+    for package in cargo
+        .packages
+        .iter()
+        .filter(|p| cargo.scope.contains(&p.name) && !packages.contains(&p.name))
+    {
+        for target in package.targets.iter().filter(|t| t.kind == "test") {
             let Some(text) = texts.get(&target.src).map(str::to_owned) else {
                 continue;
             };
-            let key = (package.name.clone(), target.id());
             let mut why = None;
             for bin in black_box_bins(&text) {
                 let owner = cargo
@@ -3781,9 +3614,9 @@ fn cargo_plan(
                             .iter()
                             .any(|t| t.kind == "bin" && t.name == bin)
                     })
-                    .map_or(package.name.clone(), |owner| owner.name.clone());
+                    .map_or(package.name.as_str(), |owner| owner.name.as_str());
                 if cargo
-                    .closure(&owner)
+                    .closure(owner)
                     .iter()
                     .any(|name| touched.contains(name))
                 {
@@ -3797,61 +3630,27 @@ fn cargo_plan(
             if why.is_none() && touched_or_dependents.contains(&package.name) {
                 if !target.harness {
                     why = Some(format!("{} uses a custom test harness", target.src));
-                } else {
-                    let visible = test_counts.get(target.src.as_str()).copied().unwrap_or(0);
-                    if test_attributes(&text) > visible {
-                        why = Some(format!(
-                            "{} has tests the index cannot see, such as ones a macro generates",
-                            target.src
-                        ));
-                    }
+                } else if test_attributes(&text)
+                    > test_counts.get(target.src.as_str()).copied().unwrap_or(0)
+                {
+                    why = Some(format!(
+                        "{} has tests the index cannot see, such as ones a macro generates",
+                        target.src
+                    ));
                 }
             }
-            let Some(why) = why else { continue };
-            match runs(package, target, &user_args) {
-                Ok(()) => {
-                    if unfiltered.insert(key) {
-                        selected.push(Selected {
-                            id: format!("{} (whole target)", target.src),
-                            target: target.describe(&package.name),
-                            confidence: "scope",
-                            why,
-                        });
-                    }
-                }
-                Err(skip) => plan.skipped.push(Note {
-                    subject: target.describe(&package.name),
-                    detail: skip,
-                }),
+            if let Some(why) = why {
+                select_whole_target(package, target, "scope", why, false);
             }
         }
     }
     for ((package_name, target_id), reason) in whole_targets {
-        let Some(package) = cargo.package(package_name) else {
-            continue;
-        };
-        let Some(target) = package.target_by_id(target_id) else {
-            continue;
-        };
-        if packages.contains(package_name) {
-            continue;
-        }
-        match runs(package, target, &user_args) {
-            Ok(()) => {
-                if unfiltered.insert((package_name.clone(), target_id.clone())) {
-                    selected.push(Selected {
-                        id: format!("{} (whole target)", target.src),
-                        target: target.describe(package_name),
-                        confidence: "scope",
-                        why: reason.message.clone(),
-                    });
-                }
-                plan.reasons.push(reason.clone());
-            }
-            Err(skip) => plan.skipped.push(Note {
-                subject: target.describe(package_name),
-                detail: skip,
-            }),
+        if !packages.contains(package_name)
+            && let Some(package) = cargo.package(package_name)
+            && let Some(target) = package.target_by_id(target_id)
+            && select_whole_target(package, target, "scope", reason.message.clone(), false)
+        {
+            plan.reasons.push(reason.clone());
         }
     }
     // Too many names collapse to whole targets.
@@ -3868,10 +3667,7 @@ fn cargo_plan(
     let target_flags = |keys: &BTreeSet<(String, String)>| -> Vec<String> {
         let mut flags = Vec::new();
         let packages: BTreeSet<&str> = keys.iter().map(|(p, _)| p.as_str()).collect();
-        for package in &packages {
-            flags.push("-p".into());
-            flags.push((*package).to_owned());
-        }
+        push_package_flags(&mut flags, packages);
         let mut seen = BTreeSet::new();
         for (package, target) in keys {
             if let Some(package) = cargo.package(package)
@@ -3910,18 +3706,11 @@ fn cargo_plan(
 
     if !packages.is_empty() {
         let mut flags = Vec::new();
-        for package in &packages {
-            flags.push("-p".into());
-            flags.push(package.clone());
-        }
-        plan.steps.push(Step {
-            kind: StepKind::Package,
-            argv: cargo_argv(&runner.base, &flags, &[]),
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        push_package_flags(&mut flags, &packages);
+        plan.steps.push(Step::new(
+            StepKind::Package,
+            cargo_argv(&runner.base, &flags, &[]),
+        ));
     }
     // Compile coverage rides along with the filtered step.
     let mut filtered: BTreeSet<(String, String)> = named.keys().cloned().collect();
@@ -3940,37 +3729,28 @@ fn cargo_plan(
         if plain {
             test_args.push("--exact".into());
         }
-        let mut step_names = BTreeMap::<String, Vec<String>>::new();
-        let mut widen = BTreeMap::new();
+        let mut step = Step::new(
+            StepKind::Filtered,
+            cargo_argv(&runner.base, &target_flags(&filtered), &test_args),
+        );
         for ((package, target), list) in &named {
             let key = target_key(package, target);
-            step_names
+            step.names
                 .entry(key.clone())
                 .or_default()
                 .extend(list.iter().cloned());
-            widen.insert(
+            step.widen.insert(
                 key,
                 target_flags(&BTreeSet::from([(package.clone(), target.clone())])),
             );
         }
-        plan.steps.push(Step {
-            kind: StepKind::Filtered,
-            argv: cargo_argv(&runner.base, &target_flags(&filtered), &test_args),
-            names: step_names,
-            widen,
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        plan.steps.push(step);
     }
     if !unfiltered.is_empty() {
-        plan.steps.push(Step {
-            kind: StepKind::Unfiltered,
-            argv: cargo_argv(&runner.base, &target_flags(&unfiltered), &[]),
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        plan.steps.push(Step::new(
+            StepKind::Unfiltered,
+            cargo_argv(&runner.base, &target_flags(&unfiltered), &[]),
+        ));
     }
     // Doctests: the examples in reached library items' docs, and examples a
     // change reaches elsewhere, such as changed docs or an included README.
@@ -4108,10 +3888,7 @@ fn cargo_plan(
     doc_packages.retain(|package| !doc_crates.contains_key(package));
     if !doc_packages.is_empty() {
         let mut flags = Vec::new();
-        for package in &doc_packages {
-            flags.push("-p".into());
-            flags.push(package.clone());
-        }
+        push_package_flags(&mut flags, &doc_packages);
         flags.push("--doc".into());
         let filters: Vec<String> = doc_paths.keys().cloned().collect();
         for (id, confidence, why) in doc_paths.values() {
@@ -4123,21 +3900,17 @@ fn cargo_plan(
             });
         }
         // Run a filter that matches no doctest as the crates' whole doctests.
-        let widen = BTreeMap::from([("--doc".to_owned(), flags.clone())]);
-        plan.steps.push(Step {
-            kind: StepKind::Doctests,
-            argv: cargo_argv(&runner.base, &flags, &filters),
-            names: BTreeMap::new(),
-            widen,
-            built: Vec::new(),
-            filters,
-        });
+        let mut step = Step::new(
+            StepKind::Doctests,
+            cargo_argv(&runner.base, &flags, &filters),
+        );
+        step.widen = BTreeMap::from([("--doc".to_owned(), flags)]);
+        step.filters = filters;
+        plan.steps.push(step);
     }
     if !doc_crates.is_empty() {
         let mut flags = Vec::new();
         for (package, why) in &doc_crates {
-            flags.push("-p".into());
-            flags.push(package.clone());
             selected.push(Selected {
                 id: format!("{package} (all doctests)"),
                 target: "--doc".into(),
@@ -4145,15 +3918,12 @@ fn cargo_plan(
                 why: why.clone(),
             });
         }
+        push_package_flags(&mut flags, doc_crates.keys());
         flags.push("--doc".into());
-        plan.steps.push(Step {
-            kind: StepKind::Doctests,
-            argv: cargo_argv(&runner.base, &flags, &[]),
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        plan.steps.push(Step::new(
+            StepKind::Doctests,
+            cargo_argv(&runner.base, &flags, &[]),
+        ));
     }
     // Changed targets with no test step still build, as the full suite would.
     if filtered.is_empty() && !coverage.is_empty() {
@@ -4164,7 +3934,8 @@ fn cargo_plan(
             .position(|word| word == "--")
             .unwrap_or(argv.len());
         argv.insert(at, "--no-run".into());
-        let built = coverage
+        let mut step = Step::new(StepKind::Build, argv);
+        step.built = coverage
             .iter()
             .filter_map(|(package, target)| {
                 let package = cargo.package(package)?;
@@ -4175,14 +3946,7 @@ fn cargo_plan(
                 Some(target.describe(&package.name))
             })
             .collect();
-        plan.steps.push(Step {
-            kind: StepKind::Build,
-            argv,
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built,
-            filters: Vec::new(),
-        });
+        plan.steps.push(step);
         if only {
             plan.mode = Mode::BuildOnly;
         }
@@ -4212,10 +3976,7 @@ fn cargo_plan(
     }
     selected.sort_by(|a, b| (&a.target, &a.id).cmp(&(&b.target, &b.id)));
     selected.dedup_by(|a, b| a.target == b.target && a.id == b.id);
-    plan.skipped
-        .sort_by(|a, b| (&a.subject, &a.detail).cmp(&(&b.subject, &b.detail)));
-    plan.skipped
-        .dedup_by(|a, b| a.subject == b.subject && a.detail == b.detail);
+    sort_dedup_notes(&mut plan.skipped);
     plan.indexed = indexed;
     plan.selected = count;
     plan.targets = Some((chosen_targets.len(), test_targets.len()));
@@ -4250,7 +4011,7 @@ fn black_box_bins(text: &str) -> BTreeSet<String> {
                 Some(close) => rest.chars().take_while(|&c| c != close).collect(),
                 None => rest
                     .chars()
-                    .take_while(|&c| identifier(c) || c == '-')
+                    .take_while(|&c| is_ident(c) || c == '-')
                     .collect(),
             };
             if !bin.is_empty() {
@@ -4325,86 +4086,81 @@ fn file_plan(
     let (tests, files) = gather(index, runner, analysis);
     let mut units = BTreeMap::<String, Selected>::new();
     let mut whole_files = BTreeSet::new();
+    let add_whole_file = |whole_files: &mut BTreeSet<String>,
+                          units: &mut BTreeMap<String, Selected>,
+                          file: &str,
+                          confidence: &'static str,
+                          why: String| {
+        let relative = runner.relative(file).to_owned();
+        whole_files.insert(relative.clone());
+        units.entry(relative.clone()).or_insert(Selected {
+            id: relative.clone(),
+            target: relative,
+            confidence,
+            why,
+        });
+    };
     for (&id, hit) in &tests {
         let definition = &definitions[id];
         let file = &definition.location.file;
         if !collectable(file) {
             continue;
         }
-        let relative = runner.relative(file).to_owned();
-        let unit = if python {
-            match pytest_node(definition) {
-                Some(node) => format!("{relative}::{node}"),
-                None => {
-                    whole_files.insert(relative.clone());
-                    relative.clone()
-                }
-            }
+        if python && let Some(node) = pytest_node(definition) {
+            let relative = runner.relative(file).to_owned();
+            let unit = format!("{relative}::{node}");
+            units.entry(unit.clone()).or_insert(Selected {
+                id: unit,
+                target: relative,
+                confidence: confidence(hit),
+                why: hit.why.clone(),
+            });
         } else {
-            whole_files.insert(relative.clone());
-            relative.clone()
-        };
-        units.entry(unit.clone()).or_insert(Selected {
-            id: unit,
-            target: relative,
-            confidence: confidence(hit),
-            why: hit.why.clone(),
-        });
+            add_whole_file(
+                &mut whole_files,
+                &mut units,
+                file,
+                confidence(hit),
+                hit.why.clone(),
+            );
+        }
     }
     for (file, hit) in files
         .iter()
         .map(|(file, hit)| (file.as_str(), *hit))
         .chain(extra_files.iter().map(|(file, hit)| (file.as_str(), hit)))
     {
-        if !collectable(file) {
-            continue;
-        }
-        let relative = runner.relative(file).to_owned();
-        whole_files.insert(relative.clone());
-        units.entry(relative.clone()).or_insert(Selected {
-            id: relative.clone(),
-            target: relative,
-            confidence: confidence(hit),
-            why: hit.why.clone(),
-        });
-    }
-    if runner.kind == Kind::DartTest {
-        for (file, _) in &analysis.files {
-            if !file.ends_with(".dart") || !runner.contains(file) {
-                continue;
-            }
-            for candidate in dart_convention_tests(index, &runner.root, file) {
-                if !collectable(&candidate) {
-                    continue;
-                }
-                let relative = runner.relative(&candidate).to_owned();
-                whole_files.insert(relative.clone());
-                units.entry(relative.clone()).or_insert(Selected {
-                    id: relative.clone(),
-                    target: relative,
-                    confidence: "mention",
-                    why: format!("matches changed {file} by Dart test convention"),
-                });
-            }
+        if collectable(file) {
+            add_whole_file(
+                &mut whole_files,
+                &mut units,
+                file,
+                confidence(hit),
+                hit.why.clone(),
+            );
         }
     }
-    if runner.kind == Kind::DenoTest {
+    type ConventionFinder = fn(&Index, &str, &str) -> Vec<String>;
+    let convention: Option<(ConventionFinder, &str)> = match runner.kind {
+        Kind::DartTest => Some((dart_convention_tests, "Dart")),
+        Kind::DenoTest => Some((deno_convention_tests, "Deno")),
+        _ => None,
+    };
+    if let Some((find_tests, label)) = convention {
         for (file, _) in &analysis.files {
-            if !javascript(file) || !runner.contains(file) {
+            if !in_scope(runner, file) {
                 continue;
             }
-            for candidate in deno_convention_tests(index, &runner.root, file) {
-                if !collectable(&candidate) {
-                    continue;
+            for candidate in find_tests(index, &runner.root, file) {
+                if collectable(&candidate) {
+                    add_whole_file(
+                        &mut whole_files,
+                        &mut units,
+                        &candidate,
+                        "mention",
+                        format!("matches changed {file} by {label} test convention"),
+                    );
                 }
-                let relative = runner.relative(&candidate).to_owned();
-                whole_files.insert(relative.clone());
-                units.entry(relative.clone()).or_insert(Selected {
-                    id: relative.clone(),
-                    target: relative,
-                    confidence: "mention",
-                    why: format!("matches changed {file} by Deno test convention"),
-                });
             }
         }
     }
@@ -4438,31 +4194,29 @@ fn file_plan(
                         line.starts_with(&format!("from {package} import")) && has_word(line, leaf)
                     });
                 if text.contains(module.as_str()) || from_import {
-                    let relative = runner.relative(candidate).to_owned();
-                    whole_files.insert(relative.clone());
-                    units.entry(relative.clone()).or_insert(Selected {
-                        id: relative.clone(),
-                        target: relative,
-                        confidence: "mention",
-                        why: format!("imports {module}, which changed in {file}"),
-                    });
+                    add_whole_file(
+                        &mut whole_files,
+                        &mut units,
+                        candidate,
+                        "mention",
+                        format!("imports {module}, which changed in {file}"),
+                    );
                 }
             }
         }
         // A nested conftest.py applies to the test files under its directory.
         for (file, _) in &analysis.files {
-            if file.rsplit('/').next() == Some("conftest.py") && runner.contains(file) {
-                let directory = file.rsplit_once('/').map_or("", |(d, _)| d);
+            if file_name(file) == "conftest.py" && runner.contains(file) {
+                let directory = file_dir(file);
                 for candidate in &candidates {
                     if under(candidate, directory) {
-                        let relative = runner.relative(candidate).to_owned();
-                        whole_files.insert(relative.clone());
-                        units.entry(relative.clone()).or_insert(Selected {
-                            id: relative.clone(),
-                            target: relative,
-                            confidence: "scope",
-                            why: format!("{file} provides its fixtures"),
-                        });
+                        add_whole_file(
+                            &mut whole_files,
+                            &mut units,
+                            candidate,
+                            "scope",
+                            format!("{file} provides its fixtures"),
+                        );
                     }
                 }
             }
@@ -4519,14 +4273,7 @@ fn file_plan(
         } else {
             argv.extend(ids.iter().cloned());
         }
-        plan.steps.push(Step {
-            kind: StepKind::Filtered,
-            argv,
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        plan.steps.push(Step::new(StepKind::Filtered, argv));
     } else {
         plan.mode = Mode::Nothing;
     }
@@ -4590,8 +4337,7 @@ fn go_plan(
         definition.kind == "function"
             && !name(definition).contains("::")
             && texts
-                .get(&definition.location.file)
-                .and_then(|text| text.lines().nth(definition.declaration.saturating_sub(1)))
+                .line(&definition.location.file, definition.declaration.max(1))
                 .is_some_and(|line| line.contains("*testing.T"))
     };
     let package_of = |file: &str| -> String {
@@ -4655,31 +4401,23 @@ fn go_plan(
             "^({})$",
             list.into_iter().cloned().collect::<Vec<_>>().join("|")
         ));
-        plan.steps.push(Step {
-            kind: StepKind::Filtered,
-            argv,
-            widen: packages
-                .iter()
-                .map(|package| (package.clone(), vec![package.clone()]))
-                .collect(),
-            names: named
-                .into_iter()
-                .map(|(package, names)| (package, names.into_iter().collect()))
-                .collect(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        let mut step = Step::new(StepKind::Filtered, argv);
+        step.widen = packages
+            .iter()
+            .map(|package| (package.clone(), vec![package.clone()]))
+            .collect();
+        step.names = named
+            .into_iter()
+            .map(|(package, names)| (package, names.into_iter().collect()))
+            .collect();
+        plan.steps.push(step);
     }
     if !whole.is_empty() {
         let packages: Vec<String> = whole.into_iter().collect();
-        plan.steps.push(Step {
-            kind: StepKind::Unfiltered,
-            argv: go_argv(&runner.base, &packages),
-            names: BTreeMap::new(),
-            widen: BTreeMap::new(),
-            built: Vec::new(),
-            filters: Vec::new(),
-        });
+        plan.steps.push(Step::new(
+            StepKind::Unfiltered,
+            go_argv(&runner.base, &packages),
+        ));
     }
     if plan.steps.is_empty() {
         plan.mode = Mode::Nothing;
@@ -4703,10 +4441,10 @@ pub(crate) fn full_suite(runners: &[Runner]) -> Plan {
                 let mut plan = full_plan(runner, Vec::new());
                 if let Some(flag) = &runner.selects {
                     plan.mode = Mode::Command;
-                    plan.reasons.push(Reason {
-                        code: "command-selects",
-                        message: format!("the command already selects tests ({flag})"),
-                    });
+                    plan.reasons.push(Reason::new(
+                        "command-selects",
+                        format!("the command already selects tests ({flag})"),
+                    ));
                 }
                 plan
             })
@@ -4726,6 +4464,7 @@ pub(crate) fn runner_dir(workspace: &Workspace, relative: &str) -> std::path::Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::Location;
 
     #[test]
     fn cargo_argv_keeps_user_test_arguments_after_its_own_flags() {

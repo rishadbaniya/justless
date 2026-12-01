@@ -136,9 +136,33 @@ impl Check {
         }
     }
 
+    fn ok(message: impl Into<String>) -> Self {
+        Self::new(Status::Ok, message)
+    }
+
+    fn info(message: impl Into<String>) -> Self {
+        Self::new(Status::Info, message)
+    }
+
+    fn warn(message: impl Into<String>) -> Self {
+        Self::new(Status::Warn, message)
+    }
+
+    fn fail(message: impl Into<String>) -> Self {
+        Self::new(Status::Fail, message)
+    }
+
     fn fix(mut self, fix: Fix) -> Self {
         self.fix = Some(fix);
         self
+    }
+
+    fn cmd_fix(self, command: impl Into<String>) -> Self {
+        self.fix(Fix::Command(command.into()))
+    }
+
+    fn manual_fix(self, text: impl Into<String>) -> Self {
+        self.fix(Fix::Manual(text.into()))
     }
 }
 
@@ -157,9 +181,30 @@ impl Section {
         }
     }
 
+    fn push(&mut self, check: Check) {
+        self.checks.push(check);
+    }
+
+    fn push_missing_clis(&mut self, missing: &[&str]) {
+        if !missing.is_empty() {
+            self.push(Check::info(format!(
+                "Not found on PATH: {}",
+                missing.join(", ")
+            )));
+        }
+    }
+
     fn worst(&self) -> Option<Status> {
         self.checks.iter().map(|check| check.status).max()
     }
+}
+
+fn agent_has_hooks(name: &str) -> bool {
+    Agent::parse(name).is_ok_and(Agent::has_hooks)
+}
+
+fn any_agent_hooks(names: &[&str]) -> bool {
+    names.iter().any(|name| agent_has_hooks(name))
 }
 
 struct Report {
@@ -193,38 +238,45 @@ struct Profile {
     trust: &'static str,
 }
 
+const PROFILE_META: &[(&str, &str, &[&str], &str)] = &[
+    ("claude", "Claude Code", &["claude"], ""),
+    (
+        "codex",
+        "Codex",
+        &["codex"],
+        " In Codex, review and trust the project hooks with /hooks first.",
+    ),
+    // The Cursor CLI's `agent` command is too generic to detect.
+    (
+        "cursor",
+        "Cursor",
+        &["cursor", "cursor-agent"],
+        " Cursor runs project hooks only in a trusted workspace.",
+    ),
+    (
+        "gemini",
+        "Gemini CLI",
+        &["gemini"],
+        " Gemini CLI asks before it runs a new or changed project hook.",
+    ),
+    ("copilot", "GitHub Copilot CLI", &["copilot"], ""),
+    ("opencode", "OpenCode", &["opencode"], ""),
+    ("agy", "Antigravity CLI", &["agy"], ""),
+    ("windsurf", "Windsurf", &["windsurf"], ""),
+    ("cline", "Cline", &[], ""),
+    ("roo", "Roo Code", &[], ""),
+    ("kiro", "Kiro", &["kiro", "kiro-cli"], ""),
+    ("kilo", "Kilo Code", &["kilo"], ""),
+];
+
 fn profiles() -> Vec<Profile> {
     AGENTS
         .iter()
         .map(|&(name, agent)| {
-            let (label, programs, trust): (_, &'static [&'static str], _) = match name {
-                "claude" => ("Claude Code", &["claude"], ""),
-                "codex" => (
-                    "Codex",
-                    &["codex"],
-                    " In Codex, review and trust the project hooks with /hooks first.",
-                ),
-                // The Cursor CLI's `agent` command is too generic to detect.
-                "cursor" => (
-                    "Cursor",
-                    &["cursor", "cursor-agent"],
-                    " Cursor runs project hooks only in a trusted workspace.",
-                ),
-                "gemini" => (
-                    "Gemini CLI",
-                    &["gemini"],
-                    " Gemini CLI asks before it runs a new or changed project hook.",
-                ),
-                "copilot" => ("GitHub Copilot CLI", &["copilot"], ""),
-                "opencode" => ("OpenCode", &["opencode"], ""),
-                "agy" => ("Antigravity CLI", &["agy"], ""),
-                "windsurf" => ("Windsurf", &["windsurf"], ""),
-                "cline" => ("Cline", &[], ""),
-                "roo" => ("Roo Code", &[], ""),
-                "kiro" => ("Kiro", &["kiro", "kiro-cli"], ""),
-                "kilo" => ("Kilo Code", &["kilo"], ""),
-                _ => unreachable!("known agent"),
-            };
+            let &(_, label, programs, trust) = PROFILE_META
+                .iter()
+                .find(|(key, ..)| *key == name)
+                .expect("known agent");
             Profile {
                 name,
                 agent,
@@ -366,10 +418,7 @@ impl Doctor<'_> {
         let ready: Vec<&'static str> = candidates
             .iter()
             .copied()
-            .filter(|name| {
-                let hooks = Agent::parse(name).is_ok_and(Agent::has_hooks);
-                self.setup_error(&[name], hooks).is_none()
-            })
+            .filter(|name| self.setup_error(&[name], agent_has_hooks(name)).is_none())
             .collect();
         for audit in audits {
             let profile = audit.profile;
@@ -378,48 +427,37 @@ impl Doctor<'_> {
             if set {
                 let mut section = Section::new(profile.name, profile.label);
                 if !profile.programs.is_empty() {
-                    section.checks.push(match &audit.cli {
-                        Some(cli) => Check::new(
-                            Status::Ok,
-                            format!("CLI: {}{}", cli.display(), profile.requirement()),
-                        ),
-                        None => Check::new(
-                            Status::Warn,
-                            format!(
-                                "CLI not found on PATH (looked for {}). That is fine if you start {} another way, such as from its editor.",
-                                profile.programs.join(", "),
-                                profile.label
-                            ),
-                        ),
+                    section.push(match &audit.cli {
+                        Some(cli) => Check::ok(format!(
+                            "CLI: {}{}",
+                            cli.display(),
+                            profile.requirement()
+                        )),
+                        None => Check::warn(format!(
+                            "CLI not found on PATH (looked for {}). That is fine if you start {} another way, such as from its editor.",
+                            profile.programs.join(", "),
+                            profile.label
+                        )),
                     });
                 }
                 if !audit.hooked {
-                    if profile.agent.has_hooks() {
-                        section.checks.push(
-                            Check::new(
-                                Status::Warn,
-                                format!(
-                                    "Hooks: none in {}, so {} gets the instructions but its commands are not routed",
-                                    profile.agent.hook_file().display(),
-                                    profile.label
-                                ),
-                            )
-                            .fix(self.init_fix(profile.name, true)),
-                        );
+                    section.push(if profile.agent.has_hooks() {
+                        Check::warn(format!(
+                            "Hooks: none in {}, so {} gets the instructions but its commands are not routed",
+                            profile.agent.hook_file().display(),
+                            profile.label
+                        ))
+                        .fix(self.init_fix(profile.name, true))
                     } else {
-                        section.checks.push(Check::new(
-                            Status::Info,
-                            format!(
-                                "Hooks: {} has no shell hook integration; Justless configures project rules and MCP",
-                                profile.label
-                            ),
-                        ));
-                    }
+                        Check::info(format!(
+                            "Hooks: {} has no shell hook integration; Justless configures project rules and MCP",
+                            profile.label
+                        ))
+                    });
                 }
                 section.checks.extend(audit.checks);
                 // Claude Code's permission rules decide what its command hook routes.
                 let rules = (profile.agent == Agent::Claude).then(|| {
-                    let root = &self.workspace.root;
                     claude_permissions::load(&claude_permissions::Sources::locate(root, root))
                 });
                 if audit.hooked {
@@ -431,34 +469,28 @@ impl Doctor<'_> {
                     section.checks.extend(self.claude_permission_checks(rules));
                 }
                 if profile.agent == Agent::Claude {
-                    section.checks.push(self.claude_statusline_check());
+                    section.push(self.claude_statusline_check());
                 }
                 status = section.worst();
                 sections.push(section);
             } else if let Some(cli) = &audit.cli {
                 let hooks = profile.agent.has_hooks();
-                others.checks.push(if set_up {
-                    Check::new(
-                        Status::Warn,
-                        format!(
-                            "{} is on PATH ({}) but not set up here{}",
-                            profile.label,
-                            cli.display(),
-                            profile.requirement()
-                        ),
-                    )
+                others.push(if set_up {
+                    Check::warn(format!(
+                        "{} is on PATH ({}) but not set up here{}",
+                        profile.label,
+                        cli.display(),
+                        profile.requirement()
+                    ))
                     .fix(self.init_fix(profile.name, hooks))
                 } else if candidates.contains(&profile.name) && !ready.contains(&profile.name) {
-                    Check::new(
-                        Status::Warn,
-                        format!(
-                            "{}, but setup cannot write its files here, so the setup command leaves it out",
-                            profile.found(cli)
-                        ),
-                    )
+                    Check::warn(format!(
+                        "{}, but setup cannot write its files here, so the setup command leaves it out",
+                        profile.found(cli)
+                    ))
                     .fix(self.init_fix(profile.name, hooks))
                 } else {
-                    Check::new(Status::Ok, profile.found(cli))
+                    Check::ok(profile.found(cli))
                 });
             } else if !profile.programs.is_empty() {
                 missing.push(profile.label);
@@ -478,12 +510,7 @@ impl Doctor<'_> {
                 "status": status.map(Status::name),
             }));
         }
-        if !missing.is_empty() {
-            others.checks.push(Check::new(
-                Status::Info,
-                format!("Not found on PATH: {}", missing.join(", ")),
-            ));
-        }
+        others.push_missing_clis(&missing);
         if !set_up {
             let mut message = String::from(
                 "Justless is not set up in this project: no agent hooks, instructions or MCP entries",
@@ -493,25 +520,18 @@ impl Doctor<'_> {
                     ". Replace claude in the fix with your agent: codex, cursor, gemini, copilot, opencode, agy, windsurf, cline, roo, kiro or kilo",
                 );
             }
-            let any_hooks = |names: &[&str]| {
-                names
-                    .iter()
-                    .any(|name| Agent::parse(name).is_ok_and(Agent::has_hooks))
-            };
             let fix = match candidates.as_slice() {
                 _ if !ready.is_empty() => Fix::Init {
                     agents: ready.clone(),
-                    hooks: any_hooks(&ready),
+                    hooks: any_agent_hooks(&ready),
                 },
-                [only] => self.init_fix(only, any_hooks(&[only])),
+                [only] => self.init_fix(only, agent_has_hooks(only)),
                 _ => Fix::Manual(format!(
                     "Fix what stops setup for each agent above, then run `{}`",
-                    self.init(&candidates, any_hooks(&candidates))
+                    self.init(&candidates, any_agent_hooks(&candidates))
                 )),
             };
-            others
-                .checks
-                .push(Check::new(Status::Fail, message).fix(fix));
+            others.push(Check::fail(message).fix(fix));
         }
         sections.push(others);
         sections.push(machine_section(Some(self.workspace)));
@@ -550,9 +570,7 @@ impl Doctor<'_> {
         let mut agents_json = Vec::new();
         for (profile, cli) in profiles.iter().zip(clis) {
             match cli {
-                Some(cli) => agents
-                    .checks
-                    .push(Check::new(Status::Ok, profile.found(cli))),
+                Some(cli) => agents.push(Check::ok(profile.found(cli))),
                 None if !profile.programs.is_empty() => missing.push(profile.label),
                 None => {}
             }
@@ -563,12 +581,7 @@ impl Doctor<'_> {
                 "set_up": false,
             }));
         }
-        if !missing.is_empty() {
-            agents.checks.push(Check::new(
-                Status::Info,
-                format!("Not found on PATH: {}", missing.join(", ")),
-            ));
-        }
+        agents.push_missing_clis(&missing);
         sections.push(agents);
         let detected = detected(profiles, clis);
         let names = if detected.is_empty() {
@@ -576,64 +589,47 @@ impl Doctor<'_> {
         } else {
             detected
         };
-        let any_hooks = |selected: &[&str]| {
-            selected
-                .iter()
-                .any(|name| Agent::parse(name).is_ok_and(Agent::has_hooks))
-        };
         let mut project = Section::new("project", "Project");
-        project.checks.push(Check::new(
-            Status::Info,
-            if !at_home {
-                format!(
-                    "{} has no Justless setup, and neither it nor a parent directory has .git, .justless/ or a project file such as Cargo.toml or package.json.",
-                    place.display()
-                )
-            } else if place.parent().is_none() {
-                format!(
-                    "{} is the filesystem root, not a project. Justless sets up hooks per project.",
-                    place.display()
-                )
-            } else {
-                format!(
-                    "{} is your home directory. Justless sets up hooks per project, and only `justless init --global` adds user-level hooks, which leave the home directory alone.",
-                    place.display()
-                )
-            },
-        ));
-        project.checks.push(Check::new(
-            Status::Info,
+        project.push(Check::info(if !at_home {
+            format!(
+                "{} has no Justless setup, and neither it nor a parent directory has .git, .justless/ or a project file such as Cargo.toml or package.json.",
+                place.display()
+            )
+        } else if place.parent().is_none() {
+            format!(
+                "{} is the filesystem root, not a project. Justless sets up hooks per project.",
+                place.display()
+            )
+        } else {
+            format!(
+                "{} is your home directory. Justless sets up hooks per project, and only `justless init --global` adds user-level hooks, which leave the home directory alone.",
+                place.display()
+            )
+        }));
+        project.push(Check::info(
             "Inside a project, doctor also checks each agent's hooks and instructions against what `justless init` writes, MCP entries and the .justless/ archive.",
         ));
         if at_home {
-            project.checks.push(Check::new(
-                Status::Info,
-                format!(
-                    "To set up a project, run this in its folder: {}",
-                    self.init(&names, any_hooks(&names))
-                ),
-            ));
+            project.push(Check::info(format!(
+                "To set up a project, run this in its folder: {}",
+                self.init(&names, any_agent_hooks(&names))
+            )));
         } else {
             // Name only the agents whose files `init` can read here.
             let mut ready = Vec::new();
             for name in names {
-                let hooks = Agent::parse(name).is_ok_and(Agent::has_hooks);
-                match self.setup_error(&[name], hooks) {
+                match self.setup_error(&[name], agent_has_hooks(name)) {
                     None => ready.push(name),
-                    Some(error) => project.checks.push(Check::new(
-                        Status::Info,
-                        format!("Setup for {name} cannot run in this folder: {error}"),
-                    )),
+                    Some(error) => project.push(Check::info(format!(
+                        "Setup for {name} cannot run in this folder: {error}"
+                    ))),
                 }
             }
             if !ready.is_empty() {
-                project.checks.push(Check::new(
-                    Status::Info,
-                    format!(
-                        "If this folder is your project, set it up with: {}",
-                        self.init(&ready, any_hooks(&ready))
-                    ),
-                ));
+                project.push(Check::info(format!(
+                    "If this folder is your project, set it up with: {}",
+                    self.init(&ready, any_agent_hooks(&ready))
+                )));
             }
         }
         sections.push(project);
@@ -772,16 +768,12 @@ impl Doctor<'_> {
         let mut section = Section::new("binary", "Binary");
         let exe = std::env::current_exe().ok();
         let canonical = exe.as_ref().and_then(|exe| exe.canonicalize().ok());
-        section.checks.push(Check::new(
-            Status::Ok,
-            match &exe {
-                Some(exe) => format!("justless {VERSION} at {}", exe.display()),
-                None => format!("justless {VERSION}"),
-            },
-        ));
+        section.push(Check::ok(match &exe {
+            Some(exe) => format!("justless {VERSION} at {}", exe.display()),
+            None => format!("justless {VERSION}"),
+        }));
         if cfg!(windows) {
-            section.checks.push(Check::new(
-                Status::Warn,
+            section.push(Check::warn(
                 "On Windows the command hooks pass every command through unchanged. Run commands as `justless run -- COMMAND`, or use the MCP tools.",
             ));
         }
@@ -803,44 +795,30 @@ impl Doctor<'_> {
             .first()
             .filter(|_| !same)
             .map(|first| version_of(first));
-        match found.first() {
-            None => section.checks.push(
-                Check::new(
-                    Status::Fail,
-                    "`justless` is not on PATH. Hooks and MCP entries call it by name, so they cannot start. Add the fix line to your shell profile too, so new agent sessions see it.",
-                )
-                .fix(Fix::Command(use_this)),
-            ),
-            Some(_) if same => section
-                .checks
-                .push(Check::new(Status::Ok, "`justless` on PATH is this binary")),
-            Some(first) => section.checks.push(match reported.clone().flatten() {
-                Some((version, _)) if version == VERSION => Check::new(
-                    Status::Warn,
-                    format!(
-                        "`justless` on PATH is {}, another copy of {VERSION}. Hooks run that copy. To use this one, put its directory first on PATH here and in your shell profile.",
-                        first.display()
-                    ),
-                )
-                .fix(Fix::Command(use_this)),
-                Some((version, _)) => Check::new(
-                    Status::Fail,
-                    format!(
-                        "`justless` on PATH is {} at version {version}, but this binary is {VERSION}. Hooks run {version}, and doctor checks them against what {VERSION} writes. Put this binary's directory first on PATH here and in your shell profile, or install {VERSION} over that copy.",
-                        first.display()
-                    ),
-                )
-                .fix(Fix::Command(use_this)),
-                None => Check::new(
-                    Status::Fail,
-                    format!(
-                        "`justless` on PATH ({}) did not report its version",
-                        first.display()
-                    ),
-                )
-                .fix(Fix::Command(use_this)),
-            }),
-        }
+        section.push(match found.first() {
+            None => Check::fail(
+                "`justless` is not on PATH. Hooks and MCP entries call it by name, so they cannot start. Add the fix line to your shell profile too, so new agent sessions see it.",
+            )
+            .cmd_fix(use_this),
+            Some(_) if same => Check::ok("`justless` on PATH is this binary"),
+            Some(first) => match reported.clone().flatten() {
+                Some((version, _)) if version == VERSION => Check::warn(format!(
+                    "`justless` on PATH is {}, another copy of {VERSION}. Hooks run that copy. To use this one, put its directory first on PATH here and in your shell profile.",
+                    first.display()
+                ))
+                .cmd_fix(use_this),
+                Some((version, _)) => Check::fail(format!(
+                    "`justless` on PATH is {} at version {version}, but this binary is {VERSION}. Hooks run {version}, and doctor checks them against what {VERSION} writes. Put this binary's directory first on PATH here and in your shell profile, or install {VERSION} over that copy.",
+                    first.display()
+                ))
+                .cmd_fix(use_this),
+                None => Check::fail(format!(
+                    "`justless` on PATH ({}) did not report its version",
+                    first.display()
+                ))
+                .cmd_fix(use_this),
+            },
+        });
         if found.len() > 1 {
             // Listed only: a shadowed copy may be another install's, such as one
             // that `cargo install` or a package manager owns.
@@ -848,15 +826,12 @@ impl Doctor<'_> {
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect();
-            section.checks.push(Check::new(
-                Status::Warn,
-                format!(
-                    "{} copies of justless are on PATH. Hooks run the first, {}, and the others are shadowed: {}. Remove a copy you no longer use with the tool that installed it, such as `cargo uninstall justless`.",
-                    found.len(),
-                    found[0].display(),
-                    others.join(", ")
-                ),
-            ));
+            section.push(Check::warn(format!(
+                "{} copies of justless are on PATH. Hooks run the first, {}, and the others are shadowed: {}. Remove a copy you no longer use with the tool that installed it, such as `cargo uninstall justless`.",
+                found.len(),
+                found[0].display(),
+                others.join(", ")
+            )));
         }
         if let Some(first) = found.first() {
             let revision = if same {
@@ -898,13 +873,10 @@ impl Doctor<'_> {
         let short = |id: &str| id.get(..12).unwrap_or(id).to_owned();
         let problem = match revision {
             Some(revision) if revision == head => {
-                return Some(Check::new(
-                    Status::Ok,
-                    format!(
-                        "`justless` on PATH was built from this checkout's HEAD commit, {}. Uncommitted changes are not compared.",
-                        short(head)
-                    ),
-                ));
+                return Some(Check::ok(format!(
+                    "`justless` on PATH was built from this checkout's HEAD commit, {}. Uncommitted changes are not compared.",
+                    short(head)
+                )));
             }
             Some(revision) => format!(
                 "`justless` on PATH ({}) was built from {}, but this checkout's HEAD is {}.",
@@ -949,12 +921,12 @@ impl Doctor<'_> {
                 same_file(directory, bin.canonicalize().ok().as_deref())
             });
         Some(if installs_there {
-            Check::new(Status::Warn, message).fix(Fix::Command(install))
+            Check::warn(message).cmd_fix(install)
         } else {
-            Check::new(Status::Warn, message).fix(Fix::Manual(format!(
+            Check::warn(message).manual_fix(format!(
                 "reinstall {} from this checkout with the tool that installed it, or put Cargo's bin directory first on PATH and run `{install}`",
                 copy.display()
-            )))
+            ))
         })
     }
 
@@ -1000,15 +972,12 @@ impl Doctor<'_> {
             );
         let mut checks = hooks.checks;
         if let Some(file) = &global {
-            checks.push(Check::new(
-                Status::Ok,
-                format!(
-                    "Hooks: the global {} hooks in {} serve this project. They come from the user-level settings, so {} has none",
-                    profile.label,
-                    file.display(),
-                    profile.agent.hook_file().display()
-                ),
-            ));
+            checks.push(Check::ok(format!(
+                "Hooks: the global {} hooks in {} serve this project. They come from the user-level settings, so {} has none",
+                profile.label,
+                file.display(),
+                profile.agent.hook_file().display()
+            )));
         }
         if hooked || instructed {
             checks.extend(instructions);
@@ -1032,14 +1001,11 @@ impl Doctor<'_> {
     fn claude_permission_checks(&self, rules: &claude_permissions::Rules) -> Vec<Check> {
         let unusable = rules.broken().iter().map(|broken| {
             let file = self.relative(&broken.path.display().to_string());
-            Check::new(
-                Status::Warn,
-                format!(
-                    "Permissions: cannot use Claude Code settings {file} ({}), so the command hook leaves every command as written, in every permission mode",
-                    broken.problem
-                ),
-            )
-            .fix(Fix::Manual(if broken.path.is_dir() {
+            Check::warn(format!(
+                "Permissions: cannot use Claude Code settings {file} ({}), so the command hook leaves every command as written, in every permission mode",
+                broken.problem
+            ))
+            .manual_fix(if broken.path.is_dir() {
                 format!("Make {file} readable by this user")
             } else if broken.path.is_relative() {
                 // No variable locates the user settings file.
@@ -1048,19 +1014,16 @@ impl Doctor<'_> {
                 format!(
                     "Fix {file} so that it reads as a JSON object whose `permissions` lists hold strings, or remove it; `claude doctor` also names what Claude Code rejects"
                 )
-            }))
+            })
         });
         let broad = rules.broad_justless_rules().into_iter().map(|(file, rule)| {
             let file = self.relative(&file.display().to_string());
-            Check::new(
-                Status::Warn,
-                format!(
-                    "Permissions: {rule} in {file} lets the agent run any command without asking, as `justless run -- COMMAND`"
-                ),
-            )
-            .fix(Fix::Manual(format!(
+            Check::warn(format!(
+                "Permissions: {rule} in {file} lets the agent run any command without asking, as `justless run -- COMMAND`"
+            ))
+            .manual_fix(format!(
                 "Remove {rule} from {file}, and allow the commands themselves instead, such as Bash(cargo test *); the command hook approves a routed command those rules allow"
-            )))
+            ))
         });
         unusable.chain(broad).collect()
     }
@@ -1071,41 +1034,24 @@ impl Doctor<'_> {
         use crate::statusline::{Audit, COMMAND};
         match crate::statusline::audit(self.workspace) {
             Audit::Installed { label } => {
-                Check::new(Status::Ok, format!("Status line: {label} runs `{COMMAND}`"))
+                Check::ok(format!("Status line: {label} runs `{COMMAND}`"))
             }
-            Audit::Shadowed {
-                label,
-                shadowed: Some(lower),
-            } => Check::new(
-                Status::Info,
-                format!(
-                    "Status line: {label} sets another statusLine, shadowing `{COMMAND}` in {lower}; run `{} init --statusline` to see how to show both",
+            Audit::Shadowed { label, shadowed } => {
+                let extra = shadowed.map_or_else(String::new, |lower| {
+                    format!(", shadowing `{COMMAND}` in {lower}")
+                });
+                Check::info(format!(
+                    "Status line: {label} sets another statusLine{extra}; run `{} init --statusline` to see how to show both",
                     self.justless()
-                ),
-            ),
-            Audit::Shadowed {
-                label,
-                shadowed: None,
-            } => Check::new(
-                Status::Info,
-                format!(
-                    "Status line: {label} sets another statusLine; run `{} init --statusline` to see how to show both",
-                    self.justless()
-                ),
-            ),
-            Audit::Unconfigured => Check::new(
-                Status::Info,
-                format!(
-                    "Status line: not configured (optional: run `{} init --statusline`)",
-                    self.justless()
-                ),
-            ),
-            Audit::Unreadable { label, error } => Check::new(
-                Status::Warn,
-                format!(
-                    "Status line: cannot read {label} ({error}), so doctor cannot tell whether a status line is configured"
-                ),
-            ),
+                ))
+            }
+            Audit::Unconfigured => Check::info(format!(
+                "Status line: not configured (optional: run `{} init --statusline`)",
+                self.justless()
+            )),
+            Audit::Unreadable { label, error } => Check::warn(format!(
+                "Status line: cannot read {label} ({error}), so doctor cannot tell whether a status line is configured"
+            )),
         }
     }
 
@@ -1116,39 +1062,34 @@ impl Doctor<'_> {
         }
         let relative = profile.agent.hook_file();
         let file = relative.display().to_string();
+        let init_cmd = || self.init(&[profile.name], true);
+        let init_fix = || self.init_fix(profile.name, true);
         let text = match fs::read_to_string(self.workspace.root.join(&relative)) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Hooks::none(),
             Err(error) => {
                 return Hooks::problem(
-                    Check::new(Status::Fail, format!("Hooks: cannot read {file}: {error}")).fix(
-                        Fix::Manual(format!(
-                            "Make {file} a readable file, then run `{}`",
-                            self.init(&[profile.name], true)
-                        )),
-                    ),
+                    Check::fail(format!("Hooks: cannot read {file}: {error}")).manual_fix(format!(
+                        "Make {file} a readable file, then run `{}`",
+                        init_cmd()
+                    )),
                 );
             }
         };
         let pending = agents::pending_hooks(self.workspace, profile.agent);
         if profile.agent == Agent::OpenCode {
             return Hooks::problem(match pending {
-                Ok(None) => Check::new(Status::Ok, format!("Plugin: {file} is current")),
-                Ok(Some(_)) => Check::new(
-                    Status::Fail,
-                    format!("Plugin: {file} is from another version of Justless"),
-                )
-                .fix(self.init_fix(profile.name, true)),
+                Ok(None) => Check::ok(format!("Plugin: {file} is current")),
+                Ok(Some(_)) => Check::fail(format!(
+                    "Plugin: {file} is from another version of Justless"
+                ))
+                .fix(init_fix()),
                 Err(_) => {
                     let path = self.shell_path(&file);
-                    Check::new(
-                        Status::Fail,
-                        format!("Plugin: {file} is not managed by Justless, so setup will not replace it"),
-                    )
-                    .fix(Fix::Command(format!(
-                        "mv {path} {path}.bak && {}",
-                        self.init(&[profile.name], true)
-                    )))
+                    Check::fail(format!(
+                        "Plugin: {file} is not managed by Justless, so setup will not replace it"
+                    ))
+                    .cmd_fix(format!("mv {path} {path}.bak && {}", init_cmd()))
                 }
             });
         }
@@ -1160,16 +1101,14 @@ impl Doctor<'_> {
                 let then = if text.contains(&format!("/{tag}")) {
                     String::new()
                 } else {
-                    format!(", then run `{}`", self.init(&[profile.name], true))
+                    format!(", then run `{}`", init_cmd())
                 };
                 return Hooks::problem(
-                    Check::new(
-                        Status::Fail,
-                        format!("Hooks: {file} is not valid JSON ({error})"),
-                    )
-                    .fix(Fix::Manual(format!(
-                        "Fix the JSON in {file}, which setup reads as plain JSON without comments or trailing commas{then}"
-                    ))),
+                    Check::fail(format!("Hooks: {file} is not valid JSON ({error})")).manual_fix(
+                        format!(
+                            "Fix the JSON in {file}, which setup reads as plain JSON without comments or trailing commas{then}"
+                        ),
+                    ),
                 );
             }
             Err(_) => return Hooks::none(),
@@ -1180,13 +1119,12 @@ impl Doctor<'_> {
             .and_then(|fresh| expected_hooks(&fresh));
         let Some((group, expected)) = expected else {
             return Hooks::problem(
-                Check::new(
-                    Status::Fail,
-                    format!("Hooks: cannot work out the hooks setup writes to {file}"),
-                )
-                .fix(Fix::Manual(
-                    "Reinstall justless, since this build cannot produce its own hook file, and report a bug if a fresh install does the same".into(),
-                )),
+                Check::fail(format!(
+                    "Hooks: cannot work out the hooks setup writes to {file}"
+                ))
+                .manual_fix(
+                    "Reinstall justless, since this build cannot produce its own hook file, and report a bug if a fresh install does the same",
+                ),
             );
         };
         let disk = audit_config(profile.agent, &config, &group, &expected);
@@ -1195,11 +1133,9 @@ impl Doctor<'_> {
                 return Hooks::none();
             }
             return Hooks::problem(
-                Check::new(Status::Fail, format!("Hooks: in {file}, {shape}")).fix(Fix::Manual(
-                    format!(
-                        "Fix the structure of {file}, then run `{}`",
-                        self.init(&[profile.name], true)
-                    ),
+                Check::fail(format!("Hooks: in {file}, {shape}")).manual_fix(format!(
+                    "Fix the structure of {file}, then run `{}`",
+                    init_cmd()
                 )),
             );
         }
@@ -1224,97 +1160,79 @@ impl Doctor<'_> {
             let hooks = plural_word(disk.missing.len(), "hook");
             let lacks = format!("Hooks: {file} lacks the {modes} {hooks}");
             problems.push(match &pending {
-                _ if by_path => Check::new(Status::Fail, lacks)
-                    .fix(Fix::Manual(add_by_hand(&file, &group, &expected, &disk))),
-                Ok(Some(_)) if after.missing.is_empty() => {
-                    Check::new(Status::Fail, lacks).fix(self.init_fix(profile.name, true))
+                _ if by_path => {
+                    Check::fail(lacks).manual_fix(add_by_hand(&file, &group, &expected, &disk))
                 }
-                Err(error) => Check::new(
-                    Status::Fail,
-                    format!(
-                        "{lacks}, and setup cannot add {}: {}",
-                        if disk.missing.len() == 1 {
-                            "it"
-                        } else {
-                            "them"
-                        },
-                        self.relative(&format!("{error:#}"))
-                    ),
-                )
-                .fix(self.init_fix(profile.name, true)),
-                _ => Check::new(
-                    Status::Fail,
-                    format!("{lacks}, which setup does not add over the entries it finds"),
-                )
-                .fix(Fix::Manual(format!(
+                Ok(Some(_)) if after.missing.is_empty() => Check::fail(lacks).fix(init_fix()),
+                Err(error) => Check::fail(format!(
+                    "{lacks}, and setup cannot add {}: {}",
+                    if disk.missing.len() == 1 {
+                        "it"
+                    } else {
+                        "them"
+                    },
+                    self.relative(&format!("{error:#}"))
+                ))
+                .fix(init_fix()),
+                _ => Check::fail(format!(
+                    "{lacks}, which setup does not add over the entries it finds"
+                ))
+                .manual_fix(format!(
                     "Remove the Justless entries from {file}, then run `{}`",
-                    self.init(&[profile.name], true)
-                ))),
+                    init_cmd()
+                )),
             });
         } else if !by_path {
             match &pending {
-                Ok(Some(_)) => problems.push(
-                    Check::new(Status::Fail, format!("Hooks: setup would update {file}"))
-                        .fix(self.init_fix(profile.name, true)),
-                ),
+                Ok(Some(_)) => problems
+                    .push(Check::fail(format!("Hooks: setup would update {file}")).fix(init_fix())),
                 // Every hook is in place, so the hooks work, and only a later
                 // `init --hooks` would stop.
                 Err(error) => {
-                    let then = format!(
-                        "so a later `{}` can update it",
-                        self.init(&[profile.name], true)
-                    );
+                    let then = format!("so a later `{}` can update it", init_cmd());
                     let fix = match self.hook_blocker(profile.agent) {
                         Some(blocker) => format!("{blocker}, {then}"),
                         None => format!("Fix what stops setup, {then}"),
                     };
                     notes.push(
-                        Check::new(
-                            Status::Warn,
-                            format!(
-                                "Hooks: setup cannot update {file}: {}",
-                                self.relative(&format!("{error:#}"))
-                            ),
-                        )
-                        .fix(Fix::Manual(fix)),
+                        Check::warn(format!(
+                            "Hooks: setup cannot update {file}: {}",
+                            self.relative(&format!("{error:#}"))
+                        ))
+                        .manual_fix(fix),
                     );
                 }
                 Ok(None) => {}
             }
         }
         if by_path {
-            notes.push(Check::new(
-                Status::Info,
-                format!(
-                    "Hooks: {file} calls justless by its path, {}. Setup looks only for the bare `justless` command, so `init --hooks` would add a second copy of each hook. Update this file by hand.",
-                    disk.paths.join(", ")
-                ),
-            ));
+            notes.push(Check::info(format!(
+                "Hooks: {file} calls justless by its path, {}. Setup looks only for the bare `justless` command, so `init --hooks` would add a second copy of each hook. Update this file by hand.",
+                disk.paths.join(", ")
+            )));
             for path in &disk.paths {
                 if let Some(program) = expand(path)
                     && !executable(&program)
                 {
                     problems.push(
-                        Check::new(
-                            Status::Fail,
-                            format!("Hooks: {file} runs {path}, which is not an executable file"),
-                        )
-                        .fix(Fix::Manual(format!(
+                        Check::fail(format!(
+                            "Hooks: {file} runs {path}, which is not an executable file"
+                        ))
+                        .manual_fix(format!(
                             "In {file}, point the Justless hooks at an installed justless, such as {}",
                             std::env::current_exe()
                                 .map_or_else(|_| "justless".into(), |exe| quote(&exe))
-                        ))),
+                        )),
                     );
                 }
             }
         }
         problems.extend(after.drift.iter().map(|drift| drift.check(&file)));
         problems.extend(disk.unexpected.iter().map(|entry| {
-            Check::new(
-                Status::Warn,
-                format!("Hooks: {file} also runs {entry}, which setup does not write"),
-            )
-            .fix(Fix::Manual(format!("Remove that hook from {file}")))
+            Check::warn(format!(
+                "Hooks: {file} also runs {entry}, which setup does not write"
+            ))
+            .manual_fix(format!("Remove that hook from {file}"))
         }));
         if problems.is_empty() {
             let modes: Vec<&str> = expected.iter().map(Expected::mode).collect();
@@ -1323,10 +1241,10 @@ impl Doctor<'_> {
                 2 => "both Justless hooks".to_owned(),
                 count => format!("all {count} Justless hooks"),
             };
-            problems.push(Check::new(
-                Status::Ok,
-                format!("Hooks: {file} has {all} ({})", modes.join(", ")),
-            ));
+            problems.push(Check::ok(format!(
+                "Hooks: {file} has {all} ({})",
+                modes.join(", ")
+            )));
         }
         problems.extend(notes);
         Hooks {
@@ -1361,8 +1279,7 @@ impl Doctor<'_> {
                 return (
                     false,
                     vec![
-                        Check::new(Status::Fail, format!("Instructions: {name} does not exist"))
-                            .fix(rewrite()),
+                        Check::fail(format!("Instructions: {name} does not exist")).fix(rewrite()),
                     ],
                 );
             }
@@ -1370,13 +1287,8 @@ impl Doctor<'_> {
                 return (
                     false,
                     vec![
-                        Check::new(
-                            Status::Fail,
-                            format!("Instructions: cannot read {name}: {error}"),
-                        )
-                        .fix(Fix::Manual(format!(
-                            "Make {name} a readable file, then run `{init}`"
-                        ))),
+                        Check::fail(format!("Instructions: cannot read {name}: {error}"))
+                            .manual_fix(format!("Make {name} a readable file, then run `{init}`")),
                     ],
                 );
             }
@@ -1386,40 +1298,26 @@ impl Doctor<'_> {
         let imported =
             profile.agent == Agent::Claude && agents::imported_instructions(root, false).is_some();
         let check = match state {
-            Block::Current | Block::Stale if imported => Check::new(
-                Status::Fail,
-                format!(
-                    "Instructions: {name} has its own Justless block and imports AGENTS.md, which has one too, so Claude Code loads it twice"
-                ),
-            )
+            Block::Current | Block::Stale if imported => Check::fail(format!(
+                "Instructions: {name} has its own Justless block and imports AGENTS.md, which has one too, so Claude Code loads it twice"
+            ))
             .fix(rewrite()),
-            Block::Current => Check::new(
-                Status::Ok,
-                format!("Instructions: {name} has the current Justless block"),
-            ),
-            Block::Stale => Check::new(
-                Status::Fail,
-                format!("Instructions: {name} has an older Justless block"),
-            )
-            .fix(rewrite()),
-            Block::Broken(why) => {
-                Check::new(Status::Fail, format!("Instructions: {name} has {why}")).fix(
-                    Fix::Manual(format!(
-                        "Remove the partial Justless section from {name}, then run `{init}`"
-                    )),
-                )
+            Block::Current => Check::ok(format!("Instructions: {name} has the current Justless block")),
+            Block::Stale => {
+                Check::fail(format!("Instructions: {name} has an older Justless block"))
+                    .fix(rewrite())
             }
-            Block::Absent => match (profile.agent == Agent::Claude)
+            Block::Broken(why) => Check::fail(format!("Instructions: {name} has {why}"))
+                .manual_fix(format!(
+                    "Remove the partial Justless section from {name}, then run `{init}`"
+                )),
+            Block::Absent => (profile.agent == Agent::Claude)
                 .then(|| self.imported_block(name, &text))
                 .flatten()
-            {
-                Some(check) => check,
-                None => Check::new(
-                    Status::Fail,
-                    format!("Instructions: {name} has no Justless block"),
-                )
-                .fix(rewrite()),
-            },
+                .unwrap_or_else(|| {
+                    Check::fail(format!("Instructions: {name} has no Justless block"))
+                        .fix(rewrite())
+                }),
         };
         (state != Block::Absent || imported, vec![check])
     }
@@ -1452,37 +1350,30 @@ impl Doctor<'_> {
             };
             return Some(match block_state(&imported) {
                 Block::Absent => continue,
-                Block::Current => Check::new(
-                    Status::Ok,
-                    format!(
-                        "Instructions: {name} imports {target}, which has the current Justless block"
-                    ),
-                ),
-                Block::Stale => Check::new(
-                    Status::Fail,
-                    format!(
-                        "Instructions: {name} imports {target}, which has an older Justless block"
-                    ),
-                )
+                Block::Current => Check::ok(format!(
+                    "Instructions: {name} imports {target}, which has the current Justless block"
+                )),
+                Block::Stale => Check::fail(format!(
+                    "Instructions: {name} imports {target}, which has an older Justless block"
+                ))
                 .fix(match owner {
                     Some(owner) => self.init_fix(owner, false),
                     None => Fix::Manual(format!(
                         "Update the Justless section in {target} to the one setup writes into AGENTS.md"
                     )),
                 }),
-                Block::Broken(why) => Check::new(
-                    Status::Fail,
-                    format!("Instructions: {name} imports {target}, which has {why}"),
-                )
-                .fix(Fix::Manual(match owner {
-                    Some(owner) => format!(
-                        "Remove the partial Justless section from {target}, then run `{}`",
-                        self.init(&[owner], false)
-                    ),
-                    None => format!(
-                        "Replace the partial Justless section in {target} with the one setup writes into AGENTS.md"
-                    ),
-                })),
+                Block::Broken(why) => {
+                    Check::fail(format!("Instructions: {name} imports {target}, which has {why}"))
+                        .manual_fix(match owner {
+                            Some(owner) => format!(
+                                "Remove the partial Justless section from {target}, then run `{}`",
+                                self.init(&[owner], false)
+                            ),
+                            None => format!(
+                                "Replace the partial Justless section in {target} with the one setup writes into AGENTS.md"
+                            ),
+                        })
+                }
             });
         }
         None
@@ -1512,63 +1403,22 @@ impl Doctor<'_> {
                 targets.push((user_path, file));
             }
             for (path, file) in targets {
-                let text = match fs::read_to_string(&path) {
-                    Ok(text) if text.contains("justless") => text,
-                    _ => continue,
-                };
-                let label = client.label();
-                let entry = if client == Client::Codex {
-                    match text.parse::<toml_edit::DocumentMut>() {
-                        Ok(document) => document
-                            .get("mcp_servers")
-                            .and_then(|servers| servers.get("justless"))
-                            .map(|entry| {
-                                let args = entry
-                                    .get("args")
-                                    .and_then(|args| args.as_array())
-                                    .map(|args| {
-                                        args.iter()
-                                            .filter_map(|arg| arg.as_str().map(str::to_owned))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let command = entry
-                                    .get("command")
-                                    .and_then(|command| command.as_str())
-                                    .unwrap_or_default();
-                                (command.to_owned(), args)
-                            }),
-                        Err(error) => {
-                            checks.push(Check::new(
-                                Status::Warn,
-                                format!("{label}: {file} is not valid TOML, so doctor cannot check its justless server ({error})"),
-                            ));
-                            continue;
-                        }
-                    }
-                } else {
-                    match serde_json::from_str::<Value>(&text) {
-                        Ok(config) => config
-                            .get(client.servers_key())
-                            .and_then(|servers| servers.get("justless"))
-                            .map(|entry| {
-                                (
-                                    entry["command"].as_str().unwrap_or_default().to_owned(),
-                                    strings(&entry["args"]),
-                                )
-                            }),
-                        Err(_) => {
-                            checks.push(Check::new(
-                                Status::Warn,
-                                format!("{label}: {file} is not plain JSON, perhaps because it has comments, so doctor cannot check its justless server"),
-                            ));
-                            continue;
-                        }
-                    }
-                };
-                let Some((command, args)) = entry else {
+                let Ok(text) = fs::read_to_string(&path) else {
                     continue;
                 };
+                if !text.contains("justless") {
+                    continue;
+                }
+                let label = client.label();
+                let entry = match parse_mcp_entry(client, &text, label, &file) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => continue,
+                    Err(check) => {
+                        checks.push(check);
+                        continue;
+                    }
+                };
+                let (command, args) = entry;
                 let shown = std::iter::once(command.as_str())
                     .chain(args.iter().map(String::as_str))
                     .collect::<Vec<_>>()
@@ -1577,12 +1427,12 @@ impl Doctor<'_> {
                 let program = Path::new(&command);
                 // `--root`, the one global option, may come before the subcommand.
                 let mut rest = args.as_slice();
-                loop {
-                    match rest {
-                        [flag, _, tail @ ..] if flag == "--root" => rest = tail,
-                        [flag, tail @ ..] if flag.starts_with("--root=") => rest = tail,
-                        _ => break,
-                    }
+                while let Some(next) = match rest {
+                    [flag, _, tail @ ..] if flag == "--root" => Some(tail),
+                    [flag, tail @ ..] if flag.starts_with("--root=") => Some(tail),
+                    _ => None,
+                } {
+                    rest = next;
                 }
                 let problem = if rest.first().map(String::as_str) != Some("mcp") {
                     Some((
@@ -1597,16 +1447,13 @@ impl Doctor<'_> {
                 } else {
                     None
                 };
-                checks.push(if let Some((why, key, value)) = problem {
-                    Check::new(
-                        Status::Fail,
-                        format!("{label}: {file} runs `{shown}`, {why}"),
-                    )
-                    .fix(Fix::Manual(format!(
-                        "In {file}, set the justless server's {key} to {value}"
-                    )))
-                } else {
-                    Check::new(Status::Ok, format!("{label}: {file} runs `{shown}`"))
+                checks.push(match problem {
+                    Some((why, key, value)) => {
+                        Check::fail(format!("{label}: {file} runs `{shown}`, {why}")).manual_fix(
+                            format!("In {file}, set the justless server's {key} to {value}"),
+                        )
+                    }
+                    None => Check::ok(format!("{label}: {file} runs `{shown}`")),
                 });
             }
         }
@@ -1619,37 +1466,35 @@ impl Doctor<'_> {
         let directory = self.shell_path(".justless");
         let mut checks = Vec::new();
         let mut exists = true;
+        let non_dir = |label: &str, target: &str, meta: &fs::Metadata, its: bool| {
+            let kind = if meta.file_type().is_symlink() {
+                "link"
+            } else {
+                "file"
+            };
+            let possessive = if its { "its " } else { "" };
+            Check::fail(format!(
+                "{label} is a {kind}, but Justless keeps {possessive}state in a directory there"
+            ))
+            .cmd_fix(format!("mv {target} {target}.bak"))
+        };
         match fs::symlink_metadata(state) {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 exists = false;
-                checks.push(Check::new(
-                    Status::Info,
+                checks.push(Check::info(
                     ".justless/ does not exist yet. The first routed command, query or `justless init` creates it.",
                 ));
             }
             Err(error) => checks.push(
-                Check::new(Status::Fail, format!("Cannot inspect .justless/: {error}")).fix(
-                    Fix::Manual(format!(
-                        "Give your user access to {} and its .justless/ directory; `ls -ld {}` shows their owners and modes",
-                        root.display(),
-                        self.shell_path(".")
-                    )),
-                ),
+                Check::fail(format!("Cannot inspect .justless/: {error}")).manual_fix(format!(
+                    "Give your user access to {} and its .justless/ directory; `ls -ld {}` shows their owners and modes",
+                    root.display(),
+                    self.shell_path(".")
+                )),
             ),
-            Ok(metadata) if !metadata.is_dir() => checks.push(
-                Check::new(
-                    Status::Fail,
-                    format!(
-                        ".justless is a {}, but Justless keeps its state in a directory there",
-                        if metadata.file_type().is_symlink() {
-                            "link"
-                        } else {
-                            "file"
-                        }
-                    ),
-                )
-                .fix(Fix::Command(format!("mv {directory} {directory}.bak"))),
-            ),
+            Ok(metadata) if !metadata.is_dir() => {
+                checks.push(non_dir(".justless", &directory, &metadata, true));
+            }
             Ok(metadata) => {
                 let before = checks.len();
                 let broken_dir = STATE_DIRECTORIES
@@ -1663,20 +1508,7 @@ impl Doctor<'_> {
                 if let Some((path, meta)) = broken_dir {
                     let shown = path.strip_prefix(root).unwrap_or(&path).display().to_string();
                     let target = self.shell_path(&shown);
-                    checks.push(
-                        Check::new(
-                            Status::Fail,
-                            format!(
-                                "{shown} is a {}, but Justless keeps state in a directory there",
-                                if meta.file_type().is_symlink() {
-                                    "link"
-                                } else {
-                                    "file"
-                                }
-                            ),
-                        )
-                        .fix(Fix::Command(format!("mv {target} {target}.bak"))),
-                    );
+                    checks.push(non_dir(&shown, &target, &meta, false));
                 }
                 // State files are replaced by a rename, so only their directories
                 // need write access. Lock files are opened for reading and writing.
@@ -1702,84 +1534,53 @@ impl Doctor<'_> {
                             "{shown} cannot be opened for reading and writing, so commands that take this lock fail"
                         )
                     };
-                    checks.push(Check::new(Status::Fail, message).fix(Fix::Command(fix)));
+                    checks.push(Check::fail(message).cmd_fix(fix));
                 }
                 if shared(&metadata) {
                     checks.push(
-                        Check::new(
-                            Status::Warn,
+                        Check::warn(
                             ".justless/ is readable by other users, and captured output can include secrets",
                         )
-                        .fix(Fix::Command(format!("chmod 700 {directory}"))),
+                        .cmd_fix(format!("chmod 700 {directory}")),
                     );
                 }
                 if !state.join(".gitignore").is_file() {
                     checks.push(
-                        Check::new(
-                            Status::Warn,
+                        Check::warn(
                             ".justless/ has no .gitignore of its own, so Git can see archived output",
                         )
-                        .fix(Fix::Command(format!(
-                            "printf '*\\n' > {directory}/.gitignore"
-                        ))),
+                        .cmd_fix(format!("printf '*\\n' > {directory}/.gitignore")),
                     );
                 }
                 if checks.len() == before {
-                    checks.push(Check::new(
-                        Status::Ok,
-                        if cfg!(unix) {
-                            ".justless/ is writable, private and has its own .gitignore"
-                        } else {
-                            ".justless/ is writable and has its own .gitignore"
-                        },
-                    ));
+                    checks.push(Check::ok(if cfg!(unix) {
+                        ".justless/ is writable, private and has its own .gitignore"
+                    } else {
+                        ".justless/ is writable and has its own .gitignore"
+                    }));
                 }
             }
         }
-        let settings = match fs::symlink_metadata(root.join(".justless.toml")) {
-            Ok(_) => Some(self.workspace.settings()),
-            Err(_) => None,
-        };
+        let settings = fs::symlink_metadata(root.join(".justless.toml"))
+            .ok()
+            .map(|_| self.workspace.settings());
         if exists {
-            checks.push(
-                match (facts.index_bytes, facts.index_format, facts.index_saved) {
-                    (Some(bytes), Some("index.bin"), Some(saved)) => Check::new(
-                        Status::Ok,
-                        format!(
-                            "Index: {} (index.bin), saved {}",
-                            human_bytes(bytes),
-                            ago(saved)
-                        ),
-                    ),
-                    (Some(bytes), Some("index.bin"), None) => Check::new(
-                        Status::Ok,
-                        format!("Index: {} (index.bin)", human_bytes(bytes)),
-                    ),
-                    (Some(bytes), Some("index.json"), Some(saved)) => Check::new(
-                        Status::Ok,
-                        format!(
-                            "Index: {} (legacy index.json), saved {}",
-                            human_bytes(bytes),
-                            ago(saved)
-                        ),
-                    ),
-                    (Some(bytes), Some("index.json"), None) => Check::new(
-                        Status::Ok,
-                        format!("Index: {} (legacy index.json)", human_bytes(bytes)),
-                    ),
-                    (Some(bytes), _, Some(saved)) => Check::new(
-                        Status::Ok,
-                        format!("Index: {}, saved {}", human_bytes(bytes), ago(saved)),
-                    ),
-                    (Some(bytes), _, None) => {
-                        Check::new(Status::Ok, format!("Index: {}", human_bytes(bytes)))
-                    }
-                    _ => Check::new(
-                        Status::Info,
-                        "No index yet. The session-start hook or the first query builds it.",
-                    ),
-                },
-            );
+            checks.push(match facts.index_bytes {
+                Some(bytes) => {
+                    let kind = match facts.index_format {
+                        Some("index.bin") => " (index.bin)",
+                        Some("index.json") => " (legacy index.json)",
+                        _ => "",
+                    };
+                    let saved = facts
+                        .index_saved
+                        .map_or_else(String::new, |s| format!(", saved {}", ago(s)));
+                    Check::ok(format!("Index: {}{kind}{saved}", human_bytes(bytes)))
+                }
+                None => Check::info(
+                    "No index yet. The session-start hook or the first query builds it.",
+                ),
+            });
             checks.push(facts.runs_check());
             let limits = match &settings {
                 Some(Ok(settings)) => retention(settings),
@@ -1802,29 +1603,24 @@ impl Doctor<'_> {
                     shared_dir.display()
                 ),
             };
-            checks.push(Check::new(Status::Info, message));
+            checks.push(Check::info(message));
         }
         match settings {
             Some(Ok(settings)) => {
-                checks.push(Check::new(Status::Ok, ".justless.toml is valid"));
+                checks.push(Check::ok(".justless.toml is valid"));
                 if settings.lossless_only {
-                    checks.push(Check::new(
-                        Status::Info,
+                    checks.push(Check::info(
                         "lossless_only = true (bijective views only; lossy previews & outlines disabled)",
                     ));
                 }
             }
             Some(Err(error)) => checks.push(
-                Check::new(
-                    Status::Fail,
-                    format!(
-                        ".justless.toml: {error:#}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed."
-                    ),
-                )
-                .fix(Fix::Manual(
-                    "Fix .justless.toml; the Configuration section of docs/reference.md lists its keys"
-                        .into(),
-                )),
+                Check::fail(format!(
+                    ".justless.toml: {error:#}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed."
+                ))
+                .manual_fix(
+                    "Fix .justless.toml; the Configuration section of docs/reference.md lists its keys",
+                ),
             ),
             None => {}
         }
@@ -1936,6 +1732,13 @@ impl Doctor<'_> {
     }
 
     fn json(&self, report: &Report) -> Value {
+        let fix_val = |manual: bool, text: String| {
+            if manual {
+                json!({"manual": text})
+            } else {
+                json!({"command": text})
+            }
+        };
         let sections: Vec<Value> = report
             .sections
             .iter()
@@ -1947,9 +1750,8 @@ impl Doctor<'_> {
                         json!({
                             "status": check.status.name(),
                             "message": check.message,
-                            "fix": check.fix.as_ref().map(|fix| match fix {
-                                Fix::Manual(text) => json!({"manual": text}),
-                                _ => json!({"command": self.fix_text(fix)}),
+                            "fix": check.fix.as_ref().map(|fix| {
+                                fix_val(matches!(fix, Fix::Manual(_)), self.fix_text(fix))
                             }),
                         })
                     })
@@ -1968,12 +1770,60 @@ impl Doctor<'_> {
             "problems": problems,
             "warnings": report.count(Status::Warn),
             "sections": sections,
-            "fixes": self.fixes(report).into_iter().map(|(manual, fix)| {
-                if manual { json!({"manual": fix}) } else { json!({"command": fix}) }
-            }).collect::<Vec<_>>(),
+            "fixes": self.fixes(report).into_iter().map(|(manual, fix)| fix_val(manual, fix)).collect::<Vec<_>>(),
             "agents": report.agents,
             "state": report.facts.as_ref().map(Facts::json),
         })
+    }
+}
+
+/// Parses the `justless` MCP server entry from a client's TOML or JSON config.
+fn parse_mcp_entry(
+    client: Client,
+    text: &str,
+    label: &str,
+    file: &str,
+) -> std::result::Result<Option<(String, Vec<String>)>, Check> {
+    if client == Client::Codex {
+        let document = text.parse::<toml_edit::DocumentMut>().map_err(|error| {
+            Check::warn(format!(
+                "{label}: {file} is not valid TOML, so doctor cannot check its justless server ({error})"
+            ))
+        })?;
+        Ok(document
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("justless"))
+            .map(|entry| {
+                let args = entry
+                    .get("args")
+                    .and_then(|args| args.as_array())
+                    .map(|args| {
+                        args.iter()
+                            .filter_map(|arg| arg.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let command = entry
+                    .get("command")
+                    .and_then(|command| command.as_str())
+                    .unwrap_or_default();
+                (command.to_owned(), args)
+            }))
+    } else {
+        let config = serde_json::from_str::<Value>(text).map_err(|_| {
+            Check::warn(format!(
+                "{label}: {file} is not plain JSON, perhaps because it has comments, so doctor cannot check its justless server"
+            ))
+        })?;
+        Ok(config
+            .get(client.servers_key())
+            .and_then(|servers| servers.get("justless"))
+            .map(|entry| {
+                (
+                    entry["command"].as_str().unwrap_or_default().to_owned(),
+                    strings(&entry["args"]),
+                )
+            }))
     }
 }
 
@@ -2120,6 +1970,13 @@ fn head(command: &str) -> &str {
     command.split("||").next().unwrap_or_default().trim()
 }
 
+/// Command strings stored directly under `"command"` or `"bash"` in a hook JSON object.
+fn direct_commands(object: &Value) -> impl Iterator<Item = &str> {
+    ["command", "bash"]
+        .into_iter()
+        .filter_map(|key| object.get(key)?.as_str())
+}
+
 /// The hooks in a fresh hook file, under its one object-valued key.
 fn expected_hooks(fresh: &Value) -> Option<(String, Vec<Expected>)> {
     let (group, events) = fresh
@@ -2130,29 +1987,26 @@ fn expected_hooks(fresh: &Value) -> Option<(String, Vec<Expected>)> {
     for (event, entries) in events.as_object()? {
         for entry in entries.as_array()? {
             let entry = entry.as_object()?;
+            let mut push = |handler: &Map<String, Value>, flat: bool| -> Option<()> {
+                let command = handler
+                    .get("command")
+                    .or_else(|| flat.then(|| handler.get("bash")).flatten())?;
+                expected.push(Expected {
+                    event: event.clone(),
+                    command: head(command.as_str()?).to_owned(),
+                    flat,
+                    entry: entry.clone(),
+                    handler: handler.clone(),
+                });
+                Some(())
+            };
             match entry.get("hooks").and_then(Value::as_array) {
                 Some(handlers) => {
                     for handler in handlers {
-                        let handler = handler.as_object()?;
-                        expected.push(Expected {
-                            event: event.clone(),
-                            command: head(handler.get("command")?.as_str()?).to_owned(),
-                            flat: false,
-                            entry: entry.clone(),
-                            handler: handler.clone(),
-                        });
+                        push(handler.as_object()?, false)?;
                     }
                 }
-                None => {
-                    let command = entry.get("command").or_else(|| entry.get("bash"))?;
-                    expected.push(Expected {
-                        event: event.clone(),
-                        command: head(command.as_str()?).to_owned(),
-                        flat: true,
-                        entry: entry.clone(),
-                        handler: entry.clone(),
-                    });
-                }
+                None => push(entry, true)?,
             }
         }
     }
@@ -2276,10 +2130,7 @@ fn audit_config(agent: Agent, config: &Value, group: &str, expected: &[Expected]
         match hit {
             Some((entry, handler)) => {
                 audit.found += 1;
-                for text in ["command", "bash"]
-                    .iter()
-                    .filter_map(|key| handler.get(key)?.as_str())
-                {
+                for text in direct_commands(handler) {
                     if let (_, Some(path)) = unqualified(text)
                         && !audit.paths.contains(&path)
                     {
@@ -2311,20 +2162,15 @@ fn audit_config(agent: Agent, config: &Value, group: &str, expected: &[Expected]
 
 /// The handler commands of a hook entry, flat or grouped.
 fn commands(entry: &Value) -> Vec<&str> {
-    let mut found: Vec<&str> = ["command", "bash"]
-        .iter()
-        .filter_map(|key| entry.get(key)?.as_str())
-        .collect();
-    for handler in entry
-        .get("hooks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(command) = handler.get("command").and_then(Value::as_str) {
-            found.push(command);
-        }
-    }
+    let mut found: Vec<&str> = direct_commands(entry).collect();
+    found.extend(
+        entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|handler| handler.get("command")?.as_str()),
+    );
     found
 }
 
@@ -2647,18 +2493,15 @@ impl Facts {
                 facts.last_observation = facts.last_observation.max(Some(modified));
             }
         }
-        if let Ok(metadata) = fs::symlink_metadata(state.join("index.bin"))
-            && metadata.is_file()
-        {
-            facts.index_bytes = Some(metadata.len());
-            facts.index_saved = metadata.modified().ok().map(millis);
-            facts.index_format = Some("index.bin");
-        } else if let Ok(metadata) = fs::symlink_metadata(state.join("index.json"))
-            && metadata.is_file()
-        {
-            facts.index_bytes = Some(metadata.len());
-            facts.index_saved = metadata.modified().ok().map(millis);
-            facts.index_format = Some("index.json");
+        for name in ["index.bin", "index.json"] {
+            if let Ok(metadata) = fs::symlink_metadata(state.join(name))
+                && metadata.is_file()
+            {
+                facts.index_bytes = Some(metadata.len());
+                facts.index_saved = metadata.modified().ok().map(millis);
+                facts.index_format = Some(name);
+                break;
+            }
         }
         let activity = fs::read(state.join("activity.json"))
             .ok()
@@ -2679,7 +2522,7 @@ impl Facts {
                     plural(self.passed_through as usize, "command")
                 );
             }
-            return Check::new(Status::Info, message);
+            return Check::info(message);
         }
         let mut message = format!("Runs: {} captured", self.runs);
         if self.scanned < self.runs {
@@ -2708,7 +2551,7 @@ impl Facts {
                 plural(self.passed_through as usize, "other command")
             );
         }
-        Check::new(Status::Ok, message)
+        Check::ok(message)
     }
 
     fn archive_check(&self, limits: Option<(usize, u64)>) -> Check {
@@ -2727,13 +2570,10 @@ impl Facts {
             String::new()
         };
         match limits {
-            None => Check::new(
-                Status::Info,
-                format!(
-                    "Archive: {at_least}{} of run output{observations}. Justless deletes none of it; remove old run directories under .justless/runs/ to reclaim space.",
-                    human_bytes(self.run_bytes)
-                ),
-            ),
+            None => Check::info(format!(
+                "Archive: {at_least}{} of run output{observations}. Justless deletes none of it; remove old run directories under .justless/runs/ to reclaim space.",
+                human_bytes(self.run_bytes)
+            )),
             Some((max_runs, max_bytes)) => {
                 let over = self.runs > max_runs || self.run_bytes > max_bytes;
                 Check::new(
@@ -2776,17 +2616,56 @@ impl Facts {
     }
 }
 
-/// A key that is the same for every hard link to one file.
 #[cfg(unix)]
-fn identity(metadata: &fs::Metadata, _: &Path) -> (u64, u64, PathBuf) {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino(), PathBuf::new())
+mod platform {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    /// A key that is the same for every hard link to one file.
+    pub(super) fn identity(metadata: &fs::Metadata, _: &Path) -> (u64, u64, PathBuf) {
+        (metadata.dev(), metadata.ino(), PathBuf::new())
+    }
+
+    /// Whether a directory grants any access to other users.
+    pub(super) fn shared(metadata: &fs::Metadata) -> bool {
+        metadata.permissions().mode() & 0o077 != 0
+    }
+
+    /// Whether `path` belongs to another user than the project root does.
+    pub(super) fn foreign(path: &Path, root: &Path) -> bool {
+        matches!((fs::metadata(path), fs::metadata(root)), (Ok(p), Ok(r)) if p.uid() != r.uid())
+    }
+
+    pub(super) fn executable(path: &Path) -> bool {
+        fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
 }
 
 #[cfg(not(unix))]
-fn identity(_: &fs::Metadata, path: &Path) -> (u64, u64, PathBuf) {
-    (0, 0, path.to_path_buf())
+mod platform {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn identity(_: &fs::Metadata, path: &Path) -> (u64, u64, PathBuf) {
+        (0, 0, path.to_path_buf())
+    }
+
+    pub(super) fn shared(_: &fs::Metadata) -> bool {
+        false
+    }
+
+    pub(super) fn foreign(_: &Path, _: &Path) -> bool {
+        false
+    }
+
+    pub(super) fn executable(path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    }
 }
+
+use platform::{executable, foreign, identity, shared};
 
 /// Whether this user can create files in a directory, or open a file for
 /// reading and writing.
@@ -2804,33 +2683,6 @@ fn writable(path: &Path) -> bool {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 fn writable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| !metadata.permissions().readonly())
-}
-
-/// Whether a directory grants any access to other users.
-#[cfg(unix)]
-fn shared(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o077 != 0
-}
-
-#[cfg(not(unix))]
-fn shared(_: &fs::Metadata) -> bool {
-    false
-}
-
-/// Whether `path` belongs to another user than the project root does.
-#[cfg(unix)]
-fn foreign(path: &Path, root: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(path), fs::metadata(root)) {
-        (Ok(path), Ok(root)) => path.uid() != root.uid(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn foreign(_: &Path, _: &Path) -> bool {
-    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2858,18 +2710,6 @@ fn on_path(program: &str) -> Vec<PathBuf> {
         }
     }
     found
-}
-
-#[cfg(unix)]
-fn executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 fn same_file(path: &Path, canonical: Option<&Path>) -> bool {
@@ -2988,21 +2828,18 @@ fn machine_section(project: Option<&Workspace>) -> Section {
     };
     let file = home.join("projects.json");
     let projects = crate::registry::projects();
-    section.checks.push(Check::new(
-        Status::Info,
-        if projects.is_empty() {
-            format!(
-                "Project registry: none yet at {}. Justless lists each project there as it uses it, for `stats --all` and finding runs from another project.",
-                file.display()
-            )
-        } else {
-            format!(
-                "Project registry: {} at {}",
-                plural(projects.len(), "project"),
-                file.display()
-            )
-        },
-    ));
+    section.push(Check::info(if projects.is_empty() {
+        format!(
+            "Project registry: none yet at {}. Justless lists each project there as it uses it, for `stats --all` and finding runs from another project.",
+            file.display()
+        )
+    } else {
+        format!(
+            "Project registry: {} at {}",
+            plural(projects.len(), "project"),
+            file.display()
+        )
+    }));
     let hooked = crate::registry::hooked_projects();
     if !hooked.is_empty() {
         const SHOWN: usize = 8;
@@ -3014,10 +2851,10 @@ fn machine_section(project: Option<&Workspace>) -> Section {
         if hooked.len() > SHOWN {
             names.push(format!("and {} more", hooked.len() - SHOWN));
         }
-        section.checks.push(Check::new(
-            Status::Info,
-            format!("Projects with Justless hooks: {}", names.join("; ")),
-        ));
+        section.push(Check::info(format!(
+            "Projects with Justless hooks: {}",
+            names.join("; ")
+        )));
     }
     section
 }
@@ -3027,8 +2864,7 @@ fn machine_section(project: Option<&Workspace>) -> Section {
 fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
     let installed = crate::global::installed();
     if installed.is_empty() {
-        return vec![Check::new(
-            Status::Info,
+        return vec![Check::info(
             "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex and Antigravity CLI that work in every project.",
         )];
     }
@@ -3041,27 +2877,19 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
             _ => "agy",
         };
         if hooks.global > 0 {
-            checks.push(Check::new(
-                Status::Ok,
-                format!(
-                    "Global hooks for {}: {} in {file}",
-                    hooks.label,
-                    plural(hooks.global, "handler")
-                ),
-            ));
+            checks.push(Check::ok(format!(
+                "Global hooks for {}: {} in {file}",
+                hooks.label,
+                plural(hooks.global, "handler")
+            )));
         }
         if hooks.incomplete {
             checks.push(
-                Check::new(
-                    Status::Warn,
-                    format!(
-                        "{file} lacks global {} hooks this version adds",
-                        hooks.label
-                    ),
-                )
-                .fix(Fix::Command(format!(
-                    "justless init --global --agent {name}"
-                ))),
+                Check::warn(format!(
+                    "{file} lacks global {} hooks this version adds",
+                    hooks.label
+                ))
+                .cmd_fix(format!("justless init --global --agent {name}")),
             );
         }
         if hooks.plain > 0 {
@@ -3071,46 +2899,38 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
                 ""
             };
             checks.push(
-                Check::new(
-                    Status::Warn,
-                    format!(
-                        "{file} runs {} without --global{both}. Such a handler serves the directory the client starts in, not the project of each call",
-                        plural(hooks.plain, "Justless hook")
-                    ),
-                )
-                .fix(Fix::Manual(format!(
+                Check::warn(format!(
+                    "{file} runs {} without --global{both}. Such a handler serves the directory the client starts in, not the project of each call",
+                    plural(hooks.plain, "Justless hook")
+                ))
+                .manual_fix(format!(
                     "Remove the `justless hook-{name}` handlers without --global from {file}, then run `justless init --global --agent {name}`"
-                ))),
+                )),
             );
         }
         let Some(workspace) = project.filter(|_| hooks.global > 0) else {
             continue;
         };
         use crate::global::Skip;
-        checks.push(Check::new(
-            Status::Info,
+        let label = hooks.label;
+        checks.push(Check::info(
             match crate::global::skip(hooks.agent, None, &workspace.cwd, workspace) {
                 Some(Skip::OptedOut) => format!(
-                    "This project sets global_hooks = false, so the global {} hooks leave it alone",
-                    hooks.label
+                    "This project sets global_hooks = false, so the global {label} hooks leave it alone"
                 ),
                 Some(Skip::Unreadable) => format!(
-                    "This project's .justless.toml fails to load, so the global {} hooks leave it alone",
-                    hooks.label
+                    "This project's .justless.toml fails to load, so the global {label} hooks leave it alone"
                 ),
                 Some(Skip::ProjectHooks) => format!(
-                    "This project's own {} hooks take precedence, so the global ones leave it alone",
-                    hooks.label
+                    "This project's own {label} hooks take precedence, so the global ones leave it alone"
                 ),
                 Some(Skip::Unmarked) => format!(
-                    "The global {} hooks leave this folder alone: neither it nor a parent has .git, .justless/, .justless.toml or a project file",
-                    hooks.label
+                    "The global {label} hooks leave this folder alone: neither it nor a parent has .git, .justless/, .justless.toml or a project file"
                 ),
                 Some(Skip::Outside) => format!(
-                    "The global {} hooks leave this folder alone: it is the home directory, the filesystem root or a client's config directory",
-                    hooks.label
+                    "The global {label} hooks leave this folder alone: it is the home directory, the filesystem root or a client's config directory"
                 ),
-                None => format!("The global {} hooks serve this project", hooks.label),
+                None => format!("The global {label} hooks serve this project"),
             },
         ));
     }
