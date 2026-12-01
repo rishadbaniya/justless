@@ -1,5 +1,4 @@
 //! Compact records point back to inclusive line ranges in the original stdout.
-use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -8,6 +7,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::view_util::{
+    StreamRangeTag, find_ascii_ci as find_ignore_ascii_case, is_zero, short_slice,
+    starts_with_ascii_ci as starts_with_ignore_ascii_case, stdout_tag, strip_ansi_cow,
+};
 
 /// Default budget for the middle "Compact Diff" tier when `Summary::render` does not
 /// receive an explicit budget from `capture.rs`.
@@ -154,10 +158,6 @@ struct CompactHunk {
 
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1320,26 +1320,8 @@ impl Parser {
             .and_then(|s| s.strip_suffix(" ... FAILED"))
         {
             Some((name, ""))
-        } else if let Some(rest) = line
-            .strip_prefix("FAIL [")
-            .or_else(|| line.strip_prefix("TIMEOUT ["))
-            && let Some((_, tail)) = rest.split_once("] ")
-        {
-            let name = tail.trim_start();
-            // Nextest retry lines prefix the test name with `(1/2) `.
-            let name = name
-                .strip_prefix('(')
-                .and_then(|s| s.split_once(") "))
-                .filter(|(tries, _)| {
-                    tries.split_once('/').is_some_and(|(a, b)| {
-                        !a.is_empty()
-                            && !b.is_empty()
-                            && a.bytes().all(|c| c.is_ascii_digit())
-                            && b.bytes().all(|c| c.is_ascii_digit())
-                    })
-                })
-                .map_or(name, |(_, rest)| rest.trim_start());
-            (!name.is_empty()).then_some((name, ""))
+        } else if let Some((_, name)) = crate::cargo_tests::nextest_failure(line) {
+            Some((name, ""))
         } else if self.cargo.is_none()
             && !self.go_tests
             && let Some(entry) = line
@@ -1652,13 +1634,7 @@ impl RspecScan {
                         && !trimmed.starts_with("(compared using")
                         && !trimmed.starts_with("Shared Example Group:")
                     {
-                        let snippet = short(trimmed, 180);
-                        item.detail = if item.detail.is_empty() {
-                            snippet
-                        } else {
-                            short(&format!("{} {snippet}", item.detail), 360)
-                        };
-                        item.digest = crate::capture::source_digest(item.detail.as_bytes());
+                        append_item_snippet(item, trimmed);
                         self.capture_after_error -= 1;
                     }
                 }
@@ -1689,13 +1665,7 @@ impl RspecScan {
                     if trimmed.starts_with("# ") {
                         self.detail_lines = 3;
                     } else if self.detail_lines < 3 {
-                        let snippet = short(trimmed, 180);
-                        item.detail = if item.detail.is_empty() {
-                            snippet
-                        } else {
-                            short(&format!("{} {snippet}", item.detail), 360)
-                        };
-                        item.digest = crate::capture::source_digest(item.detail.as_bytes());
+                        append_item_snippet(item, trimmed);
                         self.detail_lines += 1;
                     }
                 }
@@ -1817,13 +1787,7 @@ impl PhpunitScan {
                     }
                     item.last = n;
                     if !self.saw_blank_after_detail && self.detail_lines < 3 {
-                        let snippet = short(trimmed, 180);
-                        item.detail = if item.detail.is_empty() {
-                            snippet
-                        } else {
-                            short(&format!("{} {snippet}", item.detail), 360)
-                        };
-                        item.digest = crate::capture::source_digest(item.detail.as_bytes());
+                        append_item_snippet(item, trimmed);
                         self.detail_lines += 1;
                     }
                 }
@@ -1842,13 +1806,7 @@ impl PhpunitScan {
                         && !trimmed.starts_with("at ")
                         && !trimmed.contains('▕')
                     {
-                        let snippet = short(trimmed, 180);
-                        item.detail = if item.detail.is_empty() {
-                            snippet
-                        } else {
-                            short(&format!("{} {snippet}", item.detail), 360)
-                        };
-                        item.digest = crate::capture::source_digest(item.detail.as_bytes());
+                        append_item_snippet(item, trimmed);
                         self.detail_lines += 1;
                     }
                 }
@@ -1865,12 +1823,14 @@ impl PhpunitScan {
     }
 }
 
-fn strip_ansi_cow(line: &str) -> Cow<'_, str> {
-    if line.contains('\x1b') {
-        crate::capture::ANSI.replace_all(line, "")
+fn append_item_snippet(item: &mut Item, trimmed: &str) {
+    let snippet = short(trimmed, 180);
+    item.detail = if item.detail.is_empty() {
+        snippet
     } else {
-        Cow::Borrowed(line)
-    }
+        short(&format!("{} {snippet}", item.detail), 360)
+    };
+    item.digest = crate::capture::source_digest(item.detail.as_bytes());
 }
 
 /// Parse a top-level numbered failure heading such as `1) Foo#bar` (requiring
@@ -1996,17 +1956,18 @@ impl TfDiagState {
         if out.len() >= LIMIT {
             return;
         }
-        let range = format_line_range(diag.first, diag.last);
-        let line = if !diag.location.is_empty() {
-            format!(
-                "{} ({}) [{stream}:{range}]",
-                diag.headline,
-                diag.location.join(" ")
-            )
-        } else if let Some(detail) = diag.detail {
-            format!("{} — {detail} [{stream}:{range}]", diag.headline)
+        let last = if diag.last == 0 {
+            diag.first
         } else {
-            format!("{} [{stream}:{range}]", diag.headline)
+            diag.last
+        };
+        let range = StreamRangeTag(stream, diag.first, last);
+        let line = if !diag.location.is_empty() {
+            format!("{} ({}) {range}", diag.headline, diag.location.join(" "))
+        } else if let Some(detail) = diag.detail {
+            format!("{} — {detail} {range}", diag.headline)
+        } else {
+            format!("{} {range}", diag.headline)
         };
         out.push(line);
     }
@@ -2647,14 +2608,6 @@ impl PlanDetails {
     }
 }
 
-fn format_line_range(first: usize, last: usize) -> String {
-    if first == last || last == 0 {
-        first.to_string()
-    } else {
-        format!("{first}-{last}")
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Modern Xcode 15/16 `xcodebuild` build/test/archive parser (`rtk PR #4480`)
 // ---------------------------------------------------------------------------
@@ -3048,20 +3001,6 @@ fn leading_indent(line: &str) -> usize {
         .take_while(|&b| b == b' ' || b == b'\t')
         .map(|b| if b == b'\t' { 4 } else { 1 })
         .sum()
-}
-
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len()
-        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn parse_xcodebuild_banner(trimmed: &str) -> Option<bool> {
@@ -4267,7 +4206,7 @@ impl Item {
 }
 
 pub fn short(s: &str, len: usize) -> String {
-    s[..s.floor_char_boundary(s.len().min(len))].to_owned()
+    short_slice(s, len).to_owned()
 }
 
 impl Summary {
@@ -4548,11 +4487,16 @@ impl Summary {
                     report.push('\n');
                 }
                 if plan.refreshed > 0 {
+                    let last = if plan.refreshed_last == 0 {
+                        plan.refreshed_first
+                    } else {
+                        plan.refreshed_last
+                    };
                     let _ = writeln!(
                         report,
-                        "Refreshed/read {} resource(s) [stdout:{}]",
+                        "Refreshed/read {} resource(s) {}",
                         plan.refreshed,
-                        format_line_range(plan.refreshed_first, plan.refreshed_last)
+                        stdout_tag(plan.refreshed_first, last)
                     );
                 }
             }
@@ -4565,11 +4509,16 @@ impl Summary {
             }
             if let Some(plan) = &self.plan {
                 if plan.unchanged > 0 {
+                    let last = if plan.unchanged_last == 0 {
+                        plan.unchanged_first
+                    } else {
+                        plan.unchanged_last
+                    };
                     let _ = writeln!(
                         report,
-                        "{} unchanged [stdout:{}]",
+                        "{} unchanged {}",
                         plan.unchanged,
-                        format_line_range(plan.unchanged_first, plan.unchanged_last)
+                        stdout_tag(plan.unchanged_first, last)
                     );
                 }
                 plan.render_extras(&mut report);
@@ -6742,7 +6691,7 @@ Tests: 9, Assertions: 14, Failures: 1.
         // Zero-alloc ANSI fast path sanity check.
         assert!(matches!(
             strip_ansi_cow("** BUILD SUCCEEDED **"),
-            Cow::Borrowed("** BUILD SUCCEEDED **")
+            std::borrow::Cow::Borrowed("** BUILD SUCCEEDED **")
         ));
         // Clean output without a `** ... SUCCEEDED **` banner fails closed.
         let truncated = parse(

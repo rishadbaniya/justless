@@ -16,6 +16,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::view_util::{
+    StreamRangeTag, any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci, strip_ansi_cow,
+    truncate_utf8_cow,
+};
+
 /// Minimum total lines before log folding is attempted.
 const MIN_LINES: usize = 8;
 /// Refuse inputs with absurdly long single lines (matches `capture::SCAN_LINE_LIMIT`).
@@ -159,39 +164,6 @@ static STRONG_WARN_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:warn|warning|deprecated)\b").unwrap());
 
 #[inline]
-fn strip_ansi(raw: &str) -> Cow<'_, str> {
-    if raw.contains('\x1b') {
-        crate::capture::ANSI.replace_all(raw, "")
-    } else {
-        Cow::Borrowed(raw)
-    }
-}
-
-#[inline]
-fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle_lower.len() {
-        return false;
-    }
-    let first_lo = needle_lower[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let limit = haystack.len() - needle_lower.len();
-    let mut i = 0;
-    while i <= limit {
-        let b = haystack[i];
-        if (b == first_lo || b == first_hi)
-            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-#[inline]
 fn looks_like_klog(body: &str) -> bool {
     let b = body.as_bytes();
     b.len() >= 18
@@ -256,7 +228,7 @@ fn may_have_exception_name(line: &str) -> bool {
 
 #[inline]
 fn may_have_http_status(text: &str) -> bool {
-    ((text.contains('=') || text.contains(':')) && contains_ascii_icase(text.as_bytes(), b"status"))
+    ((text.contains('=') || text.contains(':')) && contains_ascii_ci(text.as_bytes(), b"status"))
         || text.contains("GET")
         || text.contains("POST")
         || text.contains("PUT")
@@ -304,12 +276,8 @@ impl LineRef {
         }
     }
 
-    fn fmt_bracketed(&self) -> String {
-        if self.start == self.end {
-            format!("[{}:{}]", self.stream, self.start)
-        } else {
-            format!("[{}:{}-{}]", self.stream, self.start, self.end)
-        }
+    fn bracketed(&self) -> StreamRangeTag<'_> {
+        StreamRangeTag(&self.stream, self.start, self.end)
     }
 
     fn fmt_bare(&self) -> String {
@@ -370,7 +338,7 @@ impl OpenBlock {
         {
             self.has_traceback = true;
         }
-        let clipped = truncate_line(line, MAX_FRAME_LINE_BYTES);
+        let clipped = truncate_utf8_cow(line, MAX_FRAME_LINE_BYTES).into_owned();
         if self.frames_head.len() < MAX_FRAMES_HEAD {
             self.frames_head.push(clipped);
         } else {
@@ -415,7 +383,7 @@ impl OpenBlock {
         let entry = ErrorEntry {
             severity: self.severity,
             service: self.service,
-            header: truncate_line(&self.header, MAX_ERROR_LINE_BYTES),
+            header: truncate_utf8_cow(&self.header, MAX_ERROR_LINE_BYTES).into_owned(),
             frames,
             omitted_frames,
             count: 1,
@@ -701,7 +669,7 @@ fn format_streams(streams: &[(&str, &str)], max_bytes: usize) -> Option<String> 
 
         for (idx, raw) in text.split_inclusive('\n').enumerate() {
             let line_no = idx + 1;
-            let stripped_ansi = strip_ansi(raw);
+            let stripped_ansi = strip_ansi_cow(raw);
             let line = stripped_ansi.trim_end_matches(['\n', '\r']);
             if line.trim().is_empty() {
                 // Blank line closes any open stack trace on the default (unprefixed) service.
@@ -758,7 +726,7 @@ fn detect_compose_stream(text: &str) -> bool {
     let mut non_empty = 0usize;
     let mut matched = 0usize;
     for raw in text.split_inclusive('\n') {
-        let stripped = strip_ansi(raw);
+        let stripped = strip_ansi_cow(raw);
         let line = stripped.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
             continue;
@@ -1191,75 +1159,31 @@ struct JsonLevel {
 }
 
 fn match_named_level(t: &str) -> Option<(Cow<'static, str>, Severity)> {
-    if t.eq_ignore_ascii_case("info")
-        || t.eq_ignore_ascii_case("inf")
-        || t.eq_ignore_ascii_case("i")
-    {
-        return Some((Cow::Borrowed("INFO"), Severity::Routine));
+    const TABLE: &[(&[&str], &str, Severity)] = &[
+        (&["info", "inf", "i"], "INFO", Severity::Routine),
+        (&["debug", "dbg", "d"], "DEBUG", Severity::Routine),
+        (&["trace", "trc", "t"], "TRACE", Severity::Routine),
+        (&["warn", "warning", "wrn", "w"], "WARN", Severity::Warning),
+        (&["error", "err", "erro", "e"], "ERROR", Severity::Error),
+        (&["fatal", "fata", "f"], "FATAL", Severity::Error),
+        (&["crit"], "CRIT", Severity::Error),
+        (&["critical"], "CRITICAL", Severity::Error),
+        (&["panic"], "PANIC", Severity::Error),
+        (&["dpanic"], "DPANIC", Severity::Error),
+        (&["emerg"], "EMERG", Severity::Error),
+        (&["emergency"], "EMERGENCY", Severity::Error),
+        (&["alert"], "ALERT", Severity::Error),
+        (&["severe"], "SEVERE", Severity::Error),
+        (&["notice"], "NOTICE", Severity::Routine),
+        (&["log"], "LOG", Severity::Routine),
+    ];
+    if t.len() > 9 {
+        return None;
     }
-    if t.eq_ignore_ascii_case("debug")
-        || t.eq_ignore_ascii_case("dbg")
-        || t.eq_ignore_ascii_case("d")
-    {
-        return Some((Cow::Borrowed("DEBUG"), Severity::Routine));
-    }
-    if t.eq_ignore_ascii_case("trace")
-        || t.eq_ignore_ascii_case("trc")
-        || t.eq_ignore_ascii_case("t")
-    {
-        return Some((Cow::Borrowed("TRACE"), Severity::Routine));
-    }
-    if t.eq_ignore_ascii_case("warn")
-        || t.eq_ignore_ascii_case("warning")
-        || t.eq_ignore_ascii_case("wrn")
-        || t.eq_ignore_ascii_case("w")
-    {
-        return Some((Cow::Borrowed("WARN"), Severity::Warning));
-    }
-    if t.eq_ignore_ascii_case("error")
-        || t.eq_ignore_ascii_case("err")
-        || t.eq_ignore_ascii_case("erro")
-        || t.eq_ignore_ascii_case("e")
-    {
-        return Some((Cow::Borrowed("ERROR"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("fatal")
-        || t.eq_ignore_ascii_case("fata")
-        || t.eq_ignore_ascii_case("f")
-    {
-        return Some((Cow::Borrowed("FATAL"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("crit") {
-        return Some((Cow::Borrowed("CRIT"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("critical") {
-        return Some((Cow::Borrowed("CRITICAL"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("panic") {
-        return Some((Cow::Borrowed("PANIC"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("dpanic") {
-        return Some((Cow::Borrowed("DPANIC"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("emerg") {
-        return Some((Cow::Borrowed("EMERG"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("emergency") {
-        return Some((Cow::Borrowed("EMERGENCY"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("alert") {
-        return Some((Cow::Borrowed("ALERT"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("severe") {
-        return Some((Cow::Borrowed("SEVERE"), Severity::Error));
-    }
-    if t.eq_ignore_ascii_case("notice") {
-        return Some((Cow::Borrowed("NOTICE"), Severity::Routine));
-    }
-    if t.eq_ignore_ascii_case("log") {
-        return Some((Cow::Borrowed("LOG"), Severity::Routine));
-    }
-    None
+    TABLE
+        .iter()
+        .find(|(names, _, _)| any_eq_ascii_ci(t, names))
+        .map(|&(_, label, sev)| (Cow::Borrowed(label), sev))
 }
 
 fn parse_level_num(v: u64, syslog_scale: bool) -> Option<(Cow<'static, str>, Severity)> {
@@ -1501,13 +1425,16 @@ fn handle_json_log(
         && let Some(m) = msg
     {
         // Even on an INFO JSON entry, escalate unmistakable crash/panic/OOM messages.
-        let mb = m.as_bytes();
-        if contains_ascii_icase(mb, b"panic")
-            || contains_ascii_icase(mb, b"oomkilled")
-            || contains_ascii_icase(mb, b"out of memory")
-            || contains_ascii_icase(mb, b"unhandled exception")
-            || contains_ascii_icase(mb, b"fatal:")
-        {
+        if any_contains_ascii_ci(
+            m,
+            &[
+                "panic",
+                "oomkilled",
+                "out of memory",
+                "unhandled exception",
+                "fatal:",
+            ],
+        ) {
             severity = Severity::Error;
         }
     }
@@ -1532,7 +1459,7 @@ fn handle_json_log(
         let entry = ErrorEntry {
             severity,
             service: service_owned,
-            header: truncate_line(&header, MAX_ERROR_LINE_BYTES),
+            header: truncate_utf8_cow(&header, MAX_ERROR_LINE_BYTES).into_owned(),
             frames,
             omitted_frames: omitted,
             count: 1,
@@ -1738,7 +1665,10 @@ fn format_json_error(
                 .lines()
                 .map(|l| l.trim_end())
                 .filter(|l| !l.trim().is_empty())
-                .map(|l| truncate_line(&format!("  {}", l.trim_start()), MAX_FRAME_LINE_BYTES))
+                .map(|l| {
+                    truncate_utf8_cow(&format!("  {}", l.trim_start()), MAX_FRAME_LINE_BYTES)
+                        .into_owned()
+                })
                 .collect();
             if lines.len() > MAX_FRAMES_HEAD + MAX_FRAMES_TAIL {
                 let omitted = lines.len() - MAX_FRAMES_HEAD - MAX_FRAMES_TAIL;
@@ -1849,24 +1779,16 @@ fn classify_plain_severity(line: &str, explicit_info: bool) -> Severity {
         && let Some(caps) = EXPLICIT_LEVEL.captures(line)
     {
         let lvl = caps.get(1).unwrap().as_str();
-        if lvl.eq_ignore_ascii_case("error")
-            || lvl.eq_ignore_ascii_case("err")
-            || lvl.eq_ignore_ascii_case("erro")
-            || lvl.eq_ignore_ascii_case("fatal")
-            || lvl.eq_ignore_ascii_case("fata")
-            || lvl.eq_ignore_ascii_case("crit")
-            || lvl.eq_ignore_ascii_case("critical")
-            || lvl.eq_ignore_ascii_case("panic")
-            || lvl.eq_ignore_ascii_case("emerg")
-            || lvl.eq_ignore_ascii_case("alert")
-            || lvl.eq_ignore_ascii_case("severe")
-        {
+        if any_eq_ascii_ci(
+            lvl,
+            &[
+                "error", "err", "erro", "fatal", "fata", "crit", "critical", "panic", "emerg",
+                "alert", "severe",
+            ],
+        ) {
             return Severity::Error;
         }
-        if lvl.eq_ignore_ascii_case("warn")
-            || lvl.eq_ignore_ascii_case("warning")
-            || lvl.eq_ignore_ascii_case("wrn")
-        {
+        if any_eq_ascii_ci(lvl, &["warn", "warning", "wrn"]) {
             return Severity::Warning;
         }
         has_explicit_routine = true;
@@ -1971,7 +1893,7 @@ fn normalize_template_into(line: &str, out: &mut String) {
 
 fn append_normalized_template(line: &str, out: &mut String) {
     // Fast path: skip `REDACTED_MARKER` regex completely unless `[` + `redacted` appear.
-    let has_redacted = line.contains('[') && contains_ascii_icase(line.as_bytes(), b"redacted");
+    let has_redacted = line.contains('[') && contains_ascii_ci(line.as_bytes(), b"redacted");
     if !has_redacted {
         let norm = normalize_chunk(line);
         let collapsed = collapse_spaces_cow(norm.trim());
@@ -2370,17 +2292,6 @@ fn collapse_spaces(text: &str) -> String {
     collapse_spaces_cow(text).into_owned()
 }
 
-fn truncate_line(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let ellipsis = "…";
-    let cut = text.floor_char_boundary(limit.saturating_sub(ellipsis.len()));
-    let mut out = text[..cut].to_owned();
-    out.push_str(ellipsis);
-    out
-}
-
 fn format_time_span(first: &str, last: &str) -> Option<String> {
     let f = compact_ts(first);
     let l = compact_ts(last);
@@ -2435,7 +2346,7 @@ fn split_date_time(ts: &str) -> Option<(&str, &str)> {
 }
 
 fn materialize_tail_line(stream: &str, line_no: usize, raw: &str) -> TailLine {
-    let stripped = strip_ansi(raw);
+    let stripped = strip_ansi_cow(raw);
     let line = stripped.trim_end_matches(['\n', '\r']);
     TailLine {
         stream: stream.to_owned(),
@@ -2692,8 +2603,7 @@ fn format_error_header_only(entry: &ErrorEntry) -> String {
         let _ = write!(line, "[{svc}] ");
     }
     line.push_str(&entry.header);
-    line.push(' ');
-    line.push_str(&entry.first.fmt_bracketed());
+    let _ = write!(line, " {}", entry.first.bracketed());
     if entry.count > 1 {
         let _ = write!(
             line,
@@ -2724,7 +2634,7 @@ fn format_error_entry(entry: &ErrorEntry) -> String {
             block,
             "    … +{} frame(s) omitted {}",
             entry.omitted_frames,
-            entry.first.fmt_bracketed()
+            entry.first.bracketed()
         );
         for frame in &entry.frames[MAX_FRAMES_HEAD.min(entry.frames.len())..] {
             let _ = writeln!(block, "    {}", frame.trim_end());
@@ -2735,9 +2645,9 @@ fn format_error_entry(entry: &ErrorEntry) -> String {
 
 fn format_pattern_line(pat: &PatternEntry) -> String {
     let body = if pat.count == 1 {
-        truncate_line(&pat.sample, MAX_TEMPLATE_BYTES)
+        truncate_utf8_cow(&pat.sample, MAX_TEMPLATE_BYTES)
     } else {
-        truncate_line(&pat.template, MAX_TEMPLATE_BYTES)
+        truncate_utf8_cow(&pat.template, MAX_TEMPLATE_BYTES)
     };
     let mut line = format!("  ×{} ", pat.count);
     if let Some(svc) = &pat.service {
@@ -2754,7 +2664,8 @@ fn format_pattern_line(pat: &PatternEntry) -> String {
 fn build_tail_section(tail_lines: &[TailLine]) -> String {
     let mut out = String::from("Recent:\n");
     for item in tail_lines {
-        let clean = truncate_line(&collapse_spaces(item.text.trim()), MAX_TAIL_LINE_BYTES);
+        let collapsed = collapse_spaces(item.text.trim());
+        let clean = truncate_utf8_cow(&collapsed, MAX_TAIL_LINE_BYTES);
         let _ = writeln!(out, "  [{}:{}] {clean}", item.stream, item.line_no);
     }
     out

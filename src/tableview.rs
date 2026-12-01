@@ -19,9 +19,16 @@
 //! byte savings.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::fmt::Write as _;
+
+use crate::view_util::tabular::{
+    ColMode, ParsedRow, SourceLine, decode_col_spec, decode_tsv_rows, encode_tsv_row, escape_cell,
+    has_disallowed_control_bytes, plan_column_mode, saves_enough, unescape_cell, write_cols_header,
+};
+use crate::view_util::{
+    decimal_digits, row_elision_line as elision_line, row_elision_line_len as elision_line_len,
+    starts_with_ascii_ci as starts_with_ignore_ascii_case,
+};
 
 /// Largest stdout payload inspected by this module (matches `jsonview::LIMIT`).
 #[allow(dead_code)]
@@ -36,10 +43,6 @@ const MIN_ROWS: usize = 4;
 const MIN_MARKDOWN_ROWS: usize = 6;
 /// Maximum leading title or trailing footer metadata lines outside the table.
 const MAX_META_LINES: usize = 2;
-/// Minimum absolute byte savings when relative savings are below `MIN_SAVED_PCT`.
-const MIN_SAVED_BYTES: usize = 120;
-/// Minimum relative byte savings percentage when absolute savings are below `MIN_SAVED_BYTES`.
-const MIN_SAVED_PCT: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TableKind {
@@ -48,20 +51,6 @@ enum TableKind {
     UnicodeBox,
     UnicodeAligned,
     MarkdownPipe,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SourceLine<'a> {
-    /// 1-based line number in the raw `stdout` input.
-    line_no: usize,
-    /// Line text with any trailing `\r` stripped.
-    text: &'a str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedRow<'a> {
-    line_no: usize,
-    cells: Vec<Cow<'a, str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,13 +70,6 @@ struct DecodedTable<'a> {
     col_types: Option<Vec<Cow<'a, str>>>,
     rows: Vec<Vec<Cow<'a, str>>>,
     footers: Vec<Cow<'a, str>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ColMode<'a> {
-    Plain,
-    Constant(Cow<'a, str>),
-    Default(Cow<'a, str>),
 }
 
 struct CompiledTable {
@@ -129,27 +111,12 @@ pub fn format(stdout: &str, budget: usize) -> Option<String> {
     (tier2.len() <= budget && saves_enough(tier2.len(), stdout.len())).then_some(tier2)
 }
 
-fn saves_enough(rendered_len: usize, raw_len: usize) -> bool {
-    if rendered_len >= raw_len {
-        return false;
-    }
-    let saved = raw_len - rendered_len;
-    saved >= MIN_SAVED_BYTES || saved.saturating_mul(100) >= raw_len.saturating_mul(MIN_SAVED_PCT)
-}
-
 // ---------------------------------------------------------------------------
 // Input scanning & strict table parsers
 // ---------------------------------------------------------------------------
 
 fn parse_table(stdout: &str) -> Option<ParsedTable<'_>> {
-    // Reject NUL, ANSI escape sequences, and unexpected control characters so
-    // color-coded output or binary payloads fail closed.
-    // Fast-path ESC via SIMD `str::contains` before scanning remaining bytes.
-    if stdout.contains('\x1b')
-        || stdout
-            .bytes()
-            .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
-    {
+    if has_disallowed_control_bytes(stdout) {
         return None;
     }
 
@@ -216,12 +183,6 @@ fn has_unescaped_closing_pipe(trimmed: &str) -> bool {
 
 fn is_blank(s: &str) -> bool {
     s.trim().is_empty()
-}
-
-fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .get(..needle.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
 }
 
 /// Validate an optional 1-2 line title/preamble line before a table.
@@ -1646,207 +1607,8 @@ fn parse_markdown_pipe<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> 
 }
 
 // ---------------------------------------------------------------------------
-// Escaping, hoisting, Tier 1 & Tier 2 rendering
+// Tier 1 & Tier 2 rendering
 // ---------------------------------------------------------------------------
-
-fn escape_cell(s: &str) -> Cow<'_, str> {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-    {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
-
-fn unescape_cell(s: &str) -> Option<Cow<'_, str>> {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-    {
-        return Some(Cow::Borrowed(s));
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next()? {
-                '\\' => out.push('\\'),
-                't' => out.push('\t'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                _ => return None,
-            }
-        } else if matches!(c, '\t' | '\n' | '\r') {
-            return None;
-        } else {
-            out.push(c);
-        }
-    }
-    Some(Cow::Owned(out))
-}
-
-fn escape_col_name(s: &str) -> Cow<'_, str> {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?'))
-    {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '=' => out.push_str("\\="),
-            '?' => out.push_str("\\?"),
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
-
-fn write_col_spec(name: &str, mode: &ColMode<'_>, out: &mut String) {
-    out.push_str(&escape_col_name(name));
-    match mode {
-        ColMode::Plain => {}
-        ColMode::Constant(val) => {
-            out.push('=');
-            out.push_str(&escape_cell(val));
-        }
-        ColMode::Default(val) => {
-            out.push_str("?=");
-            out.push_str(&escape_cell(val));
-        }
-    }
-}
-
-fn decode_col_spec(spec: &str) -> Option<(Cow<'_, str>, ColMode<'_>)> {
-    if !spec
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?'))
-    {
-        return Some((Cow::Borrowed(spec), ColMode::Plain));
-    }
-    let mut name = String::with_capacity(spec.len());
-    let mut chars = spec.char_indices();
-    while let Some((idx, c)) = chars.next() {
-        match c {
-            '\\' => match chars.next()?.1 {
-                '\\' => name.push('\\'),
-                't' => name.push('\t'),
-                'n' => name.push('\n'),
-                'r' => name.push('\r'),
-                '=' => name.push('='),
-                '?' => name.push('?'),
-                _ => return None,
-            },
-            '=' => {
-                let val = unescape_cell(&spec[idx + 1..])?;
-                return Some((Cow::Owned(name), ColMode::Constant(val)));
-            }
-            '?' => {
-                let rest = spec[idx + 1..].strip_prefix('=')?;
-                let val = unescape_cell(rest)?;
-                return Some((Cow::Owned(name), ColMode::Default(val)));
-            }
-            '\t' | '\n' | '\r' => return None,
-            other => name.push(other),
-        }
-    }
-    Some((Cow::Owned(name), ColMode::Plain))
-}
-
-fn encode_varying_cell<'a>(cell: &'a str, mode: &ColMode<'_>) -> Cow<'a, str> {
-    match mode {
-        ColMode::Plain => escape_cell(cell),
-        ColMode::Default(default_val) => {
-            if cell == default_val.as_ref() {
-                Cow::Borrowed(".")
-            } else if cell == "." {
-                Cow::Borrowed("\\.")
-            } else {
-                escape_cell(cell)
-            }
-        }
-        ColMode::Constant(_) => unreachable!("constant columns are omitted from rows"),
-    }
-}
-
-fn decode_varying_cell<'a>(encoded: &'a str, mode: &ColMode<'a>) -> Option<Cow<'a, str>> {
-    match mode {
-        ColMode::Plain => unescape_cell(encoded),
-        ColMode::Default(default_val) => {
-            if encoded == "." {
-                Some(default_val.clone())
-            } else if encoded == "\\." {
-                Some(Cow::Borrowed("."))
-            } else {
-                unescape_cell(encoded)
-            }
-        }
-        ColMode::Constant(_) => unreachable!("constant columns are omitted from rows"),
-    }
-}
-
-fn plan_column_mode<'a>(rows: &[ParsedRow<'a>], col: usize) -> ColMode<'a> {
-    let n = rows.len();
-    let first = &rows[0].cells[col];
-    if rows[1..]
-        .iter()
-        .all(|r| r.cells[col].as_ref() == first.as_ref())
-    {
-        return ColMode::Constant(first.clone());
-    }
-
-    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(n.min(64));
-    for r in rows {
-        *counts.entry(r.cells[col].as_ref()).or_insert(0) += 1;
-    }
-    let Some((&best_val, &best_count)) = counts
-        .iter()
-        .max_by_key(|&(&val, &count)| (count, val.len(), Reverse(val)))
-    else {
-        return ColMode::Plain;
-    };
-
-    // Require >= 70% frequency.
-    if best_count.saturating_mul(10) < n.saturating_mul(7) {
-        return ColMode::Plain;
-    }
-
-    let escaped_len = escape_cell(best_val).len();
-    // Replacing a <= 1-byte value with `.` cannot save bytes.
-    if escaped_len <= 1 {
-        return ColMode::Plain;
-    }
-
-    let dot_outliers = counts.get(".").copied().unwrap_or(0);
-    let header_cost = 2 + escaped_len; // `?=VAL`
-    let row_savings = best_count * (escaped_len - 1);
-    if row_savings > header_cost + dot_outliers {
-        let best_cow = rows
-            .iter()
-            .find(|r| r.cells[col].as_ref() == best_val)
-            .map(|r| r.cells[col].clone())
-            .unwrap_or_else(|| Cow::Owned(best_val.to_owned()));
-        ColMode::Default(best_cow)
-    } else {
-        ColMode::Plain
-    }
-}
 
 fn legend_suffix(
     has_tsv: bool,
@@ -1907,14 +1669,7 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
         prefix_block.push_str(&escape_cell(title));
         prefix_block.push('\n');
     }
-    prefix_block.push_str("cols: ");
-    for (c, name) in table.headers.iter().enumerate() {
-        if c > 0 {
-            prefix_block.push('\t');
-        }
-        write_col_spec(name, &modes[c], &mut prefix_block);
-    }
-    prefix_block.push('\n');
+    write_cols_header(&table.headers, &modes, &mut prefix_block);
     if let Some(types) = &table.col_types {
         prefix_block.push_str("types: ");
         for (c, ty) in types.iter().enumerate() {
@@ -1935,12 +1690,7 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
             .map(|row| {
                 let est: usize = varying.iter().map(|&c| row.cells[c].len() + 1).sum();
                 let mut line = String::with_capacity(est);
-                for (i, &c) in varying.iter().enumerate() {
-                    if i > 0 {
-                        line.push('\t');
-                    }
-                    line.push_str(&encode_varying_cell(&row.cells[c], &modes[c]));
-                }
+                encode_tsv_row(&row.cells, &varying, &modes, &mut line);
                 line
             })
             .collect()
@@ -1973,7 +1723,7 @@ fn render_tier1(table: &ParsedTable<'_>, compiled: &CompiledTable) -> String {
         compiled.has_default,
     );
     let rows_bytes: usize = compiled.encoded_rows.iter().map(|r| r.len() + 1).sum();
-    let legend_cap = "[table:  rows]\n".len() + digits(table.rows.len()) + suffix.len();
+    let legend_cap = "[table:  rows]\n".len() + decimal_digits(table.rows.len()) + suffix.len();
     let mut out = String::with_capacity(
         legend_cap + compiled.prefix_block.len() + rows_bytes + compiled.footer_block.len(),
     );
@@ -1985,32 +1735,6 @@ fn render_tier1(table: &ParsedTable<'_>, compiled: &CompiledTable) -> String {
     }
     out.push_str(&compiled.footer_block);
     out
-}
-
-fn stdout_ref(first: usize, last: usize) -> String {
-    if first == last {
-        format!("[stdout:{first}]")
-    } else {
-        format!("[stdout:{first}-{last}]")
-    }
-}
-
-fn elision_line(omitted: usize, first_line: usize, last_line: usize) -> String {
-    let unit = if omitted == 1 { "row" } else { "rows" };
-    format!(
-        "... {omitted} {unit} omitted {} ...\n",
-        stdout_ref(first_line, last_line)
-    )
-}
-
-fn elision_line_len(omitted: usize, first_line: usize, last_line: usize) -> usize {
-    let unit_len = if omitted == 1 { 3 } else { 4 };
-    let ref_len = if first_line == last_line {
-        "[stdout:]".len() + digits(first_line)
-    } else {
-        "[stdout:-]".len() + digits(first_line) + digits(last_line)
-    };
-    "...  ".len() + digits(omitted) + unit_len + " omitted ".len() + ref_len + " ...\n".len()
 }
 
 fn render_tier2(
@@ -2036,8 +1760,10 @@ fn render_tier2(
         let omitted = n - shown;
         let first_line = table.rows[head_k].line_no;
         let last_line = table.rows[n - tail_m - 1].line_no;
-        let legend_len =
-            "[table preview:  of  rows]\n".len() + digits(shown) + digits(n) + suffix.len();
+        let legend_len = "[table preview:  of  rows]\n".len()
+            + decimal_digits(shown)
+            + decimal_digits(n)
+            + suffix.len();
         let elision_len = elision_line_len(omitted, first_line, last_line);
         legend_len + fixed_bytes + head_bytes + elision_len + tail_bytes
     };
@@ -2109,15 +1835,6 @@ fn render_tier2(
     out.push_str(&compiled.footer_block);
 
     (out.len() <= budget).then_some(out)
-}
-
-fn digits(mut n: usize) -> usize {
-    let mut d = 1;
-    while n >= 10 {
-        n /= 10;
-        d += 1;
-    }
-    d
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,38 +1922,7 @@ fn decode_table(view: &str) -> Option<DecodedTable<'_>> {
     };
 
     // 5. Exact `row_count` data rows
-    let mut rows = Vec::with_capacity(row_count);
-    if !has_varying {
-        let const_row: Vec<Cow<'_, str>> = modes
-            .iter()
-            .map(|m| match m {
-                ColMode::Constant(v) => v.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        for _ in 0..row_count {
-            rows.push(const_row.clone());
-        }
-    } else {
-        for _ in 0..row_count {
-            let line = lines.next()?;
-            let mut parts = line.split('\t');
-            let mut full_row = Vec::with_capacity(ncols);
-            for mode in &modes {
-                match mode {
-                    ColMode::Constant(val) => full_row.push(val.clone()),
-                    ColMode::Plain | ColMode::Default(_) => {
-                        let part = parts.next()?;
-                        full_row.push(decode_varying_cell(part, mode)?);
-                    }
-                }
-            }
-            if parts.next().is_some() {
-                return None;
-            }
-            rows.push(full_row);
-        }
-    }
+    let rows = decode_tsv_rows(&mut lines, row_count, &modes, has_varying)?;
 
     // 6. Remaining lines are exact footers
     let mut footers = Vec::new();

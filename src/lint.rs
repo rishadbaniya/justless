@@ -33,7 +33,6 @@
 //! lines. A stream that produced no finding is summarized by its line range, so other
 //! output such as a crash is never silently hidden. Findings are only reported when
 //! at least one was recognized, so other output keeps the ordinary preview.
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -42,8 +41,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::capture::{ANSI, Stream};
+use crate::capture::Stream;
 use crate::summary::{Item, Summary, short};
+use crate::view_util::{
+    contains_ascii_ci, starts_with_ascii_ci as starts_with_ignore_ascii_case, strip_ansi_cow,
+};
 
 /// Named ecosystem linters supported by [`Lint`].
 ///
@@ -427,19 +429,6 @@ static BUILD_OUTCOME: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn strip_ansi_cow(line: &str) -> Cow<'_, str> {
-    if line.contains('\x1b') {
-        ANSI.replace_all(line, "")
-    } else {
-        Cow::Borrowed(line)
-    }
-}
-
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len()
-        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
     Cargo,
@@ -614,50 +603,6 @@ fn is_build_outcome(text: &str) -> bool {
         Some(b'g' | b'm' | b'n' | b'F' | b'B')
     ) && BUILD_OUTCOME.is_match(text)
 }
-// rustc names a lint only on its first diagnostic, and the wording of later ones
-// varies with the item kind and plural forms. `--message-format=short` names none.
-static RUSTC_LINTS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    [
-        (
-            r"^value (?:assigned to|captured by) .* is never read",
-            "unused_assignments",
-        ),
-        (
-            r"^unused variables?: |^variables? .* (?:is|are) assigned to, but never used",
-            "unused_variables",
-        ),
-        (r"^unused imports?: ", "unused_imports"),
-        (r"^variables? does not need to be mutable", "unused_mut"),
-        (r"^unused `[^`]+` that must be used", "unused_must_use"),
-        (
-            r"\b(?:is|are) never (?:used|constructed|read)\b",
-            "dead_code",
-        ),
-        (r"\bshould have a snake case name\b", "non_snake_case"),
-        (
-            r"\bshould have an upper camel case name\b",
-            "non_camel_case_types",
-        ),
-        (
-            r"\bshould have an upper case name\b",
-            "non_upper_case_globals",
-        ),
-        (
-            r"^unreachable (?:statement|expression|block|call|arm)\b",
-            "unreachable_code",
-        ),
-        (r"^unreachable patterns?\b", "unreachable_patterns"),
-        (r"^unnecessary parentheses around ", "unused_parens"),
-        (
-            r"^unresolved link to `|^`[^`]+` is both a ",
-            "rustdoc::broken_intra_doc_links",
-        ),
-        (r"^this URL is not a hyperlink$", "rustdoc::bare_urls"),
-    ]
-    .into_iter()
-    .map(|(pattern, lint)| (Regex::new(pattern).unwrap(), lint))
-    .collect()
-});
 static QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"`[^`]*`|'[^']*'|"[^"]*""#).unwrap());
 
@@ -725,10 +670,7 @@ impl Severity {
     fn parse(text: &str) -> Self {
         if text.eq_ignore_ascii_case("e")
             || text.eq_ignore_ascii_case("f")
-            || text
-                .as_bytes()
-                .windows(5)
-                .any(|w| w.eq_ignore_ascii_case(b"error"))
+            || contains_ascii_ci(text.as_bytes(), b"error")
         {
             Self::Error
         } else {
@@ -2243,10 +2185,7 @@ fn rustc_lint(finding: &Finding) -> Option<&'static str> {
     if !finding.file.ends_with(".rs") {
         return None;
     }
-    RUSTC_LINTS
-        .iter()
-        .find(|(shape, _)| shape.is_match(&finding.message))
-        .map(|(_, lint)| *lint)
+    crate::view_util::rustc_lint(&finding.message, false)
 }
 
 fn position(
@@ -4210,6 +4149,7 @@ lib/parser.ex:102:7: F: Function is too complex (cyclomatic complexity is 12, ma
 
     #[test]
     fn ansi_fast_path_produces_identical_grouped_lint_reports() {
+        use std::borrow::Cow;
         assert!(matches!(
             strip_ansi_cow("src/lib.rs:10:5: warning: unused"),
             Cow::Borrowed(_)

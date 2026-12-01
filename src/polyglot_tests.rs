@@ -22,11 +22,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::capture::{ANSI, Stream, source_digest};
+use crate::capture::{Stream, source_digest};
 use crate::summary::{Item, short};
+use crate::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
 
-/// Lines of `other` stream text kept in a report before diagnostics and tail.
-const KEPT_LINES: usize = 2;
+/// Diagnostics of `other` stream text kept in a report.
 const KEPT_DIAGNOSTICS: usize = 8;
 /// Hard cap on distinct failures tracked in memory; exceeding this fails closed.
 const FAILURE_LIMIT: usize = 2048;
@@ -497,11 +497,11 @@ pub fn format(
 ) -> Option<CompactReport> {
     let mut scan = Scan::new(runner);
     for (idx, raw) in stdout.lines().enumerate() {
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         scan.observe(&clean, idx + 1, Stream::Stdout);
     }
     for (idx, raw) in stderr.lines().enumerate() {
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         scan.observe(&clean, idx + 1, Stream::Stderr);
     }
     scan.finish(exit_code, stdout.len(), stderr.len(), budget)
@@ -690,81 +690,26 @@ impl RawFailure {
     }
 }
 
-#[derive(Default, Clone, Debug)]
-struct Range {
-    count: usize,
-    first: usize,
-    last: usize,
-}
-
-impl Range {
-    fn add(&mut self, n: usize) {
-        if self.first == 0 {
-            self.first = n;
-        }
-        self.count += 1;
-        self.last = n;
-    }
-}
-
 #[derive(Default)]
-struct Other {
-    range: Range,
-    kept: Vec<(usize, String)>,
-    diagnostics: usize,
-    last: Option<(usize, String)>,
-}
+struct Other(OtherLines);
 
 impl Other {
     fn observe(&mut self, line: &str, n: usize) {
-        let ordinal = self.range.count;
-        self.range.add(n);
-        let text = short(line.trim_end(), 200);
         let trimmed = line.trim();
         let diag = crate::filters::diagnostic(trimmed)
             || trimmed.contains("Error:")
             || trimmed.contains("Exception:")
             || trimmed.contains("WARNING:")
             || trimmed.contains("FATAL");
-        if (self.kept.len() < KEPT_LINES && self.diagnostics == 0)
-            || (diag && self.diagnostics < KEPT_DIAGNOSTICS)
-        {
-            self.diagnostics += usize::from(diag);
-            self.kept.push((ordinal, text));
-            self.last = None;
-        } else {
-            self.last = Some((ordinal, text));
-        }
+        self.0.record(line, n, diag, KEPT_DIAGNOSTICS);
     }
 
     fn all_shown(&self) -> bool {
-        self.kept.len() + usize::from(self.last.is_some()) == self.range.count
+        self.0.all_shown()
     }
 
     fn push_notes(&self, stream: Stream, notes: &mut Vec<String>, compact: bool) {
-        if self.range.count == 0 {
-            return;
-        }
-        let name = stream.name();
-        notes.push(format!(
-            "{name}: {} other line(s) {}",
-            self.range.count,
-            format_range(name, self.range.first, self.range.last)
-        ));
-        if compact {
-            return;
-        }
-        let mut next = 0;
-        for (ordinal, text) in self.kept.iter().chain(&self.last) {
-            if *ordinal > next {
-                notes.push("  …".into());
-            }
-            notes.push(format!("  {text}"));
-            next = ordinal + 1;
-        }
-        if self.range.count > next {
-            notes.push("  …".into());
-        }
+        self.0.push_notes(stream, notes, compact, false);
     }
 }
 
@@ -773,6 +718,22 @@ struct PassedSummary {
     stream: Stream,
     first: usize,
     last: usize,
+}
+
+fn passed_summaries(passed: &[LineRange; 2], prefix: &str, suffix: &str) -> Vec<PassedSummary> {
+    let mut out = Vec::new();
+    for stream in Stream::BOTH {
+        let r = &passed[stream as usize];
+        if r.count > 0 {
+            out.push(PassedSummary {
+                label: format!("{prefix}{} {suffix}", r.count),
+                stream,
+                first: r.first,
+                last: r.last,
+            });
+        }
+    }
+    out
 }
 
 struct ParsedReport {
@@ -790,6 +751,32 @@ struct ParsedReport {
     reported_clean: bool,
     /// True if internal failure cap overflowed (forces fail-closed).
     overflowed: bool,
+}
+
+impl ParsedReport {
+    fn build(
+        failures: Vec<RawFailure>,
+        passed: Vec<PassedSummary>,
+        totals: Vec<String>,
+        other: &[Other; 2],
+        has_test_stderr: bool,
+        outcome: (bool, usize, bool, bool),
+    ) -> Self {
+        let (notes, compact_notes, covers_stderr) = build_notes(other, has_test_stderr);
+        let (reported_failed, min_expected_failures, reported_clean, overflowed) = outcome;
+        Self {
+            failures,
+            passed,
+            totals,
+            notes,
+            compact_notes,
+            covers_stderr,
+            reported_failed,
+            min_expected_failures,
+            reported_clean,
+            overflowed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -880,10 +867,12 @@ fn render_report(parsed: &ParsedReport, level: RenderLevel) -> String {
         }
     }
     for passed in &parsed.passed {
-        out.push_str(&passed.label);
-        out.push(' ');
-        write_range(&mut out, passed.stream.name(), passed.first, passed.last);
-        out.push('\n');
+        let _ = writeln!(
+            out,
+            "{} {}",
+            passed.label,
+            StreamRangeTag(passed.stream.name(), passed.first, passed.last)
+        );
     }
     for total in &parsed.totals {
         out.push_str(total);
@@ -923,24 +912,21 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
     if group.len() == 1 {
         let f = group[0];
         let cause = f.cause_text();
+        let tag = StreamRangeTag(f.stream.name(), f.start, f.end);
         if cause.is_empty() {
-            let _ = write!(out, "1 test(s): {} ", f.test);
+            let _ = writeln!(out, "1 test(s): {} {tag}", f.test);
         } else {
             let shown_cause = if level == RenderLevel::Headlines {
                 short(&cause, 140)
             } else {
                 cause
             };
-            let _ = write!(out, "1 test(s): {} · {shown_cause} ", f.test);
+            let _ = writeln!(out, "1 test(s): {} · {shown_cause} {tag}", f.test);
         }
-        write_range(out, f.stream.name(), f.start, f.end);
-        out.push('\n');
         if level == RenderLevel::Full {
             for ex in f.excerpt.iter().take(3) {
                 if !f.error.contains(ex.as_str()) {
-                    out.push_str("  ");
-                    out.push_str(ex);
-                    out.push('\n');
+                    let _ = writeln!(out, "  {ex}");
                 }
             }
         }
@@ -967,35 +953,39 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
         } else {
             (head.start, head.end)
         };
+        let tag = StreamRangeTag(head.stream.name(), span_start, span_end);
         if shown_cause.is_empty() {
-            let _ = write!(out, "{} test(s): {stem} ", group.len());
+            let _ = writeln!(out, "{} test(s): {stem} {tag}", group.len());
         } else {
-            let _ = write!(out, "{} test(s): {stem} {shown_cause} ", group.len());
+            let _ = writeln!(out, "{} test(s): {stem} {shown_cause} {tag}", group.len());
         }
-        write_range(out, head.stream.name(), span_start, span_end);
-        out.push('\n');
         if level == RenderLevel::Full {
             for ex in head.excerpt.iter().take(2) {
                 if !head.error.contains(ex.as_str()) {
-                    out.push_str("  ");
-                    out.push_str(ex);
-                    out.push('\n');
+                    let _ = writeln!(out, "  {ex}");
                 }
             }
             if group.len() <= 4 {
                 for f in group {
-                    let _ = write!(out, "  {} ", f.test);
-                    write_range(out, f.stream.name(), f.start, f.end);
-                    out.push('\n');
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        f.test,
+                        StreamRangeTag(f.stream.name(), f.start, f.end)
+                    );
                 }
             } else {
                 let first = group[0];
                 let last = group[group.len() - 1];
-                let _ = write!(out, "  {} ", first.test);
-                write_range(out, first.stream.name(), first.start, first.end);
-                let _ = write!(out, " … {} ", last.test);
-                write_range(out, last.stream.name(), last.start, last.end);
-                let _ = writeln!(out, " (+{} more)", group.len() - 2);
+                let _ = writeln!(
+                    out,
+                    "  {} {} … {} {} (+{} more)",
+                    first.test,
+                    StreamRangeTag(first.stream.name(), first.start, first.end),
+                    last.test,
+                    StreamRangeTag(last.stream.name(), last.start, last.end),
+                    group.len() - 2
+                );
             }
         }
         return;
@@ -1003,15 +993,14 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
 
     // Non-parametrized root-cause group.
     if level == RenderLevel::Headlines {
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "{} test(s): {} (+{} more) · {shown_cause} ",
+            "{} test(s): {} (+{} more) · {shown_cause} {}",
             group.len(),
             head.test,
-            group.len() - 1
+            group.len() - 1,
+            StreamRangeTag(head.stream.name(), min_start, max_end)
         );
-        write_range(out, head.stream.name(), min_start, max_end);
-        out.push('\n');
         return;
     }
 
@@ -1023,9 +1012,7 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
     if level == RenderLevel::Full {
         for ex in head.excerpt.iter().take(2) {
             if !head.error.contains(ex.as_str()) {
-                out.push_str("  ");
-                out.push_str(ex);
-                out.push('\n');
+                let _ = writeln!(out, "  {ex}");
             }
         }
     }
@@ -1033,22 +1020,31 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
     let max_members = if level == RenderLevel::Full { 8 } else { 2 };
     if group.len() <= max_members {
         for f in group {
-            let _ = write!(out, "  {} ", f.test);
-            write_range(out, f.stream.name(), f.start, f.end);
-            out.push('\n');
+            let _ = writeln!(
+                out,
+                "  {} {}",
+                f.test,
+                StreamRangeTag(f.stream.name(), f.start, f.end)
+            );
         }
     } else {
         let show_front = max_members.saturating_sub(1).max(1);
         for f in &group[..show_front] {
-            let _ = write!(out, "  {} ", f.test);
-            write_range(out, f.stream.name(), f.start, f.end);
-            out.push('\n');
+            let _ = writeln!(
+                out,
+                "  {} {}",
+                f.test,
+                StreamRangeTag(f.stream.name(), f.start, f.end)
+            );
         }
         let omitted = group.len() - show_front - 1;
         let last = group[group.len() - 1];
-        let _ = write!(out, "  … +{omitted} more, last: {} ", last.test);
-        write_range(out, last.stream.name(), last.start, last.end);
-        out.push('\n');
+        let _ = writeln!(
+            out,
+            "  … +{omitted} more, last: {} {}",
+            last.test,
+            StreamRangeTag(last.stream.name(), last.start, last.end)
+        );
     }
 }
 
@@ -1142,28 +1138,6 @@ fn normalize_root_cause(text: &str) -> String {
         }
         out.push_str(word);
     }
-    out
-}
-
-fn strip_ansi(line: &str) -> Cow<'_, str> {
-    if line.contains('\x1b') {
-        ANSI.replace_all(line, "")
-    } else {
-        Cow::Borrowed(line)
-    }
-}
-
-fn write_range(out: &mut String, stream: &str, start: usize, end: usize) {
-    if start == end {
-        let _ = write!(out, "[{stream}:{start}]");
-    } else {
-        let _ = write!(out, "[{stream}:{start}-{end}]");
-    }
-}
-
-fn format_range(stream: &str, start: usize, end: usize) -> String {
-    let mut out = String::with_capacity(stream.len() + 16);
-    write_range(&mut out, stream, start, end);
     out
 }
 
@@ -1285,7 +1259,7 @@ struct PytestScan {
     reported_failed: usize,
     reported_errors: usize,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -1586,31 +1560,20 @@ impl PytestScan {
             return None;
         }
         let expected_bad = self.reported_failed + self.reported_errors;
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("pytest: {} progress/pass line(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "pytest: ", "progress/pass line(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: expected_bad > 0,
-            min_expected_failures: expected_bad,
-            reported_clean: expected_bad == 0,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                expected_bad > 0,
+                expected_bad,
+                expected_bad == 0,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -1727,7 +1690,7 @@ struct UnittestScan {
     reported_ok: bool,
     reported_failed_outcome: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -1901,31 +1864,20 @@ impl UnittestScan {
         if !self.saw_ran || !self.saw_outcome {
             return None;
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("unittest: {} passed/progress line(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "unittest: ", "passed/progress line(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failed_outcome || self.reported_failed_count > 0,
-            min_expected_failures: self.reported_failed_count,
-            reported_clean: self.reported_ok,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failed_outcome || self.reported_failed_count > 0,
+                self.reported_failed_count,
+                self.reported_ok,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -1954,8 +1906,8 @@ struct GoTestScan {
     saw_standalone_fail: bool,
     saw_marker: bool,
     has_test_stderr: bool,
-    ok_pkgs: Range,
-    no_test_pkgs: Range,
+    ok_pkgs: LineRange,
+    no_test_pkgs: LineRange,
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -2314,19 +2266,19 @@ impl GoTestScan {
             self.totals.push("PASS".into());
         }
         let reported_failed = self.failed_pkgs > 0 || self.saw_standalone_fail;
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed,
-            min_expected_failures: usize::from(reported_failed),
-            reported_clean: !reported_failed,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                reported_failed,
+                usize::from(reported_failed),
+                !reported_failed,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -2382,7 +2334,7 @@ struct DotnetScan {
     reported_clean_any: bool,
     reported_failed_any: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -2526,33 +2478,20 @@ impl DotnetScan {
         if !self.saw_summary {
             return None;
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("dotnet test: {} passed/skipped test(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "dotnet test: ", "passed/skipped test(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failed_any || self.reported_failed > 0,
-            min_expected_failures: self.reported_failed,
-            reported_clean: self.reported_clean_any
-                && !self.reported_failed_any
-                && self.reported_failed == 0,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failed_any || self.reported_failed > 0,
+                self.reported_failed,
+                self.reported_clean_any && !self.reported_failed_any && self.reported_failed == 0,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -2597,7 +2536,7 @@ struct MavenScan {
     saw_build_failure: bool,
     saw_build_success: bool,
     has_test_stderr: bool,
-    passed_classes: [Range; 2],
+    passed_classes: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -2818,31 +2757,20 @@ impl MavenScan {
             return None;
         }
         let expected_bad = self.reported_failures + self.reported_errors;
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed_classes[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("mvn test: {} passed test class(es)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed_classes, "mvn test: ", "passed test class(es)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: expected_bad > 0 || self.saw_build_failure,
-            min_expected_failures: expected_bad,
-            reported_clean: expected_bad == 0 && !self.saw_build_failure && self.saw_build_success,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                expected_bad > 0 || self.saw_build_failure,
+                expected_bad,
+                expected_bad == 0 && !self.saw_build_failure && self.saw_build_success,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -2920,7 +2848,7 @@ struct GradleScan {
     saw_build_failed: bool,
     reported_failed: usize,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -3064,33 +2992,20 @@ impl GradleScan {
         if !recognized {
             return None;
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("gradle test: {} passed/skipped test(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "gradle test: ", "passed/skipped test(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failed > 0 || self.saw_build_failed,
-            min_expected_failures: self.reported_failed,
-            reported_clean: self.saw_build_success
-                && !self.saw_build_failed
-                && self.reported_failed == 0,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failed > 0 || self.saw_build_failed,
+                self.reported_failed,
+                self.saw_build_success && !self.saw_build_failed && self.reported_failed == 0,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -3113,7 +3028,7 @@ struct SwiftScan {
     saw_testing_total: bool,
     testing_reported_failed: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -3361,33 +3276,22 @@ impl SwiftScan {
         if let Some(line) = self.xctest_total_line {
             self.totals.insert(0, line);
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("swift test: {} passed test(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
+        let passed = passed_summaries(&self.passed, "swift test: ", "passed test(s)");
         let reported_failed = self.xctest_reported_failures > 0 || self.testing_reported_failed;
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        // In both XCTest and Swift Testing, one test case can emit multiple assertion issues.
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed,
-            // In both XCTest and Swift Testing, one test case can emit multiple assertion issues.
-            min_expected_failures: usize::from(reported_failed),
-            reported_clean: !reported_failed,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                reported_failed,
+                usize::from(reported_failed),
+                !reported_failed,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -3410,7 +3314,7 @@ struct CtestScan {
     saw_total: bool,
     reported_failed: usize,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -3548,31 +3452,20 @@ impl CtestScan {
         if !self.saw_total {
             return None;
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("ctest: {} passed test(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "ctest: ", "passed test(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failed > 0,
-            min_expected_failures: self.reported_failed,
-            reported_clean: self.reported_failed == 0,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failed > 0,
+                self.reported_failed,
+                self.reported_failed == 0,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -3593,7 +3486,7 @@ struct MixScan {
     saw_total: bool,
     reported_failures: usize,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -3715,31 +3608,20 @@ impl MixScan {
         if !self.saw_total {
             return None;
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("mix test: {} passed/progress line(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "mix test: ", "passed/progress line(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failures > 0,
-            min_expected_failures: self.reported_failures,
-            reported_clean: self.reported_failures == 0,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failures > 0,
+                self.reported_failures,
+                self.reported_failures == 0,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -3773,7 +3655,7 @@ struct DenoScan {
     reported_failed_count: usize,
     reported_failed_banner: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -3930,31 +3812,20 @@ impl DenoScan {
         if !self.saw_total {
             return None;
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("deno test: {} passed/ignored test(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "deno test: ", "passed/ignored test(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failed_banner || self.reported_failed_count > 0,
-            min_expected_failures: self.reported_failed_count,
-            reported_clean: self.reported_ok,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failed_banner || self.reported_failed_count > 0,
+                self.reported_failed_count,
+                self.reported_ok,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -3991,7 +3862,7 @@ struct DartTestScan {
     reported_failed_count: usize,
     reported_failed_banner: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
+    passed: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
@@ -4190,31 +4061,20 @@ impl DartTestScan {
                 f.key = format!("test:{}", f.test);
             }
         }
-        let mut passed = Vec::new();
-        for stream in Stream::BOTH {
-            let r = &self.passed[stream as usize];
-            if r.count > 0 {
-                passed.push(PassedSummary {
-                    label: format!("dart test: {} progress/pass line(s)", r.count),
-                    stream,
-                    first: r.first,
-                    last: r.last,
-                });
-            }
-        }
-        let (notes, compact_notes, covers_stderr) = build_notes(&self.other, self.has_test_stderr);
-        Some(ParsedReport {
-            failures: self.failures,
+        let passed = passed_summaries(&self.passed, "dart test: ", "progress/pass line(s)");
+        Some(ParsedReport::build(
+            self.failures,
             passed,
-            totals: self.totals,
-            notes,
-            compact_notes,
-            covers_stderr,
-            reported_failed: self.reported_failed_banner || self.reported_failed_count > 0,
-            min_expected_failures: self.reported_failed_count,
-            reported_clean: self.reported_ok,
-            overflowed: self.overflowed,
-        })
+            self.totals,
+            &self.other,
+            self.has_test_stderr,
+            (
+                self.reported_failed_banner || self.reported_failed_count > 0,
+                self.reported_failed_count,
+                self.reported_ok,
+                self.overflowed,
+            ),
+        ))
     }
 }
 
@@ -6060,11 +5920,11 @@ mod tests {
     fn ansi_fast_path_and_volatile_normalizer_parity() {
         // Zero-alloc Cow::Borrowed when clean; owned stripping when ESC is present.
         assert!(matches!(
-            strip_ansi("plain test line"),
+            strip_ansi_cow("plain test line"),
             Cow::Borrowed("plain test line")
         ));
         assert_eq!(
-            strip_ansi("\x1b[31mFAILED\x1b[0m tests/a_test.py").as_ref(),
+            strip_ansi_cow("\x1b[31mFAILED\x1b[0m tests/a_test.py").as_ref(),
             "FAILED tests/a_test.py"
         );
 

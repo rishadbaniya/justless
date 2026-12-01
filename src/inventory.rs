@@ -1,6 +1,10 @@
 //! Recognize human-readable Docker, Podman, Helm and Kubernetes tables.
 use crate::filters::Profile;
 use crate::summary::{Item, Summary};
+use crate::view_util::{
+    any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str, fit_smaller,
+    starts_with_ascii_ci as starts_with_ascii_icase, stdout_tag, strip_ansi_cow,
+};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,62 +15,28 @@ static COLUMN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S(?:[^\t ]| [^\t
 
 const MAX_HEALTHY_GROUP_LINES: usize = 24;
 
-#[inline]
-fn strip_ansi(text: &str) -> Cow<'_, str> {
-    if text.contains('\x1b') {
-        crate::capture::ANSI.replace_all(text, "")
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
-#[inline]
-fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-#[inline]
-fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if h.len() < n.len() {
-        return false;
-    }
-    let first_lo = n[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let limit = h.len() - n.len();
-    let mut i = 0;
-    while i <= limit {
-        let b = h[i];
-        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Severity rank for pinning critical container/pod/node/workload issues first.
 /// Lower rank prints first; equal ranks preserve original stdout line order.
 fn issue_severity_tier(detail: &str) -> u8 {
-    if contains_ascii_icase(detail, "crashloopbackoff")
-        || contains_ascii_icase(detail, "imagepullbackoff")
-        || contains_ascii_icase(detail, "errimagepull")
-        || contains_ascii_icase(detail, "oomkilled")
-        || contains_ascii_icase(detail, "oomkilling")
-        || contains_ascii_icase(detail, "createcontainerconfigerror")
-        || contains_ascii_icase(detail, "createcontainererror")
-        || contains_ascii_icase(detail, "invalidimagename")
-        || contains_ascii_icase(detail, "runcontainererror")
-        || contains_ascii_icase(detail, "unhealthy")
-        || contains_ascii_icase(detail, "error")
-        || contains_ascii_icase(detail, "failed")
-        || contains_ascii_icase(detail, "backoff")
-        || contains_ascii_icase(detail, "notready")
-        || starts_with_ascii_icase(detail, "dead")
+    if any_contains_ascii_ci(
+        detail,
+        &[
+            "crashloopbackoff",
+            "imagepullbackoff",
+            "errimagepull",
+            "oomkilled",
+            "oomkilling",
+            "createcontainerconfigerror",
+            "createcontainererror",
+            "invalidimagename",
+            "runcontainererror",
+            "unhealthy",
+            "error",
+            "failed",
+            "backoff",
+            "notready",
+        ],
+    ) || starts_with_ascii_icase(detail, "dead")
         || starts_with_ascii_icase(detail, "restarting")
     {
         return 0;
@@ -85,19 +55,6 @@ fn issue_severity_tier(detail: &str) -> u8 {
         return 2;
     }
     1
-}
-
-#[derive(Clone, Copy)]
-struct StdoutRef(usize, usize);
-
-impl std::fmt::Display for StdoutRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0 == self.1 {
-            write!(f, "[stdout:{}]", self.0)
-        } else {
-            write!(f, "[stdout:{}-{}]", self.0, self.1)
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -183,7 +140,7 @@ impl Inventory {
     }
 
     pub fn observe(&mut self, line: &str, n: usize) -> bool {
-        let clean = strip_ansi(line);
+        let clean = strip_ansi_cow(line);
         let line = clean.trim_end();
         if line.is_empty() {
             return true;
@@ -322,7 +279,7 @@ impl Inventory {
                 })
             });
             if issue.is_none() {
-                healthy_status = if contains_ascii_icase(status, "(healthy)") {
+                healthy_status = if contains_ascii_ci_str(status, "(healthy)") {
                     Cow::Borrowed("Up (healthy)")
                 } else {
                     Cow::Borrowed("Up")
@@ -528,7 +485,7 @@ impl Inventory {
                     key.prefix,
                     group.count,
                     key.status,
-                    stdout_ref(group.first, group.last)
+                    stdout_tag(group.first, group.last)
                 );
                 outcomes.push(line);
             }
@@ -540,7 +497,7 @@ impl Inventory {
                 outcomes.push(format!(
                     "  +{} more healthy group(s) ({total_rows} listed) {}",
                     rest.len(),
-                    stdout_ref(first, last)
+                    stdout_tag(first, last)
                 ));
             }
             if !singles.is_empty() {
@@ -557,7 +514,7 @@ impl Inventory {
                 if singles.len() > 3 {
                     line.push_str(", …");
                 }
-                let _ = write!(line, " {}", stdout_ref(first, last));
+                let _ = write!(line, " {}", stdout_tag(first, last));
                 outcomes.push(line);
             }
         } else if !self.examples.is_empty() {
@@ -664,15 +621,6 @@ fn col_index(header: &[(String, usize)], name: &str) -> Option<usize> {
     header.iter().position(|(label, _)| label == name)
 }
 
-#[inline]
-fn stdout_ref(first: usize, last: usize) -> StdoutRef {
-    StdoutRef(first, last)
-}
-
-fn fit_smaller(report: String, raw_len: usize, max_bytes: usize) -> Option<String> {
-    (max_bytes > 0 && report.len() < raw_len && report.len() <= max_bytes).then_some(report)
-}
-
 /// Slice `line` by character column offsets so UTF-8 ellipsis truncation (`…`)
 /// in earlier columns of `docker ps` does not shift later columns.
 fn slice_cols(line: &str, start_col: usize, end_col: Option<usize>) -> Option<&str> {
@@ -729,6 +677,28 @@ fn ratio(value: &str) -> Option<(usize, usize)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
+fn take_header<'a, I: Iterator<Item = (usize, &'a str)>>(lines: &mut I) -> Vec<(String, usize)> {
+    for (_, raw) in lines {
+        let trimmed = raw.trim_end_matches('\r').trim_end();
+        if !trimmed.is_empty() {
+            return parse_header(trimmed);
+        }
+    }
+    Vec::new()
+}
+
+fn push_samples(out: &mut String, samples: &[&str], count: usize) {
+    for (idx, s) in samples.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(s);
+    }
+    if count > samples.len() {
+        out.push_str(", …");
+    }
+}
+
 /// Format `kubectl get events` output: keep 100% of `Warning` / non-Normal
 /// events verbatim (pinning critical crash/pull/OOM/error/unhealthy warnings
 /// first and deduplicating identical `(object, reason, message)` with counts
@@ -738,17 +708,9 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
     if max_bytes == 0 || text.is_empty() {
         return None;
     }
-    let clean = strip_ansi(text);
+    let clean = strip_ansi_cow(text);
     let mut lines = clean.lines().enumerate();
-    let mut header = Vec::new();
-    for (_, raw) in &mut lines {
-        let trimmed = raw.trim_end_matches('\r').trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        header = parse_header(trimmed);
-        break;
-    }
+    let header = take_header(&mut lines);
     let type_idx = col_index(&header, "TYPE")?;
     let reason_idx = col_index(&header, "REASON")?;
     let object_idx = col_index(&header, "OBJECT")?;
@@ -778,17 +740,23 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
 
     let event_warning_tier = |key: &WarnKey<'_>| -> u8 {
         if !key.kind.eq_ignore_ascii_case("warning")
-            || contains_ascii_icase(key.reason, "crashloopbackoff")
-            || contains_ascii_icase(key.reason, "imagepullbackoff")
-            || contains_ascii_icase(key.reason, "errimagepull")
-            || contains_ascii_icase(key.reason, "oomkill")
-            || contains_ascii_icase(key.reason, "backoff")
-            || contains_ascii_icase(key.reason, "unhealthy")
-            || contains_ascii_icase(key.reason, "failed")
-            || contains_ascii_icase(key.reason, "error")
-            || contains_ascii_icase(key.message, "oomkill")
-            || contains_ascii_icase(key.message, "crashloopbackoff")
-            || contains_ascii_icase(key.message, "imagepullbackoff")
+            || any_contains_ascii_ci(
+                key.reason,
+                &[
+                    "crashloopbackoff",
+                    "imagepullbackoff",
+                    "errimagepull",
+                    "oomkill",
+                    "backoff",
+                    "unhealthy",
+                    "failed",
+                    "error",
+                ],
+            )
+            || any_contains_ascii_ci(
+                key.message,
+                &["oomkill", "crashloopbackoff", "imagepullbackoff"],
+            )
         {
             0
         } else {
@@ -890,7 +858,7 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
         if w.count > 1 {
             let _ = write!(head, " ×{}", w.count);
         }
-        let _ = writeln!(head, ": {} {}", w.key.message, stdout_ref(w.first, w.last));
+        let _ = writeln!(head, ": {} {}", w.key.message, stdout_tag(w.first, w.last));
     }
 
     let mut normal_list: Vec<(&str, &NormalGroup)> = normals.iter().map(|(&r, g)| (r, g)).collect();
@@ -906,7 +874,7 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
                 full,
                 "  {reason} ×{} {}",
                 g.count,
-                stdout_ref(g.first, g.last)
+                stdout_tag(g.first, g.last)
             );
         }
     }
@@ -923,7 +891,7 @@ pub fn events(text: &str, max_bytes: usize) -> Option<String> {
             .map(|(_, g)| g.last)
             .max()
             .unwrap_or(n_first);
-        let range = stdout_ref(n_first, n_last);
+        let range = stdout_tag(n_first, n_last);
         let mut compact = String::with_capacity(head.len() + normal_list.len() * 18 + 48);
         compact.push_str(&head);
         let _ = write!(compact, "Normal events ({normal_total}): ");
@@ -1058,7 +1026,7 @@ pub fn helm_list(text: &str, max_bytes: usize) -> Option<String> {
     if max_bytes == 0 || text.is_empty() {
         return None;
     }
-    let clean = strip_ansi(text);
+    let clean = strip_ansi_cow(text);
     let mut lines = clean.lines().enumerate();
     let mut header_raw = "";
     for (_, raw) in &mut lines {
@@ -1176,7 +1144,7 @@ pub fn helm_list(text: &str, max_bytes: usize) -> Option<String> {
         if !item.app_version.is_empty() {
             let _ = write!(head, " app={}", item.app_version);
         }
-        let _ = writeln!(head, " {}", stdout_ref(item.line, item.line));
+        let _ = writeln!(head, " {}", stdout_tag(item.line, item.line));
     }
 
     let deployed_total: usize = deployed_by_ns.values().map(|g| g.count).sum();
@@ -1208,7 +1176,7 @@ pub fn helm_list(text: &str, max_bytes: usize) -> Option<String> {
         if charts.len() > 4 {
             let _ = write!(full, " +{} more", charts.len() - 4);
         }
-        let _ = writeln!(full, " {}", stdout_ref(g.first, g.last));
+        let _ = writeln!(full, " {}", stdout_tag(g.first, g.last));
     }
     if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
         return Some(out);
@@ -1229,7 +1197,7 @@ pub fn helm_list(text: &str, max_bytes: usize) -> Option<String> {
     if ns_list.len() > 6 {
         let _ = write!(compact, " +{} more ns", ns_list.len() - 6);
     }
-    let _ = writeln!(compact, " {}", stdout_ref(first, last));
+    let _ = writeln!(compact, " {}", stdout_tag(first, last));
     if let Some(out) = fit_smaller(compact, text.len(), max_bytes) {
         return Some(out);
     }
@@ -1239,7 +1207,7 @@ pub fn helm_list(text: &str, max_bytes: usize) -> Option<String> {
         minimal,
         "Deployed: {deployed_total} release(s) across {} namespace(s) {}",
         ns_list.len(),
-        stdout_ref(first, last)
+        stdout_tag(first, last)
     );
     fit_smaller(minimal, text.len(), max_bytes)
 }
@@ -1361,17 +1329,9 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
     if max_bytes == 0 || text.is_empty() {
         return None;
     }
-    let clean = strip_ansi(text);
+    let clean = strip_ansi_cow(text);
     let mut lines = clean.lines().enumerate();
-    let mut header = Vec::new();
-    for (_, raw) in &mut lines {
-        let trimmed = raw.trim_end_matches('\r').trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        header = parse_header(trimmed);
-        break;
-    }
+    let header = take_header(&mut lines);
     let repo_idx = col_index(&header, "REPOSITORY")?;
     let tag_idx = col_index(&header, "TAG")?;
     let id_idx = col_index(&header, "IMAGE ID")?;
@@ -1474,7 +1434,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
             let _ = writeln!(
                 head,
                 "dangling (<none>:<none>): 1 image ({id}, {size_raw}) {}",
-                stdout_ref(dangling_first, dangling_last)
+                stdout_tag(dangling_first, dangling_last)
             );
         } else {
             let _ = write!(
@@ -1491,7 +1451,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
             if dangling_count > dangling_ids.len() {
                 head.push_str(", …");
             }
-            let _ = writeln!(head, ") {}", stdout_ref(dangling_first, dangling_last));
+            let _ = writeln!(head, ") {}", stdout_tag(dangling_first, dangling_last));
         }
     }
 
@@ -1527,7 +1487,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
                 "; 1 id {}, {}) {}",
                 g.first_id,
                 format_decimal_bytes(bytes),
-                stdout_ref(g.first, g.last)
+                stdout_tag(g.first, g.last)
             );
         } else {
             let _ = writeln!(
@@ -1535,7 +1495,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
                 "; {} ids, {}) {}",
                 g.ids.len(),
                 format_decimal_bytes(bytes),
-                stdout_ref(g.first, g.last)
+                stdout_tag(g.first, g.last)
             );
         }
     };
@@ -1547,7 +1507,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
             g.tags[0],
             g.first_id,
             g.first_size_raw,
-            stdout_ref(g.first, g.last)
+            stdout_tag(g.first, g.last)
         );
     };
 
@@ -1583,7 +1543,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
             "+{} other image(s) ({}) {}",
             rest.len(),
             format_decimal_bytes(rest_bytes),
-            stdout_ref(first, last)
+            stdout_tag(first, last)
         );
     }
     if let Some(out) = fit_smaller(full, text.len(), max_bytes) {
@@ -1601,7 +1561,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
             "+{} single-tag image(s) ({}) {}\n",
             singles.len(),
             format_decimal_bytes(s_bytes),
-            stdout_ref(first, last)
+            stdout_tag(first, last)
         )
     } else {
         String::new()
@@ -1627,7 +1587,7 @@ pub fn images(text: &str, max_bytes: usize) -> Option<String> {
             compact,
             "+{} more repo(s) ({rest_tags} tags) {}",
             rest.len(),
-            stdout_ref(first, last)
+            stdout_tag(first, last)
         );
     }
     compact.push_str(&singles_summary);
@@ -1849,30 +1809,25 @@ pub fn resources(kind: &str, text: &str, max_bytes: usize) -> Option<String> {
     if max_bytes == 0 || text.is_empty() {
         return None;
     }
-    let clean = strip_ansi(text);
+    let clean = strip_ansi_cow(text);
     let raw_len = text.len();
     let normalized = kind.trim();
     let base = normalized.split('.').next().unwrap_or("");
-    if base.eq_ignore_ascii_case("svc")
-        || base.eq_ignore_ascii_case("service")
-        || base.eq_ignore_ascii_case("services")
-    {
+    if any_eq_ascii_ci(base, &["svc", "service", "services"]) {
         services_table(&clean, raw_len, max_bytes)
-    } else if base.eq_ignore_ascii_case("ing")
-        || base.eq_ignore_ascii_case("ingress")
-        || base.eq_ignore_ascii_case("ingresses")
-    {
+    } else if any_eq_ascii_ci(base, &["ing", "ingress", "ingresses"]) {
         ingresses_table(&clean, raw_len, max_bytes)
-    } else if base.eq_ignore_ascii_case("pvc")
-        || base.eq_ignore_ascii_case("pvcs")
-        || base.eq_ignore_ascii_case("persistentvolumeclaim")
-        || base.eq_ignore_ascii_case("persistentvolumeclaims")
-    {
+    } else if any_eq_ascii_ci(
+        base,
+        &[
+            "pvc",
+            "pvcs",
+            "persistentvolumeclaim",
+            "persistentvolumeclaims",
+        ],
+    ) {
         pvcs_table(&clean, raw_len, max_bytes)
-    } else if base.eq_ignore_ascii_case("cj")
-        || base.eq_ignore_ascii_case("cronjob")
-        || base.eq_ignore_ascii_case("cronjobs")
-    {
+    } else if any_eq_ascii_ci(base, &["cj", "cronjob", "cronjobs"]) {
         cronjobs_table(&clean, raw_len, max_bytes)
     } else {
         None
@@ -2006,7 +1961,7 @@ fn services_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String
         if svc.ports != "<none>" {
             let _ = write!(head, " ports={}", svc.ports);
         }
-        let _ = writeln!(head, " {}", stdout_ref(svc.line, svc.line));
+        let _ = writeln!(head, " {}", stdout_tag(svc.line, svc.line));
     }
 
     if internal.is_empty() {
@@ -2027,16 +1982,8 @@ fn services_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String
             full.push_str(": ");
         }
         let _ = write!(full, "{svc_type} ×{} (", g.count);
-        for (idx, s) in g.samples.iter().enumerate() {
-            if idx > 0 {
-                full.push_str(", ");
-            }
-            full.push_str(s);
-        }
-        if g.count > g.samples.len() {
-            full.push_str(", …");
-        }
-        let _ = writeln!(full, ") {}", stdout_ref(g.first, g.last));
+        push_samples(&mut full, &g.samples, g.count);
+        let _ = writeln!(full, ") {}", stdout_tag(g.first, g.last));
     }
     if let Some(out) = fit_smaller(full, raw_len, max_bytes) {
         return Some(out);
@@ -2050,22 +1997,14 @@ fn services_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String
         compact,
         "Internal services: {internal_total} across {} group(s) {}",
         groups.len(),
-        stdout_ref(first, last)
+        stdout_tag(first, last)
     );
     fit_smaller(compact, raw_len, max_bytes)
 }
 
 fn ingresses_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
     let mut lines = text.lines().enumerate();
-    let mut header = Vec::new();
-    for (_, raw) in &mut lines {
-        let trimmed = raw.trim_end_matches('\r').trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        header = parse_header(trimmed);
-        break;
-    }
+    let header = take_header(&mut lines);
     let name_idx = col_index(&header, "NAME")?;
     let hosts_idx = col_index(&header, "HOSTS")?;
     let addr_idx = col_index(&header, "ADDRESS")?;
@@ -2136,7 +2075,7 @@ fn ingresses_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<Strin
             " hosts={} address=<none> ports={} {}",
             ing.hosts,
             ing.ports,
-            stdout_ref(ing.line, ing.line)
+            stdout_tag(ing.line, ing.line)
         );
     }
 
@@ -2161,7 +2100,7 @@ fn ingresses_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<Strin
                     ing.hosts,
                     ing.address,
                     ing.ports,
-                    stdout_ref(ing.line, ing.line)
+                    stdout_tag(ing.line, ing.line)
                 );
             }
         } else {
@@ -2190,7 +2129,7 @@ fn ingresses_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<Strin
                 }
                 full.push_str(r.hosts);
             }
-            let _ = writeln!(full, ", … {}", stdout_ref(first, last));
+            let _ = writeln!(full, ", … {}", stdout_tag(first, last));
         }
     }
     if let Some(out) = fit_smaller(full, raw_len, max_bytes) {
@@ -2214,7 +2153,7 @@ fn ingresses_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<Strin
             compact,
             "External ingresses: {ext_total} across {} endpoint group(s) {}",
             groups.len(),
-            stdout_ref(first, last)
+            stdout_tag(first, last)
         );
         return fit_smaller(compact, raw_len, max_bytes);
     }
@@ -2295,15 +2234,7 @@ struct IngressRow<'a> {
 
 fn pvcs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
     let mut lines = text.lines().enumerate();
-    let mut header = Vec::new();
-    for (_, raw) in &mut lines {
-        let trimmed = raw.trim_end_matches('\r').trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        header = parse_header(trimmed);
-        break;
-    }
+    let header = take_header(&mut lines);
     let name_idx = col_index(&header, "NAME")?;
     let status_idx = col_index(&header, "STATUS")?;
     let vol_idx = col_index(&header, "VOLUME")?;
@@ -2428,7 +2359,7 @@ fn pvcs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
         if !pvc.volume.is_empty() {
             let _ = write!(head, " vol={}", pvc.volume);
         }
-        let _ = writeln!(head, " {}", stdout_ref(pvc.line, pvc.line));
+        let _ = writeln!(head, " {}", stdout_tag(pvc.line, pvc.line));
     }
 
     if bound.is_empty() {
@@ -2462,16 +2393,8 @@ fn pvcs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
             let _ = write!(full, " (total {})", format_k8s_quantity(g.total_bytes));
         }
         let _ = write!(full, " ×{} (", g.count);
-        for (idx, s) in g.samples.iter().enumerate() {
-            if idx > 0 {
-                full.push_str(", ");
-            }
-            full.push_str(s);
-        }
-        if g.count > g.samples.len() {
-            full.push_str(", …");
-        }
-        let _ = writeln!(full, ") {}", stdout_ref(g.first, g.last));
+        push_samples(&mut full, &g.samples, g.count);
+        let _ = writeln!(full, ") {}", stdout_tag(g.first, g.last));
     }
     if let Some(out) = fit_smaller(full, raw_len, max_bytes) {
         return Some(out);
@@ -2485,7 +2408,7 @@ fn pvcs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
         compact,
         "Bound PVCs: {bound_total} across {} group(s) {}",
         groups.len(),
-        stdout_ref(first, last)
+        stdout_tag(first, last)
     );
     fit_smaller(compact, raw_len, max_bytes)
 }
@@ -2567,15 +2490,7 @@ fn parse_pvc_row<'a>(
 
 fn cronjobs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String> {
     let mut lines = text.lines().enumerate();
-    let mut header = Vec::new();
-    for (_, raw) in &mut lines {
-        let trimmed = raw.trim_end_matches('\r').trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        header = parse_header(trimmed);
-        break;
-    }
+    let header = take_header(&mut lines);
     let name_idx = col_index(&header, "NAME")?;
     let sched_idx = col_index(&header, "SCHEDULE")?;
     let suspend_idx = col_index(&header, "SUSPEND")?;
@@ -2674,7 +2589,7 @@ fn cronjobs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String
         if !cj.last_schedule.is_empty() {
             let _ = write!(head, " last={}", cj.last_schedule);
         }
-        let _ = writeln!(head, " {}", stdout_ref(cj.line, cj.line));
+        let _ = writeln!(head, " {}", stdout_tag(cj.line, cj.line));
     }
 
     if active_by_ns.is_empty() {
@@ -2695,16 +2610,8 @@ fn cronjobs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String
             full.push_str(": ");
         }
         let _ = write!(full, "×{} ({} running; ", g.count, g.active_sum);
-        for (idx, s) in g.samples.iter().enumerate() {
-            if idx > 0 {
-                full.push_str(", ");
-            }
-            full.push_str(s);
-        }
-        if g.count > g.samples.len() {
-            full.push_str(", …");
-        }
-        let _ = writeln!(full, ") {}", stdout_ref(g.first, g.last));
+        push_samples(&mut full, &g.samples, g.count);
+        let _ = writeln!(full, ") {}", stdout_tag(g.first, g.last));
     }
     if let Some(out) = fit_smaller(full, raw_len, max_bytes) {
         return Some(out);
@@ -2719,7 +2626,7 @@ fn cronjobs_table(text: &str, raw_len: usize, max_bytes: usize) -> Option<String
         compact,
         "Active cronjobs: {active_total} ({running_total} running) across {} namespace(s) {}",
         groups.len(),
-        stdout_ref(first, last)
+        stdout_tag(first, last)
     );
     fit_smaller(compact, raw_len, max_bytes)
 }

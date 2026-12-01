@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::view_util::{fit_smaller, stdout_tag, strip_ansi_cow};
+
 /// Whether `words` invoke a supported dependency-tree or dependency-graph command
 /// in a display-oriented mode (unwrapping safe command wrappers and `cargo +toolchain`).
 pub fn is_supported(words: &[&str]) -> bool {
@@ -166,6 +168,25 @@ struct TreeNode {
     line: usize,
     subtree_last_line: usize,
     children: Vec<usize>,
+}
+
+impl TreeNode {
+    fn new(name: impl Into<String>, version: impl Into<String>, line: usize) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+            requested_version: None,
+            section: None,
+            deduped: false,
+            proc_macro: false,
+            constraint: false,
+            status_tag: None,
+            workspace_path: None,
+            line,
+            subtree_last_line: line,
+            children: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -646,39 +667,6 @@ fn looks_like_json(trimmed: &str) -> bool {
     false
 }
 
-/// Strip ANSI CSI escape sequences so colored tool output parses identically.
-/// Returns `Cow::Borrowed` with zero allocation on the common plain-text fast path.
-fn strip_ansi(line: &str) -> Cow<'_, str> {
-    if !line.contains('\x1b') {
-        return Cow::Borrowed(line);
-    }
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    let mut seg_start = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            if i > seg_start {
-                out.push_str(&line[seg_start..i]);
-            }
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            seg_start = i;
-            continue;
-        }
-        i += 1;
-    }
-    if seg_start < bytes.len() {
-        out.push_str(&line[seg_start..]);
-    }
-    Cow::Owned(out)
-}
-
 /// Parse leading tree gutter (`' '`, `'│'`, `'|'`) + branch connector
 /// (`├── `, `└── `, `├─┬ `, `└─┬ `, `├─ `, `└─ `, `+--- `, `\--- `, `+-- `,
 /// `|-- `, `` `-- ``, `\-- `, `+- `, `\- `, or optionally indented `- `).
@@ -774,18 +762,6 @@ fn strip_gutter(line: &str) -> (usize, &str) {
     (char_col, &line[byte_pos..])
 }
 
-fn stdout_ref(first: usize, last: usize) -> String {
-    if first == last {
-        format!("[stdout:{first}]")
-    } else {
-        format!("[stdout:{first}-{last}]")
-    }
-}
-
-fn fit_smaller(report: String, raw_len: usize, max_bytes: usize) -> Option<String> {
-    (max_bytes > 0 && report.len() < raw_len && report.len() <= max_bytes).then_some(report)
-}
-
 /// Natural version comparison (`v0.9.0` < `v0.10.0` < `v1.0.109` < `v2.0.87`).
 fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let a_s = a
@@ -847,52 +823,107 @@ fn version_chunks(s: &str) -> impl Iterator<Item = VerChunk<'_>> {
     })
 }
 
-fn push_node(
-    nodes: &mut Vec<TreeNode>,
-    roots: &mut Vec<usize>,
-    stack: &mut Vec<(isize, usize)>,
-    active_sections: &mut HashMap<usize, String>,
-    col: isize,
-    mut node: TreeNode,
-    max_depth: &mut usize,
-) -> usize {
-    while let Some(&(top_col, top_idx)) = stack.last() {
-        if top_col >= col {
-            stack.pop();
-            active_sections.remove(&top_idx);
-        } else {
-            break;
-        }
-    }
-    let idx = nodes.len();
-    if let Some(&(_, parent_idx)) = stack.last() {
-        if node.section.is_none() {
-            node.section = active_sections.get(&parent_idx).cloned();
-        }
-        let line = node.line;
-        nodes.push(node);
-        nodes[parent_idx].children.push(idx);
-        for &(_, anc) in stack.iter() {
-            if line > nodes[anc].subtree_last_line {
-                nodes[anc].subtree_last_line = line;
-            }
-        }
-    } else {
-        nodes.push(node);
-        roots.push(idx);
-    }
-    stack.push((col, idx));
-    let depth = stack.len().saturating_sub(1);
-    if depth > *max_depth {
-        *max_depth = depth;
-    }
-    idx
+#[derive(Default)]
+struct TreeBuilder {
+    nodes: Vec<TreeNode>,
+    roots: Vec<usize>,
+    stack: Vec<(isize, usize)>,
+    active_sections: HashMap<usize, String>,
+    problems: Vec<ProblemLine>,
+    tree_lines: usize,
+    connector_lines: usize,
+    unparsed: usize,
+    max_depth: usize,
 }
 
-fn update_ancestors_last_line(nodes: &mut [TreeNode], stack: &[(isize, usize)], line: usize) {
-    for &(_, anc) in stack {
-        if line > nodes[anc].subtree_last_line {
-            nodes[anc].subtree_last_line = line;
+impl TreeBuilder {
+    fn clear_stack(&mut self) {
+        self.stack.clear();
+        self.active_sections.clear();
+    }
+
+    fn problem(&mut self, text: impl Into<String>, line: usize) {
+        self.problems.push(ProblemLine {
+            text: text.into(),
+            line,
+        });
+    }
+
+    fn pop_to(&mut self, col: isize) {
+        while let Some(&(top_col, top_idx)) = self.stack.last() {
+            if top_col >= col {
+                self.stack.pop();
+                self.active_sections.remove(&top_idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn set_section(&mut self, col: isize, sec: Option<&str>, line_no: usize) -> bool {
+        self.pop_to(col);
+        let Some(&(_, parent_idx)) = self.stack.last() else {
+            return false;
+        };
+        if let Some(sec_name) = sec {
+            self.active_sections.insert(parent_idx, sec_name.to_owned());
+        } else {
+            self.active_sections.remove(&parent_idx);
+        }
+        for &(_, anc) in &self.stack {
+            if line_no > self.nodes[anc].subtree_last_line {
+                self.nodes[anc].subtree_last_line = line_no;
+            }
+        }
+        self.tree_lines += 1;
+        true
+    }
+
+    fn push(&mut self, col: isize, mut node: TreeNode) -> usize {
+        self.pop_to(col);
+        let idx = self.nodes.len();
+        if let Some(&(_, parent_idx)) = self.stack.last() {
+            if node.section.is_none() {
+                node.section = self.active_sections.get(&parent_idx).cloned();
+            }
+            let line = node.line;
+            self.nodes.push(node);
+            self.nodes[parent_idx].children.push(idx);
+            for &(_, anc) in &self.stack {
+                if line > self.nodes[anc].subtree_last_line {
+                    self.nodes[anc].subtree_last_line = line;
+                }
+            }
+        } else {
+            self.nodes.push(node);
+            self.roots.push(idx);
+        }
+        self.stack.push((col, idx));
+        self.max_depth = self.max_depth.max(self.stack.len().saturating_sub(1));
+        idx
+    }
+
+    fn into_tree(
+        self,
+        tool_label: impl Into<String>,
+        style: DisplayStyle,
+        config_roots: bool,
+        package_forest: bool,
+        project_title: Option<String>,
+        empty_configs: usize,
+    ) -> ParsedTree {
+        ParsedTree {
+            tool_label: tool_label.into(),
+            style,
+            roots: self.roots,
+            nodes: self.nodes,
+            problems: self.problems,
+            config_roots,
+            package_forest,
+            project_title,
+            empty_configs,
+            tree_lines: self.tree_lines,
+            max_depth: self.max_depth,
         }
     }
 }
@@ -902,26 +933,17 @@ fn update_ancestors_last_line(nodes: &mut [TreeNode], stack: &[(isize, usize)], 
 // ---------------------------------------------------------------------------
 
 fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Option<ParsedTree> {
-    let mut nodes: Vec<TreeNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<(isize, usize)> = Vec::new();
-    let mut active_sections: HashMap<usize, String> = HashMap::new();
-    let mut problems: Vec<ProblemLine> = Vec::new();
-    let mut tree_lines = 0usize;
-    let mut connector_lines = 0usize;
-    let mut unparsed = 0usize;
-    let mut max_depth = 0usize;
+    let mut b = TreeBuilder::default();
 
     for (idx, raw) in stdout.lines().enumerate() {
         if idx >= MAX_LINES {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let line = clean.trim_end();
         if line.trim().is_empty() {
-            stack.clear();
-            active_sections.clear();
+            b.clear_stack();
             continue;
         }
 
@@ -931,58 +953,31 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
             || trimmed.starts_with("error:")
             || trimmed.starts_with("error[")
         {
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
 
         // Check tree connector lines (`├──`, `└──`, `|--`, `` `-- ``, `\--`).
         if let Some((col, rest)) = split_tree_prefix(line, false) {
             let Some(parsed) = parse_cargo_node(rest) else {
-                unparsed += 1;
+                b.unparsed += 1;
                 continue;
             };
-            if stack.is_empty() {
-                unparsed += 1;
+            if b.stack.is_empty() {
+                b.unparsed += 1;
                 continue;
             }
-            push_node(
-                &mut nodes,
-                &mut roots,
-                &mut stack,
-                &mut active_sections,
-                col as isize,
-                parsed.into_tree_node(line_no),
-                &mut max_depth,
-            );
-            tree_lines += 1;
-            connector_lines += 1;
+            b.push(col as isize, parsed.into_tree_node(line_no));
+            b.tree_lines += 1;
+            b.connector_lines += 1;
             continue;
         }
 
         // Check `[build-dependencies]` / `[dev-dependencies]` / `[dependencies]`.
         let (gutter_w, after_gutter) = strip_gutter(line);
         if let Some(sec) = parse_cargo_section(after_gutter) {
-            while let Some(&(top_col, top_idx)) = stack.last() {
-                if top_col >= gutter_w as isize {
-                    stack.pop();
-                    active_sections.remove(&top_idx);
-                } else {
-                    break;
-                }
-            }
-            if let Some(&(_, parent_idx)) = stack.last() {
-                if let Some(sec_name) = sec {
-                    active_sections.insert(parent_idx, sec_name.to_owned());
-                } else {
-                    active_sections.remove(&parent_idx);
-                }
-                update_ancestors_last_line(&mut nodes, &stack, line_no);
-                tree_lines += 1;
-            } else {
-                unparsed += 1;
+            if !b.set_section(gutter_w as isize, sec, line_no) {
+                b.unparsed += 1;
             }
             continue;
         }
@@ -990,49 +985,24 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
         // Support `--prefix depth` (`0my-app v0.1.0`, `1anyhow v1.0.86`).
         if let Some((depth, rest)) = split_cargo_depth_prefix(line) {
             if let Some(sec) = parse_cargo_section(rest) {
-                while let Some(&(top_col, top_idx)) = stack.last() {
-                    if top_col >= depth as isize {
-                        stack.pop();
-                        active_sections.remove(&top_idx);
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(&(_, parent_idx)) = stack.last() {
-                    if let Some(sec_name) = sec {
-                        active_sections.insert(parent_idx, sec_name.to_owned());
-                    } else {
-                        active_sections.remove(&parent_idx);
-                    }
-                    update_ancestors_last_line(&mut nodes, &stack, line_no);
-                    tree_lines += 1;
-                }
+                b.set_section(depth as isize, sec, line_no);
                 continue;
             }
             if let Some(parsed) = parse_cargo_node(rest) {
                 let col = if depth == 0 {
-                    stack.clear();
-                    active_sections.clear();
+                    b.clear_stack();
                     -1
                 } else {
-                    if stack.is_empty() {
-                        unparsed += 1;
+                    if b.stack.is_empty() {
+                        b.unparsed += 1;
                         continue;
                     }
                     depth as isize
                 };
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col,
-                    parsed.into_tree_node(line_no),
-                    &mut max_depth,
-                );
-                tree_lines += 1;
+                b.push(col, parsed.into_tree_node(line_no));
+                b.tree_lines += 1;
                 if depth > 0 {
-                    connector_lines += 1;
+                    b.connector_lines += 1;
                 }
                 continue;
             }
@@ -1042,52 +1012,28 @@ fn parse_cargo_tree(stdout: &str, inverted: bool, duplicates_mode: bool) -> Opti
         if !line.starts_with(' ')
             && let Some(parsed) = parse_cargo_node(line)
         {
-            stack.clear();
-            active_sections.clear();
-            push_node(
-                &mut nodes,
-                &mut roots,
-                &mut stack,
-                &mut active_sections,
-                -1,
-                parsed.into_tree_node(line_no),
-                &mut max_depth,
-            );
-            tree_lines += 1;
+            b.clear_stack();
+            b.push(-1, parsed.into_tree_node(line_no));
+            b.tree_lines += 1;
             continue;
         }
 
-        unparsed += 1;
+        b.unparsed += 1;
     }
 
-    if roots.is_empty() || connector_lines == 0 {
-        return None;
-    }
-    if unparsed > (tree_lines / 20).max(2) {
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 20).max(2) {
         return None;
     }
 
     let tool_label = if duplicates_mode {
-        "cargo tree -d".to_owned()
+        "cargo tree -d"
     } else if inverted {
-        "cargo tree -i".to_owned()
+        "cargo tree -i"
     } else {
-        "cargo tree".to_owned()
+        "cargo tree"
     };
 
-    Some(ParsedTree {
-        tool_label,
-        style: DisplayStyle::Cargo,
-        roots,
-        nodes,
-        problems,
-        config_roots: false,
-        package_forest: false,
-        project_title: None,
-        empty_configs: 0,
-        tree_lines,
-        max_depth,
-    })
+    Some(b.into_tree(tool_label, DisplayStyle::Cargo, false, false, None, 0))
 }
 
 fn parse_cargo_section(s: &str) -> Option<Option<&'static str>> {
@@ -1241,16 +1187,7 @@ fn is_cargo_version(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
-    let mut nodes: Vec<TreeNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<(isize, usize)> = Vec::new();
-    let mut active_sections: HashMap<usize, String> = HashMap::new();
-    let mut problems: Vec<ProblemLine> = Vec::new();
-    let mut tree_lines = 0usize;
-    let mut connector_lines = 0usize;
-    let mut unparsed = 0usize;
-    let mut max_depth = 0usize;
-
+    let mut b = TreeBuilder::default();
     let is_pnpm = kind == ToolKind::PnpmList;
     let is_yarn = kind == ToolKind::YarnList;
     // Track whether we are inside a pnpm section (`dependencies:`, `devDependencies:`, ...).
@@ -1261,7 +1198,7 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let line = clean.trim_end();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1279,10 +1216,7 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
 
         // Standalone npm/pnpm/yarn error/warning lines.
         if is_js_standalone_problem(trimmed) {
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
 
@@ -1296,65 +1230,36 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
         if let Some((col, rest)) = split_tree_prefix(line, false) {
             let rest_trimmed = rest.trim();
             if rest_trimmed == "(empty)" {
-                tree_lines += 1;
-                connector_lines += 1;
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
             if is_js_inline_problem(rest_trimmed) {
-                problems.push(ProblemLine {
-                    text: rest_trimmed.to_owned(),
-                    line: line_no,
-                });
+                b.problem(rest_trimmed, line_no);
             }
             if let Some(parsed) = parse_js_node(rest_trimmed, is_pnpm) {
                 let mut node = parsed.into_tree_node(line_no);
                 // Yarn list often has no depth-0 root line: col 0 items are top-level roots.
-                if is_yarn && roots.is_empty() && col == 0 {
+                if is_yarn && b.roots.is_empty() && col == 0 {
                     node.section = None;
                 }
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col as isize,
-                    node,
-                    &mut max_depth,
-                );
-                tree_lines += 1;
-                connector_lines += 1;
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
             // If an UNMET line doesn't parse as normal `pkg@ver`, still keep tree alignment.
             if is_js_inline_problem(rest_trimmed) {
                 let placeholder = TreeNode {
-                    name: rest_trimmed.to_owned(),
-                    version: String::new(),
-                    requested_version: None,
-                    section: None,
-                    deduped: false,
-                    proc_macro: false,
-                    constraint: false,
                     status_tag: Some("problem".to_owned()),
-                    workspace_path: None,
-                    line: line_no,
-                    subtree_last_line: line_no,
-                    children: Vec::new(),
+                    ..TreeNode::new(rest_trimmed, "", line_no)
                 };
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col as isize,
-                    placeholder,
-                    &mut max_depth,
-                );
-                tree_lines += 1;
-                connector_lines += 1;
+                b.push(col as isize, placeholder);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
-            unparsed += 1;
+            b.unparsed += 1;
             continue;
         }
 
@@ -1365,72 +1270,40 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
                 // Distinguish a new monorepo project root (`pkg@1.0.0 /abs/path`) from a direct dep.
                 if looks_like_js_project_root(trimmed) {
                     pnpm_section = None;
-                    stack.clear();
-                    active_sections.clear();
+                    b.clear_stack();
                     if let Some(parsed) = parse_js_node(trimmed, true) {
-                        push_node(
-                            &mut nodes,
-                            &mut roots,
-                            &mut stack,
-                            &mut active_sections,
-                            -2,
-                            parsed.into_tree_node(line_no),
-                            &mut max_depth,
-                        );
-                        tree_lines += 1;
+                        b.push(-2, parsed.into_tree_node(line_no));
+                        b.tree_lines += 1;
                         continue;
                     }
                 } else {
                     if is_js_inline_problem(trimmed) {
-                        problems.push(ProblemLine {
-                            text: trimmed.to_owned(),
-                            line: line_no,
-                        });
+                        b.problem(trimmed, line_no);
                     }
                     if let Some(parsed) = parse_js_node(trimmed, true) {
                         let mut node = parsed.into_tree_node(line_no);
                         node.section = sec_opt.clone();
-                        push_node(
-                            &mut nodes,
-                            &mut roots,
-                            &mut stack,
-                            &mut active_sections,
-                            -1,
-                            node,
-                            &mut max_depth,
-                        );
-                        tree_lines += 1;
-                        connector_lines += 1;
+                        b.push(-1, node);
+                        b.tree_lines += 1;
+                        b.connector_lines += 1;
                         continue;
                     }
                 }
             }
 
             if let Some(parsed) = parse_js_node(trimmed, is_pnpm) {
-                stack.clear();
-                active_sections.clear();
+                b.clear_stack();
                 pnpm_section = None;
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    -2,
-                    parsed.into_tree_node(line_no),
-                    &mut max_depth,
-                );
-                tree_lines += 1;
+                b.push(-2, parsed.into_tree_node(line_no));
+                b.tree_lines += 1;
                 continue;
             }
         }
 
-        unparsed += 1;
+        b.unparsed += 1;
     }
 
-    if roots.is_empty() || connector_lines == 0 {
-        return None;
-    }
-    if unparsed > (tree_lines / 15).max(3) {
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 15).max(3) {
         return None;
     }
 
@@ -1439,25 +1312,10 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
         ToolKind::PnpmList => "pnpm list",
         ToolKind::YarnList => "yarn list",
         _ => unreachable!(),
-    }
-    .to_owned();
-
+    };
     // Yarn list without a depth-0 root produces a forest of top-level entries.
-    let package_forest = is_yarn && roots.len() > 1;
-
-    Some(ParsedTree {
-        tool_label,
-        style: DisplayStyle::Js,
-        roots,
-        nodes,
-        problems,
-        config_roots: false,
-        package_forest,
-        project_title: None,
-        empty_configs: 0,
-        tree_lines,
-        max_depth,
-    })
+    let package_forest = is_yarn && b.roots.len() > 1;
+    Some(b.into_tree(tool_label, DisplayStyle::Js, false, package_forest, None, 0))
 }
 
 fn is_js_standalone_problem(trimmed: &str) -> bool {
@@ -1753,15 +1611,7 @@ fn is_js_version(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn parse_pipdeptree(stdout: &str, reverse: bool) -> Option<ParsedTree> {
-    let mut nodes: Vec<TreeNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<(isize, usize)> = Vec::new();
-    let mut active_sections: HashMap<usize, String> = HashMap::new();
-    let mut problems: Vec<ProblemLine> = Vec::new();
-    let mut tree_lines = 0usize;
-    let mut connector_lines = 0usize;
-    let mut unparsed = 0usize;
-    let mut max_depth = 0usize;
+    let mut b = TreeBuilder::default();
     let mut in_warning_block = false;
 
     for (idx, raw) in stdout.lines().enumerate() {
@@ -1769,7 +1619,7 @@ fn parse_pipdeptree(stdout: &str, reverse: bool) -> Option<ParsedTree> {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let line = clean.trim_end();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1779,48 +1629,31 @@ fn parse_pipdeptree(stdout: &str, reverse: bool) -> Option<ParsedTree> {
 
         if trimmed.starts_with("Warning!!") || trimmed.starts_with("WARNING:") {
             in_warning_block = true;
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
         if in_warning_block && (trimmed.starts_with("* ") || trimmed.starts_with("- ")) {
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
         in_warning_block = false;
 
         // Child lines (`├── `, `└── `, `  - `).
         if let Some((col, rest)) = split_tree_prefix(line, true) {
-            if stack.is_empty() {
-                unparsed += 1;
+            if b.stack.is_empty() {
+                b.unparsed += 1;
                 continue;
             }
             if let Some((node, missing_problem)) = parse_pip_child(rest.trim(), reverse, line_no) {
                 if let Some(msg) = missing_problem {
-                    problems.push(ProblemLine {
-                        text: msg,
-                        line: line_no,
-                    });
+                    b.problem(msg, line_no);
                 }
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col as isize,
-                    node,
-                    &mut max_depth,
-                );
-                tree_lines += 1;
-                connector_lines += 1;
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
-            unparsed += 1;
+            b.unparsed += 1;
             continue;
         }
 
@@ -1828,62 +1661,28 @@ fn parse_pipdeptree(stdout: &str, reverse: bool) -> Option<ParsedTree> {
         if !line.starts_with(' ')
             && let Some((name, ver)) = parse_pip_eq(trimmed)
         {
-            stack.clear();
-            active_sections.clear();
-            let node = TreeNode {
-                name: name.to_owned(),
-                version: ver.to_owned(),
-                requested_version: None,
-                section: None,
-                deduped: false,
-                proc_macro: false,
-                constraint: false,
-                status_tag: None,
-                workspace_path: None,
-                line: line_no,
-                subtree_last_line: line_no,
-                children: Vec::new(),
-            };
-            push_node(
-                &mut nodes,
-                &mut roots,
-                &mut stack,
-                &mut active_sections,
-                -1,
-                node,
-                &mut max_depth,
-            );
-            tree_lines += 1;
+            b.clear_stack();
+            b.push(-1, TreeNode::new(name, ver, line_no));
+            b.tree_lines += 1;
             continue;
         }
 
-        unparsed += 1;
+        b.unparsed += 1;
     }
 
-    if roots.is_empty() || (connector_lines == 0 && roots.len() < 3) {
-        return None;
-    }
-    if unparsed > (tree_lines / 15).max(2) {
+    if b.roots.is_empty()
+        || (b.connector_lines == 0 && b.roots.len() < 3)
+        || b.unparsed > (b.tree_lines / 15).max(2)
+    {
         return None;
     }
 
-    Some(ParsedTree {
-        tool_label: if reverse {
-            "pipdeptree -r".to_owned()
-        } else {
-            "pipdeptree".to_owned()
-        },
-        style: DisplayStyle::Pip,
-        roots,
-        nodes,
-        problems,
-        config_roots: false,
-        package_forest: !reverse,
-        project_title: None,
-        empty_configs: 0,
-        tree_lines,
-        max_depth,
-    })
+    let label = if reverse {
+        "pipdeptree -r"
+    } else {
+        "pipdeptree"
+    };
+    Some(b.into_tree(label, DisplayStyle::Pip, false, !reverse, None, 0))
 }
 
 fn parse_pip_eq(s: &str) -> Option<(&str, &str)> {
@@ -1899,23 +1698,7 @@ fn parse_pip_child(s: &str, reverse: bool, line: usize) -> Option<(TreeNode, Opt
         // `pydantic==2.9.2 [requires: typing-extensions>=4.6.1]`
         let head = s.split(" [requires:").next().unwrap_or(s).trim();
         let (name, ver) = parse_pip_eq(head)?;
-        return Some((
-            TreeNode {
-                name: name.to_owned(),
-                version: ver.to_owned(),
-                requested_version: None,
-                section: None,
-                deduped: false,
-                proc_macro: false,
-                constraint: false,
-                status_tag: None,
-                workspace_path: None,
-                line,
-                subtree_last_line: line,
-                children: Vec::new(),
-            },
-            None,
-        ));
+        return Some((TreeNode::new(name, ver, line), None));
     }
 
     // Forward: `certifi [required: >=2017.4.17, installed: 2024.8.30]`
@@ -1938,18 +1721,8 @@ fn parse_pip_child(s: &str, reverse: bool, line: usize) -> Option<(TreeNode, Opt
             };
         return Some((
             TreeNode {
-                name: name.to_owned(),
-                version,
-                requested_version: None,
-                section: None,
-                deduped: false,
-                proc_macro: false,
-                constraint: false,
                 status_tag: missing_problem.as_ref().map(|_| "missing".to_owned()),
-                workspace_path: None,
-                line,
-                subtree_last_line: line,
-                children: Vec::new(),
+                ..TreeNode::new(name, version, line)
             },
             missing_problem,
         ));
@@ -1957,23 +1730,7 @@ fn parse_pip_child(s: &str, reverse: bool, line: usize) -> Option<(TreeNode, Opt
 
     // Fallback: `pkg==ver` child (e.g. `pipdeptree --warn silence` or custom flags).
     let (name, ver) = parse_pip_eq(s)?;
-    Some((
-        TreeNode {
-            name: name.to_owned(),
-            version: ver.to_owned(),
-            requested_version: None,
-            section: None,
-            deduped: false,
-            proc_macro: false,
-            constraint: false,
-            status_tag: None,
-            workspace_path: None,
-            line,
-            subtree_last_line: line,
-            children: Vec::new(),
-        },
-        None,
-    ))
+    Some((TreeNode::new(name, ver, line), None))
 }
 
 fn is_valid_pip_name(s: &str) -> bool {
@@ -1988,22 +1745,14 @@ fn is_valid_pip_name(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn parse_mvn_tree(stdout: &str) -> Option<ParsedTree> {
-    let mut nodes: Vec<TreeNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<(isize, usize)> = Vec::new();
-    let mut active_sections: HashMap<usize, String> = HashMap::new();
-    let mut problems: Vec<ProblemLine> = Vec::new();
-    let mut tree_lines = 0usize;
-    let mut connector_lines = 0usize;
-    let mut unparsed = 0usize;
-    let mut max_depth = 0usize;
+    let mut b = TreeBuilder::default();
 
     for (idx, raw) in stdout.lines().enumerate() {
         if idx >= MAX_LINES {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let line = clean.trim_end();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2016,20 +1765,13 @@ fn parse_mvn_tree(stdout: &str) -> Option<ParsedTree> {
                 && !msg.starts_with("-> [Help")
                 && !msg.starts_with("For more information")
             {
-                problems.push(ProblemLine {
-                    text: trimmed.to_owned(),
-                    line: line_no,
-                });
+                b.problem(trimmed, line_no);
             }
             continue;
         }
         if let Some(warn) = trimmed.strip_prefix("[WARNING]") {
-            let msg = warn.trim();
-            if !msg.is_empty() {
-                problems.push(ProblemLine {
-                    text: trimmed.to_owned(),
-                    line: line_no,
-                });
+            if !warn.trim().is_empty() {
+                b.problem(trimmed, line_no);
             }
             continue;
         }
@@ -2045,46 +1787,31 @@ fn parse_mvn_tree(stdout: &str) -> Option<ParsedTree> {
         let body_trimmed = body.trim();
         if body_trimmed.is_empty() || is_mvn_boilerplate(body_trimmed) {
             if body_trimmed.starts_with("--- ") && body_trimmed.contains("dependency") {
-                stack.clear();
-                active_sections.clear();
+                b.clear_stack();
             }
             continue;
         }
         if body_trimmed.starts_with("BUILD FAILURE") {
-            problems.push(ProblemLine {
-                text: body_trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(body_trimmed, line_no);
             continue;
         }
 
         // Connector line: `+- group:artifact:jar:1.0:compile` or `|  \- ...`.
         if let Some((col, rest)) = split_tree_prefix(body, false) {
-            if stack.is_empty() {
-                unparsed += 1;
+            if b.stack.is_empty() {
+                b.unparsed += 1;
                 continue;
             }
             if let Some((node, conflict_warn)) = parse_mvn_node(rest.trim(), line_no) {
                 if let Some(warn) = conflict_warn {
-                    problems.push(ProblemLine {
-                        text: warn,
-                        line: line_no,
-                    });
+                    b.problem(warn, line_no);
                 }
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col as isize,
-                    node,
-                    &mut max_depth,
-                );
-                tree_lines += 1;
-                connector_lines += 1;
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
-            unparsed += 1;
+            b.unparsed += 1;
             continue;
         }
 
@@ -2092,44 +1819,27 @@ fn parse_mvn_tree(stdout: &str) -> Option<ParsedTree> {
         if !body.starts_with(' ')
             && let Some((node, _)) = parse_mvn_node(body_trimmed, line_no)
         {
-            stack.clear();
-            active_sections.clear();
-            push_node(
-                &mut nodes,
-                &mut roots,
-                &mut stack,
-                &mut active_sections,
-                -1,
-                node,
-                &mut max_depth,
-            );
-            tree_lines += 1;
+            b.clear_stack();
+            b.push(-1, node);
+            b.tree_lines += 1;
             continue;
         }
 
-        unparsed += 1;
+        b.unparsed += 1;
     }
 
-    if roots.is_empty() || connector_lines == 0 {
-        return None;
-    }
-    if unparsed > (tree_lines / 10).max(5) {
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 10).max(5) {
         return None;
     }
 
-    Some(ParsedTree {
-        tool_label: "mvn dependency:tree".to_owned(),
-        style: DisplayStyle::Maven,
-        roots,
-        nodes,
-        problems,
-        config_roots: false,
-        package_forest: false,
-        project_title: None,
-        empty_configs: 0,
-        tree_lines,
-        max_depth,
-    })
+    Some(b.into_tree(
+        "mvn dependency:tree",
+        DisplayStyle::Maven,
+        false,
+        false,
+        None,
+        0,
+    ))
 }
 
 fn is_mvn_boilerplate(s: &str) -> bool {
@@ -2200,18 +1910,9 @@ fn parse_mvn_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>)> 
 
     Some((
         TreeNode {
-            name: format!("{group}:{artifact}"),
-            version: version.to_owned(),
-            requested_version: None,
             section,
             deduped,
-            proc_macro: false,
-            constraint: false,
-            status_tag: None,
-            workspace_path: None,
-            line,
-            subtree_last_line: line,
-            children: Vec::new(),
+            ..TreeNode::new(format!("{group}:{artifact}"), version, line)
         },
         conflict_warn,
     ))
@@ -2222,17 +1923,9 @@ fn parse_mvn_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>)> 
 // ---------------------------------------------------------------------------
 
 fn parse_gradle_tree(stdout: &str) -> Option<ParsedTree> {
-    let mut nodes: Vec<TreeNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<(isize, usize)> = Vec::new();
-    let mut active_sections: HashMap<usize, String> = HashMap::new();
-    let mut problems: Vec<ProblemLine> = Vec::new();
+    let mut b = TreeBuilder::default();
     let mut project_title: Option<String> = None;
     let mut empty_configs = 0usize;
-    let mut tree_lines = 0usize;
-    let mut connector_lines = 0usize;
-    let mut unparsed = 0usize;
-    let mut max_depth = 0usize;
     let mut pending_config: Option<(String, usize)> = None;
 
     for (idx, raw) in stdout.lines().enumerate() {
@@ -2240,15 +1933,14 @@ fn parse_gradle_tree(stdout: &str) -> Option<ParsedTree> {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let line = clean.trim_end();
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed == "No dependencies" {
             if pending_config.take().is_some() {
                 empty_configs += 1;
             }
-            stack.clear();
-            active_sections.clear();
+            b.clear_stack();
             continue;
         }
 
@@ -2259,19 +1951,8 @@ fn parse_gradle_tree(stdout: &str) -> Option<ParsedTree> {
             project_title = Some(trimmed.to_owned());
             continue;
         }
-        if trimmed == "No dependencies" {
-            if pending_config.take().is_some() {
-                empty_configs += 1;
-            }
-            stack.clear();
-            active_sections.clear();
-            continue;
-        }
         if is_gradle_standalone_problem(trimmed) {
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
 
@@ -2279,77 +1960,22 @@ fn parse_gradle_tree(stdout: &str) -> Option<ParsedTree> {
         if let Some((col, rest)) = split_tree_prefix(line, false) {
             // Materialize pending configuration header on its first real dependency.
             if let Some((cfg_name, cfg_line)) = pending_config.take() {
-                let cfg_node = TreeNode {
-                    name: cfg_name,
-                    version: String::new(),
-                    requested_version: None,
-                    section: None,
-                    deduped: false,
-                    proc_macro: false,
-                    constraint: false,
-                    status_tag: None,
-                    workspace_path: None,
-                    line: cfg_line,
-                    subtree_last_line: cfg_line,
-                    children: Vec::new(),
-                };
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    -1,
-                    cfg_node,
-                    &mut max_depth,
-                );
+                b.push(-1, TreeNode::new(cfg_name, "", cfg_line));
             }
-            if stack.is_empty() {
+            if b.stack.is_empty() {
                 // Allow a bare Gradle tree snippet without a configuration header.
-                let synth = TreeNode {
-                    name: "dependencies".to_owned(),
-                    version: String::new(),
-                    requested_version: None,
-                    section: None,
-                    deduped: false,
-                    proc_macro: false,
-                    constraint: false,
-                    status_tag: None,
-                    workspace_path: None,
-                    line: line_no,
-                    subtree_last_line: line_no,
-                    children: Vec::new(),
-                };
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    -1,
-                    synth,
-                    &mut max_depth,
-                );
+                b.push(-1, TreeNode::new("dependencies", "", line_no));
             }
             if let Some((node, prob)) = parse_gradle_node(rest.trim(), line_no) {
                 if let Some(msg) = prob {
-                    problems.push(ProblemLine {
-                        text: msg,
-                        line: line_no,
-                    });
+                    b.problem(msg, line_no);
                 }
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col as isize,
-                    node,
-                    &mut max_depth,
-                );
-                tree_lines += 1;
-                connector_lines += 1;
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
-            unparsed += 1;
+            b.unparsed += 1;
             continue;
         }
 
@@ -2360,38 +1986,29 @@ fn parse_gradle_tree(stdout: &str) -> Option<ParsedTree> {
             if pending_config.take().is_some() {
                 empty_configs += 1;
             }
-            stack.clear();
-            active_sections.clear();
+            b.clear_stack();
             pending_config = Some((cfg_name.to_owned(), line_no));
             continue;
         }
 
-        unparsed += 1;
+        b.unparsed += 1;
     }
     if pending_config.take().is_some() {
         empty_configs += 1;
     }
 
-    if roots.is_empty() || connector_lines == 0 {
-        return None;
-    }
-    if unparsed > (tree_lines / 10).max(5) {
+    if b.roots.is_empty() || b.connector_lines == 0 || b.unparsed > (b.tree_lines / 10).max(5) {
         return None;
     }
 
-    Some(ParsedTree {
-        tool_label: "gradle dependencies".to_owned(),
-        style: DisplayStyle::Gradle,
-        roots,
-        nodes,
-        problems,
-        config_roots: true,
-        package_forest: false,
+    Some(b.into_tree(
+        "gradle dependencies",
+        DisplayStyle::Gradle,
+        true,
+        false,
         project_title,
         empty_configs,
-        tree_lines,
-        max_depth,
-    })
+    ))
 }
 
 fn is_gradle_boilerplate(s: &str) -> bool {
@@ -2464,18 +2081,10 @@ fn parse_gradle_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>
     if s.starts_with("project :") {
         return Some((
             TreeNode {
-                name: s.to_owned(),
-                version: String::new(),
-                requested_version: None,
-                section: None,
                 deduped,
-                proc_macro: false,
                 constraint,
                 status_tag: problem.as_ref().map(|_| "failed".to_owned()),
-                workspace_path: None,
-                line,
-                subtree_last_line: line,
-                children: Vec::new(),
+                ..TreeNode::new(s, "", line)
             },
             problem,
         ));
@@ -2509,18 +2118,11 @@ fn parse_gradle_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>
 
     Some((
         TreeNode {
-            name: format!("{group}:{artifact}"),
-            version,
             requested_version,
-            section: None,
             deduped,
-            proc_macro: false,
             constraint,
             status_tag: problem.as_ref().map(|_| "failed".to_owned()),
-            workspace_path: None,
-            line,
-            subtree_last_line: line,
-            children: Vec::new(),
+            ..TreeNode::new(format!("{group}:{artifact}"), version, line)
         },
         problem,
     ))
@@ -2531,28 +2133,20 @@ fn parse_gradle_node(raw: &str, line: usize) -> Option<(TreeNode, Option<String>
 // ---------------------------------------------------------------------------
 
 fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
-    let mut nodes: Vec<TreeNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<(isize, usize)> = Vec::new();
-    let mut active_sections: HashMap<usize, String> = HashMap::new();
-    let mut problems: Vec<ProblemLine> = Vec::new();
+    let mut b = TreeBuilder::default();
     let mut sdk_headers: Vec<String> = Vec::new();
     let mut seen_versions: HashMap<String, String> = HashMap::new();
     let mut seen_expanded: HashMap<String, HashSet<String>> = HashMap::new();
     let mut pub_section: Option<Option<&'static str>> = None;
     let mut in_warning_block = false;
     let mut saw_flutter_sdk = false;
-    let mut tree_lines = 0usize;
-    let mut connector_lines = 0usize;
-    let mut unparsed = 0usize;
-    let mut max_depth = 0usize;
 
     for (idx, raw) in stdout.lines().enumerate() {
         if idx >= MAX_LINES {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let line = clean.trim_end();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2581,10 +2175,7 @@ fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
                 || trimmed.starts_with("Overridden dependencies:")
                 || trimmed.starts_with("Because ")
                 || trimmed.starts_with("So, because ");
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
         if in_warning_block
@@ -2594,10 +2185,7 @@ fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
                 || trimmed.starts_with("* "))
             && split_tree_prefix(line, false).is_none()
         {
-            problems.push(ProblemLine {
-                text: trimmed.to_owned(),
-                line: line_no,
-            });
+            b.problem(trimmed, line_no);
             continue;
         }
         in_warning_block = false;
@@ -2612,18 +2200,15 @@ fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
 
         // Tree connector line (`├── `, `└── `, `|-- `, `'-- `, `+-- `, `\-- `).
         if let Some((col, rest)) = split_tree_prefix(line, false) {
-            if stack.is_empty() {
-                unparsed += 1;
+            if b.stack.is_empty() {
+                b.unparsed += 1;
                 continue;
             }
             if let Some((mut node, inline_prob)) =
                 parse_pub_node(rest.trim(), &seen_versions, line_no)
             {
                 if let Some(msg) = inline_prob {
-                    problems.push(ProblemLine {
-                        text: msg,
-                        line: line_no,
-                    });
+                    b.problem(msg, line_no);
                 }
                 if col == 0
                     && node.section.is_none()
@@ -2650,25 +2235,18 @@ fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
                             .insert(node.version.clone());
                     }
                 }
-                if let Some(&(_, parent_idx)) = stack.iter().rev().find(|&&(c, _)| c < col as isize)
-                    && nodes[parent_idx].deduped
+                if let Some(&(_, parent_idx)) =
+                    b.stack.iter().rev().find(|&&(c, _)| c < col as isize)
+                    && b.nodes[parent_idx].deduped
                 {
-                    nodes[parent_idx].deduped = false;
+                    b.nodes[parent_idx].deduped = false;
                 }
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &mut stack,
-                    &mut active_sections,
-                    col as isize,
-                    node,
-                    &mut max_depth,
-                );
-                tree_lines += 1;
-                connector_lines += 1;
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
                 continue;
             }
-            unparsed += 1;
+            b.unparsed += 1;
             continue;
         }
 
@@ -2679,37 +2257,23 @@ fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
             && !node.deduped
         {
             if let Some(msg) = inline_prob {
-                problems.push(ProblemLine {
-                    text: msg,
-                    line: line_no,
-                });
+                b.problem(msg, line_no);
             }
-            stack.clear();
-            active_sections.clear();
+            b.clear_stack();
             pub_section = None;
-            push_node(
-                &mut nodes,
-                &mut roots,
-                &mut stack,
-                &mut active_sections,
-                -1,
-                node,
-                &mut max_depth,
-            );
-            tree_lines += 1;
+            b.push(-1, node);
+            b.tree_lines += 1;
             continue;
         }
 
-        unparsed += 1;
+        b.unparsed += 1;
     }
 
-    if roots.is_empty() || connector_lines == 0 {
-        return None;
-    }
-    if sdk_headers.is_empty() && connector_lines < 2 {
-        return None;
-    }
-    if unparsed > (tree_lines / 15).max(2) {
+    if b.roots.is_empty()
+        || b.connector_lines == 0
+        || (sdk_headers.is_empty() && b.connector_lines < 2)
+        || b.unparsed > (b.tree_lines / 15).max(2)
+    {
         return None;
     }
 
@@ -2717,24 +2281,16 @@ fn parse_pub_deps(stdout: &str, is_flutter: bool) -> Option<ParsedTree> {
         "flutter pub deps"
     } else {
         "dart pub deps"
-    }
-    .to_owned();
-
+    };
     let project_title = (!sdk_headers.is_empty()).then(|| sdk_headers.join(", "));
-
-    Some(ParsedTree {
+    Some(b.into_tree(
         tool_label,
-        style: DisplayStyle::Pub,
-        roots,
-        nodes,
-        problems,
-        config_roots: false,
-        package_forest: false,
+        DisplayStyle::Pub,
+        false,
+        false,
         project_title,
-        empty_configs: 0,
-        tree_lines,
-        max_depth,
-    })
+        0,
+    ))
 }
 
 fn is_pub_sdk_header(trimmed: &str) -> bool {
@@ -2854,18 +2410,10 @@ fn parse_pub_node(
         let version = seen_versions.get(name).cloned().unwrap_or_default();
         return Some((
             TreeNode {
-                name: name.to_owned(),
-                version,
-                requested_version: None,
                 section,
                 deduped: true,
-                proc_macro: false,
-                constraint: false,
                 status_tag,
-                workspace_path: None,
-                line,
-                subtree_last_line: line,
-                children: Vec::new(),
+                ..TreeNode::new(name, version, line)
             },
             problem,
         ));
@@ -2902,18 +2450,11 @@ fn parse_pub_node(
 
     Some((
         TreeNode {
-            name: name.to_owned(),
-            version,
             requested_version,
             section,
             deduped,
-            proc_macro: false,
-            constraint: false,
             status_tag,
-            workspace_path: None,
-            line,
-            subtree_last_line: line,
-            children: Vec::new(),
+            ..TreeNode::new(name, version, line)
         },
         problem,
     ))
@@ -2950,7 +2491,7 @@ fn parse_go_mod_graph(stdout: &str) -> Option<ParsedGoGraph> {
             return None;
         }
         let line_no = idx + 1;
-        let clean = strip_ansi(raw);
+        let clean = strip_ansi_cow(raw);
         let trimmed = clean.trim();
         if trimmed.is_empty() {
             continue;
@@ -3380,7 +2921,7 @@ fn render_forward_tree(tree: &ParsedTree, raw_len: usize, budget: usize) -> Opti
         } else {
             let items: Vec<String> = repeated
                 .iter()
-                .map(|(lbl, c, first, last)| format!("{lbl} (×{c}) {}", stdout_ref(*first, *last)))
+                .map(|(lbl, c, first, last)| format!("{lbl} (×{c}) {}", stdout_tag(*first, *last)))
                 .collect();
             format!("repeated subtrees: {}\n", items.join(", "))
         }
@@ -3603,7 +3144,7 @@ fn build_forward_direct_lines(tree: &ParsedTree) -> Vec<RenderedEntry> {
                     text: format!(
                         "{}: same as {prev_cfg} {}\n",
                         root.name,
-                        stdout_ref(root.line, root.subtree_last_line)
+                        stdout_tag(root.line, root.subtree_last_line)
                     ),
                     first_line: root.line,
                     last_line: root.subtree_last_line,
@@ -3617,7 +3158,7 @@ fn build_forward_direct_lines(tree: &ParsedTree) -> Vec<RenderedEntry> {
                     "{} ({} direct) {}:\n",
                     root.name,
                     root.children.len(),
-                    stdout_ref(root.line, root.subtree_last_line)
+                    stdout_tag(root.line, root.subtree_last_line)
                 ),
                 first_line: root.line,
                 last_line: root.subtree_last_line,
@@ -3672,7 +3213,7 @@ fn build_forward_direct_lines(tree: &ParsedTree) -> Vec<RenderedEntry> {
             text: format!(
                 "{root_lbl} ({} direct) {}:\n",
                 direct.len(),
-                stdout_ref(root.line, root.subtree_last_line)
+                stdout_tag(root.line, root.subtree_last_line)
             ),
             first_line: root.line,
             last_line: root.subtree_last_line,
@@ -3694,7 +3235,7 @@ fn render_direct_dep_entry(tree: &ParsedTree, node_idx: usize) -> RenderedEntry 
     } else {
         String::new()
     };
-    let ptr = stdout_ref(node.line, node.subtree_last_line);
+    let ptr = stdout_tag(node.line, node.subtree_last_line);
     RenderedEntry {
         text: format!("  {label}{trans_str} {ptr}\n"),
         first_line: node.line,
@@ -3733,7 +3274,7 @@ fn fit_truncated_entries(
         if omitted > 0 {
             let first = rest.iter().map(|e| e.first_line).min().unwrap_or(1);
             let last = rest.iter().map(|e| e.last_line).max().unwrap_or(first);
-            let tail = format!("  +{omitted} {more_label} {}\n", stdout_ref(first, last));
+            let tail = format!("  +{omitted} {more_label} {}\n", stdout_tag(first, last));
             if out.len() + tail.len() <= limit {
                 out.push_str(&tail);
             } else {
@@ -3833,7 +3374,7 @@ impl GroupedChain {
                 } else {
                     String::new()
                 };
-                format!("  {path}{mult} {}\n", stdout_ref(*first_line, *last_line))
+                format!("  {path}{mult} {}\n", stdout_tag(*first_line, *last_line))
             }
             Self::SharedPrefix {
                 prefix,
@@ -3851,7 +3392,7 @@ impl GroupedChain {
                 let group = format_brace_list(&leaf_strs, max_brace_items, *total_paths);
                 format!(
                     "  {pref} -> {group} {}\n",
-                    stdout_ref(*first_line, *last_line)
+                    stdout_tag(*first_line, *last_line)
                 )
             }
             Self::SharedSuffix {
@@ -3874,7 +3415,7 @@ impl GroupedChain {
                     .join(" -> ");
                 format!(
                     "  {sec_prefix}{group} -> {suf} {}\n",
-                    stdout_ref(*first_line, *last_line)
+                    stdout_tag(*first_line, *last_line)
                 )
             }
         }
@@ -4008,7 +3549,7 @@ fn build_inverted_entries(
     let mut entries = Vec::new();
     for (label, first, last, chains) in per_target {
         entries.push(RenderedEntry {
-            text: format!("{label} {}:\n", stdout_ref(*first, *last)),
+            text: format!("{label} {}:\n", stdout_tag(*first, *last)),
             first_line: *first,
             last_line: *last,
             is_header: true,
@@ -4336,7 +3877,7 @@ fn render_go_graph(graph: &ParsedGoGraph, raw_len: usize, budget: usize) -> Opti
             let _ = writeln!(
                 s,
                 "  {lbl} ({deg} dependents) {}",
-                stdout_ref(*first, *last)
+                stdout_tag(*first, *last)
             );
         }
         s
@@ -5715,9 +5256,9 @@ cli v0.1.0 (/ws/crates/cli)
             "{out}"
         );
         // Zero-alloc ANSI fast path check on plain vs colored lines.
-        assert!(matches!(strip_ansi("├── dio 5.7.0"), Cow::Borrowed(_)));
+        assert!(matches!(strip_ansi_cow("├── dio 5.7.0"), Cow::Borrowed(_)));
         assert!(matches!(
-            strip_ansi("├── \x1b[32mdio\x1b[0m 5.7.0"),
+            strip_ansi_cow("├── \x1b[32mdio\x1b[0m 5.7.0"),
             Cow::Owned(_)
         ));
 

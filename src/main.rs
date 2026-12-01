@@ -68,6 +68,7 @@ mod tableview;
 mod testrun;
 mod tokens;
 mod uninstall;
+mod view_util;
 mod workspace;
 mod wrappers;
 

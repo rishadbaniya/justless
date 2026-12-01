@@ -21,9 +21,18 @@
 //! savings.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+
+use crate::view_util::tabular::{
+    ColMode, ParsedRow, SourceLine, decode_col_spec, decode_tsv_row, decode_tsv_rows,
+    encode_tsv_row, has_disallowed_control_bytes, plan_column_mode, saves_enough,
+    write_cols_header,
+};
+use crate::view_util::{
+    any_eq_ascii_ci, decimal_digits, row_elision_line as elision_line,
+    row_elision_line_len as elision_line_len,
+};
 
 /// Largest stdout payload inspected by this module (2 MiB, matching `exec::TEXT_SHAPE_LIMIT`).
 pub const LIMIT: usize = 2 * 1024 * 1024;
@@ -35,10 +44,6 @@ const MIN_COLS: usize = 2;
 const MAX_COLS: usize = 512;
 /// Minimum data rows required (excluding the header row).
 const MIN_ROWS: usize = 8;
-/// Minimum absolute byte savings when relative savings are below `MIN_SAVED_PCT`.
-const MIN_SAVED_BYTES: usize = 120;
-/// Minimum relative byte savings percentage when absolute savings are below `MIN_SAVED_BYTES`.
-const MIN_SAVED_PCT: usize = 15;
 /// Maximum head sample rows emitted in Tier 2.
 const MAX_TIER2_HEAD: usize = 8;
 /// Maximum tail sample rows emitted in Tier 2.
@@ -73,20 +78,6 @@ impl Delim {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SourceLine<'a> {
-    /// 1-based line number in the raw `stdout` input.
-    line_no: usize,
-    /// Line text with any trailing `\r` stripped.
-    text: &'a str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedRow<'a> {
-    line_no: usize,
-    cells: Vec<Cow<'a, str>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedCsv<'a> {
     delim: Delim,
     headers: Vec<Cow<'a, str>>,
@@ -98,13 +89,6 @@ struct DecodedCsv<'a> {
     delim: Delim,
     headers: Vec<Cow<'a, str>>,
     rows: Vec<Vec<Cow<'a, str>>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ColMode<'a> {
-    Plain,
-    Constant(Cow<'a, str>),
-    Default(Cow<'a, str>),
 }
 
 struct ColumnPlan<'a> {
@@ -174,14 +158,6 @@ pub fn format(stdout: &str, budget: usize) -> Option<String> {
     (tier2.len() <= budget && saves_enough(tier2.len(), stdout.len())).then_some(tier2)
 }
 
-fn saves_enough(rendered_len: usize, raw_len: usize) -> bool {
-    if rendered_len >= raw_len {
-        return false;
-    }
-    let saved = raw_len - rendered_len;
-    saved >= MIN_SAVED_BYTES || saved.saturating_mul(100) >= raw_len.saturating_mul(MIN_SAVED_PCT)
-}
-
 // ---------------------------------------------------------------------------
 // Strict RFC 4180 CSV & TSV parser and validation
 // ---------------------------------------------------------------------------
@@ -191,14 +167,7 @@ fn parse_csv(stdout: &str) -> Option<ParsedCsv<'_>> {
     // parsing so the first column header is never corrupted and quoted headers
     // like `\u{feff}"id",...` parse cleanly.
     let input = stdout.strip_prefix('\u{feff}').unwrap_or(stdout);
-
-    // Reject NUL, ANSI escape sequences, and unexpected control characters.
-    // Fast-path ESC via SIMD `str::contains` before scanning remaining bytes.
-    if input.contains('\x1b')
-        || input
-            .bytes()
-            .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
-    {
+    if has_disallowed_control_bytes(input) {
         return None;
     }
 
@@ -681,207 +650,8 @@ fn is_plausible_table(headers: &[Cow<'_, str>], rows: &[ParsedRow<'_>], delim: D
 }
 
 // ---------------------------------------------------------------------------
-// Escaping, column planning, Tier 1 bijective encoding & decoding
+// Column planning, Tier 1 bijective encoding & decoding
 // ---------------------------------------------------------------------------
-
-fn escape_cell(s: &str) -> Cow<'_, str> {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-    {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
-
-fn unescape_cell(s: &str) -> Option<Cow<'_, str>> {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-    {
-        return Some(Cow::Borrowed(s));
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next()? {
-                '\\' => out.push('\\'),
-                't' => out.push('\t'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                _ => return None,
-            }
-        } else if matches!(c, '\t' | '\n' | '\r') {
-            return None;
-        } else {
-            out.push(c);
-        }
-    }
-    Some(Cow::Owned(out))
-}
-
-fn escape_col_name(s: &str) -> Cow<'_, str> {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?'))
-    {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '=' => out.push_str("\\="),
-            '?' => out.push_str("\\?"),
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
-
-fn write_col_spec(name: &str, mode: &ColMode<'_>, out: &mut String) {
-    out.push_str(&escape_col_name(name));
-    match mode {
-        ColMode::Plain => {}
-        ColMode::Constant(val) => {
-            out.push('=');
-            out.push_str(&escape_cell(val));
-        }
-        ColMode::Default(val) => {
-            out.push_str("?=");
-            out.push_str(&escape_cell(val));
-        }
-    }
-}
-
-fn decode_col_spec(spec: &str) -> Option<(Cow<'_, str>, ColMode<'_>)> {
-    if !spec
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?'))
-    {
-        return Some((Cow::Borrowed(spec), ColMode::Plain));
-    }
-    let mut name = String::with_capacity(spec.len());
-    let mut chars = spec.char_indices();
-    while let Some((idx, c)) = chars.next() {
-        match c {
-            '\\' => match chars.next()?.1 {
-                '\\' => name.push('\\'),
-                't' => name.push('\t'),
-                'n' => name.push('\n'),
-                'r' => name.push('\r'),
-                '=' => name.push('='),
-                '?' => name.push('?'),
-                _ => return None,
-            },
-            '=' => {
-                let val = unescape_cell(&spec[idx + 1..])?;
-                return Some((Cow::Owned(name), ColMode::Constant(val)));
-            }
-            '?' => {
-                let rest = spec[idx + 1..].strip_prefix('=')?;
-                let val = unescape_cell(rest)?;
-                return Some((Cow::Owned(name), ColMode::Default(val)));
-            }
-            '\t' | '\n' | '\r' => return None,
-            other => name.push(other),
-        }
-    }
-    Some((Cow::Owned(name), ColMode::Plain))
-}
-
-fn encode_varying_cell<'a>(cell: &'a str, mode: &ColMode<'_>) -> Cow<'a, str> {
-    match mode {
-        ColMode::Plain => escape_cell(cell),
-        ColMode::Default(default_val) => {
-            if cell == default_val.as_ref() {
-                Cow::Borrowed(".")
-            } else if cell == "." {
-                Cow::Borrowed("\\.")
-            } else {
-                escape_cell(cell)
-            }
-        }
-        ColMode::Constant(_) => unreachable!("constant columns are omitted from rows"),
-    }
-}
-
-fn decode_varying_cell<'a>(encoded: &'a str, mode: &ColMode<'a>) -> Option<Cow<'a, str>> {
-    match mode {
-        ColMode::Plain => unescape_cell(encoded),
-        ColMode::Default(default_val) => {
-            if encoded == "." {
-                Some(default_val.clone())
-            } else if encoded == "\\." {
-                Some(Cow::Borrowed("."))
-            } else {
-                unescape_cell(encoded)
-            }
-        }
-        ColMode::Constant(_) => unreachable!("constant columns are omitted from rows"),
-    }
-}
-
-fn plan_column_mode<'a>(rows: &[ParsedRow<'a>], col: usize) -> ColMode<'a> {
-    let n = rows.len();
-    let first = &rows[0].cells[col];
-    if rows[1..]
-        .iter()
-        .all(|r| r.cells[col].as_ref() == first.as_ref())
-    {
-        return ColMode::Constant(first.clone());
-    }
-
-    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(n.min(64));
-    for r in rows {
-        *counts.entry(r.cells[col].as_ref()).or_insert(0) += 1;
-    }
-    let Some((&best_val, &best_count)) = counts
-        .iter()
-        .max_by_key(|&(&val, &count)| (count, val.len(), Reverse(val)))
-    else {
-        return ColMode::Plain;
-    };
-
-    // Require >= 70% frequency.
-    if best_count.saturating_mul(10) < n.saturating_mul(7) {
-        return ColMode::Plain;
-    }
-
-    let escaped_len = escape_cell(best_val).len();
-    // Replacing a <= 1-byte value with `.` cannot save bytes.
-    if escaped_len <= 1 {
-        return ColMode::Plain;
-    }
-
-    let dot_outliers = counts.get(".").copied().unwrap_or(0);
-    let header_cost = 2 + escaped_len; // `?=VAL`
-    let row_savings = best_count * (escaped_len - 1);
-    if row_savings > header_cost + dot_outliers {
-        let best_cow = rows
-            .iter()
-            .find(|r| r.cells[col].as_ref() == best_val)
-            .map(|r| r.cells[col].clone())
-            .unwrap_or_else(|| Cow::Owned(best_val.to_owned()));
-        ColMode::Default(best_cow)
-    } else {
-        ColMode::Plain
-    }
-}
 
 fn build_column_plan<'a>(csv: &ParsedCsv<'a>) -> ColumnPlan<'a> {
     let ncols = csv.headers.len();
@@ -903,14 +673,7 @@ fn build_column_plan<'a>(csv: &ParsedCsv<'a>) -> ColumnPlan<'a> {
             })
             .sum::<usize>();
     let mut cols_line = String::with_capacity(est_cols_len);
-    cols_line.push_str("cols: ");
-    for (c, name) in csv.headers.iter().enumerate() {
-        if c > 0 {
-            cols_line.push('\t');
-        }
-        write_col_spec(name, &modes[c], &mut cols_line);
-    }
-    cols_line.push('\n');
+    write_cols_header(&csv.headers, &modes, &mut cols_line);
 
     ColumnPlan {
         modes,
@@ -924,31 +687,8 @@ fn build_column_plan<'a>(csv: &ParsedCsv<'a>) -> ColumnPlan<'a> {
 fn encode_row(row: &ParsedRow<'_>, plan: &ColumnPlan<'_>) -> String {
     let est: usize = plan.varying.iter().map(|&c| row.cells[c].len() + 1).sum();
     let mut line = String::with_capacity(est);
-    for (i, &c) in plan.varying.iter().enumerate() {
-        if i > 0 {
-            line.push('\t');
-        }
-        line.push_str(&encode_varying_cell(&row.cells[c], &plan.modes[c]));
-    }
+    encode_tsv_row(&row.cells, &plan.varying, &plan.modes, &mut line);
     line
-}
-
-fn decode_encoded_row<'a>(line: &'a str, plan: &ColumnPlan<'a>) -> Option<Vec<Cow<'a, str>>> {
-    let mut parts = line.split('\t');
-    let mut full_row = Vec::with_capacity(plan.modes.len());
-    for mode in &plan.modes {
-        match mode {
-            ColMode::Constant(val) => full_row.push(val.clone()),
-            ColMode::Plain | ColMode::Default(_) => {
-                let part = parts.next()?;
-                full_row.push(decode_varying_cell(part, mode)?);
-            }
-        }
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(full_row)
 }
 
 fn tier1_legend_suffix(
@@ -998,12 +738,7 @@ fn try_render_tier1(
     }
     if has_varying {
         for row in &csv.rows {
-            for (i, &c) in plan.varying.iter().enumerate() {
-                if i > 0 {
-                    out.push('\t');
-                }
-                out.push_str(&encode_varying_cell(&row.cells[c], &plan.modes[c]));
-            }
+            encode_tsv_row(&row.cells, &plan.varying, &plan.modes, &mut out);
             out.push('\n');
             if out.len() > budget {
                 return None;
@@ -1081,38 +816,7 @@ fn decode_csv(view: &str) -> Option<DecodedCsv<'_>> {
     }
 
     // 3. Exact `row_count` data rows
-    let mut rows = Vec::with_capacity(row_count);
-    if !has_varying {
-        let const_row: Vec<Cow<'_, str>> = modes
-            .iter()
-            .map(|m| match m {
-                ColMode::Constant(v) => v.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        for _ in 0..row_count {
-            rows.push(const_row.clone());
-        }
-    } else {
-        for _ in 0..row_count {
-            let line = lines.next()?;
-            let mut parts = line.split('\t');
-            let mut full_row = Vec::with_capacity(col_count);
-            for mode in &modes {
-                match mode {
-                    ColMode::Constant(val) => full_row.push(val.clone()),
-                    ColMode::Plain | ColMode::Default(_) => {
-                        let part = parts.next()?;
-                        full_row.push(decode_varying_cell(part, mode)?);
-                    }
-                }
-            }
-            if parts.next().is_some() {
-                return None;
-            }
-            rows.push(full_row);
-        }
-    }
+    let rows = decode_tsv_rows(&mut lines, row_count, &modes, has_varying)?;
 
     // Reject trailing garbage lines.
     if lines.next().is_some() {
@@ -1159,19 +863,11 @@ fn classify_missing(cell: &str) -> MissingKind {
 }
 
 fn is_null_token(t: &str) -> bool {
-    t == "\\N"
-        || t.eq_ignore_ascii_case("null")
-        || t.eq_ignore_ascii_case("na")
-        || t.eq_ignore_ascii_case("n/a")
-        || t.eq_ignore_ascii_case("none")
-        || t.eq_ignore_ascii_case("nan")
+    t == "\\N" || any_eq_ascii_ci(t, &["null", "na", "n/a", "none", "nan"])
 }
 
 fn is_bool_value(t: &str) -> bool {
-    t.eq_ignore_ascii_case("true")
-        || t.eq_ignore_ascii_case("false")
-        || t.eq_ignore_ascii_case("yes")
-        || t.eq_ignore_ascii_case("no")
+    any_eq_ascii_ci(t, &["true", "false", "yes", "no"])
 }
 
 fn parse_int_value(t: &str) -> Option<i64> {
@@ -1562,41 +1258,6 @@ fn format_top_values(ranked: &[(&str, usize)], limit: usize, skip_empty: bool) -
     items.join(", ")
 }
 
-fn digits(mut n: usize) -> usize {
-    let mut d = 1;
-    while n >= 10 {
-        n /= 10;
-        d += 1;
-    }
-    d
-}
-
-fn stdout_ref(first: usize, last: usize) -> String {
-    if first == last {
-        format!("[stdout:{first}]")
-    } else {
-        format!("[stdout:{first}-{last}]")
-    }
-}
-
-fn elision_line(omitted: usize, first_line: usize, last_line: usize) -> String {
-    let unit = if omitted == 1 { "row" } else { "rows" };
-    format!(
-        "... {omitted} {unit} omitted {} ...\n",
-        stdout_ref(first_line, last_line)
-    )
-}
-
-fn elision_line_len(omitted: usize, first_line: usize, last_line: usize) -> usize {
-    let unit_len = if omitted == 1 { 3 } else { 4 };
-    let ref_len = if first_line == last_line {
-        "[stdout:]".len() + digits(first_line)
-    } else {
-        "[stdout:-]".len() + digits(first_line) + digits(last_line)
-    };
-    "...  ".len() + digits(omitted) + unit_len + " omitted ".len() + ref_len + " ...\n".len()
-}
-
 fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Option<String> {
     let n = csv.rows.len();
     if plan.varying.is_empty() || n < 2 {
@@ -1625,7 +1286,7 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
     let mut head_rows = Vec::with_capacity(max_head);
     for row in &csv.rows[..max_head] {
         let enc = encode_row(row, plan);
-        if decode_encoded_row(&enc, plan).as_deref() != Some(row.cells.as_slice()) {
+        if decode_tsv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
             return None;
         }
         head_rows.push(enc);
@@ -1634,7 +1295,7 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
     let mut tail_rows = Vec::with_capacity(max_tail);
     for row in &csv.rows[n - max_tail..] {
         let enc = encode_row(row, plan);
-        if decode_encoded_row(&enc, plan).as_deref() != Some(row.cells.as_slice()) {
+        if decode_tsv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
             return None;
         }
         tail_rows.push(enc);
@@ -1682,7 +1343,7 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
         for (idx, l) in schema_lines.iter().enumerate() {
             let remaining_cols = schema_lines.len() - idx - 1;
             let more_len = if remaining_cols > 0 {
-                "  ... + more columns\n".len() + digits(remaining_cols)
+                "  ... + more columns\n".len() + decimal_digits(remaining_cols)
             } else {
                 0
             };

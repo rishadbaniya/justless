@@ -23,13 +23,13 @@
 //! declines unrecognized or machine-formatted output (`--porcelain`, `-z`, `-p`,
 //! `--graph`, `--format` on branch/tag/stash), and replaces the output only when
 //! strictly smaller and within `budget`.
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::listing::Listing;
 use crate::search::plural;
+use crate::view_util::{stdout_tag as line_range_tag, strip_ansi_cow};
 
 /// A Git command view, fed one stdout line at a time.
 pub enum View {
@@ -64,11 +64,7 @@ impl View {
     }
 
     pub fn observe(&mut self, text: &str, n: usize) {
-        let clean: Cow<'_, str> = if text.contains('\x1b') {
-            crate::capture::ANSI.replace_all(text, "")
-        } else {
-            Cow::Borrowed(text)
-        };
+        let clean = strip_ansi_cow(text);
         let text = clean.as_ref();
         match self {
             Self::Log(log) => log.observe(text, n),
@@ -126,20 +122,6 @@ fn subcommand<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
         }
     }
     None
-}
-
-fn line_range_tag(first: usize, last: usize) -> String {
-    let mut out = String::with_capacity(24);
-    write_line_range_tag(&mut out, first, last);
-    out
-}
-
-fn write_line_range_tag(out: &mut String, first: usize, last: usize) {
-    if first == last {
-        let _ = write!(out, "[stdout:{first}]");
-    } else {
-        let _ = write!(out, "[stdout:{first}-{last}]");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -328,9 +310,11 @@ impl ParsedCommit {
         if let Some(merge) = &self.merge {
             let _ = write!(out, " (Merge: {merge})");
         }
-        out.push(' ');
-        write_line_range_tag(&mut out, self.first_line, self.body_end_line);
-        out.push('\n');
+        let _ = writeln!(
+            out,
+            " {}",
+            line_range_tag(self.first_line, self.body_end_line)
+        );
         Some(out)
     }
 }

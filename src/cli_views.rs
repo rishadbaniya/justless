@@ -19,6 +19,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::view_util::{
+    any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str, short_slice as clip, stdout_tag,
+    strip_ansi_cow,
+};
+
 /// Refuse inputs with pathologically long single lines (matches `capture::SCAN_LINE_LIMIT`).
 const MAX_LINE_BYTES: usize = 256 * 1024;
 
@@ -71,8 +76,8 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     let mut lines: Vec<Cow<'_, str>> = Vec::with_capacity((text.len() / 48).clamp(16, 16_384));
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let clean = if has_ansi && line.contains('\x1b') {
-            crate::capture::ANSI.replace_all(line, "")
+        let clean = if has_ansi {
+            strip_ansi_cow(line)
         } else {
             Cow::Borrowed(line)
         };
@@ -402,24 +407,6 @@ fn classify_pip(args: &[&str]) -> Option<ViewKind> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RangeTag(usize, usize);
-
-impl std::fmt::Display for RangeTag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0 == self.1 {
-            write!(f, "[stdout:{}]", self.0)
-        } else {
-            write!(f, "[stdout:{}-{}]", self.0, self.1)
-        }
-    }
-}
-
-#[inline]
-fn range_tag(first: usize, last: usize) -> RangeTag {
-    RangeTag(first, last)
-}
-
 #[inline]
 fn indent_of(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
@@ -470,38 +457,6 @@ fn collapse_single_spaces(s: &str) -> Cow<'_, str> {
         out.push_str(part);
     }
     Cow::Owned(out)
-}
-
-#[inline]
-fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if h.len() < n.len() {
-        return false;
-    }
-    let first_lo = n[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let limit = h.len() - n.len();
-    let mut i = 0;
-    while i <= limit {
-        let b = h[i];
-        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn clip(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..s.floor_char_boundary(max)]
-    }
 }
 
 // ===========================================================================
@@ -606,7 +561,7 @@ fn format_kubectl_describe(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<S
 
     let mut error_tail = String::with_capacity(trailing_errors.len() * 64);
     for (n, err) in &trailing_errors {
-        let _ = writeln!(error_tail, "{err} {}", range_tag(*n, *n));
+        let _ = writeln!(error_tail, "{err} {}", stdout_tag(*n, *n));
     }
 
     // Order unhealthy resources ahead of healthy ones (preserving input order within each group).
@@ -649,7 +604,7 @@ fn format_kubectl_describe(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<S
             if out.len() + sep + body.len() + reserve <= max_bytes {
                 out.push_str(body);
             } else if !unhealthy {
-                let one_line = format!("  {short_name} {}\n", range_tag(first, last));
+                let one_line = format!("  {short_name} {}\n", stdout_tag(first, last));
                 if out.len() + one_line.len() + reserve <= max_bytes {
                     out.push_str(&one_line);
                 } else {
@@ -672,7 +627,7 @@ fn format_kubectl_describe(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<S
                 out,
                 "+{} more resources {}",
                 omitted.len(),
-                range_tag(first, last)
+                stdout_tag(first, last)
             );
         }
         out.push_str(&error_tail);
@@ -690,11 +645,14 @@ fn format_kubectl_describe(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<S
     (trimmed.len() <= max_bytes).then_some(trimmed)
 }
 
-fn fit_lines_with_tail(body: &str, max_bytes: usize, first: usize, last: usize) -> String {
-    let footer = format!(
-        "... [truncated; full describe {}]\n",
-        range_tag(first, last)
-    );
+fn fit_lines_with_footer(
+    body: &str,
+    max_bytes: usize,
+    label: &str,
+    first: usize,
+    last: usize,
+) -> String {
+    let footer = format!("... [truncated; {label} {}]\n", stdout_tag(first, last));
     if body.len() <= max_bytes {
         return body.to_owned();
     }
@@ -711,6 +669,10 @@ fn fit_lines_with_tail(body: &str, max_bytes: usize, first: usize, last: usize) 
     }
     out.push_str(&footer);
     out
+}
+
+fn fit_lines_with_tail(body: &str, max_bytes: usize, first: usize, last: usize) -> String {
+    fit_lines_with_footer(body, max_bytes, "full describe", first, last)
 }
 
 fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
@@ -746,8 +708,8 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                 if sec.key == "Reason"
                     || sec.key == "Message"
                     || (sec.key == "Replicas"
-                        && contains_ascii_icase(sec.inline_value, "unavailable")
-                        && !contains_ascii_icase(sec.inline_value, "0 unavailable"))
+                        && contains_ascii_ci_str(sec.inline_value, "unavailable")
+                        && !contains_ascii_ci_str(sec.inline_value, "0 unavailable"))
                 {
                     unhealthy = true;
                 }
@@ -764,7 +726,7 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                         "{}: {} entries {}",
                         sec.key,
                         sec.body.len(),
-                        range_tag(sec.first_line, sec.last_line)
+                        stdout_tag(sec.first_line, sec.last_line)
                     );
                 }
             }
@@ -799,7 +761,7 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                     out,
                     "Annotations: {count} {}{note} {}",
                     if count == 1 { "entry" } else { "entries" },
-                    range_tag(sec.first_line, sec.last_line)
+                    stdout_tag(sec.first_line, sec.last_line)
                 );
             }
             "Labels" => {
@@ -821,7 +783,7 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                         out,
                         "Labels: {count} {} {}",
                         if count == 1 { "entry" } else { "entries" },
-                        range_tag(sec.first_line, sec.last_line)
+                        stdout_tag(sec.first_line, sec.last_line)
                     );
                 }
             }
@@ -834,7 +796,7 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                     out,
                     "Volumes: {count} {} {}",
                     if count == 1 { "volume" } else { "volumes" },
-                    range_tag(sec.first_line, sec.last_line)
+                    stdout_tag(sec.first_line, sec.last_line)
                 );
             }
             "Containers" | "Init Containers" | "Ephemeral Containers" => {
@@ -874,7 +836,7 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                         "{}: {} lines {}",
                         sec.key,
                         total_lines,
-                        range_tag(sec.first_line, sec.last_line)
+                        stdout_tag(sec.first_line, sec.last_line)
                     );
                 }
             }
@@ -886,7 +848,7 @@ fn render_kube_resource(res: &KubeResource<'_>) -> (bool, String, String) {
                         "{}: {} lines {}",
                         sec.key,
                         sec.body.len(),
-                        range_tag(sec.first_line, sec.last_line)
+                        stdout_tag(sec.first_line, sec.last_line)
                     );
                 }
             }
@@ -922,7 +884,7 @@ fn render_kube_pod_template(sec: &KubeSection<'_>) -> (bool, String) {
     let _ = writeln!(
         out,
         "Pod Template: {}",
-        range_tag(sec.first_line, sec.last_line)
+        stdout_tag(sec.first_line, sec.last_line)
     );
     let mut unhealthy = false;
     let mut i = 0;
@@ -957,7 +919,7 @@ fn render_kube_pod_template(sec: &KubeSection<'_>) -> (bool, String) {
                             out,
                             "  {sub_key}: {count} {} {}",
                             if count == 1 { "entry" } else { "entries" },
-                            range_tag(line_no, last_line)
+                            stdout_tag(line_no, last_line)
                         );
                     }
                 }
@@ -967,7 +929,7 @@ fn render_kube_pod_template(sec: &KubeSection<'_>) -> (bool, String) {
                         out,
                         "  Volumes: {count} {} {}",
                         if count == 1 { "volume" } else { "volumes" },
-                        range_tag(line_no, last_line)
+                        stdout_tag(line_no, last_line)
                     );
                 }
                 _ => {}
@@ -1097,7 +1059,7 @@ fn render_kube_containers(
             let _ = writeln!(
                 healthy_summary_buf,
                 " {}",
-                range_tag(block.first_line, block.last_line)
+                stdout_tag(block.first_line, block.last_line)
             );
             continue;
         }
@@ -1108,7 +1070,7 @@ fn render_kube_containers(
             out,
             "  {}: {}",
             block.name,
-            range_tag(block.first_line, block.last_line)
+            stdout_tag(block.first_line, block.last_line)
         );
         let mut i = 0;
         while i < block.lines.len() {
@@ -1157,7 +1119,7 @@ fn render_kube_containers(
                             let _ = writeln!(
                                 out,
                                 "    {k}: {count} {unit} {}",
-                                range_tag(line_no, last_line)
+                                stdout_tag(line_no, last_line)
                             );
                         }
                     }
@@ -1166,7 +1128,7 @@ fn render_kube_containers(
                             out,
                             "    Args: {} entries {}",
                             sub.len(),
-                            range_tag(line_no, last_line)
+                            stdout_tag(line_no, last_line)
                         );
                     }
                     "State" | "Last State" | "Ready" | "Started" | "Restart Count" | "Image"
@@ -1250,7 +1212,7 @@ fn render_kube_conditions(sec: &KubeSection<'_>) -> (bool, String) {
             let _ = writeln!(
                 out,
                 "Conditions: {healthy_count} healthy {}",
-                range_tag(sec.first_line, sec.last_line)
+                stdout_tag(sec.first_line, sec.last_line)
             );
         }
         return (false, out);
@@ -1258,13 +1220,13 @@ fn render_kube_conditions(sec: &KubeSection<'_>) -> (bool, String) {
 
     let _ = writeln!(out, "Conditions:");
     for (line_no, row) in &unhealthy_rows {
-        let _ = writeln!(out, "  {row} {}", range_tag(*line_no, *line_no));
+        let _ = writeln!(out, "  {row} {}", stdout_tag(*line_no, *line_no));
     }
     if healthy_count > 0 {
         let _ = writeln!(
             out,
             "  (+{healthy_count} healthy {})",
-            range_tag(healthy_first, healthy_last)
+            stdout_tag(healthy_first, healthy_last)
         );
     }
     (true, out)
@@ -1318,13 +1280,13 @@ fn render_kube_events(sec: &KubeSection<'_>) -> (bool, String) {
     }
     let _ = writeln!(out, "Events:");
     for (first, last, msg) in &warnings {
-        let _ = writeln!(out, "  {msg} {}", range_tag(*first, *last));
+        let _ = writeln!(out, "  {msg} {}", stdout_tag(*first, *last));
     }
     if normal_count > 0 {
         let _ = writeln!(
             out,
             "  Normal events: {normal_count} {}",
-            range_tag(normal_first, normal_last)
+            stdout_tag(normal_first, normal_last)
         );
     }
     (!warnings.is_empty(), out)
@@ -1343,36 +1305,45 @@ enum CheckState {
 }
 
 fn parse_check_status_word(word: &str) -> Option<CheckState> {
-    if word.eq_ignore_ascii_case("pass")
-        || word.eq_ignore_ascii_case("passed")
-        || word.eq_ignore_ascii_case("success")
-    {
+    if any_eq_ascii_ci(word, &["pass", "passed", "success"]) {
         Some(CheckState::Pass)
-    } else if word.eq_ignore_ascii_case("fail")
-        || word.eq_ignore_ascii_case("failed")
-        || word.eq_ignore_ascii_case("failure")
-        || word.eq_ignore_ascii_case("error")
-        || word.eq_ignore_ascii_case("timed_out")
-        || word.eq_ignore_ascii_case("startup_failure")
-        || word.eq_ignore_ascii_case("action_required")
-    {
+    } else if any_eq_ascii_ci(
+        word,
+        &[
+            "fail",
+            "failed",
+            "failure",
+            "error",
+            "timed_out",
+            "startup_failure",
+            "action_required",
+        ],
+    ) {
         Some(CheckState::Fail)
-    } else if word.eq_ignore_ascii_case("pending")
-        || word.eq_ignore_ascii_case("queued")
-        || word.eq_ignore_ascii_case("in_progress")
-        || word.eq_ignore_ascii_case("expected")
-        || word.eq_ignore_ascii_case("waiting")
-        || word.eq_ignore_ascii_case("requested")
-    {
+    } else if any_eq_ascii_ci(
+        word,
+        &[
+            "pending",
+            "queued",
+            "in_progress",
+            "expected",
+            "waiting",
+            "requested",
+        ],
+    ) {
         Some(CheckState::Pending)
-    } else if word.eq_ignore_ascii_case("skipping")
-        || word.eq_ignore_ascii_case("skipped")
-        || word.eq_ignore_ascii_case("cancel")
-        || word.eq_ignore_ascii_case("cancelled")
-        || word.eq_ignore_ascii_case("canceled")
-        || word.eq_ignore_ascii_case("neutral")
-        || word.eq_ignore_ascii_case("stale")
-    {
+    } else if any_eq_ascii_ci(
+        word,
+        &[
+            "skipping",
+            "skipped",
+            "cancel",
+            "cancelled",
+            "canceled",
+            "neutral",
+            "stale",
+        ],
+    ) {
         Some(CheckState::Skipped)
     } else {
         None
@@ -1512,21 +1483,21 @@ fn format_gh_pr_checks(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<Strin
         let _ = writeln!(
             out,
             "gh pr checks: {passed_count} passed {}",
-            range_tag(passed_first, passed_last)
+            stdout_tag(passed_first, passed_last)
         );
         return (out.len() <= max_bytes).then_some(out);
     }
 
     let pass_line = format!(
         "{passed_count} passed {}\n",
-        range_tag(passed_first, passed_last)
+        stdout_tag(passed_first, passed_last)
     );
     let mut kept = 0usize;
     let reserve = pass_line.len() + 64;
     let mut line_buf = String::with_capacity(128);
     for (_, line_no, formatted) in &attention {
         line_buf.clear();
-        let _ = writeln!(line_buf, "{formatted} {}", range_tag(*line_no, *line_no));
+        let _ = writeln!(line_buf, "{formatted} {}", stdout_tag(*line_no, *line_no));
         if out.len() + line_buf.len() + reserve <= max_bytes {
             out.push_str(&line_buf);
             kept += 1;
@@ -1541,7 +1512,7 @@ fn format_gh_pr_checks(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<Strin
             out,
             "+{} more non-passing checks {}",
             attention.len() - kept,
-            range_tag(rest_first, rest_last)
+            stdout_tag(rest_first, rest_last)
         );
     }
     out.push_str(&pass_line);
@@ -1688,7 +1659,7 @@ fn format_gh_run_view(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String
         let unit = if passed_count == 1 { "job" } else { "jobs" };
         format!(
             "✓ {passed_count} passed {unit} {}\n",
-            range_tag(passed_first, passed_last)
+            stdout_tag(passed_first, passed_last)
         )
     } else {
         String::new()
@@ -1699,7 +1670,7 @@ fn format_gh_run_view(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String
             dst,
             "{} {}",
             job.text,
-            range_tag(job.line_no, job.last_line)
+            stdout_tag(job.line_no, job.last_line)
         );
         // Inside a non-passing job, collapse passing steps to counts + `[stdout:A-B]`
         // and keep 100% of failing/pending/cancelled/skipped steps verbatim.
@@ -1709,7 +1680,7 @@ fn format_gh_run_view(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String
         let flush_steps = |out: &mut String, c: &mut usize, f: &mut usize, l: &mut usize| {
             if *c > 0 {
                 let unit = if *c == 1 { "step" } else { "steps" };
-                let _ = writeln!(out, "  ✓ {c} passed {unit} {}", range_tag(*f, *l));
+                let _ = writeln!(out, "  ✓ {c} passed {unit} {}", stdout_tag(*f, *l));
                 *c = 0;
                 *f = 0;
                 *l = 0;
@@ -1724,7 +1695,7 @@ fn format_gh_run_view(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String
                 step_last = sno;
             } else {
                 flush_steps(dst, &mut step_pass, &mut step_first, &mut step_last);
-                let _ = writeln!(dst, "  {stext} {}", range_tag(sno, sno));
+                let _ = writeln!(dst, "  {stext} {}", stdout_tag(sno, sno));
             }
         }
         flush_steps(dst, &mut step_pass, &mut step_first, &mut step_last);
@@ -1772,7 +1743,7 @@ fn format_gh_run_view(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String
             out,
             "+{} more non-passing jobs {}",
             rest.len(),
-            range_tag(first, last)
+            stdout_tag(first, last)
         );
     }
     if out.len() + passed_summary.len() + tail_block.len() <= max_bytes {
@@ -1880,7 +1851,7 @@ fn format_forge_list(
                 continue;
             }
             line_buf.clear();
-            let _ = writeln!(line_buf, "{row} {}", range_tag(*line_no, *line_no));
+            let _ = writeln!(line_buf, "{row} {}", stdout_tag(*line_no, *line_no));
             if out.len() + line_buf.len() + reserve <= max_bytes {
                 out.push_str(&line_buf);
                 kept_indices[i] = true;
@@ -1917,7 +1888,7 @@ fn format_forge_list(
             out,
             "+{omitted_count} more {} {}",
             if omitted_count == 1 { "item" } else { "items" },
-            range_tag(first, last)
+            stdout_tag(first, last)
         );
     }
     (kept_count > 0 && out.len() <= max_bytes).then_some(out)
@@ -2395,11 +2366,11 @@ fn fold_markdown_lines(items: &[(usize, &str)]) -> (Vec<FoldedEntry>, bool) {
                 let folded = match summary {
                     Some(s) => format!(
                         "[folded <details>: \"{s}\" ({count} {unit}) {}]",
-                        range_tag(first_no, last_no)
+                        stdout_tag(first_no, last_no)
                     ),
                     None => format!(
                         "[folded <details> ({count} {unit}) {}]",
-                        range_tag(first_no, last_no)
+                        stdout_tag(first_no, last_no)
                     ),
                 };
                 if end_idx > i || folded.len() < raw_bytes {
@@ -2465,7 +2436,7 @@ fn fold_markdown_lines(items: &[(usize, &str)]) -> (Vec<FoldedEntry>, bool) {
                 let unit = if comment_lines == 1 { "line" } else { "lines" };
                 let folded = format!(
                     "[folded HTML comment ({comment_lines} {unit}) {}]",
-                    range_tag(first_no, last_no)
+                    stdout_tag(first_no, last_no)
                 );
                 if comment_lines >= 2 || folded.len() < raw_bytes {
                     out.push(FoldedEntry {
@@ -2509,7 +2480,7 @@ fn fold_markdown_lines(items: &[(usize, &str)]) -> (Vec<FoldedEntry>, bool) {
             let unit = if badge_count == 1 { "line" } else { "lines" };
             let folded = format!(
                 "[folded {badge_count} badge/image {unit} {}]",
-                range_tag(first_no, last_no)
+                stdout_tag(first_no, last_no)
             );
             if folded.len() < raw_bytes && (badge_count >= 2 || raw_bytes > 100) {
                 out.push(FoldedEntry {
@@ -2568,7 +2539,7 @@ fn fold_markdown_lines(items: &[(usize, &str)]) -> (Vec<FoldedEntry>, bool) {
                     .sum();
                 let folded = format!(
                     "[folded {item_count} unchecked checklist items {}]",
-                    range_tag(first_no, last_no)
+                    stdout_tag(first_no, last_no)
                 );
                 if folded.len() < raw_bytes {
                     out.push(FoldedEntry {
@@ -3007,23 +2978,7 @@ fn split_tty_sections<'a>(lines: &'a [Cow<'a, str>]) -> Option<TtyForgeSections<
 }
 
 fn fit_forge_lines(body: &str, max_bytes: usize, first: usize, last: usize) -> String {
-    let footer = format!("... [truncated; full view {}]\n", range_tag(first, last));
-    if body.len() <= max_bytes {
-        return body.to_owned();
-    }
-    let cap = max_bytes.saturating_sub(footer.len());
-    let mut out = String::new();
-    for line in body.split_inclusive('\n') {
-        if out.len() + line.len() > cap {
-            break;
-        }
-        out.push_str(line);
-    }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(&footer);
-    out
+    fit_lines_with_footer(body, max_bytes, "full view", first, last)
 }
 
 fn format_forge_view(
@@ -3106,7 +3061,7 @@ fn format_forge_view(
         if is_bot_author(&comment.author) {
             let line_count = comment.last_line.saturating_sub(comment.first_line) + 1;
             let unit = if line_count == 1 { "line" } else { "lines" };
-            let tag = range_tag(comment.first_line, comment.last_line);
+            let tag = stdout_tag(comment.first_line, comment.last_line);
             let line = match extract_bot_snippet(&comment.body_lines) {
                 Some(snippet) => {
                     format!(
@@ -3235,7 +3190,7 @@ fn format_forge_view(
             let _ = writeln!(
                 kept_comments,
                 "+{omitted_comments_count} more {unit} {}",
-                range_tag(omitted_comments_first, omitted_comments_last)
+                stdout_tag(omitted_comments_first, omitted_comments_last)
             );
         }
     }
@@ -3261,7 +3216,7 @@ fn format_forge_view(
             let _ = writeln!(
                 kept_body,
                 "... [truncated body {}]",
-                range_tag(first_omitted, last_omitted)
+                stdout_tag(first_omitted, last_omitted)
             );
         }
     } else if !folded_body.is_empty() {
@@ -3269,7 +3224,7 @@ fn format_forge_view(
         let last_omitted = folded_body.last().map_or(first_omitted, |e| e.last_line);
         let note = format!(
             "--\n... [truncated body {}]\n",
-            range_tag(first_omitted, last_omitted)
+            stdout_tag(first_omitted, last_omitted)
         );
         if note.len() <= body_budget {
             kept_body.push_str(&note);
@@ -3329,19 +3284,15 @@ impl Severity {
         if let Some(exact) = Self::parse_exact(t) {
             return Some(exact);
         }
-        if contains_ascii_icase(t, "critical") {
+        if contains_ascii_ci_str(t, "critical") {
             Some(Self::Critical)
-        } else if contains_ascii_icase(t, "high") {
+        } else if contains_ascii_ci_str(t, "high") {
             Some(Self::High)
-        } else if contains_ascii_icase(t, "moderate") || contains_ascii_icase(t, "medium") {
+        } else if contains_ascii_ci_str(t, "moderate") || contains_ascii_ci_str(t, "medium") {
             Some(Self::Moderate)
-        } else if contains_ascii_icase(t, "low") {
+        } else if contains_ascii_ci_str(t, "low") {
             Some(Self::Low)
-        } else if contains_ascii_icase(t, "warn")
-            || contains_ascii_icase(t, "unmaintained")
-            || contains_ascii_icase(t, "yanked")
-            || contains_ascii_icase(t, "unsound")
-        {
+        } else if any_contains_ascii_ci(t, &["warn", "unmaintained", "yanked", "unsound"]) {
             Some(Self::Warning)
         } else if let Some(score) = t
             .split_whitespace()
@@ -3535,7 +3486,7 @@ fn format_security_audit(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) 
         if g.count > 1 {
             let _ = write!(line_buf, " (×{} paths)", g.count);
         }
-        let _ = writeln!(line_buf, " {}", range_tag(g.first_line, g.last_line));
+        let _ = writeln!(line_buf, " {}", stdout_tag(g.first_line, g.last_line));
 
         // When this is the final group, no folding note is needed so only reserve `footer.len()`.
         let needed_reserve = if idx + 1 == total_groups {
@@ -3564,7 +3515,7 @@ fn format_security_audit(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) 
         let _ = writeln!(
             out,
             "+{omitted_count} {kind_label} {}",
-            range_tag(omitted_first, omitted_last)
+            stdout_tag(omitted_first, omitted_last)
         );
     }
     if out.len() + footer.len() <= max_bytes {
@@ -4154,14 +4105,14 @@ fn format_terraform_state_list(
                 line_buf,
                 "  {} {}",
                 info.single_addr,
-                range_tag(info.first, info.last)
+                stdout_tag(info.first, info.last)
             );
         } else {
             let _ = writeln!(
                 line_buf,
                 "  {group} ×{} {}",
                 info.count,
-                range_tag(info.first, info.last)
+                stdout_tag(info.first, info.last)
             );
         }
         if out.len() + line_buf.len() + reserve <= max_bytes {
@@ -4187,7 +4138,7 @@ fn format_terraform_state_list(
             out,
             "  +{} more types ({rest_resources} resources) {}",
             ranked.len() - kept,
-            range_tag(first, last)
+            stdout_tag(first, last)
         );
     }
     (kept > 0 && out.len() <= max_bytes).then_some(out)
@@ -4358,7 +4309,7 @@ fn format_outdated(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
                 row.name,
                 row.current,
                 row.latest,
-                range_tag(row.line_no, row.line_no)
+                stdout_tag(row.line_no, row.line_no)
             );
             if out.len() + line_buf.len() + reserve <= max_bytes {
                 out.push_str(&line_buf);
@@ -4374,7 +4325,7 @@ fn format_outdated(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
                 out,
                 "  +{} more major {}",
                 major.len() - kept_major,
-                range_tag(first, last)
+                stdout_tag(first, last)
             );
         }
     }
@@ -4389,13 +4340,13 @@ fn format_outdated(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
         let heading = format!(
             "{title} ({}) {}:\n",
             group.len(),
-            range_tag(first_all, last_all)
+            stdout_tag(first_all, last_all)
         );
         if out.len() + heading.len() + 64 > max_bytes {
             let summary = format!(
                 "{title}: {} updates {}\n",
                 group.len(),
-                range_tag(first_all, last_all)
+                stdout_tag(first_all, last_all)
             );
             if out.len() + summary.len() <= max_bytes {
                 out.push_str(&summary);
@@ -4448,7 +4399,7 @@ fn format_outdated(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Opt
                 "  +{} more {} {}",
                 group.len() - kept,
                 title.to_ascii_lowercase(),
-                range_tag(first, last)
+                stdout_tag(first, last)
             );
         }
     };
@@ -4563,7 +4514,7 @@ fn pack_package_list(
     let mut line_buf = String::with_capacity(128);
     for (line_no, entry) in editable {
         line_buf.clear();
-        let _ = writeln!(line_buf, "  {entry} {}", range_tag(*line_no, *line_no));
+        let _ = writeln!(line_buf, "  {entry} {}", stdout_tag(*line_no, *line_no));
         if out.len() + line_buf.len() + reserve <= max_bytes {
             out.push_str(&line_buf);
         }
@@ -4640,7 +4591,7 @@ fn pack_package_list(
         let _ = writeln!(
             out,
             "+{omitted_pkgs} more packages {}",
-            range_tag(first_line, last_line)
+            stdout_tag(first_line, last_line)
         );
     }
     if has_tail && let Some((_, _, r)) = tail_row {

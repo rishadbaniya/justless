@@ -10,7 +10,6 @@
 //! blocks, each block with one result whose counts add up to its `running N
 //! tests`. Captured test output can hold lines that look like these, so any
 //! mismatch leaves the ordinary test report.
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
@@ -19,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::Stream;
 use crate::summary::short;
+use crate::view_util::{
+    LineRange, OtherLines, StreamRangeTag, is_zero, rustc_lint, short_slice, strip_ansi_cow,
+};
 
 static RUNNING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^running (\d+) tests?$").expect("running pattern"));
@@ -48,49 +50,6 @@ static RUST_LINT_ATTR: LazyLock<Regex> = LazyLock::new(|| {
 static RUST_SNIPPET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:\d*\s*\||\d+\s*[+~-]\s|\.\.\.\s*$)").expect("rust snippet pattern")
 });
-static RUSTC_LINTS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    [
-        (
-            r"^value (?:assigned to|captured by) .* is never read",
-            "unused_assignments",
-        ),
-        (
-            r"^unused variables?: |^variables? .* (?:is|are) assigned to, but never used",
-            "unused_variables",
-        ),
-        (r"^unused imports?: ", "unused_imports"),
-        (r"^variables? does not need to be mutable", "unused_mut"),
-        (r"^unused `[^`]+` that must be used", "unused_must_use"),
-        (
-            r"\b(?:is|are) never (?:used|constructed|read)\b",
-            "dead_code",
-        ),
-        (r"\bshould have a snake case name\b", "non_snake_case"),
-        (
-            r"\bshould have an upper camel case name\b",
-            "non_camel_case_types",
-        ),
-        (
-            r"\bshould have an upper case name\b",
-            "non_upper_case_globals",
-        ),
-        (
-            r"^unreachable (?:statement|expression|block|call|arm)\b",
-            "unreachable_code",
-        ),
-        (r"^unreachable patterns?\b", "unreachable_patterns"),
-        (r"^unnecessary parentheses around ", "unused_parens"),
-        (r"^use of deprecated ", "deprecated"),
-        (
-            r"^unresolved link to `|^`[^`]+` is both a ",
-            "rustdoc::broken_intra_doc_links",
-        ),
-        (r"^this URL is not a hyperlink$", "rustdoc::bare_urls"),
-    ]
-    .into_iter()
-    .map(|(pattern, lint)| (Regex::new(pattern).expect("rustc lint pattern"), lint))
-    .collect()
-});
 static QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"`[^`]*`|'[^']*'|"[^"]*""#).expect("quoted pattern"));
 
@@ -119,9 +78,6 @@ static RUST_LOC: LazyLock<Regex> = LazyLock::new(|| {
         .expect("rust location pattern")
 });
 
-/// Lines of other stream text kept in a report: the first ones and the
-/// diagnostics with their locations, besides the last.
-const KEPT_LINES: usize = 2;
 const KEPT_DIAGNOSTICS: usize = 8;
 /// Binaries that ran no test, named in one line when few; more collapse to a range line.
 const NAMED_IDLE: usize = 4;
@@ -129,10 +85,6 @@ const NAMED_IDLE: usize = 4;
 const SHOWN_WARNING_LOCS: usize = 4;
 /// Maximum panic/assertion lines collected after `panicked at ...:`.
 const MAX_PANIC_LINES: usize = 5;
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Totals {
@@ -185,99 +137,13 @@ struct Block {
     result: Option<Binary>,
 }
 
-#[derive(Default)]
-struct Range {
-    count: usize,
-    first: usize,
-    last: usize,
-}
-
-impl Range {
-    fn add(&mut self, n: usize) {
-        if self.count == 0 {
-            self.first = n;
-        }
-        self.count += 1;
-        self.last = n;
-    }
-
-    fn extend(&mut self, first: usize, last: usize) {
-        if first == 0 {
-            return;
-        }
-        if self.count == 0 {
-            self.first = first;
-            self.last = last;
-        } else {
-            self.first = self.first.min(first);
-            self.last = self.last.max(last);
-        }
-        self.count += 1;
-    }
-}
-
-/// Lines that are neither test output nor cargo status, each kept one with its
-/// ordinal among them.
-#[derive(Default)]
-struct Other {
-    range: Range,
-    kept: Vec<(usize, String)>,
-    diagnostics: usize,
-    last: Option<(usize, String)>,
-}
-
-impl Other {
-    fn observe(&mut self, line: &str, n: usize) {
-        let ordinal = self.range.count;
-        self.range.add(n);
-        let trimmed_end = line.trim_end();
-        // A warning or error and the `-->` line that locates it, not the `= note:`
-        // and source lines that quote a lint's name.
-        let trimmed = trimmed_end.trim_start();
-        let diagnostic = trimmed.starts_with("--> ")
-            || crate::filters::diagnostic(line) && !trimmed.starts_with(['=', '|']);
-        let clipped = short_slice(trimmed_end, 200);
-        if self.kept.len() < KEPT_LINES && self.diagnostics == 0
-            || diagnostic && self.diagnostics < KEPT_DIAGNOSTICS
-        {
-            self.diagnostics += usize::from(diagnostic);
-            self.kept.push((ordinal, clipped.to_owned()));
-            self.last = None;
-        } else if let Some((slot_ord, slot_buf)) = self.last.as_mut() {
-            *slot_ord = ordinal;
-            slot_buf.clear();
-            slot_buf.push_str(clipped);
-        } else {
-            self.last = Some((ordinal, clipped.to_owned()));
-        }
-    }
-
-    fn all_shown(&self) -> bool {
-        self.kept.len() + usize::from(self.last.is_some()) == self.range.count
-    }
-
-    fn push_notes(&self, stream: Stream, notes: &mut Vec<String>) {
-        if self.range.count == 0 {
-            return;
-        }
-        let name = stream.name();
-        notes.push(format!(
-            "{name}: {} other line(s) [{name}:{}-{}]",
-            self.range.count, self.range.first, self.range.last
-        ));
-        // Lines left out between the kept ones show as `…`.
-        let mut next = 0;
-        for (ordinal, text) in self.kept.iter().chain(&self.last) {
-            if *ordinal > next {
-                notes.push("  …".into());
-            }
-            notes.push(format!("  {text}"));
-            next = ordinal + 1;
-        }
-        if self.range.count > next {
-            notes.push("  …".into());
-        }
-    }
+fn observe_other(other: &mut OtherLines, line: &str, n: usize) {
+    // A warning or error and the `-->` line that locates it, not the `= note:`
+    // and source lines that quote a lint's name.
+    let trimmed = line.trim_end().trim_start();
+    let diagnostic = trimmed.starts_with("--> ")
+        || crate::filters::diagnostic(line) && !trimmed.starts_with(['=', '|']);
+    other.record(line, n, diagnostic, KEPT_DIAGNOSTICS);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -318,8 +184,8 @@ struct CompilerDiag {
     pending: Option<PendingDiag>,
     warnings: Vec<CompilerWarning>,
     errors: Vec<CompilerError>,
-    warning_span: Range,
-    error_span: Range,
+    warning_span: LineRange,
+    error_span: LineRange,
 }
 
 impl CompilerDiag {
@@ -422,14 +288,14 @@ impl CompilerDiag {
         let name = stream.name();
         if !self.errors.is_empty() {
             notes.push(format!(
-                "{name}: {} error(s) [{}]",
+                "{name}: {} error(s) {}",
                 self.errors.len(),
-                format_range(name, self.error_span.first, self.error_span.last)
+                StreamRangeTag(name, self.error_span.first, self.error_span.last)
             ));
             let multiple = self.errors.len() > 1;
             for err in &self.errors {
                 if multiple {
-                    notes.push(format!("  [{}]", format_range(name, err.first, err.last)));
+                    notes.push(format!("  {}", StreamRangeTag(name, err.first, err.last)));
                 }
                 for line in &err.lines {
                     notes.push(format!("  {line}"));
@@ -452,32 +318,32 @@ impl CompilerDiag {
                     .rule
                     .clone()
                     .or_else(|| learned.get(&normalized).cloned())
-                    .or_else(|| rustc_lint(&warning.message).map(str::to_owned))
+                    .or_else(|| rustc_lint(&warning.message, true).map(str::to_owned))
                     .unwrap_or(normalized);
                 groups.entry(key).or_default().push(warning);
             }
             let mut ordered: Vec<(String, Vec<&CompilerWarning>)> = groups.into_iter().collect();
             ordered.sort_by(|(ak, av), (bk, bv)| bv.len().cmp(&av.len()).then(ak.cmp(bk)));
             notes.push(format!(
-                "{name}: {} compiler warning(s) in {} group(s) [{}]",
+                "{name}: {} compiler warning(s) in {} group(s) {}",
                 self.warnings.len(),
                 ordered.len(),
-                format_range(name, self.warning_span.first, self.warning_span.last)
+                StreamRangeTag(name, self.warning_span.first, self.warning_span.last)
             ));
             for (key, items) in ordered {
                 let first = items.iter().map(|w| w.first).min().unwrap_or(0);
                 let last = items.iter().map(|w| w.last).max().unwrap_or(0);
                 let locs: Vec<&str> = items.iter().filter_map(|w| w.location.as_deref()).collect();
-                let range = format_range(name, first, last);
+                let range = StreamRangeTag(name, first, last);
                 if locs.is_empty() {
-                    notes.push(format!("  warning {key} ×{} [{range}]", items.len()));
+                    notes.push(format!("  warning {key} ×{} {range}", items.len()));
                 } else {
                     let mut loc_list = locs[..locs.len().min(SHOWN_WARNING_LOCS)].join(", ");
                     if locs.len() > SHOWN_WARNING_LOCS {
                         loc_list.push_str(&format!(" (+{} more)", locs.len() - SHOWN_WARNING_LOCS));
                     }
                     notes.push(format!(
-                        "  warning {key} ×{}: {loc_list} [{range}]",
+                        "  warning {key} ×{}: {loc_list} {range}",
                         items.len()
                     ));
                 }
@@ -541,9 +407,7 @@ struct NextestFailure {
 }
 
 impl NextestFailure {
-    fn render_single(&self) -> String {
-        let range = format_range(self.stream.name(), self.first, self.last);
-        let mut block = format!("{} {} [{range}]", self.kind, self.name);
+    fn append_excerpt(&self, block: &mut String) {
         let mut has_loc = false;
         for line in &self.excerpt {
             if let Some(loc) = &self.panic_loc
@@ -560,6 +424,12 @@ impl NextestFailure {
             block.push_str("\n  at ");
             block.push_str(loc);
         }
+    }
+
+    fn render_single(&self) -> String {
+        let range = StreamRangeTag(self.stream.name(), self.first, self.last);
+        let mut block = format!("{} {} {range}", self.kind, self.name);
+        self.append_excerpt(&mut block);
         block
     }
 
@@ -599,7 +469,7 @@ impl NextestFailure {
 struct Nextest {
     enabled: bool,
     summary: Option<String>,
-    progress: [Range; 2],
+    progress: [LineRange; 2],
     failures: Vec<NextestFailure>,
     in_output: bool,
     current: Option<(usize, Stream)>,
@@ -618,9 +488,9 @@ pub struct Scan {
     cargo_failures: Vec<CargoFailure>,
     current_failure: Option<usize>,
     panic_lines: usize,
-    status: [Range; 2],
-    other: [Other; 2],
-    other_non_diag: [Other; 2],
+    status: [LineRange; 2],
+    other: [OtherLines; 2],
+    other_non_diag: [OtherLines; 2],
     diag: [CompilerDiag; 2],
     nextest: Nextest,
 }
@@ -639,9 +509,9 @@ impl Scan {
 
     fn observe_other_or_diag(&mut self, line: &str, n: usize, stream: Stream) {
         let index = stream as usize;
-        self.other[index].observe(line, n);
+        observe_other(&mut self.other[index], line, n);
         if !self.diag[index].observe(line, n) {
-            self.other_non_diag[index].observe(line, n);
+            observe_other(&mut self.other_non_diag[index], line, n);
         }
     }
 
@@ -791,7 +661,7 @@ impl Scan {
 
     /// Read one line, without its line break, of `stream`.
     pub fn observe(&mut self, line: &str, n: usize, stream: Stream) {
-        let clean = strip_ansi(line.trim_end_matches(['\n', '\r']));
+        let clean = strip_ansi_cow(line.trim_end_matches(['\n', '\r']));
         let line = clean.as_ref();
         if self.nextest.enabled {
             self.observe_nextest(line, n, stream);
@@ -1136,7 +1006,7 @@ impl Scan {
         } else {
             &self.other[idx]
         };
-        other.push_notes(stream, notes);
+        other.push_notes(stream, notes, false, true);
     }
 
     fn finish_nextest(mut self) -> Option<Totals> {
@@ -1222,18 +1092,6 @@ impl Scan {
     }
 }
 
-/// Strip ANSI escape sequences only when an ESC byte is present (zero-alloc fast path).
-fn strip_ansi(line: &str) -> Cow<'_, str> {
-    if !line.contains('\x1b') {
-        return Cow::Borrowed(line);
-    }
-    crate::capture::ANSI.replace_all(line, "")
-}
-
-fn short_slice(s: &str, len: usize) -> &str {
-    &s[..s.floor_char_boundary(s.len().min(len))]
-}
-
 fn extract_rust_location(text: &str) -> Option<&str> {
     RUST_LOC
         .captures(text)
@@ -1289,14 +1147,6 @@ fn short_preserving_loc(text: &str, limit: usize, loc: Option<&str>) -> String {
     format!("{head}{sep}{loc}")
 }
 
-fn format_range(stream: &str, first: usize, last: usize) -> String {
-    if first == last {
-        format!("{stream}:{first}")
-    } else {
-        format!("{stream}:{first}-{last}")
-    }
-}
-
 fn is_diag_continuation(line: &str, saw_blank: bool) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with("note:")
@@ -1322,12 +1172,6 @@ fn lint_attribute(line: &str) -> Option<String> {
         .or_else(|| cap.get(2))
         .or_else(|| cap.get(3))
         .map(|m| m.as_str().to_owned())
-}
-
-fn rustc_lint(message: &str) -> Option<&'static str> {
-    RUSTC_LINTS
-        .iter()
-        .find_map(|(pattern, lint)| pattern.is_match(message).then_some(*lint))
 }
 
 fn normalize_warning_msg(message: &str) -> String {
@@ -1373,22 +1217,22 @@ fn group_cargo_failures(failures: &[CargoFailure]) -> Option<Vec<String>> {
     for (_, items) in groups {
         let rep = items[0];
         let rep_detail = rep.detail();
-        let rep_range = format_range(rep.stream.name(), rep.first, rep.last);
+        let rep_range = StreamRangeTag(rep.stream.name(), rep.first, rep.last);
         if rep_detail.is_empty() {
             for item in items {
-                let range = format_range(item.stream.name(), item.first, item.last);
-                rendered.push(format!("{}  [{range}]", item.name));
+                let range = StreamRangeTag(item.stream.name(), item.first, item.last);
+                rendered.push(format!("{}  {range}", item.name));
             }
             continue;
         }
         let mut block = format!(
-            "{} test(s): {} {rep_detail} [{rep_range}]",
+            "{} test(s): {} {rep_detail} {rep_range}",
             items.len(),
             rep.name
         );
         for item in &items[1..] {
-            let range = format_range(item.stream.name(), item.first, item.last);
-            block.push_str(&format!("\n  {} [{range}]", item.name));
+            let range = StreamRangeTag(item.stream.name(), item.first, item.last);
+            block.push_str(&format!("\n  {} {range}", item.name));
         }
         rendered.push(block);
     }
@@ -1422,39 +1266,24 @@ fn group_nextest_failures(failures: &[NextestFailure]) -> Vec<String> {
             continue;
         }
         let rep = items[0];
-        let rep_range = format_range(rep.stream.name(), rep.first, rep.last);
+        let rep_range = StreamRangeTag(rep.stream.name(), rep.first, rep.last);
         let mut block = format!(
-            "{} test(s): {} {} [{rep_range}]",
+            "{} test(s): {} {} {rep_range}",
             items.len(),
             rep.kind,
             rep.name
         );
-        let mut has_loc = false;
-        for line in &rep.excerpt {
-            if let Some(loc) = &rep.panic_loc
-                && line.contains(loc.as_str())
-            {
-                has_loc = true;
-            }
-            block.push_str("\n  ");
-            block.push_str(line);
-        }
-        if let Some(loc) = &rep.panic_loc
-            && !has_loc
-        {
-            block.push_str("\n  at ");
-            block.push_str(loc);
-        }
+        rep.append_excerpt(&mut block);
         for item in &items[1..] {
-            let range = format_range(item.stream.name(), item.first, item.last);
-            block.push_str(&format!("\n  {} [{range}]", item.name));
+            let range = StreamRangeTag(item.stream.name(), item.first, item.last);
+            block.push_str(&format!("\n  {} {range}", item.name));
         }
         rendered.push(block);
     }
     rendered
 }
 
-fn nextest_failure(trimmed: &str) -> Option<(&'static str, &str)> {
+pub(crate) fn nextest_failure(trimmed: &str) -> Option<(&'static str, &str)> {
     let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("FAIL [") {
         ("FAIL", rest)
     } else {
@@ -2243,10 +2072,14 @@ mod tests {
 
     #[test]
     fn nextest_doctest_and_backtrace_panics_pin_source_location_with_ansi_parity() {
+        use std::borrow::Cow;
         // Zero-alloc ANSI fast path check.
-        assert!(matches!(strip_ansi("running 3 tests"), Cow::Borrowed(_)));
         assert!(matches!(
-            strip_ansi("\x1b[31mFAILED\x1b[0m"),
+            strip_ansi_cow("running 3 tests"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            strip_ansi_cow("\x1b[31mFAILED\x1b[0m"),
             Cow::Owned(ref s) if s == "FAILED"
         ));
 

@@ -10,8 +10,8 @@
 //! Reports are fail-closed: if output lacks recognized totals or omits failure
 //! blocks for a failing total, `finish` returns `None` so the ordinary preview
 //! or `LineFilter` handles the run unchanged.
-use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -19,10 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::{Stream, source_digest};
 use crate::summary::{Item, short};
+use crate::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
 
-/// Lines of `other` stream text kept in a report: the first ones and the
-/// diagnostics with their locations, besides the last.
-const KEPT_LINES: usize = 2;
+/// Diagnostics of `other` stream text kept in a report.
 const KEPT_DIAGNOSTICS: usize = 10;
 /// Cap on distinct failure blocks tracked in memory.
 const FAILURE_LIMIT: usize = 2048;
@@ -132,16 +131,25 @@ pub struct Failure {
 }
 
 impl Failure {
+    fn new(name: &str, stream: Stream, line: usize) -> Self {
+        Self {
+            name: short(name, 260),
+            location: None,
+            error: String::new(),
+            excerpt: Vec::new(),
+            root_cause: String::new(),
+            stderr: stream == Stream::Stderr,
+            first: line,
+            last: line,
+        }
+    }
+
     fn stream_name(&self) -> &'static str {
         if self.stderr { "stderr" } else { "stdout" }
     }
 
-    fn range_pointer(&self) -> String {
-        if self.first == self.last {
-            format!("[{}:{}]", self.stream_name(), self.first)
-        } else {
-            format!("[{}:{}-{}]", self.stream_name(), self.first, self.last)
-        }
+    fn range_tag(&self) -> StreamRangeTag<'static> {
+        StreamRangeTag(self.stream_name(), self.first, self.last)
     }
 
     fn compact_detail(&self) -> String {
@@ -256,9 +264,7 @@ impl Report {
                             out.push_str(" · ");
                             out.push_str(loc);
                         }
-                        out.push(' ');
-                        out.push_str(&failure.range_pointer());
-                        out.push('\n');
+                        let _ = writeln!(out, " {}", failure.range_tag());
                         if !failure.error.is_empty() {
                             out.push_str("  ");
                             out.push_str(&failure.error);
@@ -293,9 +299,7 @@ impl Report {
                     for failure in group {
                         out.push_str("  ");
                         out.push_str(&failure.name);
-                        out.push(' ');
-                        out.push_str(&failure.range_pointer());
-                        out.push('\n');
+                        let _ = writeln!(out, " {}", failure.range_tag());
                     }
                 }
             }
@@ -365,47 +369,15 @@ fn group_failures(failures: &[Failure]) -> Vec<Vec<&Failure>> {
 }
 
 #[derive(Default)]
-struct Range {
-    count: usize,
-    first: usize,
-    last: usize,
-}
-
-impl Range {
-    fn add(&mut self, n: usize) {
-        if self.first == 0 {
-            self.first = n;
-        }
-        self.count += 1;
-        self.last = n;
-    }
-
-    /// Extend the line span of the range without incrementing the item count
-    /// (used for multi-line YAML blocks belonging to an already-counted passing test).
-    fn extend_line(&mut self, n: usize) {
-        if self.first == 0 {
-            self.first = n;
-        }
-        self.last = n;
-    }
-}
-
-#[derive(Default)]
 struct Other {
-    range: Range,
-    kept: Vec<(usize, String)>,
-    diagnostics: usize,
-    last: Option<(usize, String)>,
+    inner: OtherLines,
     /// Follow-up lines kept after a `console.error` / `console.warn` / unhandled header.
     keep_next: usize,
 }
 
 impl Other {
     fn observe(&mut self, line: &str, n: usize) {
-        let ordinal = self.range.count;
-        self.range.add(n);
-        let trimmed_end = line.trim_end();
-        let trimmed = trimmed_end.trim();
+        let trimmed = line.trim();
         let is_console_header = trimmed == "console.error"
             || trimmed == "console.warn"
             || trimmed.starts_with("console.error ")
@@ -418,46 +390,15 @@ impl Other {
         if is_console_header {
             self.keep_next = 2;
         }
-        let clipped = short_slice(trimmed_end, 200);
-        if self.kept.len() < KEPT_LINES && self.diagnostics == 0
-            || (diag || follow) && self.diagnostics < KEPT_DIAGNOSTICS
-        {
-            self.diagnostics += usize::from(diag || follow);
-            self.kept.push((ordinal, clipped.to_owned()));
-            self.last = None;
-        } else if let Some((slot_ord, slot_buf)) = self.last.as_mut() {
-            *slot_ord = ordinal;
-            slot_buf.clear();
-            slot_buf.push_str(clipped);
-        } else {
-            self.last = Some((ordinal, clipped.to_owned()));
-        }
+        self.inner.record(line, n, diag || follow, KEPT_DIAGNOSTICS);
     }
 
     fn all_shown(&self) -> bool {
-        self.kept.len() + usize::from(self.last.is_some()) == self.range.count
+        self.inner.all_shown()
     }
 
     fn push_notes(&self, stream: Stream, notes: &mut Vec<String>) {
-        if self.range.count == 0 {
-            return;
-        }
-        let name = stream.name();
-        notes.push(format!(
-            "{name}: {} other line(s) [{name}:{}-{}]",
-            self.range.count, self.range.first, self.range.last
-        ));
-        let mut next = 0;
-        for (ordinal, text) in self.kept.iter().chain(&self.last) {
-            if *ordinal > next {
-                notes.push("  …".into());
-            }
-            notes.push(format!("  {text}"));
-            next = ordinal + 1;
-        }
-        if self.range.count > next {
-            notes.push("  …".into());
-        }
+        self.inner.push_notes(stream, notes, false, true);
     }
 }
 
@@ -478,7 +419,7 @@ impl Scan {
         if self.broken {
             return;
         }
-        let clean = strip_ansi(line.trim_end_matches(['\n', '\r']));
+        let clean = strip_ansi_cow(line.trim_end_matches(['\n', '\r']));
         let line = clean.as_ref();
         self.jest.observe(line, n, stream);
         self.vitest.observe(line, n, stream);
@@ -512,18 +453,6 @@ impl Scan {
 // ---------------------------------------------------------------------------
 // Shared parsing & normalization helpers
 // ---------------------------------------------------------------------------
-
-/// Strip ANSI escape sequences only when an ESC byte is present (zero-alloc fast path).
-fn strip_ansi(line: &str) -> Cow<'_, str> {
-    if !line.contains('\x1b') {
-        return Cow::Borrowed(line);
-    }
-    crate::capture::ANSI.replace_all(line, "")
-}
-
-fn short_slice(s: &str, len: usize) -> &str {
-    &s[..s.floor_char_boundary(s.len().min(len))]
-}
 
 /// Push an excerpt line while keeping `Expected`/`Received`/`-`/`+`/`Locator`/`Timeout`
 /// diff lines crisp even when unchanged multi-line diff context would fill `MAX_EXCERPT`.
@@ -691,7 +620,7 @@ fn normalize_text(text: &str) -> String {
 fn build_notes(
     other: &[Other; 2],
     has_test_stderr: bool,
-    status: &[Range; 2],
+    status: &[LineRange; 2],
     status_label: &str,
 ) -> (Vec<String>, bool, usize) {
     let covers_stderr = has_test_stderr || other[Stream::Stderr as usize].all_shown();
@@ -702,7 +631,7 @@ fn build_notes(
         }
         let idx = stream as usize;
         let name = stream.name();
-        if status[idx].count > 0 && other[idx].range.count > 0 {
+        if status[idx].count > 0 && other[idx].inner.range.count > 0 {
             let st = &status[idx];
             notes.push(format!(
                 "{name}: {} {status_label} [{name}:{}-{}]",
@@ -711,11 +640,11 @@ fn build_notes(
         }
         other[idx].push_notes(stream, &mut notes);
     }
-    let total_other = other[0].range.count + other[1].range.count;
+    let total_other = other[0].inner.range.count + other[1].inner.range.count;
     (notes, covers_stderr, total_other)
 }
 
-fn push_passed_ranges(passed: &[Range; 2], unit: &str, out: &mut Vec<PassedRange>) {
+fn push_passed_ranges(passed: &[LineRange; 2], unit: &str, out: &mut Vec<PassedRange>) {
     for stream in Stream::BOTH {
         let range = &passed[stream as usize];
         if range.count > 0 {
@@ -750,6 +679,32 @@ struct OpenFailure {
     saw_stack: bool,
 }
 
+impl OpenFailure {
+    fn new(index: usize, stream: Stream) -> Self {
+        Self {
+            index,
+            stream,
+            has_in_repo_loc: false,
+            saw_stack: false,
+        }
+    }
+
+    fn observe_stack_or_detail(&mut self, failure: &mut Failure, trimmed: &str) {
+        if trimmed.starts_with("at ") {
+            self.saw_stack = true;
+            if let Some((loc, in_repo)) = extract_location(trimmed) {
+                record_location(failure, &mut self.has_in_repo_loc, loc, in_repo);
+            }
+        } else if !self.saw_stack {
+            if failure.error.is_empty() {
+                failure.error = short(trimmed, 220);
+            } else {
+                push_excerpt_line(&mut failure.excerpt, trimmed);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct JestScan {
     failures: Vec<Failure>,
@@ -762,8 +717,8 @@ struct JestScan {
     saw_totals: bool,
     reported_failed: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
-    status: [Range; 2],
+    passed: [LineRange; 2],
+    status: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
 }
@@ -886,22 +841,8 @@ impl JestScan {
                     test_name.to_owned()
                 };
             let failure_idx = self.failures.len();
-            self.failures.push(Failure {
-                name: short(&display_name, 260),
-                location: None,
-                error: String::new(),
-                excerpt: Vec::new(),
-                root_cause: String::new(),
-                stderr: stream == Stream::Stderr,
-                first: n,
-                last: n,
-            });
-            self.open = Some(OpenFailure {
-                index: failure_idx,
-                stream,
-                has_in_repo_loc: false,
-                saw_stack: false,
-            });
+            self.failures.push(Failure::new(&display_name, stream, n));
+            self.open = Some(OpenFailure::new(failure_idx, stream));
             return;
         }
 
@@ -914,22 +855,8 @@ impl JestScan {
         if let Some(open) = self.open.as_mut() {
             let failure = &mut self.failures[open.index];
             failure.last = n;
-            if is_code_frame_line(line) {
-                return;
-            }
-            if trimmed.starts_with("at ") {
-                open.saw_stack = true;
-                if let Some((loc, in_repo)) = extract_location(trimmed) {
-                    record_location(failure, &mut open.has_in_repo_loc, loc, in_repo);
-                }
-                return;
-            }
-            if !open.saw_stack {
-                if failure.error.is_empty() {
-                    failure.error = short(trimmed, 220);
-                } else {
-                    push_excerpt_line(&mut failure.excerpt, trimmed);
-                }
+            if !is_code_frame_line(line) {
+                open.observe_stack_or_detail(failure, trimmed);
             }
             return;
         }
@@ -1013,8 +940,8 @@ struct VitestScan {
     saw_totals: bool,
     reported_failed: bool,
     has_test_stderr: bool,
-    passed: [Range; 2],
-    status: [Range; 2],
+    passed: [LineRange; 2],
+    status: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
 }
@@ -1115,47 +1042,22 @@ impl VitestScan {
                 return;
             }
             let name = strip_trailing_timing(rest.trim());
-            let header_loc = extract_location(name).map(|(loc, _)| loc);
+            let mut failure = Failure::new(name, stream, n);
+            failure.location = extract_location(name).map(|(loc, _)| loc);
             let failure_idx = self.failures.len();
-            self.failures.push(Failure {
-                name: short(name, 260),
-                location: header_loc,
-                error: String::new(),
-                excerpt: Vec::new(),
-                root_cause: String::new(),
-                stderr: stream == Stream::Stderr,
-                first: n,
-                last: n,
-            });
-            self.open = Some(OpenFailure {
-                index: failure_idx,
-                stream,
-                has_in_repo_loc: false,
-                saw_stack: false,
-            });
+            self.failures.push(failure);
+            self.open = Some(OpenFailure::new(failure_idx, stream));
             return;
         }
 
         // Unhandled error block inside `⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯`.
         if self.in_unhandled && self.open.is_none() && is_js_diagnostic(trimmed) {
             if self.failures.len() < FAILURE_LIMIT {
+                let mut failure = Failure::new("Unhandled Error", stream, n);
+                failure.error = short(trimmed, 220);
                 let failure_idx = self.failures.len();
-                self.failures.push(Failure {
-                    name: "Unhandled Error".into(),
-                    location: None,
-                    error: short(trimmed, 220),
-                    excerpt: Vec::new(),
-                    root_cause: String::new(),
-                    stderr: stream == Stream::Stderr,
-                    first: n,
-                    last: n,
-                });
-                self.open = Some(OpenFailure {
-                    index: failure_idx,
-                    stream,
-                    has_in_repo_loc: false,
-                    saw_stack: false,
-                });
+                self.failures.push(failure);
+                self.open = Some(OpenFailure::new(failure_idx, stream));
             }
             return;
         }
@@ -1232,16 +1134,7 @@ impl VitestScan {
             } else if self.fallback_failures.len() < FAILURE_LIMIT {
                 let name = strip_trailing_timing(rest.trim());
                 let fb_idx = self.fallback_failures.len();
-                self.fallback_failures.push(Failure {
-                    name: short(name, 260),
-                    location: None,
-                    error: String::new(),
-                    excerpt: Vec::new(),
-                    root_cause: String::new(),
-                    stderr: stream == Stream::Stderr,
-                    first: n,
-                    last: n,
-                });
+                self.fallback_failures.push(Failure::new(name, stream, n));
                 self.open_fallback = Some((fb_idx, stream));
             }
             return;
@@ -1330,8 +1223,8 @@ struct BunScan {
     saw_ran: bool,
     reported_fail: usize,
     has_test_stderr: bool,
-    passed: [Range; 2],
-    status: [Range; 2],
+    passed: [LineRange; 2],
+    status: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
 }
@@ -1453,22 +1346,8 @@ impl BunScan {
                 });
             } else {
                 let failure_idx = self.failures.len();
-                self.failures.push(Failure {
-                    name: short(&name, 260),
-                    location: None,
-                    error: String::new(),
-                    excerpt: Vec::new(),
-                    root_cause: String::new(),
-                    stderr: stream == Stream::Stderr,
-                    first: n,
-                    last: n,
-                });
-                self.open_after = Some(OpenFailure {
-                    index: failure_idx,
-                    stream,
-                    has_in_repo_loc: false,
-                    saw_stack: false,
-                });
+                self.failures.push(Failure::new(&name, stream, n));
+                self.open_after = Some(OpenFailure::new(failure_idx, stream));
             }
             return;
         }
@@ -1714,6 +1593,20 @@ struct NodeTapFailure {
 }
 
 impl NodeTapFailure {
+    fn new(failure: Failure, yaml_location: Option<String>) -> Self {
+        Self {
+            failure,
+            is_subtests_failed: false,
+            err_name: String::new(),
+            err_code: String::new(),
+            err_lines: Vec::new(),
+            actual: None,
+            expected: None,
+            yaml_location,
+            has_in_repo_stack: false,
+        }
+    }
+
     fn into_failure(mut self) -> Failure {
         let mut error = self
             .err_lines
@@ -1775,8 +1668,8 @@ struct NodeTestScan {
     saw_tests_total: bool,
     saw_pass_or_fail: bool,
     reported_fail: usize,
-    passed: [Range; 2],
-    status: [Range; 2],
+    passed: [LineRange; 2],
+    status: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
 }
@@ -1999,26 +1892,9 @@ impl NodeTestScan {
                     }
                 };
                 let fidx = self.failures.len();
-                self.failures.push(NodeTapFailure {
-                    failure: Failure {
-                        name: short(&name, 260),
-                        location: None,
-                        error: String::new(),
-                        excerpt: Vec::new(),
-                        root_cause: String::new(),
-                        stderr: stream == Stream::Stderr,
-                        first: subtest_start.unwrap_or(n),
-                        last: n,
-                    },
-                    is_subtests_failed: false,
-                    err_name: String::new(),
-                    err_code: String::new(),
-                    err_lines: Vec::new(),
-                    actual: None,
-                    expected: None,
-                    yaml_location: None,
-                    has_in_repo_stack: false,
-                });
+                let mut failure = Failure::new(&name, stream, n);
+                failure.first = subtest_start.unwrap_or(n);
+                self.failures.push(NodeTapFailure::new(failure, None));
                 self.awaiting_yaml = Some((YamlTarget::Failure(fidx), stream));
             }
             return;
@@ -2054,36 +1930,15 @@ impl NodeTestScan {
                         pos
                     } else if self.failures.len() < FAILURE_LIMIT {
                         let pos = self.failures.len();
-                        self.failures.push(NodeTapFailure {
-                            failure: Failure {
-                                name: short(name, 260),
-                                location: None,
-                                error: String::new(),
-                                excerpt: Vec::new(),
-                                root_cause: String::new(),
-                                stderr: stream == Stream::Stderr,
-                                first: n,
-                                last: n,
-                            },
-                            is_subtests_failed: false,
-                            err_name: String::new(),
-                            err_code: String::new(),
-                            err_lines: Vec::new(),
-                            actual: None,
-                            expected: None,
-                            yaml_location: pending_loc,
-                            has_in_repo_stack: false,
-                        });
+                        self.failures.push(NodeTapFailure::new(
+                            Failure::new(name, stream, n),
+                            pending_loc,
+                        ));
                         pos
                     } else {
                         return;
                     };
-                self.spec_open = Some(OpenFailure {
-                    index: fidx,
-                    stream,
-                    has_in_repo_loc: false,
-                    saw_stack: false,
-                });
+                self.spec_open = Some(OpenFailure::new(fidx, stream));
                 return;
             }
             if let Some(open) = self.spec_open.as_mut() {
@@ -2127,26 +1982,8 @@ impl NodeTestScan {
             if self.failures.len() < FAILURE_LIMIT {
                 let name = strip_trailing_timing(rest.trim());
                 if !self.failures.iter().any(|f| f.failure.name == name) {
-                    self.failures.push(NodeTapFailure {
-                        failure: Failure {
-                            name: short(name, 260),
-                            location: None,
-                            error: String::new(),
-                            excerpt: Vec::new(),
-                            root_cause: String::new(),
-                            stderr: stream == Stream::Stderr,
-                            first: n,
-                            last: n,
-                        },
-                        is_subtests_failed: false,
-                        err_name: String::new(),
-                        err_code: String::new(),
-                        err_lines: Vec::new(),
-                        actual: None,
-                        expected: None,
-                        yaml_location: None,
-                        has_in_repo_stack: false,
-                    });
+                    self.failures
+                        .push(NodeTapFailure::new(Failure::new(name, stream, n), None));
                 }
             }
             return;
@@ -2224,9 +2061,9 @@ struct PlaywrightScan {
     saw_totals: bool,
     reported_fail: usize,
     saw_global_error_note: bool,
-    passed: [Range; 2],
-    progress_lines: [Range; 2],
-    status: [Range; 2],
+    passed: [LineRange; 2],
+    progress_lines: [LineRange; 2],
+    status: [LineRange; 2],
     totals: Vec<String>,
     other: [Other; 2],
 }
@@ -2324,24 +2161,11 @@ impl PlaywrightScan {
                 return;
             }
             let header = strip_box_trailing(cap[2].trim());
-            let header_loc = extract_location(header).map(|(loc, _)| loc);
+            let mut failure = Failure::new(header, stream, n);
+            failure.location = extract_location(header).map(|(loc, _)| loc);
             let failure_idx = self.failures.len();
-            self.failures.push(Failure {
-                name: short(header, 260),
-                location: header_loc,
-                error: String::new(),
-                excerpt: Vec::new(),
-                root_cause: String::new(),
-                stderr: stream == Stream::Stderr,
-                first: n,
-                last: n,
-            });
-            self.open = Some(OpenFailure {
-                index: failure_idx,
-                stream,
-                has_in_repo_loc: false,
-                saw_stack: false,
-            });
+            self.failures.push(failure);
+            self.open = Some(OpenFailure::new(failure_idx, stream));
             return;
         }
 
@@ -2360,40 +2184,20 @@ impl PlaywrightScan {
                 self.in_call_log = true;
                 return;
             }
+            let is_boundary = is_code_frame_line(line)
+                || trimmed.starts_with("Error Context:")
+                || trimmed.starts_with("attachment #")
+                || trimmed.starts_with("──")
+                || trimmed.starts_with("⎯⎯");
             if self.in_call_log {
-                if trimmed.starts_with("at ")
-                    || is_code_frame_line(line)
-                    || trimmed.starts_with("Error Context:")
-                    || trimmed.starts_with("attachment #")
-                    || trimmed.starts_with("──")
-                    || trimmed.starts_with("⎯⎯")
-                {
+                if trimmed.starts_with("at ") || is_boundary {
                     self.in_call_log = false;
                 } else {
                     return;
                 }
             }
-            if is_code_frame_line(line)
-                || trimmed.starts_with("Error Context:")
-                || trimmed.starts_with("attachment #")
-                || trimmed.starts_with("──")
-                || trimmed.starts_with("⎯⎯")
-            {
-                return;
-            }
-            if trimmed.starts_with("at ") {
-                open.saw_stack = true;
-                if let Some((loc, in_repo)) = extract_location(trimmed) {
-                    record_location(failure, &mut open.has_in_repo_loc, loc, in_repo);
-                }
-                return;
-            }
-            if !open.saw_stack {
-                if failure.error.is_empty() {
-                    failure.error = short(trimmed, 220);
-                } else {
-                    push_excerpt_line(&mut failure.excerpt, trimmed);
-                }
+            if !is_boundary {
+                open.observe_stack_or_detail(failure, trimmed);
             }
             return;
         }
@@ -3037,10 +2841,14 @@ Time:        0.51 s
 
     #[test]
     fn vitest_v3_playwright_and_bun_preserve_locations_expected_received_diffs_and_ansi_parity() {
+        use std::borrow::Cow;
         // Zero-alloc ANSI fast path check.
-        assert!(matches!(strip_ansi("PASS src/a.test.ts"), Cow::Borrowed(_)));
         assert!(matches!(
-            strip_ansi("\x1b[32mPASS\x1b[0m src/a.test.ts"),
+            strip_ansi_cow("PASS src/a.test.ts"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            strip_ansi_cow("\x1b[32mPASS\x1b[0m src/a.test.ts"),
             Cow::Owned(ref s) if s == "PASS src/a.test.ts"
         ));
 

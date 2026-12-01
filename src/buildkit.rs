@@ -23,6 +23,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::view_util::{StreamRangeTag, strip_ansi_cow, truncate_utf8_cow};
+
 /// Maximum single line length accepted (matches `logview::MAX_LINE_BYTES`).
 const MAX_LINE_BYTES: usize = 256 * 1024;
 /// Maximum displayed bytes for a single step header or error line.
@@ -512,31 +514,6 @@ impl StreamKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LineRange {
-    stream: StreamKind,
-    first: usize,
-    last: usize,
-}
-
-impl LineRange {
-    fn single(stream: StreamKind, line: usize) -> Self {
-        Self {
-            stream,
-            first: line,
-            last: line,
-        }
-    }
-
-    fn fmt_bracketed(self) -> String {
-        if self.first == self.last {
-            format!("[{}:{}]", self.stream.name(), self.first)
-        } else {
-            format!("[{}:{}-{}]", self.stream.name(), self.first, self.last)
-        }
-    }
-}
-
 /// Multi-stream range accumulator that renders `[stderr:A-B]` or `[stdout:A-B, stderr:C-D]`.
 #[derive(Clone, Debug, Default)]
 struct MultiRange {
@@ -715,29 +692,21 @@ impl ParsedBuild<'_> {
 /// and collapse bare `\r` progress overwrites to their final non-empty frame without
 /// trimming leading spaces from the payload.
 fn clean_line(raw: &str) -> Cow<'_, str> {
-    if !raw.contains('\x1b') {
-        let trimmed = raw.trim_end_matches('\n');
+    fn final_cr_frame(s: &str) -> &str {
+        let trimmed = s.trim_end_matches('\n');
         let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
         if !trimmed.contains('\r') {
-            return Cow::Borrowed(trimmed);
+            return trimmed;
         }
-        let last = trimmed
+        trimmed
             .rsplit('\r')
             .find(|f| !f.trim().is_empty())
-            .unwrap_or_else(|| trimmed.rsplit('\r').next().unwrap_or(trimmed));
-        return Cow::Borrowed(last);
+            .unwrap_or_else(|| trimmed.rsplit('\r').next().unwrap_or(trimmed))
     }
-    let no_ansi = crate::capture::ANSI.replace_all(raw, "");
-    let trimmed = no_ansi.trim_end_matches('\n');
-    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-    if !trimmed.contains('\r') {
-        return Cow::Owned(trimmed.to_owned());
+    match strip_ansi_cow(raw) {
+        Cow::Borrowed(s) => Cow::Borrowed(final_cr_frame(s)),
+        Cow::Owned(s) => Cow::Owned(final_cr_frame(&s).to_owned()),
     }
-    let last = trimmed
-        .rsplit('\r')
-        .find(|f| !f.trim().is_empty())
-        .unwrap_or_else(|| trimmed.rsplit('\r').next().unwrap_or(trimmed));
-    Cow::Owned(last.to_owned())
 }
 
 fn split_stream_lines<'a>(
@@ -2200,7 +2169,7 @@ fn render_failed(
         }
         let line = format!(
             "ERROR: {} {}\n",
-            truncate_utf8(
+            truncate_utf8_cow(
                 fatal
                     .text
                     .strip_prefix("ERROR:")
@@ -2208,7 +2177,7 @@ fn render_failed(
                     .trim(),
                 MAX_ERROR_LINE_BYTES
             ),
-            LineRange::single(fatal.stream, fatal.line_no).fmt_bracketed()
+            StreamRangeTag::single(fatal.stream.name(), fatal.line_no)
         );
         if out.len() + line.len() <= budget {
             out.push_str(&line);
@@ -2283,7 +2252,7 @@ impl StepCounts {
         c
     }
 
-    fn format_clean(&self) -> String {
+    fn format_summary(&self, include_outcomes: bool) -> String {
         let noun = if self.total == 1 { "step" } else { "steps" };
         let mut parts = Vec::new();
         if self.cached > 0 {
@@ -2294,6 +2263,14 @@ impl StepCounts {
         }
         if self.internal > 0 {
             parts.push(format!("{} internal", self.internal));
+        }
+        if include_outcomes {
+            if self.failed > 0 {
+                parts.push(format!("{} failed", self.failed));
+            }
+            if self.canceled > 0 {
+                parts.push(format!("{} canceled", self.canceled));
+            }
         }
         if parts.is_empty() {
             format!("{} {noun}", self.total)
@@ -2302,29 +2279,12 @@ impl StepCounts {
         }
     }
 
+    fn format_clean(&self) -> String {
+        self.format_summary(false)
+    }
+
     fn format_failed(&self) -> String {
-        let noun = if self.total == 1 { "step" } else { "steps" };
-        let mut parts = Vec::new();
-        if self.cached > 0 {
-            parts.push(format!("{} cached", self.cached));
-        }
-        if self.ran > 0 {
-            parts.push(format!("{} ran", self.ran));
-        }
-        if self.internal > 0 {
-            parts.push(format!("{} internal", self.internal));
-        }
-        if self.failed > 0 {
-            parts.push(format!("{} failed", self.failed));
-        }
-        if self.canceled > 0 {
-            parts.push(format!("{} canceled", self.canceled));
-        }
-        if parts.is_empty() {
-            format!("{} {noun}", self.total)
-        } else {
-            format!("{} {noun} ({})", self.total, parts.join(", "))
-        }
+        self.format_summary(true)
     }
 }
 
@@ -2357,7 +2317,7 @@ fn format_clean_step_line(step: &Step<'_>) -> String {
     let mut line = format!(
         "  {} {}",
         step.display_id(),
-        truncate_utf8(&step.header, MAX_STEP_HEADER_BYTES)
+        truncate_utf8_cow(&step.header, MAX_STEP_HEADER_BYTES)
     );
     if let Some(d) = step.duration_secs() {
         let _ = write!(line, " · {}", format_duration_secs(d));
@@ -2412,8 +2372,8 @@ fn append_warnings(out: &mut String, warnings: &[BuildWarning], budget: usize) {
     for (idx, w) in warnings.iter().take(MAX_WARNINGS_SHOWN).enumerate() {
         let remaining = warnings.len() - idx - 1;
         let overflow_reserve = if remaining > 0 { 36 } else { 0 };
-        let text = truncate_utf8(&w.text, MAX_WARNING_LINE_BYTES);
-        let ptr = LineRange::single(w.stream, w.line_no).fmt_bracketed();
+        let text = truncate_utf8_cow(&w.text, MAX_WARNING_LINE_BYTES);
+        let ptr = StreamRangeTag::single(w.stream.name(), w.line_no);
         let line = format!("  {text} {ptr}\n");
         if out.len() + section.len() + line.len() + overflow_reserve <= budget {
             section.push_str(&line);
@@ -2521,12 +2481,12 @@ fn build_prior_steps_line(steps: &[Step<'_>], failed_orders: &HashSet<usize>) ->
 }
 
 fn format_dockerfile_snippet(snippet: &DockerfileSnippet) -> String {
-    let ptr = LineRange::single(snippet.stream, snippet.line_no).fmt_bracketed();
+    let ptr = StreamRangeTag::single(snippet.stream.name(), snippet.line_no);
     match &snippet.highlighted {
         Some(hl) => format!(
             "  {}: >>> {} {ptr}\n",
             snippet.location,
-            truncate_utf8(hl, MAX_STEP_HEADER_BYTES)
+            truncate_utf8_cow(hl, MAX_STEP_HEADER_BYTES)
         ),
         None => format!("  {} {ptr}\n", snippet.location),
     }
@@ -2572,7 +2532,7 @@ fn format_failing_step(step: &Step<'_>, budget: usize) -> String {
         .min(MAX_STEP_HEADER_BYTES);
     let head = format!(
         "{head_prefix}{}{ptr}\n",
-        truncate_utf8(&step.header, head_max)
+        truncate_utf8_cow(&step.header, head_max)
     );
     if head.len() > budget {
         return String::new();
@@ -2594,15 +2554,15 @@ fn format_failing_step(step: &Step<'_>, budget: usize) -> String {
         line_no,
     } = &step.status
     {
-        let err_ptr = LineRange::single(*stream, *line_no).fmt_bracketed();
+        let err_ptr = StreamRangeTag::single(stream.name(), *line_no);
         let err_prefix = "  ERROR: ";
         let err_avail = budget
-            .saturating_sub(out.len() + err_prefix.len() + err_ptr.len() + 2)
+            .saturating_sub(out.len() + err_prefix.len() + err_ptr.display_len() + 2)
             .min(MAX_ERROR_LINE_BYTES);
         if err_avail >= 16 {
             let err_line = format!(
                 "{err_prefix}{} {err_ptr}\n",
-                truncate_utf8(message, err_avail)
+                truncate_utf8_cow(message, err_avail)
             );
             if out.len() + err_line.len() <= budget {
                 out.push_str(&err_line);
@@ -2751,12 +2711,12 @@ fn select_failing_output(lines: &[StepOutputLine<'_>], budget: usize) -> String 
         .or_else(|| tail_indices.first().copied())
         .unwrap_or(n - 1);
     let item = &lines[best_idx];
-    let ptr = LineRange::single(item.stream, item.line_no).fmt_bracketed();
-    let avail = budget.saturating_sub(ptr.len() + 5);
+    let ptr = StreamRangeTag::single(item.stream.name(), item.line_no);
+    let avail = budget.saturating_sub(ptr.display_len() + 5);
     if avail < 8 {
         return String::new();
     }
-    format!("  {} {ptr}\n", truncate_utf8(item.text.trim(), avail))
+    format!("  {} {ptr}\n", truncate_utf8_cow(item.text.trim(), avail))
 }
 
 fn is_build_progress_noise(trimmed: &str) -> bool {
@@ -2871,8 +2831,8 @@ fn render_selected_lines(
             let any_omitted = mask.iter().any(|&k| !k);
             if i - start == 1 {
                 let item = &lines[start];
-                let ptr = LineRange::single(item.stream, item.line_no).fmt_bracketed();
-                let body = truncate_utf8(&item.text, MAX_ERROR_LINE_BYTES);
+                let ptr = StreamRangeTag::single(item.stream.name(), item.line_no);
+                let body = truncate_utf8_cow(&item.text, MAX_ERROR_LINE_BYTES);
                 let line = format!("  {body} {ptr}\n");
                 if out.len() + line.len() > budget {
                     return None;
@@ -2887,7 +2847,7 @@ fn render_selected_lines(
                     out.push_str(&hdr);
                 }
                 for item in &lines[start..i] {
-                    let body = truncate_utf8(&item.text, MAX_ERROR_LINE_BYTES);
+                    let body = truncate_utf8_cow(&item.text, MAX_ERROR_LINE_BYTES);
                     let line = if any_omitted {
                         format!("    {body}\n")
                     } else {
@@ -2954,22 +2914,6 @@ fn format_duration_secs(secs: f64) -> String {
     } else {
         format!("{secs:.1}s")
     }
-}
-
-fn truncate_utf8(text: &str, limit: usize) -> Cow<'_, str> {
-    if text.len() <= limit {
-        return Cow::Borrowed(text);
-    }
-    let ellipsis = "…";
-    if limit <= ellipsis.len() {
-        let cut = text.floor_char_boundary(limit);
-        return Cow::Borrowed(&text[..cut]);
-    }
-    let cut = text.floor_char_boundary(limit - ellipsis.len());
-    let mut out = String::with_capacity(cut + ellipsis.len());
-    out.push_str(&text[..cut]);
-    out.push_str(ellipsis);
-    Cow::Owned(out)
 }
 
 #[cfg(test)]

@@ -58,4 +58,6 @@ rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 
 [profile.release]
+opt-level = "s"
+lto = "thin"
 strip = "symbols"

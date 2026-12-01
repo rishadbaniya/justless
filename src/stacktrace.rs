@@ -15,6 +15,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::view_util::strip_ansi_cow;
+
 /// Minimum contiguous non-kept external frames needed before collapsing.
 pub const MIN_COLLAPSE_FRAMES: usize = 3;
 
@@ -573,11 +575,7 @@ impl StreamCollapser {
         out: &mut Vec<OutputLine>,
     ) {
         let stripped_nl = raw.strip_suffix('\n').unwrap_or(raw);
-        let plain_cow = if stripped_nl.contains('\x1b') {
-            crate::capture::ANSI.replace_all(stripped_nl, "")
-        } else {
-            Cow::Borrowed(stripped_nl)
-        };
+        let plain_cow = strip_ansi_cow(stripped_nl);
         let plain = plain_cow.trim_end_matches('\r');
 
         // Resolve any pending multi-line frame candidate before handling this line.
@@ -798,51 +796,22 @@ impl StreamCollapser {
             return;
         }
 
-        // 2. Java / Kotlin / Scala frame (`\tat pkg.Class.method(File.java:N)`)
-        if let Some((symbol, source)) = parse_java_frame(plain) {
+        // 2-4. Single-line frames: Java/Kotlin/Scala, Node/V8/Deno/Bun, Dart/Flutter.
+        let single = parse_java_frame(plain)
+            .map(|(sym, src)| (Runtime::Java, self.classifier.classify_java(sym, src)))
+            .or_else(|| {
+                parse_node_frame(plain)
+                    .map(|loc| (Runtime::Node, self.classifier.classify_node(loc)))
+            })
+            .or_else(|| {
+                parse_dart_frame(plain)
+                    .map(|loc| (Runtime::Dart, self.classifier.classify_dart(loc)))
+            });
+        if let Some((runtime, (is_workspace, pkg))) = single {
             self.saw_rust_header = false;
             self.last_rust_index = None;
-            let (is_workspace, pkg) = self.classifier.classify_java(symbol, source);
             self.push_frame(
-                Runtime::Java,
-                Frame {
-                    lines: vec![(line_no, raw.to_owned(), marked)],
-                    is_workspace,
-                    has_redacted: plain.contains("[redacted:"),
-                    pkg,
-                    indent: leading_ws(plain).to_owned(),
-                },
-                out,
-            );
-            return;
-        }
-
-        // 3. Node / V8 / Deno / Bun frame (`    at fn (path:line:col)` or `    at path:line:col`)
-        if let Some(loc) = parse_node_frame(plain) {
-            self.saw_rust_header = false;
-            self.last_rust_index = None;
-            let (is_workspace, pkg) = self.classifier.classify_node(loc);
-            self.push_frame(
-                Runtime::Node,
-                Frame {
-                    lines: vec![(line_no, raw.to_owned(), marked)],
-                    is_workspace,
-                    has_redacted: plain.contains("[redacted:"),
-                    pkg,
-                    indent: leading_ws(plain).to_owned(),
-                },
-                out,
-            );
-            return;
-        }
-
-        // 4. Dart / Flutter frame (`#0      AuthService.login (package:app/auth.dart:42:5)`)
-        if let Some(loc) = parse_dart_frame(plain) {
-            self.saw_rust_header = false;
-            self.last_rust_index = None;
-            let (is_workspace, pkg) = self.classifier.classify_dart(loc);
-            self.push_frame(
-                Runtime::Dart,
+                runtime,
                 Frame {
                     lines: vec![(line_no, raw.to_owned(), marked)],
                     is_workspace,
