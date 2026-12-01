@@ -472,7 +472,8 @@ pub(crate) fn transcripts(dir: &Path, since: SystemTime, depth: usize, out: &mut
         if meta.is_dir() && depth > 0 && path.file_name().is_some_and(|n| n != "memory") {
             transcripts(&path, since, depth - 1, out);
         } else if meta.is_file()
-            && meta.len() <= MAX_TRANSCRIPT_BYTES
+            // Every reader streams these line by line with a per-line cap, so a long
+            // session is never skipped for its size.
             && path.extension().is_some_and(|e| e == "jsonl")
             && meta.modified().is_ok_and(|m| m >= since)
         {
@@ -481,7 +482,8 @@ pub(crate) fn transcripts(dir: &Path, since: SystemTime, depth: usize, out: &mut
     }
 }
 
-/// Upper bound on any single transcript file or line read by `discover` probes.
+/// Upper bound on a JSON file read whole, and on any single JSONL line. Streamed
+/// JSONL transcripts have no file-size limit, so the longest sessions still count.
 pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 const READER_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_LINE_BUF: usize = 256 * 1024;
@@ -1731,14 +1733,7 @@ fn scan_cursor_in(
             }
             let transcripts_dir = proj_dir.join("agent-transcripts");
             if is_regular_dir(&transcripts_dir) {
-                collect_files_with_ext(
-                    &transcripts_dir,
-                    since,
-                    3,
-                    "jsonl",
-                    MAX_TRANSCRIPT_BYTES,
-                    &mut files,
-                );
+                collect_files_with_ext(&transcripts_dir, since, 3, "jsonl", u64::MAX, &mut files);
             }
         }
     } else if is_regular_dir(&base.join("agent-transcripts")) {
@@ -1750,7 +1745,7 @@ fn scan_cursor_in(
             since,
             3,
             "jsonl",
-            MAX_TRANSCRIPT_BYTES,
+            u64::MAX,
             &mut files,
         );
     }
@@ -1764,7 +1759,7 @@ fn scan_cursor_in(
             .into_owned();
         let mut pending: HashMap<String, (String, Option<u64>, bool)> = HashMap::new();
         let mut anonymous: VecDeque<(String, Option<u64>, bool)> = VecDeque::new();
-        for_each_jsonl_line(&file, Some(MAX_TRANSCRIPT_BYTES), |_, line| {
+        for_each_jsonl_line(&file, None, |_, line| {
             let has_pending = !pending.is_empty() || !anonymous.is_empty();
             if !cursor_line_wanted(line, has_pending) {
                 return true;
@@ -2378,7 +2373,7 @@ fn scan_claude_file(
         .filter(|modes| modes.len() == 1)
         .and_then(|modes| modes.first().cloned());
     let mut calls: HashMap<String, Call> = HashMap::new();
-    for_each_jsonl_line(file, Some(MAX_TRANSCRIPT_BYTES), |_, line| {
+    for_each_jsonl_line(file, None, |_, line| {
         if use_prefilter && !claude_line_wanted(line, &calls) {
             return true;
         }
@@ -4416,5 +4411,33 @@ mod label_secret_tests {
         };
         assert_eq!(scan(&real), 1);
         assert_eq!(scan(&linked), 0);
+    }
+}
+
+#[cfg(test)]
+mod long_session_tests {
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn sessions_over_the_line_cap_are_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("long.jsonl");
+        // A sparse file larger than the cap: one oversized line of NUL bytes, then a
+        // real entry, which must still be seen.
+        let mut handle = std::fs::File::create(&file).unwrap();
+        handle.set_len(super::MAX_TRANSCRIPT_BYTES + 1).unwrap();
+        handle.seek(SeekFrom::End(0)).unwrap();
+        handle.write_all(b"\n{\"type\":\"user\"}\n").unwrap();
+        drop(handle);
+
+        let mut found = Vec::new();
+        super::transcripts(dir.path(), std::time::UNIX_EPOCH, 0, &mut found);
+        assert_eq!(found, vec![file.clone()]);
+        let mut lines = Vec::new();
+        super::for_each_jsonl_line(&file, None, |_, line| {
+            lines.push(line.to_owned());
+            true
+        });
+        assert_eq!(lines, vec!["{\"type\":\"user\"}".to_owned()]);
     }
 }
