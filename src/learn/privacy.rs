@@ -138,10 +138,105 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 }
 
 fn is_shell_op(word: &str) -> bool {
-    matches!(word, "&&" | "||" | ";" | "|")
+    matches!(word, "&&" | "||" | ";" | "|" | "&")
 }
 
-/// Split `raw` on unquoted shell control operators (`&&`, `||`, `|&`, `;`, `|`, `\n`)
+/// Shell words that may precede a command name in the same piece.
+const COMPOUND_KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "do", "while", "until", "coproc", "!", "{", "(",
+];
+
+/// Whether `word` is a redirection (`<f`, `2>/dev/null`, `&>log`, `{fd}>&2`), and whether its
+/// target is the next word (`<` alone, `2>`).
+fn redirection(word: &str) -> Option<bool> {
+    let rest = match word.strip_prefix('{') {
+        Some(after) => after.split_once('}').map_or(word, |(_, r)| r),
+        None => word.trim_start_matches(|c: char| c.is_ascii_digit()),
+    };
+    const OPS: &[&str] = &[
+        "&>>", "<<<", "<<-", "&>", "<<", ">>", "<>", ">&", "<&", ">|", "<", ">",
+    ];
+    let op = OPS.iter().find(|op| rest.starts_with(**op))?;
+    Some(rest.len() == op.len())
+}
+
+/// Bodies of top-level `$(...)`, `<(...)`, `>(...)` and backtick substitutions outside single
+/// quotes. An unterminated one runs to the end, so its text is still screened.
+fn substitutions(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut found = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_single && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'$' | b'<' | b'>') && bytes.get(i + 1) == Some(&b'(') {
+            let body = i + 2;
+            let mut depth = 1usize;
+            let mut j = body;
+            let mut quote = 0u8;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if c == b'\\' && quote != b'\'' {
+                    j += 2;
+                    continue;
+                }
+                if quote != 0 {
+                    if c == quote {
+                        quote = 0;
+                    }
+                } else if matches!(c, b'\'' | b'"') {
+                    quote = c;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let end = j.min(bytes.len());
+            found.push(&raw[body..end]);
+            i = end + 1;
+            continue;
+        }
+        if b == b'`' {
+            let body = i + 1;
+            let mut j = body;
+            while j < bytes.len() && bytes[j] != b'`' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            let end = j.min(bytes.len());
+            found.push(&raw[body..end]);
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Split `raw` on unquoted shell control operators (`&&`, `||`, `|&`, `;`, `|`, `&`, `\n`)
 /// before shell word-splitting each piece so unspaced chains like `true&&terraform login`
 /// and `sh -c 'true&&kubectl get secrets'` still produce separate command words.
 fn split_shell_words(raw: &str) -> Vec<String> {
@@ -193,6 +288,12 @@ fn split_shell_words(raw: &str) -> Vec<String> {
                 Some((";", 1))
             } else if b == b'|' {
                 Some(("|", 1))
+            } else if b == b'&'
+                && !matches!(bytes.get(i + 1), Some(b'>'))
+                && !(i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+            {
+                // A bare `&` backgrounds a command; `>&`, `<&` and `&>` are redirections.
+                Some(("&", 1))
             } else {
                 None
             };
@@ -210,7 +311,17 @@ fn split_shell_words(raw: &str) -> Vec<String> {
     words
 }
 
+/// How deep nested scripts and substitutions are screened before failing closed.
+const MAX_SCREEN_DEPTH: usize = 8;
+
 fn screen(raw: &str, env: &[String], root: Option<&Path>) -> bool {
+    screen_at(raw, env, root, 0)
+}
+
+fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bool {
+    if depth > MAX_SCREEN_DEPTH {
+        return true;
+    }
     if TOKENS.is_match(raw) || raw.contains("://") || address(raw) {
         return true;
     }
@@ -220,7 +331,18 @@ fn screen(raw: &str, env: &[String], root: Option<&Path>) -> bool {
         return true;
     }
     let words = split_shell_words(raw);
-    if env.iter().chain(&words).any(|word| secret_assignment(word)) {
+    if env
+        .iter()
+        .chain(&words)
+        .any(|word| secret_assignment(word) || json_secret_pair(word))
+    {
+        return true;
+    }
+    // Command substitutions run commands of their own, as in `echo $(kubectl get secrets)`.
+    if substitutions(raw)
+        .into_iter()
+        .any(|body| screen_at(body, &[], root, depth + 1))
+    {
         return true;
     }
     // A script passed as one word, as in `sh -c '...'`, is screened like a command.
@@ -228,10 +350,9 @@ fn screen(raw: &str, env: &[String], root: Option<&Path>) -> bool {
     if words.iter().any(|word| {
         word.len() < raw.len()
             && (word.contains(char::is_whitespace)
-                || word.contains("&&")
-                || word.contains("||")
-                || word.contains([';', '|']))
-            && screen(word, &[], root)
+                || word.contains([';', '|', '&', '`'])
+                || word.contains("$("))
+            && screen_at(word, &[], root, depth + 1)
     }) {
         return true;
     }
@@ -355,6 +476,46 @@ fn is_secret_kv(segment: &str) -> bool {
     })
 }
 
+/// A JSON (or single-quoted) `"<secret-key>": <value>` pair, as in helm's
+/// `--set-json 'db={"password":"x"}'`, whose value is a non-empty string or a number.
+fn json_secret_pair(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if !matches!(q, b'"' | b'\'') {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 1;
+        let mut j = key_start;
+        while j < bytes.len() && bytes[j] != q {
+            j += if bytes[j] == b'\\' { 2 } else { 1 };
+        }
+        if j >= bytes.len() {
+            return false;
+        }
+        let key = &word[key_start..j];
+        let mut k = j + 1;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if bytes.get(k) == Some(&b':') && keyword(key) {
+            let value = word[k + 1..].trim_start();
+            let secret = match value.as_bytes().first() {
+                Some(&vq @ (b'"' | b'\'')) => value.as_bytes().get(1).is_some_and(|&c| c != vq),
+                Some(c) => c.is_ascii_digit() || *c == b'-',
+                None => false,
+            };
+            if secret {
+                return true;
+            }
+        }
+        i = j + 1;
+    }
+    false
+}
+
 /// `NAME=value`, including dotted configuration keys such as git's `-c a.b=value`,
 /// comma-separated lists such as helm's `--set a=1,db.password=hunter2`, and
 /// whitespace around `=`.
@@ -424,6 +585,11 @@ fn first_subcommand<'a>(prog: &str, args: &'a [String]) -> Option<(&'a str, usiz
                     | "--vmodule"
                     | "--log-dir"
                     | "--log-file"
+                    | "--log-file-max-size"
+                    | "--log-backtrace-at"
+                    | "--log-flush-frequency"
+                    | "--stderrthreshold"
+                    | "--kuberc"
             ),
             "helm" => matches!(
                 flag,
@@ -503,6 +669,10 @@ fn first_subcommand<'a>(prog: &str, args: &'a [String]) -> Option<(&'a str, usiz
         if s == "--" {
             return args.get(i + 1).map(|w| (w.as_str(), i + 1));
         }
+        if let Some(separate_target) = redirection(s) {
+            i += if separate_target { 2 } else { 1 };
+            continue;
+        }
         if s.starts_with('-') {
             i += 1;
             if !s.contains('=') && takes_value(s) {
@@ -525,7 +695,38 @@ fn is_kubectl_secret_arg(arg: &str) -> bool {
     })
 }
 
-fn skip_wrapper_flags(wrapper: &str, words: &[String], mut index: usize) -> usize {
+/// Index of the wrapped command after a wrapper's own options, and the operand of
+/// `env -S`/`--split-string`, which is itself a command string.
+fn skip_wrapper_flags(
+    wrapper: &str,
+    words: &[String],
+    mut index: usize,
+) -> (usize, Option<String>) {
+    let short_values: &[u8] = match wrapper {
+        "env" => b"uCS",
+        "sudo" | "doas" => b"ughprtCDRTU",
+        "exec" => b"a",
+        "time" => b"fo",
+        _ => b"",
+    };
+    let long_values: &[&str] = match wrapper {
+        "env" => &["--unset", "--chdir", "--split-string"],
+        "sudo" | "doas" => &[
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--role",
+            "--type",
+            "--chdir",
+            "--chroot",
+            "--close-from",
+            "--command-timeout",
+            "--other-user",
+        ],
+        "time" => &["--format", "--output"],
+        _ => &[],
+    };
     while let Some(arg) = words.get(index).map(String::as_str) {
         if is_shell_op(arg) {
             break;
@@ -542,24 +743,60 @@ fn skip_wrapper_flags(wrapper: &str, words: &[String], mut index: usize) -> usiz
             break;
         }
         index += 1;
-        let takes_val = match wrapper {
-            "env" => matches!(
-                arg,
-                "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-            ),
-            "sudo" | "doas" => matches!(arg, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t"),
-            "exec" => arg == "-a",
-            _ => false,
-        };
-        if takes_val && words.get(index).is_some_and(|next| !is_shell_op(next)) {
-            index += 1;
+        let next_value = words.get(index).filter(|next| !is_shell_op(next)).cloned();
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (long, None),
+            };
+            let flag = format!("--{name}");
+            if !long_values.contains(&flag.as_str()) {
+                continue;
+            }
+            let value = match attached {
+                Some(value) => Some(value),
+                None => {
+                    if next_value.is_some() {
+                        index += 1;
+                    }
+                    next_value
+                }
+            };
+            if flag == "--split-string" {
+                return (index, Some(value.unwrap_or_default()));
+            }
+            continue;
+        }
+        // A short cluster such as `-Eu root` or `-Sterraform`: the first value-taking letter
+        // takes the rest of the cluster, or the next word.
+        let cluster = &arg.as_bytes()[1..];
+        if let Some(pos) = cluster.iter().position(|b| short_values.contains(b)) {
+            let attached = &arg[pos + 2..];
+            let value = if attached.is_empty() {
+                if next_value.is_some() {
+                    index += 1;
+                }
+                next_value
+            } else {
+                Some(attached.to_owned())
+            };
+            if wrapper == "env" && cluster[pos] == b'S' {
+                return (index, Some(value.unwrap_or_default()));
+            }
         }
     }
-    index
+    (index, None)
 }
 
 /// A network or credential program at the start of any piece of the command.
 fn network(words: &[String]) -> bool {
+    network_at(words, 0)
+}
+
+fn network_at(words: &[String], depth: usize) -> bool {
+    if depth > MAX_SCREEN_DEPTH {
+        return true;
+    }
     let mut start = true;
     let mut index = 0;
     while index < words.len() {
@@ -567,6 +804,14 @@ fn network(words: &[String]) -> bool {
         if is_shell_op(word) {
             start = true;
         } else if start {
+            if COMPOUND_KEYWORDS.contains(&word) {
+                index += 1;
+                continue;
+            }
+            if let Some(separate_target) = redirection(word) {
+                index += if separate_target { 2 } else { 1 };
+                continue;
+            }
             let trimmed = word.trim_start_matches(['(', '{']);
             if trimmed.is_empty() || trimmed == "!" {
                 index += 1;
@@ -578,7 +823,23 @@ fn network(words: &[String]) -> bool {
                 .unwrap_or(trimmed)
                 .trim_end_matches([')', '}']);
             if WRAPPERS.contains(&name) {
-                index = skip_wrapper_flags(name, words, index + 1);
+                let (next, split) = skip_wrapper_flags(name, words, index + 1);
+                if let Some(script) = split {
+                    // `env -S 'cmd args' more`: the operand and the rest form the command.
+                    let mut end = next;
+                    while end < words.len() && !is_shell_op(words[end].as_str()) {
+                        end += 1;
+                    }
+                    let mut command = split_shell_words(&script);
+                    command.extend(words[next..end].iter().cloned());
+                    if network_at(&command, depth + 1) {
+                        return true;
+                    }
+                    start = false;
+                    index = end;
+                    continue;
+                }
+                index = next;
                 continue;
             }
             if secret_assignment(trimmed) || trimmed.contains('=') {
@@ -735,6 +996,92 @@ mod tests {
         assert!(!carries_credential("cd /srv/other && ls *.log", &[]));
         assert!(carries_credential("ssh host ls *.log", &[]));
         assert!(carries_credential("TOKEN=x ls *.log", &[]));
+    }
+
+    fn assert_screening(unsafe_raw: &[&str], safe_raw: &[&str]) {
+        let root = Path::new("/work/repo");
+        for raw in unsafe_raw {
+            assert!(unsafe_command(raw, &[], root), "should drop: {raw}");
+        }
+        for raw in safe_raw {
+            assert!(!unsafe_command(raw, &[], root), "should keep: {raw}");
+        }
+    }
+
+    #[test]
+    fn compound_keywords_and_leading_redirections_do_not_hide_the_command() {
+        assert_screening(
+            &[
+                "if true; then kubectl get secrets; fi",
+                "if true; then terraform login; fi",
+                "</dev/null terraform login",
+                "< /dev/null terraform login",
+                "while true; do 2>/dev/null terraform login; done",
+                "terraform 2>/dev/null login",
+            ],
+            &[
+                "if true; then make test; fi",
+                "</dev/null make test",
+                "kubectl get pods",
+            ],
+        );
+    }
+
+    #[test]
+    fn wrapper_long_flags_and_env_split_string_are_screened() {
+        assert_screening(
+            &[
+                "sudo --user root terraform login",
+                "sudo -Eu root terraform login",
+                "doas -u root terraform login",
+                "env -S terraform login",
+                "env -S 'terraform login'",
+                "env --split-string='kubectl get secrets'",
+            ],
+            &["sudo --user root make test", "env -S 'make test'"],
+        );
+    }
+
+    #[test]
+    fn background_operator_and_substitutions_are_screened() {
+        let assign = concat!("echo $(API_", "TOKEN=x)");
+        assert_screening(
+            &[
+                "true&terraform login",
+                "echo $(kubectl get secrets)",
+                "echo `kubectl get secrets`",
+                "echo \"it's $(terraform login)\"",
+                "diff <(kubectl get secrets) x",
+                assign,
+            ],
+            &[
+                "make test 2>&1",
+                "cargo test &> log",
+                "make test &",
+                "echo $(date)",
+            ],
+        );
+    }
+
+    #[test]
+    fn json_secret_values_and_kubectl_valued_globals_are_screened() {
+        let set_json = concat!(
+            "helm upgrade app ./chart --set-json 'db={\"pass",
+            "word\":\"x\"}'"
+        );
+        assert_screening(
+            &[
+                set_json,
+                "kubectl --stderrthreshold 0 config view --raw",
+                "kubectl --kuberc k --log-backtrace-at x config view --raw",
+            ],
+            &[
+                "helm upgrade app ./chart --set-json '{\"replicas\":3}'",
+                "helm upgrade app ./chart --set replicas=3",
+                "kubectl --stderrthreshold 0 get pods",
+                "kubectl get pods",
+            ],
+        );
     }
 
     #[test]

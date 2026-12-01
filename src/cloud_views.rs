@@ -1480,7 +1480,82 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
 
 #[inline]
 fn is_yaml_doc_sep(line: &str, trimmed: &str) -> bool {
-    indent_of(line) == 0 && (trimmed == "---" || trimmed.starts_with("--- "))
+    yaml_doc_marker_rest(line, trimmed, "---").is_some()
+}
+
+/// Text after a col-0 YAML document marker (`---` or `...`) followed by EOL, space or tab;
+/// `None` when `line` is not that marker.
+#[inline]
+fn yaml_doc_marker_rest<'a>(line: &str, trimmed: &'a str, marker: &str) -> Option<&'a str> {
+    if indent_of(line) != 0 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(marker)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.starts_with([' ', '\t']).then(|| rest.trim_start())
+}
+
+/// How a `kind:` value reads for Secret screening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindValue {
+    /// `Secret`/`SecretList`, or a form that cannot be checked on this line (escapes, aliases,
+    /// block or unterminated scalars, flow collections): treated as a Secret (fail closed).
+    Secret,
+    /// A `*List` kind that may wrap Secrets.
+    List,
+    Other,
+    /// No value on this line (`kind:` or `kind: !!str`): the value continues on the next line.
+    Empty,
+}
+
+/// Classify the raw text after `kind:` without decoding it, failing closed on anything
+/// that could spell `Secret` through YAML escapes, aliases or multi-line scalars.
+fn classify_kind_value(raw: &str) -> KindValue {
+    let s = strip_yaml_properties(raw.trim());
+    if s.is_empty() || s.starts_with('#') || s.starts_with(['!', '&']) {
+        return KindValue::Empty;
+    }
+    let value = match s.as_bytes()[0] {
+        b'*' | b'|' | b'>' | b'{' | b'[' => return KindValue::Secret,
+        b'"' => {
+            let inner = &s[1..];
+            if inner.contains('\\') {
+                return KindValue::Secret;
+            }
+            match inner.find('"') {
+                Some(end) => &inner[..end],
+                None => return KindValue::Secret,
+            }
+        }
+        b'\'' => {
+            let inner = &s[1..];
+            match inner.find('\'') {
+                Some(end) => &inner[..end],
+                None => return KindValue::Secret,
+            }
+        }
+        _ => strip_yaml_inline_comment(s).trim(),
+    };
+    if value.eq_ignore_ascii_case("Secret") || value.eq_ignore_ascii_case("SecretList") {
+        KindValue::Secret
+    } else if value.len() >= 4
+        && value
+            .get(value.len() - 4..)
+            .is_some_and(|t| t.eq_ignore_ascii_case("List"))
+    {
+        KindValue::List
+    } else {
+        KindValue::Other
+    }
+}
+
+/// Whether a raw mapping key may be `kind` (case-insensitive, or a double-quoted key with
+/// escapes that could decode to it).
+fn yaml_key_may_be_kind(raw_key: &str) -> bool {
+    let k = raw_key.trim();
+    unquote_yaml(k).eq_ignore_ascii_case("kind") || (k.starts_with('"') && k.contains('\\'))
 }
 
 #[inline]
@@ -1530,14 +1605,30 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
         }
         let at_key_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'[');
         if at_key_boundary {
-            let key_end =
-                if bytes[i..].starts_with(b"\"kind\"") || bytes[i..].starts_with(b"'kind'") {
-                    Some(i + 6)
-                } else if bytes[i..].starts_with(b"kind") {
-                    Some(i + 4)
-                } else {
-                    None
-                };
+            let ci = |at: usize, pat: &[u8]| {
+                bytes
+                    .get(at..at + pat.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(pat))
+            };
+            let key_end = if ci(i, b"\"kind\"") || ci(i, b"'kind'") {
+                Some(i + 6)
+            } else if ci(i, b"kind") {
+                Some(i + 4)
+            } else if b == b'"' {
+                // A double-quoted key with escapes may decode to `kind`.
+                let mut j = i + 1;
+                let mut escaped = false;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        escaped = true;
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                (escaped && j < bytes.len()).then_some(j + 1)
+            } else {
+                None
+            };
             if let Some(mut j) = key_end {
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
@@ -1545,7 +1636,10 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
                 if bytes.get(j) == Some(&b':') {
                     let rest = &line[j + 1..];
                     let val_raw = rest.split_once([',', '}', ']']).map_or(rest, |(v, _)| v);
-                    if matches!(unquote_yaml(val_raw), "Secret" | "SecretList") {
+                    if matches!(
+                        classify_kind_value(val_raw),
+                        KindValue::Secret | KindValue::Empty
+                    ) {
                         return true;
                     }
                 }
@@ -1559,19 +1653,29 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
     false
 }
 
-/// First-pass check over a `---`-delimited YAML document chunk (1-based inclusive line range):
-/// returns `true` for `Secret`, `SecretList`, or a `List` containing any `Secret`/`SecretList`,
-/// regardless of YAML key order (e.g. `data:`/`stringData:` before `kind: Secret`).
-fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> bool {
+/// First-pass check over a `---`/`...`-delimited YAML document chunk (1-based inclusive line
+/// range): `Some(true)` for `Secret`, `SecretList`, or a `*List` (or kind-less doc) containing a
+/// `Secret`, regardless of YAML key order (e.g. `data:`/`stringData:` before `kind: Secret`).
+/// `None` when the chunk cannot be screened line by line (flow-style or complex-key documents),
+/// so the caller fails closed.
+fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<bool> {
     let mut yaml_state = YamlState::default();
     let mut block_scalar_indent: Option<usize> = None;
     let mut is_list = false;
+    let mut kind_found = false;
+    let mut has_data = false;
     let mut has_nested_secret = false;
+    let mut seen_content = false;
+    // Column of a `kind:` key whose value continues on the next line, and whether it is top-level.
+    let mut pending_kind: Option<(usize, bool)> = None;
 
     for line_no in start..=end {
         let raw = lines[line_no - 1].as_ref();
         let trimmed = raw.trim();
-        if trimmed.is_empty() || is_yaml_doc_sep(raw, trimmed) {
+        if trimmed.is_empty()
+            || is_yaml_doc_sep(raw, trimmed)
+            || yaml_doc_marker_rest(raw, trimmed, "...").is_some()
+        {
             continue;
         }
         let ind = indent_of(raw);
@@ -1591,20 +1695,54 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> bool {
         if trimmed.starts_with('#') {
             continue;
         }
+        if !seen_content {
+            seen_content = true;
+            if strip_yaml_properties(trimmed).starts_with(['{', '[']) {
+                return None;
+            }
+        }
+
+        if let Some((key_col, top)) = pending_kind.take()
+            && ind > key_col
+        {
+            let mapping_like = trimmed == "-"
+                || trimmed.starts_with("- ")
+                || trimmed.ends_with(':')
+                || trimmed.contains(": ");
+            let class = if trimmed.starts_with(['"', '\'']) || !mapping_like {
+                classify_kind_value(trimmed)
+            } else {
+                KindValue::Other
+            };
+            match (class, top) {
+                (KindValue::Secret | KindValue::Empty, true) => return Some(true),
+                (KindValue::Secret | KindValue::Empty, false) => has_nested_secret = true,
+                (KindValue::List, true) => is_list = true,
+                (_, true) => kind_found = true,
+                _ => {}
+            }
+        }
 
         if ind == 0 && !trimmed.starts_with("- ") && !trimmed.starts_with("-\t") {
+            let content = strip_yaml_properties(trimmed);
+            if content.starts_with(['{', '[', '?']) {
+                return None;
+            }
             if let Some((k, v)) = trimmed.split_once(':') {
-                let key = unquote_yaml(k);
-                let val = unquote_yaml(v);
-                if key == "kind" {
-                    if matches!(val, "Secret" | "SecretList") {
-                        return true;
+                if yaml_key_may_be_kind(k) {
+                    match classify_kind_value(v) {
+                        KindValue::Secret => return Some(true),
+                        KindValue::List => is_list = true,
+                        KindValue::Other => kind_found = true,
+                        KindValue::Empty => pending_kind = Some((0, true)),
                     }
-                    if val == "List" {
-                        is_list = true;
+                } else {
+                    if matches!(unquote_yaml(k), "data" | "stringData" | "binaryData") {
+                        has_data = true;
                     }
-                } else if v.contains('{') && flow_line_has_secret_kind(v) {
-                    has_nested_secret = true;
+                    if v.contains(['{', '[']) && flow_line_has_secret_kind(v) {
+                        has_nested_secret = true;
+                    }
                 }
             }
         } else {
@@ -1613,12 +1751,16 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> bool {
                 .or_else(|| trimmed.strip_prefix("-\t"))
                 .unwrap_or(trimmed)
                 .trim_start();
+            let key_col = ind + (trimmed.len() - content.len());
             if let Some((k, v)) = content.split_once(':')
-                && unquote_yaml(k) == "kind"
-                && matches!(unquote_yaml(v), "Secret" | "SecretList")
+                && yaml_key_may_be_kind(k)
             {
-                has_nested_secret = true;
-            } else if content.contains('{') && flow_line_has_secret_kind(content) {
+                match classify_kind_value(v) {
+                    KindValue::Secret => has_nested_secret = true,
+                    KindValue::Empty => pending_kind = Some((key_col, false)),
+                    _ => {}
+                }
+            } else if content.contains(['{', '[']) && flow_line_has_secret_kind(content) {
                 has_nested_secret = true;
             }
         }
@@ -1630,7 +1772,14 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> bool {
         }
     }
 
-    is_list && has_nested_secret
+    Some(if is_list {
+        has_nested_secret
+    } else if kind_found {
+        false
+    } else {
+        // No readable kind: any nested Secret or Secret-shaped payload fails closed.
+        has_nested_secret || has_data
+    })
 }
 
 fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -> Option<String> {
@@ -1641,16 +1790,52 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
         return None;
     }
 
-    // Pass 1: split into col-0 `---`-delimited chunks so every doc's kind (`Secret`,
+    // Pass 1: split into col-0 `---`/`...`-delimited chunks so every doc's kind (`Secret`,
     // `SecretList`, or Secret-bearing `List`) is known before any warning/note/field is emitted.
+    // A marker inside an open quoted/flow scalar, or content on the marker line itself
+    // (`--- {...}`), cannot be screened line by line: fail closed.
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut chunk_start = 1usize;
+    let mut split_state = YamlState::default();
+    let mut split_block_indent: Option<usize> = None;
     for (idx, cow) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let line = cow.as_ref();
-        if line_no > 1 && is_yaml_doc_sep(line, line.trim()) {
-            chunks.push((chunk_start, line_no - 1));
-            chunk_start = line_no;
+        let trimmed = line.trim();
+        let marker = yaml_doc_marker_rest(line, trimmed, "---")
+            .or_else(|| yaml_doc_marker_rest(line, trimmed, "..."));
+        if let Some(rest) = marker {
+            if split_state.in_multiline() || !(rest.is_empty() || rest.starts_with('#')) {
+                return None;
+            }
+            split_state = YamlState::default();
+            split_block_indent = None;
+            if line_no > 1 {
+                chunks.push((chunk_start, line_no - 1));
+                chunk_start = line_no;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if split_state.in_multiline() {
+            split_state = advance_yaml_state(line, split_state).0;
+            continue;
+        }
+        if let Some(base_ind) = split_block_indent {
+            if indent_of(line) > base_ind {
+                continue;
+            }
+            split_block_indent = None;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if starts_yaml_block_scalar(line) {
+            split_block_indent = Some(indent_of(line));
+        } else {
+            split_state = advance_yaml_state(line, YamlState::default()).0;
         }
     }
     if !lines.is_empty() && chunk_start <= lines.len() {
@@ -1662,8 +1847,10 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
     let mut doc_ranges: Vec<(usize, usize, bool)> = Vec::new();
 
     for (c_start, c_end) in chunks {
-        let chunk_secret = chunk_is_secret(lines, c_start, c_end);
-        let mut cur_start: Option<usize> = None;
+        let chunk_secret = chunk_is_secret(lines, c_start, c_end)?;
+        // A Secret chunk is one doc from its first line: nothing in it is lifted out as a
+        // warning or note.
+        let mut cur_start: Option<usize> = chunk_secret.then_some(c_start);
         let mut in_notes = false;
         let mut yaml_state = YamlState::default();
         let mut block_scalar_indent: Option<usize> = None;
@@ -5167,5 +5354,104 @@ spec:
         for forbidden in [s1, s2, s3, s4, s5, s6, s7, s8, s9, "WARNING:", "NOTES:"] {
             assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
         }
+    }
+
+    /// A benign Deployment rendered first, so the stream would otherwise compact.
+    const HELM_BENIGN_DEPLOY: &str = "---
+# Source: app/templates/deploy.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: prod
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/acme/web:1.0.0
+";
+    const HELM_DEPLOY_SUMMARY: &str = "Deployment/web (2 replicas, image=ghcr.io/acme/web:1.0.0)";
+
+    fn helm_view(raw: &str) -> Option<String> {
+        format(&["helm", "template", "app", "./charts/app"], raw, 8_192)
+    }
+
+    #[test]
+    fn helm_flow_style_doc_after_separator_fails_closed() {
+        let leak = "LEAK_FLOW_DOC_A11";
+        for doc in [
+            format!(
+                "---\n{{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"stringData\":{{\"pw\":\"{leak}\"}}}}\nWARNING: {leak}\nNOTES:\n  {leak}\n"
+            ),
+            format!(
+                "---\n# Source: app/templates/list.yaml\n{{\"kind\":\"List\",\"items\":[{{\"kind\":\"Secret\",\"stringData\":{{\"pw\":\"{leak}\"}}}}]}}\nWARNING: {leak}\n"
+            ),
+        ] {
+            assert_eq!(helm_view(&format!("{HELM_BENIGN_DEPLOY}{doc}")), None);
+        }
+        let service = "---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  type: ClusterIP\n  ports:\n    - port: 80\n";
+        let view = helm_view(&format!("{HELM_BENIGN_DEPLOY}{service}")).expect("benign compacts");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        assert!(view.contains("Service/web"), "{view}");
+    }
+
+    #[test]
+    fn helm_content_on_separator_line_fails_closed() {
+        let leak = "LEAK_SEP_LINE_A12";
+        for sep in ["--- ", "---\t"] {
+            let doc = format!(
+                "{sep}{{ \"apiVersion\": \"v1\", \"kind\": \"Secret\", \"stringData\": {{\"pw\": \"{leak}\"}},\nWARNING: {leak},\n\"x\": 1}}\n"
+            );
+            assert_eq!(helm_view(&format!("{HELM_BENIGN_DEPLOY}{doc}")), None);
+        }
+        let commented = "--- # Source: app/templates/cm.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  a: \"1\"\n";
+        let view = helm_view(&format!("{HELM_BENIGN_DEPLOY}{commented}")).expect("compacts");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        assert!(view.contains("ConfigMap/cfg"), "{view}");
+    }
+
+    #[test]
+    fn helm_kind_on_next_line_or_escaped_is_treated_as_secret() {
+        let leak = "LEAK_KIND_FORM_A13";
+        for kind in [
+            "kind:\n  Secret",
+            "kind: !!str\n  Secret",
+            "kind: \"Sec\\u0072et\"",
+        ] {
+            let doc = format!(
+                "---\napiVersion: v1\n{kind}\nmetadata:\n  name: db\nstringData:\n  pw: {leak}\nWARNING: {leak}\nNOTES:\n  {leak}\n"
+            );
+            let view = helm_view(&format!("{HELM_BENIGN_DEPLOY}{doc}")).unwrap_or_default();
+            for forbidden in [leak, "WARNING:", "NOTES:"] {
+                assert!(
+                    !view.contains(forbidden),
+                    "{kind:?} leaked {forbidden:?}:\n{view}"
+                );
+            }
+        }
+        // A CRD schema's nested `kind:` mapping is not a Secret.
+        let crd = "---\napiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.acme.io\nspec:\n  group: acme.io\n  names:\n    kind: Widget\n  versions:\n    - name: v1\n      schema:\n        openAPIV3Schema:\n          properties:\n            kind:\n              type: string\n";
+        let view = helm_view(&format!("{HELM_BENIGN_DEPLOY}{crd}")).expect("compacts");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        assert!(view.contains("acme.io"), "{view}");
+    }
+
+    #[test]
+    fn helm_document_end_marker_splits_docs() {
+        let leak = "LEAK_DOC_END_A14";
+        let raw = format!(
+            "{HELM_BENIGN_DEPLOY}...\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db\n  namespace: prod\nstringData:\n  pw: {leak}\nWARNING: {leak}\n"
+        );
+        let view = helm_view(&raw).expect("compacts");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        assert!(view.contains("Secret/db (1 keys)"), "{view}");
+        assert!(!view.contains(leak), "{view}");
+        // `...` inside an open quoted scalar cannot be split safely.
+        let quoted = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  a: \"x\n...\nWARNING: {leak}\"\n"
+        );
+        assert_eq!(helm_view(&quoted), None);
     }
 }
