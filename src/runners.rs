@@ -1527,6 +1527,7 @@ struct ArgSpec {
     opt_digit_flag: Option<&'static str>,
     ignore_positional: Option<&'static str>,
     dash: Dash,
+    double_dash_alias: bool,
 }
 
 const BASE_SPEC: ArgSpec = ArgSpec {
@@ -1538,7 +1539,38 @@ const BASE_SPEC: ArgSpec = ArgSpec {
     opt_digit_flag: None,
     ignore_positional: None,
     dash: Dash::None,
+    double_dash_alias: false,
 };
+
+fn short_cluster_selects(word: &str, spec: &ArgSpec) -> bool {
+    if spec.short_prefixes.is_empty() || !word.starts_with('-') || word.starts_with("--") {
+        return false;
+    }
+    if spec
+        .short_prefixes
+        .iter()
+        .any(|p| word.starts_with(p) && word.len() > p.len())
+    {
+        return true;
+    }
+    // Scan bundled short flags (e.g. RSpec `-befoo`, Playwright `-xgfoo`), stopping
+    // once a short value flag (e.g. RSpec `-fexample`) consumes the rest of the word.
+    let bytes = word.as_bytes();
+    for &b in &bytes[1..] {
+        if !b.is_ascii_alphanumeric() {
+            break;
+        }
+        let flag = [b'-', b];
+        let flag_str = std::str::from_utf8(&flag).unwrap_or("");
+        if spec.short_prefixes.contains(&flag_str) {
+            return true;
+        }
+        if spec.values.contains(&flag_str) || spec.extra_values.contains(&flag_str) {
+            break;
+        }
+    }
+    false
+}
 
 fn scan_selects(tail: &[&str], spec: &ArgSpec) -> Option<String> {
     let mut words = tail.iter().enumerate().peekable();
@@ -1551,13 +1583,15 @@ fn scan_selects(tail: &[&str], spec: &ArgSpec) -> Option<String> {
                 Dash::Libtest => return scan_selects(&tail[idx + 1..], &LIBTEST_SPEC),
             }
         }
-        let flag = word.split_once('=').map_or(*word, |(f, _)| f);
+        let raw_flag = word.split_once('=').map_or(*word, |(f, _)| f);
+        let flag = if spec.double_dash_alias && raw_flag.starts_with("--") {
+            &raw_flag[1..]
+        } else {
+            raw_flag
+        };
         if spec.selects.contains(&flag)
             || spec.extra_selects.contains(&flag)
-            || spec
-                .short_prefixes
-                .iter()
-                .any(|p| word.starts_with(p) && word.len() > p.len())
+            || short_cluster_selects(word, spec)
         {
             return Some((*word).to_owned());
         }
@@ -1570,7 +1604,8 @@ fn scan_selects(tail: &[&str], spec: &ArgSpec) -> Option<String> {
             }
             continue;
         }
-        if spec.values.contains(word) || spec.extra_values.contains(word) {
+        let has_inline_value = word.contains('=');
+        if !has_inline_value && (spec.values.contains(&flag) || spec.extra_values.contains(&flag)) {
             words.next();
             continue;
         }
@@ -1952,6 +1987,9 @@ const JS_SPEC: ArgSpec = ArgSpec {
         "--related",
         "--changed",
         "--shard",
+        "--onlyFailures",
+        "-f",
+        "--selectProjects",
     ],
     ..BASE_SPEC
 };
@@ -1977,8 +2015,18 @@ const GO_SPEC: ArgSpec = ArgSpec {
         "-mod",
         "-vet",
     ],
-    selects: &["-run", "-skip", "-list", "--run", "--skip", "--list"],
+    selects: &[
+        "-run",
+        "-skip",
+        "-list",
+        "-fuzz",
+        "-test.run",
+        "-test.skip",
+        "-test.list",
+        "-test.fuzz",
+    ],
     ignore_positional: Some("./..."),
+    double_dash_alias: true,
     ..BASE_SPEC
 };
 
@@ -3469,23 +3517,47 @@ mod tests {
             scan_selects(&["--list=Test.*", "./..."], &GO_SPEC).as_deref(),
             Some("--list=Test.*")
         );
+        assert_eq!(
+            scan_selects(&["-test.run=TestB", "./..."], &GO_SPEC).as_deref(),
+            Some("-test.run=TestB")
+        );
+        assert_eq!(
+            scan_selects(&["--fuzz=FuzzB", "./..."], &GO_SPEC).as_deref(),
+            Some("--fuzz=FuzzB")
+        );
+        assert_eq!(scan_selects(&["--count", "1", "./..."], &GO_SPEC), None);
         assert_eq!(scan_selects(&["./..."], &GO_SPEC), None);
         assert_eq!(
             scan_selects(&["--shard", "1/4"], &JS_SPEC).as_deref(),
             Some("--shard")
         );
         assert_eq!(
-            scan_selects(&["--shard=1/4"], &JS_SPEC).as_deref(),
-            Some("--shard=1/4")
+            scan_selects(&["--onlyFailures"], &JS_SPEC).as_deref(),
+            Some("--onlyFailures")
+        );
+        assert_eq!(scan_selects(&["-f"], &JS_SPEC).as_deref(), Some("-f"));
+        assert_eq!(
+            scan_selects(&["--selectProjects=web"], &JS_SPEC).as_deref(),
+            Some("--selectProjects=web")
         );
         assert_eq!(scan_selects(&["-ea"], &RSPEC_SPEC).as_deref(), Some("-ea"));
         assert_eq!(
-            scan_selects(&["-tfocus"], &RSPEC_SPEC).as_deref(),
-            Some("-tfocus")
+            scan_selects(&["-befoo"], &RSPEC_SPEC).as_deref(),
+            Some("-befoo")
         );
+        assert_eq!(
+            scan_selects(&["-btfocus"], &RSPEC_SPEC).as_deref(),
+            Some("-btfocus")
+        );
+        // `-f` takes a formatter argument, so `-fexample` must not trigger `-e`.
+        assert_eq!(scan_selects(&["-fexample"], &RSPEC_SPEC), None);
         assert_eq!(
             scan_selects(&["-gfoo"], &PLAYWRIGHT_SPEC).as_deref(),
             Some("-gfoo")
+        );
+        assert_eq!(
+            scan_selects(&["-xgfoo"], &PLAYWRIGHT_SPEC).as_deref(),
+            Some("-xgfoo")
         );
         assert_eq!(
             scan_selects(&["-nfoo"], &DART_SPEC).as_deref(),

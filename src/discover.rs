@@ -1084,22 +1084,58 @@ fn discover_label(command: &str) -> String {
     // below the entropy length threshold.
     let base_prog = base.split(' ').next().unwrap_or("");
     if !base_prog.is_empty() {
+        let base_has_upper = base_prog.bytes().any(|b| b.is_ascii_uppercase());
         let token_matches_secret = |tok: &str| {
-            tok.contains('/')
-                && Path::new(tok).file_name().and_then(|n| n.to_str()) == Some(base_prog)
-                && looks_like_secret_label_word(tok)
+            if !tok.contains('/')
+                || Path::new(tok).file_name().and_then(|n| n.to_str()) != Some(base_prog)
+            {
+                return false;
+            }
+            if looks_like_secret_label_word(tok) {
+                return true;
+            }
+            // Catch leading-`/` or `./` AWS/base64 secrets (e.g. `/wJalrXUtnFEMI/.../bPxRfiCYEXAMPLEKEY`)
+            // without touching normal paths to lowercase binaries like `/Users/Dev1/bin/cargo`.
+            base_has_upper
+                && tok
+                    .strip_prefix("./")
+                    .or_else(|| tok.strip_prefix('/'))
+                    .is_some_and(looks_like_secret_label_word)
         };
-        let stage_secret = split_shell_stages(command).into_iter().any(|stage| {
-            shlex::split(stage).map_or_else(
-                || {
+        let mut scripts = vec![command.to_owned()];
+        let mut idx = 0;
+        let mut stage_secret = false;
+        while idx < scripts.len() && idx < 8 && !stage_secret {
+            let current = scripts[idx].clone();
+            idx += 1;
+            for stage in split_shell_stages(&current) {
+                let stage_words = shlex::split(stage).unwrap_or_else(|| {
                     stage
                         .split_whitespace()
                         .map(|w| w.replace(['\'', '"'], ""))
-                        .any(|tok| token_matches_secret(&tok))
-                },
-                |stage_words| stage_words.iter().any(|tok| token_matches_secret(tok)),
-            )
-        });
+                        .collect()
+                });
+                if stage_words.iter().any(|tok| token_matches_secret(tok)) {
+                    stage_secret = true;
+                    break;
+                }
+                // Unwrap `sh -c SCRIPT` / `bash -c SCRIPT` (or behind wrappers) so secrets
+                // inside subshell strings are screened before `file_name()` trims them.
+                let mut wi = 0;
+                while wi < stage_words.len() {
+                    let w = stage_words[wi].as_str();
+                    if matches!(w, "-c" | "-lc" | "-ec" | "-xc")
+                        && let Some(script) = stage_words.get(wi + 1)
+                        && scripts.len() < 8
+                    {
+                        scripts.push(script.clone());
+                        wi += 2;
+                    } else {
+                        wi += 1;
+                    }
+                }
+            }
+        }
         if stage_secret {
             return "other".into();
         }
@@ -4604,9 +4640,17 @@ mod label_secret_tests {
             aws_sq.clone(),
             format!("cd sub && {aws_dq}"),
             format!("env {aws_sq}"),
+            format!("bash -c '{aws_tok} arg'"),
+            format!("sh -c '{aws_tok} arg'"),
+            format!("/{aws_tok}"),
+            format!("./{aws_tok}"),
         ] {
             assert_eq!(super::discover_label(&wrapped), "other", "{wrapped}");
         }
+        assert_eq!(
+            super::discover_label("/Users/Dev1/Workspace99/bin/cargo test"),
+            "cargo test"
+        );
         // Benign CLI names — including tools sharing short prefixes — must stay intact.
         for safe in [
             "cargo test",
