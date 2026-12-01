@@ -490,10 +490,22 @@ impl Coverage {
 /// Classify each Codex shell command by whether it went through Justless, with the
 /// Codex hook's rules: a list is routed only when every command in it is supported.
 pub(crate) fn coverage(workspace: &crate::workspace::Workspace, since_ms: u64) -> Coverage {
+    let exclusions = crate::rewrite::Exclusions::of(workspace).unwrap_or_default();
+    tally(&exclusions, |each| scan(&workspace.root, since_ms, each))
+}
+
+/// Group the shells `scan` yields by route and label.
+fn tally(
+    exclusions: &crate::rewrite::Exclusions,
+    scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
+) -> Coverage {
     let mut groups: BTreeMap<Route, Group> = BTreeMap::new();
     let (mut nested, mut nested_bytes) = (0, 0);
-    let exclusions = crate::rewrite::Exclusions::of(workspace).unwrap_or_default();
-    let scan = scan(&workspace.root, since_ms, |shell| {
+    let scan = scan(&mut |shell: Shell| {
+        // `JUSTLESS_DISABLE=1` commands are the user's choice, as for every agent.
+        if crate::discover::command_disables_justless(&shell.command) {
+            return;
+        }
         let words = crate::agents::command_label(&shell.command);
         let label = crate::discover::sanitize_discover_label(crate::history::label(
             &words.split(' ').collect::<Vec<_>>(),
@@ -505,7 +517,7 @@ pub(crate) fn coverage(workspace: &crate::workspace::Workspace, since_ms: u64) -
             Route::unrouted(
                 &shell.command,
                 &label,
-                &exclusions,
+                exclusions,
                 false,
                 crate::agents::codex_would_route,
             )
@@ -566,6 +578,30 @@ pub(crate) fn stats(workspace: &crate::workspace::Workspace, since_ms: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::result;
+
+    #[test]
+    fn coverage_drops_justless_disable_commands_like_the_other_agents() {
+        let shell = |command: &str| super::Shell {
+            session: "s".into(),
+            time_ms: 0,
+            cwd: "/w".into(),
+            command: command.into(),
+            output: "ok\n".into(),
+            bytes: 3,
+            status: Some(0),
+            nested: false,
+            file: std::path::PathBuf::new(),
+            line: 1,
+        };
+        let none = crate::rewrite::Exclusions::default();
+        let coverage = super::tally(&none, |each| {
+            each(shell("JUSTLESS_DISABLE=1 cargo test"));
+            each(shell("cargo test"));
+            super::Scan::default()
+        });
+        assert_eq!(coverage.commands(), 1);
+        assert_eq!(coverage.bytes(), 3);
+    }
 
     #[test]
     fn results_keep_their_exit_status_and_drop_the_header() {

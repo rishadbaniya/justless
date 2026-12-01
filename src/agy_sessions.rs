@@ -88,35 +88,68 @@ fn workspace_sessions(home: &Path, root: &Path) -> BTreeSet<String> {
     sessions
 }
 
+/// A directory that is not a symlink.
+fn is_regular_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// A regular file that is not a symlink.
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 /// Shell calls Antigravity CLI ran in `root` at or after `since_ms`.
-pub(crate) fn scan(root: &Path, since_ms: u64, mut each: impl FnMut(Shell)) -> Scan {
+pub(crate) fn scan(root: &Path, since_ms: u64, each: impl FnMut(Shell)) -> Scan {
+    scan_home(home(), root, since_ms, each)
+}
+
+fn scan_home(
+    home: Option<PathBuf>,
+    root: &Path,
+    since_ms: u64,
+    mut each: impl FnMut(Shell),
+) -> Scan {
     let mut scan = Scan {
-        home: home(),
+        home,
         ..Scan::default()
     };
     let Some(home) = scan.home.clone() else {
         return scan;
     };
     let brain = home.join("brain");
-    if !brain.is_dir() {
+    if !is_regular_dir(&brain) {
         return scan;
     }
     let since = UNIX_EPOCH + Duration::from_millis(since_ms);
     let ids = workspace_sessions(&home, root);
     for id in ids {
-        let logs = brain.join(&id).join(".system_generated/logs");
+        // A conversation ID names one directory under `brain/`: no separators,
+        // no `..`, and no symlinked directories or transcripts leading elsewhere.
+        if id.is_empty()
+            || id == "."
+            || id == ".."
+            || id.contains(['/', '\\'])
+            || !is_regular_dir(&brain.join(&id))
+        {
+            continue;
+        }
+        let system = brain.join(&id).join(".system_generated");
+        let logs = system.join("logs");
+        if !is_regular_dir(&system) || !is_regular_dir(&logs) {
+            continue;
+        }
         let full = logs.join("transcript_full.jsonl");
-        let (path, compact) = if full.is_file() {
+        let (path, compact) = if is_regular_file(&full) {
             (full, false)
         } else {
             let short = logs.join("transcript.jsonl");
-            if short.is_file() {
+            if is_regular_file(&short) {
                 (short, true)
             } else {
                 continue;
             }
         };
-        if fs::metadata(&path)
+        if fs::symlink_metadata(&path)
             .ok()
             .and_then(|meta| meta.modified().ok())
             .is_some_and(|modified| modified < since)
@@ -474,24 +507,36 @@ impl Coverage {
 /// Classify each Antigravity CLI `run_command` call by whether it went through
 /// Justless, using the Antigravity CLI hook's two-tier rules.
 pub(crate) fn coverage(workspace: &crate::workspace::Workspace, since_ms: u64) -> Coverage {
-    let mut groups: BTreeMap<Route, Group> = BTreeMap::new();
     let exclusions = crate::rewrite::Exclusions::of(workspace).unwrap_or_default();
-    let scan = scan(&workspace.root, since_ms, |shell| {
+    tally(&exclusions, |each| scan(&workspace.root, since_ms, each))
+}
+
+/// Group the shells `scan` yields by route and label.
+fn tally(
+    exclusions: &crate::rewrite::Exclusions,
+    scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
+) -> Coverage {
+    let mut groups: BTreeMap<Route, Group> = BTreeMap::new();
+    let scan = scan(&mut |shell: Shell| {
         let _ = &shell.session;
+        // `JUSTLESS_DISABLE=1` commands are the user's choice, as for every agent.
+        if crate::discover::command_disables_justless(&shell.command) {
+            return;
+        }
         let words = crate::agents::command_label(&shell.command);
         let label = crate::discover::sanitize_discover_label(crate::history::label(
             &words.split(' ').collect::<Vec<_>>(),
         ));
         let content = Value::String(shell.output);
         let routed = crate::discover::routed(&shell.command, &label, &content)
-            || shell.hook_rewrote && crate::agents::agy_would_route(&shell.command, &exclusions);
+            || shell.hook_rewrote && crate::agents::agy_would_route(&shell.command, exclusions);
         let route = if routed {
             Route::ThroughJustless
         } else {
             Route::unrouted(
                 &shell.command,
                 &label,
-                &exclusions,
+                exclusions,
                 false,
                 crate::agents::agy_would_route,
             )
@@ -525,6 +570,9 @@ pub(crate) fn stats_all(roots: &[PathBuf], since_ms: u64) -> Option<Stats> {
                 return;
             }
             local_sessions.insert(shell.session.clone());
+            if crate::discover::command_disables_justless(&shell.command) {
+                return;
+            }
             let words = crate::agents::command_label(&shell.command);
             let label = crate::discover::sanitize_discover_label(crate::history::label(
                 &words.split(' ').collect::<Vec<_>>(),
@@ -668,5 +716,64 @@ mod tests {
 
         assert_eq!(decode_command("\"git diff\"", true), "git diff");
         assert_eq!(decode_command("\"git diff\"", false), "\"git diff\"");
+    }
+
+    fn shell(command: &str) -> super::Shell {
+        super::Shell {
+            file: std::path::PathBuf::new(),
+            line: 1,
+            session: "s".into(),
+            cwd: "/w".into(),
+            command: command.into(),
+            time_ms: 0,
+            status: Some(0),
+            output: "ok\n".into(),
+            bytes: 3,
+            hook_rewrote: false,
+        }
+    }
+
+    #[test]
+    fn coverage_drops_justless_disable_commands_like_the_other_agents() {
+        let none = crate::rewrite::Exclusions::default();
+        let coverage = super::tally(&none, |each| {
+            each(shell("JUSTLESS_DISABLE=1 git status"));
+            each(shell("git status"));
+            super::Scan::default()
+        });
+        assert_eq!(coverage.commands(), 1);
+        assert_eq!(coverage.bytes(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_never_follows_symlinked_conversation_dirs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let home = temp.path().join("agy");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        let transcript = [
+            serde_json::json!({"type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:00Z","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"cargo check"}}
+            ]}).to_string(),
+            serde_json::json!({"type":"GENERIC","created_at":"2099-01-01T00:00:01Z","content":"Command exited with code 0.\n\nCommand output:\nFinished\n"}).to_string(),
+        ]
+        .join("\n");
+        for dir in [home.join("brain/conv-in"), outside.clone()] {
+            let logs = dir.join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("transcript_full.jsonl"), &transcript).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, home.join("brain/conv-out")).unwrap();
+        let history = ["conv-in", "conv-out"]
+            .map(|id| serde_json::json!({"conversationId": id, "workspace": root}).to_string())
+            .join("\n");
+        std::fs::write(home.join("history.jsonl"), history).unwrap();
+
+        let mut sessions = Vec::new();
+        let scan = super::scan_home(Some(home), &root, 0, |shell| sessions.push(shell.session));
+        assert_eq!(sessions, ["conv-in"]);
+        assert_eq!(scan.files, 1);
     }
 }

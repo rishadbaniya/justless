@@ -388,10 +388,232 @@ fn advance_toml_multiline(line: &str, state: &mut Option<&'static str>) {
 // ---------------------------------------------------------------------------
 
 fn yaml_sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
-    if line_starts.len() < 2 {
-        return Vec::new();
+    let docs = if line_starts.len() < 2 {
+        vec![(0, line_starts.len())]
+    } else {
+        split_yaml_docs(text, line_starts)
+    };
+    let secret_docs: Vec<(usize, usize)> = docs
+        .iter()
+        .copied()
+        .filter(|&(start, end)| yaml_doc_is_secret(text, line_starts, start, end))
+        .collect();
+    let mut out = if line_starts.len() < 2 {
+        Vec::new()
+    } else {
+        yaml_structured_sections(file, text, line_starts, &docs)
+    };
+    yaml_redact_signatures(text, line_starts, &secret_docs, &mut out);
+    if out.is_empty() && !text.is_empty() {
+        // Text pages print the first line of every 80-line page as their
+        // signature. Where that line could hold a secret (a Secret no parser
+        // understood, flow style, a one-line file), emit the same pages here
+        // with the signature removed.
+        let offset = |line: usize| line_offset(line_starts, text.len(), line);
+        let hidden = |line: usize| {
+            secret_docs.iter().any(|&(s, e)| (s..e).contains(&line))
+                || yaml_signature_is_sensitive(line_text(text, line_starts, line))
+        };
+        let pages: Vec<usize> = (0..line_starts.len().max(1)).step_by(80).collect();
+        if pages.iter().any(|&line| hidden(line)) {
+            for &line in &pages {
+                let end = offset(line + 80);
+                out.push(Section {
+                    name: format!("lines-{}", line + 1),
+                    kind: "text",
+                    bytes: offset(line)..end,
+                    signature_start: offset(line),
+                    header_end: if hidden(line) {
+                        offset(line)
+                    } else {
+                        offset(line + 1).min(end)
+                    },
+                });
+            }
+        }
     }
-    let docs = split_yaml_docs(text, line_starts);
+    out
+}
+
+/// Secret values must never reach an outline: no signature in a Secret-like
+/// document (beyond `apiVersion`/`kind`), and none anywhere whose line holds
+/// `data`/`stringData`/`binaryData`, a credential-named key or value, a flow
+/// collection, or a URL with credentials.
+fn yaml_redact_signatures(
+    text: &str,
+    line_starts: &[usize],
+    secret_docs: &[(usize, usize)],
+    sections: &mut [Section],
+) {
+    for section in sections {
+        if section.header_end <= section.signature_start {
+            continue;
+        }
+        let line = line_of(line_starts, section.signature_start);
+        let sig = text
+            .get(section.signature_start..section.header_end)
+            .unwrap_or_default();
+        let in_secret = secret_docs.iter().any(|&(s, e)| (s..e).contains(&line));
+        let allowed_in_secret = || {
+            let mut lines = sig.lines().filter(|l| !l.trim().is_empty());
+            let first = yaml_strip_line_prefixes(lines.next().unwrap_or_default());
+            lines.next().is_none()
+                && yaml_mapping_key(first).is_some_and(|(key, value)| {
+                    let clean = yaml_clean_scalar(value);
+                    matches!(key, "apiVersion" | "kind")
+                        && !clean.is_empty()
+                        && clean
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-'))
+                })
+        };
+        let hide = if in_secret {
+            !allowed_in_secret()
+        } else {
+            yaml_signature_is_sensitive(sig)
+        };
+        if hide {
+            section.header_end = section.signature_start;
+        }
+    }
+}
+
+/// Strip a leading document marker (`--- `) and sequence dashes (`- `).
+fn yaml_strip_line_prefixes(line: &str) -> &str {
+    let mut t = line.trim();
+    if let Some(rest) = t.strip_prefix("---")
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        t = rest.trim_start();
+    }
+    while let Some(rest) = t.strip_prefix('-')
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        t = rest.trim_start();
+    }
+    t
+}
+
+fn yaml_is_secret_data_key(key: &str) -> bool {
+    matches!(key, "data" | "stringData" | "binaryData")
+}
+
+fn yaml_text_names_credential(lower: &str) -> bool {
+    [
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "credential",
+        "apikey",
+        "api_key",
+        "api-key",
+        "private",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
+fn yaml_value_is_sensitive(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if yaml_text_names_credential(&lower) {
+        return true;
+    }
+    // `scheme://user:pass@host`
+    lower.split("://").skip(1).any(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        authority.contains('@')
+    })
+}
+
+fn yaml_signature_is_sensitive(sig: &str) -> bool {
+    for raw in sig.lines() {
+        let line = yaml_strip_line_prefixes(raw);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with(['{', '[']) {
+            return true;
+        }
+        if let Some((key, value)) = yaml_mapping_key(line) {
+            if yaml_is_secret_data_key(key)
+                || yaml_text_names_credential(&key.to_ascii_lowercase())
+                || yaml_value_is_sensitive(value)
+            {
+                return true;
+            }
+        } else if yaml_value_is_sensitive(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn yaml_kind_is_secret(value: &str) -> bool {
+    // A quoted kind with escapes (`"Sec\u0072et"`) fails closed.
+    if value.contains('\\') {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    lower.ends_with("secret") || lower.ends_with("secretlist")
+}
+
+/// Whether the YAML document in `start..end` declares a Secret-like `kind`
+/// anywhere: at the top level, inside `List` items, on the line after `kind:`,
+/// on a `---` line, or inside a flow collection. Raw lines are scanned (block
+/// scalars included), so an embedded manifest also counts: this fails closed.
+fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usize) -> bool {
+    let mut pending_kind = false;
+    let mut first_content = true;
+    let mut flow_doc = false;
+    for idx in start..end {
+        let t = yaml_strip_line_prefixes(line_text(text, line_starts, idx));
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if first_content {
+            first_content = false;
+            flow_doc = t.starts_with(['{', '[']);
+        }
+        if std::mem::take(&mut pending_kind) && yaml_kind_is_secret(yaml_clean_scalar(t)) {
+            return true;
+        }
+        if let Some(("kind", value)) = yaml_mapping_key(t) {
+            let clean = yaml_clean_scalar(yaml_strip_node_props(value));
+            if clean.is_empty() {
+                pending_kind = true;
+            } else if yaml_kind_is_secret(clean) {
+                return true;
+            }
+        }
+        let lower = t.to_ascii_lowercase();
+        if (flow_doc || t.contains(['{', '[']))
+            && lower.contains("kind")
+            && lower.contains("secret")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip leading YAML node properties (`&anchor`, `!tag`, `!!str`).
+fn yaml_strip_node_props(raw: &str) -> &str {
+    let mut rest = raw.trim_start();
+    while rest.starts_with(['&', '!']) {
+        let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+        rest = rest[end..].trim_start();
+    }
+    rest
+}
+
+fn yaml_structured_sections(
+    file: &str,
+    text: &str,
+    line_starts: &[usize],
+    docs: &[(usize, usize)],
+) -> Vec<Section> {
+    let docs = docs.to_vec();
     if docs.len() >= 2 {
         if let Some(k8s) = k8s_multi_doc_sections(text, line_starts, &docs) {
             return k8s;
@@ -503,7 +725,7 @@ fn yaml_multi_doc_sections(
             signature_start: offset(sig_line),
             header_end: offset(sig_line + 1),
         });
-        if end.saturating_sub(start) >= 20 {
+        if end.saturating_sub(start) >= 20 && !yaml_doc_is_secret(text, line_starts, start, end) {
             let children = yaml_single_doc_sections(text, line_starts, start, end, Some(&label));
             for child in children {
                 let span = line_of(line_starts, child.bytes.end.saturating_sub(1))
@@ -534,7 +756,15 @@ fn yaml_doc_label(text: &str, line_starts: &[usize], start: usize, end: usize) -
                 match k {
                     "kind" if !clean.is_empty() => kind = Some(clean.to_owned()),
                     "name" if !clean.is_empty() => top_name = Some(clean.to_owned()),
-                    "metadata" => in_metadata = true,
+                    "metadata" => {
+                        in_metadata = true;
+                        if let Some(entries) = yaml_flow_mapping_entries(v)
+                            && let Some((_, name)) = entries.iter().find(|(k, _)| *k == "name")
+                            && !yaml_clean_scalar(name).is_empty()
+                        {
+                            meta_name = Some(yaml_clean_scalar(name).to_owned());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -573,6 +803,7 @@ fn yaml_single_doc_sections(
 
     let offset = |line: usize| line_offset(line_starts, text.len(), line);
     let mut out = Vec::new();
+    let secret_doc = yaml_doc_is_secret(text, line_starts, start, end);
 
     for (pos, (first, key)) in top_keys.iter().enumerate() {
         let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
@@ -596,8 +827,12 @@ fn yaml_single_doc_sections(
 
         // Expand nested mapping sections (such as GitHub Actions `jobs.*`,
         // docker-compose `services.*`, or OpenAPI `paths.*`) when they hold
-        // real multi-line subsections rather than a flat scalar map.
+        // real multi-line subsections rather than a flat scalar map. Never
+        // expand Secret documents, Secret-style data maps or Compose `secrets`.
         if prefix.is_none()
+            && !secret_doc
+            && !yaml_is_secret_data_key(key)
+            && key != "secrets"
             && next.saturating_sub(*first) >= 10
             && let Some(child_indent) = yaml_first_child_indent(text, line_starts, *first + 1, next)
         {
@@ -783,8 +1018,79 @@ fn yaml_clean_scalar(raw: &str) -> &str {
     unquote(strip_yaml_comment(raw).trim()).trim()
 }
 
+/// Split the inside of a flow collection at its top-level commas, honoring
+/// quotes and nested `{}`/`[]`.
+fn split_flow_top_level(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(q) => {
+                if b == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 1;
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    let tail = inner.get(start..).unwrap_or_default().trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// The `(key, value)` entries of a one-line flow mapping such as
+/// `{name: x, "namespace": "y"}`, or `None` when `raw` is not one.
+fn yaml_flow_mapping_entries(raw: &str) -> Option<Vec<(&str, &str)>> {
+    let clean = yaml_strip_node_props(strip_yaml_comment(raw).trim());
+    let inner = clean.strip_prefix('{')?.strip_suffix('}')?;
+    let mut entries = Vec::new();
+    for item in split_flow_top_level(inner) {
+        let (key, value) = if let Some(q @ ('"' | '\'')) = item.chars().next() {
+            let close = item[1..].find(q)? + 1;
+            let rest = item[close + 1..].trim_start().strip_prefix(':')?;
+            (&item[1..close], rest.trim())
+        } else {
+            let colon = item.find(':')?;
+            (item[..colon].trim(), item[colon + 1..].trim())
+        };
+        if !key.is_empty() {
+            entries.push((key, value));
+        }
+    }
+    Some(entries)
+}
+
 fn yaml_is_block_scalar_indicator(raw: &str) -> bool {
-    let clean = strip_yaml_comment(raw).trim();
+    let clean = yaml_strip_node_props(strip_yaml_comment(raw).trim());
     let Some(tail) = clean.strip_prefix(['|', '>']) else {
         return false;
     };
@@ -835,6 +1141,9 @@ fn advance_yaml_quoted(trimmed: &str, quote: &mut Option<u8>) {
             yaml_mapping_key(after).map_or(after, |(_, rest)| rest)
         } else if let Some((_, rest)) = yaml_mapping_key(trimmed) {
             rest
+        } else if trimmed.starts_with(['"', '\'']) {
+            // A quoted scalar that opens on its own line (`note:\n  "text`).
+            trimmed
         } else {
             return;
         };
@@ -1570,11 +1879,28 @@ fn parse_compose_ports(
         }
     };
 
-    // Inline flow list: `ports: ["8080:8080", "8443:8443"]`
+    // Inline flow list: `ports: ["8080:8080", {target: 80, published: 8080}]`
     let inline = strip_yaml_comment(inline_val).trim();
     if let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        for item in inner.split(',') {
-            let clean = unquote(item.trim()).trim();
+        for item in split_flow_top_level(inner) {
+            if let Some(entries) = yaml_flow_mapping_entries(item) {
+                let get = |name: &str| {
+                    entries
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| yaml_clean_scalar(v))
+                        .filter(|v| !v.is_empty())
+                };
+                let label = match (get("published"), get("target")) {
+                    (Some(p), Some(t)) => format!("{p}:{t}"),
+                    (Some(p), None) => p.to_owned(),
+                    (None, Some(t)) => t.to_owned(),
+                    (None, None) => continue,
+                };
+                push_port(label, &mut ports, &mut total);
+                continue;
+            }
+            let clean = unquote(item).trim();
             if !clean.is_empty() {
                 push_port(clean.to_owned(), &mut ports, &mut total);
             }
@@ -1741,7 +2067,7 @@ fn docker_compose_yaml_sections(
     let services_first = top_keys[services_pos].0;
     let services_next = top_keys.get(services_pos + 1).map_or(end, |k| k.0);
     if let Some((_, rest)) = yaml_mapping_key(line_text(text, line_starts, services_first).trim())
-        && !strip_yaml_comment(rest).trim().is_empty()
+        && !yaml_strip_node_props(strip_yaml_comment(rest).trim()).is_empty()
     {
         return None;
     }
@@ -1835,15 +2161,15 @@ fn docker_compose_yaml_sections(
                 let raw_val = yaml_mapping_key(line_text(text, line_starts, *first).trim())
                     .map_or("", |(_, rest)| rest);
                 let has_inline_value = !strip_yaml_comment(raw_val).trim().is_empty();
-                let is_sensitive_key = key.to_ascii_lowercase().contains("secret")
-                    || key.to_ascii_lowercase().contains("token")
-                    || key.to_ascii_lowercase().contains("password");
+                // Only `version` and `name` show their value: extension
+                // fields (`x-*`) and anything else may hold credentials.
+                let shows_value = matches!(key.as_str(), "version" | "name");
                 out.push(Section {
                     name: clip_label(key, 96),
                     kind: if has_inline_value { "key" } else { "section" },
                     bytes: offset(*first)..offset(next),
                     signature_start: offset(*first),
-                    header_end: if has_inline_value && !is_sensitive_key {
+                    header_end: if has_inline_value && shows_value {
                         offset(*first + 1)
                     } else {
                         offset(*first)
@@ -2098,6 +2424,8 @@ fn parse_k8s_doc(
     let mut rules_span: Option<(usize, usize)> = None;
     let mut secret_type: Option<String> = None;
     let mut data_spans: Vec<(usize, usize)> = Vec::new();
+    let mut metadata_flow: Option<Vec<(&str, &str)>> = None;
+    let mut flow_data_keys: BTreeSet<String> = BTreeSet::new();
 
     for (pos, (first, key)) in top_keys.iter().enumerate() {
         let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
@@ -2115,7 +2443,10 @@ fn parse_k8s_doc(
                     kind = Some(val.to_owned());
                 }
             }
-            "metadata" => metadata_span = Some((*first + 1, next)),
+            "metadata" => {
+                metadata_span = Some((*first + 1, next));
+                metadata_flow = yaml_flow_mapping_entries(raw_val);
+            }
             "spec" => spec_span = Some((*first + 1, next)),
             "rules" => rules_span = Some((*first + 1, next)),
             "type" => {
@@ -2126,6 +2457,10 @@ fn parse_k8s_doc(
             }
             "data" | "stringData" | "binaryData" => {
                 data_spans.push((*first + 1, next));
+                // Count the keys of a flow map (`data: {a: "1"}`), never its values.
+                if let Some(entries) = yaml_flow_mapping_entries(raw_val) {
+                    flow_data_keys.extend(entries.into_iter().map(|(k, _)| k.to_owned()));
+                }
             }
             _ => {}
         }
@@ -2135,11 +2470,28 @@ fn parse_k8s_doc(
         return None;
     }
     let kind = kind?;
-    let (meta_start, meta_end) = metadata_span?;
+    // `List`/`SecretList` documents carry no `metadata:` of their own.
+    let (meta_start, meta_end) = match metadata_span {
+        Some(span) => span,
+        None if kind.ends_with("List") => (end, end),
+        None => return None,
+    };
 
     let mut meta_name: Option<String> = None;
     let mut meta_gen_name: Option<String> = None;
     let mut meta_namespace: Option<String> = None;
+    for (k, raw) in metadata_flow.unwrap_or_default() {
+        let val = yaml_clean_scalar(raw);
+        if val.is_empty() {
+            continue;
+        }
+        match k {
+            "name" if meta_name.is_none() => meta_name = Some(val.to_owned()),
+            "generateName" if meta_gen_name.is_none() => meta_gen_name = Some(val.to_owned()),
+            "namespace" if meta_namespace.is_none() => meta_namespace = Some(val.to_owned()),
+            _ => {}
+        }
+    }
     if let Some(meta_indent) = yaml_first_child_indent(text, line_starts, meta_start, meta_end) {
         for (l, k) in yaml_keys_at_indent(text, line_starts, meta_start, meta_end, meta_indent) {
             if let Some((_, raw)) = yaml_mapping_key(line_text(text, line_starts, l).trim()) {
@@ -2180,7 +2532,7 @@ fn parse_k8s_doc(
             if let Some(t) = secret_type {
                 summary.push(clip_label(&t, 28));
             }
-            let mut key_names = BTreeSet::new();
+            let mut key_names = flow_data_keys.clone();
             for &(ds, de) in &data_spans {
                 k8s_mapping_key_count(text, line_starts, ds, de, &mut key_names);
             }
@@ -2192,7 +2544,7 @@ fn parse_k8s_doc(
         }
         "configmap" => {
             has_rich_detail = true;
-            let mut key_names = BTreeSet::new();
+            let mut key_names = flow_data_keys.clone();
             for &(ds, de) in &data_spans {
                 k8s_mapping_key_count(text, line_starts, ds, de, &mut key_names);
             }
@@ -8843,5 +9195,114 @@ mod tests {
         let uh = sections("index.html", utf8_html, &line_starts(utf8_html));
         assert_section_invariants(utf8_html, &uh);
         assert!(!uh.is_empty());
+    }
+
+    /// A fake credential, split so source scans never see it whole.
+    const LIVE: &str = concat!("sk", "_live_", "B1SECRETVALUE");
+    const TOKEN_KEY: &str = concat!("API", "_TOKEN");
+
+    /// Everything an outline row can show: names and signatures.
+    fn shown(file: &str, text: &str) -> String {
+        let secs = sections(file, text, &line_starts(text));
+        assert_section_invariants(text, &secs);
+        let mut last_end = 0;
+        for s in secs.iter().filter(|s| s.kind != "section") {
+            assert!(s.bytes.start >= last_end, "overlap: {secs:?}");
+            last_end = s.bytes.end;
+        }
+        secs.iter()
+            .map(|s| format!("{} | {}\n", s.name, &text[s.signature_start..s.header_end]))
+            .collect()
+    }
+
+    #[test]
+    fn k8s_secret_values_never_reach_yaml_outlines() {
+        let head = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\ntype: Opaque\n";
+        let inline = format!("{head}stringData: {{{TOKEN_KEY}: \"{LIVE}\"}}\n");
+        let mut block = format!("{head}stringData:\n");
+        for i in 0..6 {
+            block.push_str(&format!("  K{i}: |\n    {LIVE}{i}\n"));
+        }
+        let no_metadata = format!(
+            "apiVersion: v1\nkind: List\nitems: []\n---\nstringData:\n  {TOKEN_KEY}: \"{LIVE}\"\napiVersion: v1\nkind: Secret\n"
+        );
+        let next_line_kind = format!(
+            "apiVersion: v1\nkind:\n  Secret\nmetadata:\n  name: s\nother: {{a: \"{LIVE}\"}}\n"
+        );
+        let flow = format!("{{\"kind\":\"Secret\",\"stringData\":{{\"pw\":\"{LIVE}\"}}}}");
+        let one_key = format!("{}: {LIVE}\n", concat!("pass", "word"));
+        for text in [inline, block, no_metadata, next_line_kind, flow, one_key] {
+            let out = shown("secret.yaml", &text);
+            assert!(!out.contains(LIVE), "leaked:\n{out}\nfrom:\n{text}");
+            assert!(!out.is_empty(), "{text}");
+        }
+        // Control: an ordinary ConfigMap keeps its signatures.
+        let cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\nimmutable: true\n";
+        let out = shown("cm.yaml", cm);
+        assert!(
+            out.contains("kind: ConfigMap") && out.contains("immutable: true"),
+            "{out}"
+        );
+        // A benign one-key file still falls back to ordinary text pages.
+        assert!(sections("a.yaml", "name: x\n", &line_starts("name: x\n")).is_empty());
+    }
+
+    #[test]
+    fn compose_extension_fields_and_anchored_services_hide_values() {
+        let dsn = format!("postgres://u:{}@h/db", concat!("PA", "SS"));
+        let text = format!(
+            "version: \"3\"\nx-env: {{{TOKEN_KEY}: {LIVE}}}\nx-api-key: \"{LIVE}\"\nx-dsn: \"{dsn}\"\nservices:\n  web:\n    image: nginx\n"
+        );
+        let out = shown("docker-compose.yml", &text);
+        assert!(!out.contains(LIVE) && !out.contains(&dsn), "{out}");
+        assert!(
+            out.contains("version: \"3\"") && out.contains("image=nginx"),
+            "{out}"
+        );
+
+        let mut anchored = "services: &svc\n  web:\n    image: nginx\nsecrets:\n".to_owned();
+        for i in 0..6 {
+            anchored.push_str(&format!("  s{i}: |\n    {LIVE}{i}\n"));
+        }
+        let out = shown("docker-compose.yml", &anchored);
+        assert!(!out.contains(LIVE), "{out}");
+        assert!(out.contains("service.web [image=nginx]"), "{out}");
+    }
+
+    #[test]
+    fn yaml_block_scalars_with_properties_stay_opaque() {
+        let doc = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: real:1\n          command: &script |\n            image: fake:2\n          args: !!str |\n            image: fake:3\n";
+        let text = format!("{doc}---\n{}", doc.replace("web", "api"));
+        let out = shown("k8s.yaml", &text);
+        assert!(out.contains("Deployment/web [image=real:1]"), "{out}");
+        assert!(!out.contains("fake"), "{out}");
+        assert!(
+            yaml_is_block_scalar_indicator("&a |-") && yaml_is_block_scalar_indicator("!!str >")
+        );
+        assert!(!yaml_is_block_scalar_indicator("&a value"));
+    }
+
+    #[test]
+    fn yaml_quoted_scalar_opening_on_next_line_hides_its_separator() {
+        let text = "a: 1\nnote:\n  \"line one\n---\n  still\"\nb: 2\n";
+        assert_eq!(split_yaml_docs(text, &line_starts(text)), vec![(0, 6)]);
+        // Control: a real separator still splits.
+        let two = "a: 1\nnote: \"x\"\n---\nb: 2\n";
+        assert_eq!(split_yaml_docs(two, &line_starts(two)).len(), 2);
+    }
+
+    #[test]
+    fn k8s_flow_metadata_and_data_keep_names_and_key_counts() {
+        let text = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: prod}\ndata: {a: \"1\", \"b\": \"2\"}\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: svc\nspec:\n  type: ClusterIP\n";
+        let out = shown("k8s.yaml", text);
+        assert!(out.contains("ConfigMap/prod/cfg [2 keys]"), "{out}");
+        assert!(out.contains("Service/svc [ClusterIP]"), "{out}");
+    }
+
+    #[test]
+    fn compose_flow_ports_split_only_at_top_level() {
+        let text = "services:\n  web:\n    image: nginx\n    ports: [{target: 80, published: 8080}, \"9000:9000\"]\n  db:\n    image: pg\n";
+        let out = shown("docker-compose.yml", text);
+        assert!(out.contains("ports=8080:80, 9000:9000]"), "{out}");
     }
 }

@@ -118,6 +118,8 @@ pub(crate) fn command_disables_justless(command: &str) -> bool {
         return false;
     }
     split_shell_stages(command).into_iter().any(|stage| {
+        // Subshells and brace groups: `(JUSTLESS_DISABLE=1 git status)`, `{ ...; }`.
+        let stage = stage.trim_start_matches(|c: char| c == '(' || c == '{' || c.is_whitespace());
         let Some(words) = shlex::split(stage) else {
             return false;
         };
@@ -207,6 +209,21 @@ fn split_shell_stages(command: &str) -> Vec<&str> {
                 b'\'' | b'"' => {
                     quote = Some(b);
                     i += 1;
+                }
+                // A comment runs to the end of the line and holds no stages.
+                b'#' if i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || b";&|(".contains(&bytes[i - 1]) =>
+                {
+                    let part = command[start..i].trim();
+                    if !part.is_empty() {
+                        stages.push(part);
+                    }
+                    i = bytes[i..]
+                        .iter()
+                        .position(|&c| c == b'\n')
+                        .map_or(bytes.len(), |p| i + p);
+                    start = i;
                 }
                 // Keep fd duplications (`2>&1`, `1>&2`) inside the current stage.
                 b'>' if bytes.get(i + 1) == Some(&b'&')
@@ -1724,7 +1741,7 @@ fn scan_cursor_in(
                 );
             }
         }
-    } else if base.join("agent-transcripts").is_dir() {
+    } else if is_regular_dir(&base.join("agent-transcripts")) {
         require_explicit_cwd = !base
             .file_name()
             .is_some_and(|n| slug_matches_workspace(&n.to_string_lossy(), &workspace.root));
@@ -4348,5 +4365,56 @@ mod label_secret_tests {
             assert_eq!(sanitize_discover_label(token), "other");
         }
         assert_eq!(sanitize_discover_label("cargo test".into()), "cargo test");
+    }
+
+    #[test]
+    fn disable_detection_skips_comments_and_sees_subshells_and_groups() {
+        use super::command_disables_justless as disables;
+        assert!(!disables("cargo test # && JUSTLESS_DISABLE=1 git status"));
+        assert!(!disables("cargo test #JUSTLESS_DISABLE=1"));
+        assert!(disables("(JUSTLESS_DISABLE=1 git status)"));
+        assert!(disables("{ JUSTLESS_DISABLE=1 git diff; }"));
+        assert!(disables("# note\nJUSTLESS_DISABLE=1 cargo test"));
+        // A `#` inside a word or quotes is not a comment.
+        assert!(disables("echo a#b && JUSTLESS_DISABLE=1 git status"));
+        assert!(disables("echo '#' && JUSTLESS_DISABLE=1 git status"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_fallback_never_follows_a_symlinked_transcripts_dir() {
+        use std::time::{Duration, SystemTime};
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
+        let root_str = ws.root.to_string_lossy().into_owned();
+        let lines = [
+            serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:00Z","message":{"content":[
+                {"type":"tool_use","id":"c1","name":"Shell","input":{"command":"cargo test"}}
+            ]}}).to_string(),
+            serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:01Z","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c1","content":"ok\n"}
+            ]}}).to_string(),
+        ]
+        .join("\n");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("t.jsonl"), &lines).unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir_all(real.join("agent-transcripts")).unwrap();
+        std::fs::write(real.join("agent-transcripts/t.jsonl"), &lines).unwrap();
+        let linked = temp.path().join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&outside, linked.join("agent-transcripts")).unwrap();
+
+        let none = crate::rewrite::Exclusions::default();
+        let since = SystemTime::now() - Duration::from_secs(3600);
+        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let scan = |base: &std::path::Path| {
+            super::scan_cursor_in(base, &ws, &none, since, since_ms).commands()
+        };
+        assert_eq!(scan(&real), 1);
+        assert_eq!(scan(&linked), 0);
     }
 }
