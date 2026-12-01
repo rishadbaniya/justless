@@ -403,15 +403,26 @@ fn indent_of(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
 }
 
-/// Strip leading YAML node properties (`!tag`, `!!str`, `&anchor`) before a scalar/flow value.
+/// Strip leading YAML node properties (`!tag`, `!!str`, `!<verbatim>`, `&anchor`)
+/// before a scalar/flow value or mapping key. Returns `""` when the slice holds only
+/// complete properties; leaves an unterminated verbatim tag (`!<...`) intact so callers
+/// fail closed.
 fn strip_yaml_properties(mut s: &str) -> &str {
     loop {
         s = s.trim_start_matches([' ', '\t']);
-        if matches!(s.bytes().next(), Some(b'!' | b'&')) {
-            if let Some((_, after)) = s.split_once([' ', '\t']) {
-                s = after;
-            } else {
+        if let Some(after) = s.strip_prefix("!<") {
+            let Some(end) = after.find('>') else {
                 break;
+            };
+            s = &after[end + 1..];
+        } else if matches!(s.bytes().next(), Some(b'!' | b'&')) {
+            match s.find([' ', '\t', ',', ']', '}']) {
+                Some(end) if matches!(s.as_bytes()[end], b' ' | b'\t') => s = &s[end..],
+                Some(end) => {
+                    s = &s[end..];
+                    break;
+                }
+                None => return "",
             }
         } else {
             break;
@@ -1285,27 +1296,67 @@ fn is_helm_notes_header(trimmed: &str) -> bool {
     trimmed == "NOTES:" || trimmed.starts_with("NOTES: ")
 }
 
-/// Whether `line` opens a YAML block scalar (`|`, `>`, `|-`, `|+`, `|2-`, `!!str |`, `&a |`, etc.).
-fn starts_yaml_block_scalar(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockScalarLine {
+    None,
+    Opens(usize),
+    Ambiguous,
+}
+
+/// Split a YAML mapping line (`[props] key: value`) at the first mapping `:` outside
+/// quotes after stripping leading YAML node properties (`&a`, `!tag`, `!<...>`).
+fn split_yaml_mapping(raw: &str) -> Option<(&str, &str)> {
+    let s = strip_yaml_properties(raw.trim_start_matches([' ', '\t']));
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    if matches!(first, b'#' | b'{' | b'[' | b'?') {
+        return None;
     }
-    let rest = match (trimmed.find(": "), trimmed.find(":\t")) {
-        (Some(a), Some(b)) => &trimmed[a.min(b) + 2..],
-        (Some(a), None) => &trimmed[a + 2..],
-        (None, Some(b)) => &trimmed[b + 2..],
-        (None, None) => {
-            if let Some(after) = trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("-\t"))
-            {
-                after
-            } else {
-                return false;
+    if matches!(first, b'"' | b'\'') {
+        let mut i = 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if first == b'"' && b == b'\\' {
+                i += 2;
+                continue;
             }
+            if b == first {
+                if first == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    return Some((&s[..=i], &s[j + 1..]));
+                }
+                return None;
+            }
+            i += 1;
         }
-    };
+        return None;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return None;
+        }
+        if b == b':' && bytes.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t')) {
+            let key = s[..i].trim_end_matches([' ', '\t']);
+            if key.is_empty() {
+                return None;
+            }
+            return Some((key, &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_yaml_block_scalar_header(rest: &str) -> bool {
     let val = strip_yaml_inline_comment(rest).trim();
     let val = strip_yaml_properties(val);
     let Some(tail) = val.strip_prefix(['|', '>']) else {
@@ -1326,6 +1377,49 @@ fn starts_yaml_block_scalar(line: &str) -> bool {
     true
 }
 
+/// Whether `line` opens a YAML block scalar (`|`, `>`, `|-`, `|+`, `|2-`, `!!str |`, `&a |`, etc.),
+/// returning the block scalar's parent column or `Ambiguous` when a line mixes block indicators
+/// with malformed quoted keys.
+fn classify_yaml_block_scalar(line: &str) -> BlockScalarLine {
+    let ind = indent_of(line);
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return BlockScalarLine::None;
+    }
+    let mut content = trimmed;
+    let mut last_dash_col = ind;
+    let mut saw_dash = false;
+    while let Some(rest) = content
+        .strip_prefix("- ")
+        .or_else(|| content.strip_prefix("-\t"))
+    {
+        last_dash_col = ind + (trimmed.len() - content.len());
+        content = rest.trim_start_matches([' ', '\t']);
+        saw_dash = true;
+    }
+    let key_col = ind + (trimmed.len() - content.len());
+
+    if let Some((_, val)) = split_yaml_mapping(content) {
+        return if is_yaml_block_scalar_header(val) {
+            BlockScalarLine::Opens(key_col)
+        } else {
+            BlockScalarLine::None
+        };
+    }
+    if saw_dash && is_yaml_block_scalar_header(content) {
+        return BlockScalarLine::Opens(last_dash_col);
+    }
+    let stripped = strip_yaml_properties(content);
+    if stripped.starts_with(['"', '\''])
+        && stripped
+            .rsplit_once(':')
+            .is_some_and(|(_, tail)| is_yaml_block_scalar_header(tail))
+    {
+        return BlockScalarLine::Ambiguous;
+    }
+    BlockScalarLine::None
+}
+
 /// Multiline YAML scalar & flow-collection nesting state tracked across lines so
 /// scalar bodies and multiline `{...}`/`[...]` flow mappings cannot forge col-0
 /// directives (`kind:`, `type:`, `WARNING:`, `NOTES:`).
@@ -1335,6 +1429,8 @@ struct YamlState {
     flow_depth: usize,
     /// Whether the current entry at `flow_depth == 1` has already seen its key/value `:`.
     flow_entry_has_colon: bool,
+    /// Set when a multiline quoted key closes into `:`, which cannot be screened line by line.
+    ambiguous: bool,
 }
 
 impl YamlState {
@@ -1351,7 +1447,9 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut flow_keys = 0usize;
-    let mut expect_token = state.open_quote.is_none();
+    let started_in_quote = state.open_quote.is_some();
+    let mut closed_multiline_quote = false;
+    let mut expect_token = !started_in_quote;
     let mut just_closed_quote = false;
     let mut saw_block_colon = false;
 
@@ -1368,6 +1466,9 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
                     state.open_quote = None;
                     expect_token = false;
                     just_closed_quote = true;
+                    if started_in_quote {
+                        closed_multiline_quote = true;
+                    }
                 }
                 i += 1;
             }
@@ -1380,6 +1481,9 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
                     state.open_quote = None;
                     expect_token = false;
                     just_closed_quote = true;
+                    if started_in_quote {
+                        closed_multiline_quote = true;
+                    }
                 }
                 i += 1;
             }
@@ -1392,10 +1496,21 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
                     continue;
                 }
                 if expect_token && matches!(b, b'!' | b'&') {
-                    // Skip YAML tag (`!!str`, `!tag`) or anchor (`&a`) before the token.
-                    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b',' | b']' | b'}')
-                    {
-                        i += 1;
+                    if b == b'!' && bytes.get(i + 1) == Some(&b'<') {
+                        i += 2;
+                        while i < bytes.len() && bytes[i] != b'>' {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    } else {
+                        // Skip YAML tag (`!!str`, `!tag`) or anchor (`&a`) before the token.
+                        while i < bytes.len()
+                            && !matches!(bytes[i], b' ' | b'\t' | b',' | b']' | b'}')
+                        {
+                            i += 1;
+                        }
                     }
                     continue;
                 }
@@ -1453,6 +1568,9 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
                             continue;
                         }
                     } else if !saw_block_colon && (just_closed_quote || next_ws_or_eol) {
+                        if closed_multiline_quote && just_closed_quote {
+                            state.ambiguous = true;
+                        }
                         saw_block_colon = true;
                         expect_token = true;
                         just_closed_quote = false;
@@ -1511,11 +1629,14 @@ enum KindValue {
 }
 
 /// Classify the raw text after `kind:` without decoding it, failing closed on anything
-/// that could spell `Secret` through YAML escapes, aliases or multi-line scalars.
+/// that could spell `*Secret` / `*SecretList` through YAML escapes, aliases or multi-line scalars.
 fn classify_kind_value(raw: &str) -> KindValue {
     let s = strip_yaml_properties(raw.trim());
-    if s.is_empty() || s.starts_with('#') || s.starts_with(['!', '&']) {
+    if s.is_empty() || s.starts_with('#') {
         return KindValue::Empty;
+    }
+    if s.starts_with(['!', '&']) {
+        return KindValue::Secret;
     }
     let value = match s.as_bytes()[0] {
         b'*' | b'|' | b'>' | b'{' | b'[' => return KindValue::Secret,
@@ -1538,29 +1659,27 @@ fn classify_kind_value(raw: &str) -> KindValue {
         }
         _ => strip_yaml_inline_comment(s).trim(),
     };
-    if value.eq_ignore_ascii_case("Secret") || value.eq_ignore_ascii_case("SecretList") {
+    if ends_with_ascii_icase(value, "secret") || ends_with_ascii_icase(value, "secretlist") {
         KindValue::Secret
-    } else if value.len() >= 4
-        && value
-            .get(value.len() - 4..)
-            .is_some_and(|t| t.eq_ignore_ascii_case("List"))
-    {
+    } else if ends_with_ascii_icase(value, "list") {
         KindValue::List
     } else {
         KindValue::Other
     }
 }
 
-/// Whether a raw mapping key may be `kind` (case-insensitive, or a double-quoted key with
-/// escapes that could decode to it).
+/// Whether a raw mapping key may be `kind` (case-insensitive, or an alias / double-quoted
+/// key with escapes that could decode to it, after stripping any YAML node properties).
 fn yaml_key_may_be_kind(raw_key: &str) -> bool {
-    let k = raw_key.trim();
-    unquote_yaml(k).eq_ignore_ascii_case("kind") || (k.starts_with('"') && k.contains('\\'))
+    let k = strip_yaml_properties(raw_key.trim());
+    unquote_yaml(k).eq_ignore_ascii_case("kind")
+        || (k.starts_with('"') && k.contains('\\'))
+        || k.starts_with('*')
 }
 
 #[inline]
 fn starts_yaml_doc_key(trimmed: &str) -> bool {
-    let Some((k, _)) = trimmed.split_once(':') else {
+    let Some((k, _)) = split_yaml_mapping(trimmed) else {
         return false;
     };
     matches!(
@@ -1578,7 +1697,7 @@ fn starts_yaml_doc_key(trimmed: &str) -> bool {
     )
 }
 
-/// Detect `kind: Secret` / `kind: SecretList` inside inline or multiline YAML flow syntax.
+/// Detect `kind: *Secret` / `kind: *SecretList` inside inline or multiline YAML flow syntax.
 fn flow_line_has_secret_kind(line: &str) -> bool {
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -1603,7 +1722,8 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
         if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
             break;
         }
-        let at_key_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'[');
+        let at_key_boundary =
+            i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'[' | b'>');
         if at_key_boundary {
             let ci = |at: usize, pat: &[u8]| {
                 bytes
@@ -1626,6 +1746,15 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
                     j += 1;
                 }
                 (escaped && j < bytes.len()).then_some(j + 1)
+            } else if b == b'*' {
+                // An alias key (`*k: Secret`) may resolve to `kind`.
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && !matches!(bytes[j], b' ' | b'\t' | b':' | b',' | b'}' | b']')
+                {
+                    j += 1;
+                }
+                (j > i + 1).then_some(j)
             } else {
                 None
             };
@@ -1634,7 +1763,7 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
                     j += 1;
                 }
                 if bytes.get(j) == Some(&b':') {
-                    let rest = &line[j + 1..];
+                    let rest = strip_yaml_properties(&line[j + 1..]);
                     let val_raw = rest.split_once([',', '}', ']']).map_or(rest, |(v, _)| v);
                     if matches!(
                         classify_kind_value(val_raw),
@@ -1684,6 +1813,9 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
                 has_nested_secret = true;
             }
             yaml_state = advance_yaml_state(raw, yaml_state).0;
+            if yaml_state.ambiguous {
+                return None;
+            }
             continue;
         }
         if let Some(base_ind) = block_scalar_indent {
@@ -1697,7 +1829,7 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
         }
         if !seen_content {
             seen_content = true;
-            if strip_yaml_properties(trimmed).starts_with(['{', '[']) {
+            if strip_yaml_properties(trimmed).starts_with(['{', '[', '|', '>']) {
                 return None;
             }
         }
@@ -1707,9 +1839,9 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
         {
             let mapping_like = trimmed == "-"
                 || trimmed.starts_with("- ")
-                || trimmed.ends_with(':')
-                || trimmed.contains(": ");
-            let class = if trimmed.starts_with(['"', '\'']) || !mapping_like {
+                || trimmed.starts_with("-\t")
+                || split_yaml_mapping(trimmed).is_some();
+            let class = if !mapping_like {
                 classify_kind_value(trimmed)
             } else {
                 KindValue::Other
@@ -1728,7 +1860,7 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
             if content.starts_with(['{', '[', '?']) {
                 return None;
             }
-            if let Some((k, v)) = trimmed.split_once(':') {
+            if let Some((k, v)) = split_yaml_mapping(trimmed) {
                 if yaml_key_may_be_kind(k) {
                     match classify_kind_value(v) {
                         KindValue::Secret => return Some(true),
@@ -1746,13 +1878,19 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
                 }
             }
         } else {
-            let content = trimmed
+            let mut content = trimmed;
+            while let Some(rest) = content
                 .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("-\t"))
-                .unwrap_or(trimmed)
-                .trim_start();
+                .or_else(|| content.strip_prefix("-\t"))
+            {
+                content = rest.trim_start();
+            }
             let key_col = ind + (trimmed.len() - content.len());
-            if let Some((k, v)) = content.split_once(':')
+            let stripped = strip_yaml_properties(content);
+            if stripped == "?" || stripped.starts_with("? ") || stripped.starts_with("?\t") {
+                return None;
+            }
+            if let Some((k, v)) = split_yaml_mapping(content)
                 && yaml_key_may_be_kind(k)
             {
                 match classify_kind_value(v) {
@@ -1765,10 +1903,12 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
             }
         }
 
-        if starts_yaml_block_scalar(raw) {
-            block_scalar_indent = Some(ind);
-        } else {
-            yaml_state = advance_yaml_state(raw, YamlState::default()).0;
+        match classify_yaml_block_scalar(raw) {
+            BlockScalarLine::Opens(base_ind) => block_scalar_indent = Some(base_ind),
+            BlockScalarLine::Ambiguous => return None,
+            BlockScalarLine::None => {
+                yaml_state = advance_yaml_state(raw, YamlState::default()).0;
+            }
         }
     }
 
@@ -1821,6 +1961,9 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
         }
         if split_state.in_multiline() {
             split_state = advance_yaml_state(line, split_state).0;
+            if split_state.ambiguous {
+                return None;
+            }
             continue;
         }
         if let Some(base_ind) = split_block_indent {
@@ -1832,10 +1975,12 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
         if trimmed.starts_with('#') {
             continue;
         }
-        if starts_yaml_block_scalar(line) {
-            split_block_indent = Some(indent_of(line));
-        } else {
-            split_state = advance_yaml_state(line, YamlState::default()).0;
+        match classify_yaml_block_scalar(line) {
+            BlockScalarLine::Opens(base_ind) => split_block_indent = Some(base_ind),
+            BlockScalarLine::Ambiguous => return None,
+            BlockScalarLine::None => {
+                split_state = advance_yaml_state(line, YamlState::default()).0;
+            }
         }
     }
     if !lines.is_empty() && chunk_start <= lines.len() {
@@ -1933,10 +2078,12 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
                     warnings.push((line_no, trimmed));
                 }
                 if !trimmed.starts_with('#') {
-                    if starts_yaml_block_scalar(line) {
-                        block_scalar_indent = Some(ind);
-                    } else {
-                        yaml_state = advance_yaml_state(line, YamlState::default()).0;
+                    match classify_yaml_block_scalar(line) {
+                        BlockScalarLine::Opens(base_ind) => block_scalar_indent = Some(base_ind),
+                        BlockScalarLine::Ambiguous => return None,
+                        BlockScalarLine::None => {
+                            yaml_state = advance_yaml_state(line, YamlState::default()).0;
+                        }
                     }
                 }
             }
@@ -2194,6 +2341,7 @@ fn parse_helm_doc<'a>(
     let mut sa_list_item_indent: Option<usize> = None;
 
     let mut top_section = "";
+    let mut seen_data_section = false;
     let mut in_scale_target_ref = false;
     let mut scale_ref_indent = 0usize;
     let mut in_crd_names = false;
@@ -2237,13 +2385,17 @@ fn parse_helm_doc<'a>(
             continue;
         }
 
-        let flow_keys = if starts_yaml_block_scalar(raw) {
-            block_scalar_indent = Some(ind);
-            0
-        } else {
-            let (next_state, keys) = advance_yaml_state(raw, YamlState::default());
-            yaml_state = next_state;
-            keys
+        let flow_keys = match classify_yaml_block_scalar(raw) {
+            BlockScalarLine::Opens(base_ind) => {
+                block_scalar_indent = Some(base_ind);
+                0
+            }
+            BlockScalarLine::Ambiguous => return None,
+            BlockScalarLine::None => {
+                let (next_state, keys) = advance_yaml_state(raw, YamlState::default());
+                yaml_state = next_state;
+                keys
+            }
         };
 
         // Handle indent-0 YAML sequence items under top-level lists (`rules:`, `imagePullSecrets:`, `secrets:`).
@@ -2285,7 +2437,7 @@ fn parse_helm_doc<'a>(
             if !doc_is_secret && is_warning_or_error(raw) && !trimmed.starts_with("apiVersion:") {
                 continue;
             }
-            if let Some((k, v)) = trimmed.split_once(':') {
+            if let Some((k, v)) = split_yaml_mapping(trimmed) {
                 let key = unquote_yaml(k);
                 let val = unquote_yaml(v);
                 if doc_is_secret
@@ -2318,15 +2470,24 @@ fn parse_helm_doc<'a>(
                         api_version = val;
                     }
                     "kind" if kind.is_empty() && !val.is_empty() => kind = val,
-                    "type" if secret_type.is_none() && !val.is_empty() => secret_type = Some(val),
+                    "type"
+                        if secret_type.is_none()
+                            && !seen_data_section
+                            && !yaml_state.in_multiline()
+                            && !val.is_empty()
+                            && !strip_yaml_properties(v).starts_with(['{', '[', '|', '>']) =>
+                    {
+                        secret_type = Some(val);
+                    }
                     "automountServiceAccountToken" if !doc_is_secret && !val.is_empty() => {
                         sa_automount = Some(val);
                     }
                     "aggregationRule" if !doc_is_secret => has_aggregation_rule = true,
-                    "data" | "binaryData" | "stringData"
-                        if strip_yaml_properties(v).starts_with('{') =>
-                    {
-                        data_keys += flow_keys;
+                    "data" | "binaryData" | "stringData" => {
+                        seen_data_section = true;
+                        if strip_yaml_properties(v).starts_with('{') {
+                            data_keys += flow_keys;
+                        }
                     }
                     _ => {}
                 }
@@ -5453,5 +5614,91 @@ spec:
             "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  a: \"x\n...\nWARNING: {leak}\"\n"
         );
         assert_eq!(helm_view(&quoted), None);
+    }
+
+    #[test]
+    fn helm_quoted_key_block_scalar_and_list_items_do_not_desync_or_leak() {
+        let leak_flow = "LEAK_FLOW_TYPE_1A";
+        let leak_warn = "LEAK_BLOCK_WARN_1B";
+        let leak_list = "LEAK_LIST_SECRET_1C";
+
+        // 1. Quoted key with `: ` opening a block scalar containing `"` must not
+        //    desync `open_quote` or leak flow `stringData` via col-0 `type:`.
+        let quoted_block = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: prod-db\n  namespace: prod\n  annotations:\n    \"a: b\": |\n      \"\nstringData: {{\n  a: \"1\",\ntype: {leak_flow}\n}}\nWARNING: {leak_warn}\nNOTES:\n  {leak_warn}\n"
+        );
+        let view = helm_view(&quoted_block).expect("compacts safely");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        assert!(view.contains("Secret/prod-db (2 keys)"), "{view}");
+        for forbidden in [leak_flow, leak_warn, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // 2. Quoted key block scalar BEFORE `kind: Secret` must not hide `kind: Secret`.
+        let block_before_kind = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nmetadata:\n  name: hidden-sec\n  annotations:\n    \"a: b\": |\n      \"\nkind: Secret\nstringData:\n  k: {leak_warn}\nWARNING: {leak_warn}\nNOTES:\n  {leak_warn}\n"
+        );
+        let view = helm_view(&block_before_kind).expect("compacts safely");
+        assert!(view.contains("Secret/hidden-sec (1 keys)"), "{view}");
+        for forbidden in [leak_warn, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // 3. `- "x: | # a": 1` in `kind: List` must NOT trigger block-scalar mode
+        //    and skip nested `kind: Secret`.
+        let list_with_quoted_pipe = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems:\n  - \"x: | # a\": 1\n    kind: Secret\n    metadata:\n      name: nested-sec\n    stringData:\n      k: {leak_list}\nWARNING: {leak_list}\nNOTES:\n  {leak_list}\n"
+        );
+        let view = helm_view(&list_with_quoted_pipe).expect("compacts safely");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        for forbidden in [leak_list, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // 4. Ambiguous quoted key mixed with block indicator fails closed.
+        let ambiguous = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: bad\n  annotations:\n    \"a\" b: |\n      \"\n"
+        );
+        assert_eq!(helm_view(&ambiguous), None);
+    }
+
+    #[test]
+    fn helm_verbatim_tags_escaped_list_keys_and_external_secret_are_screened() {
+        let leak_a = "LEAK_VERBATIM_TAG_2A";
+        let leak_b = "LEAK_LIST_ESCAPED_2B";
+        let leak_c = "LEAK_EXT_SECRET_2C";
+
+        // (a) Verbatim tag on `kind:` and `stringData:`.
+        let verbatim = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\n!<tag:yaml.org,2002:str> kind: Secret\nmetadata:\n  name: tag-sec\n  namespace: prod\n!<tag:yaml.org,2002:str> stringData:\n  k: {leak_a}\nWARNING: {leak_a}\nNOTES:\n  {leak_a}\n"
+        );
+        let view = helm_view(&verbatim).expect("compacts safely");
+        assert!(view.contains("Secret/tag-sec (1 keys)"), "{view}");
+        for forbidden in [leak_a, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // (b) `kind: List` item with tagged escaped key `!!str "ki\x6ed": Secret`.
+        let list_escaped = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems:\n  - !!str \"ki\\x6ed\": Secret\n    metadata:\n      name: esc-sec\n    stringData:\n      k: {leak_b}\nWARNING: {leak_b}\nNOTES:\n  {leak_b}\n"
+        );
+        let view = helm_view(&list_escaped).unwrap_or_default();
+        for forbidden in [leak_b, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // (c) `kind: ExternalSecret` and `ExternalSecretList` screened like `Secret`.
+        let ext_secret = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: ext-db\n  namespace: prod\nspec:\n  target:\n    name: db-creds\nWARNING: {leak_c}\nNOTES:\n  {leak_c}\n"
+        );
+        let view = helm_view(&ext_secret).expect("compacts safely");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+        assert!(
+            view.contains("ExternalSecret/ext-db (external-secrets.io/v1beta1)"),
+            "{view}"
+        );
+        for forbidden in [leak_c, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
     }
 }

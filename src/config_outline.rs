@@ -15,6 +15,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// Byte threshold above which single-line/minified JSON, CSS, or XML files
 /// still produce structural sections using exact byte spans.
@@ -478,9 +481,9 @@ fn yaml_redact_signatures(
     }
 }
 
-/// Strip a leading document marker (`--- `) and sequence dashes (`- `).
+/// Strip a leading UTF-8 BOM, document marker (`--- `), and sequence dashes (`- `).
 fn yaml_strip_line_prefixes(line: &str) -> &str {
-    let mut t = line.trim();
+    let mut t = line.trim_start_matches('\u{feff}').trim();
     if let Some(rest) = t.strip_prefix("---")
         && (rest.is_empty() || rest.starts_with([' ', '\t']))
     {
@@ -494,36 +497,122 @@ fn yaml_strip_line_prefixes(line: &str) -> &str {
     t
 }
 
+/// Token patterns matching `redact.rs` so no API key, private key, JWT, or auth header
+/// can leak via a YAML outline signature or text-page fallback line.
+static YAML_SECRET_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"-----BEGIN[ A-Z0-9_-]{0,40}PRIVATE KEY",
+        r"|LS0tLS1CRUdJTi[A-Za-z0-9+/]{20,}",
+        r"|\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b",
+        r"|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
+        r"|\bgl(?:pat|dt|rt|ptt)-[A-Za-z0-9_-]{16,}\b",
+        r"|\bxox[abposre]-[A-Za-z0-9-]{10,}\b|\bxapp-\d-[A-Za-z0-9-]{10,}\b|hooks\.slack\.com/",
+        r"|\b[rs]k_(?:live|test|prod)_[A-Za-z0-9]{10,}\b",
+        r"|\bsk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b",
+        r"|\bAIza[A-Za-z0-9_-]{30,}\b",
+        r"|\bnpm_[A-Za-z0-9]{30,}\b",
+        r"|pypi-AgEIcHlwaS5vcmc",
+        r"|\bhf_[A-Za-z]{30,}\b",
+        r"|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        r"|(?i)\b(?:bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]{8,}",
+    ))
+    .expect("yaml secret token pattern")
+});
+
 fn yaml_is_secret_data_key(key: &str) -> bool {
     matches!(key, "data" | "stringData" | "binaryData")
 }
 
 fn yaml_text_names_credential(lower: &str) -> bool {
-    [
+    const SUBSTRINGS: &[&str] = &[
         "secret",
         "token",
         "password",
         "passwd",
+        "passphrase",
+        "pass_phrase",
+        "pass-phrase",
+        "pass.phrase",
         "credential",
         "apikey",
         "api_key",
         "api-key",
+        "api.key",
+        "access_key",
+        "access-key",
+        "access.key",
+        "accesskey",
+        "private_key",
+        "private-key",
+        "private.key",
+        "privatekey",
         "private",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
-}
-
-fn yaml_value_is_sensitive(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    if yaml_text_names_credential(&lower) {
+    ];
+    if SUBSTRINGS.iter().any(|word| lower.contains(word)) {
         return true;
     }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            matches!(
+                part,
+                "pass" | "pwd" | "creds" | "cred" | "cookie" | "jwt" | "dsn"
+            )
+        })
+}
+
+fn yaml_has_credential_url(value: &str) -> bool {
     // `scheme://user:pass@host`
-    lower.split("://").skip(1).any(|rest| {
+    value.split("://").skip(1).any(|rest| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         authority.contains('@')
     })
+}
+
+/// Detect `ENV_KEY=value` lines (such as Compose `environment:` list items) whose LHS
+/// names a secret/key/auth variable and whose RHS is non-empty.
+fn yaml_env_assignment_is_sensitive(line: &str) -> bool {
+    let clean = unquote(strip_yaml_comment(line).trim()).trim();
+    let Some((lhs, rhs)) = clean.split_once('=') else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if lhs.is_empty()
+        || rhs.is_empty()
+        || !lhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let lower = lhs.to_ascii_lowercase();
+    yaml_text_names_credential(&lower)
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| matches!(part, "key" | "auth" | "cert" | "signing" | "bearer"))
+}
+
+fn yaml_value_is_sensitive(value: &str) -> bool {
+    if YAML_SECRET_TOKEN.is_match(value) || yaml_has_credential_url(value) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    yaml_text_names_credential(&lower) || yaml_env_assignment_is_sensitive(value)
+}
+
+/// Extract a single-line non-flow, non-block, non-sensitive YAML scalar value safe to
+/// include in an outline label (`Section.name`).
+fn yaml_safe_scalar(raw: &str) -> Option<&str> {
+    if yaml_is_block_scalar_indicator(raw) {
+        return None;
+    }
+    let stripped = yaml_strip_node_props(strip_yaml_comment(raw).trim());
+    if stripped.starts_with(['{', '[']) {
+        return None;
+    }
+    let clean = yaml_clean_scalar(stripped);
+    (!clean.is_empty() && !yaml_value_is_sensitive(clean)).then_some(clean)
 }
 
 fn yaml_signature_is_sensitive(sig: &str) -> bool {
@@ -532,11 +621,18 @@ fn yaml_signature_is_sensitive(sig: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with(['{', '[']) {
+        let stripped_line = yaml_strip_node_props(line);
+        if stripped_line.starts_with(['{', '[']) {
             return true;
         }
         if let Some((key, value)) = yaml_mapping_key(line) {
-            if yaml_is_secret_data_key(key)
+            let stripped_val = yaml_strip_node_props(strip_yaml_comment(value).trim());
+            if stripped_val.starts_with(['{', '['])
+                || yaml_is_secret_data_key(key)
+                || (stripped_line.starts_with('"')
+                    && key.contains('\\')
+                    && !stripped_val.is_empty())
+                || key.eq_ignore_ascii_case("authorization")
                 || yaml_text_names_credential(&key.to_ascii_lowercase())
                 || yaml_value_is_sensitive(value)
             {
@@ -550,8 +646,9 @@ fn yaml_signature_is_sensitive(sig: &str) -> bool {
 }
 
 fn yaml_kind_is_secret(value: &str) -> bool {
-    // A quoted kind with escapes (`"Sec\u0072et"`) fails closed.
-    if value.contains('\\') {
+    // Aliases (`*k`), block/flow indicators, unterminated tags, or escaped quoted kinds
+    // (`"Sec\u0072et"`) fail closed.
+    if value.starts_with(['*', '|', '>', '{', '[', '!', '&']) || value.contains('\\') {
         return true;
     }
     let lower = value.to_ascii_lowercase();
@@ -571,25 +668,39 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
+        let stripped_t = yaml_strip_node_props(t);
         if first_content {
             first_content = false;
-            flow_doc = t.starts_with(['{', '[']);
+            flow_doc = stripped_t.starts_with(['{', '[']);
         }
-        if std::mem::take(&mut pending_kind) && yaml_kind_is_secret(yaml_clean_scalar(t)) {
-            return true;
-        }
-        if let Some(("kind", value)) = yaml_mapping_key(t) {
-            let clean = yaml_clean_scalar(yaml_strip_node_props(value));
-            if clean.is_empty() {
+        if std::mem::take(&mut pending_kind) {
+            let next_val = yaml_strip_node_props(strip_yaml_comment(t).trim());
+            let clean = yaml_clean_scalar(next_val);
+            if clean.is_empty() && t.starts_with(['!', '&']) {
                 pending_kind = true;
             } else if yaml_kind_is_secret(clean) {
                 return true;
             }
         }
+        if let Some((key, value)) = yaml_mapping_key(t) {
+            let may_be_kind = key.eq_ignore_ascii_case("kind")
+                || (stripped_t.starts_with('"') && key.contains('\\'))
+                || stripped_t.starts_with('*');
+            if may_be_kind {
+                let stripped_val = yaml_strip_node_props(strip_yaml_comment(value).trim());
+                let clean = yaml_clean_scalar(stripped_val);
+                if clean.is_empty() {
+                    pending_kind = true;
+                } else if yaml_kind_is_secret(clean) {
+                    return true;
+                }
+            }
+        }
         let lower = t.to_ascii_lowercase();
         if (flow_doc || t.contains(['{', '[']))
-            && lower.contains("kind")
-            && lower.contains("secret")
+            && ((lower.contains("kind") && (lower.contains("secret") || t.contains('*')))
+                || t.contains("\\u")
+                || t.contains("\\x"))
         {
             return true;
         }
@@ -597,12 +708,29 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
     false
 }
 
-/// Strip leading YAML node properties (`&anchor`, `!tag`, `!!str`).
+/// Strip leading YAML node properties (`&anchor`, `!tag`, `!!str`, `!<verbatim>`).
 fn yaml_strip_node_props(raw: &str) -> &str {
     let mut rest = raw.trim_start();
-    while rest.starts_with(['&', '!']) {
-        let end = rest.find([' ', '\t']).unwrap_or(rest.len());
-        rest = rest[end..].trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("!<") {
+            let Some(end) = after.find('>') else {
+                break;
+            };
+            rest = after[end + 1..].trim_start();
+        } else if rest.starts_with(['&', '!']) {
+            let end = rest.find([' ', '\t', ',', ']', '}']).unwrap_or(rest.len());
+            if rest
+                .as_bytes()
+                .get(end)
+                .is_some_and(|b| matches!(b, b',' | b']' | b'}'))
+            {
+                rest = &rest[end..];
+                break;
+            }
+            rest = rest[end..].trim_start();
+        } else {
+            break;
+        }
     }
     rest
 }
@@ -635,13 +763,37 @@ fn yaml_structured_sections(
     yaml_single_doc_sections(text, line_starts, start, end, None)
 }
 
+fn yaml_line<'a>(text: &'a str, line_starts: &[usize], idx: usize) -> &'a str {
+    let raw = line_text(text, line_starts, idx);
+    if idx == 0 {
+        raw.strip_prefix('\u{feff}').unwrap_or(raw)
+    } else {
+        raw
+    }
+}
+
+/// Whether a trimmed line is a bare `---` separator (or `---` followed only by
+/// whitespace or a `#` comment) with no inline document content on the same line.
+fn yaml_is_bare_doc_sep(trimmed: &str) -> bool {
+    if trimmed == "---" {
+        return true;
+    }
+    trimmed
+        .strip_prefix("--- ")
+        .or_else(|| trimmed.strip_prefix("---\t"))
+        .is_some_and(|after| {
+            let rest = after.trim();
+            rest.is_empty() || rest.starts_with('#')
+        })
+}
+
 fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
     let mut markers = Vec::new();
     let mut block_indent: Option<usize> = None;
     let mut quoted: Option<u8> = None;
 
     for idx in 0..line_starts.len() {
-        let line = line_text(text, line_starts, idx);
+        let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if quoted.is_some() {
             advance_yaml_quoted(trimmed, &mut quoted);
@@ -659,6 +811,15 @@ fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
             && (trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---\t"))
         {
             markers.push(idx);
+            if let Some(after) = trimmed
+                .strip_prefix("--- ")
+                .or_else(|| trimmed.strip_prefix("---\t"))
+            {
+                let rest = after.trim();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    advance_yaml_quoted(rest, &mut quoted);
+                }
+            }
             continue;
         }
         if let Some(parent) = yaml_block_scalar_parent_indent(indent, trimmed) {
@@ -674,13 +835,11 @@ fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
 
     let has_content = |a: usize, b: usize| {
         (a..b).any(|i| {
-            let t = line_text(text, line_starts, i).trim();
+            let t = yaml_line(text, line_starts, i).trim();
             !t.is_empty()
                 && !t.starts_with('#')
                 && !t.starts_with('%')
-                && t != "---"
-                && !t.starts_with("--- ")
-                && !t.starts_with("---\t")
+                && !yaml_is_bare_doc_sep(t)
                 && t != "..."
         })
     };
@@ -710,12 +869,10 @@ fn yaml_multi_doc_sections(
             .unwrap_or_else(|| format!("doc-{}", idx + 1));
         let sig_line = (start..end)
             .find(|&i| {
-                let t = line_text(text, line_starts, i).trim();
-                !t.is_empty()
-                    && !t.starts_with('#')
-                    && t != "---"
-                    && !t.starts_with("--- ")
-                    && !t.starts_with("---\t")
+                let t = line_text(text, line_starts, i)
+                    .trim_start_matches('\u{feff}')
+                    .trim();
+                !t.is_empty() && !t.starts_with('#') && !yaml_is_bare_doc_sep(t)
             })
             .unwrap_or(start);
         out.push(Section {
@@ -752,17 +909,28 @@ fn yaml_doc_label(text: &str, line_starts: &[usize], start: usize, end: usize) -
             in_metadata = false;
             meta_indent = None;
             if let Some((k, v)) = yaml_mapping_key(trimmed) {
-                let clean = yaml_clean_scalar(v);
+                let stripped = yaml_strip_node_props(strip_yaml_comment(v).trim());
+                let clean = yaml_clean_scalar(stripped);
                 match k {
-                    "kind" if !clean.is_empty() => kind = Some(clean.to_owned()),
-                    "name" if !clean.is_empty() => top_name = Some(clean.to_owned()),
+                    "kind"
+                        if !clean.is_empty()
+                            && !stripped.starts_with(['{', '['])
+                            && !yaml_is_block_scalar_indicator(v) =>
+                    {
+                        kind = Some(clean.to_owned());
+                    }
+                    "name" => {
+                        if let Some(safe) = yaml_safe_scalar(v) {
+                            top_name = Some(safe.to_owned());
+                        }
+                    }
                     "metadata" => {
                         in_metadata = true;
                         if let Some(entries) = yaml_flow_mapping_entries(v)
                             && let Some((_, name)) = entries.iter().find(|(k, _)| *k == "name")
-                            && !yaml_clean_scalar(name).is_empty()
+                            && let Some(safe) = yaml_safe_scalar(name)
                         {
-                            meta_name = Some(yaml_clean_scalar(name).to_owned());
+                            meta_name = Some(safe.to_owned());
                         }
                     }
                     _ => {}
@@ -772,11 +940,9 @@ fn yaml_doc_label(text: &str, line_starts: &[usize], start: usize, end: usize) -
             let target = *meta_indent.get_or_insert(indent);
             if indent == target
                 && let Some(("name", v)) = yaml_mapping_key(trimmed)
+                && let Some(safe) = yaml_safe_scalar(v)
             {
-                let clean = yaml_clean_scalar(v);
-                if !clean.is_empty() {
-                    meta_name = Some(clean.to_owned());
-                }
+                meta_name = Some(safe.to_owned());
             }
         }
         true
@@ -891,7 +1057,7 @@ fn yaml_first_child_indent(
     end: usize,
 ) -> Option<usize> {
     for idx in start..end {
-        let line = line_text(text, line_starts, idx);
+        let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -922,12 +1088,14 @@ fn yaml_keys_at_indent(
 }
 
 fn yaml_mapping_key(trimmed: &str) -> Option<(&str, &str)> {
+    let trimmed = yaml_strip_node_props(trimmed.trim_start_matches('\u{feff}').trim());
     if trimmed.starts_with(['#', '-', '?', '{', '[']) || trimmed == "---" || trimmed == "..." {
         return None;
     }
     let bytes = trimmed.as_bytes();
     let mut quote: Option<u8> = None;
     let mut escaped = false;
+    let mut just_closed_quote = false;
     let mut idx = 0;
     while idx < bytes.len() {
         let b = bytes[idx];
@@ -939,6 +1107,7 @@ fn yaml_mapping_key(trimmed: &str) -> Option<(&str, &str)> {
                     escaped = true;
                 } else if b == b'"' {
                     quote = None;
+                    just_closed_quote = true;
                 }
             }
             Some(b'\'') => {
@@ -947,15 +1116,17 @@ fn yaml_mapping_key(trimmed: &str) -> Option<(&str, &str)> {
                         idx += 1;
                     } else {
                         quote = None;
+                        just_closed_quote = true;
                     }
                 }
             }
             Some(_) => {}
             None => match b {
                 b'"' | b'\'' if idx == 0 => quote = Some(b),
+                b' ' | b'\t' => {}
                 b':' => {
                     let next = bytes.get(idx + 1).copied();
-                    if matches!(next, None | Some(b' ' | b'\t')) {
+                    if just_closed_quote || matches!(next, None | Some(b' ' | b'\t')) {
                         let key = unquote(&trimmed[..idx]);
                         if key.is_empty() {
                             return None;
@@ -963,8 +1134,9 @@ fn yaml_mapping_key(trimmed: &str) -> Option<(&str, &str)> {
                         let rest = trimmed[idx + 1..].trim();
                         return Some((key, rest));
                     }
+                    just_closed_quote = false;
                 }
-                _ => {}
+                _ => just_closed_quote = false,
             },
         }
         idx += 1;
@@ -1195,7 +1367,7 @@ fn yaml_visit_lines(
     let mut block_indent: Option<usize> = None;
     let mut quoted: Option<u8> = None;
     for idx in start..end {
-        let line = line_text(text, line_starts, idx);
+        let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if quoted.is_some() {
             advance_yaml_quoted(trimmed, &mut quoted);
@@ -1416,7 +1588,7 @@ fn parse_workflow_steps(
 ) -> Vec<WorkflowStep> {
     let mut step_indent: Option<usize> = None;
     for idx in start..end {
-        let line = line_text(text, line_starts, idx);
+        let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1434,7 +1606,7 @@ fn parse_workflow_steps(
     let mut starts = Vec::new();
     let mut block_indent: Option<usize> = None;
     for idx in start..end {
-        let line = line_text(text, line_starts, idx);
+        let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1491,7 +1663,7 @@ fn workflow_step_label(
     };
 
     for idx in start..end {
-        let line = line_text(text, line_starts, idx);
+        let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1834,9 +2006,12 @@ fn parse_compose_build(
     next: usize,
     inline_val: &str,
 ) -> Option<String> {
-    let clean = yaml_clean_scalar(inline_val);
-    if !clean.is_empty() && !yaml_is_block_scalar_indicator(inline_val) && !clean.starts_with('{') {
-        return Some(clean.to_owned());
+    let stripped_inline = yaml_strip_node_props(strip_yaml_comment(inline_val).trim());
+    if !stripped_inline.is_empty()
+        && !yaml_is_block_scalar_indicator(inline_val)
+        && !stripped_inline.starts_with(['{', '['])
+    {
+        return yaml_safe_scalar(inline_val).map(str::to_owned);
     }
     let child_indent = yaml_first_child_indent(text, line_starts, first + 1, next)?;
     let children = yaml_keys_at_indent(text, line_starts, first + 1, next, child_indent);
@@ -1844,10 +2019,9 @@ fn parse_compose_build(
     let mut dockerfile = None;
     for (cline, ckey) in &children {
         if let Some((_, raw)) = yaml_mapping_key(line_text(text, line_starts, *cline).trim()) {
-            let val = yaml_clean_scalar(raw);
-            if val.is_empty() || yaml_is_block_scalar_indicator(raw) {
+            let Some(val) = yaml_safe_scalar(raw) else {
                 continue;
-            }
+            };
             match ckey.as_str() {
                 "context" if context.is_none() => context = Some(val.to_owned()),
                 "dockerfile" if dockerfile.is_none() => dockerfile = Some(val.to_owned()),
@@ -1880,7 +2054,7 @@ fn parse_compose_ports(
     };
 
     // Inline flow list: `ports: ["8080:8080", {target: 80, published: 8080}]`
-    let inline = strip_yaml_comment(inline_val).trim();
+    let inline = yaml_strip_node_props(strip_yaml_comment(inline_val).trim());
     if let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         for item in split_flow_top_level(inner) {
             if let Some(entries) = yaml_flow_mapping_entries(item) {
@@ -1888,8 +2062,7 @@ fn parse_compose_ports(
                     entries
                         .iter()
                         .find(|(k, _)| *k == name)
-                        .map(|(_, v)| yaml_clean_scalar(v))
-                        .filter(|v| !v.is_empty())
+                        .and_then(|(_, v)| yaml_safe_scalar(v))
                 };
                 let label = match (get("published"), get("target")) {
                     (Some(p), Some(t)) => format!("{p}:{t}"),
@@ -1900,8 +2073,7 @@ fn parse_compose_ports(
                 push_port(label, &mut ports, &mut total);
                 continue;
             }
-            let clean = unquote(item).trim();
-            if !clean.is_empty() {
+            if let Some(clean) = yaml_safe_scalar(item) {
                 push_port(clean.to_owned(), &mut ports, &mut total);
             }
         }
@@ -1945,12 +2117,12 @@ fn parse_compose_ports(
             .strip_prefix("- ")
             .map(str::trim_start)
             .unwrap_or_default();
-        if !after_dash.is_empty() && yaml_mapping_key(after_dash).is_none() {
-            let clean = yaml_clean_scalar(after_dash);
-            if !clean.is_empty() && !yaml_is_block_scalar_indicator(after_dash) {
-                push_port(clean.to_owned(), &mut ports, &mut total);
-                continue;
-            }
+        if !after_dash.is_empty()
+            && yaml_mapping_key(after_dash).is_none()
+            && let Some(clean) = yaml_safe_scalar(after_dash)
+        {
+            push_port(clean.to_owned(), &mut ports, &mut total);
+            continue;
         }
         // Long-syntax port mapping (`published:` + `target:`)
         let mut published: Option<String> = None;
@@ -1969,10 +2141,9 @@ fn parse_compose_ports(
                 trimmed
             };
             if let Some((k, raw)) = yaml_mapping_key(kv_str) {
-                let val = yaml_clean_scalar(raw);
-                if val.is_empty() {
+                let Some(val) = yaml_safe_scalar(raw) else {
                     continue;
-                }
+                };
                 match k {
                     "published" if published.is_none() => published = Some(val.to_owned()),
                     "target" if target.is_none() => target = Some(val.to_owned()),
@@ -2010,10 +2181,7 @@ fn parse_compose_service(
             let raw_val = yaml_mapping_key(trimmed).map_or("", |(_, v)| v);
             match pkey.as_str() {
                 "image" if image.is_none() => {
-                    let clean = yaml_clean_scalar(raw_val);
-                    if !clean.is_empty() && !yaml_is_block_scalar_indicator(raw_val) {
-                        image = Some(clean.to_owned());
-                    }
+                    image = yaml_safe_scalar(raw_val).map(str::to_owned);
                 }
                 "build" if build.is_none() => {
                     build = parse_compose_build(text, line_starts, *pfirst, pnext, raw_val);
@@ -2267,13 +2435,12 @@ fn k8s_workload_summary(
             .strip_prefix("- ")
             .map(str::trim_start)
             .unwrap_or(trimmed);
-        if let Some(("image", raw)) = yaml_mapping_key(kv_str) {
-            let val = yaml_clean_scalar(raw);
-            if !val.is_empty() && !yaml_is_block_scalar_indicator(raw) {
-                total_images += 1;
-                if images.is_empty() {
-                    images.push(val.to_owned());
-                }
+        if let Some(("image", raw)) = yaml_mapping_key(kv_str)
+            && let Some(val) = yaml_safe_scalar(raw)
+        {
+            total_images += 1;
+            if images.is_empty() {
+                images.push(val.to_owned());
             }
         }
         true
@@ -2438,8 +2605,12 @@ fn parse_k8s_doc(
                 }
             }
             "kind" => {
-                let val = yaml_clean_scalar(raw_val);
-                if !val.is_empty() && !yaml_is_block_scalar_indicator(raw_val) {
+                let stripped = yaml_strip_node_props(strip_yaml_comment(raw_val).trim());
+                let val = yaml_clean_scalar(stripped);
+                if !val.is_empty()
+                    && !yaml_is_block_scalar_indicator(raw_val)
+                    && !stripped.starts_with(['{', '['])
+                {
                     kind = Some(val.to_owned());
                 }
             }
@@ -2450,8 +2621,14 @@ fn parse_k8s_doc(
             "spec" => spec_span = Some((*first + 1, next)),
             "rules" => rules_span = Some((*first + 1, next)),
             "type" => {
-                let val = yaml_clean_scalar(raw_val);
-                if !val.is_empty() && !yaml_is_block_scalar_indicator(raw_val) {
+                let stripped = yaml_strip_node_props(strip_yaml_comment(raw_val).trim());
+                let val = yaml_clean_scalar(stripped);
+                if !val.is_empty()
+                    && !yaml_is_block_scalar_indicator(raw_val)
+                    && !stripped.starts_with(['{', '['])
+                    && !YAML_SECRET_TOKEN.is_match(val)
+                    && !yaml_has_credential_url(val)
+                {
                     secret_type = Some(val.to_owned());
                 }
             }
@@ -9304,5 +9481,103 @@ mod tests {
         let text = "services:\n  web:\n    image: nginx\n    ports: [{target: 80, published: 8080}, \"9000:9000\"]\n  db:\n    image: pg\n";
         let out = shown("docker-compose.yml", text);
         assert!(out.contains("ports=8080:80, 9000:9000]"), "{out}");
+    }
+
+    #[test]
+    fn compose_anchored_flow_build_and_credential_urls_never_leak() {
+        let tok = concat!("tok_", "99A_SECRET");
+        let pw = concat!("pw_", "99B_SECRET");
+        let git_url = format!("https://u:{}@git.io/r.git", pw);
+        let img_url = format!("https://u:{}@reg.io/app:1", pw);
+        let text = format!(
+            "services:\n  api:\n    build: &b {{ args: {{ NPM: {tok} }} }}\n  git_svc:\n    build: {git_url}\n  ctx_svc:\n    build:\n      context: {git_url}\n      dockerfile: Dockerfile.prod\n  img_svc:\n    image: {img_url}\n  ok:\n    build: ./services/ok\n    image: nginx:1.25\n"
+        );
+        let out = shown("compose.yml", &text);
+        for forbidden in [tok, pw, &git_url, &img_url] {
+            assert!(!out.contains(forbidden), "leaked {forbidden:?}:\n{out}");
+        }
+        assert!(
+            out.contains("service.ctx_svc [build=Dockerfile.prod]"),
+            "{out}"
+        );
+        assert!(out.contains("service.ok [image=nginx:1.25]"), "{out}");
+    }
+
+    #[test]
+    fn yaml_secret_evasions_flow_values_and_text_page_fallback_redact() {
+        let flow_pass = concat!("RAW_FLOW_", "PASS_F1");
+        let live_key = concat!("sk", "_live_", "99X1234567890ABCDEF");
+
+        // 1. Alias kind, tagged next-line kind, tagged key, escaped key, and BOM + tagged data.
+        let alias_doc = format!(
+            "x-k: &k Secret\napiVersion: v1\nkind: *k\nmetadata:\n  name: s1\nother: {flow_pass}\n"
+        );
+        let tagged_next = format!(
+            "apiVersion: v1\nkind:\n  !!str \"Secret\"\nmetadata:\n  name: s2\nother: {flow_pass}\n"
+        );
+        let tagged_key = format!(
+            "apiVersion: v1\n!!str kind: Secret\nmetadata:\n  name: s3\n!<tag:yaml.org,2002:str> stringData:\n  k: {flow_pass}\nother: {flow_pass}\n"
+        );
+        let escaped_key = format!(
+            "apiVersion: v1\n\"ki\\u006ed\": Secret\nmetadata:\n  name: s4\nother: {flow_pass}\n"
+        );
+        let bom_secret = format!(
+            "\u{feff}kind: Secret\napiVersion: v1\nmetadata:\n  name: s5\n!<tag:yaml.org,2002:str> data: &d\n  k: {flow_pass}\nother: {flow_pass}\n"
+        );
+        for doc in [alias_doc, tagged_next, tagged_key, escaped_key, bom_secret] {
+            let out = shown("secret.yaml", &doc);
+            assert!(!out.contains(flow_pass), "leaked:\n{out}\nfrom:\n{doc}");
+            assert!(!out.is_empty(), "{doc}");
+        }
+
+        // 2. Flow mapping value on a non-credential key (`x-env: { ... }`) in generic YAML.
+        let flow_val = format!(
+            "name: app\nx-env: {{ DB_PASS: \"{flow_pass}\", STRIPE_KEY: \"{live_key}\" }}\n"
+        );
+        let out = shown("config.yaml", &flow_val);
+        assert!(
+            !out.contains(flow_pass) && !out.contains(live_key),
+            "leaked flow value:\n{out}"
+        );
+
+        // 3. 1-service compose override (>80 lines, no `version:`) falling back to text pages.
+        let mut override_yml =
+            String::from("services:\n  app:\n    image: nginx\n    environment:\n");
+        for i in 0..76 {
+            override_yml.push_str(&format!("      - ITEM_{i}=val_{i}\n"));
+        }
+        override_yml.push_str(&format!("      - STRIPE_LIVE_KEY={live_key}\n"));
+        override_yml.push_str("      - TAIL=ok\n");
+        let out = shown("docker-compose.override.yaml", &override_yml);
+        assert!(
+            !out.contains(live_key) && !out.contains("STRIPE_LIVE_KEY"),
+            "leaked on text-page fallback:\n{out}"
+        );
+        assert!(out.contains("lines-1 | services:"), "{out}");
+        assert!(out.contains("lines-81 | \n"), "{out}");
+    }
+
+    #[test]
+    fn yaml_multi_doc_preserves_inline_document_on_separator_line() {
+        let leak = concat!("INLINE_", "SECRET_5A");
+        let text = format!(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  a: \"1\"\n  b: \"2\"\n--- {{apiVersion: v1, kind: Secret, metadata: {{name: inline-sec}}, stringData: {{pw: \"{leak}\"}}}}\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: svc\nspec:\n  type: ClusterIP\n  ports:\n    - port: 80\n"
+        );
+        let ls = line_starts(&text);
+        let docs = split_yaml_docs(&text, &ls);
+        assert_eq!(
+            docs.len(),
+            3,
+            "inline doc on `--- ` must not be dropped: {docs:?}"
+        );
+        assert_eq!(docs[1], (7, 8));
+        let secs = sections("multi.yaml", &text, &ls);
+        assert_section_invariants(&text, &secs);
+        assert_eq!(secs.len(), 3, "{secs:?}");
+        let out = shown("multi.yaml", &text);
+        assert!(!out.contains(leak), "inline Secret leaked:\n{out}");
+        // Comment-only `--- # comment` is still not treated as standalone content.
+        let commented = "a: 1\n--- # just a comment\n---\nb: 2\n";
+        assert_eq!(split_yaml_docs(commented, &line_starts(commented)).len(), 2);
     }
 }

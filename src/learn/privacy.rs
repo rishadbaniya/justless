@@ -3,6 +3,7 @@
 //!
 //! The token formats are adapted from gitleaks (MIT License, Copyright (c) 2019
 //! Zachary Rice): <https://github.com/gitleaks/gitleaks/blob/master/config/gitleaks.toml>.
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -73,7 +74,14 @@ const KEYWORDS: &[&str] = &[
     "bearer",
     "header",
 ];
-const HEADERS: &[&str] = &["authorization", "cookie", "token", "api-key"];
+const HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "token",
+    "api-key",
+    "apikey",
+    "secret",
+];
 const NETWORK: &[&str] = &[
     "ssh",
     "scp",
@@ -108,7 +116,9 @@ const NETWORK: &[&str] = &[
     "ssh-add",
     "ssh-keygen",
 ];
-const WRAPPERS: &[&str] = &["sudo", "doas", "env", "time", "nohup", "command", "exec"];
+const WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "time", "nohup", "command", "exec", "xargs", "timeout", "nice",
+];
 
 /// Whether a raw command, with its stripped `NAME=value` words, may carry a credential,
 /// an address, a path outside the workspace or a network tool.
@@ -160,6 +170,144 @@ fn redirection(word: &str) -> Option<bool> {
     Some(rest.len() == op.len())
 }
 
+fn parse_radix_digits(bytes: &[u8], start: usize, max_digits: usize, radix: u32) -> (u32, usize) {
+    let mut val = 0u32;
+    let mut count = 0usize;
+    while count < max_digits && start + count < bytes.len() {
+        let Some(d) = (bytes[start + count] as char).to_digit(radix) else {
+            break;
+        };
+        val = val * radix + d;
+        count += 1;
+    }
+    (val, count)
+}
+
+/// Decode an ANSI-C `$'...'` string starting at `bytes[start..start + 2] == b"$'"`.
+/// Returns `(decoded, index_after_closing_quote)`.
+fn decode_ansi_c(raw: &str, start: usize) -> (String, usize) {
+    let bytes = raw.as_bytes();
+    let mut i = start + 2;
+    let mut out = Vec::new();
+    let mut nul_seen = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            break;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            let esc = bytes[i];
+            let simple = match esc {
+                b'\\' | b'\'' | b'"' | b'?' => Some(esc),
+                b'a' => Some(0x07),
+                b'b' => Some(0x08),
+                b'e' | b'E' => Some(0x1b),
+                b'f' => Some(0x0c),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b't' => Some(b'\t'),
+                b'v' => Some(0x0b),
+                _ => None,
+            };
+            if let Some(ch) = simple {
+                if !nul_seen {
+                    out.push(ch);
+                }
+                i += 1;
+            } else if esc == b'x' || esc == b'u' || esc == b'U' {
+                let max = match esc {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
+                i += 1;
+                let (val, count) = parse_radix_digits(bytes, i, max, 16);
+                if count > 0 {
+                    i += count;
+                    if val == 0 {
+                        nul_seen = true;
+                    } else if !nul_seen {
+                        if esc == b'x' {
+                            out.push(val as u8);
+                        } else if let Some(ch) = char::from_u32(val) {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                } else if !nul_seen {
+                    out.extend_from_slice(&[b'\\', esc]);
+                }
+            } else if matches!(esc, b'0'..=b'7') {
+                let (val, count) = parse_radix_digits(bytes, i, 3, 8);
+                i += count;
+                if (val & 0xff) == 0 {
+                    nul_seen = true;
+                } else if !nul_seen {
+                    out.push(val as u8);
+                }
+            } else if esc == b'c' && i + 1 < bytes.len() {
+                let ctrl = bytes[i + 1].to_ascii_uppercase() ^ 0x40;
+                i += 2;
+                if ctrl == 0 {
+                    nul_seen = true;
+                } else if !nul_seen {
+                    out.push(ctrl);
+                }
+            } else {
+                if !nul_seen {
+                    out.extend_from_slice(&[b'\\', esc]);
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if !nul_seen {
+            out.push(b);
+        }
+        i += 1;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), i)
+}
+
+fn push_posix_single_quoted(dst: &mut String, decoded: &str) {
+    dst.push('\'');
+    for ch in decoded.chars() {
+        if ch == '\'' {
+            dst.push_str("'\\''");
+        } else {
+            dst.push(ch);
+        }
+    }
+    dst.push('\'');
+}
+
+/// Length of an unquoted `$IFS` or `${IFS...}` word-splitting expansion at `bytes[i..]`.
+fn ifs_expansion_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i..i + 4) == Some(b"$IFS") {
+        let next_is_ident = bytes
+            .get(i + 4)
+            .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_');
+        return (!next_is_ident).then_some(4);
+    }
+    if bytes.get(i..i + 5) == Some(b"${IFS") {
+        match bytes.get(i + 5) {
+            Some(b'}') => return Some(6),
+            Some(b':' | b'-' | b'+' | b'?' | b'%' | b'#' | b'/') => {
+                let close = bytes[i + 5..].iter().position(|&c| c == b'}')?;
+                return Some(5 + close + 1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn contains_ifs(s: &str) -> bool {
+    s.contains("$IFS") || s.contains("${IFS")
+}
+
 /// Bodies of top-level `$(...)`, `<(...)`, `>(...)` and backtick substitutions outside single
 /// quotes. An unterminated one runs to the end, so its text is still screened.
 fn substitutions(raw: &str) -> Vec<&str> {
@@ -171,7 +319,14 @@ fn substitutions(raw: &str) -> Vec<&str> {
     while i < bytes.len() {
         let b = bytes[i];
         if !in_single && b == b'\\' {
-            i += 2;
+            i += 1;
+            if i < bytes.len() {
+                i += raw[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if !in_single && !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            i = decode_ansi_c(raw, i).1;
             continue;
         }
         if !in_double && b == b'\'' {
@@ -191,12 +346,21 @@ fn substitutions(raw: &str) -> Vec<&str> {
         if matches!(b, b'$' | b'<' | b'>') && bytes.get(i + 1) == Some(&b'(') {
             let body = i + 2;
             let mut depth = 1usize;
+            let mut case_depth = 0usize;
             let mut j = body;
             let mut quote = 0u8;
+            let is_word = |x: u8| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-');
             while j < bytes.len() {
                 let c = bytes[j];
                 if c == b'\\' && quote != b'\'' {
-                    j += 2;
+                    j += 1;
+                    if j < bytes.len() {
+                        j += raw[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if quote == 0 && c == b'$' && bytes.get(j + 1) == Some(&b'\'') {
+                    j = decode_ansi_c(raw, j).1;
                     continue;
                 }
                 if quote != 0 {
@@ -205,9 +369,29 @@ fn substitutions(raw: &str) -> Vec<&str> {
                     }
                 } else if matches!(c, b'\'' | b'"') {
                     quote = c;
+                } else if (j == body || !is_word(bytes[j - 1]))
+                    && bytes.get(j..j + 4) == Some(b"case")
+                    && bytes.get(j + 4).is_none_or(|&n| !is_word(n))
+                {
+                    case_depth += 1;
+                    j += 4;
+                    continue;
+                } else if case_depth > 0
+                    && (j == body || !is_word(bytes[j - 1]))
+                    && bytes.get(j..j + 4) == Some(b"esac")
+                    && bytes.get(j + 4).is_none_or(|&n| !is_word(n))
+                {
+                    case_depth -= 1;
+                    j += 4;
+                    continue;
                 } else if c == b'(' {
                     depth += 1;
                 } else if c == b')' {
+                    if depth == 1 && case_depth > 0 {
+                        // Case pattern terminator (`a)`) inside `$(case ... in ... esac)`.
+                        j += 1;
+                        continue;
+                    }
                     depth -= 1;
                     if depth == 0 {
                         break;
@@ -224,7 +408,14 @@ fn substitutions(raw: &str) -> Vec<&str> {
             let body = i + 1;
             let mut j = body;
             while j < bytes.len() && bytes[j] != b'`' {
-                j += if bytes[j] == b'\\' { 2 } else { 1 };
+                if bytes[j] == b'\\' {
+                    j += 1;
+                    if j < bytes.len() {
+                        j += raw[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                } else {
+                    j += 1;
+                }
             }
             let end = j.min(bytes.len());
             found.push(&raw[body..end]);
@@ -236,16 +427,17 @@ fn substitutions(raw: &str) -> Vec<&str> {
     found
 }
 
-/// Split `raw` on unquoted shell control operators (`&&`, `||`, `|&`, `;`, `|`, `&`, `\n`)
-/// before shell word-splitting each piece so unspaced chains like `true&&terraform login`
-/// and `sh -c 'true&&kubectl get secrets'` still produce separate command words.
+/// Split `raw` on unquoted shell control operators (`&&`, `||`, `|&`, `;`, `|`, `&`, `\n`),
+/// decoding ANSI-C `$'...'` strings and normalizing unquoted `$IFS`/`${IFS}` to space before
+/// shell word-splitting each piece so obfuscated chains like `echo $'a\''&&terraform login`
+/// and `sh -c 'terraform${IFS}login'` still produce separate command words.
 fn split_shell_words(raw: &str) -> Vec<String> {
     let mut words = Vec::new();
     let bytes = raw.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
-    let mut seg_start = 0;
+    let mut copy_start = 0;
+    let mut seg_buf = String::new();
     let mut i = 0;
     let push_segment = |segment: &str, out: &mut Vec<String>| {
         if segment.trim().is_empty() {
@@ -257,15 +449,36 @@ fn split_shell_words(raw: &str) -> Vec<String> {
     };
     while i < bytes.len() {
         let b = bytes[i];
-        if escaped {
-            escaped = false;
+        if !in_single && b == b'\\' {
             i += 1;
+            if i < bytes.len() {
+                i += raw[i..].chars().next().map_or(1, char::len_utf8);
+            }
             continue;
         }
-        if !in_single && b == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
+        if !in_single && !in_double && b == b'$' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                seg_buf.push_str(&raw[copy_start..i]);
+                let (decoded, next_i) = decode_ansi_c(raw, i);
+                push_posix_single_quoted(&mut seg_buf, &decoded);
+                i = next_i;
+                copy_start = i;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'"') {
+                // Bash `$"..."` locale string behaves like double-quoted `"..."`.
+                seg_buf.push_str(&raw[copy_start..i]);
+                i += 1;
+                copy_start = i;
+                continue;
+            }
+            if let Some(len) = ifs_expansion_len(bytes, i) {
+                seg_buf.push_str(&raw[copy_start..i]);
+                seg_buf.push(' ');
+                i += len;
+                copy_start = i;
+                continue;
+            }
         }
         if !in_double && b == b'\'' {
             in_single = !in_single;
@@ -298,16 +511,19 @@ fn split_shell_words(raw: &str) -> Vec<String> {
                 None
             };
             if let Some((tok, len)) = op {
-                push_segment(&raw[seg_start..i], &mut words);
+                seg_buf.push_str(&raw[copy_start..i]);
+                push_segment(&seg_buf, &mut words);
+                seg_buf.clear();
                 words.push(tok.to_owned());
                 i += len;
-                seg_start = i;
+                copy_start = i;
                 continue;
             }
         }
         i += 1;
     }
-    push_segment(&raw[seg_start..], &mut words);
+    seg_buf.push_str(&raw[copy_start..]);
+    push_segment(&seg_buf, &mut words);
     words
 }
 
@@ -331,11 +547,15 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
         return true;
     }
     let words = split_shell_words(raw);
-    if env
-        .iter()
-        .chain(&words)
-        .any(|word| secret_assignment(word) || json_secret_pair(word))
-    {
+    if env.iter().chain(&words).any(|word| {
+        secret_assignment(word)
+            || json_secret_pair(word)
+            || TOKENS.is_match(word)
+            || word.contains("://")
+            || address(word)
+            || contains_ascii_ignore_case(word, b"authorization:")
+            || contains_ascii_ignore_case(word, b"bearer ")
+    }) {
         return true;
     }
     // Command substitutions run commands of their own, as in `echo $(kubectl get secrets)`.
@@ -351,7 +571,8 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
         word.len() < raw.len()
             && (word.contains(char::is_whitespace)
                 || word.contains([';', '|', '&', '`'])
-                || word.contains("$("))
+                || word.contains("$(")
+                || contains_ifs(word))
             && screen_at(word, &[], root, depth + 1)
     }) {
         return true;
@@ -407,13 +628,38 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
             if value.is_some_and(secret_assignment) {
                 return true;
             }
-            if matches!(word.as_str(), "-H" | "--header")
-                && non_op_next.is_some_and(|value| {
-                    HEADERS
-                        .iter()
-                        .any(|header| contains_ascii_ignore_case(value, header.as_bytes()))
+            let header_val = match word.as_str() {
+                "-H" | "--header" => non_op_next,
+                _ => word
+                    .strip_prefix("-H")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| word.strip_prefix("--header=")),
+            };
+            if header_val.is_some_and(|value| {
+                HEADERS
+                    .iter()
+                    .any(|header| contains_ascii_ignore_case(value, header.as_bytes()))
+            }) {
+                return true;
+            }
+            let user_val = match word.as_str() {
+                "-u" | "--user" | "-U" | "--proxy-user" => non_op_next,
+                _ => word
+                    .strip_prefix("-u")
+                    .or_else(|| word.strip_prefix("-U"))
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| word.strip_prefix("--user="))
+                    .or_else(|| word.strip_prefix("--proxy-user=")),
+            };
+            if user_val.is_some_and(|value| {
+                value.split_once(':').is_some_and(|(user, pass)| {
+                    let pass = pass.trim();
+                    !pass.is_empty()
+                        && !(!user.is_empty()
+                            && user.bytes().all(|b| b.is_ascii_digit())
+                            && pass.bytes().all(|b| b.is_ascii_digit()))
                 })
-            {
+            }) {
                 return true;
             }
         }
@@ -476,8 +722,53 @@ fn is_secret_kv(segment: &str) -> bool {
     })
 }
 
+/// Decode JSON string escapes (`\uXXXX`, `\"`, `\\`, etc.) so escaped keys such as
+/// `"\u0070assword"` are screened like their decoded names.
+fn decode_json_key(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'u' {
+                let (val, count) = parse_radix_digits(bytes, i + 2, 4, 16);
+                if count == 4
+                    && let Some(ch) = char::from_u32(val)
+                {
+                    out.push(ch);
+                    i += 6;
+                    continue;
+                }
+            } else if let Some(ch) = match bytes[i + 1] {
+                b'"' | b'\\' | b'/' => Some(bytes[i + 1] as char),
+                b'b' => Some('\x08'),
+                b'f' => Some('\x0c'),
+                b'n' => Some('\n'),
+                b'r' => Some('\r'),
+                b't' => Some('\t'),
+                _ => None,
+            } {
+                out.push(ch);
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().expect("valid utf-8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
 /// A JSON (or single-quoted) `"<secret-key>": <value>` pair, as in helm's
-/// `--set-json 'db={"password":"x"}'`, whose value is a non-empty string or a number.
+/// `--set-json 'db={"password":"x"}'`, whose value is a non-empty string, number,
+/// object or array.
 fn json_secret_pair(word: &str) -> bool {
     let bytes = word.as_bytes();
     let mut i = 0;
@@ -490,28 +781,55 @@ fn json_secret_pair(word: &str) -> bool {
         let key_start = i + 1;
         let mut j = key_start;
         while j < bytes.len() && bytes[j] != q {
-            j += if bytes[j] == b'\\' { 2 } else { 1 };
+            if bytes[j] == b'\\' {
+                j += 1;
+                if j < bytes.len() {
+                    j += word[j..].chars().next().map_or(1, char::len_utf8);
+                }
+            } else {
+                j += 1;
+            }
         }
         if j >= bytes.len() {
-            return false;
+            // Do not let an earlier unmatched quote (e.g. `a'b={"password":"x"}`) abort scanning.
+            i += 1;
+            continue;
         }
         let key = &word[key_start..j];
         let mut k = j + 1;
         while k < bytes.len() && bytes[k].is_ascii_whitespace() {
             k += 1;
         }
-        if bytes.get(k) == Some(&b':') && keyword(key) {
-            let value = word[k + 1..].trim_start();
-            let secret = match value.as_bytes().first() {
-                Some(&vq @ (b'"' | b'\'')) => value.as_bytes().get(1).is_some_and(|&c| c != vq),
-                Some(c) => c.is_ascii_digit() || *c == b'-',
-                None => false,
-            };
-            if secret {
-                return true;
+        if bytes.get(k) == Some(&b':') {
+            let decoded = decode_json_key(key);
+            if keyword(&decoded) {
+                let value = word[k + 1..].trim_start();
+                let secret = match value.as_bytes().first() {
+                    Some(&vq @ (b'"' | b'\'')) => value.as_bytes().get(1).is_some_and(|&c| c != vq),
+                    Some(b'{') => value[1..]
+                        .trim_start()
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&c| c != b'}'),
+                    Some(b'[') => value[1..]
+                        .trim_start()
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&c| c != b']'),
+                    Some(c) => c.is_ascii_digit() || *c == b'-',
+                    None => false,
+                };
+                if secret {
+                    return true;
+                }
             }
+            i = j + 1;
+        } else if q == b'\'' {
+            // An outer single quote or apostrophe must not skip inner JSON `"key": value` pairs.
+            i += 1;
+        } else {
+            i = j + 1;
         }
-        i = j + 1;
     }
     false
 }
@@ -602,6 +920,8 @@ fn first_subcommand<'a>(prog: &str, args: &'a [String]) -> Option<(&'a str, usiz
                     | "--kube-ca-file"
                     | "--kube-tls-server-name"
                     | "--kube-token"
+                    | "--plugins"
+                    | "--content-cache"
                     | "--registry-config"
                     | "--repository-cache"
                     | "--repository-config"
@@ -695,6 +1015,28 @@ fn is_kubectl_secret_arg(arg: &str) -> bool {
     })
 }
 
+fn looks_like_signal(spec: &str) -> bool {
+    const SIGNALS: &[&str] = &[
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+        "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CLD", "CONT", "STOP", "TSTP", "TTIN",
+        "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "POLL", "PWR", "SYS",
+        "ALL",
+    ];
+    !spec.is_empty()
+        && spec.split(',').all(|part| {
+            let p = part.trim();
+            if p.is_empty() {
+                return false;
+            }
+            if p.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            let upper = p.to_ascii_uppercase();
+            let base = upper.strip_prefix("SIG").unwrap_or(&upper);
+            SIGNALS.contains(&base) || base.starts_with("RTMIN") || base.starts_with("RTMAX")
+        })
+}
+
 /// Index of the wrapped command after a wrapper's own options, and the operand of
 /// `env -S`/`--split-string`, which is itself a command string.
 fn skip_wrapper_flags(
@@ -703,14 +1045,25 @@ fn skip_wrapper_flags(
     mut index: usize,
 ) -> (usize, Option<String>) {
     let short_values: &[u8] = match wrapper {
-        "env" => b"uCS",
+        "env" => b"uCSa",
         "sudo" | "doas" => b"ughprtCDRTU",
         "exec" => b"a",
         "time" => b"fo",
+        "xargs" => b"adEILnPsRJS",
+        "timeout" => b"ks",
+        "nice" => b"n",
         _ => b"",
     };
     let long_values: &[&str] = match wrapper {
-        "env" => &["--unset", "--chdir", "--split-string"],
+        "env" => &[
+            "--unset",
+            "--chdir",
+            "--split-string",
+            "--argv0",
+            "--ignore-signal",
+            "--block-signal",
+            "--default-signal",
+        ],
         "sudo" | "doas" => &[
             "--user",
             "--group",
@@ -725,6 +1078,19 @@ fn skip_wrapper_flags(
             "--other-user",
         ],
         "time" => &["--format", "--output"],
+        "xargs" => &[
+            "--arg-file",
+            "--delimiter",
+            "--eof",
+            "--replace",
+            "--max-lines",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--process-slot-var",
+        ],
+        "timeout" => &["--kill-after", "--signal"],
+        "nice" => &["--adjustment"],
         _ => &[],
     };
     while let Some(arg) = words.get(index).map(String::as_str) {
@@ -734,6 +1100,11 @@ fn skip_wrapper_flags(
         if arg == "--" {
             index += 1;
             break;
+        }
+        if wrapper == "env" && arg == "-" {
+            // Standalone `-` is POSIX/GNU shorthand for `env -i`.
+            index += 1;
+            continue;
         }
         if wrapper == "env" && !arg.starts_with('-') && arg.contains('=') {
             index += 1;
@@ -753,13 +1124,21 @@ fn skip_wrapper_flags(
             if !long_values.contains(&flag.as_str()) {
                 continue;
             }
+            let optional_signal = matches!(
+                flag.as_str(),
+                "--ignore-signal" | "--block-signal" | "--default-signal"
+            );
             let value = match attached {
                 Some(value) => Some(value),
                 None => {
-                    if next_value.is_some() {
+                    if let Some(val) = next_value
+                        && (!optional_signal || looks_like_signal(&val))
+                    {
                         index += 1;
+                        Some(val)
+                    } else {
+                        None
                     }
-                    next_value
                 }
             };
             if flag == "--split-string" {
@@ -785,6 +1164,10 @@ fn skip_wrapper_flags(
             }
         }
     }
+    // `timeout [OPTION]... DURATION COMMAND [ARG]...`: skip the positional DURATION operand.
+    if wrapper == "timeout" && words.get(index).is_some_and(|w| !is_shell_op(w.as_str())) {
+        index += 1;
+    }
     (index, None)
 }
 
@@ -793,17 +1176,138 @@ fn network(words: &[String]) -> bool {
     network_at(words, 0)
 }
 
+fn screen_glued_command(
+    after: &str,
+    words: &[String],
+    index: usize,
+    depth: usize,
+) -> (bool, usize) {
+    let mut end = index + 1;
+    while end < words.len() && !is_shell_op(words[end].as_str()) {
+        end += 1;
+    }
+    let mut cmd = Vec::with_capacity(end - index);
+    cmd.push(after.to_owned());
+    cmd.extend(words[index + 1..end].iter().cloned());
+    (network_at(&cmd, depth + 1), end)
+}
+
 fn network_at(words: &[String], depth: usize) -> bool {
     if depth > MAX_SCREEN_DEPTH {
         return true;
     }
     let mut start = true;
+    let mut case_depth = 0usize;
+    let mut expect_case_pattern = false;
     let mut index = 0;
     while index < words.len() {
         let word = words[index].as_str();
+        if expect_case_pattern {
+            if word == "esac" {
+                case_depth = case_depth.saturating_sub(1);
+                expect_case_pattern = false;
+                start = true;
+                index += 1;
+                continue;
+            }
+            if word == ";" {
+                index += 1;
+                continue;
+            }
+            if let Some((_, after)) = word.split_once(')') {
+                expect_case_pattern = false;
+                start = true;
+                if after.is_empty() {
+                    index += 1;
+                    continue;
+                }
+                let (hit, end) = screen_glued_command(after, words, index, depth);
+                if hit {
+                    return true;
+                }
+                start = false;
+                index = end;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
         if is_shell_op(word) {
+            if case_depth > 0
+                && word == ";"
+                && matches!(words.get(index + 1).map(String::as_str), Some(";" | "&"))
+            {
+                expect_case_pattern = true;
+                start = true;
+                index += 2;
+                continue;
+            }
             start = true;
         } else if start {
+            if case_depth > 0 && word == "esac" {
+                case_depth -= 1;
+                index += 1;
+                continue;
+            }
+            if word == "case" {
+                case_depth += 1;
+                index += 1;
+                while index < words.len()
+                    && words[index] != "in"
+                    && !is_shell_op(words[index].as_str())
+                {
+                    index += 1;
+                }
+                if words.get(index).map(String::as_str) == Some("in") {
+                    index += 1;
+                }
+                expect_case_pattern = true;
+                continue;
+            }
+            if word == "function" {
+                // `function name [()] { cmd; }`: skip `function`, the name, and optional `()`.
+                index += 1;
+                if let Some(fname) = words.get(index).map(String::as_str)
+                    && !is_shell_op(fname)
+                {
+                    if let Some((_, after)) =
+                        fname.split_once("(){").or_else(|| fname.split_once("()("))
+                        && !after.is_empty()
+                    {
+                        let (hit, end) = screen_glued_command(after, words, index, depth);
+                        if hit {
+                            return true;
+                        }
+                        start = false;
+                        index = end;
+                        continue;
+                    }
+                    index += 1;
+                    if words.get(index).map(String::as_str) == Some("()") {
+                        index += 1;
+                    }
+                }
+                continue;
+            }
+            if word.ends_with("()") || word.ends_with("(){") || word.ends_with("()(") {
+                index += 1;
+                continue;
+            }
+            if let Some((_, after)) = word.split_once("(){").or_else(|| word.split_once("()("))
+                && !after.is_empty()
+            {
+                let (hit, end) = screen_glued_command(after, words, index, depth);
+                if hit {
+                    return true;
+                }
+                start = false;
+                index = end;
+                continue;
+            }
+            if words.get(index + 1).map(String::as_str) == Some("()") {
+                index += 2;
+                continue;
+            }
             if COMPOUND_KEYWORDS.contains(&word) {
                 index += 1;
                 continue;
@@ -1112,5 +1616,108 @@ mod tests {
         assert!(!safe_rule_text("Run `make from `server/`."));
         assert!(!safe_rule_text("a <!-- b"));
         assert!(!safe_rule_text(&"x".repeat(161)));
+    }
+
+    #[test]
+    fn ansi_c_quoting_wrappers_shell_syntax_and_json_bypasses_are_screened() {
+        let env_ansi = concat!("env $'API_", "TOKEN=hunter2'");
+        let set_ansi = concat!("helm upgrade a ./c --set $'db.pass", "word=hunter2'");
+        let json_obj = concat!(
+            "helm upgrade a ./c --set-json 'db={\"creden",
+            "tials\":{\"u\":\"a\",\"p\":\"hunter2\"}}'"
+        );
+        let json_arr = concat!(
+            "helm upgrade a ./c --set-json '{\"sec",
+            "ret\":[\"hunter2\"]}'"
+        );
+        let json_esc = concat!(
+            "helm upgrade a ./c --set-json '{\"\\u0070ass",
+            "word\":\"hunter2\"}'"
+        );
+        let json_quote = concat!(
+            "helm upgrade a ./c --set-json \"a'b={\\\"pass",
+            "word\\\":\\\"hunter2\\\"}\""
+        );
+        let hdr_api = concat!("mycli -H'X-Api-", "Key:hunter2' status");
+        let hdr_auth = concat!("mycli -HAuthori", "zation:Basic123 status");
+        let user_pass = concat!("mycli -u admin:hun", "ter2 status");
+        let long_user_pass = concat!("mycli --user admin:hun", "ter2 status");
+        let attached_user = concat!("mycli -uadmin:hun", "ter2 status");
+
+        assert_screening(
+            &[
+                // 1. ANSI-C quoting `$'...'`
+                "$'ssh' h",
+                "$'\\x73\\x73\\x68' h",
+                "$'kubectl' get secrets",
+                "$'terraform' login",
+                env_ansi,
+                set_ansi,
+                "echo $'a\\''&&terraform login",
+                "echo $'a\\''$(terraform login)",
+                // 2. Wrapper gaps (`env -`, `--argv0`, `-a`, `--ignore-signal`, `xargs`, `timeout`, `nice`)
+                "env - terraform login",
+                "env - kubectl get secrets",
+                "env - ssh h",
+                "env --argv0 foo terraform login",
+                "env -a foo terraform login",
+                "env --ignore-signal PIPE terraform login",
+                "env --ignore-signal terraform login",
+                "env --block-signal INT ssh h",
+                "env --default-signal HUP kubectl get secrets",
+                "echo h | xargs ssh",
+                "xargs -I {} -P 4 terraform login",
+                "timeout 10 terraform login",
+                "timeout -k 5 -s KILL 30s kubectl get secrets",
+                "nice terraform login",
+                "nice -n 10 ssh h",
+                "nice -10 kubectl get secrets",
+                "nice --adjustment 5 terraform login",
+                // 3. Shell syntax (`case`, functions, `${IFS}`/`$IFS`)
+                "case x in x) kubectl get secrets;; esac",
+                "case x in a) echo ok;; b) terraform login;; esac",
+                "case x in (a|b) ssh h;; esac",
+                "case x in a)kubectl get secrets;; esac",
+                "f() { terraform login; }",
+                "function f { terraform login; }",
+                "function f() { kubectl get secrets; }",
+                "f () { ssh h; }",
+                "echo $(case a in a) ssh h;; esac)",
+                "sh -c 'terraform${IFS}login'",
+                "bash -c 'kubectl$IFS\"get\"${IFS}secrets'",
+                "sh -c 'ssh${IFS}h'",
+                // 4. JSON/flags & helm global flags
+                json_obj,
+                json_arr,
+                json_esc,
+                json_quote,
+                hdr_api,
+                hdr_auth,
+                user_pass,
+                long_user_pass,
+                attached_user,
+                "helm --plugins ./p registry login",
+            ],
+            &[
+                // Benign controls must still learn cleanly
+                "helm upgrade app ./chart --set replicas=3",
+                "helm --plugins ./p upgrade app ./chart --set-json '{\"replicas\":3}'",
+                "kubectl get pods",
+                "env - make test",
+                "env --ignore-signal PIPE make test",
+                "timeout 10 make test",
+                "nice -n 10 make test",
+                "xargs -0 grep TODO",
+                "case x in a) make test;; esac",
+                "f() { make test; }",
+                "function build { cargo test; }",
+                "sh -c 'make${IFS}test'",
+                "mycli -H 'Accept: application/json' status",
+                "mycli -H'Accept: application/json' status",
+                "docker run -u 1000:1000 alpine make",
+                "sudo -u root make test",
+                "git push -u origin main",
+            ],
+        );
     }
 }
