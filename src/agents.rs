@@ -4681,8 +4681,8 @@ fn supported_command(command: &str, json: bool) -> bool {
     let supported = crate::filters::legacy_hook(&words)
         || crate::filters::profile(&words).is_some()
         || crate::known::routes(&words);
-    if !supported
-        || inner.iter().any(|word| {
+    supported
+        && !inner.iter().any(|word| {
             let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
             matches!(
                 flag,
@@ -4712,10 +4712,6 @@ fn supported_command(command: &str, json: bool) -> bool {
                     | "--textconv"
             )
         })
-    {
-        return false;
-    }
-    true
 }
 
 /// Whether the command hook would route these words as one plain command, for a

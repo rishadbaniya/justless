@@ -3089,13 +3089,9 @@ fn local_argument(arg: &str) -> bool {
     }
     // An attached short option value, such as `-o/tmp/out` or `-I/opt/include`.
     let mut chars = arg.chars();
-    if chars.next() == Some('-')
+    !(chars.next() == Some('-')
         && chars.next().is_some_and(|c| c != '-')
-        && !is_local_value(chars.as_str())
-    {
-        return false;
-    }
-    true
+        && !is_local_value(chars.as_str()))
 }
 
 #[derive(Deserialize)]

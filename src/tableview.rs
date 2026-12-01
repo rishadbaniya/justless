@@ -285,10 +285,7 @@ fn is_valid_title_line(line: &str, allow_md_heading: bool) -> bool {
             return false;
         }
     }
-    if t.len() > 80 && t.ends_with('.') {
-        return false;
-    }
-    true
+    !(t.len() > 80 && t.ends_with('.'))
 }
 
 /// Validate an optional trailing footer line after a table (row counts, timing).

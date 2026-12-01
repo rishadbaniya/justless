@@ -1347,8 +1347,7 @@ fn find<'e>(
 ) -> Option<(usize, Outcome)> {
     let start = thread.events[at].time_ms;
     let mut seen = 0;
-    for later in at + 1..thread.events.len() {
-        let event = thread.events[later];
+    for (later, &event) in thread.events.iter().enumerate().skip(at + 1) {
         if event.time_ms.saturating_sub(start) > WINDOW_MS {
             break;
         }
@@ -1394,8 +1393,7 @@ fn find_prereq(thread: &Thread, at: usize, hit: &Hit, f: &Cmd) -> Option<(usize,
     }
     let start = thread.events[at].time_ms;
     let mut seen = 0;
-    for later in at + 1..thread.events.len() {
-        let event = thread.events[later];
+    for (later, &event) in thread.events.iter().enumerate().skip(at + 1) {
         if event.time_ms.saturating_sub(start) > WINDOW_MS {
             break;
         }
@@ -2481,8 +2479,7 @@ fn alternative(
     let lead = if kind == Missing::Module { 3 } else { 1 };
     let args = &failed.argv[lead..];
     let mut seen = 0;
-    for later in at + 1..thread.events.len() {
-        let next = thread.events[later];
+    for (later, &next) in thread.events.iter().enumerate().skip(at + 1) {
         if next.time_ms.saturating_sub(event.time_ms) > WINDOW_MS {
             break;
         }
