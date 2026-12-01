@@ -117,7 +117,7 @@ const NETWORK: &[&str] = &[
     "ssh-keygen",
 ];
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "time", "nohup", "command", "exec", "xargs", "timeout", "nice",
+    "sudo", "doas", "env", "time", "nohup", "command", "exec", "eval", "xargs", "timeout", "nice",
 ];
 
 /// Whether a raw command, with its stripped `NAME=value` words, may carry a credential,
@@ -145,10 +145,6 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
     bytes
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn is_shell_op(word: &str) -> bool {
-    matches!(word, "&&" | "||" | ";" | "|" | "&")
 }
 
 /// Shell words that may precede a command name in the same piece.
@@ -294,7 +290,7 @@ fn ifs_expansion_len(bytes: &[u8], i: usize) -> Option<usize> {
     if bytes.get(i..i + 5) == Some(b"${IFS") {
         match bytes.get(i + 5) {
             Some(b'}') => return Some(6),
-            Some(b':' | b'-' | b'+' | b'?' | b'%' | b'#' | b'/') => {
+            Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'#' | b'/' | b'^' | b',' | b'@') => {
                 let close = bytes[i + 5..].iter().position(|&c| c == b'}')?;
                 return Some(5 + close + 1);
             }
@@ -427,25 +423,37 @@ fn substitutions(raw: &str) -> Vec<&str> {
     found
 }
 
-/// Split `raw` on unquoted shell control operators (`&&`, `||`, `|&`, `;`, `|`, `&`, `\n`),
-/// decoding ANSI-C `$'...'` strings and normalizing unquoted `$IFS`/`${IFS}` to space before
-/// shell word-splitting each piece so obfuscated chains like `echo $'a\''&&terraform login`
-/// and `sh -c 'terraform${IFS}login'` still produce separate command words.
-fn split_shell_words(raw: &str) -> Vec<String> {
+#[derive(Clone, Debug)]
+struct Word {
+    text: String,
+    is_op: bool,
+}
+
+impl Word {
+    fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+/// Split `raw` on unquoted shell control operators (`&&`, `||`, `|&`, `;`, `|`, `&`, `\n`, and
+/// top-level `)` outside `()`/`$(...)`/extglobs), decoding ANSI-C `$'...'` strings and
+/// normalizing unquoted `$IFS`/`${IFS...}` to space before shell word-splitting each piece.
+fn split_shell_words(raw: &str) -> Vec<Word> {
     let mut words = Vec::new();
     let bytes = raw.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut sub_paren_depth = 0usize;
     let mut copy_start = 0;
     let mut seg_buf = String::new();
     let mut i = 0;
-    let push_segment = |segment: &str, out: &mut Vec<String>| {
+    let push_segment = |segment: &str, out: &mut Vec<Word>| {
         if segment.trim().is_empty() {
             return;
         }
         let parsed = shlex::split(segment)
             .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
-        out.extend(parsed);
+        out.extend(parsed.into_iter().map(|text| Word { text, is_op: false }));
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -491,6 +499,23 @@ fn split_shell_words(raw: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
+            if b == b'('
+                && (sub_paren_depth > 0
+                    || (i > 0
+                        && matches!(
+                            bytes[i - 1],
+                            b'$' | b'<' | b'>' | b'@' | b'!' | b'?' | b'*' | b'+'
+                        )))
+            {
+                sub_paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b')' && sub_paren_depth > 0 {
+                sub_paren_depth -= 1;
+                i += 1;
+                continue;
+            }
             let op = if bytes.get(i..i + 2) == Some(b"&&") {
                 Some(("&&", 2))
             } else if bytes.get(i..i + 2) == Some(b"||") {
@@ -501,6 +526,8 @@ fn split_shell_words(raw: &str) -> Vec<String> {
                 Some((";", 1))
             } else if b == b'|' {
                 Some(("|", 1))
+            } else if b == b')' && !(i > 0 && bytes[i - 1] == b'(') {
+                Some((")", 1))
             } else if b == b'&'
                 && !matches!(bytes.get(i + 1), Some(b'>'))
                 && !(i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
@@ -514,7 +541,10 @@ fn split_shell_words(raw: &str) -> Vec<String> {
                 seg_buf.push_str(&raw[copy_start..i]);
                 push_segment(&seg_buf, &mut words);
                 seg_buf.clear();
-                words.push(tok.to_owned());
+                words.push(Word {
+                    text: tok.to_owned(),
+                    is_op: true,
+                });
                 i += len;
                 copy_start = i;
                 continue;
@@ -547,15 +577,20 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
         return true;
     }
     let words = split_shell_words(raw);
-    if env.iter().chain(&words).any(|word| {
-        secret_assignment(word)
-            || json_secret_pair(word)
-            || TOKENS.is_match(word)
-            || word.contains("://")
-            || address(word)
-            || contains_ascii_ignore_case(word, b"authorization:")
-            || contains_ascii_ignore_case(word, b"bearer ")
-    }) {
+    if env
+        .iter()
+        .map(String::as_str)
+        .chain(words.iter().filter(|w| !w.is_op).map(Word::as_str))
+        .any(|word| {
+            secret_assignment(word)
+                || json_secret_pair(word)
+                || TOKENS.is_match(word)
+                || word.contains("://")
+                || address(word)
+                || contains_ascii_ignore_case(word, b"authorization:")
+                || contains_ascii_ignore_case(word, b"bearer ")
+        })
+    {
         return true;
     }
     // Command substitutions run commands of their own, as in `echo $(kubectl get secrets)`.
@@ -567,30 +602,36 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
     }
     // A script passed as one word, as in `sh -c '...'`, is screened like a command.
     // Each level is shorter than the last, so this ends.
-    if words.iter().any(|word| {
-        word.len() < raw.len()
-            && (word.contains(char::is_whitespace)
-                || word.contains([';', '|', '&', '`'])
-                || word.contains("$(")
-                || contains_ifs(word))
-            && screen_at(word, &[], root, depth + 1)
+    if words.iter().any(|w| {
+        !w.is_op
+            && w.text.len() < raw.len()
+            && (w.text.contains(char::is_whitespace)
+                || w.text.contains([';', '|', '&', '`'])
+                || w.text.contains("$(")
+                || contains_ifs(&w.text))
+            && screen_at(&w.text, &[], root, depth + 1)
     }) {
         return true;
     }
-    let root = root.map(Path::to_string_lossy);
-    for (index, word) in words.iter().enumerate() {
-        let next = words.get(index + 1).map(String::as_str);
-        let next2 = words.get(index + 2).map(String::as_str);
-        let non_op_next = next.filter(|value| !value.is_empty() && !is_shell_op(value));
+    let root_str = root.map(Path::to_string_lossy);
+    for (index, w) in words.iter().enumerate() {
+        if w.is_op {
+            continue;
+        }
+        let word = w.as_str();
+        let next_w = words.get(index + 1);
+        let next = next_w.filter(|n| !n.is_op).map(Word::as_str);
+        let next2 = words.get(index + 2).filter(|n| !n.is_op).map(Word::as_str);
+        let non_op_next = next.filter(|value| !value.is_empty());
 
         // Catch spaced `=` assignments such as `db_password = hunter2`,
         // `-var=db_password = hunter2`, `db_password= hunter2`, or `db_password =hunter2`.
         let lhs = word
             .strip_prefix('-')
             .and_then(|rest| rest.split_once('=').map(|(_, v)| v))
-            .unwrap_or(word.as_str());
+            .unwrap_or(word);
         if next == Some("=")
-            && let Some(val) = next2.filter(|v| !v.is_empty() && !is_shell_op(v))
+            && let Some(val) = next2.filter(|v| !v.is_empty())
             && secret_assignment(&format!("{lhs}={val}"))
         {
             return true;
@@ -628,7 +669,7 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
             if value.is_some_and(secret_assignment) {
                 return true;
             }
-            let header_val = match word.as_str() {
+            let header_val = match word {
                 "-H" | "--header" => non_op_next,
                 _ => word
                     .strip_prefix("-H")
@@ -642,7 +683,7 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
             }) {
                 return true;
             }
-            let user_val = match word.as_str() {
+            let user_val = match word {
                 "-u" | "--user" | "-U" | "--proxy-user" => non_op_next,
                 _ => word
                     .strip_prefix("-u")
@@ -663,11 +704,11 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
                 return true;
             }
         }
-        for part in std::iter::once(word.as_str()).chain(word.split_once('=').map(|(_, v)| v)) {
+        for part in std::iter::once(word).chain(word.split_once('=').map(|(_, v)| v)) {
             if random(part) {
                 return true;
             }
-            if let Some(root) = &root
+            if let Some(root) = &root_str
                 && (part.starts_with('~')
                     || part.starts_with('/')
                         && part != root.as_ref()
@@ -680,7 +721,7 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
             }
         }
     }
-    network(&words)
+    network_at(&words, root, depth)
 }
 
 /// Whether a value may be substituted into a rule's text.
@@ -824,11 +865,9 @@ fn json_secret_pair(word: &str) -> bool {
                 }
             }
             i = j + 1;
-        } else if q == b'\'' {
-            // An outer single quote or apostrophe must not skip inner JSON `"key": value` pairs.
-            i += 1;
         } else {
-            i = j + 1;
+            // Do not skip past an inner `"key": value` pair after a stray `"` or `'`.
+            i += 1;
         }
     }
     false
@@ -872,7 +911,7 @@ fn entropy(word: &str) -> f64 {
 /// First subcommand after leading global flags (and their values) for programs
 /// whose auth/login subcommands may be preceded by options such as `-n prod`,
 /// `--kube-context prod`, `-chdir=infra`, or `--context prod`.
-fn first_subcommand<'a>(prog: &str, args: &'a [String]) -> Option<(&'a str, usize)> {
+fn first_subcommand<'a>(prog: &str, args: &'a [Word]) -> Option<(&'a str, usize)> {
     let takes_value = |flag: &str| -> bool {
         match prog {
             "kubectl" => matches!(
@@ -1039,11 +1078,16 @@ fn looks_like_signal(spec: &str) -> bool {
 
 /// Index of the wrapped command after a wrapper's own options, and the operand of
 /// `env -S`/`--split-string`, which is itself a command string.
-fn skip_wrapper_flags(
-    wrapper: &str,
-    words: &[String],
-    mut index: usize,
-) -> (usize, Option<String>) {
+fn skip_wrapper_flags(wrapper: &str, words: &[Word], mut index: usize) -> (usize, Option<String>) {
+    if wrapper == "eval" {
+        if words
+            .get(index)
+            .is_some_and(|w| !w.is_op && w.as_str() == "--")
+        {
+            index += 1;
+        }
+        return (index, None);
+    }
     let short_values: &[u8] = match wrapper {
         "env" => b"uCSa",
         "sudo" | "doas" => b"ughprtCDRTU",
@@ -1078,12 +1122,11 @@ fn skip_wrapper_flags(
             "--other-user",
         ],
         "time" => &["--format", "--output"],
+        // GNU xargs `--eof`, `--replace`, and `--max-lines` only take optional values via `=`,
+        // never as a separate next word.
         "xargs" => &[
             "--arg-file",
             "--delimiter",
-            "--eof",
-            "--replace",
-            "--max-lines",
             "--max-args",
             "--max-procs",
             "--max-chars",
@@ -1093,10 +1136,11 @@ fn skip_wrapper_flags(
         "nice" => &["--adjustment"],
         _ => &[],
     };
-    while let Some(arg) = words.get(index).map(String::as_str) {
-        if is_shell_op(arg) {
+    while let Some(w) = words.get(index) {
+        if w.is_op {
             break;
         }
+        let arg = w.as_str();
         if arg == "--" {
             index += 1;
             break;
@@ -1114,7 +1158,10 @@ fn skip_wrapper_flags(
             break;
         }
         index += 1;
-        let next_value = words.get(index).filter(|next| !is_shell_op(next)).cloned();
+        let next_value = words
+            .get(index)
+            .filter(|next| !next.is_op)
+            .map(|w| w.text.clone());
         if let Some(long) = arg.strip_prefix("--") {
             let (name, attached) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value.to_owned())),
@@ -1165,34 +1212,81 @@ fn skip_wrapper_flags(
         }
     }
     // `timeout [OPTION]... DURATION COMMAND [ARG]...`: skip the positional DURATION operand.
-    if wrapper == "timeout" && words.get(index).is_some_and(|w| !is_shell_op(w.as_str())) {
+    if wrapper == "timeout" && words.get(index).is_some_and(|w| !w.is_op) {
         index += 1;
     }
     (index, None)
 }
 
-/// A network or credential program at the start of any piece of the command.
-fn network(words: &[String]) -> bool {
-    network_at(words, 0)
-}
-
 fn screen_glued_command(
     after: &str,
-    words: &[String],
+    words: &[Word],
     index: usize,
+    root: Option<&Path>,
     depth: usize,
 ) -> (bool, usize) {
     let mut end = index + 1;
-    while end < words.len() && !is_shell_op(words[end].as_str()) {
+    while end < words.len() && !words[end].is_op {
         end += 1;
     }
     let mut cmd = Vec::with_capacity(end - index);
-    cmd.push(after.to_owned());
+    cmd.push(Word {
+        text: after.to_owned(),
+        is_op: false,
+    });
     cmd.extend(words[index + 1..end].iter().cloned());
-    (network_at(&cmd, depth + 1), end)
+    (network_at(&cmd, root, depth + 1), end)
 }
 
-fn network_at(words: &[String], depth: usize) -> bool {
+/// If `word` is a function `()` header (inline `f()`, `f(){cmd`, `f()(cmd` when `inline` is true,
+/// or a separate `()`, `(){`, `(){cmd`, `()(cmd` token when `inline` is false), return any glued
+/// command text after `()` and leading `{`/`(`.
+fn split_func_parens(word: &str, inline: bool) -> Option<&str> {
+    if inline {
+        if word.ends_with("()") {
+            Some("")
+        } else {
+            word.split_once("(){")
+                .or_else(|| word.split_once("()("))
+                .map(|(_, rest)| rest.trim_start_matches(['{', '(']))
+        }
+    } else if word == "()" {
+        Some("")
+    } else if word.starts_with("(){") || word.starts_with("()(") {
+        Some(word[2..].trim_start_matches(['{', '(']))
+    } else {
+        None
+    }
+}
+
+/// Match a shell function header starting at `words[index]` (`function name [()...]`,
+/// `name()[{/(]`, or `name ()[{/(]`), returning `(last_header_index, glued_command)`.
+fn match_func_header(words: &[Word], index: usize) -> Option<(usize, &str)> {
+    let word = words[index].as_str();
+    let non_op = |i: usize| words.get(i).filter(|w| !w.is_op).map(Word::as_str);
+    if word == "function" {
+        let Some(fname) = non_op(index + 1) else {
+            return Some((index, ""));
+        };
+        if let Some(after) = split_func_parens(fname, true) {
+            return Some((index + 1, after));
+        }
+        if let Some(parens) = non_op(index + 2)
+            && let Some(after) = split_func_parens(parens, false)
+        {
+            return Some((index + 2, after));
+        }
+        return Some((index + 1, ""));
+    }
+    if let Some(after) = split_func_parens(word, true) {
+        return Some((index, after));
+    }
+    non_op(index + 1)
+        .and_then(|parens| split_func_parens(parens, false))
+        .map(|after| (index + 1, after))
+}
+
+fn network_at(words: &[Word], root: Option<&Path>, depth: usize) -> bool {
     if depth > MAX_SCREEN_DEPTH {
         return true;
     }
@@ -1201,41 +1295,26 @@ fn network_at(words: &[String], depth: usize) -> bool {
     let mut expect_case_pattern = false;
     let mut index = 0;
     while index < words.len() {
-        let word = words[index].as_str();
+        let w = &words[index];
+        let word = w.as_str();
         if expect_case_pattern {
-            if word == "esac" {
+            if !w.is_op && word == "esac" {
                 case_depth = case_depth.saturating_sub(1);
                 expect_case_pattern = false;
                 start = true;
-                index += 1;
-                continue;
-            }
-            if word == ";" {
-                index += 1;
-                continue;
-            }
-            if let Some((_, after)) = word.split_once(')') {
+            } else if w.is_op && word == ")" {
                 expect_case_pattern = false;
                 start = true;
-                if after.is_empty() {
-                    index += 1;
-                    continue;
-                }
-                let (hit, end) = screen_glued_command(after, words, index, depth);
-                if hit {
-                    return true;
-                }
-                start = false;
-                index = end;
-                continue;
             }
             index += 1;
             continue;
         }
-        if is_shell_op(word) {
+        if w.is_op {
             if case_depth > 0
                 && word == ";"
-                && matches!(words.get(index + 1).map(String::as_str), Some(";" | "&"))
+                && words
+                    .get(index + 1)
+                    .is_some_and(|n| n.is_op && matches!(n.as_str(), ";" | "&"))
             {
                 expect_case_pattern = true;
                 start = true;
@@ -1252,60 +1331,29 @@ fn network_at(words: &[String], depth: usize) -> bool {
             if word == "case" {
                 case_depth += 1;
                 index += 1;
-                while index < words.len()
-                    && words[index] != "in"
-                    && !is_shell_op(words[index].as_str())
-                {
+                while index < words.len() && !words[index].is_op && words[index].as_str() != "in" {
                     index += 1;
                 }
-                if words.get(index).map(String::as_str) == Some("in") {
+                if words
+                    .get(index)
+                    .is_some_and(|n| !n.is_op && n.as_str() == "in")
+                {
                     index += 1;
                 }
                 expect_case_pattern = true;
                 continue;
             }
-            if word == "function" {
-                // `function name [()] { cmd; }`: skip `function`, the name, and optional `()`.
-                index += 1;
-                if let Some(fname) = words.get(index).map(String::as_str)
-                    && !is_shell_op(fname)
-                {
-                    if let Some((_, after)) =
-                        fname.split_once("(){").or_else(|| fname.split_once("()("))
-                        && !after.is_empty()
-                    {
-                        let (hit, end) = screen_glued_command(after, words, index, depth);
-                        if hit {
-                            return true;
-                        }
-                        start = false;
-                        index = end;
-                        continue;
-                    }
-                    index += 1;
-                    if words.get(index).map(String::as_str) == Some("()") {
-                        index += 1;
-                    }
+            if let Some((hdr_idx, after)) = match_func_header(words, index) {
+                if after.is_empty() {
+                    index = hdr_idx + 1;
+                    continue;
                 }
-                continue;
-            }
-            if word.ends_with("()") || word.ends_with("(){") || word.ends_with("()(") {
-                index += 1;
-                continue;
-            }
-            if let Some((_, after)) = word.split_once("(){").or_else(|| word.split_once("()("))
-                && !after.is_empty()
-            {
-                let (hit, end) = screen_glued_command(after, words, index, depth);
+                let (hit, end) = screen_glued_command(after, words, hdr_idx, root, depth);
                 if hit {
                     return true;
                 }
                 start = false;
                 index = end;
-                continue;
-            }
-            if words.get(index + 1).map(String::as_str) == Some("()") {
-                index += 2;
                 continue;
             }
             if COMPOUND_KEYWORDS.contains(&word) {
@@ -1328,15 +1376,34 @@ fn network_at(words: &[String], depth: usize) -> bool {
                 .trim_end_matches([')', '}']);
             if WRAPPERS.contains(&name) {
                 let (next, split) = skip_wrapper_flags(name, words, index + 1);
+                if name == "eval" {
+                    let mut end = next;
+                    while end < words.len() && !words[end].is_op {
+                        end += 1;
+                    }
+                    if next < end {
+                        let joined = words[next..end]
+                            .iter()
+                            .map(Word::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if screen_at(&joined, &[], root, depth + 1) {
+                            return true;
+                        }
+                    }
+                    start = false;
+                    index = end;
+                    continue;
+                }
                 if let Some(script) = split {
                     // `env -S 'cmd args' more`: the operand and the rest form the command.
                     let mut end = next;
-                    while end < words.len() && !is_shell_op(words[end].as_str()) {
+                    while end < words.len() && !words[end].is_op {
                         end += 1;
                     }
                     let mut command = split_shell_words(&script);
                     command.extend(words[next..end].iter().cloned());
-                    if network_at(&command, depth + 1) {
+                    if network_at(&command, root, depth + 1) {
                         return true;
                     }
                     start = false;
@@ -1351,7 +1418,7 @@ fn network_at(words: &[String], depth: usize) -> bool {
                 continue;
             }
             let mut end = index + 1;
-            while end < words.len() && !is_shell_op(words[end].as_str()) {
+            while end < words.len() && !words[end].is_op {
                 end += 1;
             }
             let args = &words[index + 1..end];
@@ -1374,19 +1441,22 @@ fn network_at(words: &[String], depth: usize) -> bool {
             if name == "kubectl" {
                 if let Some(("config", sub_idx)) = sub {
                     let rest = &args[sub_idx + 1..];
-                    let has_view = rest
-                        .iter()
-                        .any(|a| !a.starts_with('-') && a.eq_ignore_ascii_case("view"));
+                    let has_view = rest.iter().any(|a| {
+                        let s = a.as_str();
+                        !s.starts_with('-') && s.eq_ignore_ascii_case("view")
+                    });
                     let has_raw = rest.iter().any(|a| {
-                        a == "--raw"
-                            || (a.starts_with("--raw=") && !a.eq_ignore_ascii_case("--raw=false"))
+                        let s = a.as_str();
+                        s == "--raw"
+                            || (s.starts_with("--raw=") && !s.eq_ignore_ascii_case("--raw=false"))
                     });
                     if has_view && has_raw {
                         return true;
                     }
                 }
                 if args.iter().any(|arg| {
-                    arg.eq_ignore_ascii_case("set-credentials") || is_kubectl_secret_arg(arg)
+                    let s = arg.as_str();
+                    s.eq_ignore_ascii_case("set-credentials") || is_kubectl_secret_arg(s)
                 }) {
                     return true;
                 }
@@ -1717,6 +1787,63 @@ mod tests {
                 "docker run -u 1000:1000 alpine make",
                 "sudo -u root make test",
                 "git push -u origin main",
+            ],
+        );
+    }
+
+    #[test]
+    fn xargs_optional_long_flags_case_parens_func_ifs_eval_and_stray_quote_json_are_screened() {
+        let stray_dq_json = concat!(
+            "helm upgrade a ./c --set-json 'a\"b={\"pass",
+            "word\":\"hunter2\"}'"
+        );
+        let benign_json = concat!(
+            "helm upgrade a ./c --set-json '{\"label\":\"pass",
+            "word\",\"replicas\":3}'"
+        );
+        assert_screening(
+            &[
+                // 1. GNU xargs optional-value long flags never consume the next word.
+                "echo h | xargs --replace ssh",
+                "echo h | xargs --eof ssh",
+                "echo h | xargs --max-lines ssh",
+                "echo h | xargs --replace terraform login",
+                // 2. Quoted or escaped `)` inside `case` patterns does not end pattern scanning.
+                "case b in 'a)'|b) ssh h;; esac",
+                "case b in a\\)|b) ssh h;; esac",
+                "case b in ')'|b) ssh h;; esac",
+                "case b in 'a)b') ssh h;; esac",
+                "case b in 'a)'|b)ssh h;; esac",
+                // 3. Function headers `f (){ ... }` and `f ()(...)` (and with `function`).
+                "f (){ ssh h; }",
+                "f ()(ssh h)",
+                "f ()(terraform login)",
+                "function f (){ ssh h; }",
+                "function f ()(kubectl get secrets)",
+                // 4. Case-modifying `${IFS^}` / `${IFS,,}` parameter expansions.
+                "terraform${IFS^}login",
+                "terraform${IFS^^}login",
+                "ssh${IFS,,}h",
+                "ssh${IFS,}h",
+                // 5. `eval` wrapper and its string/split arguments.
+                "eval terraform login",
+                "eval -- terraform login",
+                "eval \"terraform login\"",
+                "eval 'echo ok;' 'ssh' 'h'",
+                "eval 'cat /home/someone/x'",
+                // 6. Stray `"` before JSON secret key in `--set-json`.
+                stray_dq_json,
+            ],
+            &[
+                "echo h | xargs --replace echo hi",
+                "echo h | xargs --max-lines=2 make test",
+                "case b in 'a)'|b) make test;; esac",
+                "f (){ make test; }",
+                "f ()(make test)",
+                "make${IFS^}test",
+                "eval make test",
+                "eval \"make test\"",
+                benign_json,
             ],
         );
     }

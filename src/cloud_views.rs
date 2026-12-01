@@ -1300,6 +1300,8 @@ fn is_helm_notes_header(trimmed: &str) -> bool {
 enum BlockScalarLine {
     None,
     Opens(usize),
+    Pending(usize),
+    KeepPending,
     Ambiguous,
 }
 
@@ -1377,10 +1379,10 @@ fn is_yaml_block_scalar_header(rest: &str) -> bool {
     true
 }
 
-/// Whether `line` opens a YAML block scalar (`|`, `>`, `|-`, `|+`, `|2-`, `!!str |`, `&a |`, etc.),
-/// returning the block scalar's parent column or `Ambiguous` when a line mixes block indicators
-/// with malformed quoted keys.
-fn classify_yaml_block_scalar(line: &str) -> BlockScalarLine {
+/// Whether `line` opens a YAML block scalar (`|`, `>`, `|-`, `|+`, `|2-`, `!!str |`, `&a |`,
+/// including standalone `|`/`>` on the next indented line after bare `-` or `key:`), opens a
+/// pending value container, or is `Ambiguous` when mixing block indicators with malformed keys.
+fn classify_yaml_block_scalar(line: &str, pending_parent: Option<usize>) -> BlockScalarLine {
     let ind = indent_of(line);
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1400,16 +1402,36 @@ fn classify_yaml_block_scalar(line: &str) -> BlockScalarLine {
     let key_col = ind + (trimmed.len() - content.len());
 
     if let Some((_, val)) = split_yaml_mapping(content) {
-        return if is_yaml_block_scalar_header(val) {
-            BlockScalarLine::Opens(key_col)
+        if is_yaml_block_scalar_header(val) {
+            return BlockScalarLine::Opens(key_col);
+        }
+        let val_clean = strip_yaml_properties(strip_yaml_inline_comment(val).trim());
+        return if val_clean.is_empty() {
+            BlockScalarLine::Pending(key_col)
         } else {
             BlockScalarLine::None
         };
     }
-    if saw_dash && is_yaml_block_scalar_header(content) {
-        return BlockScalarLine::Opens(last_dash_col);
+    if is_yaml_block_scalar_header(content) {
+        if saw_dash {
+            return BlockScalarLine::Opens(last_dash_col);
+        }
+        // Standalone `|`/`>` on the next indented line after bare `-` or `key:`:
+        // body lines only need more indent than that parent, not more than `|`.
+        let base = pending_parent.filter(|&p| p < ind).unwrap_or(ind);
+        return BlockScalarLine::Opens(base);
     }
-    let stripped = strip_yaml_properties(content);
+    if content == "-" {
+        return BlockScalarLine::Pending(key_col);
+    }
+    let stripped = strip_yaml_properties(strip_yaml_inline_comment(content).trim());
+    if stripped.is_empty() {
+        return if saw_dash {
+            BlockScalarLine::Pending(last_dash_col)
+        } else {
+            BlockScalarLine::KeepPending
+        };
+    }
     if stripped.starts_with(['"', '\''])
         && stripped
             .rsplit_once(':')
@@ -1418,6 +1440,48 @@ fn classify_yaml_block_scalar(line: &str) -> BlockScalarLine {
         return BlockScalarLine::Ambiguous;
     }
     BlockScalarLine::None
+}
+
+/// Combined multiline quote/flow + block-scalar cursor shared across the Helm YAML passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct YamlCursor {
+    state: YamlState,
+    block_indent: Option<usize>,
+    pending_parent: Option<usize>,
+}
+
+impl YamlCursor {
+    #[inline]
+    fn in_block(&mut self, ind: usize) -> bool {
+        if let Some(base_ind) = self.block_indent {
+            if ind > base_ind {
+                return true;
+            }
+            self.block_indent = None;
+        }
+        false
+    }
+
+    fn advance_outside(&mut self, line: &str) -> Option<usize> {
+        match classify_yaml_block_scalar(line, self.pending_parent) {
+            BlockScalarLine::Opens(base_ind) => {
+                self.block_indent = Some(base_ind);
+                self.pending_parent = None;
+                Some(0)
+            }
+            BlockScalarLine::Ambiguous => None,
+            kind => {
+                match kind {
+                    BlockScalarLine::Pending(col) => self.pending_parent = Some(col),
+                    BlockScalarLine::KeepPending => {}
+                    _ => self.pending_parent = None,
+                }
+                let (next, keys) = advance_yaml_state(line, YamlState::default());
+                self.state = next;
+                (!self.state.ambiguous).then_some(keys)
+            }
+        }
+    }
 }
 
 /// Multiline YAML scalar & flow-collection nesting state tracked across lines so
@@ -1558,6 +1622,9 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
                             .get(i + 1)
                             .is_none_or(|&n| matches!(n, b' ' | b'\t' | b',' | b']' | b'}'));
                         if just_closed_quote || next_flow_sep {
+                            if (closed_multiline_quote && just_closed_quote) || expect_token {
+                                state.ambiguous = true;
+                            }
                             if state.flow_depth == 1 && !state.flow_entry_has_colon {
                                 flow_keys += 1;
                                 state.flow_entry_has_colon = true;
@@ -1578,9 +1645,26 @@ fn advance_yaml_state(line: &str, mut state: YamlState) -> (YamlState, usize) {
                         continue;
                     }
                 }
+                if expect_token && b == b'?' {
+                    let next_sep = if state.flow_depth > 0 {
+                        bytes
+                            .get(i + 1)
+                            .is_none_or(|&n| matches!(n, b' ' | b'\t' | b',' | b']' | b'}'))
+                    } else {
+                        bytes.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t'))
+                    };
+                    if next_sep {
+                        if state.flow_depth > 0 {
+                            state.ambiguous = true;
+                        }
+                        just_closed_quote = false;
+                        i += 1;
+                        continue;
+                    }
+                }
                 if state.flow_depth == 0
                     && expect_token
-                    && matches!(b, b'-' | b'?')
+                    && b == b'-'
                     && bytes.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t'))
                 {
                     just_closed_quote = false;
@@ -1697,11 +1781,21 @@ fn starts_yaml_doc_key(trimmed: &str) -> bool {
     )
 }
 
-/// Detect `kind: *Secret` / `kind: *SecretList` inside inline or multiline YAML flow syntax.
-fn flow_line_has_secret_kind(line: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowKindCheck {
+    None,
+    Secret,
+    Ambiguous,
+}
+
+/// Detect `kind: *Secret` / `kind: *SecretList`, explicit `?` keys, or uncolonized `kind`
+/// tokens inside inline or multiline YAML flow syntax.
+fn flow_line_check(line: &str) -> FlowKindCheck {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut quote: u8 = 0;
+    let mut after_colon = false;
+    let mut found_secret = false;
     while i < bytes.len() {
         let b = bytes[i];
         if quote != 0 {
@@ -1725,6 +1819,13 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
         let at_key_boundary =
             i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'[' | b'>');
         if at_key_boundary {
+            if b == b'?'
+                && bytes
+                    .get(i + 1)
+                    .is_none_or(|&n| matches!(n, b' ' | b'\t' | b',' | b']' | b'}'))
+            {
+                return FlowKindCheck::Ambiguous;
+            }
             let ci = |at: usize, pat: &[u8]| {
                 bytes
                     .get(at..at + pat.len())
@@ -1732,7 +1833,11 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
             };
             let key_end = if ci(i, b"\"kind\"") || ci(i, b"'kind'") {
                 Some(i + 6)
-            } else if ci(i, b"kind") {
+            } else if ci(i, b"kind")
+                && bytes
+                    .get(i + 4)
+                    .is_none_or(|&n| matches!(n, b' ' | b'\t' | b':' | b'#' | b',' | b'}' | b']'))
+            {
                 Some(i + 4)
             } else if b == b'"' {
                 // A double-quoted key with escapes may decode to `kind`.
@@ -1769,17 +1874,30 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
                         classify_kind_value(val_raw),
                         KindValue::Secret | KindValue::Empty
                     ) {
-                        return true;
+                        found_secret = true;
                     }
+                } else if !after_colon && bytes.get(j).is_none_or(|&n| n == b'#') {
+                    // Uncolonized `kind` (or escaped/alias key) at EOL inside flow may be
+                    // followed by `: Secret` on the next line.
+                    return FlowKindCheck::Ambiguous;
                 }
             }
+        }
+        if matches!(b, b',' | b'{' | b'[') {
+            after_colon = false;
+        } else if b == b':' {
+            after_colon = true;
         }
         if matches!(b, b'"' | b'\'') {
             quote = b;
         }
         i += 1;
     }
-    false
+    if found_secret {
+        FlowKindCheck::Secret
+    } else {
+        FlowKindCheck::None
+    }
 }
 
 /// First-pass check over a `---`/`...`-delimited YAML document chunk (1-based inclusive line
@@ -1788,8 +1906,7 @@ fn flow_line_has_secret_kind(line: &str) -> bool {
 /// `None` when the chunk cannot be screened line by line (flow-style or complex-key documents),
 /// so the caller fails closed.
 fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<bool> {
-    let mut yaml_state = YamlState::default();
-    let mut block_scalar_indent: Option<usize> = None;
+    let mut yaml = YamlCursor::default();
     let mut is_list = false;
     let mut kind_found = false;
     let mut has_data = false;
@@ -1808,23 +1925,21 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
             continue;
         }
         let ind = indent_of(raw);
-        if yaml_state.in_multiline() {
-            if yaml_state.open_quote.is_none() && flow_line_has_secret_kind(raw) {
-                has_nested_secret = true;
+        if yaml.state.in_multiline() {
+            if yaml.state.open_quote.is_none() {
+                match flow_line_check(raw) {
+                    FlowKindCheck::Ambiguous => return None,
+                    FlowKindCheck::Secret => has_nested_secret = true,
+                    FlowKindCheck::None => {}
+                }
             }
-            yaml_state = advance_yaml_state(raw, yaml_state).0;
-            if yaml_state.ambiguous {
+            yaml.state = advance_yaml_state(raw, yaml.state).0;
+            if yaml.state.ambiguous {
                 return None;
             }
             continue;
         }
-        if let Some(base_ind) = block_scalar_indent {
-            if ind > base_ind {
-                continue;
-            }
-            block_scalar_indent = None;
-        }
-        if trimmed.starts_with('#') {
+        if yaml.in_block(ind) || trimmed.starts_with('#') {
             continue;
         }
         if !seen_content {
@@ -1872,8 +1987,12 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
                     if matches!(unquote_yaml(k), "data" | "stringData" | "binaryData") {
                         has_data = true;
                     }
-                    if v.contains(['{', '[']) && flow_line_has_secret_kind(v) {
-                        has_nested_secret = true;
+                    if v.contains(['{', '[']) {
+                        match flow_line_check(v) {
+                            FlowKindCheck::Ambiguous => return None,
+                            FlowKindCheck::Secret => has_nested_secret = true,
+                            FlowKindCheck::None => {}
+                        }
                     }
                 }
             }
@@ -1898,18 +2017,16 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
                     KindValue::Empty => pending_kind = Some((key_col, false)),
                     _ => {}
                 }
-            } else if content.contains(['{', '[']) && flow_line_has_secret_kind(content) {
-                has_nested_secret = true;
+            } else if content.contains(['{', '[']) {
+                match flow_line_check(content) {
+                    FlowKindCheck::Ambiguous => return None,
+                    FlowKindCheck::Secret => has_nested_secret = true,
+                    FlowKindCheck::None => {}
+                }
             }
         }
 
-        match classify_yaml_block_scalar(raw) {
-            BlockScalarLine::Opens(base_ind) => block_scalar_indent = Some(base_ind),
-            BlockScalarLine::Ambiguous => return None,
-            BlockScalarLine::None => {
-                yaml_state = advance_yaml_state(raw, YamlState::default()).0;
-            }
-        }
+        yaml.advance_outside(raw)?;
     }
 
     Some(if is_list {
@@ -1936,8 +2053,7 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
     // (`--- {...}`), cannot be screened line by line: fail closed.
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut chunk_start = 1usize;
-    let mut split_state = YamlState::default();
-    let mut split_block_indent: Option<usize> = None;
+    let mut split_yaml = YamlCursor::default();
     for (idx, cow) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let line = cow.as_ref();
@@ -1945,11 +2061,10 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
         let marker = yaml_doc_marker_rest(line, trimmed, "---")
             .or_else(|| yaml_doc_marker_rest(line, trimmed, "..."));
         if let Some(rest) = marker {
-            if split_state.in_multiline() || !(rest.is_empty() || rest.starts_with('#')) {
+            if split_yaml.state.in_multiline() || !(rest.is_empty() || rest.starts_with('#')) {
                 return None;
             }
-            split_state = YamlState::default();
-            split_block_indent = None;
+            split_yaml = YamlCursor::default();
             if line_no > 1 {
                 chunks.push((chunk_start, line_no - 1));
                 chunk_start = line_no;
@@ -1959,29 +2074,17 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
         if trimmed.is_empty() {
             continue;
         }
-        if split_state.in_multiline() {
-            split_state = advance_yaml_state(line, split_state).0;
-            if split_state.ambiguous {
+        if split_yaml.state.in_multiline() {
+            split_yaml.state = advance_yaml_state(line, split_yaml.state).0;
+            if split_yaml.state.ambiguous {
                 return None;
             }
             continue;
         }
-        if let Some(base_ind) = split_block_indent {
-            if indent_of(line) > base_ind {
-                continue;
-            }
-            split_block_indent = None;
-        }
-        if trimmed.starts_with('#') {
+        if split_yaml.in_block(indent_of(line)) || trimmed.starts_with('#') {
             continue;
         }
-        match classify_yaml_block_scalar(line) {
-            BlockScalarLine::Opens(base_ind) => split_block_indent = Some(base_ind),
-            BlockScalarLine::Ambiguous => return None,
-            BlockScalarLine::None => {
-                split_state = advance_yaml_state(line, YamlState::default()).0;
-            }
-        }
+        split_yaml.advance_outside(line)?;
     }
     if !lines.is_empty() && chunk_start <= lines.len() {
         chunks.push((chunk_start, lines.len()));
@@ -1997,8 +2100,7 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
         // warning or note.
         let mut cur_start: Option<usize> = chunk_secret.then_some(c_start);
         let mut in_notes = false;
-        let mut yaml_state = YamlState::default();
-        let mut block_scalar_indent: Option<usize> = None;
+        let mut yaml = YamlCursor::default();
 
         for line_no in c_start..=c_end {
             let line = lines[line_no - 1].as_ref();
@@ -2014,16 +2116,13 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
                 continue;
             }
 
-            if !in_notes && yaml_state.in_multiline() {
-                yaml_state = advance_yaml_state(line, yaml_state).0;
+            if !in_notes && yaml.state.in_multiline() {
+                yaml.state = advance_yaml_state(line, yaml.state).0;
                 continue;
             }
 
-            if !in_notes && let Some(base_ind) = block_scalar_indent {
-                if ind > base_ind {
-                    continue;
-                }
-                block_scalar_indent = None;
+            if !in_notes && yaml.in_block(ind) {
+                continue;
             }
 
             if in_notes {
@@ -2033,8 +2132,7 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
                         || trimmed.starts_with("kind:"))
                 {
                     in_notes = false;
-                    yaml_state = YamlState::default();
-                    block_scalar_indent = None;
+                    yaml = YamlCursor::default();
                     cur_start = Some(line_no);
                 } else {
                     if ind == 0 && is_warning_or_error(line) {
@@ -2053,8 +2151,7 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
                     doc_ranges.push((start, line_no - 1, false));
                 }
                 in_notes = true;
-                yaml_state = YamlState::default();
-                block_scalar_indent = None;
+                yaml = YamlCursor::default();
                 notes.push((line_no, trimmed));
                 continue;
             }
@@ -2078,13 +2175,7 @@ fn format_helm_manifest(lines: &[Cow<'_, str>], label: &str, max_bytes: usize) -
                     warnings.push((line_no, trimmed));
                 }
                 if !trimmed.starts_with('#') {
-                    match classify_yaml_block_scalar(line) {
-                        BlockScalarLine::Opens(base_ind) => block_scalar_indent = Some(base_ind),
-                        BlockScalarLine::Ambiguous => return None,
-                        BlockScalarLine::None => {
-                            yaml_state = advance_yaml_state(line, YamlState::default()).0;
-                        }
-                    }
+                    yaml.advance_outside(line)?;
                 }
             }
         }
@@ -2346,8 +2437,7 @@ fn parse_helm_doc<'a>(
     let mut scale_ref_indent = 0usize;
     let mut in_crd_names = false;
     let mut crd_names_indent = 0usize;
-    let mut yaml_state = YamlState::default();
-    let mut block_scalar_indent: Option<usize> = None;
+    let mut yaml = YamlCursor::default();
 
     for line_no in start..=end {
         let raw = lines[line_no - 1].as_ref();
@@ -2357,23 +2447,19 @@ fn parse_helm_doc<'a>(
         }
         let ind = indent_of(raw);
         if is_yaml_doc_sep(raw, trimmed) {
-            yaml_state = YamlState::default();
-            block_scalar_indent = None;
+            yaml = YamlCursor::default();
             continue;
         }
-        if yaml_state.in_multiline() {
-            let (next_state, flow_keys) = advance_yaml_state(raw, yaml_state);
+        if yaml.state.in_multiline() {
+            let (next_state, flow_keys) = advance_yaml_state(raw, yaml.state);
             if matches!(top_section, "data" | "binaryData" | "stringData") {
                 data_keys += flow_keys;
             }
-            yaml_state = next_state;
+            yaml.state = next_state;
             continue;
         }
-        if let Some(base_ind) = block_scalar_indent {
-            if ind > base_ind {
-                continue;
-            }
-            block_scalar_indent = None;
+        if yaml.in_block(ind) {
+            continue;
         }
         if let Some(src) = trimmed.strip_prefix("# Source:") {
             if source.is_none() {
@@ -2385,18 +2471,7 @@ fn parse_helm_doc<'a>(
             continue;
         }
 
-        let flow_keys = match classify_yaml_block_scalar(raw) {
-            BlockScalarLine::Opens(base_ind) => {
-                block_scalar_indent = Some(base_ind);
-                0
-            }
-            BlockScalarLine::Ambiguous => return None,
-            BlockScalarLine::None => {
-                let (next_state, keys) = advance_yaml_state(raw, YamlState::default());
-                yaml_state = next_state;
-                keys
-            }
-        };
+        let flow_keys = yaml.advance_outside(raw)?;
 
         // Handle indent-0 YAML sequence items under top-level lists (`rules:`, `imagePullSecrets:`, `secrets:`).
         if ind == 0 && (trimmed == "-" || trimmed.starts_with("- ")) {
@@ -2473,7 +2548,7 @@ fn parse_helm_doc<'a>(
                     "type"
                         if secret_type.is_none()
                             && !seen_data_section
-                            && !yaml_state.in_multiline()
+                            && !yaml.state.in_multiline()
                             && !val.is_empty()
                             && !strip_yaml_properties(v).starts_with(['{', '[', '|', '>']) =>
                     {
@@ -5700,5 +5775,51 @@ spec:
         for forbidden in [leak_c, "WARNING:", "NOTES:"] {
             assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
         }
+    }
+
+    #[test]
+    fn helm_next_line_block_scalar_and_flow_explicit_kind_do_not_leak() {
+        let leak_dash = concat!("LEAK_DASH_", "PIPE_VALUE");
+        let leak_flow_q = concat!("LEAK_FLOW_", "EXPLICIT_Q");
+
+        // 1. Next-line block scalar (`-\n  |`) containing `"` before flow `stringData:` or `kind: Secret`.
+        let dash_pipe_type = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: prod-db\n  namespace: prod\n  finalizers:\n    -\n      |\n        \"\nstringData: {{\n  a: \"1\",\ntype: {leak_dash}\n}}\n"
+        );
+        let view = helm_view(&dash_pipe_type).expect("compacts safely");
+        assert!(view.contains("Secret/prod-db (2 keys)"), "{view}");
+        assert!(!view.contains(leak_dash), "leaked:\n{view}");
+
+        let dash_pipe_before_kind = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nmetadata:\n  name: prod-db\n  finalizers:\n    -\n      |\n      \"\nkind: Secret\nstringData:\n  k: {leak_dash}\nWARNING: {leak_dash}\nNOTES:\n  {leak_dash}\n"
+        );
+        let view = helm_view(&dash_pipe_before_kind).expect("compacts safely");
+        for forbidden in [leak_dash, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // 2. `kind: List` wrapping a flow Secret via `? kind\n: Secret`, uncolonized `kind`,
+        //    or multiline quoted key inside flow fails closed.
+        let flow_explicit_q = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems: [\n  {{\n    apiVersion: v1,\n    ? kind\n    : Secret,\n    stringData: {{ pw: {leak_flow_q} }}\n  }}\n]\nWARNING: {leak_flow_q}\nNOTES:\n  {leak_flow_q}\n"
+        );
+        assert_eq!(helm_view(&flow_explicit_q), None);
+
+        let flow_uncolonized_kind = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems: [\n  {{\n    apiVersion: v1,\n    kind\n    : Secret,\n    stringData: {{ pw: {leak_flow_q} }}\n  }}\n]\nWARNING: {leak_flow_q}\n"
+        );
+        assert_eq!(helm_view(&flow_uncolonized_kind), None);
+
+        let flow_multiline_key = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems: [\n  {{\n    apiVersion: v1,\n    \"ki\\\n    nd\": Secret,\n    stringData: {{ pw: {leak_flow_q} }}\n  }}\n]\nWARNING: {leak_flow_q}\n"
+        );
+        assert_eq!(helm_view(&flow_multiline_key), None);
+
+        // Benign control: non-Secret List with flow items still compacts cleanly.
+        let benign_list = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems: [\n  {{\n    apiVersion: v1,\n    kind: ConfigMap,\n    metadata: {{ name: cfg }},\n    data: {{ app: kind }}\n  }}\n]\n"
+        );
+        let view = helm_view(&benign_list).expect("benign list compacts");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
     }
 }

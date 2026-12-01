@@ -409,24 +409,20 @@ fn yaml_sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> 
     yaml_redact_signatures(text, line_starts, &secret_docs, &mut out);
     if out.is_empty() && !text.is_empty() {
         // Text pages print the first line of every 80-line page as their
-        // signature. Where that line could hold a secret (a Secret no parser
-        // understood, flow style, a one-line file), emit the same pages here
-        // with the signature removed.
+        // signature. Where that line could hold a secret (a Secret doc, an
+        // enclosing block/flow/quoted scalar, a sensitive ancestor key, or a
+        // sensitive line), emit the same pages here with its signature removed.
         let offset = |line: usize| line_offset(line_starts, text.len(), line);
-        let hidden = |line: usize| {
-            secret_docs.iter().any(|&(s, e)| (s..e).contains(&line))
-                || yaml_signature_is_sensitive(line_text(text, line_starts, line))
-        };
-        let pages: Vec<usize> = (0..line_starts.len().max(1)).step_by(80).collect();
-        if pages.iter().any(|&line| hidden(line)) {
-            for &line in &pages {
+        let pages = yaml_text_page_flags(text, line_starts, &secret_docs);
+        if pages.iter().any(|&(_, hidden)| hidden) {
+            for &(line, hidden) in &pages {
                 let end = offset(line + 80);
                 out.push(Section {
                     name: format!("lines-{}", line + 1),
                     kind: "text",
                     bytes: offset(line)..end,
                     signature_start: offset(line),
-                    header_end: if hidden(line) {
+                    header_end: if hidden {
                         offset(line)
                     } else {
                         offset(line + 1).min(end)
@@ -436,6 +432,120 @@ fn yaml_sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> 
         }
     }
     out
+}
+
+/// For each 80-line text page start in `text`, return `(line_idx, hide_signature)`.
+/// Tracks active block scalars (including next-line `|`/`>`), multiline quoted/flow
+/// constructs, and enclosing sensitive ancestor keys so page-2+ fallback headers
+/// never leak PEM bodies, flow payloads, or nested credentials.
+fn yaml_text_page_flags(
+    text: &str,
+    line_starts: &[usize],
+    secret_docs: &[(usize, usize)],
+) -> Vec<(usize, bool)> {
+    let total = line_starts.len().max(1);
+    let mut pages = Vec::with_capacity(total.div_ceil(80));
+    let mut block_indent: Option<usize> = None;
+    let mut pending_block_parent: Option<usize> = None;
+    let mut quoted: Option<u8> = None;
+    let mut flow_depth = 0usize;
+    let mut sensitive_indent: Option<usize> = None;
+
+    for idx in 0..total {
+        let line = if idx < line_starts.len() {
+            yaml_line(text, line_starts, idx)
+        } else {
+            ""
+        };
+        let trimmed = line.trim();
+        let indent = line
+            .bytes()
+            .take_while(|&b| matches!(b, b' ' | b'\t'))
+            .count();
+        let in_multiline = quoted.is_some() || flow_depth > 0;
+
+        if !in_multiline
+            && indent == 0
+            && (trimmed == "---"
+                || trimmed.starts_with("--- ")
+                || trimmed.starts_with("---\t")
+                || trimmed == "...")
+        {
+            block_indent = None;
+            pending_block_parent = None;
+            sensitive_indent = None;
+        }
+
+        let in_block = if in_multiline {
+            false
+        } else if let Some(parent) = block_indent {
+            if !trimmed.is_empty() && indent <= parent {
+                block_indent = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        if !in_multiline
+            && !in_block
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && let Some(s_ind) = sensitive_indent
+        {
+            let is_dash = trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t");
+            if indent < s_ind || (indent == s_ind && !is_dash) {
+                sensitive_indent = None;
+            }
+        }
+
+        if idx % 80 == 0 {
+            let hide = secret_docs.iter().any(|&(s, e)| (s..e).contains(&idx))
+                || in_multiline
+                || in_block
+                || sensitive_indent.is_some()
+                || yaml_signature_is_sensitive(line);
+            pages.push((idx, hide));
+        }
+
+        if in_multiline {
+            advance_yaml_flow_and_quote(line, &mut quoted, Some(&mut flow_depth));
+        } else if !in_block && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if sensitive_indent.is_none()
+                && let Some(col) = yaml_sensitive_ancestor_col(indent, trimmed)
+            {
+                sensitive_indent = Some(col);
+            }
+            if let Some(parent) = yaml_block_scalar_step(indent, trimmed, &mut pending_block_parent)
+            {
+                block_indent = Some(parent);
+            } else {
+                advance_yaml_flow_and_quote(line, &mut quoted, Some(&mut flow_depth));
+            }
+        }
+    }
+    pages
+}
+
+fn yaml_sensitive_ancestor_col(indent: usize, trimmed: &str) -> Option<usize> {
+    let mut content = trimmed;
+    while let Some(rest) = content
+        .strip_prefix("- ")
+        .or_else(|| content.strip_prefix("-\t"))
+    {
+        content = rest.trim_start_matches([' ', '\t']);
+    }
+    let key_col = indent + (trimmed.len() - content.len());
+    let (key, _) = yaml_mapping_key(content)?;
+    let stripped = yaml_strip_node_props(content);
+    let sensitive = yaml_is_secret_data_key(key)
+        || key.eq_ignore_ascii_case("secrets")
+        || yaml_key_names_credential(key)
+        || (stripped.starts_with('"') && key.contains('\\'))
+        || stripped.starts_with('*');
+    sensitive.then_some(key_col)
 }
 
 /// Secret values must never reach an outline: no signature in a Secret-like
@@ -561,6 +671,19 @@ fn yaml_text_names_credential(lower: &str) -> bool {
         })
 }
 
+fn yaml_key_names_credential(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    key.eq_ignore_ascii_case("authorization")
+        || yaml_text_names_credential(&lower)
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| matches!(part, "key" | "auth" | "cert" | "signing" | "bearer"))
+}
+
+fn yaml_key_is_escaped(raw_line: &str, key: &str) -> bool {
+    yaml_strip_node_props(yaml_strip_line_prefixes(raw_line)).starts_with('"') && key.contains('\\')
+}
+
 fn yaml_has_credential_url(value: &str) -> bool {
     // `scheme://user:pass@host`
     value.split("://").skip(1).any(|rest| {
@@ -586,11 +709,7 @@ fn yaml_env_assignment_is_sensitive(line: &str) -> bool {
     {
         return false;
     }
-    let lower = lhs.to_ascii_lowercase();
-    yaml_text_names_credential(&lower)
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| matches!(part, "key" | "auth" | "cert" | "signing" | "bearer"))
+    yaml_key_names_credential(lhs)
 }
 
 fn yaml_value_is_sensitive(value: &str) -> bool {
@@ -632,8 +751,7 @@ fn yaml_signature_is_sensitive(sig: &str) -> bool {
                 || (stripped_line.starts_with('"')
                     && key.contains('\\')
                     && !stripped_val.is_empty())
-                || key.eq_ignore_ascii_case("authorization")
-                || yaml_text_names_credential(&key.to_ascii_lowercase())
+                || yaml_key_names_credential(key)
                 || yaml_value_is_sensitive(value)
             {
                 return true;
@@ -655,10 +773,18 @@ fn yaml_kind_is_secret(value: &str) -> bool {
     lower.ends_with("secret") || lower.ends_with("secretlist")
 }
 
+fn yaml_clean_kind_scalar(raw: &str) -> &str {
+    let stripped = yaml_strip_node_props(strip_yaml_comment(raw).trim());
+    let trimmed = stripped
+        .trim_end_matches(|c: char| matches!(c, ',' | '}' | ']') || c.is_ascii_whitespace());
+    unquote(trimmed).trim()
+}
+
 /// Whether the YAML document in `start..end` declares a Secret-like `kind`
 /// anywhere: at the top level, inside `List` items, on the line after `kind:`,
-/// on a `---` line, or inside a flow collection. Raw lines are scanned (block
-/// scalars included), so an embedded manifest also counts: this fails closed.
+/// on a `---` line, via an explicit `?` key, or inside a flow collection. Raw
+/// lines are scanned (block scalars included), so an embedded manifest also
+/// counts: this fails closed.
 fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usize) -> bool {
     let mut pending_kind = false;
     let mut first_content = true;
@@ -673,22 +799,49 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
             first_content = false;
             flow_doc = stripped_t.starts_with(['{', '[']);
         }
+        // Explicit `?` mapping keys (`? kind\n: Secret`) cannot be screened line by line.
+        if stripped_t == "?" || stripped_t.starts_with("? ") || stripped_t.starts_with("?\t") {
+            return true;
+        }
+        let in_flow = flow_doc || t.contains(['{', '[']);
+        let flow_tail = if in_flow {
+            let entry = stripped_t
+                .trim_start_matches(['{', '[', ' ', '\t'])
+                .rsplit(',')
+                .next()
+                .unwrap_or_default()
+                .trim_start();
+            yaml_strip_node_props(entry)
+        } else {
+            ""
+        };
+        if in_flow
+            && (flow_tail == "?"
+                || flow_tail.starts_with("? ")
+                || flow_tail.starts_with("?\t")
+                || stripped_t == ":"
+                || stripped_t.starts_with(": ")
+                || stripped_t.starts_with(":\t"))
+        {
+            return true;
+        }
         if std::mem::take(&mut pending_kind) {
-            let next_val = yaml_strip_node_props(strip_yaml_comment(t).trim());
-            let clean = yaml_clean_scalar(next_val);
+            let clean = yaml_clean_kind_scalar(t);
             if clean.is_empty() && t.starts_with(['!', '&']) {
                 pending_kind = true;
             } else if yaml_kind_is_secret(clean) {
                 return true;
             }
         }
-        if let Some((key, value)) = yaml_mapping_key(t) {
+        let mapping = yaml_mapping_key(t)
+            .map(|kv| (stripped_t, kv))
+            .or_else(|| in_flow.then(|| yaml_mapping_key(flow_tail).map(|kv| (flow_tail, kv)))?);
+        if let Some((key_src, (key, value))) = mapping {
             let may_be_kind = key.eq_ignore_ascii_case("kind")
-                || (stripped_t.starts_with('"') && key.contains('\\'))
-                || stripped_t.starts_with('*');
+                || (key_src.starts_with('"') && key.contains('\\'))
+                || key_src.starts_with('*');
             if may_be_kind {
-                let stripped_val = yaml_strip_node_props(strip_yaml_comment(value).trim());
-                let clean = yaml_clean_scalar(stripped_val);
+                let clean = yaml_clean_kind_scalar(value);
                 if clean.is_empty() {
                     pending_kind = true;
                 } else if yaml_kind_is_secret(clean) {
@@ -697,9 +850,10 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
             }
         }
         let lower = t.to_ascii_lowercase();
-        if (flow_doc || t.contains(['{', '[']))
+        if in_flow
             && ((lower.contains("kind") && (lower.contains("secret") || t.contains('*')))
                 || t.contains("\\u")
+                || t.contains("\\U")
                 || t.contains("\\x"))
         {
             return true;
@@ -790,13 +944,14 @@ fn yaml_is_bare_doc_sep(trimmed: &str) -> bool {
 fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
     let mut markers = Vec::new();
     let mut block_indent: Option<usize> = None;
+    let mut pending_block_parent: Option<usize> = None;
     let mut quoted: Option<u8> = None;
 
     for idx in 0..line_starts.len() {
         let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if quoted.is_some() {
-            advance_yaml_quoted(trimmed, &mut quoted);
+            advance_yaml_flow_and_quote(trimmed, &mut quoted, None);
             continue;
         }
         let indent = line.bytes().take_while(|&b| b == b' ').count();
@@ -810,6 +965,7 @@ fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
         if indent == 0
             && (trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---\t"))
         {
+            pending_block_parent = None;
             markers.push(idx);
             if let Some(after) = trimmed
                 .strip_prefix("--- ")
@@ -817,15 +973,18 @@ fn split_yaml_docs(text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
             {
                 let rest = after.trim();
                 if !rest.is_empty() && !rest.starts_with('#') {
-                    advance_yaml_quoted(rest, &mut quoted);
+                    advance_yaml_flow_and_quote(rest, &mut quoted, None);
                 }
             }
             continue;
         }
-        if let Some(parent) = yaml_block_scalar_parent_indent(indent, trimmed) {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(parent) = yaml_block_scalar_step(indent, trimmed, &mut pending_block_parent) {
             block_indent = Some(parent);
         } else {
-            advance_yaml_quoted(trimmed, &mut quoted);
+            advance_yaml_flow_and_quote(trimmed, &mut quoted, None);
         }
     }
 
@@ -977,8 +1136,10 @@ fn yaml_single_doc_sections(
             Some(p) => format!("{p}.{key}"),
             None => key.clone(),
         };
-        let has_inline_value = yaml_mapping_key(line_text(text, line_starts, *first).trim())
-            .is_some_and(|(_, rest)| !rest.is_empty());
+        let raw_line = line_text(text, line_starts, *first);
+        let key_escaped = yaml_key_is_escaped(raw_line, key);
+        let has_inline_value = !key_escaped
+            && yaml_mapping_key(raw_line.trim()).is_some_and(|(_, rest)| !rest.is_empty());
         out.push(Section {
             name: full_name.clone(),
             kind: if prefix.is_some() { "section" } else { "key" },
@@ -994,9 +1155,11 @@ fn yaml_single_doc_sections(
         // Expand nested mapping sections (such as GitHub Actions `jobs.*`,
         // docker-compose `services.*`, or OpenAPI `paths.*`) when they hold
         // real multi-line subsections rather than a flat scalar map. Never
-        // expand Secret documents, Secret-style data maps or Compose `secrets`.
+        // expand Secret documents, Secret-style data maps, escaped quoted keys
+        // (such as `"da\x74a"`), or Compose `secrets`.
         if prefix.is_none()
             && !secret_doc
+            && !key_escaped
             && !yaml_is_secret_data_key(key)
             && key != "secrets"
             && next.saturating_sub(*first) >= 10
@@ -1006,8 +1169,9 @@ fn yaml_single_doc_sections(
             if should_expand_children(children.len(), next, &children) {
                 for (cpos, (cfirst, ckey)) in children.iter().enumerate() {
                     let cnext = children.get(cpos + 1).map_or(next, |c| c.0);
-                    let child_has_value =
-                        yaml_mapping_key(line_text(text, line_starts, *cfirst).trim())
+                    let child_raw = line_text(text, line_starts, *cfirst);
+                    let child_has_value = !yaml_key_is_escaped(child_raw, ckey)
+                        && yaml_mapping_key(child_raw.trim())
                             .is_some_and(|(_, rest)| !rest.is_empty());
                     out.push(Section {
                         name: format!("{full_name}.{ckey}"),
@@ -1278,80 +1442,189 @@ fn yaml_is_block_scalar_indicator(raw: &str) -> bool {
     true
 }
 
-fn yaml_opens_block_scalar(trimmed: &str) -> bool {
-    let Some((_, rest)) = yaml_mapping_key(trimmed) else {
-        return false;
-    };
-    yaml_is_block_scalar_indicator(rest)
-}
-
 fn yaml_block_scalar_parent_indent(indent: usize, trimmed: &str) -> Option<usize> {
-    if yaml_opens_block_scalar(trimmed) {
-        return Some(indent);
-    }
-    let after_dash = trimmed.strip_prefix("- ")?;
-    let key_part = after_dash.trim_start();
-    if yaml_is_block_scalar_indicator(key_part) {
-        return Some(indent);
-    }
-    if yaml_opens_block_scalar(key_part) {
-        let extra = trimmed.len() - key_part.len();
-        Some(indent + extra)
-    } else {
-        None
-    }
+    yaml_block_scalar_step(indent, trimmed, &mut None)
 }
 
-/// Track multiline YAML single- and double-quoted scalar values without false
-/// positives on apostrophes inside plain scalars (e.g. `summary: Alice's API`).
-fn advance_yaml_quoted(trimmed: &str, quote: &mut Option<u8>) {
-    let (scan, active_q, start_idx) = if let Some(q) = *quote {
-        (trimmed, q, 0usize)
-    } else {
-        let val = if let Some(after) = trimmed.strip_prefix("- ") {
-            let after = after.trim_start();
-            yaml_mapping_key(after).map_or(after, |(_, rest)| rest)
-        } else if let Some((_, rest)) = yaml_mapping_key(trimmed) {
-            rest
-        } else if trimmed.starts_with(['"', '\'']) {
-            // A quoted scalar that opens on its own line (`note:\n  "text`).
-            trimmed
-        } else {
-            return;
-        };
-        let Some(&first @ (b'"' | b'\'')) = val.as_bytes().first() else {
-            return;
-        };
-        (val, first, 1usize)
-    };
+/// Detect a YAML block scalar header (`key: |`, `- |`, `- key: >`, or standalone
+/// next-line `|`/`>` after a bare `key:`/`-`) while updating `pending_parent`.
+fn yaml_block_scalar_step(
+    indent: usize,
+    trimmed: &str,
+    pending_parent: &mut Option<usize>,
+) -> Option<usize> {
+    let mut content = trimmed;
+    let mut last_dash_col = indent;
+    let mut saw_dash = false;
+    while let Some(rest) = content
+        .strip_prefix("- ")
+        .or_else(|| content.strip_prefix("-\t"))
+    {
+        last_dash_col = indent + (trimmed.len() - content.len());
+        content = rest.trim_start_matches([' ', '\t']);
+        saw_dash = true;
+    }
+    let key_col = indent + (trimmed.len() - content.len());
 
-    let bytes = scan.as_bytes();
-    let mut i = start_idx;
-    let mut escaped = false;
-    let mut closed = false;
+    if let Some((_, rest)) = yaml_mapping_key(content) {
+        if yaml_is_block_scalar_indicator(rest) {
+            *pending_parent = None;
+            return Some(key_col);
+        }
+        let clean = yaml_strip_node_props(strip_yaml_comment(rest).trim());
+        *pending_parent = clean.is_empty().then_some(key_col);
+        return None;
+    }
+    if yaml_is_block_scalar_indicator(content) {
+        let base = if saw_dash {
+            *pending_parent = None;
+            last_dash_col
+        } else {
+            pending_parent
+                .take()
+                .filter(|&p| p < indent)
+                .unwrap_or(indent)
+        };
+        return Some(base);
+    }
+    if content == "-" {
+        *pending_parent = Some(key_col);
+    } else if yaml_strip_node_props(strip_yaml_comment(content).trim()).is_empty() {
+        if saw_dash {
+            *pending_parent = Some(last_dash_col);
+        }
+    } else {
+        *pending_parent = None;
+    }
+    None
+}
+
+/// Advance multiline YAML quote (and optionally `{...}`/`[...]` flow) nesting across `line`,
+/// opening quotes/flows only at token starts (not mid-plain-scalar, e.g. `summary: Alice's API`).
+fn advance_yaml_flow_and_quote(
+    line: &str,
+    quote: &mut Option<u8>,
+    mut flow_depth: Option<&mut usize>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut expect_token = quote.is_none();
+    let mut just_closed_quote = false;
+    let mut saw_block_colon = false;
+    let mut local_flow = 0usize;
+
     while i < bytes.len() {
         let b = bytes[i];
-        if active_q == b'"' {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                closed = true;
-                break;
-            }
-        } else if b == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
+        match *quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    *quote = None;
+                    expect_token = false;
+                    just_closed_quote = true;
+                }
                 i += 1;
-            } else {
-                closed = true;
-                break;
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    *quote = None;
+                    expect_token = false;
+                    just_closed_quote = true;
+                }
+                i += 1;
+            }
+            _ => {
+                if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+                    break;
+                }
+                if matches!(b, b' ' | b'\t') {
+                    i += 1;
+                    continue;
+                }
+                if expect_token && matches!(b, b'!' | b'&') {
+                    let next_i = line.len() - yaml_strip_node_props(&line[i..]).len();
+                    if next_i > i {
+                        i = next_i;
+                        continue;
+                    }
+                }
+                if expect_token && matches!(b, b'"' | b'\'') {
+                    *quote = Some(b);
+                    expect_token = false;
+                    just_closed_quote = false;
+                    i += 1;
+                    continue;
+                }
+                let depth = flow_depth.as_deref().copied().unwrap_or(local_flow);
+                if (depth > 0 || expect_token) && matches!(b, b'{' | b'[') {
+                    if let Some(d) = flow_depth.as_deref_mut() {
+                        *d += 1;
+                    } else {
+                        local_flow += 1;
+                    }
+                    expect_token = true;
+                    just_closed_quote = false;
+                    i += 1;
+                    continue;
+                }
+                if depth > 0 && matches!(b, b'}' | b']') {
+                    if let Some(d) = flow_depth.as_deref_mut() {
+                        *d -= 1;
+                    } else {
+                        local_flow -= 1;
+                    }
+                    expect_token = false;
+                    just_closed_quote = false;
+                    i += 1;
+                    continue;
+                }
+                if depth > 0 && b == b',' {
+                    expect_token = true;
+                    just_closed_quote = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b':' {
+                    let next_sep = if depth > 0 {
+                        bytes
+                            .get(i + 1)
+                            .is_none_or(|&n| matches!(n, b' ' | b'\t' | b',' | b']' | b'}'))
+                    } else {
+                        !saw_block_colon
+                            && bytes.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t'))
+                    };
+                    if just_closed_quote || next_sep {
+                        if depth == 0 {
+                            saw_block_colon = true;
+                        }
+                        expect_token = true;
+                        just_closed_quote = false;
+                        i += 1;
+                        continue;
+                    }
+                }
+                if depth == 0
+                    && expect_token
+                    && matches!(b, b'-' | b'?')
+                    && bytes.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t'))
+                {
+                    just_closed_quote = false;
+                    i += 1;
+                    continue;
+                }
+                expect_token = false;
+                just_closed_quote = false;
+                i += 1;
             }
         }
-        i += 1;
     }
-
-    *quote = if closed { None } else { Some(active_q) };
 }
 
 /// Visit non-comment YAML content lines in `start..end` while skipping block
@@ -1365,12 +1638,13 @@ fn yaml_visit_lines(
     mut visit: impl FnMut(usize, usize, &str) -> bool,
 ) -> bool {
     let mut block_indent: Option<usize> = None;
+    let mut pending_block_parent: Option<usize> = None;
     let mut quoted: Option<u8> = None;
     for idx in start..end {
         let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
         if quoted.is_some() {
-            advance_yaml_quoted(trimmed, &mut quoted);
+            advance_yaml_flow_and_quote(trimmed, &mut quoted, None);
             continue;
         }
         let indent = line.bytes().take_while(|&b| b == b' ').count();
@@ -1389,15 +1663,18 @@ fn yaml_visit_lines(
                     || trimmed.starts_with("---\t")))
             || trimmed == "..."
         {
+            if indent == 0 && (trimmed.starts_with("---") || trimmed == "...") {
+                pending_block_parent = None;
+            }
             continue;
         }
         if !visit(idx, indent, trimmed) {
             break;
         }
-        if let Some(parent) = yaml_block_scalar_parent_indent(indent, trimmed) {
+        if let Some(parent) = yaml_block_scalar_step(indent, trimmed, &mut pending_block_parent) {
             block_indent = Some(parent);
         } else {
-            advance_yaml_quoted(trimmed, &mut quoted);
+            advance_yaml_flow_and_quote(trimmed, &mut quoted, None);
         }
     }
     quoted.is_some()
@@ -1550,7 +1827,10 @@ fn github_actions_yaml_sections(
                     });
                 }
             }
-        } else if next.saturating_sub(*first) >= 10
+        } else if !yaml_key_is_escaped(line_text(text, line_starts, *first), key)
+            && !yaml_is_secret_data_key(key)
+            && key != "secrets"
+            && next.saturating_sub(*first) >= 10
             && let Some(child_indent) = yaml_first_child_indent(text, line_starts, *first + 1, next)
         {
             let children = yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
@@ -9579,5 +9859,124 @@ mod tests {
         // Comment-only `--- # comment` is still not treated as standalone content.
         let commented = "a: 1\n--- # just a comment\n---\nb: 2\n";
         assert_eq!(split_yaml_docs(commented, &line_starts(commented)).len(), 2);
+    }
+
+    #[test]
+    fn yaml_explicit_question_key_escaped_data_and_flow_secret_do_not_leak() {
+        let q_leak = concat!("RAW_EXPLICIT_", "Q_LEAK");
+        let flow_leak = concat!("RAW_FLOW_", "VAL_992817");
+
+        // 3(a): Explicit `? kind\n: Secret` with `"da\x74a":` >= 10 lines must neither leak
+        // `other:` nor expand escaped `"da\x74a"` children.
+        let mut explicit_q = format!(
+            "apiVersion: v1\n? kind\n: Secret\nmetadata:\n  name: prod-db\nother: {q_leak}\n\"da\\x74a\":\n"
+        );
+        for i in 0..10 {
+            explicit_q.push_str(&format!("  master_entry_{i}:\n    nested: {q_leak}_{i}\n"));
+        }
+        let out = shown("secret.yaml", &explicit_q);
+        assert!(!out.contains(q_leak), "leaked explicit ? Secret:\n{out}");
+        assert!(
+            !out.contains("master_entry_"),
+            "expanded escaped data children:\n{out}"
+        );
+
+        // Even without `kind: Secret`, an escaped double-quoted key (`"da\x74a":`) must not
+        // expand children or leak inline values.
+        let mut escaped_only = String::from("name: app\n\"da\\x74a\":\n");
+        for i in 0..10 {
+            escaped_only.push_str(&format!("  child_{i}:\n    val: {q_leak}_{i}\n"));
+        }
+        let out = shown("generic.yaml", &escaped_only);
+        assert!(
+            !out.contains("child_0") && !out.contains(q_leak),
+            "expanded escaped double-quoted key:\n{out}"
+        );
+
+        // 3(b): >80-line flow Secret with `kind:\n  Secret,` hides text-page fallback headers.
+        let mut flow_secret = String::from("{\n  apiVersion: v1,\n  kind:\n    Secret,\n");
+        for i in 0..76 {
+            flow_secret.push_str(&format!("  item_{i}: val_{i},\n"));
+        }
+        flow_secret.push_str(&format!("  db_raw_entry: {flow_leak}\n}}\n"));
+        let out = shown("flow-secret.yaml", &flow_secret);
+        assert!(
+            !out.contains(flow_leak) && !out.contains("db_raw_entry"),
+            "leaked flow Secret on text-page fallback:\n{out}"
+        );
+    }
+
+    #[test]
+    fn yaml_compose_override_text_page_hides_pem_body_and_signing_key_mapping() {
+        let pem_begin = concat!("-----BEGIN RSA ", "PRIVATE KEY-----");
+        let pem_body = concat!("MIIEowIBAAKCAQEA", "99887766554433221100");
+        let pem_end = concat!("-----END RSA ", "PRIVATE KEY-----");
+        let sign_key = concat!("SIGNING_", "KEY");
+        let sign_val = concat!("super_raw_", "val_8812");
+
+        // 4(a): 82-line 1-service compose override with PEM body landing on page 2 (L81).
+        let mut pem_yml = String::from("services:\n  app:\n    image: nginx\n    environment:\n");
+        for i in 0..74 {
+            pem_yml.push_str(&format!("      ITEM_{i}: val_{i}\n"));
+        }
+        pem_yml.push_str(&format!(
+            "      TLS_PRIV_KEY: |\n        {pem_begin}\n        {pem_body}\n        {pem_end}\n"
+        ));
+        let out = shown("docker-compose.override.yaml", &pem_yml);
+        assert!(!out.contains(pem_body), "leaked PEM body on L81:\n{out}");
+        assert!(out.contains("lines-1 | services:"), "{out}");
+        assert!(out.contains("lines-81 | \n"), "{out}");
+
+        // 4(b): 82-line 1-service compose override with `SIGNING_KEY:` mapping on page 2 (L81).
+        let mut sign_yml = String::from("services:\n  app:\n    image: nginx\n    environment:\n");
+        for i in 0..76 {
+            sign_yml.push_str(&format!("      ITEM_{i}: val_{i}\n"));
+        }
+        sign_yml.push_str(&format!("      {sign_key}: {sign_val}\n      TAIL: ok\n"));
+        let out = shown("docker-compose.override.yaml", &sign_yml);
+        assert!(
+            !out.contains(sign_val) && !out.contains(sign_key),
+            "leaked SIGNING_KEY on L81:\n{out}"
+        );
+        assert!(out.contains("lines-81 | \n"), "{out}");
+
+        // 4(c): Next-line block scalar (`BLOB:\n  |`) and sensitive ancestor (`auth:`) across L81.
+        let mut next_block =
+            String::from("services:\n  app:\n    image: nginx\n    environment:\n");
+        for i in 0..74 {
+            next_block.push_str(&format!("      ITEM_{i}: val_{i}\n"));
+        }
+        next_block.push_str(&format!(
+            "      BLOB:\n        |\n        {pem_body}\n        tail\n"
+        ));
+        let out = shown("docker-compose.override.yaml", &next_block);
+        assert!(!out.contains(pem_body), "leaked next-line block:\n{out}");
+        assert!(out.contains("lines-81 | \n"), "{out}");
+
+        let mut anc_yml = String::from("services:\n  app:\n    image: nginx\n    auth:\n");
+        for i in 0..76 {
+            anc_yml.push_str(&format!("      entry_{i}: val_{i}\n"));
+        }
+        anc_yml.push_str(&format!("      value: {sign_val}\n      tail: ok\n"));
+        let out = shown("docker-compose.override.yaml", &anc_yml);
+        assert!(
+            !out.contains(sign_val),
+            "leaked under sensitive ancestor:\n{out}"
+        );
+        assert!(out.contains("lines-81 | \n"), "{out}");
+
+        // 4(d): Benign mapping keys remain visible.
+        let benign = "version: \"3\"\nname: demo\nservice: api\nimage: nginx:1.25\nreplicas: 3\nports: 8080\n";
+        let out = shown("benign.yaml", benign);
+        for expected in [
+            "version: \"3\"",
+            "name: demo",
+            "service: api",
+            "image: nginx:1.25",
+            "replicas: 3",
+            "ports: 8080",
+        ] {
+            assert!(out.contains(expected), "lost benign {expected:?}:\n{out}");
+        }
     }
 }
