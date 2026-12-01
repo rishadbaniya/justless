@@ -1935,30 +1935,61 @@ impl Page {
     }
 }
 
-/// FILE as a workspace-relative name. A bare path comes from the current
-/// directory like a shell path and falls back to the workspace root. With
-/// Rejects any symlink component below `ws_root` in `lexical`, before
-/// `canonicalize()` can hide a symlinked directory inside the workspace
-/// (such as `./link_dir/stdout` -> `.justless/runs/<id>/stdout`).
-fn reject_workspace_symlinks(ws_root: &Path, lexical: &Path, raw: &str) -> Result<()> {
+/// Rejects any symlink component in `candidate` that either lies inside
+/// `ws_root` (before `lexical_path` or `canonicalize()` can hide `link/..` or
+/// `./link_dir/stdout`) or jumps from outside `ws_root` to a target strictly
+/// below `ws_root` (such as `../ext_to_link_dir/stdout`). Symlinked parents
+/// above `ws_root` (like macOS `/tmp -> /private/tmp`) and an external alias
+/// pointing directly to `ws_root` itself remain allowed.
+fn reject_symlinks_in_path(ws_root: &Path, candidate: &Path, raw: &str) -> Result<()> {
     let mut cur = PathBuf::new();
     let mut inside = false;
-    for part in lexical.components() {
+    for part in candidate.components() {
+        if matches!(part, Component::CurDir) {
+            continue;
+        }
         cur.push(part);
-        if inside {
-            if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                if cur.canonicalize().is_ok_and(|c| !c.starts_with(ws_root)) {
-                    bail!("{raw} is outside the workspace");
-                }
+        if matches!(part, Component::ParentDir) {
+            inside = cur
+                .canonicalize()
+                .is_ok_and(|canon| canon == ws_root || canon.starts_with(ws_root));
+            continue;
+        }
+        if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            let canon = cur.canonicalize().ok();
+            if inside && canon.as_deref().is_some_and(|c| !c.starts_with(ws_root)) {
+                bail!("{raw} is outside the workspace");
+            }
+            if inside
+                || canon
+                    .as_deref()
+                    .is_some_and(|c| c != ws_root && c.starts_with(ws_root))
+            {
                 bail!("expected a workspace file or directory: {raw}");
             }
-        } else if cur == ws_root || cur.canonicalize().is_ok_and(|canon| canon == ws_root) {
+        }
+        if !inside && (cur == ws_root || cur.canonicalize().is_ok_and(|canon| canon == ws_root)) {
             inside = true;
         }
     }
     Ok(())
 }
 
+fn reject_workspace_symlinks(
+    ws_root: &Path,
+    joined: &Path,
+    lexical: &Path,
+    raw: &str,
+) -> Result<()> {
+    reject_symlinks_in_path(ws_root, joined, raw)?;
+    if lexical != joined {
+        reject_symlinks_in_path(ws_root, lexical, raw)?;
+    }
+    Ok(())
+}
+
+/// FILE as a workspace-relative name. A bare path comes from the current
+/// directory like a shell path and falls back to the workspace root. With
 /// `--root`, as hooks pass it, a bare path is root-relative first. Paths that
 /// start with `./` or `../`, and absolute paths, always resolve from the
 /// current directory.
@@ -1970,8 +2001,9 @@ fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<String
     if bare && ws.cwd == ws.root {
         return Ok(file.to_owned());
     }
-    let mut local = lexical_path(&ws.cwd.join(path));
-    reject_workspace_symlinks(&ws.root, &local, file)?;
+    let joined = ws.cwd.join(path);
+    let mut local = lexical_path(&joined);
+    reject_workspace_symlinks(&ws.root, &joined, &local, file)?;
     // Resolve the directory, such as macOS's /tmp, but not a linked file.
     if let (Some(parent), Some(name)) = (local.parent(), local.file_name())
         && let Ok(parent) = parent.canonicalize()
@@ -2284,8 +2316,9 @@ fn workspace_dir_at(
     bare: bool,
 ) -> Result<Option<(String, PathBuf)>> {
     ensure!(!raw.is_empty(), "expected a workspace file or directory");
-    let mut local = lexical_path(&base.join(raw));
-    reject_workspace_symlinks(&ws.root, &local, raw)?;
+    let joined = base.join(raw);
+    let mut local = lexical_path(&joined);
+    reject_workspace_symlinks(&ws.root, &joined, &local, raw)?;
     if let (Some(parent), Some(name)) = (local.parent(), local.file_name())
         && let Ok(parent) = parent.canonicalize()
     {
@@ -4674,11 +4707,25 @@ pub fn plan_symbol_rename(
     );
     validate_rename_identifier(new_name, def_is_rust, def_grammar)?;
 
+    let owner_name = matches!(
+        def.kind.as_str(),
+        "method" | "associated constant" | "associated type"
+    )
+    .then(|| scope.and_then(|s| s.rsplit("::").next()))
+    .flatten();
+    let rust_assoc_kind = if def_is_rust && owner_name.is_some() {
+        classify_rust_assoc_def(workspace, def, old_name)?
+    } else {
+        None
+    };
+
     let discovery = discover_rename_files(
         workspace,
         index,
         target_id,
         old_name,
+        owner_name,
+        rust_assoc_kind,
         include_files,
         root_given,
     )?;
@@ -4697,12 +4744,6 @@ pub fn plan_symbol_rename(
         &discovery.importing_target,
     )?;
 
-    let owner_name = matches!(
-        def.kind.as_str(),
-        "method" | "associated constant" | "associated type"
-    )
-    .then(|| scope.and_then(|s| s.rsplit("::").next()))
-    .flatten();
     let has_competing_method = def_is_rust
         && def.kind == "method"
         && index
@@ -4717,10 +4758,7 @@ pub fn plan_symbol_rename(
                     return false;
                 }
                 let (other_short, other_scope) = symbol_short_and_scope(&other.qualified);
-                if other_short != old_name {
-                    return false;
-                }
-                other_scope.and_then(|s| s.rsplit("::").next()) != owner_name
+                other_short == old_name && other_scope != scope
             });
     let rust_scope = def_is_rust
         .then(|| {
@@ -4729,9 +4767,16 @@ pub fn plan_symbol_rename(
                 target_id,
                 old_name,
                 discovery.rust_available_mods.clone(),
+                discovery.rust_private_use_mods.clone(),
             )
         })
         .flatten();
+    let rust_assoc_scope =
+        if def_is_rust && let (Some(owner), Some(assoc_kind)) = (owner_name, rust_assoc_kind) {
+            build_rust_assoc_scope(workspace, index, target_id, owner, old_name, assoc_kind)
+        } else {
+            None
+        };
 
     let mut ts_parser: Option<tree_sitter::Parser> = None;
     let mut ts_lang: Option<Grammar> = None;
@@ -4766,8 +4811,10 @@ pub fn plan_symbol_rename(
                 new_name,
                 &def.kind,
                 owner_name,
+                rust_assoc_kind,
                 has_competing_method,
                 rust_scope.as_ref(),
+                rust_assoc_scope.as_ref(),
             )?
         } else if let Some(grammar) = grammar {
             let poly_ctx = PolyglotRenameCtx {
@@ -4780,6 +4827,7 @@ pub fn plan_symbol_rename(
                 allow_bare: discovery.polyglot_bare_allowed.contains(file),
                 go_import_path: discovery.go_import_path.as_deref(),
                 go_package: discovery.go_package.as_deref(),
+                ts_config: discovery.ts_config.as_ref(),
                 index: Some(index),
             };
             find_treesitter_identifier_spans(
@@ -6060,13 +6108,159 @@ fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<String
     None
 }
 
+#[derive(Default)]
+struct JsTsConfig {
+    base_url: Option<String>,
+    /// `(prefix, optional_suffix_after_wildcard, targets)`
+    paths: Vec<(String, Option<String>, Vec<String>)>,
+}
+
+fn js_module_stem(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let no_ext = Path::new(&norm)
+        .with_extension("")
+        .to_string_lossy()
+        .replace('\\', "/");
+    no_ext
+        .strip_suffix("/index")
+        .unwrap_or(&no_ext)
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+fn strip_jsonc(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        if in_str {
+            out.push(b[i]);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                out.push(b[i + 1]);
+                i += 2;
+                continue;
+            }
+            in_str = b[i] != b'"';
+            i += 1;
+        } else if b[i] == b'"' {
+            in_str = true;
+            out.push(b[i]);
+            i += 1;
+        } else if b.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            while i + 1 < b.len() && b.get(i..i + 2) != Some(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            if matches!(b[i], b'}' | b']')
+                && let Some(pos) = out.iter().rposition(|c| !c.is_ascii_whitespace())
+                && out[pos] == b','
+            {
+                out.remove(pos);
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
+    let text = ["tsconfig.json", "jsconfig.json"]
+        .into_iter()
+        .find_map(|name| fs::read_to_string(workspace.root.join(name)).ok())?;
+    let val: serde_json::Value = serde_json::from_str(&strip_jsonc(&text)).ok()?;
+    let opts = val.get("compilerOptions")?.as_object()?;
+    let base_url = opts
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.replace('\\', "/").trim_matches('/').to_owned())
+        .map(|s| if s == "." { String::new() } else { s });
+    let mut paths = Vec::new();
+    if let Some(map) = opts.get("paths").and_then(|v| v.as_object()) {
+        for (pat, targets_val) in map {
+            let Some(arr) = targets_val.as_array() else {
+                continue;
+            };
+            let targets: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            if let Some((pfx, sfx)) = pat.split_once('*') {
+                paths.push((pfx.to_owned(), Some(sfx.to_owned()), targets));
+            } else {
+                paths.push((pat.clone(), None, targets));
+            }
+        }
+    }
+    (base_url.is_some() || !paths.is_empty()).then_some(JsTsConfig { base_url, paths })
+}
+
+impl JsTsConfig {
+    fn matches_def_stem(&self, spec: &str, def_stem: &str) -> bool {
+        let base = self.base_url.as_deref().unwrap_or("");
+        let matches_target = |candidate: &str| -> bool {
+            let joined = if base.is_empty() {
+                PathBuf::from(candidate)
+            } else {
+                Path::new(base).join(candidate)
+            };
+            normalize_rel_path(&joined).is_some_and(|norm| js_module_stem(&norm) == def_stem)
+        };
+        for (pfx, sfx_opt, targets) in &self.paths {
+            let matched_mid = match sfx_opt {
+                Some(sfx)
+                    if spec.len() >= pfx.len() + sfx.len()
+                        && spec.starts_with(pfx.as_str())
+                        && spec.ends_with(sfx.as_str()) =>
+                {
+                    Some(&spec[pfx.len()..spec.len() - sfx.len()])
+                }
+                None if spec == pfx => Some(""),
+                _ => None,
+            };
+            if let Some(mid) = matched_mid {
+                for target in targets {
+                    let expanded = if sfx_opt.is_some() {
+                        target.replacen('*', mid, 1)
+                    } else {
+                        target.clone()
+                    };
+                    if matches_target(&expanded) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.base_url.is_some() && !spec.starts_with('@') && spec.contains('/') {
+            return matches_target(spec);
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PolyglotImportEnv<'a> {
+    go_import_path: Option<&'a str>,
+    ts_config: Option<&'a JsTsConfig>,
+    index: Option<&'a Index>,
+}
+
 fn import_spec_matches_def_file(
     file: &str,
     family: Grammar,
     raw_spec: &str,
     def_file: &str,
-    go_import_path: Option<&str>,
-    index: Option<&Index>,
+    env: PolyglotImportEnv<'_>,
 ) -> bool {
     let spec = strip_string_quotes(raw_spec);
     if spec.is_empty() {
@@ -6103,24 +6297,27 @@ fn import_spec_matches_def_file(
                 }
                 false
             } else {
-                let stripped = spec
-                    .trim_start_matches("@/")
-                    .trim_start_matches("~/")
-                    .trim_start_matches("#/");
-                let def_stem = Path::new(&def_norm)
-                    .with_extension("")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let def_stem = def_stem.strip_suffix("/index").unwrap_or(&def_stem);
-                let spec_stem = Path::new(stripped)
-                    .with_extension("")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let spec_stem = spec_stem.strip_suffix("/index").unwrap_or(&spec_stem);
-                def_stem == spec_stem
-                    || def_stem
-                        .strip_suffix(spec_stem)
-                        .is_some_and(|prefix| prefix.ends_with('/'))
+                let def_stem = js_module_stem(&def_norm);
+                if env
+                    .ts_config
+                    .is_some_and(|cfg| cfg.matches_def_stem(spec, &def_stem))
+                {
+                    return true;
+                }
+                if let Some(aliased) = spec
+                    .strip_prefix("@/")
+                    .or_else(|| spec.strip_prefix("~/"))
+                    .or_else(|| spec.strip_prefix("#/"))
+                {
+                    let spec_stem = js_module_stem(aliased);
+                    return !spec_stem.is_empty()
+                        && (def_stem == spec_stem
+                            || def_stem
+                                .strip_suffix(&spec_stem)
+                                .is_some_and(|prefix| prefix.ends_with('/')));
+                }
+                let spec_stem = js_module_stem(spec);
+                !spec.starts_with('@') && spec_stem.contains('/') && def_stem == spec_stem
             }
         }
         Grammar::Python => {
@@ -6149,29 +6346,67 @@ fn import_spec_matches_def_file(
             } else {
                 let simple = format!("{module}.py");
                 let pkg = format!("{module}/__init__.py");
-                if def_norm == simple || def_norm == pkg {
-                    return true;
-                }
                 let file_dir = Path::new(&file_norm)
                     .parent()
                     .and_then(Path::to_str)
                     .unwrap_or("");
-                if !file_dir.is_empty()
-                    && (def_norm == format!("{file_dir}/{simple}")
-                        || def_norm == format!("{file_dir}/{pkg}"))
+                if !file_dir.is_empty() {
+                    let local_simple = format!("{file_dir}/{simple}");
+                    let local_pkg = format!("{file_dir}/{pkg}");
+                    if def_norm == local_simple || def_norm == local_pkg {
+                        return true;
+                    }
+                    if env.index.is_some_and(|idx| {
+                        idx.files.contains_key(&local_simple) || idx.files.contains_key(&local_pkg)
+                    }) {
+                        return false;
+                    }
+                }
+                if def_norm == simple || def_norm == pkg {
+                    return true;
+                }
+                if env.index.is_some_and(|idx| {
+                    idx.files.contains_key(&simple) || idx.files.contains_key(&pkg)
+                }) {
+                    return false;
+                }
+                let slash_simple = format!("/{simple}");
+                let slash_pkg = format!("/{pkg}");
+                let Some(def_prefix) = def_norm
+                    .strip_suffix(&slash_simple)
+                    .or_else(|| def_norm.strip_suffix(&slash_pkg))
+                else {
+                    return false;
+                };
+                if file_dir == def_prefix
+                    || file_dir
+                        .strip_prefix(def_prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
                 {
                     return true;
                 }
-                let root_exists = index.is_some_and(|idx| {
-                    idx.files.contains_key(&simple) || idx.files.contains_key(&pkg)
+                let src_root = matches!(def_prefix, "src" | "lib" | "python")
+                    && env.index.is_none_or(|idx| {
+                        !idx.files.contains_key(&format!("{def_prefix}/__init__.py"))
+                    });
+                let unique_suffix = env.index.is_none_or(|idx| {
+                    idx.files
+                        .keys()
+                        .filter(|k| {
+                            let kn = k.replace('\\', "/");
+                            kn == simple
+                                || kn == pkg
+                                || kn.ends_with(&slash_simple)
+                                || kn.ends_with(&slash_pkg)
+                        })
+                        .count()
+                        <= 1
                 });
-                !root_exists
-                    && (def_norm.ends_with(&format!("/{simple}"))
-                        || def_norm.ends_with(&format!("/{pkg}")))
+                src_root && unique_suffix
             }
         }
         Grammar::Go => {
-            if let Some(exact) = go_import_path {
+            if let Some(exact) = env.go_import_path {
                 spec == exact
             } else {
                 let def_dir = Path::new(&def_norm)
@@ -6271,13 +6506,12 @@ fn parse_polyglot_for_rename(
 fn polyglot_file_import_status(
     parser_slot: &mut Option<tree_sitter::Parser>,
     cached_lang: &mut Option<Grammar>,
-    index: &Index,
     file: &str,
     grammar: Grammar,
     text: &str,
     source_file: &str,
     old_name: &str,
-    go_import_path: Option<&str>,
+    env: PolyglotImportEnv<'_>,
 ) -> PolyglotImportStatus {
     let Some((_, masked, tree)) =
         parse_polyglot_for_rename(parser_slot, cached_lang, grammar, text)
@@ -6300,8 +6534,7 @@ fn polyglot_file_import_status(
                             family,
                             node_text(src, parse_input),
                             source_file,
-                            None,
-                            Some(index),
+                            env,
                         )
                     });
                     if matches_source {
@@ -6369,8 +6602,7 @@ fn polyglot_file_import_status(
                             family,
                             node_text(src, parse_input),
                             source_file,
-                            None,
-                            Some(index),
+                            env,
                         )
                     });
                     if matches_source {
@@ -6416,8 +6648,7 @@ fn polyglot_file_import_status(
                                     family,
                                     node_text(arg, parse_input),
                                     source_file,
-                                    None,
-                                    Some(index),
+                                    env,
                                 )
                             })
                         })
@@ -6473,14 +6704,7 @@ fn polyglot_file_import_status(
                             } else {
                                 node_text(child, parse_input)
                             };
-                            if import_spec_matches_def_file(
-                                file,
-                                family,
-                                spec,
-                                source_file,
-                                None,
-                                Some(index),
-                            ) {
+                            if import_spec_matches_def_file(file, family, spec, source_file, env) {
                                 status.relevant = true;
                             }
                         }
@@ -6490,14 +6714,8 @@ fn polyglot_file_import_status(
                     let mod_text = node
                         .child_by_field_name("module_name")
                         .map_or("", |m| node_text(m, parse_input));
-                    let mod_matches = import_spec_matches_def_file(
-                        file,
-                        family,
-                        mod_text,
-                        source_file,
-                        None,
-                        Some(index),
-                    );
+                    let mod_matches =
+                        import_spec_matches_def_file(file, family, mod_text, source_file, env);
                     let mut imports_module_itself = false;
                     let mut wildcard = false;
                     let mut named_old = false;
@@ -6537,14 +6755,7 @@ fn polyglot_file_import_status(
                         } else {
                             format!("{mod_text}.{imported_name}")
                         };
-                        if import_spec_matches_def_file(
-                            file,
-                            family,
-                            &combined,
-                            source_file,
-                            None,
-                            Some(index),
-                        ) {
+                        if import_spec_matches_def_file(file, family, &combined, source_file, env) {
                             imports_module_itself = true;
                         }
                     }
@@ -6576,14 +6787,7 @@ fn polyglot_file_import_status(
                     let alias = node
                         .child_by_field_name("name")
                         .map(|n| node_text(n, parse_input));
-                    if import_spec_matches_def_file(
-                        file,
-                        family,
-                        spec,
-                        source_file,
-                        go_import_path,
-                        Some(index),
-                    ) {
+                    if import_spec_matches_def_file(file, family, spec, source_file, env) {
                         match alias {
                             Some("_") => {}
                             Some(".") => {
@@ -6639,6 +6843,7 @@ fn polyglot_imports_name_from_unrelated_source(
     file: &str,
     allowed_sources: &BTreeSet<String>,
     old_name: &str,
+    env: PolyglotImportEnv<'_>,
 ) -> bool {
     let Ok(snap) = Snapshot::open(workspace, file) else {
         return false;
@@ -6671,9 +6876,9 @@ fn polyglot_imports_name_from_unrelated_source(
                 let src_text = node
                     .child_by_field_name("source")
                     .map_or("", |s| node_text(s, parse_input));
-                let matches_allowed = allowed_sources.iter().any(|src| {
-                    import_spec_matches_def_file(file, family, src_text, src, None, Some(index))
-                });
+                let matches_allowed = allowed_sources
+                    .iter()
+                    .any(|src| import_spec_matches_def_file(file, family, src_text, src, env));
                 if matches_allowed {
                     imports_allowed = true;
                 } else {
@@ -6722,6 +6927,29 @@ fn polyglot_imports_name_from_unrelated_source(
                     }
                 }
             }
+            Grammar::JavaScript if kind == "variable_declarator" => {
+                if let Some(val) = node.child_by_field_name("value")
+                    && val.kind() == "call_expression"
+                    && val
+                        .child_by_field_name("function")
+                        .is_some_and(|f| node_text(f, parse_input) == "require")
+                    && let Some(arg) = val
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                {
+                    let src_text = node_text(arg, parse_input);
+                    let matches_allowed = allowed_sources
+                        .iter()
+                        .any(|src| import_spec_matches_def_file(file, family, src_text, src, env));
+                    if matches_allowed {
+                        imports_allowed = true;
+                    } else if let Some(lhs) = node.child_by_field_name("name")
+                        && js_pattern_binds_name(lhs, parse_input, old_name)
+                    {
+                        binds_from_other = true;
+                    }
+                }
+            }
             Grammar::Python if kind == "import_statement" => {
                 for i in 0..node.named_child_count() {
                     let Some(child) = node.named_child(i as u32) else {
@@ -6734,9 +6962,10 @@ fn polyglot_imports_name_from_unrelated_source(
                     } else {
                         node_text(child, parse_input)
                     };
-                    if allowed_sources.iter().any(|src| {
-                        import_spec_matches_def_file(file, family, spec, src, None, Some(index))
-                    }) {
+                    if allowed_sources
+                        .iter()
+                        .any(|src| import_spec_matches_def_file(file, family, spec, src, env))
+                    {
                         imports_allowed = true;
                     } else if child.kind() == "aliased_import"
                         && child
@@ -6751,9 +6980,9 @@ fn polyglot_imports_name_from_unrelated_source(
                 let mod_text = node
                     .child_by_field_name("module_name")
                     .map_or("", |m| node_text(m, parse_input));
-                let matches_allowed = allowed_sources.iter().any(|src| {
-                    import_spec_matches_def_file(file, family, mod_text, src, None, Some(index))
-                });
+                let matches_allowed = allowed_sources
+                    .iter()
+                    .any(|src| import_spec_matches_def_file(file, family, mod_text, src, env));
                 if matches_allowed {
                     imports_allowed = true;
                 } else {
@@ -6783,14 +7012,7 @@ fn polyglot_imports_name_from_unrelated_source(
                             format!("{mod_text}.{imported}")
                         };
                         if allowed_sources.iter().any(|src| {
-                            import_spec_matches_def_file(
-                                file,
-                                family,
-                                &combined,
-                                src,
-                                None,
-                                Some(index),
-                            )
+                            import_spec_matches_def_file(file, family, &combined, src, env)
                         }) {
                             imports_allowed = true;
                         } else if local == old_name {
@@ -6835,14 +7057,115 @@ fn rust_crate_root_prefix(file: &str) -> &str {
     file.rsplit_once("/src/").map_or("", |(prefix, _)| prefix)
 }
 
+/// Crate-root module prefix used when a repo has no `Cargo.toml` (where the
+/// indexer emits `crate::src::alpha::load` with `crate_name == "crate"`).
+fn rust_crate_root_mod(file: &str, crate_name: &str) -> Vec<String> {
+    if crate_name != "crate" {
+        return Vec::new();
+    }
+    let norm = file.replace('\\', "/");
+    if let Some((prefix, _)) = norm.rsplit_once("/src/") {
+        let mut out: Vec<String> = prefix
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        out.push("src".to_owned());
+        out
+    } else if norm.starts_with("src/") {
+        vec!["src".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Effective module path of `file` aligned with `index.definitions` (including
+/// Cargo-less layouts where `src/lib.rs` is root `["src"]` and `src/alpha.rs`
+/// is `["src", "alpha"]`).
+fn rust_file_mod_in_crate(file: &str, crate_name: &str) -> Vec<String> {
+    if crate_name != "crate" {
+        return rust_file_module_path(file);
+    }
+    let norm = file.replace('\\', "/");
+    let without_ext = norm.strip_suffix(".rs").unwrap_or(&norm);
+    let mut parts: Vec<String> = without_ext
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let len = parts.len();
+    if len >= 3 && parts[len - 3] == "bin" && parts[len - 1] == "main" {
+        parts.truncate(len - 3);
+    } else if len >= 2 && parts[len - 2] == "bin" {
+        parts.truncate(len - 2);
+    } else if matches!(
+        parts.last().map(String::as_str),
+        Some("lib" | "main" | "mod")
+    ) {
+        parts.pop();
+    }
+    parts
+}
+
+/// Normalizes a raw module path extracted from `index.definitions` (which keeps
+/// `"lib"` / `"main"` segments in Cargo-less repos) to match `rust_file_mod_in_crate`.
+fn rust_normalize_index_mod(file: &str, crate_name: &str, raw_mod: &[String]) -> Vec<String> {
+    if crate_name != "crate" {
+        return raw_mod.to_vec();
+    }
+    let norm = file.replace('\\', "/");
+    let without_ext = norm.strip_suffix(".rs").unwrap_or(&norm);
+    let idx_file_mod: Vec<String> = without_ext
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "mod")
+        .map(str::to_owned)
+        .collect();
+    if raw_mod.starts_with(&idx_file_mod) {
+        let mut out = rust_file_mod_in_crate(file, crate_name);
+        out.extend_from_slice(&raw_mod[idx_file_mod.len()..]);
+        out
+    } else {
+        raw_mod.to_vec()
+    }
+}
+
+fn rust_same_crate_file(
+    file: &str,
+    crate_name: &str,
+    def_crate_prefix: &str,
+    crate_root_mod: &[String],
+) -> bool {
+    if crate_name == "crate" {
+        rust_crate_root_mod(file, crate_name) == crate_root_mod
+    } else {
+        rust_crate_root_prefix(file) == def_crate_prefix
+    }
+}
+
+fn rust_mod_can_access(
+    from_mod: &[String],
+    target_mod: &[String],
+    public_mods: &BTreeSet<Vec<String>>,
+    private_mods: &BTreeSet<Vec<String>>,
+    same_crate: bool,
+) -> bool {
+    public_mods.contains(target_mod)
+        || (same_crate && private_mods.contains(target_mod) && from_mod.starts_with(target_mod))
+}
+
 fn resolve_rust_use_prefix(
     current_mod: &[String],
     crate_name: &str,
+    crate_root_mod: &[String],
     prefix: &[String],
 ) -> Option<Vec<String>> {
     let (first, rest) = prefix.split_first()?;
     match first.as_str() {
-        "crate" => Some(rest.to_vec()),
+        "crate" => {
+            let mut out = crate_root_mod.to_vec();
+            out.extend_from_slice(rest);
+            Some(out)
+        }
         "self" => {
             let mut out = current_mod.to_vec();
             out.extend_from_slice(rest);
@@ -6850,9 +7173,15 @@ fn resolve_rust_use_prefix(
         }
         "super" => {
             let mut out = current_mod.to_vec();
+            if out.len() <= crate_root_mod.len() {
+                return None;
+            }
             out.pop()?;
             for seg in rest {
                 if seg == "super" {
+                    if out.len() <= crate_root_mod.len() {
+                        return None;
+                    }
                     out.pop()?;
                 } else if seg != "self" {
                     out.push(seg.clone());
@@ -6860,7 +7189,7 @@ fn resolve_rust_use_prefix(
             }
             Some(out)
         }
-        name if name == crate_name => Some(rest.to_vec()),
+        name if name == crate_name && crate_name != "crate" => Some(rest.to_vec()),
         _ => {
             let mut out = current_mod.to_vec();
             out.extend_from_slice(prefix);
@@ -6964,22 +7293,43 @@ fn collect_rust_uses_in_items(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rust_file_has_qualified_reexport_path(
     ast: &syn::File,
     file_mod: &[String],
     crate_name: &str,
+    crate_root_mod: &[String],
     old_name: &str,
-    reexported_mods: &BTreeSet<Vec<String>>,
+    public_mods: &BTreeSet<Vec<String>>,
+    private_mods: &BTreeSet<Vec<String>>,
+    same_crate: bool,
 ) -> bool {
     struct PathFinder<'a> {
-        file_mod: &'a [String],
+        current_mod: Vec<String>,
         crate_name: &'a str,
+        crate_root_mod: &'a [String],
         old_name: &'a str,
-        reexported_mods: &'a BTreeSet<Vec<String>>,
+        public_mods: &'a BTreeSet<Vec<String>>,
+        private_mods: &'a BTreeSet<Vec<String>>,
+        same_crate: bool,
         found: bool,
     }
     impl<'ast> Visit<'ast> for PathFinder<'_> {
         fn visit_attribute(&mut self, _node: &'ast syn::Attribute) {}
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if self.found {
+                return;
+            }
+            if let Some((_, items)) = &node.content {
+                let s = node.ident.to_string();
+                self.current_mod
+                    .push(s.strip_prefix("r#").unwrap_or(&s).to_owned());
+                for item in items {
+                    self.visit_item(item);
+                }
+                self.current_mod.pop();
+            }
+        }
         fn visit_path(&mut self, path: &'ast syn::Path) {
             if self.found {
                 return;
@@ -6997,10 +7347,18 @@ fn rust_file_has_qualified_reexport_path(
                             s.strip_prefix("r#").unwrap_or(&s).to_owned()
                         })
                         .collect();
-                    if let Some(resolved) =
-                        resolve_rust_use_prefix(self.file_mod, self.crate_name, &prefix)
-                        && self.reexported_mods.contains(&resolved)
-                    {
+                    if let Some(resolved) = resolve_rust_use_prefix(
+                        &self.current_mod,
+                        self.crate_name,
+                        self.crate_root_mod,
+                        &prefix,
+                    ) && rust_mod_can_access(
+                        &self.current_mod,
+                        &resolved,
+                        self.public_mods,
+                        self.private_mods,
+                        self.same_crate,
+                    ) {
                         self.found = true;
                         return;
                     }
@@ -7010,20 +7368,23 @@ fn rust_file_has_qualified_reexport_path(
         }
     }
     let mut finder = PathFinder {
-        file_mod,
+        current_mod: file_mod.to_vec(),
         crate_name,
+        crate_root_mod,
         old_name,
-        reexported_mods,
+        public_mods,
+        private_mods,
+        same_crate,
         found: false,
     };
     finder.visit_file(ast);
     finder.found
 }
 
-/// Discovers Rust files that transitively `pub use` re-export `target_id` and
-/// every consumer file that imports or references `old_name` through those
-/// re-exporting modules. Returns the full set of module paths inside the target
-/// crate where `old_name` resolves to `target_id`.
+/// Discovers Rust files that transitively `pub use` re-export `target_id` or
+/// bring it into scope via a parent module's private `use` (visible to child
+/// modules via `super::`), plus every consumer file that imports or references
+/// `old_name` through those modules. Returns `(available_mods, private_use_mods)`.
 fn discover_rust_reexport_files(
     workspace: &Workspace,
     index: &Index,
@@ -7031,13 +7392,14 @@ fn discover_rust_reexport_files(
     old_name: &str,
     candidates: &mut BTreeSet<String>,
     importing_target: &mut BTreeSet<String>,
-) -> BTreeSet<Vec<String>> {
+) -> (BTreeSet<Vec<String>>, BTreeSet<Vec<String>>) {
     let def = &index.definitions[target_id];
     let qualified_parts: Vec<&str> = def.qualified.split("::").collect();
     let Some(&crate_name) = qualified_parts.first() else {
-        return BTreeSet::new();
+        return (BTreeSet::new(), BTreeSet::new());
     };
-    let def_mod: Vec<String> = if qualified_parts.len() >= 2 {
+    let crate_root_mod = rust_crate_root_mod(&def.location.file, crate_name);
+    let raw_def_mod: Vec<String> = if qualified_parts.len() >= 2 {
         qualified_parts[1..qualified_parts.len() - 1]
             .iter()
             .map(|s| (*s).to_owned())
@@ -7045,13 +7407,15 @@ fn discover_rust_reexport_files(
     } else {
         Vec::new()
     };
+    let def_mod = rust_normalize_index_mod(&def.location.file, crate_name, &raw_def_mod);
     let def_crate_prefix = rust_crate_root_prefix(&def.location.file);
 
     let mut available_mods: BTreeSet<Vec<String>> = BTreeSet::new();
     available_mods.insert(def_mod);
     let mut reexported_mods: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut private_use_mods: BTreeSet<Vec<String>> = BTreeSet::new();
 
-    // Parse candidate Rust files lazily (cached per path) for `pub use` analysis.
+    // Parse candidate Rust files lazily (cached per path) for `use` / `pub use` analysis.
     type ParsedRustFile = (Vec<String>, syn::File, Vec<RustUseEntry>);
     type ParsedRustCache = BTreeMap<String, Option<ParsedRustFile>>;
     let mut parsed_cache: ParsedRustCache = BTreeMap::new();
@@ -7062,17 +7426,18 @@ fn discover_rust_reexport_files(
                     return None;
                 }
                 let ast = crate::rust_syntax::parse_file(&snap.text).ok()?;
-                let mut fmod = rust_file_module_path(path);
+                let base_mod = rust_file_mod_in_crate(path, crate_name);
+                let mut fmod = base_mod.clone();
                 let mut uses = Vec::new();
                 collect_rust_uses_in_items(&ast.items, &mut fmod, &mut uses);
-                Some((rust_file_module_path(path), ast, uses))
+                Some((base_mod, ast, uses))
             });
             cache.insert(path.to_owned(), entry);
         }
         cache.get(path).is_some_and(Option::is_some)
     };
 
-    // Collect all Rust files in the workspace that might contain `pub use`.
+    // Collect all Rust files in the workspace that might contain `use` / `pub use`.
     let rs_files: Vec<String> = index
         .files
         .keys()
@@ -7080,14 +7445,14 @@ fn discover_rust_reexport_files(
         .cloned()
         .collect();
 
-    // Pass 1: Fixed-point discovery of `pub use` re-exporters (named and glob).
+    // Pass 1: Fixed-point discovery of `pub use` re-exporters and same-crate
+    // private parent `use` bindings (visible to child modules via `super::`).
     loop {
         let mut grew = false;
         for rs_file in &rs_files {
-            if rust_crate_root_prefix(rs_file) != def_crate_prefix && !candidates.contains(rs_file)
-            {
-                // Only cross-crate files that explicitly contain `pub use` and `old_name`
-                // can re-export this symbol.
+            let same_crate =
+                rust_same_crate_file(rs_file, crate_name, def_crate_prefix, &crate_root_mod);
+            if !same_crate && !candidates.contains(rs_file) {
                 let Ok(snap) = Snapshot::open(workspace, rs_file) else {
                     continue;
                 };
@@ -7101,41 +7466,52 @@ fn discover_rust_reexport_files(
             let Some((_, _, uses)) = parsed_cache.get(rs_file).and_then(Option::as_ref) else {
                 continue;
             };
-            let mut file_reexports_named = false;
-            let mut file_reexports_unrenamed = false;
+            let mut file_uses_named = false;
+            let mut file_uses_unrenamed = false;
             for entry in uses {
-                if !entry.is_pub {
+                if !entry.is_pub && !same_crate {
                     continue;
                 }
-                let matches_target = match &entry.leaf {
-                    Some(leaf) if leaf == old_name => {
-                        resolve_rust_use_prefix(&entry.current_mod, crate_name, &entry.prefix)
-                            .is_some_and(|m| available_mods.contains(&m))
-                    }
-                    None => resolve_rust_use_prefix(&entry.current_mod, crate_name, &entry.prefix)
-                        .is_some_and(|m| available_mods.contains(&m)),
-                    _ => false,
-                };
+                let matches_target = entry.leaf.as_deref().is_none_or(|leaf| leaf == old_name)
+                    && resolve_rust_use_prefix(
+                        &entry.current_mod,
+                        crate_name,
+                        &crate_root_mod,
+                        &entry.prefix,
+                    )
+                    .is_some_and(|m| {
+                        rust_mod_can_access(
+                            &entry.current_mod,
+                            &m,
+                            &available_mods,
+                            &private_use_mods,
+                            same_crate,
+                        )
+                    });
                 if matches_target {
                     if entry.leaf.is_some() {
-                        file_reexports_named = true;
+                        file_uses_named = true;
                         if !entry.is_renamed {
-                            file_reexports_unrenamed = true;
+                            file_uses_unrenamed = true;
                         }
                     }
                     if !entry.is_renamed {
-                        if available_mods.insert(entry.current_mod.clone()) {
-                            grew = true;
-                        }
-                        if reexported_mods.insert(entry.current_mod.clone()) {
+                        if entry.is_pub {
+                            if available_mods.insert(entry.current_mod.clone()) {
+                                grew = true;
+                            }
+                            if reexported_mods.insert(entry.current_mod.clone()) {
+                                grew = true;
+                            }
+                        } else if private_use_mods.insert(entry.current_mod.clone()) {
                             grew = true;
                         }
                     }
                 }
             }
-            if file_reexports_named {
+            if file_uses_named {
                 candidates.insert(rs_file.clone());
-                if file_reexports_unrenamed {
+                if file_uses_unrenamed {
                     importing_target.insert(rs_file.clone());
                 }
             }
@@ -7145,13 +7521,18 @@ fn discover_rust_reexport_files(
         }
     }
 
-    if reexported_mods.is_empty() && def.kind != "enum" {
-        return available_mods;
+    let check_qualified_mods = if crate_name == "crate" {
+        &available_mods
+    } else {
+        &reexported_mods
+    };
+    if check_qualified_mods.is_empty() && private_use_mods.is_empty() && def.kind != "enum" {
+        return (available_mods, private_use_mods);
     }
 
     // Pass 2: Find every Rust file importing or referencing `old_name` through
-    // any discovered re-exporting module (and, for enums, files importing
-    // variants via `use ...::Enum::{...}` / `use ...::Enum::*`).
+    // any discovered re-exporting or parent-private module (and, for enums,
+    // files importing variants via `use ...::Enum::{...}` / `use ...::Enum::*`).
     for rs_file in &rs_files {
         if candidates.contains(rs_file) {
             continue;
@@ -7168,15 +7549,27 @@ fn discover_rust_reexport_files(
         let Some((file_mod, ast, uses)) = parsed_cache.get(rs_file).and_then(Option::as_ref) else {
             continue;
         };
+        let same_crate =
+            rust_same_crate_file(rs_file, crate_name, def_crate_prefix, &crate_root_mod);
         let mut imports_via_reexport = false;
         let mut imports_unrenamed = false;
         let mut uses_reexport_glob = false;
         let mut uses_enum_variants = false;
         for entry in uses {
-            if !reexported_mods.is_empty()
-                && let Some(resolved) =
-                    resolve_rust_use_prefix(&entry.current_mod, crate_name, &entry.prefix)
-                && reexported_mods.contains(&resolved)
+            if (!check_qualified_mods.is_empty() || !private_use_mods.is_empty())
+                && let Some(resolved) = resolve_rust_use_prefix(
+                    &entry.current_mod,
+                    crate_name,
+                    &crate_root_mod,
+                    &entry.prefix,
+                )
+                && rust_mod_can_access(
+                    &entry.current_mod,
+                    &resolved,
+                    check_qualified_mods,
+                    &private_use_mods,
+                    same_crate,
+                )
             {
                 match &entry.leaf {
                     Some(leaf) if leaf == old_name => {
@@ -7192,10 +7585,29 @@ fn discover_rust_reexport_files(
             if def.kind == "enum" && entry.prefix.last().is_some_and(|last| last == old_name) {
                 let parent_prefix = &entry.prefix[..entry.prefix.len() - 1];
                 let parent_matches = if parent_prefix.is_empty() {
-                    available_mods.contains(&entry.current_mod)
+                    rust_mod_can_access(
+                        &entry.current_mod,
+                        &entry.current_mod,
+                        &available_mods,
+                        &private_use_mods,
+                        same_crate,
+                    )
                 } else {
-                    resolve_rust_use_prefix(&entry.current_mod, crate_name, parent_prefix)
-                        .is_some_and(|m| available_mods.contains(&m))
+                    resolve_rust_use_prefix(
+                        &entry.current_mod,
+                        crate_name,
+                        &crate_root_mod,
+                        parent_prefix,
+                    )
+                    .is_some_and(|m| {
+                        rust_mod_can_access(
+                            &entry.current_mod,
+                            &m,
+                            &available_mods,
+                            &private_use_mods,
+                            same_crate,
+                        )
+                    })
                 };
                 if parent_matches {
                     uses_enum_variants = true;
@@ -7205,13 +7617,16 @@ fn discover_rust_reexport_files(
         if imports_via_reexport
             || uses_reexport_glob
             || uses_enum_variants
-            || (!reexported_mods.is_empty()
+            || ((!check_qualified_mods.is_empty() || !private_use_mods.is_empty())
                 && rust_file_has_qualified_reexport_path(
                     ast,
                     file_mod,
                     crate_name,
+                    &crate_root_mod,
                     old_name,
-                    &reexported_mods,
+                    check_qualified_mods,
+                    &private_use_mods,
+                    same_crate,
                 ))
         {
             candidates.insert(rs_file.clone());
@@ -7220,17 +7635,19 @@ fn discover_rust_reexport_files(
             }
         }
     }
-    available_mods
+    (available_mods, private_use_mods)
 }
 
 struct RenameDiscovery {
     candidates: BTreeSet<String>,
     importing_target: BTreeSet<String>,
     rust_available_mods: BTreeSet<Vec<String>>,
+    rust_private_use_mods: BTreeSet<Vec<String>>,
     polyglot_sources: BTreeSet<String>,
     polyglot_bare_allowed: BTreeSet<String>,
     go_import_path: Option<String>,
     go_package: Option<String>,
+    ts_config: Option<JsTsConfig>,
 }
 
 fn polyglot_source_stem(source_file: &str, family: Grammar) -> String {
@@ -7256,11 +7673,14 @@ fn polyglot_source_stem(source_file: &str, family: Grammar) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_rename_files(
     workspace: &Workspace,
     index: &Index,
     target_id: usize,
     old_name: &str,
+    owner_name: Option<&str>,
+    rust_assoc_kind: Option<RustAssocKind>,
     include_files: Option<&[String]>,
     root_given: bool,
 ) -> Result<RenameDiscovery> {
@@ -7268,10 +7688,12 @@ fn discover_rename_files(
     let mut candidates = BTreeSet::new();
     let mut importing_target = BTreeSet::new();
     let mut rust_available_mods = BTreeSet::new();
+    let mut rust_private_use_mods = BTreeSet::new();
     let mut polyglot_sources = BTreeSet::new();
     let mut polyglot_bare_allowed = BTreeSet::new();
     let mut go_import_path = None;
     let mut go_package = None;
+    let mut ts_config = None;
     candidates.insert(def.location.file.clone());
     polyglot_sources.insert(def.location.file.clone());
     polyglot_bare_allowed.insert(def.location.file.clone());
@@ -7287,7 +7709,25 @@ fn discover_rename_files(
     }
 
     if def.location.file.ends_with(".rs") {
-        rust_available_mods = discover_rust_reexport_files(
+        if rust_assoc_kind == Some(RustAssocKind::Trait)
+            && let Some(owner) = owner_name
+            && let Some((_, trait_qual)) =
+                symbol_short_and_scope(&def.qualified).1.map(|s| (owner, s))
+            && let Some(trait_id) = index
+                .definitions
+                .iter()
+                .position(|d| d.kind == "trait" && d.qualified == trait_qual)
+        {
+            for edge in index.incoming(trait_id) {
+                if edge.location.file.ends_with(".rs")
+                    && Snapshot::open(workspace, &edge.location.file)
+                        .is_ok_and(|snap| contains_ident_word(&snap.text, old_name))
+                {
+                    candidates.insert(edge.location.file.clone());
+                }
+            }
+        }
+        (rust_available_mods, rust_private_use_mods) = discover_rust_reexport_files(
             workspace,
             index,
             target_id,
@@ -7377,16 +7817,20 @@ fn discover_rename_files(
                 if (!is_exported && !is_member_def) || !snap.text.contains("import") {
                     continue;
                 }
+                let env = PolyglotImportEnv {
+                    go_import_path: go_import_path.as_deref(),
+                    ts_config: None,
+                    index: Some(index),
+                };
                 let status = polyglot_file_import_status(
                     &mut ts_parser,
                     &mut ts_lang,
-                    index,
                     file,
                     *grammar,
                     &snap.text,
                     &def.location.file,
                     old_name,
-                    go_import_path.as_deref(),
+                    env,
                 );
                 if status.relevant {
                     if status.wildcard_import
@@ -7409,6 +7853,14 @@ fn discover_rename_files(
                 importing_target.retain(|file| candidates.contains(file.as_str()));
             }
         } else {
+            if def_family == Some(Grammar::JavaScript) {
+                ts_config = load_js_ts_config(workspace);
+            }
+            let import_env = PolyglotImportEnv {
+                go_import_path: None,
+                ts_config: ts_config.as_ref(),
+                index: Some(index),
+            };
             // Include polyglot files that import the definition's file module (or a
             // transitive barrel/package re-export) — via both index edges AND direct
             // same-family import scanning (covering Python `import mod`, `import pkg.mod`,
@@ -7475,13 +7927,12 @@ fn discover_rename_files(
                     let status = polyglot_file_import_status(
                         &mut ts_parser,
                         &mut ts_lang,
-                        index,
                         &file,
                         grammar,
                         &snap.text,
                         &source_file,
                         old_name,
-                        None,
+                        import_env,
                     );
                     if status.relevant {
                         if status.wildcard_import
@@ -7519,6 +7970,7 @@ fn discover_rename_files(
                     &file,
                     &polyglot_sources,
                     old_name,
+                    import_env,
                 ) {
                     candidates.remove(&file);
                     importing_target.remove(&file);
@@ -7577,10 +8029,12 @@ fn discover_rename_files(
         candidates,
         importing_target,
         rust_available_mods,
+        rust_private_use_mods,
         polyglot_sources,
         polyglot_bare_allowed,
         go_import_path,
         go_package,
+        ts_config,
     })
 }
 
@@ -7695,18 +8149,21 @@ enum ReceiverMatch {
     Unknown,
 }
 
-fn rust_type_tail_ident(ty: &syn::Type) -> Option<String> {
+fn rust_type_tail_path(ty: &syn::Type) -> Option<&syn::Path> {
     match ty {
-        syn::Type::Path(tp) if tp.qself.is_none() => tp
-            .path
-            .segments
-            .last()
-            .map(|seg| RustRenameVisitor::clean_ident(&seg.ident)),
-        syn::Type::Reference(r) => rust_type_tail_ident(&r.elem),
-        syn::Type::Paren(p) => rust_type_tail_ident(&p.elem),
-        syn::Type::Group(g) => rust_type_tail_ident(&g.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => Some(&tp.path),
+        syn::Type::Reference(r) => rust_type_tail_path(&r.elem),
+        syn::Type::Paren(p) => rust_type_tail_path(&p.elem),
+        syn::Type::Group(g) => rust_type_tail_path(&g.elem),
         _ => None,
     }
+}
+
+fn rust_type_tail_ident(ty: &syn::Type) -> Option<String> {
+    rust_type_tail_path(ty)?
+        .segments
+        .last()
+        .map(|seg| RustRenameVisitor::clean_ident(&seg.ident))
 }
 
 fn rust_type_mentions_ident(ty: &syn::Type, target: &str) -> bool {
@@ -7801,28 +8258,148 @@ fn stmts_have_item_shadow(stmts: &[syn::Stmt], old_name: &str) -> (bool, bool) {
     (alias, value_item)
 }
 
-fn collect_trait_impl_types(items: &[syn::Item], owner: &str, out: &mut BTreeSet<String>) {
-    for item in items {
-        match item {
-            syn::Item::Impl(imp) => {
-                if let Some((_, trait_path, _)) = &imp.trait_
-                    && trait_path
-                        .segments
-                        .last()
-                        .is_some_and(|seg| RustRenameVisitor::clean_ident(&seg.ident) == owner)
-                    && let Some(ty_name) = rust_type_tail_ident(&imp.self_ty)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RustAssocKind {
+    Inherent,
+    Trait,
+}
+
+fn classify_rust_assoc_def(
+    workspace: &Workspace,
+    def: &crate::index::Definition,
+    old_name: &str,
+) -> Result<Option<RustAssocKind>> {
+    let Ok(snap) = Snapshot::open(workspace, &def.location.file) else {
+        return Ok(None);
+    };
+    let Ok(ast) = crate::rust_syntax::parse_file(&snap.text) else {
+        return Ok(None);
+    };
+    fn hit(id: Option<&syn::Ident>, old_name: &str, def_line: usize) -> bool {
+        id.is_some_and(|i| {
+            RustRenameVisitor::clean_ident(i) == old_name && i.span().start().line == def_line
+        })
+    }
+    fn find_in_items(
+        items: &[syn::Item],
+        def_line: usize,
+        def_kind: &str,
+        old_name: &str,
+    ) -> Result<Option<RustAssocKind>> {
+        for item in items {
+            match item {
+                syn::Item::Trait(t)
+                    if t.items.iter().any(|ti| {
+                        hit(
+                            match (def_kind, ti) {
+                                ("method", syn::TraitItem::Fn(f)) => Some(&f.sig.ident),
+                                ("associated type", syn::TraitItem::Type(ty)) => Some(&ty.ident),
+                                ("associated constant", syn::TraitItem::Const(c)) => Some(&c.ident),
+                                _ => None,
+                            },
+                            old_name,
+                            def_line,
+                        )
+                    }) =>
                 {
-                    out.insert(ty_name);
+                    return Ok(Some(RustAssocKind::Trait));
                 }
-            }
-            syn::Item::Mod(m) => {
-                if let Some((_, inner)) = &m.content {
-                    collect_trait_impl_types(inner, owner, out);
+                syn::Item::Impl(imp)
+                    if imp.items.iter().any(|ii| {
+                        hit(
+                            match (def_kind, ii) {
+                                ("method", syn::ImplItem::Fn(f)) => Some(&f.sig.ident),
+                                ("associated type", syn::ImplItem::Type(ty)) => Some(&ty.ident),
+                                ("associated constant", syn::ImplItem::Const(c)) => Some(&c.ident),
+                                _ => None,
+                            },
+                            old_name,
+                            def_line,
+                        )
+                    }) =>
+                {
+                    if let Some((_, trait_path, _)) = &imp.trait_ {
+                        let trait_name = trait_path
+                            .segments
+                            .last()
+                            .map(|seg| RustRenameVisitor::clean_ident(&seg.ident))
+                            .unwrap_or_else(|| "Trait".to_owned());
+                        bail!(
+                            "cannot rename trait implementation {def_kind} `{old_name}` directly; rename `{trait_name}::{old_name}` on the trait definition instead"
+                        );
+                    }
+                    return Ok(Some(RustAssocKind::Inherent));
                 }
+                syn::Item::Mod(m) => {
+                    if let Some((_, inner)) = &m.content
+                        && let Some(found) = find_in_items(inner, def_line, def_kind, old_name)?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        Ok(None)
+    }
+    find_in_items(&ast.items, def.declaration, &def.kind, old_name)
+}
+
+fn collect_trait_impl_types(
+    items: &[syn::Item],
+    owner: &str,
+    old_name: &str,
+    out: &mut BTreeSet<String>,
+) {
+    fn walk(
+        items: &[syn::Item],
+        owner: &str,
+        old_name: &str,
+        inherent: &mut BTreeSet<String>,
+        trait_impls: &mut BTreeSet<String>,
+    ) {
+        for item in items {
+            match item {
+                syn::Item::Impl(imp) => {
+                    let Some(ty_name) = rust_type_tail_ident(&imp.self_ty) else {
+                        continue;
+                    };
+                    if let Some((_, trait_path, _)) = &imp.trait_ {
+                        if trait_path
+                            .segments
+                            .last()
+                            .is_some_and(|seg| RustRenameVisitor::clean_ident(&seg.ident) == owner)
+                        {
+                            trait_impls.insert(ty_name);
+                        }
+                    } else if imp.items.iter().any(|ii| {
+                        match ii {
+                            syn::ImplItem::Fn(f) => Some(&f.sig.ident),
+                            syn::ImplItem::Const(c) => Some(&c.ident),
+                            syn::ImplItem::Type(t) => Some(&t.ident),
+                            _ => None,
+                        }
+                        .is_some_and(|id| RustRenameVisitor::clean_ident(id) == old_name)
+                    }) {
+                        inherent.insert(ty_name);
+                    }
+                }
+                syn::Item::Mod(m) => {
+                    if let Some((_, inner)) = &m.content
+                        && !inner.iter().any(|it| {
+                            matches!(it, syn::Item::Trait(t) if RustRenameVisitor::clean_ident(&t.ident) == owner)
+                        })
+                    {
+                        walk(inner, owner, old_name, inherent, trait_impls);
+                    }
+                }
+                _ => {}
+            }
         }
     }
+    let (mut inherent, mut trait_impls) = (BTreeSet::new(), BTreeSet::new());
+    walk(items, owner, old_name, &mut inherent, &mut trait_impls);
+    out.extend(trait_impls.difference(&inherent).cloned());
 }
 
 fn rust_kinds_compete(a: &str, b: &str) -> bool {
@@ -7855,11 +8432,15 @@ fn is_nested_in_rust_fn(index: &Index, def_id: usize) -> bool {
 }
 
 struct RustTargetScope {
+    item_name: String,
+    item_kind: String,
     crate_name: String,
     def_file: String,
     def_crate_prefix: String,
+    crate_root_mod: Vec<String>,
     def_mod: Vec<String>,
     available_mods: BTreeSet<Vec<String>>,
+    private_use_mods: BTreeSet<Vec<String>>,
     competing_mods: BTreeSet<Vec<String>>,
     competing_summary: Option<String>,
 }
@@ -7875,6 +8456,7 @@ fn build_rust_target_scope(
     target_id: usize,
     old_name: &str,
     mut available_mods: BTreeSet<Vec<String>>,
+    private_use_mods: BTreeSet<Vec<String>>,
 ) -> Option<RustTargetScope> {
     let def = &index.definitions[target_id];
     if matches!(
@@ -7886,7 +8468,8 @@ fn build_rust_target_scope(
     }
     let parts: Vec<&str> = def.qualified.split("::").collect();
     let crate_name = (*parts.first()?).to_owned();
-    let def_mod: Vec<String> = if parts.len() >= 2 {
+    let crate_root_mod = rust_crate_root_mod(&def.location.file, &crate_name);
+    let raw_def_mod: Vec<String> = if parts.len() >= 2 {
         parts[1..parts.len() - 1]
             .iter()
             .map(|s| (*s).to_owned())
@@ -7894,6 +8477,7 @@ fn build_rust_target_scope(
     } else {
         Vec::new()
     };
+    let def_mod = rust_normalize_index_mod(&def.location.file, &crate_name, &raw_def_mod);
     available_mods.insert(def_mod.clone());
 
     let mut competing_mods = BTreeSet::new();
@@ -7916,12 +8500,15 @@ fn build_rust_target_scope(
         }
         let other_parts: Vec<&str> = other.qualified.split("::").collect();
         if other_parts.first().copied() == Some(crate_name.as_str()) && other_parts.len() >= 2 {
-            competing_mods.insert(
-                other_parts[1..other_parts.len() - 1]
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-            );
+            let raw_other: Vec<String> = other_parts[1..other_parts.len() - 1]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            competing_mods.insert(rust_normalize_index_mod(
+                &other.location.file,
+                &crate_name,
+                &raw_other,
+            ));
         }
         if competing_labels.len() < 4 {
             competing_labels.push(format!(
@@ -7932,11 +8519,182 @@ fn build_rust_target_scope(
     }
     let competing_summary = (!competing_labels.is_empty()).then(|| competing_labels.join(", "));
     Some(RustTargetScope {
+        item_name: old_name.to_owned(),
+        item_kind: def.kind.clone(),
         crate_name,
         def_file: def.location.file.clone(),
         def_crate_prefix: rust_crate_root_prefix(&def.location.file).to_owned(),
+        crate_root_mod,
         def_mod,
         available_mods,
+        private_use_mods,
+        competing_mods,
+        competing_summary,
+    })
+}
+
+fn rust_normalize_rel_mod(parts: &[&str], file: &str, crate_name: &str) -> Vec<String> {
+    let mut clean: Vec<String> = Vec::with_capacity(parts.len());
+    for &seg in parts {
+        match seg {
+            "self" => {}
+            "super" => {
+                clean.pop();
+            }
+            "crate" => clean.clear(),
+            other => clean.push(other.to_owned()),
+        }
+    }
+    rust_normalize_index_mod(file, crate_name, &clean)
+}
+
+/// Builds a module-qualified scope for the owner type or trait of a Rust
+/// associated item (`a::Foo::load` vs `b::Foo::load`, `a::Loader::load`).
+fn build_rust_assoc_scope(
+    workspace: &Workspace,
+    index: &Index,
+    target_id: usize,
+    owner_name: &str,
+    old_name: &str,
+    assoc_kind: RustAssocKind,
+) -> Option<RustTargetScope> {
+    let def = &index.definitions[target_id];
+    let parts: Vec<&str> = def.qualified.split("::").collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let crate_name = parts[0].to_owned();
+    let crate_root_mod = rust_crate_root_mod(&def.location.file, &crate_name);
+    let def_crate_prefix = rust_crate_root_prefix(&def.location.file).to_owned();
+    let raw_owner_mod =
+        rust_normalize_rel_mod(&parts[1..parts.len() - 2], &def.location.file, &crate_name);
+    let owner_kind_matches = |k: &str| match assoc_kind {
+        RustAssocKind::Trait => matches!(k, "trait" | "trait alias"),
+        RustAssocKind::Inherent => matches!(k, "struct" | "enum" | "union" | "type"),
+    };
+    let find_owner_def = |target_mod: &[String]| -> Option<usize> {
+        index.definitions.iter().enumerate().find_map(|(id, d)| {
+            if !d.location.file.ends_with(".rs") || !owner_kind_matches(&d.kind) {
+                return None;
+            }
+            let (short, _) = symbol_short_and_scope(&d.qualified);
+            if short != owner_name {
+                return None;
+            }
+            let dp: Vec<&str> = d.qualified.split("::").collect();
+            if dp.first().copied() != Some(crate_name.as_str()) || dp.len() < 2 {
+                return None;
+            }
+            let dmod = rust_normalize_rel_mod(&dp[1..dp.len() - 1], &d.location.file, &crate_name);
+            (dmod == target_mod).then_some(id)
+        })
+    };
+
+    let mut owner_mod = raw_owner_mod.clone();
+    let mut owner_def_id = find_owner_def(&owner_mod);
+    if owner_def_id.is_none()
+        && let Ok(snap) = Snapshot::open(workspace, &def.location.file)
+        && let Ok(ast) = crate::rust_syntax::parse_file(&snap.text)
+    {
+        let mut fmod = rust_file_mod_in_crate(&def.location.file, &crate_name);
+        let mut uses = Vec::new();
+        collect_rust_uses_in_items(&ast.items, &mut fmod, &mut uses);
+        for entry in uses {
+            if entry.current_mod == raw_owner_mod
+                && !entry.is_renamed
+                && entry.leaf.as_deref() == Some(owner_name)
+                && let Some(resolved) = resolve_rust_use_prefix(
+                    &entry.current_mod,
+                    &crate_name,
+                    &crate_root_mod,
+                    &entry.prefix,
+                )
+            {
+                owner_mod = resolved;
+                owner_def_id = find_owner_def(&owner_mod);
+                break;
+            }
+        }
+    }
+
+    let (mut available_mods, private_use_mods) = if let Some(oid) = owner_def_id {
+        let mut cands = BTreeSet::new();
+        let mut imps = BTreeSet::new();
+        discover_rust_reexport_files(workspace, index, oid, owner_name, &mut cands, &mut imps)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    available_mods.insert(owner_mod.clone());
+
+    let scope_kind = match assoc_kind {
+        RustAssocKind::Trait => "trait",
+        RustAssocKind::Inherent => "enum",
+    };
+    let mut competing_mods = BTreeSet::new();
+    let mut competing_labels = Vec::new();
+    for (other_id, other) in index.definitions.iter().enumerate() {
+        if !other.location.file.ends_with(".rs") || Some(other_id) == owner_def_id {
+            continue;
+        }
+        let op: Vec<&str> = other.qualified.split("::").collect();
+        if op.first().copied() != Some(crate_name.as_str()) {
+            continue;
+        }
+        let (other_short, _) = symbol_short_and_scope(&other.qualified);
+        let other_mod_opt = if other_short == owner_name
+            && rust_kinds_compete(scope_kind, &other.kind)
+            && !matches!(
+                other.kind.as_str(),
+                "method" | "associated constant" | "associated type" | "field" | "variant"
+            )
+            && op.len() >= 2
+        {
+            Some(rust_normalize_rel_mod(
+                &op[1..op.len() - 1],
+                &other.location.file,
+                &crate_name,
+            ))
+        } else if other_id != target_id
+            && other_short == old_name
+            && other.kind == def.kind
+            && op.len() >= 3
+            && op[op.len() - 2] == owner_name
+        {
+            Some(rust_normalize_rel_mod(
+                &op[1..op.len() - 2],
+                &other.location.file,
+                &crate_name,
+            ))
+        } else {
+            None
+        };
+        if let Some(omod) = other_mod_opt
+            && omod != owner_mod
+            && !available_mods.contains(&omod)
+        {
+            competing_mods.insert(omod);
+            if competing_labels.len() < 4 {
+                competing_labels.push(format!(
+                    "{} at {}:{}",
+                    other.qualified, other.location.file, other.declaration
+                ));
+            }
+        }
+    }
+    let competing_summary = (!competing_labels.is_empty()).then(|| competing_labels.join(", "));
+    Some(RustTargetScope {
+        item_name: owner_name.to_owned(),
+        item_kind: scope_kind.to_owned(),
+        crate_name,
+        def_file: owner_def_id.map_or_else(
+            || def.location.file.clone(),
+            |id| index.definitions[id].location.file.clone(),
+        ),
+        def_crate_prefix,
+        crate_root_mod,
+        def_mod: owner_mod,
+        available_mods,
+        private_use_mods,
         competing_mods,
         competing_summary,
     })
@@ -7975,19 +8733,29 @@ fn rust_file_crate_and_mod(
         .min_by_key(Vec::len);
     if let Some(parts) = best {
         let file_crate = parts[0];
-        let file_mod = parts[1..parts.len() - 1]
+        let raw_mod: Vec<String> = parts[1..parts.len() - 1]
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
+        let file_mod = rust_normalize_index_mod(file, file_crate, &raw_mod);
         let same_crate = file_crate == scope.crate_name
-            && rust_crate_root_prefix(file) == scope.def_crate_prefix;
+            && rust_same_crate_file(
+                file,
+                &scope.crate_name,
+                &scope.def_crate_prefix,
+                &scope.crate_root_mod,
+            );
         return (same_crate, file_mod);
     }
     let norm = file.replace('\\', "/");
     let under_src = norm.starts_with("src/") || norm.contains("/src/");
-    let same_crate = file == scope.def_file
-        || (under_src && rust_crate_root_prefix(file) == scope.def_crate_prefix);
-    (same_crate, rust_file_module_path(file))
+    let same_crate = if scope.crate_name == "crate" {
+        rust_crate_root_mod(file, &scope.crate_name) == scope.crate_root_mod
+    } else {
+        file == scope.def_file
+            || (under_src && rust_crate_root_prefix(file) == scope.def_crate_prefix)
+    };
+    (same_crate, rust_file_mod_in_crate(file, &scope.crate_name))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8021,10 +8789,11 @@ struct RustRenameVisitor<'a> {
     new_name: &'a str,
     def_kind: &'a str,
     owner_name: Option<&'a str>,
+    assoc_kind: Option<RustAssocKind>,
     has_competing_method: bool,
     target_scope: Option<&'a RustTargetScope>,
+    assoc_scope: Option<&'a RustTargetScope>,
     same_crate: bool,
-    file_mod: Vec<String>,
     current_mod: Vec<String>,
     scope_frames: Vec<RustScopeFrame>,
     require_raw: bool,
@@ -8045,6 +8814,10 @@ struct RustRenameVisitor<'a> {
 }
 
 impl<'a> RustRenameVisitor<'a> {
+    fn active_scope(&self) -> Option<&'a RustTargetScope> {
+        self.target_scope.or(self.assoc_scope)
+    }
+
     fn is_module(&self) -> bool {
         matches!(self.def_kind, "mod" | "module")
     }
@@ -8086,31 +8859,33 @@ impl<'a> RustRenameVisitor<'a> {
         }
     }
 
+    fn bounds_match_owner(
+        &self,
+        bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    ) -> bool {
+        self.assoc_kind != Some(RustAssocKind::Inherent)
+            && bounds.iter().any(|b| {
+                matches!(b, syn::TypeParamBound::Trait(tb) if self.path_matches_owner(&tb.path))
+            })
+    }
+
     fn push_type_params(&mut self, generics: &syn::Generics) {
         self.type_param_starts.push(self.type_params.len());
-        let Some(owner) = self.owner_name else {
+        if self.owner_name.is_none() {
             return;
-        };
-        let bounds_match = |bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, _>| {
-            bounds.iter().any(|b| {
-                matches!(b, syn::TypeParamBound::Trait(tb) if tb
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner))
-            })
-        };
+        }
         let start = self.type_params.len();
         for param in &generics.params {
             if let syn::GenericParam::Type(tp) = param {
+                let matched = self.bounds_match_owner(&tp.bounds);
                 self.type_params
-                    .push((Self::clean_ident(&tp.ident), bounds_match(&tp.bounds)));
+                    .push((Self::clean_ident(&tp.ident), matched));
             }
         }
         if let Some(where_clause) = &generics.where_clause {
             for pred in &where_clause.predicates {
                 if let syn::WherePredicate::Type(pt) = pred
-                    && bounds_match(&pt.bounds)
+                    && self.bounds_match_owner(&pt.bounds)
                     && let Some(name) = rust_type_tail_ident(&pt.bounded_ty)
                 {
                     for (tp_name, matches) in &mut self.type_params[start..] {
@@ -8151,37 +8926,86 @@ impl<'a> RustRenameVisitor<'a> {
                 .is_some_and(|(alias, value_item)| *alias || *value_item)
     }
 
-    fn preceding_segment_matches_owner(&self, prev: &syn::PathSegment) -> bool {
-        self.owner_name.is_none_or(|owner| {
-            let name = Self::clean_ident(&prev.ident);
-            name == owner || (name == "Self" && self.in_matching_owner)
-        })
+    fn path_prefix_matches_owner(&self, path: &syn::Path, len: usize) -> bool {
+        let Some(owner) = self.owner_name else {
+            return true;
+        };
+        if len == 0 || len > path.segments.len() {
+            return false;
+        }
+        let last_name = Self::clean_ident(&path.segments[len - 1].ident);
+        let leading_colon = path.leading_colon.is_some();
+        if len == 1 && !leading_colon && last_name == "Self" {
+            return self.in_matching_owner;
+        }
+        if last_name != owner {
+            return false;
+        }
+        let Some(scope) = self.assoc_scope else {
+            return true;
+        };
+        if len == 1 && !leading_colon {
+            return match self
+                .scope_frames
+                .last()
+                .map_or(RustBareBinding::Unknown, |f| f.bare_binding)
+            {
+                RustBareBinding::Target => true,
+                RustBareBinding::Other | RustBareBinding::Ambiguous => false,
+                RustBareBinding::Unknown => !scope.has_competing(),
+            };
+        }
+        let prefix: Vec<String> = path
+            .segments
+            .iter()
+            .take(len - 1)
+            .map(|seg| Self::clean_ident(&seg.ident))
+            .collect();
+        let empty = BTreeMap::new();
+        let (bindings, has_unknown_glob) = self
+            .scope_frames
+            .last()
+            .map_or((&empty, false), |f| (&f.mod_bindings, f.has_unknown_glob));
+        matches!(
+            self.classify_prefix_with_bindings_in(
+                scope,
+                leading_colon,
+                &prefix,
+                bindings,
+                has_unknown_glob,
+            ),
+            RustModMatch::Target
+        )
+    }
+
+    fn path_matches_owner(&self, path: &syn::Path) -> bool {
+        self.path_prefix_matches_owner(path, path.segments.len())
+    }
+
+    fn type_matches_owner(&self, ty: &syn::Type) -> bool {
+        self.owner_name.is_none()
+            || rust_type_tail_path(ty).is_some_and(|path| self.path_matches_owner(path))
     }
 
     fn qself_ty_matches_owner(&self, ty: &syn::Type) -> bool {
-        self.owner_name.is_none_or(|owner| {
-            rust_type_tail_ident(ty).is_some_and(|name| {
-                name == owner
-                    || (name == "Self" && self.in_matching_owner)
-                    || self.trait_impl_types.contains(&name)
-            })
-        })
+        self.type_matches_owner(ty)
+            || (self.assoc_kind == Some(RustAssocKind::Trait)
+                && rust_type_tail_ident(ty)
+                    .is_some_and(|name| self.trait_impl_types.contains(&name)))
     }
 
     fn classify_type(&self, ty: &syn::Type) -> Option<RustLocalType> {
         let owner = self.owner_name?;
+        let allow_trait_bounds = self.assoc_kind != Some(RustAssocKind::Inherent);
         match ty {
             syn::Type::Reference(r) => self.classify_type(&r.elem),
             syn::Type::Paren(p) => self.classify_type(&p.elem),
             syn::Type::Group(g) => self.classify_type(&g.elem),
             syn::Type::TraitObject(obj) => {
-                let has_owner = obj.bounds.iter().any(|b| {
-                    matches!(b, syn::TypeParamBound::Trait(tb) if tb
-                        .path
-                        .segments
-                        .last()
-                        .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner))
-                });
+                let has_owner = allow_trait_bounds
+                    && obj.bounds.iter().any(|b| {
+                        matches!(b, syn::TypeParamBound::Trait(tb) if self.path_matches_owner(&tb.path))
+                    });
                 Some(if has_owner {
                     RustLocalType::BoundToOwner
                 } else {
@@ -8189,13 +9013,10 @@ impl<'a> RustRenameVisitor<'a> {
                 })
             }
             syn::Type::ImplTrait(imp) => {
-                let has_owner = imp.bounds.iter().any(|b| {
-                    matches!(b, syn::TypeParamBound::Trait(tb) if tb
-                        .path
-                        .segments
-                        .last()
-                        .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner))
-                });
+                let has_owner = allow_trait_bounds
+                    && imp.bounds.iter().any(|b| {
+                        matches!(b, syn::TypeParamBound::Trait(tb) if self.path_matches_owner(&tb.path))
+                    });
                 Some(if has_owner {
                     RustLocalType::BoundToOwner
                 } else {
@@ -8237,11 +9058,14 @@ impl<'a> RustRenameVisitor<'a> {
                 {
                     return self.classify_type(inner);
                 }
-                if name == owner
-                    || (name == "Self" && self.in_matching_owner)
-                    || self.trait_impl_types.contains(&name)
+                if self.path_matches_owner(&tp.path)
+                    || (self.assoc_kind == Some(RustAssocKind::Trait)
+                        && self.trait_impl_types.contains(&name))
                 {
-                    return Some(RustLocalType::Named(owner.to_owned()));
+                    return Some(RustLocalType::BoundToOwner);
+                }
+                if name == owner || name == "Self" {
+                    return Some(RustLocalType::Named("<other-owner>".to_owned()));
                 }
                 if let syn::PathArguments::AngleBracketed(ab) = &last.arguments
                     && ab.args.iter().any(|arg| {
@@ -8264,17 +9088,16 @@ impl<'a> RustRenameVisitor<'a> {
             syn::Expr::Group(g) => self.classify_expr(&g.expr),
             syn::Expr::Cast(c) => self.classify_type(&c.ty),
             syn::Expr::Struct(s) => {
+                if self.path_matches_owner(&s.path) {
+                    return Some(RustLocalType::BoundToOwner);
+                }
                 let name = s
                     .path
                     .segments
                     .last()
                     .map(|seg| Self::clean_ident(&seg.ident))?;
-                if name == "Self" {
-                    Some(RustLocalType::Named(if self.in_matching_owner {
-                        owner.to_owned()
-                    } else {
-                        "<other-self>".to_owned()
-                    }))
+                if name == owner || name == "Self" {
+                    Some(RustLocalType::Named("<other-owner>".to_owned()))
                 } else {
                     Some(RustLocalType::Named(name))
                 }
@@ -8291,13 +9114,12 @@ impl<'a> RustRenameVisitor<'a> {
                 if !matches!(fn_name.as_str(), "new" | "default") {
                     return None;
                 }
+                if self.path_prefix_matches_owner(&ep.path, n - 1) {
+                    return Some(RustLocalType::BoundToOwner);
+                }
                 let owner_seg = Self::clean_ident(&ep.path.segments[n - 2].ident);
-                if owner_seg == "Self" {
-                    Some(RustLocalType::Named(if self.in_matching_owner {
-                        owner.to_owned()
-                    } else {
-                        "<other-self>".to_owned()
-                    }))
+                if owner_seg == owner || owner_seg == "Self" {
+                    Some(RustLocalType::Named("<other-owner>".to_owned()))
                 } else {
                     Some(RustLocalType::Named(owner_seg))
                 }
@@ -8442,23 +9264,15 @@ impl<'a> RustRenameVisitor<'a> {
     ) -> Option<Vec<String>> {
         let (first, rest) = prefix.split_first()?;
         if leading_colon {
-            return (first == &scope.crate_name).then(|| rest.to_vec());
+            return (scope.crate_name != "crate" && first == &scope.crate_name)
+                .then(|| rest.to_vec());
         }
         match first.as_str() {
-            "crate" => {
-                if !self.same_crate {
-                    return None;
-                }
-                if scope.crate_name == "crate"
-                    && matches!(self.file_mod.as_slice(), [root] if root == "main" || root == "lib")
-                    && !scope.available_mods.contains(rest)
-                {
-                    let mut out = self.file_mod.clone();
-                    out.extend_from_slice(rest);
-                    return Some(out);
-                }
-                Some(rest.to_vec())
-            }
+            "crate" => self.same_crate.then(|| {
+                let mut out = scope.crate_root_mod.clone();
+                out.extend_from_slice(rest);
+                out
+            }),
             "self" => self.same_crate.then(|| {
                 let mut out = self.current_mod.clone();
                 out.extend_from_slice(rest);
@@ -8469,9 +9283,15 @@ impl<'a> RustRenameVisitor<'a> {
                     return None;
                 }
                 let mut out = self.current_mod.clone();
+                if out.len() <= scope.crate_root_mod.len() {
+                    return None;
+                }
                 out.pop()?;
                 for seg in rest {
                     if seg == "super" {
+                        if out.len() <= scope.crate_root_mod.len() {
+                            return None;
+                        }
                         out.pop()?;
                     } else if seg != "self" {
                         out.push(seg.clone());
@@ -8487,7 +9307,7 @@ impl<'a> RustRenameVisitor<'a> {
                         out
                     });
                 }
-                if first == &scope.crate_name {
+                if scope.crate_name != "crate" && first == &scope.crate_name {
                     return Some(rest.to_vec());
                 }
                 if matches!(first.as_str(), "std" | "core" | "alloc") {
@@ -8502,16 +9322,42 @@ impl<'a> RustRenameVisitor<'a> {
         }
     }
 
-    fn classify_prefix_with_bindings(
+    fn prefix_is_type_like(prefix: &[String]) -> bool {
+        prefix.iter().any(|seg| {
+            seg.starts_with(char::is_uppercase)
+                || matches!(
+                    seg.as_str(),
+                    "bool"
+                        | "char"
+                        | "str"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "f16"
+                        | "f32"
+                        | "f64"
+                        | "f128"
+                )
+        })
+    }
+
+    fn classify_prefix_with_bindings_in(
         &self,
+        scope: &RustTargetScope,
         leading_colon: bool,
         prefix: &[String],
         bindings: &BTreeMap<String, Option<Vec<String>>>,
         has_unknown_glob: bool,
     ) -> RustModMatch {
-        let Some(scope) = self.target_scope else {
-            return RustModMatch::Target;
-        };
         if prefix.is_empty() {
             return if leading_colon {
                 RustModMatch::Other
@@ -8520,7 +9366,13 @@ impl<'a> RustRenameVisitor<'a> {
             };
         }
         if let Some(m) = self.resolve_prefix_path(leading_colon, prefix, bindings, scope) {
-            if scope.available_mods.contains(&m) {
+            if rust_mod_can_access(
+                &self.current_mod,
+                &m,
+                &scope.available_mods,
+                &scope.private_use_mods,
+                self.same_crate,
+            ) {
                 return RustModMatch::Target;
             }
             if let Some(anc) = self.ancestor_mod_binding(&m) {
@@ -8533,6 +9385,9 @@ impl<'a> RustRenameVisitor<'a> {
             if scope.competing_mods.contains(&m) {
                 return RustModMatch::Other;
             }
+        }
+        if Self::prefix_is_type_like(prefix) {
+            return RustModMatch::Other;
         }
         let glob_ambig = has_unknown_glob
             && scope.has_competing()
@@ -8567,15 +9422,15 @@ impl<'a> RustRenameVisitor<'a> {
             .scope_frames
             .last()
             .map_or((&empty, false), |f| (&f.mod_bindings, f.has_unknown_glob));
-        match self.classify_prefix_with_bindings(leading_colon, prefix, bindings, has_unknown_glob)
-        {
+        match self.classify_prefix_with_bindings_in(
+            scope,
+            leading_colon,
+            prefix,
+            bindings,
+            has_unknown_glob,
+        ) {
             RustModMatch::Target => true,
-            RustModMatch::Other => {
-                !scope.has_competing()
-                    && !prefix
-                        .first()
-                        .is_some_and(|f| matches!(f.as_str(), "std" | "core" | "alloc"))
-            }
+            RustModMatch::Other => false,
             RustModMatch::Ambiguous => {
                 if scope.has_competing() {
                     self.set_ambiguous_scope_error(ident);
@@ -8650,9 +9505,12 @@ impl<'a> RustRenameVisitor<'a> {
     }
 
     fn push_scope_frame(&mut self, items: &[&syn::Item], is_block: bool) {
-        let Some(scope) = self.target_scope else {
+        let Some(scope) = self.active_scope() else {
             return;
         };
+        let tracked_name = scope.item_name.as_str();
+        let tracked_kind = scope.item_kind.as_str();
+        let tracked_is_mod = matches!(tracked_kind, "mod" | "module");
         let parent = is_block
             .then(|| self.scope_frames.last().cloned())
             .flatten();
@@ -8687,8 +9545,8 @@ impl<'a> RustRenameVisitor<'a> {
                     syn::UseTree::Name(name) => {
                         let clean = Self::clean_ident(&name.ident);
                         if clean != "self"
-                            && !(!self.is_module()
-                                && clean == self.old_name
+                            && !(!tracked_is_mod
+                                && clean == tracked_name
                                 && direct_mods.contains(&clean))
                         {
                             let resolved = if pfx.is_empty() {
@@ -8748,7 +9606,17 @@ impl<'a> RustRenameVisitor<'a> {
                 Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| match leaf {
                     syn::UseTree::Glob(_) => {
                         match self.resolve_prefix_path(leading_colon, pfx, &mod_bindings, scope) {
-                            Some(m) if scope.available_mods.contains(&m) => saw_target = true,
+                            Some(m)
+                                if rust_mod_can_access(
+                                    &self.current_mod,
+                                    &m,
+                                    &scope.available_mods,
+                                    &scope.private_use_mods,
+                                    self.same_crate,
+                                ) =>
+                            {
+                                saw_target = true;
+                            }
                             Some(m) => match self.ancestor_mod_binding(&m) {
                                 Some(RustBareBinding::Target) => saw_target = true,
                                 Some(RustBareBinding::Other) => saw_other = true,
@@ -8765,9 +9633,10 @@ impl<'a> RustRenameVisitor<'a> {
                     }
                     syn::UseTree::Name(name) => {
                         let clean = Self::clean_ident(&name.ident);
-                        if clean != "self" && clean == self.old_name {
+                        if clean != "self" && clean == tracked_name {
                             record_match(
-                                self.classify_prefix_with_bindings(
+                                self.classify_prefix_with_bindings_in(
+                                    scope,
                                     leading_colon,
                                     pfx,
                                     &mod_bindings,
@@ -8780,11 +9649,12 @@ impl<'a> RustRenameVisitor<'a> {
                     }
                     syn::UseTree::Rename(rename) => {
                         let orig = Self::clean_ident(&rename.ident);
-                        if Self::clean_ident(&rename.rename) == self.old_name {
+                        if Self::clean_ident(&rename.rename) == tracked_name {
                             if orig == "self" {
-                                if pfx.last().map(String::as_str) == Some(self.old_name) {
+                                if pfx.last().map(String::as_str) == Some(tracked_name) {
                                     record_match(
-                                        self.classify_prefix_with_bindings(
+                                        self.classify_prefix_with_bindings_in(
+                                            scope,
                                             leading_colon,
                                             &pfx[..pfx.len() - 1],
                                             &mod_bindings,
@@ -8796,9 +9666,10 @@ impl<'a> RustRenameVisitor<'a> {
                                 } else {
                                     saw_other = true;
                                 }
-                            } else if orig == self.old_name {
+                            } else if orig == tracked_name {
                                 record_match(
-                                    self.classify_prefix_with_bindings(
+                                    self.classify_prefix_with_bindings_in(
+                                        scope,
                                         leading_colon,
                                         pfx,
                                         &mod_bindings,
@@ -8815,8 +9686,8 @@ impl<'a> RustRenameVisitor<'a> {
                     _ => {}
                 });
             } else if let Some((ident, item_kind)) = Self::item_name_and_kind(item)
-                && Self::clean_ident(ident) == self.old_name
-                && rust_kinds_compete(self.def_kind, item_kind)
+                && Self::clean_ident(ident) == tracked_name
+                && rust_kinds_compete(tracked_kind, item_kind)
             {
                 if !is_block && self.same_crate && self.current_mod == scope.def_mod {
                     saw_target = true;
@@ -8848,14 +9719,14 @@ impl<'a> RustRenameVisitor<'a> {
     }
 
     fn push_mod_scope_frame(&mut self, items: &[syn::Item]) {
-        if self.target_scope.is_some() {
+        if self.active_scope().is_some() {
             let refs: Vec<&syn::Item> = items.iter().collect();
             self.push_scope_frame(&refs, false);
         }
     }
 
     fn push_block_scope_frame(&mut self, stmts: &[syn::Stmt]) {
-        if self.target_scope.is_some() {
+        if self.active_scope().is_some() {
             let refs: Vec<&syn::Item> = stmts
                 .iter()
                 .filter_map(|s| match s {
@@ -8876,13 +9747,13 @@ impl<'a> RustRenameVisitor<'a> {
         if let Some(qs) = qself {
             self.visit_type(&qs.ty);
         }
-        for segment in &path.segments {
-            let seg_matches = self.owner_name.is_none_or(|owner| {
-                let seg_name = Self::clean_ident(&segment.ident);
-                seg_name == owner
-                    || (seg_name == "Self" && self.in_matching_owner)
-                    || self.trait_impl_types.contains(&seg_name)
-            });
+        for (idx, segment) in path.segments.iter().enumerate() {
+            let seg_matches = self.owner_name.is_none()
+                || self.path_prefix_matches_owner(path, idx + 1)
+                || (self.assoc_kind == Some(RustAssocKind::Trait)
+                    && self
+                        .trait_impl_types
+                        .contains(&Self::clean_ident(&segment.ident)));
             let prev = std::mem::replace(&mut self.assoc_owner_matches, seg_matches);
             self.visit_path_arguments(&segment.arguments);
             self.assoc_owner_matches = prev;
@@ -8919,10 +9790,11 @@ impl<'a> RustRenameVisitor<'a> {
                         }
                     }
                 }
-                if qs.position < n && self.is_associated_item() {
-                    let trait_seg = &path.segments[qs.position - 1];
-                    let owner_matches = self.preceding_segment_matches_owner(trait_seg)
-                        || self.qself_ty_matches_owner(&qs.ty);
+                if qs.position < n
+                    && self.is_associated_item()
+                    && self.assoc_kind != Some(RustAssocKind::Inherent)
+                {
+                    let owner_matches = self.path_prefix_matches_owner(path, qs.position);
                     if owner_matches && (self.def_kind == "associated type" || qs.position + 1 == n)
                     {
                         self.record_ident(&path.segments[qs.position].ident);
@@ -8962,7 +9834,7 @@ impl<'a> RustRenameVisitor<'a> {
                         role,
                         RustPathRole::Module | RustPathRole::Macro | RustPathRole::Trait
                     )
-                    && self.preceding_segment_matches_owner(&path.segments[idx - 1]));
+                    && self.path_prefix_matches_owner(path, idx));
             if match_non_terminal {
                 let allowed = if self.def_kind == "associated type" {
                     true
@@ -8990,7 +9862,7 @@ impl<'a> RustRenameVisitor<'a> {
                 (self.is_type_like() && !(bare && self.is_alias_shadowed()))
                     || (self.def_kind == "associated type"
                         && n >= 2
-                        && self.preceding_segment_matches_owner(&path.segments[n - 2]))
+                        && self.path_prefix_matches_owner(path, n - 1))
             }
             RustPathRole::Struct => {
                 matches!(self.def_kind, "struct" | "type" | "variant")
@@ -9000,7 +9872,7 @@ impl<'a> RustRenameVisitor<'a> {
                 if bare && self.is_value_shadowed() {
                     false
                 } else if self.is_method() || self.def_kind == "associated constant" {
-                    n >= 2 && self.preceding_segment_matches_owner(&path.segments[n - 2])
+                    n >= 2 && self.path_prefix_matches_owner(path, n - 1)
                 } else {
                     matches!(
                         self.def_kind,
@@ -9124,8 +9996,15 @@ impl<'a> RustRenameVisitor<'a> {
 
 impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
-        if let Some(owner) = self.owner_name {
-            collect_trait_impl_types(&node.items, owner, &mut self.trait_impl_types);
+        if self.assoc_kind == Some(RustAssocKind::Trait)
+            && let Some(owner) = self.owner_name
+        {
+            collect_trait_impl_types(
+                &node.items,
+                owner,
+                self.old_name,
+                &mut self.trait_impl_types,
+            );
         }
         let alias_shadow = items_have_alias_shadow(&node.items, self.old_name);
         self.item_shadows.push((alias_shadow, false));
@@ -9133,7 +10012,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         for item in &node.items {
             self.visit_item(item);
         }
-        if self.target_scope.is_some() {
+        if self.active_scope().is_some() {
             self.scope_frames.pop();
         }
         self.item_shadows.pop();
@@ -9198,7 +10077,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.locals_floor = prev_floor;
             self.in_matching_owner = prev_owner;
             self.in_block = prev_in_block;
-            if self.target_scope.is_some() {
+            if self.active_scope().is_some() {
                 self.scope_frames.pop();
             }
             self.current_mod.pop();
@@ -9246,9 +10125,19 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         if self.def_kind == "trait" && self.in_target_def_mod() {
             self.record_ident(&node.ident);
         }
-        let matches_owner = self
-            .owner_name
-            .is_none_or(|owner| Self::clean_ident(&node.ident) == owner);
+        let matches_owner = match self.assoc_kind {
+            Some(RustAssocKind::Inherent) => false,
+            Some(RustAssocKind::Trait) => {
+                self.owner_name
+                    .is_some_and(|owner| Self::clean_ident(&node.ident) == owner)
+                    && self.assoc_scope.is_none_or(|scope| {
+                        !self.in_block && self.same_crate && self.current_mod == scope.def_mod
+                    })
+            }
+            None => self
+                .owner_name
+                .is_none_or(|owner| Self::clean_ident(&node.ident) == owner),
+        };
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
         let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
         self.push_type_params(&node.generics);
@@ -9332,14 +10221,23 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let matches_owner = self.owner_name.is_none_or(|owner| {
-            rust_type_tail_ident(&node.self_ty).as_deref() == Some(owner)
-                || node
-                    .trait_
-                    .as_ref()
-                    .and_then(|(_, path, _)| path.segments.last())
-                    .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner)
-        });
+        let matches_owner = match self.assoc_kind {
+            Some(RustAssocKind::Inherent) => {
+                node.trait_.is_none() && self.type_matches_owner(&node.self_ty)
+            }
+            Some(RustAssocKind::Trait) => node
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, path, _)| self.path_matches_owner(path)),
+            None => self.owner_name.is_none_or(|owner| {
+                rust_type_tail_ident(&node.self_ty).as_deref() == Some(owner)
+                    || node
+                        .trait_
+                        .as_ref()
+                        .and_then(|(_, path, _)| path.segments.last())
+                        .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner)
+            }),
+        };
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
         let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
         self.push_type_params(&node.generics);
@@ -9676,7 +10574,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         }
         self.pop_scope();
         self.in_block = prev_in_block;
-        if self.target_scope.is_some() {
+        if self.active_scope().is_some() {
             self.scope_frames.pop();
         }
         self.item_shadows.pop();
@@ -9870,14 +10768,16 @@ fn find_rust_identifier_spans(
     new_name: &str,
     def_kind: &str,
     owner_name: Option<&str>,
+    assoc_kind: Option<RustAssocKind>,
     has_competing_method: bool,
     target_scope: Option<&RustTargetScope>,
+    assoc_scope: Option<&RustTargetScope>,
 ) -> Result<Vec<(Range<usize>, Option<String>)>> {
     let file = crate::rust_syntax::parse_file(text)
         .map_err(|err| anyhow::anyhow!("failed to parse Rust AST in {file_path}: {err}"))?;
     let offset = usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8()
         + file.shebang.as_ref().map_or(0, String::len);
-    let (same_crate, file_mod) = target_scope.map_or_else(
+    let (same_crate, file_mod) = target_scope.or(assoc_scope).map_or_else(
         || (true, Vec::new()),
         |scope| rust_file_crate_and_mod(index, &file, file_path, scope),
     );
@@ -9889,11 +10789,12 @@ fn find_rust_identifier_spans(
         new_name,
         def_kind,
         owner_name,
+        assoc_kind,
         has_competing_method,
         target_scope,
+        assoc_scope,
         same_crate,
-        current_mod: file_mod.clone(),
-        file_mod,
+        current_mod: file_mod,
         scope_frames: Vec::with_capacity(8),
         require_raw: is_language_keyword(old_name, true, None),
         locals: Vec::with_capacity(32),
@@ -10010,21 +10911,20 @@ struct PolyglotRenameCtx<'a> {
     allow_bare: bool,
     go_import_path: Option<&'a str>,
     go_package: Option<&'a str>,
+    ts_config: Option<&'a JsTsConfig>,
     index: Option<&'a Index>,
 }
 
 impl PolyglotRenameCtx<'_> {
     fn spec_matches_allowed(&self, family: Grammar, raw_spec: &str) -> bool {
-        self.allowed_sources.iter().any(|src| {
-            import_spec_matches_def_file(
-                self.file,
-                family,
-                raw_spec,
-                src,
-                self.go_import_path,
-                self.index,
-            )
-        })
+        let env = PolyglotImportEnv {
+            go_import_path: self.go_import_path,
+            ts_config: self.ts_config,
+            index: self.index,
+        };
+        self.allowed_sources
+            .iter()
+            .any(|src| import_spec_matches_def_file(self.file, family, raw_spec, src, env))
     }
 }
 
@@ -10250,75 +11150,82 @@ fn python_import_from_source<'a>(node: tree_sitter::Node<'_>, text: &'a str) -> 
     None
 }
 
-fn js_pattern_binds_name(node: tree_sitter::Node<'_>, text: &str, old_name: &str) -> bool {
+fn collect_js_pattern_idents<'a>(
+    node: tree_sitter::Node<'_>,
+    text: &'a str,
+    out: &mut Vec<&'a str>,
+) {
     match node.kind() {
-        "identifier" => node_text(node, text) == old_name,
-        "required_parameter" | "optional_parameter" => node
-            .child_by_field_name("pattern")
-            .or_else(|| node.child_by_field_name("name"))
-            .is_some_and(|p| js_pattern_binds_name(p, text, old_name)),
-        "assignment_pattern" | "object_assignment_pattern" => node
-            .child_by_field_name("left")
-            .is_some_and(|p| js_pattern_binds_name(p, text, old_name)),
-        "rest_pattern" => node
-            .named_child(0)
-            .is_some_and(|p| js_pattern_binds_name(p, text, old_name)),
-        "pair_pattern" => node
-            .child_by_field_name("value")
-            .is_some_and(|p| js_pattern_binds_name(p, text, old_name)),
-        "object_pattern" | "array_pattern" => (0..node.named_child_count()).any(|i| {
-            node.named_child(i as u32)
-                .is_some_and(|c| js_pattern_binds_name(c, text, old_name))
-        }),
-        _ => false,
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(node_text(node, text)),
+        "required_parameter" | "optional_parameter" => {
+            if let Some(p) = node
+                .child_by_field_name("pattern")
+                .or_else(|| node.child_by_field_name("name"))
+            {
+                collect_js_pattern_idents(p, text, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(p) = node.child_by_field_name("left") {
+                collect_js_pattern_idents(p, text, out);
+            }
+        }
+        "rest_pattern" => {
+            if let Some(p) = node.named_child(0) {
+                collect_js_pattern_idents(p, text, out);
+            }
+        }
+        "pair_pattern" => {
+            if let Some(p) = node.child_by_field_name("value") {
+                collect_js_pattern_idents(p, text, out);
+            }
+        }
+        "object_pattern" | "array_pattern" | "formal_parameters" => {
+            for i in 0..node.named_child_count() {
+                if let Some(c) = node.named_child(i as u32) {
+                    collect_js_pattern_idents(c, text, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-fn fn_params_bind_name(
-    fn_node: tree_sitter::Node<'_>,
-    text: &str,
-    family: Grammar,
-    old_name: &str,
-) -> bool {
-    let Some(params) = fn_node
-        .child_by_field_name("parameters")
-        .or_else(|| fn_node.child_by_field_name("parameter"))
-    else {
-        return false;
-    };
-    if params.kind() == "identifier" {
-        return node_text(params, text) == old_name;
-    }
-    for i in 0..params.named_child_count() {
-        let Some(param) = params.named_child(i as u32) else {
-            continue;
-        };
-        let pkind = param.kind();
-        match family {
-            Grammar::Python => match pkind {
-                "identifier" if node_text(param, text) == old_name => return true,
-                "default_parameter" | "typed_default_parameter" => {
-                    if param
-                        .child_by_field_name("name")
-                        .is_some_and(|n| node_text(n, text) == old_name)
-                    {
-                        return true;
-                    }
-                }
-                "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern"
-                    if param.named_child(0).is_some_and(|n| {
-                        n.kind() == "identifier" && node_text(n, text) == old_name
-                    }) =>
-                {
-                    return true;
-                }
-                _ => {}
-            },
-            Grammar::JavaScript if js_pattern_binds_name(param, text, old_name) => return true,
-            _ => {}
+fn js_pattern_binds_name(node: tree_sitter::Node<'_>, text: &str, name: &str) -> bool {
+    let mut idents = Vec::new();
+    collect_js_pattern_idents(node, text, &mut idents);
+    idents.contains(&name)
+}
+
+fn collect_py_pattern_idents<'a>(
+    node: tree_sitter::Node<'_>,
+    text: &'a str,
+    out: &mut Vec<&'a str>,
+) {
+    match node.kind() {
+        "identifier" => out.push(node_text(node, text)),
+        "default_parameter" | "typed_default_parameter" => {
+            if let Some(n) = node.child_by_field_name("name") {
+                collect_py_pattern_idents(n, text, out);
+            }
         }
+        "typed_parameter"
+        | "list_splat_pattern"
+        | "dictionary_splat_pattern"
+        | "as_pattern_target" => {
+            if let Some(n) = node.named_child(0) {
+                collect_py_pattern_idents(n, text, out);
+            }
+        }
+        "parameters" | "lambda_parameters" | "pattern_list" | "tuple_pattern" | "list_pattern" => {
+            for i in 0..node.named_child_count() {
+                if let Some(c) = node.named_child(i as u32) {
+                    collect_py_pattern_idents(c, text, out);
+                }
+            }
+        }
+        _ => {}
     }
-    false
 }
 
 fn js_enclosing_scope_range(
@@ -10377,24 +11284,136 @@ fn py_enclosing_scope_range(node: tree_sitter::Node<'_>, total_len: usize) -> Ra
     0..total_len
 }
 
-fn collect_treesitter_shadow_ranges(
+fn py_enclosing_fn_body(node: tree_sitter::Node<'_>) -> Option<Range<usize>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if anc.kind() == "function_definition" {
+            return Some(
+                anc.child_by_field_name("body")
+                    .map_or_else(|| anc.byte_range(), |b| b.byte_range()),
+            );
+        }
+        if anc.kind() == "class_definition" {
+            return None;
+        }
+        cur = anc.parent();
+    }
+    None
+}
+
+fn go_enclosing_scope_end(node: tree_sitter::Node<'_>, total_len: usize) -> (usize, bool) {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        match anc.kind() {
+            "block"
+            | "if_statement"
+            | "for_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "expression_case"
+            | "default_case"
+            | "type_case"
+            | "communication_case" => return (anc.end_byte(), false),
+            "source_file" => return (total_len, true),
+            _ => cur = anc.parent(),
+        }
+    }
+    (total_len, true)
+}
+
+fn go_param_list_bind_shadows(
+    list: tree_sitter::Node<'_>,
+    text: &str,
+    body_range: &Range<usize>,
+    tracked: &BTreeSet<&str>,
+    shadows: &mut BTreeMap<String, Vec<Range<usize>>>,
+) {
+    for i in 0..list.named_child_count() {
+        let Some(param) = list.named_child(i as u32) else {
+            continue;
+        };
+        if !matches!(
+            param.kind(),
+            "parameter_declaration" | "variadic_parameter_declaration"
+        ) {
+            continue;
+        }
+        let mut pc = param.walk();
+        for name_node in param.children_by_field_name("name", &mut pc) {
+            let name = node_text(name_node, text);
+            if tracked.contains(name) {
+                let entry = shadows.entry(name.to_owned()).or_default();
+                entry.push(name_node.byte_range());
+                entry.push(body_range.clone());
+            }
+        }
+    }
+}
+
+fn go_bind_ident_list(
+    list: tree_sitter::Node<'_>,
+    text: &str,
+    after_end: usize,
+    scope_end: usize,
+    tracked: &BTreeSet<&str>,
+    shadows: &mut BTreeMap<String, Vec<Range<usize>>>,
+) {
+    for i in 0..list.named_child_count() {
+        if let Some(id) = list.named_child(i as u32)
+            && id.kind() == "identifier"
+        {
+            let name = node_text(id, text);
+            if tracked.contains(name) {
+                let entry = shadows.entry(name.to_owned()).or_default();
+                entry.push(id.byte_range());
+                entry.push(after_end..scope_end);
+            }
+        }
+    }
+}
+
+fn collect_treesitter_shadow_map(
     tree: &tree_sitter::Tree,
     text: &str,
     family: Grammar,
-    file: &str,
-    def_file: &str,
-    def_kind: &str,
-    old_name: &str,
-) -> Vec<Range<usize>> {
-    let mut shadow_ranges = Vec::new();
-    let is_local_def = def_kind == "local";
+    ctx: &PolyglotRenameCtx<'_>,
+    namespaces: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<Range<usize>>> {
+    let mut shadows: BTreeMap<String, Vec<Range<usize>>> = BTreeMap::new();
+    let mut tracked: BTreeSet<&str> = BTreeSet::new();
+    if ctx.def_kind != "local" {
+        tracked.insert(ctx.old_name);
+    }
+    for ns in namespaces {
+        if let Some(root) = ns.split('.').next().filter(|s| !s.is_empty()) {
+            tracked.insert(root);
+        }
+    }
+    if tracked.is_empty() {
+        return shadows;
+    }
+
+    let mut names: Vec<&str> = Vec::new();
+    let push_many = |names: &[&str],
+                     range: Range<usize>,
+                     tracked: &BTreeSet<&str>,
+                     shadows: &mut BTreeMap<String, Vec<Range<usize>>>| {
+        for &name in names {
+            if tracked.contains(name) {
+                shadows
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(range.clone());
+            }
+        }
+    };
     let mut cursor = tree.walk();
     'walk: loop {
         let node = cursor.node();
         let kind = node.kind();
         let skip_subtree = kind.contains("comment");
 
-        if !skip_subtree && !is_local_def {
+        if !skip_subtree {
             match family {
                 Grammar::JavaScript => match kind {
                     "function_declaration"
@@ -10403,98 +11422,281 @@ fn collect_treesitter_shadow_ranges(
                     | "method_definition"
                     | "generator_function_declaration"
                     | "generator_function" => {
-                        if fn_params_bind_name(node, text, family, old_name)
-                            && let Some(body) = node.child_by_field_name("body")
+                        if let Some(body) = node.child_by_field_name("body")
+                            && let Some(params) = node
+                                .child_by_field_name("parameters")
+                                .or_else(|| node.child_by_field_name("parameter"))
                         {
-                            shadow_ranges.push(body.byte_range());
+                            names.clear();
+                            collect_js_pattern_idents(params, text, &mut names);
+                            push_many(&names, body.byte_range(), &tracked, &mut shadows);
                         }
                         if kind == "function_declaration"
-                            && node
-                                .child_by_field_name("name")
-                                .is_some_and(|n| node_text(n, text) == old_name)
+                            && let Some(fn_name) =
+                                node.child_by_field_name("name").map(|n| node_text(n, text))
+                            && tracked.contains(fn_name)
                         {
-                            let is_top_level = node.parent().is_some_and(|p| {
+                            let top = node.parent().is_some_and(|p| {
                                 p.kind() == "program"
                                     || (p.kind() == "export_statement"
                                         && p.parent().is_some_and(|gp| gp.kind() == "program"))
                             });
-                            if !(is_top_level && file == def_file) {
-                                shadow_ranges.push(js_enclosing_scope_range(
-                                    node,
-                                    false,
-                                    text.len(),
-                                ));
+                            if !(top && ctx.file == ctx.def_file && fn_name == ctx.old_name) {
+                                shadows
+                                    .entry(fn_name.to_owned())
+                                    .or_default()
+                                    .push(js_enclosing_scope_range(node, false, text.len()));
                             }
                         }
                     }
                     "import_specifier" => {
-                        if node
+                        if let Some(alias) = node
                             .child_by_field_name("alias")
-                            .is_some_and(|a| node_text(a, text) == old_name)
+                            .map(|a| node_text(a, text))
+                            && tracked.contains(alias)
                             && node
                                 .child_by_field_name("name")
-                                .is_none_or(|n| node_text(n, text) != old_name)
+                                .is_none_or(|n| node_text(n, text) != alias)
                         {
-                            shadow_ranges.push(0..text.len());
+                            shadows
+                                .entry(alias.to_owned())
+                                .or_default()
+                                .push(0..text.len());
                         }
                     }
                     "variable_declarator" => {
-                        if let Some(lhs) = node.child_by_field_name("name")
-                            && js_pattern_binds_name(lhs, text, old_name)
-                        {
+                        if let Some(lhs) = node.child_by_field_name("name") {
                             let decl = node.parent();
                             let is_var = decl.is_some_and(|d| d.kind() == "variable_declaration");
-                            let is_top_level_def = file == def_file
+                            let is_top = decl.and_then(|d| d.parent()).is_some_and(|p| {
+                                p.kind() == "program"
+                                    || (p.kind() == "export_statement"
+                                        && p.parent().is_some_and(|gp| gp.kind() == "program"))
+                            });
+                            let is_matching_req = is_top
                                 && lhs.kind() == "identifier"
-                                && decl.and_then(|d| d.parent()).is_some_and(|p| {
-                                    p.kind() == "program"
-                                        || (p.kind() == "export_statement"
-                                            && p.parent().is_some_and(|gp| gp.kind() == "program"))
-                                })
-                                && matches!(def_kind, "variable" | "constant" | "function");
-                            if !is_top_level_def {
-                                shadow_ranges.push(js_enclosing_scope_range(
-                                    node,
-                                    is_var,
-                                    text.len(),
-                                ));
+                                && node.child_by_field_name("value").is_some_and(|val| {
+                                    val.kind() == "call_expression"
+                                        && val
+                                            .child_by_field_name("function")
+                                            .is_some_and(|f| node_text(f, text) == "require")
+                                        && val
+                                            .child_by_field_name("arguments")
+                                            .and_then(|a| a.named_child(0))
+                                            .is_some_and(|arg| {
+                                                ctx.spec_matches_allowed(
+                                                    family,
+                                                    node_text(arg, text),
+                                                )
+                                            })
+                                });
+                            if !is_matching_req {
+                                let scope = js_enclosing_scope_range(node, is_var, text.len());
+                                names.clear();
+                                collect_js_pattern_idents(lhs, text, &mut names);
+                                for &name in &names {
+                                    let is_def = is_top
+                                        && ctx.file == ctx.def_file
+                                        && name == ctx.old_name
+                                        && lhs.kind() == "identifier"
+                                        && matches!(
+                                            ctx.def_kind,
+                                            "variable" | "constant" | "function"
+                                        );
+                                    if tracked.contains(name) && !is_def {
+                                        shadows
+                                            .entry(name.to_owned())
+                                            .or_default()
+                                            .push(scope.clone());
+                                    }
+                                }
                             }
                         }
                     }
-                    "for_in_statement" => {
-                        if node
-                            .child_by_field_name("left")
-                            .is_some_and(|l| js_pattern_binds_name(l, text, old_name))
-                        {
-                            shadow_ranges.push(node.byte_range());
+                    "for_in_statement" | "catch_clause" => {
+                        let field = if kind == "for_in_statement" {
+                            "left"
+                        } else {
+                            "parameter"
+                        };
+                        if let Some(pat) = node.child_by_field_name(field) {
+                            names.clear();
+                            collect_js_pattern_idents(pat, text, &mut names);
+                            push_many(&names, node.byte_range(), &tracked, &mut shadows);
                         }
-                    }
-                    "catch_clause"
-                        if node
-                            .child_by_field_name("parameter")
-                            .is_some_and(|p| js_pattern_binds_name(p, text, old_name)) =>
-                    {
-                        shadow_ranges.push(node.byte_range());
                     }
                     _ => {}
                 },
                 Grammar::Python => match kind {
-                    "function_definition" | "lambda" => {
-                        if fn_params_bind_name(node, text, family, old_name)
+                    "function_definition" | "lambda" | "class_definition" => {
+                        if matches!(kind, "function_definition" | "lambda")
                             && let Some(body) = node.child_by_field_name("body")
+                            && let Some(params) = node.child_by_field_name("parameters")
                         {
-                            shadow_ranges.push(body.byte_range());
+                            names.clear();
+                            collect_py_pattern_idents(params, text, &mut names);
+                            push_many(&names, body.byte_range(), &tracked, &mut shadows);
+                        }
+                        if matches!(kind, "function_definition" | "class_definition")
+                            && let Some(name) =
+                                node.child_by_field_name("name").map(|n| node_text(n, text))
+                            && tracked.contains(name)
+                            && let Some(enclosing) = py_enclosing_fn_body(node)
+                        {
+                            shadows.entry(name.to_owned()).or_default().push(enclosing);
                         }
                     }
-                    "aliased_import"
-                        if node
+                    "aliased_import" => {
+                        if let Some(alias) = node
                             .child_by_field_name("alias")
-                            .is_some_and(|a| node_text(a, text) == old_name)
+                            .map(|a| node_text(a, text))
+                            && tracked.contains(alias)
                             && node
                                 .child_by_field_name("name")
-                                .is_none_or(|n| node_text(n, text) != old_name) =>
-                    {
-                        shadow_ranges.push(py_enclosing_scope_range(node, text.len()));
+                                .is_none_or(|n| node_text(n, text) != alias)
+                        {
+                            let is_matching_ns = alias != ctx.old_name
+                                && node.parent().is_some_and(|p| match p.kind() {
+                                    "import_statement" => {
+                                        node.child_by_field_name("name").is_some_and(|n| {
+                                            ctx.spec_matches_allowed(family, node_text(n, text))
+                                        })
+                                    }
+                                    "import_from_statement" => {
+                                        let m = p
+                                            .child_by_field_name("module_name")
+                                            .map_or("", |mn| node_text(mn, text));
+                                        let n = node
+                                            .child_by_field_name("name")
+                                            .map_or("", |nn| node_text(nn, text));
+                                        let spec = if m.ends_with('.') || m.is_empty() {
+                                            format!("{m}{n}")
+                                        } else {
+                                            format!("{m}.{n}")
+                                        };
+                                        ctx.spec_matches_allowed(family, &spec)
+                                    }
+                                    _ => false,
+                                });
+                            if !is_matching_ns {
+                                shadows
+                                    .entry(alias.to_owned())
+                                    .or_default()
+                                    .push(py_enclosing_scope_range(node, text.len()));
+                            }
+                        }
+                    }
+                    "assignment" => {
+                        if let Some(left) = node.child_by_field_name("left") {
+                            let fn_body = py_enclosing_fn_body(node);
+                            names.clear();
+                            collect_py_pattern_idents(left, text, &mut names);
+                            for &name in &names {
+                                if !tracked.contains(name) {
+                                    continue;
+                                }
+                                if let Some(ref body_range) = fn_body {
+                                    shadows
+                                        .entry(name.to_owned())
+                                        .or_default()
+                                        .push(body_range.clone());
+                                } else if name != ctx.old_name {
+                                    shadows
+                                        .entry(name.to_owned())
+                                        .or_default()
+                                        .push(node.end_byte()..text.len());
+                                }
+                            }
+                        }
+                    }
+                    "for_statement" | "for_in_clause" | "as_pattern" => {
+                        let field = if kind == "as_pattern" {
+                            "alias"
+                        } else {
+                            "left"
+                        };
+                        let scope = match kind {
+                            "for_in_clause" => node.parent().map(|c| c.byte_range()),
+                            "as_pattern" => Some(py_enclosing_fn_body(node).unwrap_or_else(|| {
+                                node.parent()
+                                    .and_then(|p| p.parent())
+                                    .map_or_else(|| node.byte_range(), |gp| gp.byte_range())
+                            })),
+                            _ => Some(
+                                py_enclosing_fn_body(node).unwrap_or_else(|| node.byte_range()),
+                            ),
+                        };
+                        if let (Some(pat), Some(scope)) = (node.child_by_field_name(field), scope) {
+                            names.clear();
+                            collect_py_pattern_idents(pat, text, &mut names);
+                            push_many(&names, scope, &tracked, &mut shadows);
+                        }
+                    }
+                    _ => {}
+                },
+                Grammar::Go => match kind {
+                    "function_declaration" | "method_declaration" | "func_literal" => {
+                        if let Some(body) = node.child_by_field_name("body") {
+                            let body_range = body.byte_range();
+                            for field in ["parameters", "receiver", "result"] {
+                                if let Some(list) = node.child_by_field_name(field)
+                                    && list.kind() == "parameter_list"
+                                {
+                                    go_param_list_bind_shadows(
+                                        list,
+                                        text,
+                                        &body_range,
+                                        &tracked,
+                                        &mut shadows,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "short_var_declaration" | "range_clause" => {
+                        let declares = kind == "short_var_declaration"
+                            || (0..node.child_count())
+                                .any(|i| node.child(i as u32).is_some_and(|c| c.kind() == ":="));
+                        if declares && let Some(left) = node.child_by_field_name("left") {
+                            let (scope_end, _) = go_enclosing_scope_end(node, text.len());
+                            go_bind_ident_list(
+                                left,
+                                text,
+                                node.end_byte(),
+                                scope_end,
+                                &tracked,
+                                &mut shadows,
+                            );
+                        }
+                    }
+                    "var_spec" | "const_spec" => {
+                        let (scope_end, is_top) = go_enclosing_scope_end(node, text.len());
+                        let mut vc = node.walk();
+                        for id in node.children_by_field_name("name", &mut vc) {
+                            let name = node_text(id, text);
+                            let is_def = is_top
+                                && ctx.file == ctx.def_file
+                                && name == ctx.old_name
+                                && matches!(ctx.def_kind, "variable" | "constant");
+                            if tracked.contains(name) && !is_def {
+                                let entry = shadows.entry(name.to_owned()).or_default();
+                                entry.push(id.byte_range());
+                                entry.push(node.end_byte()..scope_end);
+                            }
+                        }
+                    }
+                    "type_switch_guard" => {
+                        if let Some(alias) = node.child_by_field_name("alias")
+                            && alias.kind() == "identifier"
+                        {
+                            let name = node_text(alias, text);
+                            if tracked.contains(name) {
+                                let (scope_end, _) = go_enclosing_scope_end(node, text.len());
+                                let entry = shadows.entry(name.to_owned()).or_default();
+                                entry.push(alias.byte_range());
+                                entry.push(node.end_byte()..scope_end);
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -10511,7 +11713,7 @@ fn collect_treesitter_shadow_ranges(
             }
         }
     }
-    shadow_ranges
+    shadows
 }
 
 fn go_composite_type_is_non_struct(ty: tree_sitter::Node<'_>) -> bool {
@@ -10587,7 +11789,6 @@ fn find_treesitter_identifier_spans(
     ctx: &PolyglotRenameCtx<'_>,
 ) -> Result<Vec<(Range<usize>, Option<String>)>> {
     let file = ctx.file;
-    let def_file = ctx.def_file;
     let def_kind = ctx.def_kind;
     let old_name = ctx.old_name;
     let new_name = ctx.new_name;
@@ -10609,15 +11810,21 @@ fn find_treesitter_identifier_spans(
     let is_var_def = matches!(def_kind, "variable" | "local");
     let is_module_def = matches!(def_kind, "module" | "mod");
     let namespaces = collect_treesitter_namespace_imports(&tree, parse_input, parse_grammar, ctx);
-    let shadow_ranges = collect_treesitter_shadow_ranges(
-        &tree,
-        parse_input,
-        family,
-        file,
-        def_file,
-        def_kind,
-        old_name,
-    );
+    let shadow_map = collect_treesitter_shadow_map(&tree, parse_input, family, ctx, &namespaces);
+    let shadow_ranges = shadow_map.get(old_name).map(Vec::as_slice).unwrap_or(&[]);
+    let ns_active = |obj: tree_sitter::Node<'_>| -> bool {
+        let obj_text = node_text(obj, parse_input);
+        if !namespaces.contains(obj_text) {
+            return false;
+        }
+        let root_ns = obj_text.split('.').next().unwrap_or(obj_text);
+        let obj_range = obj.byte_range();
+        !shadow_map.get(root_ns).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|r| r.start <= obj_range.start && obj_range.end <= r.end)
+        })
+    };
 
     let mut spans: Vec<(Range<usize>, Option<String>)> = Vec::new();
     let mut cursor = tree.walk();
@@ -10666,13 +11873,13 @@ fn find_treesitter_identifier_spans(
                         {
                             parent
                                 .and_then(|p| p.child_by_field_name("object"))
-                                .is_some_and(|obj| namespaces.contains(node_text(obj, parse_input)))
+                                .is_some_and(ns_active)
                         } else if pkind == "selector_expression"
                             && parent.and_then(|p| p.child_by_field_name("field")) == Some(node)
                         {
                             parent
                                 .and_then(|p| p.child_by_field_name("operand"))
-                                .is_some_and(|obj| namespaces.contains(node_text(obj, parse_input)))
+                                .is_some_and(ns_active)
                         } else if family == Grammar::JavaScript
                             && let Some(src) = js_import_export_source(node, parse_input)
                         {
@@ -10691,12 +11898,12 @@ fn find_treesitter_identifier_spans(
                         if is_qualified_type_name {
                             include = parent
                                 .and_then(|p| p.child_by_field_name("package"))
-                                .is_some_and(|pkg| {
-                                    namespaces.contains(node_text(pkg, parse_input))
-                                });
+                                .is_some_and(ns_active);
                         } else if (kind == "package_identifier" && !is_module_def)
                             || (!is_selector_field
-                                && (!ctx.allow_bare || is_go_struct_literal_field_key(node)))
+                                && (!ctx.allow_bare
+                                    || is_shadowed
+                                    || is_go_struct_literal_field_key(node)))
                         {
                             include = false;
                         }
@@ -10783,9 +11990,7 @@ fn find_treesitter_identifier_spans(
                             && !is_member_def
                             && !parent
                                 .and_then(|p| p.child_by_field_name("object"))
-                                .is_some_and(|obj| {
-                                    namespaces.contains(node_text(obj, parse_input))
-                                });
+                                .is_some_and(ns_active);
                         if let Some(src) = python_import_from_source(node, parse_input) {
                             include = ctx.spec_matches_allowed(family, src);
                         } else if is_kwarg_name
@@ -13980,6 +15185,7 @@ mod tests {
             allow_bare: true,
             go_import_path: None,
             go_package: Some("main"),
+            ts_config: None,
             index: None,
         };
         let map_spans = find_treesitter_identifier_spans(
@@ -14436,6 +15642,498 @@ mod tests {
             fs::read_to_string(dir.path().join("main.py"))
                 .unwrap()
                 .contains("alpha.single()")
+        );
+    }
+
+    #[test]
+    fn rename_rust_q14_preserves_type_qualified_calls_inherent_vs_trait_and_private_super_or_cargoless()
+     {
+        // P0-1: free-fn rename must never corrupt `Vec::new()`, `File::open()`, or `S::load()`.
+        let d1 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d1.path().join("src")).unwrap();
+        fs::write(
+            d1.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            d1.path().join("src/a.rs"),
+            "pub fn new() -> i32 { 1 }\npub fn open() -> i32 { 2 }\npub fn load() -> i32 { 3 }\n",
+        )
+        .unwrap();
+        fs::write(
+            d1.path().join("src/lib.rs"),
+            concat!(
+                "pub mod a;\n",
+                "use std::fs::File;\n",
+                "use std::prelude::v1::*;\n",
+                "pub struct S;\n",
+                "impl S { pub fn load() -> i32 { 9 } }\n",
+                "pub fn run() -> Vec<i32> {\n",
+                "    let mut v = Vec::new();\n",
+                "    let _ = File::open(\"x\");\n",
+                "    v.push(a::new() + a::open() + a::load() + S::load());\n",
+                "    v\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let ws1 = test_workspace(d1.path());
+        for (sym, to) in [
+            ("demo::a::new", "create"),
+            ("demo::a::open", "init"),
+            ("demo::a::load", "fetch"),
+        ] {
+            let idx = Index::open(&ws1).unwrap();
+            let plan = plan_symbol_rename(&ws1, &idx, sym, to, None, true).unwrap();
+            apply_symbol_rename(&ws1, &plan).unwrap();
+        }
+        let lib1 = fs::read_to_string(d1.path().join("src/lib.rs")).unwrap();
+        assert!(lib1.contains("let mut v = Vec::new();"), "{lib1}");
+        assert!(lib1.contains("let _ = File::open(\"x\");"), "{lib1}");
+        assert!(
+            lib1.contains("v.push(a::create() + a::init() + a::fetch() + S::load());"),
+            "{lib1}"
+        );
+
+        // P0-2: inherent method vs `impl Trait for Self` & `<Self as Trait>::method` + cross-mod `Foo::load`.
+        let d2 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d2.path().join("src")).unwrap();
+        fs::write(
+            d2.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            d2.path().join("src/lib.rs"),
+            concat!(
+                "pub trait Loader {\n",
+                "    fn load(&self) -> i32;\n",
+                "}\n",
+                "pub struct Foo;\n",
+                "impl Foo {\n",
+                "    pub fn load(&self) -> i32 { 1 }\n",
+                "}\n",
+                "impl Loader for Foo {\n",
+                "    fn load(&self) -> i32 { 2 }\n",
+                "}\n",
+                "pub fn run(f: &Foo) -> i32 {\n",
+                "    f.load() + <Foo as Loader>::load(f)\n",
+                "}\n",
+                "pub mod a {\n",
+                "    pub struct Boxed;\n",
+                "    impl Boxed { pub fn ping(&self) -> i32 { 1 } }\n",
+                "}\n",
+                "pub mod b {\n",
+                "    pub struct Boxed;\n",
+                "    impl Boxed { pub fn ping(&self) -> i32 { 2 } }\n",
+                "}\n",
+                "pub fn call_mods(fa: &a::Boxed, fb: &b::Boxed) -> i32 {\n",
+                "    fa.ping() + fb.ping() + a::Boxed::ping(fa) + b::Boxed::ping(fb)\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let ws2 = test_workspace(d2.path());
+        let idx2 = Index::open(&ws2).unwrap();
+        // Targeting `impl Loader for Foo::load` fails closed.
+        let trait_impl_err = plan_symbol_rename(
+            &ws2,
+            &idx2,
+            "demo::Foo::load@src/lib.rs:9",
+            "fetch",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            trait_impl_err.contains("cannot rename trait implementation"),
+            "{trait_impl_err}"
+        );
+        // Targeting inherent `impl Foo::load` updates ONLY inherent impl & `f.load()`.
+        let inh_plan = plan_symbol_rename(
+            &ws2,
+            &idx2,
+            "demo::Foo::load@src/lib.rs:6",
+            "fetch",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws2, &inh_plan).unwrap();
+        let lib2 = fs::read_to_string(d2.path().join("src/lib.rs")).unwrap();
+        assert!(
+            lib2.contains("impl Foo {\n    pub fn fetch(&self) -> i32 { 1 }\n}"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("trait Loader {\n    fn load(&self) -> i32;\n}"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("impl Loader for Foo {\n    fn load(&self) -> i32 { 2 }\n}"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("f.fetch() + <Foo as Loader>::load(f)"),
+            "{lib2}"
+        );
+
+        // Targeting trait `Loader::load` updates trait, trait impl, and UFCS without touching inherent `fetch`.
+        let idx2 = Index::open(&ws2).unwrap();
+        let tr_plan =
+            plan_symbol_rename(&ws2, &idx2, "demo::Loader::load", "pull", None, true).unwrap();
+        apply_symbol_rename(&ws2, &tr_plan).unwrap();
+        let lib2 = fs::read_to_string(d2.path().join("src/lib.rs")).unwrap();
+        assert!(
+            lib2.contains("trait Loader {\n    fn pull(&self) -> i32;\n}"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("impl Loader for Foo {\n    fn pull(&self) -> i32 { 2 }\n}"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("f.fetch() + <Foo as Loader>::pull(f)"),
+            "{lib2}"
+        );
+
+        // Cross-module same-file `a::Boxed::ping` never touches `b::Boxed::ping`.
+        let idx2 = Index::open(&ws2).unwrap();
+        let mod_plan =
+            plan_symbol_rename(&ws2, &idx2, "demo::a::Boxed::ping", "poke", None, true).unwrap();
+        apply_symbol_rename(&ws2, &mod_plan).unwrap();
+        let lib2 = fs::read_to_string(d2.path().join("src/lib.rs")).unwrap();
+        assert!(
+            lib2.contains("impl Boxed { pub fn poke(&self) -> i32 { 1 } }"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("impl Boxed { pub fn ping(&self) -> i32 { 2 } }"),
+            "{lib2}"
+        );
+        assert!(
+            lib2.contains("fa.poke() + fb.ping() + a::Boxed::poke(fa) + b::Boxed::ping(fb)"),
+            "{lib2}"
+        );
+
+        // P0-3a: separate-file `use super::f` via parent's private `use a::f`.
+        let d3 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d3.path().join("src/outer")).unwrap();
+        fs::write(
+            d3.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(d3.path().join("src/lib.rs"), "pub mod outer;\n").unwrap();
+        fs::write(
+            d3.path().join("src/outer/mod.rs"),
+            "pub mod a { pub fn f() -> i32 { 1 } }\nuse a::f;\npub mod sub;\n",
+        )
+        .unwrap();
+        fs::write(
+            d3.path().join("src/outer/sub.rs"),
+            "use super::f;\npub fn call() -> i32 { f() + super::f() }\n",
+        )
+        .unwrap();
+        let ws3 = test_workspace(d3.path());
+        let idx3 = Index::open(&ws3).unwrap();
+        let sup_plan =
+            plan_symbol_rename(&ws3, &idx3, "demo::outer::a::f", "renamed_f", None, true).unwrap();
+        apply_symbol_rename(&ws3, &sup_plan).unwrap();
+        let outer_mod = fs::read_to_string(d3.path().join("src/outer/mod.rs")).unwrap();
+        let outer_sub = fs::read_to_string(d3.path().join("src/outer/sub.rs")).unwrap();
+        assert!(
+            outer_mod.contains("pub fn renamed_f() -> i32 { 1 }"),
+            "{outer_mod}"
+        );
+        assert!(outer_mod.contains("use a::renamed_f;"), "{outer_mod}");
+        assert!(outer_sub.contains("use super::renamed_f;"), "{outer_sub}");
+        assert!(
+            outer_sub.contains("renamed_f() + super::renamed_f()"),
+            "{outer_sub}"
+        );
+
+        // P0-3b: Cargo-less repo (`src/alpha.rs` + `src/lib.rs`, no `Cargo.toml`).
+        let d4 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d4.path().join("src")).unwrap();
+        fs::write(
+            d4.path().join("src/alpha.rs"),
+            "pub fn load() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            d4.path().join("src/lib.rs"),
+            "pub mod alpha;\npub use alpha::load;\npub fn run() -> i32 { load() + alpha::load() }\n",
+        )
+        .unwrap();
+        let ws4 = test_workspace(d4.path());
+        let idx4 = Index::open(&ws4).unwrap();
+        let cl_plan =
+            plan_symbol_rename(&ws4, &idx4, "load@src/alpha.rs:1", "fetch", None, true).unwrap();
+        apply_symbol_rename(&ws4, &cl_plan).unwrap();
+        assert!(
+            fs::read_to_string(d4.path().join("src/alpha.rs"))
+                .unwrap()
+                .contains("pub fn fetch() -> i32 { 1 }")
+        );
+        let cl_lib = fs::read_to_string(d4.path().join("src/lib.rs")).unwrap();
+        assert!(cl_lib.contains("pub use alpha::fetch;"), "{cl_lib}");
+        assert!(cl_lib.contains("fetch() + alpha::fetch()"), "{cl_lib}");
+    }
+
+    #[test]
+    fn rename_polyglot_q14_namespace_shadows_go_bare_shadows_and_external_or_sibling_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("bar")).unwrap();
+        fs::create_dir_all(dir.path().join("src/utils")).unwrap();
+
+        // P0-4 Python: shadowed namespace param/local vs unshadowed call.
+        fs::write(dir.path().join("alpha.py"), "def load():\n    return 1\n").unwrap();
+        fs::write(
+            dir.path().join("py_shadow.py"),
+            concat!(
+                "import alpha\n",
+                "def g(alpha):\n",
+                "    return alpha.load()\n",
+                "def k():\n",
+                "    alpha = object()\n",
+                "    return alpha.load()\n",
+                "def h():\n",
+                "    return alpha.load()\n",
+            ),
+        )
+        .unwrap();
+
+        // P0-4 Go: shadowed package namespace param/receiver + same-pkg shadowed param/short-var/var/range.
+        fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/demo\n\ngo 1.22\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("bar/bar.go"),
+            concat!(
+                "package foo\n\n",
+                "func Load() int { return 1 }\n",
+                "func P(Load int) int { return Load + 1 }\n",
+                "func Q() int { Load := 42; return Load }\n",
+                "func V() int { var Load = 7; return Load }\n",
+                "func Rg(xs []int) int { s := 0; for _, Load := range xs { s += Load }; return s }\n",
+                "func R() int { return Load() }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("main.go"),
+            concat!(
+                "package main\n\n",
+                "import \"example.com/demo/bar\"\n\n",
+                "type Box struct{}\n",
+                "func (Box) Load() int { return 9 }\n",
+                "func S(foo Box) int { return foo.Load() }\n",
+                "func (foo Box) M() int { return foo.Load() }\n",
+                "func T() int { return foo.Load() }\n",
+            ),
+        )
+        .unwrap();
+
+        // P0-4 TS namespace shadow + P0-5 TS external `"yaml"` vs `@/` & tsconfig `paths`.
+        fs::write(
+            dir.path().join("tsconfig.json"),
+            "{\n  // JSONC comment\n  \"compilerOptions\": { \"paths\": { \"@u/*\": [\"src/utils/*\"] } },\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/utils/yaml.ts"),
+            "export function load(): number { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/ns_shadow.ts"),
+            concat!(
+                "import * as ns from \"./utils/yaml\";\n",
+                "type Loader = { load(): number };\n",
+                "export function f(ns: Loader): number { return ns.load(); }\n",
+                "export function g(): number { return ns.load(); }\n",
+            ),
+        )
+        .unwrap();
+        let ext_ts_orig = concat!(
+            "import { load } from \"yaml\";\n",
+            "import * as yaml from \"yaml\";\n",
+            "export function run(): number { return load() + yaml.load(); }\n",
+        );
+        fs::write(dir.path().join("src/external_user.ts"), ext_ts_orig).unwrap();
+        fs::write(
+            dir.path().join("src/alias_user.ts"),
+            concat!(
+                "import { load } from \"@/utils/yaml\";\n",
+                "import { load as l2 } from \"@u/yaml\";\n",
+                "export function a(): number { return load() + l2(); }\n",
+            ),
+        )
+        .unwrap();
+
+        // P0-5 Python: sibling packages `services/billing/alpha.py` vs `services/auth/alpha.py`
+        // (isolated tempdir with no root `alpha.py` so suffix fallback is exercised directly).
+        let svc_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(svc_dir.path().join("services/billing")).unwrap();
+        fs::create_dir_all(svc_dir.path().join("services/auth")).unwrap();
+        fs::create_dir_all(svc_dir.path().join("services/other")).unwrap();
+        fs::write(
+            svc_dir.path().join("services/billing/alpha.py"),
+            "def load():\n    return 1\n",
+        )
+        .unwrap();
+        fs::write(
+            svc_dir.path().join("services/billing/app.py"),
+            "import alpha\ndef run():\n    return alpha.load()\n",
+        )
+        .unwrap();
+        let auth_alpha_orig = "def load():\n    return 2\n";
+        let auth_app_orig = "import alpha\ndef run():\n    return alpha.load()\n";
+        let other_app_orig = "import alpha\ndef run():\n    return alpha.load()\n";
+        fs::write(
+            svc_dir.path().join("services/auth/alpha.py"),
+            auth_alpha_orig,
+        )
+        .unwrap();
+        fs::write(svc_dir.path().join("services/auth/app.py"), auth_app_orig).unwrap();
+        fs::write(svc_dir.path().join("services/other/app.py"), other_app_orig).unwrap();
+
+        let ws = test_workspace(dir.path());
+
+        // 1. Python namespace shadow.
+        let idx = Index::open(&ws).unwrap();
+        let py_plan =
+            plan_symbol_rename(&ws, &idx, "load@alpha.py:1", "fetch", None, true).unwrap();
+        apply_symbol_rename(&ws, &py_plan).unwrap();
+        let py_after = fs::read_to_string(dir.path().join("py_shadow.py")).unwrap();
+        assert!(
+            py_after.contains("def g(alpha):\n    return alpha.load()"),
+            "{py_after}"
+        );
+        assert!(
+            py_after.contains("alpha = object()\n    return alpha.load()"),
+            "{py_after}"
+        );
+        assert!(
+            py_after.contains("def h():\n    return alpha.fetch()"),
+            "{py_after}"
+        );
+
+        // 2. Go namespace + bare shadows.
+        let idx = Index::open(&ws).unwrap();
+        let go_plan =
+            plan_symbol_rename(&ws, &idx, "bar/bar.go::Load", "Fetch", None, true).unwrap();
+        apply_symbol_rename(&ws, &go_plan).unwrap();
+        let bar_after = fs::read_to_string(dir.path().join("bar/bar.go")).unwrap();
+        assert!(
+            bar_after.contains("func Fetch() int { return 1 }"),
+            "{bar_after}"
+        );
+        assert!(
+            bar_after.contains("func P(Load int) int { return Load + 1 }"),
+            "{bar_after}"
+        );
+        assert!(
+            bar_after.contains("func Q() int { Load := 42; return Load }"),
+            "{bar_after}"
+        );
+        assert!(
+            bar_after.contains("func V() int { var Load = 7; return Load }"),
+            "{bar_after}"
+        );
+        assert!(
+            bar_after.contains("for _, Load := range xs { s += Load }"),
+            "{bar_after}"
+        );
+        assert!(
+            bar_after.contains("func R() int { return Fetch() }"),
+            "{bar_after}"
+        );
+        let main_after = fs::read_to_string(dir.path().join("main.go")).unwrap();
+        assert!(
+            main_after.contains("func S(foo Box) int { return foo.Load() }"),
+            "{main_after}"
+        );
+        assert!(
+            main_after.contains("func (foo Box) M() int { return foo.Load() }"),
+            "{main_after}"
+        );
+        assert!(
+            main_after.contains("func T() int { return foo.Fetch() }"),
+            "{main_after}"
+        );
+
+        // 3. TS namespace shadow + external `"yaml"` isolation + `@/` & tsconfig `@u/*` controls.
+        let idx = Index::open(&ws).unwrap();
+        let ts_plan =
+            plan_symbol_rename(&ws, &idx, "src/utils/yaml.ts::load", "fetch", None, true).unwrap();
+        apply_symbol_rename(&ws, &ts_plan).unwrap();
+        let ns_after = fs::read_to_string(dir.path().join("src/ns_shadow.ts")).unwrap();
+        assert!(
+            ns_after.contains("export function f(ns: Loader): number { return ns.load(); }"),
+            "{ns_after}"
+        );
+        assert!(
+            ns_after.contains("export function g(): number { return ns.fetch(); }"),
+            "{ns_after}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/external_user.ts")).unwrap(),
+            ext_ts_orig
+        );
+        let alias_after = fs::read_to_string(dir.path().join("src/alias_user.ts")).unwrap();
+        assert!(
+            alias_after.contains("import { fetch } from \"@/utils/yaml\";"),
+            "{alias_after}"
+        );
+        assert!(
+            alias_after.contains("import { fetch as l2 } from \"@u/yaml\";"),
+            "{alias_after}"
+        );
+        assert!(
+            alias_after.contains("return fetch() + l2();"),
+            "{alias_after}"
+        );
+
+        // 4. Python sibling packages isolation (`services/billing/alpha.py` vs `services/auth/alpha.py`).
+        let svc_ws = test_workspace(svc_dir.path());
+        let svc_idx = Index::open(&svc_ws).unwrap();
+        let svc_plan = plan_symbol_rename(
+            &svc_ws,
+            &svc_idx,
+            "services/billing/alpha.py::load",
+            "fetch",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&svc_ws, &svc_plan).unwrap();
+        assert!(
+            fs::read_to_string(svc_dir.path().join("services/billing/alpha.py"))
+                .unwrap()
+                .contains("def fetch():")
+        );
+        assert!(
+            fs::read_to_string(svc_dir.path().join("services/billing/app.py"))
+                .unwrap()
+                .contains("return alpha.fetch()")
+        );
+        assert_eq!(
+            fs::read_to_string(svc_dir.path().join("services/auth/alpha.py")).unwrap(),
+            auth_alpha_orig
+        );
+        assert_eq!(
+            fs::read_to_string(svc_dir.path().join("services/auth/app.py")).unwrap(),
+            auth_app_orig
+        );
+        assert_eq!(
+            fs::read_to_string(svc_dir.path().join("services/other/app.py")).unwrap(),
+            other_app_orig
         );
     }
 }

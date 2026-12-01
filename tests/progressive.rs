@@ -2231,3 +2231,193 @@ fn rename_cli_rust_cross_module_and_python_go_qualified_callers() {
     );
     assert_eq!(read(poly_root, "beta/b.go"), go_beta_orig);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_guard_blocks_parent_collapse_and_external_symlinks_into_workspace() {
+    let base = tempdir().unwrap();
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside/deep");
+    fs::create_dir_all(ws.join(".justless/runs/r1")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("a.txt"), "workspace ok\n").unwrap();
+    fs::write(ws.join(".justless/runs/r1/stdout"), "RAW_ARCHIVE_SECRET\n").unwrap();
+    fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET\n").unwrap();
+
+    std::os::unix::fs::symlink(ws.join(".justless/runs/r1"), ws.join("link_dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("link_out")).unwrap();
+    std::os::unix::fs::symlink(ws.join("link_dir"), base.path().join("ext_to_link_dir")).unwrap();
+    std::os::unix::fs::symlink(&ws, base.path().join("ext_to_ws")).unwrap();
+
+    // All P0-6 bypass paths MUST fail closed on both `read` and `edit`.
+    assert!(fails(&ws, &["read", "../ext_to_link_dir/stdout"], b""));
+    assert!(fails(
+        &ws,
+        &["edit", "../ext_to_link_dir/stdout", "L1-1"],
+        b"pwned\n"
+    ));
+    assert!(fails(
+        &ws,
+        &["read", "link_dir/../.justless/runs/r1/stdout"],
+        b""
+    ));
+    assert!(fails(&ws, &["read", "./link_out/../a.txt"], b""));
+    assert!(fails(&ws, &["read", "../ext_to_ws/link_dir/stdout"], b""));
+    assert_eq!(
+        read(&ws, ".justless/runs/r1/stdout"),
+        "RAW_ARCHIVE_SECRET\n"
+    );
+
+    // Benign controls: normal workspace file and external alias to `ws_root` itself still work.
+    contains(
+        &String::from_utf8(out(&ws, &["read", "a.txt"])).unwrap(),
+        "workspace ok",
+    );
+    contains(
+        &String::from_utf8(out(&ws, &["read", "./a.txt"])).unwrap(),
+        "workspace ok",
+    );
+    contains(
+        &String::from_utf8(out(&ws, &["read", "../ext_to_ws/a.txt"])).unwrap(),
+        "workspace ok",
+    );
+}
+
+#[test]
+fn rename_cli_q14_rust_polyglot_precision_regressions() {
+    // 1. P0-1 + P0-2 + P0-3a via CLI.
+    let rs_dir = tempdir().unwrap();
+    let rs_root = rs_dir.path();
+    fs::create_dir_all(rs_root.join("src/outer")).unwrap();
+    fs::write(
+        rs_root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(rs_root.join("src/a.rs"), "pub fn new() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        rs_root.join("src/outer/mod.rs"),
+        "pub mod a { pub fn f() -> i32 { 1 } }\nuse a::f;\npub mod sub;\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_root.join("src/outer/sub.rs"),
+        "use super::f;\npub fn call() -> i32 { f() }\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_root.join("src/lib.rs"),
+        concat!(
+            "pub mod a;\n",
+            "pub mod outer;\n",
+            "pub trait Loader { fn load(&self) -> i32; }\n",
+            "pub struct Foo;\n",
+            "impl Foo { pub fn load(&self) -> i32 { 1 } }\n",
+            "impl Loader for Foo { fn load(&self) -> i32 { 2 } }\n",
+            "pub fn run(f: &Foo) -> Vec<i32> {\n",
+            "    let mut v = Vec::new();\n",
+            "    v.push(a::new() + f.load() + <Foo as Loader>::load(f));\n",
+            "    v\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let _ = json(rs_root, &["rename", "demo::a::new", "create", "--json"]);
+    let _ = json(
+        rs_root,
+        &["rename", "demo::Foo::load@src/lib.rs:5", "fetch", "--json"],
+    );
+    let _ = json(
+        rs_root,
+        &["rename", "demo::outer::a::f", "renamed_f", "--json"],
+    );
+    let lib_after = read(rs_root, "src/lib.rs");
+    contains(&lib_after, "let mut v = Vec::new();");
+    contains(
+        &lib_after,
+        "v.push(a::create() + f.fetch() + <Foo as Loader>::load(f));",
+    );
+    contains(
+        &lib_after,
+        "impl Loader for Foo { fn load(&self) -> i32 { 2 } }",
+    );
+    contains(&read(rs_root, "src/outer/sub.rs"), "use super::renamed_f;");
+    contains(&read(rs_root, "src/outer/sub.rs"), "renamed_f()");
+
+    // 2. P0-3b: Cargo-less Rust repo.
+    let cl_dir = tempdir().unwrap();
+    let cl_root = cl_dir.path();
+    fs::create_dir_all(cl_root.join("src")).unwrap();
+    fs::write(cl_root.join("src/alpha.rs"), "pub fn load() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        cl_root.join("src/lib.rs"),
+        "pub mod alpha;\npub use alpha::load;\npub fn run() -> i32 { load() }\n",
+    )
+    .unwrap();
+    let _ = json(
+        cl_root,
+        &["rename", "load@src/alpha.rs:1", "fetch", "--json"],
+    );
+    contains(&read(cl_root, "src/lib.rs"), "pub use alpha::fetch;");
+    contains(&read(cl_root, "src/lib.rs"), "fetch()");
+
+    // 3. P0-4 + P0-5: TS external `"yaml"` + namespace shadow & Python sibling packages.
+    let poly_dir = tempdir().unwrap();
+    let poly_root = poly_dir.path();
+    fs::create_dir_all(poly_root.join("src/utils")).unwrap();
+    fs::create_dir_all(poly_root.join("services/billing")).unwrap();
+    fs::create_dir_all(poly_root.join("services/auth")).unwrap();
+    fs::write(
+        poly_root.join("src/utils/yaml.ts"),
+        "export function load(): number { return 1; }\n",
+    )
+    .unwrap();
+    let ext_ts = "import { load } from \"yaml\";\nimport * as yaml from \"yaml\";\nexport const x = load() + yaml.load();\n";
+    fs::write(poly_root.join("src/external_user.ts"), ext_ts).unwrap();
+    fs::write(
+        poly_root.join("src/ns.ts"),
+        "import * as ns from \"./utils/yaml\";\nexport function f(ns: any) { return ns.load(); }\nexport function g() { return ns.load(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        poly_root.join("services/billing/alpha.py"),
+        "def load():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        poly_root.join("services/billing/app.py"),
+        "import alpha\ndef g(alpha):\n    return alpha.load()\ndef h():\n    return alpha.load()\n",
+    )
+    .unwrap();
+    let auth_app = "import alpha\ndef run():\n    return alpha.load()\n";
+    fs::write(
+        poly_root.join("services/auth/alpha.py"),
+        "def load():\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(poly_root.join("services/auth/app.py"), auth_app).unwrap();
+
+    let _ = json(
+        poly_root,
+        &["rename", "src/utils/yaml.ts::load", "fetch", "--json"],
+    );
+    assert_eq!(read(poly_root, "src/external_user.ts"), ext_ts);
+    let ns_ts = read(poly_root, "src/ns.ts");
+    contains(&ns_ts, "export function f(ns: any) { return ns.load(); }");
+    contains(&ns_ts, "export function g() { return ns.fetch(); }");
+
+    let _ = json(
+        poly_root,
+        &[
+            "rename",
+            "services/billing/alpha.py::load",
+            "fetch",
+            "--json",
+        ],
+    );
+    assert_eq!(read(poly_root, "services/auth/app.py"), auth_app);
+    let bill_app = read(poly_root, "services/billing/app.py");
+    contains(&bill_app, "def g(alpha):\n    return alpha.load()");
+    contains(&bill_app, "def h():\n    return alpha.fetch()");
+}
