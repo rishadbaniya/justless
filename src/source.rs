@@ -1937,6 +1937,28 @@ impl Page {
 
 /// FILE as a workspace-relative name. A bare path comes from the current
 /// directory like a shell path and falls back to the workspace root. With
+/// Rejects any symlink component below `ws_root` in `lexical`, before
+/// `canonicalize()` can hide a symlinked directory inside the workspace
+/// (such as `./link_dir/stdout` -> `.justless/runs/<id>/stdout`).
+fn reject_workspace_symlinks(ws_root: &Path, lexical: &Path, raw: &str) -> Result<()> {
+    let mut cur = PathBuf::new();
+    let mut inside = false;
+    for part in lexical.components() {
+        cur.push(part);
+        if inside {
+            if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                if cur.canonicalize().is_ok_and(|c| !c.starts_with(ws_root)) {
+                    bail!("{raw} is outside the workspace");
+                }
+                bail!("expected a workspace file or directory: {raw}");
+            }
+        } else if cur == ws_root || cur.canonicalize().is_ok_and(|canon| canon == ws_root) {
+            inside = true;
+        }
+    }
+    Ok(())
+}
+
 /// `--root`, as hooks pass it, a bare path is root-relative first. Paths that
 /// start with `./` or `../`, and absolute paths, always resolve from the
 /// current directory.
@@ -1948,16 +1970,8 @@ fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<String
     if bare && ws.cwd == ws.root {
         return Ok(file.to_owned());
     }
-    let mut local = PathBuf::new();
-    for part in ws.cwd.join(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                local.pop();
-            }
-            part => local.push(part),
-        }
-    }
+    let mut local = lexical_path(&ws.cwd.join(path));
+    reject_workspace_symlinks(&ws.root, &local, file)?;
     // Resolve the directory, such as macOS's /tmp, but not a linked file.
     if let (Some(parent), Some(name)) = (local.parent(), local.file_name())
         && let Ok(parent) = parent.canonicalize()
@@ -2271,6 +2285,7 @@ fn workspace_dir_at(
 ) -> Result<Option<(String, PathBuf)>> {
     ensure!(!raw.is_empty(), "expected a workspace file or directory");
     let mut local = lexical_path(&base.join(raw));
+    reject_workspace_symlinks(&ws.root, &local, raw)?;
     if let (Some(parent), Some(name)) = (local.parent(), local.file_name())
         && let Ok(parent) = parent.canonicalize()
     {
@@ -2285,18 +2300,6 @@ fn workspace_dir_at(
     let rel_buf = rel.to_path_buf();
     if fs::symlink_metadata(&local).is_err() {
         return Ok(None);
-    }
-    // Reject any symlink component below `ws.root`, preserving the same boundary
-    // contract as `Workspace::source_path`.
-    let mut cur = ws.root.clone();
-    for part in rel_buf.components() {
-        cur.push(part);
-        if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            if cur.canonicalize().is_ok_and(|c| !c.starts_with(&ws.root)) {
-                bail!("{raw} is outside the workspace");
-            }
-            bail!("expected a workspace file or directory: {raw}");
-        }
     }
     let canonical = local
         .canonicalize()

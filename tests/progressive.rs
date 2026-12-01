@@ -204,6 +204,18 @@ fn text_fallback_handles_empty_files_and_verified_ranges() {
             &["edit", "alias", "L1", "--revision", rev],
             b"wrong"
         ));
+        // A `./` path through a symlinked directory inside the workspace (such as
+        // one pointing into `.justless/runs/<id>`) must also be rejected before
+        // `parent.canonicalize()` can hide the symlink component.
+        fs::create_dir_all(root.join(".justless/runs/r1")).unwrap();
+        fs::write(
+            root.join(".justless/runs/r1/stdout"),
+            "RAW_ARCHIVE_SECRET\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join(".justless/runs/r1"), root.join("link_dir")).unwrap();
+        assert!(fails(root, &["read", "./link_dir/stdout"], b""));
+        assert!(fails(root, &["read", "link_dir/stdout"], b""));
     }
 }
 
