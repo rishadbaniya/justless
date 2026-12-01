@@ -867,13 +867,12 @@ const SPECIAL: &[&str] = &[
 ];
 
 /// Whether a variable decides which Justless the shell starts or how it runs:
-/// `PATH`, and `path`, which zsh ties to it, `LD_*` and `DYLD_*`, which load code
-/// into it, and `JUSTLESS_*`, which configure it. An empty name stands for an
-/// assignment the shell would not take literally.
+/// `PATH` and `CDPATH` (and zsh's `path`/`cdpath`), `LD_*` and `DYLD_*`, which
+/// load code into it, and `JUSTLESS_*`, which configure it. An empty name stands
+/// for an assignment the shell would not take literally.
 pub(crate) fn steers(name: &str) -> bool {
     name.is_empty()
-        || name == "PATH"
-        || name == "path"
+        || matches!(name, "PATH" | "path" | "CDPATH" | "cdpath")
         || name.starts_with("LD_")
         || name.starts_with("DYLD_")
         || name.starts_with("JUSTLESS_")
@@ -1328,6 +1327,8 @@ mod tests {
         // Quoted steering variable names are still caught after unquote fast-path checks.
         assert!(steers_justless(r#"export "PATH"=/tmp"#));
         assert!(steers_justless("export 'LD_PRELOAD'=./x.so"));
+        assert!(steers_justless("CDPATH=/outside"));
+        assert!(steers_justless("cdpath=/outside"));
         assert!(!steers_justless("cargo clippy --all-targets"));
     }
 }

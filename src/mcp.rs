@@ -1343,9 +1343,10 @@ fn normalize_relative(text: &str, allow_dot: bool) -> Option<String> {
             _ => return None,
         }
     }
-    // `.justless/` holds raw, unredacted run archives and internal state, which
-    // only `log`, `search` and the other history tools may show (redacted).
-    if parts.first().is_some_and(|first| *first == ".justless") {
+    // Any `.justless/` segment (at the workspace root or in a nested project)
+    // holds raw, unredacted run archives and internal state, which only `log`,
+    // `search` and the other history tools may show (redacted).
+    if parts.contains(&".justless") {
         return None;
     }
     if parts.is_empty() {
@@ -2460,6 +2461,10 @@ mod justless_state_tests {
     fn file_tools_cannot_reach_raw_run_archives() {
         assert_eq!(normalize_relative(".justless/runs/r1/stdout", false), None);
         assert_eq!(normalize_relative("./.justless/index.bin", false), None);
+        assert_eq!(
+            normalize_relative("sub/.justless/runs/r1/stdout", false),
+            None
+        );
         assert_eq!(normalize_relative(".justless", true), None);
         assert_eq!(
             normalize_relative("src/.justless-notes.md", false).as_deref(),

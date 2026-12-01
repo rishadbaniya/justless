@@ -156,6 +156,35 @@ pub(crate) fn command_disables_justless(command: &str) -> bool {
                     Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
                     _ => &rest[1..],
                 },
+                "sudo" | "doas" => {
+                    let mut i = 1;
+                    while let Some(arg) = rest.get(i) {
+                        if arg == "--" {
+                            i += 1;
+                            break;
+                        } else if matches!(
+                            arg.as_str(),
+                            "-u" | "-g"
+                                | "-h"
+                                | "-p"
+                                | "-C"
+                                | "-D"
+                                | "--user"
+                                | "--group"
+                                | "--host"
+                                | "--prompt"
+                                | "--chdir"
+                                | "--close-from"
+                        ) {
+                            i += 2;
+                        } else if arg.starts_with('-') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    rest.get(i..).unwrap_or(&[])
+                }
                 "timeout" => {
                     let mut i = 1;
                     while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
@@ -460,6 +489,9 @@ fn is_regular_dir(path: &Path) -> bool {
 }
 
 pub(crate) fn transcripts(dir: &Path, since: SystemTime, depth: usize, out: &mut Vec<PathBuf>) {
+    if !is_regular_dir(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -841,10 +873,10 @@ pub(crate) fn routed(command: &str, label: &str, content: &Value) -> bool {
     invokes_justless || shell_read && first.is_some_and(|text| OUTLINE.is_match(text))
 }
 
-/// Collapses any label that looks like a pasted token or oversized identifier
-/// to `"other"` so `discover` never emits secrets even when an agent invokes a
-/// malformed command starting with a credential token.
-pub(crate) fn sanitize_discover_label(label: String) -> String {
+/// Whether `word` looks like a pasted credential token: matches a known secret
+/// prefix (ASCII case-insensitively) or is a long mixed-case/alphanumeric or
+/// hex blob that no real command or subcommand name resembles.
+fn looks_like_secret_label_word(word: &str) -> bool {
     const SECRET_PREFIXES: &[&str] = &[
         "ghp_",
         "gho_",
@@ -855,33 +887,88 @@ pub(crate) fn sanitize_discover_label(label: String) -> String {
         "sk-",
         "sk_live_",
         "sk_test_",
+        "sk_prod_",
         "pk_live_",
-        "AKIA",
-        "ASIA",
+        "pk_test_",
+        "rk_live_",
+        "rk_test_",
+        "akia",
+        "asia",
+        "abia",
+        "acca",
+        "aida",
+        "aipa",
+        "anpa",
+        "anva",
+        "aroa",
         "xoxb-",
         "xoxp-",
-        "AIza",
+        "xoxa-",
+        "xoxe-",
+        "xoxs-",
+        "xoxr-",
+        "xapp-",
+        "aiza",
         "glpat-",
+        "glrt-",
+        "gldt-",
         "npm_",
         "pypi-",
         "whsec_",
         "hf_",
-        "eyJ",
-        "rk_live_",
-        "rk_test_",
+        "eyj",
         "dop_v1_",
-        "xoxa-",
-        "xoxe-",
-        "xoxs-",
+        "sq0atp-",
+        "sq0csp-",
+        "shpat_",
+        "shpca_",
+        "shppa_",
+        "shpss_",
+        "sntrys_",
     ];
+    let bytes = word.as_bytes();
+    if SECRET_PREFIXES.iter().any(|prefix| {
+        bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    }) {
+        return true;
+    }
+    // High-entropy token without a known prefix (e.g. raw API keys / hex digests).
+    if bytes.len() >= 20 && !word.contains('/') {
+        let mut upper = false;
+        let mut lower = false;
+        let mut digit = false;
+        let mut all_hex = true;
+        let mut hex_alpha = false;
+        let mut seen = [false; 128];
+        let mut unique = 0usize;
+        for &b in bytes {
+            upper |= b.is_ascii_uppercase();
+            lower |= b.is_ascii_lowercase();
+            digit |= b.is_ascii_digit();
+            all_hex &= b.is_ascii_hexdigit();
+            hex_alpha |= matches!(b, b'a'..=b'f' | b'A'..=b'F');
+            if (b as usize) < 128 && !seen[b as usize] {
+                seen[b as usize] = true;
+                unique += 1;
+            }
+        }
+        if (upper && lower && digit && unique >= 10)
+            || (bytes.len() >= 24 && all_hex && digit && hex_alpha && unique >= 8)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collapses any label that looks like a pasted token or oversized identifier
+/// to `"other"` so `discover` never emits secrets even when an agent invokes a
+/// malformed command starting with a credential token.
+pub(crate) fn sanitize_discover_label(label: String) -> String {
     if label.is_empty()
         || label.len() > 48
         || label.chars().any(char::is_control)
-        || label.split(' ').any(|word| {
-            SECRET_PREFIXES
-                .iter()
-                .any(|prefix| word.starts_with(prefix))
-        })
+        || label.split(' ').any(looks_like_secret_label_word)
     {
         return "other".into();
     }
@@ -4356,10 +4443,27 @@ mod label_secret_tests {
     fn token_shaped_labels_collapse_to_other() {
         let webhook = ["whsec", "_1234567890abcdef1234567890abcdef"].concat();
         let jwt = ["eyJ", "hbGciOiJIUzI1NiJ9"].concat();
-        for token in [webhook, jwt] {
-            assert_eq!(sanitize_discover_label(token), "other");
+        let upper_gh = ["GHP", "_a1B2c3D4e5F6g7H8i9J0"].concat();
+        let lower_aws = ["akia", "1234567890abcdef"].concat();
+        let aws_abia = ["ABIA", "1234567890ABCDEF"].concat();
+        let stripe_prod = ["sk_prod", "_1234567890abcdef"].concat();
+        let slack_app = ["xapp", "-1-A0123456789-abcdef"].concat();
+        let random_blob = ["Zx8Qk2Lp9Vr4Tn7W", "m3Yb6Hc1Jk5Nm9Pq"].concat();
+        for token in [
+            webhook,
+            jwt,
+            upper_gh,
+            lower_aws,
+            aws_abia,
+            stripe_prod,
+            slack_app,
+            random_blob,
+        ] {
+            assert_eq!(sanitize_discover_label(token.clone()), "other", "{token}");
         }
-        assert_eq!(sanitize_discover_label("cargo test".into()), "cargo test");
+        for safe in ["cargo test", "golangci-lint", "python3 -m unittest"] {
+            assert_eq!(sanitize_discover_label(safe.into()), safe);
+        }
     }
 
     #[test]
@@ -4370,9 +4474,33 @@ mod label_secret_tests {
         assert!(disables("(JUSTLESS_DISABLE=1 git status)"));
         assert!(disables("{ JUSTLESS_DISABLE=1 git diff; }"));
         assert!(disables("# note\nJUSTLESS_DISABLE=1 cargo test"));
+        assert!(disables("sudo JUSTLESS_DISABLE=1 cargo test"));
+        assert!(disables("sudo -u root JUSTLESS_DISABLE=1 cargo test"));
         // A `#` inside a word or quotes is not a comment.
         assert!(disables("echo a#b && JUSTLESS_DISABLE=1 git status"));
         assert!(disables("echo '#' && JUSTLESS_DISABLE=1 git status"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcripts_never_follows_a_symlinked_root_dir() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("session.jsonl"), "{}\n").unwrap();
+        let link = temp.path().join("linked_sessions");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut direct = Vec::new();
+        super::transcripts(&real, std::time::UNIX_EPOCH, 2, &mut direct);
+        assert_eq!(direct.len(), 1);
+
+        let mut via_link = Vec::new();
+        super::transcripts(&link, std::time::UNIX_EPOCH, 2, &mut via_link);
+        assert!(
+            via_link.is_empty(),
+            "symlink root must be ignored: {via_link:?}"
+        );
     }
 
     #[cfg(unix)]
