@@ -21,6 +21,7 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::summary::Summary;
+use crate::view_util::{short_slice, strip_ansi_cow};
 
 /// The largest patch this module reads.
 pub const LIMIT: u64 = 8 * 1024 * 1024;
@@ -185,21 +186,25 @@ pub(crate) fn is_generated_path(path: &str) -> bool {
         return false;
     };
     name == ".terraform.lock.hcl"
-        || name.ends_with(".snap")
-        || name.ends_with(".snap.new")
-        || name.ends_with(".min.js")
-        || name.ends_with(".min.css")
-        || name.ends_with(".pb.go")
-        || name.ends_with(".pb.rs")
-        || name.ends_with(".pb.ts")
-        || name.ends_with(".pb.js")
-        || name.ends_with("_pb2.py")
-        || name.ends_with(".g.dart")
-        || name.ends_with(".freezed.dart")
-        || name.ends_with(".Designer.cs")
-        || name.ends_with(".g.cs")
-        || name.ends_with(".g.i.cs")
         || name.contains(".generated.")
+        || [
+            ".snap",
+            ".snap.new",
+            ".min.js",
+            ".min.css",
+            ".pb.go",
+            ".pb.rs",
+            ".pb.ts",
+            ".pb.js",
+            "_pb2.py",
+            ".g.dart",
+            ".freezed.dart",
+            ".Designer.cs",
+            ".g.cs",
+            ".g.i.cs",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
 }
 
 /// Whether `path` names an SVG file, which only folds when its diff changes
@@ -283,11 +288,7 @@ struct ActiveSection<'a> {
 /// remote hunks) and fold large generated/snapshot file sections. Line numbers
 /// start at 1, as in `justless log`.
 pub fn sections(patch: &str, cwd: &Path) -> Vec<Section> {
-    let clean: Cow<'_, str> = if patch.contains('\x1b') {
-        crate::capture::ANSI.replace_all(patch, "")
-    } else {
-        Cow::Borrowed(patch)
-    };
+    let clean = strip_ansi_cow(patch);
     let patch = clean.as_ref();
     if !patch.contains("diff --") {
         return Vec::new();
@@ -457,6 +458,30 @@ pub fn sections(patch: &str, cwd: &Path) -> Vec<Section> {
     found
 }
 
+fn section_from_changes(path: &str, first: usize, last: usize, changes: Changes) -> Section {
+    let (head, body) = changes.render(path, first, last);
+    Section {
+        path: path.to_owned(),
+        first,
+        last,
+        head,
+        flags: changes.flags,
+        body,
+        generated: false,
+    }
+}
+
+fn collect_prefixed(hunk_lines: &[&str], prefix: char) -> String {
+    let mut out = String::new();
+    for &line in hunk_lines {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            out.push_str(rest);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn describe(
     path: &str,
     format: LockFormat,
@@ -469,16 +494,7 @@ fn describe(
     let old = revision(old, None, cwd)?;
     let new = revision(new, Some(path), cwd)?;
     let changes = compare_format(format, &old, &new)?;
-    let (head, body) = changes.render(path, first, last);
-    Some(Section {
-        path: path.to_owned(),
-        first,
-        last,
-        head,
-        flags: changes.flags,
-        body,
-        generated: false,
-    })
+    Some(section_from_changes(path, first, last, changes))
 }
 
 fn describe_from_hunks(
@@ -491,36 +507,13 @@ fn describe_from_hunks(
     hunk_lines: &[&str],
 ) -> Option<Section> {
     let changes = if new_file {
-        let mut new_text = String::new();
-        for &line in hunk_lines {
-            if let Some(rest) = line.strip_prefix('+') {
-                new_text.push_str(rest);
-                new_text.push('\n');
-            }
-        }
-        compare_format(format, "", &new_text)?
+        compare_format(format, "", &collect_prefixed(hunk_lines, '+'))?
     } else if deleted_file {
-        let mut old_text = String::new();
-        for &line in hunk_lines {
-            if let Some(rest) = line.strip_prefix('-') {
-                old_text.push_str(rest);
-                old_text.push('\n');
-            }
-        }
-        compare_format(format, &old_text, "")?
+        compare_format(format, &collect_prefixed(hunk_lines, '-'), "")?
     } else {
         compare_hunks(format, hunk_lines)?
     };
-    let (head, body) = changes.render(path, first, last);
-    Some(Section {
-        path: path.to_owned(),
-        first,
-        last,
-        head,
-        flags: changes.flags,
-        body,
-        generated: false,
-    })
+    Some(section_from_changes(path, first, last, changes))
 }
 
 /// A blob's text, empty for an absent side. A working-tree side has no blob yet, so
@@ -589,12 +582,86 @@ struct Changes {
 /// sources, such as the registry and a repository.
 type Key = (String, String, Option<String>);
 
+fn merge_deps(existing: &mut Vec<String>, deps: impl IntoIterator<Item = String>) {
+    let mut merged: BTreeSet<String> = existing.drain(..).collect();
+    merged.extend(deps);
+    *existing = merged.into_iter().collect();
+}
+
+fn join_nonempty<S: AsRef<str>>(items: impl IntoIterator<Item = S>, sep: &str) -> Option<String> {
+    let mut out = String::new();
+    for item in items {
+        if !out.is_empty() {
+            out.push_str(sep);
+        }
+        out.push_str(item.as_ref());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn format_kv_iter<'a>(
+    iter: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
+) -> Option<String> {
+    join_nonempty(
+        iter.map(|(k, v)| match v {
+            serde_json::Value::String(s) => format!("{k}={s}"),
+            other => format!("{k}={other}"),
+        }),
+        ", ",
+    )
+}
+
+fn val_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    val.get(key)?.as_str()
+}
+
+fn obj_str<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)?.as_str()
+}
+
+fn obj_nonempty<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    obj_str(obj, key).filter(|s| !s.is_empty())
+}
+
+fn json_dep_keys(val: &serde_json::Value, fields: &[&str]) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    for field in fields {
+        if let Some(map) = val.get(*field).and_then(serde_json::Value::as_object) {
+            deps.extend(map.keys().cloned());
+        }
+    }
+    deps
+}
+
+fn indent_line(raw: &str, skip_comments: bool) -> Option<(usize, &str, &str)> {
+    let line = raw.strip_suffix('\r').unwrap_or(raw);
+    let trimmed = line.trim();
+    if trimmed.is_empty() || (skip_comments && trimmed.starts_with('#')) {
+        return None;
+    }
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    Some((indent, line, trimmed))
+}
+
+fn find_unquoted(s: &str, pred: impl Fn(char) -> bool) -> Option<usize> {
+    let mut quote = None;
+    for (idx, ch) in s.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if pred(ch) => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The packages of a `Cargo.lock` by key, or `None` when one repeats, which Cargo
 /// does not write.
 fn packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let lock: Lock = toml_edit::de::from_str(text).ok()?;
     let mut packages = BTreeMap::new();
     for package in lock.package {
@@ -612,68 +679,27 @@ fn packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked third-party packages of an npm `package-lock.json` (v2/v3 `"packages"`).
 fn npm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
     let entries = root.get("packages")?.as_object()?;
-    let mut packages: BTreeMap<Key, Package> = BTreeMap::new();
+    let mut packages = BTreeMap::new();
     for (pkg_path, value) in entries {
         if pkg_path.is_empty()
             || value.get("link").and_then(serde_json::Value::as_bool) == Some(true)
         {
             continue;
         }
-        let Some((_, tail)) = pkg_path
+        let Some(tail) = pkg_path
             .strip_prefix("node_modules/")
-            .map(|rest| ("", rest))
-            .or_else(|| pkg_path.rsplit_once("/node_modules/"))
+            .or_else(|| pkg_path.rsplit_once("/node_modules/").map(|(_, t)| t))
         else {
             continue;
         };
-        let name = value
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(tail)
-            .to_owned();
-        let version = value.get("version")?.as_str()?.to_owned();
-        let source = value
-            .get("resolved")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let checksum = value
-            .get("integrity")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let mut deps = BTreeSet::new();
-        for field in ["dependencies", "optionalDependencies"] {
-            if let Some(map) = value.get(field).and_then(serde_json::Value::as_object) {
-                deps.extend(map.keys().cloned());
-            }
-        }
-        let key = (name.clone(), version.clone(), source.clone());
-        match packages.get_mut(&key) {
-            Some(existing) => {
-                if existing.checksum != checksum {
-                    return None;
-                }
-                let mut merged: BTreeSet<String> = existing.dependencies.drain(..).collect();
-                merged.extend(deps);
-                existing.dependencies = merged.into_iter().collect();
-            }
-            None => {
-                packages.insert(
-                    key,
-                    Package {
-                        name,
-                        version,
-                        source,
-                        checksum,
-                        dependencies: deps.into_iter().collect(),
-                    },
-                );
-            }
-        }
+        let name = val_str(value, "name").unwrap_or(tail).to_owned();
+        let version = val_str(value, "version")?.to_owned();
+        let source = val_str(value, "resolved").map(str::to_owned);
+        let checksum = val_str(value, "integrity").map(str::to_owned);
+        let deps = json_dep_keys(value, &["dependencies", "optionalDependencies"]);
+        insert_merged(&mut packages, name, version, source, checksum, deps)?;
     }
     Some(packages)
 }
@@ -710,70 +736,43 @@ struct UvArtifact {
     hash: Option<String>,
 }
 
-fn format_uv_source(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Object(map) if !map.is_empty() => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| match v {
-                    serde_json::Value::String(s) => format!("{k}={s}"),
-                    other => format!("{k}={other}"),
-                })
-                .collect();
-            Some(parts.join(", "))
-        }
-        _ => None,
-    }
-}
-
 /// The locked packages of a Python `uv.lock`.
 fn uv_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let lock: UvLock = toml_edit::de::from_str(text).ok()?;
     let mut packages: BTreeMap<Key, Package> = BTreeMap::new();
     for pkg in lock.package {
         let Some(version) = pkg.version.filter(|v| !v.is_empty()) else {
             continue;
         };
-        let source = pkg.source.as_ref().and_then(format_uv_source);
-        let mut hashes: BTreeSet<String> = BTreeSet::new();
-        if let Some(hash) = pkg.sdist.and_then(|a| a.hash) {
-            hashes.insert(hash);
-        }
-        for wheel in pkg.wheels {
-            if let Some(hash) = wheel.hash {
-                hashes.insert(hash);
-            }
-        }
+        let source = pkg.source.as_ref().and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Object(map) => format_kv_iter(map.iter()),
+            _ => None,
+        });
+        let mut hashes: BTreeSet<String> = pkg
+            .sdist
+            .into_iter()
+            .chain(pkg.wheels)
+            .filter_map(|a| a.hash)
+            .collect();
         let deps: BTreeSet<String> = pkg.dependencies.into_iter().map(|d| d.name).collect();
         let key = (pkg.name.clone(), version.clone(), source.clone());
         match packages.get_mut(&key) {
             Some(existing) => {
-                let mut merged_hashes: BTreeSet<String> = existing
-                    .checksum
-                    .take()
-                    .map(|c| c.split(", ").map(str::to_owned).collect())
-                    .unwrap_or_default();
-                merged_hashes.extend(hashes);
-                existing.checksum = (!merged_hashes.is_empty())
-                    .then(|| merged_hashes.into_iter().collect::<Vec<_>>().join(", "));
-                let mut merged_deps: BTreeSet<String> = existing.dependencies.drain(..).collect();
-                merged_deps.extend(deps);
-                existing.dependencies = merged_deps.into_iter().collect();
+                if let Some(prev) = existing.checksum.take() {
+                    hashes.extend(prev.split(", ").map(str::to_owned));
+                }
+                existing.checksum = join_nonempty(hashes, ", ");
+                merge_deps(&mut existing.dependencies, deps);
             }
             None => {
-                let checksum =
-                    (!hashes.is_empty()).then(|| hashes.into_iter().collect::<Vec<_>>().join(", "));
                 packages.insert(
                     key,
                     Package {
                         name: pkg.name,
                         version,
                         source,
-                        checksum,
+                        checksum: join_nonempty(hashes, ", "),
                         dependencies: deps.into_iter().collect(),
                     },
                 );
@@ -785,15 +784,8 @@ fn uv_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked module checksums of a Go `go.sum`.
 fn gosum_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let mut grouped: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut fields = line.split_whitespace();
         let (Some(module), Some(raw_version), Some(hash), None) =
             (fields.next(), fields.next(), fields.next(), fields.next())
@@ -814,14 +806,13 @@ fn gosum_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     }
     let mut packages = BTreeMap::new();
     for ((name, version), hashes) in grouped {
-        let checksum = Some(hashes.into_iter().collect::<Vec<_>>().join(", "));
         packages.insert(
             (name.clone(), version.clone(), None),
             Package {
                 name,
                 version,
                 source: None,
-                checksum,
+                checksum: join_nonempty(hashes, ", "),
                 dependencies: Vec::new(),
             },
         );
@@ -846,9 +837,7 @@ fn insert_merged(
             if existing.checksum != checksum {
                 return None;
             }
-            let mut merged: BTreeSet<String> = existing.dependencies.drain(..).collect();
-            merged.extend(deps);
-            existing.dependencies = merged.into_iter().collect();
+            merge_deps(&mut existing.dependencies, deps);
         }
         None => {
             packages.insert(
@@ -882,63 +871,28 @@ fn split_npm_descriptor(spec: &str) -> Option<(&str, &str)> {
     let spec = unquote_lock_scalar(spec);
     let start = spec.chars().next()?.len_utf8();
     let at = spec[start..].find('@')? + start;
-    let name = &spec[..at];
-    let rest = &spec[at + 1..];
+    let (name, rest) = (&spec[..at], &spec[at + 1..]);
     (!name.is_empty() && !rest.is_empty()).then_some((name, rest))
 }
 
 fn first_unquoted_item(header: &str) -> &str {
-    let mut quote = None;
-    for (idx, ch) in header.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == ',' => return &header[..idx],
-            _ => {}
-        }
-    }
-    header
+    find_unquoted(header, |c| c == ',').map_or(header, |i| &header[..i])
 }
 
 fn yaml_key(line: &str) -> Option<&str> {
-    let mut quote = None;
-    for (idx, ch) in line.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == ':' => return Some(unquote_lock_scalar(&line[..idx])),
-            _ => {}
-        }
-    }
-    None
+    find_unquoted(line, |c| c == ':').map(|i| unquote_lock_scalar(&line[..i]))
 }
 
 fn yarn_dep_name(line: &str) -> Option<&str> {
-    if let Some(key) = yaml_key(line)
-        && !key.is_empty()
-    {
-        return Some(key);
-    }
-    let mut quote = None;
-    for (idx, ch) in line.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch.is_ascii_whitespace() => {
-                let name = unquote_lock_scalar(&line[..idx]);
-                return (!name.is_empty()).then_some(name);
-            }
-            _ => {}
-        }
-    }
-    None
+    yaml_key(line).filter(|k| !k.is_empty()).or_else(|| {
+        find_unquoted(line, |c| c.is_ascii_whitespace())
+            .map(|i| unquote_lock_scalar(&line[..i]))
+            .filter(|n| !n.is_empty())
+    })
 }
 
 /// The locked packages of a Yarn lockfile (Classic v1 or Berry v2+ YAML).
 fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     #[derive(Default)]
     struct Entry {
         header_name: String,
@@ -972,29 +926,25 @@ fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let mut packages = BTreeMap::new();
     let mut current: Option<Entry> = None;
     for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some((indent, line, trimmed)) = indent_line(raw, true) else {
             continue;
-        }
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        };
         if indent == 0 {
             if let Some(entry) = current.take() {
                 flush(entry, &mut packages)?;
             }
             let header = line.trim_end().strip_suffix(':')?;
-            if unquote_lock_scalar(header) == "__metadata" {
-                current = Some(Entry {
+            current = Some(if unquote_lock_scalar(header) == "__metadata" {
+                Entry {
                     skip: true,
                     ..Entry::default()
-                });
-                continue;
-            }
-            let first = first_unquoted_item(header);
-            let (name, _) = split_npm_descriptor(first)?;
-            current = Some(Entry {
-                header_name: name.to_owned(),
-                ..Entry::default()
+                }
+            } else {
+                let (name, _) = split_npm_descriptor(first_unquoted_item(header))?;
+                Entry {
+                    header_name: name.to_owned(),
+                    ..Entry::default()
+                }
             });
             continue;
         }
@@ -1008,25 +958,20 @@ fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 entry.sub = Some("deps");
             } else if trimmed.ends_with(':') {
                 entry.sub = Some("other");
-            } else if let Some((k, v)) = trimmed.split_once(':')
-                && !k.contains(' ')
+            } else if let Some((k, v, colon)) = trimmed
+                .split_once(':')
+                .filter(|(k, _)| !k.contains(' '))
+                .map(|(k, v)| (k, v, true))
+                .or_else(|| trimmed.split_once(' ').map(|(k, v)| (k, v, false)))
             {
                 let v = unquote_lock_scalar(v);
                 if !v.is_empty() {
                     match k {
                         "version" => entry.version = Some(v.to_owned()),
-                        "resolution" | "resolved" => entry.source = Some(v.to_owned()),
-                        "checksum" | "integrity" => entry.checksum = Some(v.to_owned()),
-                        _ => {}
-                    }
-                }
-            } else if let Some((k, v)) = trimmed.split_once(' ') {
-                let v = unquote_lock_scalar(v);
-                if !v.is_empty() {
-                    match k {
-                        "version" => entry.version = Some(v.to_owned()),
                         "resolved" => entry.source = Some(v.to_owned()),
+                        "resolution" if colon => entry.source = Some(v.to_owned()),
                         "integrity" => entry.checksum = Some(v.to_owned()),
+                        "checksum" if colon => entry.checksum = Some(v.to_owned()),
                         _ => {}
                     }
                 }
@@ -1114,15 +1059,13 @@ fn parse_inline_yaml_map(map: &str) -> Option<Vec<(String, String)>> {
 
 /// The locked packages of a pnpm `pnpm-lock.yaml` (v6 and v9).
 fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
         Other,
         Packages,
         Snapshots,
     }
+    #[derive(Default)]
     struct PkgEntry {
         name: String,
         version: String,
@@ -1132,6 +1075,20 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         checksum: Option<String>,
         deps: BTreeSet<String>,
         sub: Option<&'static str>,
+    }
+    impl PkgEntry {
+        fn set_resolution(&mut self, key: &str, val: &str) {
+            if val.is_empty() {
+                return;
+            }
+            match key {
+                "integrity" => self.checksum = Some(val.to_owned()),
+                "tarball" | "directory" => self.source = Some(val.to_owned()),
+                "repo" => self.repo = Some(val.to_owned()),
+                "commit" => self.commit = Some(val.to_owned()),
+                _ => {}
+            }
+        }
     }
     let flush_pkg = |entry: PkgEntry, packages: &mut BTreeMap<Key, Package>| -> Option<()> {
         let source = entry.source.or_else(|| match (entry.repo, entry.commit) {
@@ -1156,31 +1113,30 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let mut current_snap: Option<(String, String, Option<&'static str>)> = None;
 
     for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some((indent, _, trimmed)) = indent_line(raw, true) else {
             continue;
-        }
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        };
         if indent == 0 {
             if let Some(pkg) = current_pkg.take() {
                 flush_pkg(pkg, &mut packages)?;
             }
             current_snap = None;
-            if trimmed.starts_with("lockfileVersion:") {
-                saw_header = true;
-                section = Section::Other;
-            } else if trimmed == "packages:" {
-                saw_header = true;
-                section = Section::Packages;
-            } else if trimmed == "packages: {}" {
-                saw_header = true;
-                section = Section::Other;
-            } else if trimmed == "snapshots:" {
-                section = Section::Snapshots;
-            } else {
-                section = Section::Other;
-            }
+            section = match trimmed {
+                "packages:" => {
+                    saw_header = true;
+                    Section::Packages
+                }
+                "packages: {}" => {
+                    saw_header = true;
+                    Section::Other
+                }
+                "snapshots:" => Section::Snapshots,
+                _ if trimmed.starts_with("lockfileVersion:") => {
+                    saw_header = true;
+                    Section::Other
+                }
+                _ => Section::Other,
+            };
             continue;
         }
         match section {
@@ -1193,31 +1149,16 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                     current_pkg = Some(PkgEntry {
                         name,
                         version,
-                        source: None,
-                        repo: None,
-                        commit: None,
-                        checksum: None,
-                        deps: BTreeSet::new(),
-                        sub: None,
+                        ..PkgEntry::default()
                     });
                 } else if indent == 4
                     && let Some(pkg) = current_pkg.as_mut()
                 {
                     pkg.sub = None;
-                    if let Some(rest) = trimmed.strip_prefix("resolution:") {
-                        let rest = rest.trim();
+                    if let Some(rest) = trimmed.strip_prefix("resolution:").map(str::trim) {
                         if rest.starts_with('{') {
                             for (k, v) in parse_inline_yaml_map(rest)? {
-                                if v.is_empty() {
-                                    continue;
-                                }
-                                match k.as_str() {
-                                    "integrity" => pkg.checksum = Some(v),
-                                    "tarball" | "directory" => pkg.source = Some(v),
-                                    "repo" => pkg.repo = Some(v),
-                                    "commit" => pkg.commit = Some(v),
-                                    _ => {}
-                                }
+                                pkg.set_resolution(&k, &v);
                             }
                         } else if rest.is_empty() {
                             pkg.sub = Some("resolution");
@@ -1233,22 +1174,11 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                     match pkg.sub {
                         Some("resolution") => {
                             if let Some((k, v)) = trimmed.split_once(':') {
-                                let v = unquote_lock_scalar(v);
-                                if !v.is_empty() {
-                                    match unquote_lock_scalar(k) {
-                                        "integrity" => pkg.checksum = Some(v.to_owned()),
-                                        "tarball" | "directory" => pkg.source = Some(v.to_owned()),
-                                        "repo" => pkg.repo = Some(v.to_owned()),
-                                        "commit" => pkg.commit = Some(v.to_owned()),
-                                        _ => {}
-                                    }
-                                }
+                                pkg.set_resolution(unquote_lock_scalar(k), unquote_lock_scalar(v));
                             }
                         }
                         Some("deps") => {
-                            if let Some(dep) = yaml_key(trimmed)
-                                && !dep.is_empty()
-                            {
+                            if let Some(dep) = yaml_key(trimmed).filter(|d| !d.is_empty()) {
                                 pkg.deps.insert(dep.to_owned());
                             }
                         }
@@ -1266,8 +1196,7 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                         .then_some("deps");
                 } else if indent >= 6
                     && let Some((name, version, Some("deps"))) = current_snap.as_ref()
-                    && let Some(dep) = yaml_key(trimmed)
-                    && !dep.is_empty()
+                    && let Some(dep) = yaml_key(trimmed).filter(|d| !d.is_empty())
                 {
                     snapshot_deps
                         .entry((name.clone(), version.clone()))
@@ -1287,9 +1216,7 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     for ((name, version), deps) in snapshot_deps {
         for pkg in packages.values_mut() {
             if pkg.name == name && pkg.version == version {
-                let mut merged: BTreeSet<String> = pkg.dependencies.drain(..).collect();
-                merged.extend(deps.iter().cloned());
-                pkg.dependencies = merged.into_iter().collect();
+                merge_deps(&mut pkg.dependencies, deps.iter().cloned());
             }
         }
     }
@@ -1349,45 +1276,33 @@ fn strip_jsonc_trailing_commas(text: &str) -> Cow<'_, str> {
 
 /// The locked third-party packages of a Bun `bun.lock` (text JSONC format).
 fn bun_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let clean = strip_jsonc_trailing_commas(text);
     let root: serde_json::Value = serde_json::from_str(&clean).ok()?;
     root.get("lockfileVersion")?;
     let entries = root.get("packages")?.as_object()?;
     let mut packages = BTreeMap::new();
+    let arr_str = |arr: &[serde_json::Value], idx: usize| {
+        arr.get(idx)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     for value in entries.values() {
         let arr = value.as_array()?;
-        let ident = arr.first()?.as_str()?;
-        let (name, version) = split_npm_descriptor(ident)?;
+        let (name, version) = split_npm_descriptor(arr.first()?.as_str()?)?;
         if version.starts_with("workspace:") {
             continue;
         }
-        let source = arr
-            .get(1)
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut deps = BTreeSet::new();
-        if let Some(meta) = arr.get(2).and_then(serde_json::Value::as_object) {
-            for field in ["dependencies", "optionalDependencies"] {
-                if let Some(map) = meta.get(field).and_then(serde_json::Value::as_object) {
-                    deps.extend(map.keys().cloned());
-                }
-            }
-        }
-        let checksum = arr
-            .get(3)
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let deps = arr
+            .get(2)
+            .map(|m| json_dep_keys(m, &["dependencies", "optionalDependencies"]))
+            .unwrap_or_default();
         insert_merged(
             &mut packages,
             name.to_owned(),
             version.to_owned(),
-            source,
-            checksum,
+            arr_str(arr, 1),
+            arr_str(arr, 3),
             deps,
         )?;
     }
@@ -1426,25 +1341,8 @@ struct PoetryFile {
     hash: Option<String>,
 }
 
-fn format_sorted_map(map: &BTreeMap<String, serde_json::Value>) -> Option<String> {
-    if map.is_empty() {
-        return None;
-    }
-    let parts: Vec<String> = map
-        .iter()
-        .map(|(k, v)| match v {
-            serde_json::Value::String(s) => format!("{k}={s}"),
-            other => format!("{k}={other}"),
-        })
-        .collect();
-    Some(parts.join(", "))
-}
-
 /// The locked packages of a Python `poetry.lock` (v1 and v2).
 fn poetry_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let lock: PoetryLock = toml_edit::de::from_str(text).ok()?;
     if lock.metadata.is_none() && lock.package.is_empty() {
         return None;
@@ -1452,7 +1350,7 @@ fn poetry_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let meta_files = lock.metadata.as_ref().map(|m| &m.files);
     let mut packages = BTreeMap::new();
     for pkg in lock.package {
-        let source = pkg.source.as_ref().and_then(format_sorted_map);
+        let source = pkg.source.as_ref().and_then(|m| format_kv_iter(m.iter()));
         let mut hashes: BTreeSet<String> = pkg
             .files
             .into_iter()
@@ -1467,10 +1365,15 @@ fn poetry_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                     .filter_map(|f| f.hash.as_ref().filter(|h| !h.is_empty()).cloned()),
             );
         }
-        let checksum =
-            (!hashes.is_empty()).then(|| hashes.into_iter().collect::<Vec<_>>().join(", "));
         let deps: BTreeSet<String> = pkg.dependencies.into_keys().collect();
-        insert_merged(&mut packages, pkg.name, pkg.version, source, checksum, deps)?;
+        insert_merged(
+            &mut packages,
+            pkg.name,
+            pkg.version,
+            source,
+            join_nonempty(hashes, ", "),
+            deps,
+        )?;
     }
     Some(packages)
 }
@@ -1478,17 +1381,22 @@ fn poetry_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 fn parse_gem_spec(trimmed: &str) -> Option<(String, String)> {
     let (name, rest) = trimmed.split_once(" (")?;
     let version = rest.strip_suffix(')')?;
-    if name.is_empty() || name.contains(' ') || version.is_empty() {
+    (!name.is_empty() && !name.contains(' ') && !version.is_empty())
+        .then(|| (name.to_owned(), version.to_owned()))
+}
+
+fn parse_gem_checksum_line(trimmed: &str) -> Option<(String, String, &str)> {
+    let (spec_part, rest) = trimmed.split_once(") ")?;
+    let hash = rest.trim();
+    if hash.is_empty() {
         return None;
     }
-    Some((name.to_owned(), version.to_owned()))
+    let (name, version) = parse_gem_spec(&format!("{spec_part})"))?;
+    Some((name, version, hash))
 }
 
 /// The locked gems of a Ruby Bundler `Gemfile.lock`.
 fn gemfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
         None,
@@ -1517,104 +1425,72 @@ fn gemfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     };
 
     for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let Some((indent, _, trimmed)) = indent_line(raw, false) else {
             flush_gem(current_gem.take(), &mut packages)?;
             in_specs = false;
             continue;
-        }
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        };
         if indent == 0 {
             flush_gem(current_gem.take(), &mut packages)?;
             in_specs = false;
             remotes.clear();
             revision = None;
             section = match trimmed {
-                "GEM" => {
-                    saw_header = true;
-                    Section::Gem
-                }
-                "GIT" => {
-                    saw_header = true;
-                    Section::Git
-                }
-                "PATH" => {
-                    saw_header = true;
-                    Section::Path
-                }
-                "CHECKSUMS" => {
-                    saw_header = true;
-                    Section::Checksums
-                }
-                "PLATFORMS" | "DEPENDENCIES" | "RUBY VERSION" | "BUNDLED WITH" => {
-                    saw_header = true;
-                    Section::Other
-                }
+                "GEM" => Section::Gem,
+                "GIT" => Section::Git,
+                "PATH" => Section::Path,
+                "CHECKSUMS" => Section::Checksums,
+                "PLATFORMS" | "DEPENDENCIES" | "RUBY VERSION" | "BUNDLED WITH" => Section::Other,
                 _ => return None,
             };
+            saw_header = true;
             continue;
         }
         match section {
             Section::Gem | Section::Git | Section::Path => {
                 if indent == 2 {
                     flush_gem(current_gem.take(), &mut packages)?;
-                    if let Some(remote) = trimmed.strip_prefix("remote:") {
-                        let remote = remote.trim();
-                        if !remote.is_empty() {
-                            remotes.push(remote.to_owned());
-                        }
-                    } else if let Some(rev) = trimmed.strip_prefix("revision:") {
-                        let rev = rev.trim();
-                        if !rev.is_empty() {
-                            revision = Some(rev.to_owned());
-                        }
+                    if let Some(remote) = trimmed.strip_prefix("remote:").map(str::trim)
+                        && !remote.is_empty()
+                    {
+                        remotes.push(remote.to_owned());
+                    } else if let Some(rev) = trimmed.strip_prefix("revision:").map(str::trim)
+                        && !rev.is_empty()
+                    {
+                        revision = Some(rev.to_owned());
                     } else if trimmed == "specs:" {
                         in_specs = true;
                     }
                 } else if in_specs && indent == 4 {
                     flush_gem(current_gem.take(), &mut packages)?;
                     let (name, version) = parse_gem_spec(trimmed)?;
+                    let remote = remotes.join(", ");
                     let source = match section {
-                        Section::Git => {
-                            let remote = remotes.join(", ");
-                            match (remote.is_empty(), &revision) {
-                                (false, Some(rev)) => Some(format!("git:{remote}@{rev}")),
-                                (false, None) => Some(format!("git:{remote}")),
-                                (true, Some(rev)) => Some(format!("git:{rev}")),
-                                (true, None) => None,
-                            }
-                        }
-                        Section::Path => {
-                            (!remotes.is_empty()).then(|| format!("path:{}", remotes.join(", ")))
-                        }
-                        Section::Gem => (!remotes.is_empty()).then(|| remotes.join(", ")),
+                        Section::Git => match (remote.is_empty(), &revision) {
+                            (false, Some(rev)) => Some(format!("git:{remote}@{rev}")),
+                            (false, None) => Some(format!("git:{remote}")),
+                            (true, Some(rev)) => Some(format!("git:{rev}")),
+                            (true, None) => None,
+                        },
+                        Section::Path => (!remote.is_empty()).then(|| format!("path:{remote}")),
+                        Section::Gem => (!remote.is_empty()).then_some(remote),
                         _ => None,
                     };
                     current_gem = Some((name, version, source, BTreeSet::new()));
                 } else if in_specs
                     && indent >= 6
                     && let Some((_, _, _, deps)) = current_gem.as_mut()
+                    && let Some(dep) = trimmed.split_whitespace().next()
                 {
-                    let dep = trimmed.split_whitespace().next().unwrap_or("");
-                    if !dep.is_empty() {
-                        deps.insert(dep.to_owned());
-                    }
+                    deps.insert(dep.to_owned());
                 }
             }
             Section::Checksums if indent == 2 => {
-                // Format: `gem_name (1.2.3) sha256=abcdef...`
-                if let Some((spec_part, rest)) = trimmed.split_once(") ") {
-                    let with_paren = format!("{spec_part})");
-                    if let Some((name, version)) = parse_gem_spec(&with_paren) {
-                        let hash = rest.trim();
-                        if !hash.is_empty() {
-                            checksums
-                                .entry((name, version))
-                                .or_default()
-                                .insert(hash.to_owned());
-                        }
-                    }
+                if let Some((name, version, hash)) = parse_gem_checksum_line(trimmed) {
+                    checksums
+                        .entry((name, version))
+                        .or_default()
+                        .insert(hash.to_owned());
                 }
             }
             _ => {}
@@ -1625,10 +1501,10 @@ fn gemfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         return None;
     }
     for ((name, version), hashes) in checksums {
-        let joined = hashes.into_iter().collect::<Vec<_>>().join(", ");
+        let joined = join_nonempty(hashes, ", ");
         for pkg in packages.values_mut() {
             if pkg.name == name && pkg.version == version {
-                pkg.checksum = Some(joined.clone());
+                pkg.checksum.clone_from(&joined);
             }
         }
     }
@@ -1637,9 +1513,6 @@ fn gemfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked packages of a PHP Composer `composer.lock`.
 fn composer_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
     let main = root.get("packages")?.as_array()?;
     let mut packages = BTreeMap::new();
@@ -1648,87 +1521,64 @@ fn composer_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         root.get("packages-dev")
             .and_then(serde_json::Value::as_array),
     ];
-    for list in lists.into_iter().flatten() {
-        for entry in list {
-            let name = entry.get("name")?.as_str()?.to_owned();
-            let version = entry.get("version")?.as_str()?.to_owned();
-            let src_obj = entry.get("source").and_then(serde_json::Value::as_object);
-            let dist_obj = entry.get("dist").and_then(serde_json::Value::as_object);
-            let src_url = src_obj
-                .and_then(|o| o.get("url"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty());
-            let dist_url = dist_obj
-                .and_then(|o| o.get("url"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty());
-            let source = match (src_url, dist_url) {
-                (Some(s), Some(d)) if s != d => Some(format!("{s} | {d}")),
-                (Some(s), _) => Some(s.to_owned()),
-                (None, Some(d)) => Some(d.to_owned()),
-                (None, None) => None,
-            };
-            let mut hashes = BTreeSet::new();
-            if let Some(shasum) = dist_obj
-                .and_then(|o| o.get("shasum"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                hashes.insert(format!("shasum:{shasum}"));
+    for entry in lists.into_iter().flatten().flatten() {
+        let name = val_str(entry, "name")?.to_owned();
+        let version = val_str(entry, "version")?.to_owned();
+        let src_obj = entry.get("source").and_then(serde_json::Value::as_object);
+        let dist_obj = entry.get("dist").and_then(serde_json::Value::as_object);
+        let src_url = src_obj.and_then(|o| obj_nonempty(o, "url"));
+        let dist_url = dist_obj.and_then(|o| obj_nonempty(o, "url"));
+        let source = match (src_url, dist_url) {
+            (Some(s), Some(d)) if s != d => Some(format!("{s} | {d}")),
+            (Some(s), _) => Some(s.to_owned()),
+            (None, Some(d)) => Some(d.to_owned()),
+            (None, None) => None,
+        };
+        let mut hashes = BTreeSet::new();
+        for (obj, key, prefix) in [
+            (dist_obj, "shasum", "shasum"),
+            (dist_obj, "reference", "dist-ref"),
+            (src_obj, "reference", "src-ref"),
+        ] {
+            if let Some(val) = obj.and_then(|o| obj_nonempty(o, key)) {
+                hashes.insert(format!("{prefix}:{val}"));
             }
-            if let Some(reference) = dist_obj
-                .and_then(|o| o.get("reference"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                hashes.insert(format!("dist-ref:{reference}"));
-            }
-            if let Some(reference) = src_obj
-                .and_then(|o| o.get("reference"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                hashes.insert(format!("src-ref:{reference}"));
-            }
-            let checksum =
-                (!hashes.is_empty()).then(|| hashes.into_iter().collect::<Vec<_>>().join(", "));
-            let mut deps = BTreeSet::new();
-            if let Some(req) = entry.get("require").and_then(serde_json::Value::as_object) {
-                for dep in req.keys() {
-                    if dep.contains('/') {
-                        deps.insert(dep.clone());
-                    }
-                }
-            }
-            insert_merged(&mut packages, name, version, source, checksum, deps)?;
         }
+        let deps = entry
+            .get("require")
+            .and_then(serde_json::Value::as_object)
+            .map(|req| req.keys().filter(|d| d.contains('/')).cloned().collect())
+            .unwrap_or_default();
+        insert_merged(
+            &mut packages,
+            name,
+            version,
+            source,
+            join_nonempty(hashes, ", "),
+            deps,
+        )?;
     }
     Some(packages)
 }
 
-fn short_rev(rev: &str) -> &str {
-    let n = rev.floor_char_boundary(rev.len().min(12));
-    &rev[..n]
+fn split_nonempty_kv(trimmed: &str) -> Option<(&str, &str)> {
+    let (k, v) = trimmed.split_once(':')?;
+    let (key, val) = (unquote_lock_scalar(k), unquote_lock_scalar(v));
+    (!key.is_empty() && !val.is_empty()).then_some((key, val))
 }
 
 fn format_flake_source(locked: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let kind = locked
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    if let (Some(owner), Some(repo)) = (
-        locked.get("owner").and_then(serde_json::Value::as_str),
-        locked.get("repo").and_then(serde_json::Value::as_str),
-    ) {
-        if let Some(host) = locked.get("host").and_then(serde_json::Value::as_str) {
-            return Some(format!("{kind}:{host}/{owner}/{repo}"));
-        }
-        return Some(format!("{kind}:{owner}/{repo}"));
+    let kind = obj_str(locked, "type").unwrap_or("unknown");
+    if let (Some(owner), Some(repo)) = (obj_str(locked, "owner"), obj_str(locked, "repo")) {
+        return Some(match obj_str(locked, "host") {
+            Some(host) => format!("{kind}:{host}/{owner}/{repo}"),
+            None => format!("{kind}:{owner}/{repo}"),
+        });
     }
-    if let Some(url) = locked.get("url").and_then(serde_json::Value::as_str) {
+    if let Some(url) = obj_str(locked, "url") {
         return Some(format!("{kind}:{url}"));
     }
-    if let Some(path) = locked.get("path").and_then(serde_json::Value::as_str) {
+    if let Some(path) = obj_str(locked, "path") {
         return Some(format!("{kind}:{path}"));
     }
     Some(kind.to_owned())
@@ -1736,11 +1586,8 @@ fn format_flake_source(locked: &serde_json::Map<String, serde_json::Value>) -> O
 
 /// The locked flake inputs of a Nix `flake.lock`.
 fn flake_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
-    let root_name = root.get("root")?.as_str()?;
+    let root_name = val_str(&root, "root")?;
     root.get("version")?.as_u64()?;
     let nodes = root.get("nodes")?.as_object()?;
     let mut packages = BTreeMap::new();
@@ -1751,8 +1598,8 @@ fn flake_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         let Some(locked) = node.get("locked").and_then(serde_json::Value::as_object) else {
             continue;
         };
-        let version = if let Some(rev) = locked.get("rev").and_then(serde_json::Value::as_str) {
-            short_rev(rev).to_owned()
+        let version = if let Some(rev) = obj_str(locked, "rev") {
+            short_slice(rev, 12).to_owned()
         } else if let Some(ts) = locked
             .get("lastModified")
             .and_then(serde_json::Value::as_i64)
@@ -1762,15 +1609,8 @@ fn flake_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             "unversioned".to_owned()
         };
         let source = format_flake_source(locked);
-        let checksum = locked
-            .get("narHash")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut deps = BTreeSet::new();
-        if let Some(inputs) = node.get("inputs").and_then(serde_json::Value::as_object) {
-            deps.extend(inputs.keys().cloned());
-        }
+        let checksum = obj_nonempty(locked, "narHash").map(str::to_owned);
+        let deps = json_dep_keys(node, &["inputs"]);
         insert_merged(&mut packages, name.clone(), version, source, checksum, deps)?;
     }
     Some(packages)
@@ -1778,9 +1618,6 @@ fn flake_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked pins of a Swift Package Manager `Package.resolved` (v1, v2 and v3).
 fn swift_resolved_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
     root.get("version")?.as_u64()?;
     let pins = root
@@ -1789,36 +1626,23 @@ fn swift_resolved_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         .as_array()?;
     let mut packages = BTreeMap::new();
     for pin in pins {
-        let name = pin
-            .get("identity")
-            .or_else(|| pin.get("package"))?
-            .as_str()?
+        let name = val_str(pin, "identity")
+            .or_else(|| val_str(pin, "package"))?
             .to_owned();
-        let source = pin
-            .get("location")
-            .or_else(|| pin.get("repositoryURL"))
-            .and_then(serde_json::Value::as_str)
+        let source = val_str(pin, "location")
+            .or_else(|| val_str(pin, "repositoryURL"))
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let state = pin.get("state")?.as_object()?;
-        let revision = state
-            .get("revision")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let version = if let Some(ver) = state
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        let revision = obj_nonempty(state, "revision").map(str::to_owned);
+        let version = if let Some(ver) = obj_nonempty(state, "version") {
             ver.to_owned()
         } else {
-            let short = revision.as_deref().map(short_rev).unwrap_or("unversioned");
-            match state
-                .get("branch")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            let short = revision
+                .as_deref()
+                .map(|r| short_slice(r, 12))
+                .unwrap_or("unversioned");
+            match obj_nonempty(state, "branch") {
                 Some(branch) => format!("{branch}@{short}"),
                 None => short.to_owned(),
             }
@@ -1906,9 +1730,6 @@ fn parse_mix_deps(raw: &str) -> BTreeSet<String> {
 
 /// The locked dependencies of an Elixir `mix.lock`.
 fn mix_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let stripped: Cow<'_, str> = if text.contains('#') {
         let mut buf = String::with_capacity(text.len());
         for line in text.lines() {
@@ -1921,8 +1742,7 @@ fn mix_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     } else {
         Cow::Borrowed(text)
     };
-    let trimmed = stripped.trim();
-    let inner = trimmed.strip_prefix("%{")?.strip_suffix('}')?;
+    let inner = stripped.trim().strip_prefix("%{")?.strip_suffix('}')?;
     let mut packages = BTreeMap::new();
     for entry in split_elixir_top_level(inner) {
         let (key_raw, value_raw) = if let Some(pair) = entry.split_once("\":") {
@@ -1944,19 +1764,17 @@ fn mix_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                     .get(5)
                     .map(|raw| parse_mix_deps(raw))
                     .unwrap_or_default();
-                let repo = fields
-                    .get(6)
-                    .and_then(|raw| parse_elixir_string(raw))
-                    .filter(|s| !s.is_empty());
-                let outer_hash = fields
-                    .get(7)
-                    .and_then(|raw| parse_elixir_string(raw))
-                    .filter(|s| !s.is_empty());
-                let source = Some(match repo {
+                let opt_field = |i: usize| {
+                    fields
+                        .get(i)
+                        .and_then(|raw| parse_elixir_string(raw))
+                        .filter(|s| !s.is_empty())
+                };
+                let source = Some(match opt_field(6) {
                     Some(r) => format!("hex:{r}"),
                     None => "hex".to_owned(),
                 });
-                let checksum = match outer_hash {
+                let checksum = match opt_field(7) {
                     Some(outer) if outer != inner_hash => Some(format!("{inner_hash}, {outer}")),
                     _ => Some(inner_hash),
                 };
@@ -1966,13 +1784,12 @@ fn mix_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 // {:git, "url", "ref", [opts...]}
                 let url = parse_elixir_string(fields.get(1)?)?;
                 let reference = parse_elixir_string(fields.get(2)?)?;
-                let version = short_rev(&reference).to_owned();
-                let source = Some(format!("git:{url}"));
+                let version = short_slice(&reference, 12).to_owned();
                 insert_merged(
                     &mut packages,
                     name,
                     version,
-                    source,
+                    Some(format!("git:{url}")),
                     Some(reference),
                     BTreeSet::new(),
                 )?;
@@ -1985,9 +1802,6 @@ fn mix_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked dependencies of a Dart / Flutter `pubspec.lock`.
 fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum TopSection {
         None,
@@ -2009,6 +1823,24 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         relative: Option<String>,
         in_description: bool,
     }
+    impl PubspecEntry {
+        fn set_desc(&mut self, key: &str, val: &str) -> Option<()> {
+            let slot = match key {
+                "name" => &mut self.desc_name,
+                "url" => &mut self.url,
+                "sha256" => &mut self.sha256,
+                "resolved-ref" => &mut self.resolved_ref,
+                "ref" => &mut self.git_ref,
+                "path" => &mut self.path,
+                "relative" => &mut self.relative,
+                _ => return None,
+            };
+            if !val.is_empty() {
+                *slot = Some(val.to_owned());
+            }
+            Some(())
+        }
+    }
     let flush = |entry: PubspecEntry, packages: &mut BTreeMap<Key, Package>| -> Option<()> {
         let Some(name) = entry.name else {
             return Some(());
@@ -2019,34 +1851,28 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 if entry.path.is_some() || entry.git_ref.is_some() || entry.relative.is_some() {
                     return None;
                 }
-                let base = match (entry.url, entry.desc_name) {
+                Some(match (entry.url, entry.desc_name) {
                     (Some(url), Some(dname)) => format!("hosted:{url}/{dname}"),
                     (Some(url), None) => format!("hosted:{url}"),
                     (None, Some(dname)) => format!("hosted:{dname}"),
                     (None, None) => "hosted".to_owned(),
-                };
-                Some(base)
+                })
             }
             Some("git") => {
                 let mut s = match entry.url {
                     Some(url) => format!("git:{url}"),
                     None => "git".to_owned(),
                 };
-                if let Some(path) = entry.path {
-                    s.push('#');
-                    s.push_str(&path);
-                }
-                if let Some(git_ref) = entry.git_ref {
-                    s.push('@');
-                    s.push_str(&git_ref);
-                }
-                if let Some(dname) = entry.desc_name {
-                    s.push_str(";name=");
-                    s.push_str(&dname);
-                }
-                if let Some(rel) = entry.relative {
-                    s.push_str(";relative=");
-                    s.push_str(&rel);
+                for (prefix, val) in [
+                    ("#", entry.path),
+                    ("@", entry.git_ref),
+                    (";name=", entry.desc_name),
+                    (";relative=", entry.relative),
+                ] {
+                    if let Some(v) = val {
+                        s.push_str(prefix);
+                        s.push_str(&v);
+                    }
                 }
                 Some(s)
             }
@@ -2091,12 +1917,9 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let mut cur = PubspecEntry::default();
     let mut packages = BTreeMap::new();
     for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some((indent, _, trimmed)) = indent_line(raw, true) else {
             continue;
-        }
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        };
         if indent == 0 {
             flush(std::mem::take(&mut cur), &mut packages)?;
             match trimmed {
@@ -2115,16 +1938,8 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             continue;
         }
         match top {
-            TopSection::Sdks => {
-                if indent != 2 {
-                    return None;
-                }
-                let (k, v) = trimmed.split_once(':')?;
-                let sdk = unquote_lock_scalar(k);
-                let constraint = unquote_lock_scalar(v);
-                if sdk.is_empty() || constraint.is_empty() {
-                    return None;
-                }
+            TopSection::Sdks if indent == 2 => {
+                let (sdk, constraint) = split_nonempty_kv(trimmed)?;
                 insert_merged(
                     &mut packages,
                     format!("sdk:{sdk}"),
@@ -2137,8 +1952,7 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             TopSection::Packages => match indent {
                 2 => {
                     flush(std::mem::take(&mut cur), &mut packages)?;
-                    let raw_name = trimmed.strip_suffix(':')?;
-                    let name = unquote_lock_scalar(raw_name);
+                    let name = unquote_lock_scalar(trimmed.strip_suffix(':')?);
                     if name.is_empty() {
                         return None;
                     }
@@ -2147,73 +1961,26 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 4 => {
                     cur.name.as_ref()?;
                     let (k, v) = trimmed.split_once(':')?;
-                    let key = unquote_lock_scalar(k);
-                    let val = v.trim();
+                    let (key, val) = (unquote_lock_scalar(k), v.trim());
                     cur.in_description = false;
                     match key {
-                        "version" => {
+                        "version" | "source" | "dependency" => {
                             let s = unquote_lock_scalar(val);
                             if s.is_empty() {
                                 return None;
                             }
-                            cur.version = Some(s.to_owned());
-                        }
-                        "source" => {
-                            let s = unquote_lock_scalar(val);
-                            if s.is_empty() {
-                                return None;
-                            }
-                            cur.source_kind = Some(s.to_owned());
-                        }
-                        "dependency" => {
-                            if unquote_lock_scalar(val).is_empty() {
-                                return None;
+                            if key == "version" {
+                                cur.version = Some(s.to_owned());
+                            } else if key == "source" {
+                                cur.source_kind = Some(s.to_owned());
                             }
                         }
                         "description" => {
                             if val.is_empty() {
                                 cur.in_description = true;
                             } else if val.starts_with('{') {
-                                let pairs = parse_inline_yaml_map(val)?;
-                                for (dk, dv) in pairs {
-                                    match dk.as_str() {
-                                        "name" => {
-                                            if !dv.is_empty() {
-                                                cur.desc_name = Some(dv);
-                                            }
-                                        }
-                                        "url" => {
-                                            if !dv.is_empty() {
-                                                cur.url = Some(dv);
-                                            }
-                                        }
-                                        "sha256" => {
-                                            if !dv.is_empty() {
-                                                cur.sha256 = Some(dv);
-                                            }
-                                        }
-                                        "resolved-ref" => {
-                                            if !dv.is_empty() {
-                                                cur.resolved_ref = Some(dv);
-                                            }
-                                        }
-                                        "ref" => {
-                                            if !dv.is_empty() {
-                                                cur.git_ref = Some(dv);
-                                            }
-                                        }
-                                        "path" => {
-                                            if !dv.is_empty() {
-                                                cur.path = Some(dv);
-                                            }
-                                        }
-                                        "relative" => {
-                                            if !dv.is_empty() {
-                                                cur.relative = Some(dv);
-                                            }
-                                        }
-                                        _ => return None,
-                                    }
+                                for (dk, dv) in parse_inline_yaml_map(val)? {
+                                    cur.set_desc(&dk, &dv)?;
                                 }
                             } else {
                                 let s = unquote_lock_scalar(val);
@@ -2227,50 +1994,11 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 }
                 6 if cur.in_description => {
                     let (k, v) = trimmed.split_once(':')?;
-                    let key = unquote_lock_scalar(k);
-                    let val = unquote_lock_scalar(v);
-                    match key {
-                        "name" => {
-                            if !val.is_empty() {
-                                cur.desc_name = Some(val.to_owned());
-                            }
-                        }
-                        "url" => {
-                            if !val.is_empty() {
-                                cur.url = Some(val.to_owned());
-                            }
-                        }
-                        "sha256" => {
-                            if !val.is_empty() {
-                                cur.sha256 = Some(val.to_owned());
-                            }
-                        }
-                        "resolved-ref" => {
-                            if !val.is_empty() {
-                                cur.resolved_ref = Some(val.to_owned());
-                            }
-                        }
-                        "ref" => {
-                            if !val.is_empty() {
-                                cur.git_ref = Some(val.to_owned());
-                            }
-                        }
-                        "path" => {
-                            if !val.is_empty() {
-                                cur.path = Some(val.to_owned());
-                            }
-                        }
-                        "relative" => {
-                            if !val.is_empty() {
-                                cur.relative = Some(val.to_owned());
-                            }
-                        }
-                        _ => return None,
-                    }
+                    cur.set_desc(unquote_lock_scalar(k), unquote_lock_scalar(v))?;
                 }
                 _ => return None,
             },
-            TopSection::None => return None,
+            _ => return None,
         }
     }
     flush(cur, &mut packages)?;
@@ -2279,9 +2007,6 @@ fn pubspec_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked `group:artifact:version=configs` coordinates of a Gradle `gradle.lockfile`.
 fn gradle_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let mut packages = BTreeMap::new();
     let mut saw_entry = false;
     for raw in text.lines() {
@@ -2310,8 +2035,14 @@ fn gradle_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-        let name = format!("{group}:{artifact}");
-        insert_merged(&mut packages, name, version.to_owned(), None, None, configs)?;
+        insert_merged(
+            &mut packages,
+            format!("{group}:{artifact}"),
+            version.to_owned(),
+            None,
+            None,
+            configs,
+        )?;
         saw_entry = true;
     }
     saw_entry.then_some(packages)
@@ -2346,9 +2077,6 @@ fn parse_pod_dep_name(raw: &str) -> Option<&str> {
 
 /// The locked pods of a CocoaPods `Podfile.lock`.
 fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
         None,
@@ -2365,11 +2093,20 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         sources: BTreeMap<&'static str, String>,
         pins: BTreeMap<&'static str, String>,
     }
+    const POD_EXT_FIELDS: &[(&str, &str, char, bool)] = &[
+        (":git", "git", ':', false),
+        (":path", "path", ':', false),
+        (":http", "http", ':', false),
+        (":podspec", "podspec", ':', false),
+        (":branch", "branch", '=', false),
+        (":tag", "tag", '=', false),
+        (":commit", "commit", '=', true),
+        (":sha256", "sha256", '=', true),
+        (":sha1", "sha1", '=', true),
+    ];
     let insert_field =
         |map: &mut BTreeMap<&'static str, String>, key: &'static str, val: String| -> Option<()> {
-            if let Some(prev) = map.get(key)
-                && prev != &val
-            {
+            if map.get(key).is_some_and(|prev| prev != &val) {
                 return None;
             }
             map.insert(key, val);
@@ -2386,12 +2123,9 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let mut current_ext_pod: Option<String> = None;
 
     for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some((indent, _, trimmed)) = indent_line(raw, true) else {
             continue;
-        }
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        };
         if indent == 0 {
             current_repo = None;
             current_ext_pod = None;
@@ -2456,51 +2190,28 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 4 => {
                     let pod = current_ext_pod.as_ref()?;
                     let (k, v) = trimmed.split_once(": ")?;
-                    let key = unquote_lock_scalar(k);
-                    let val = unquote_lock_scalar(v);
+                    let (key, val) = (unquote_lock_scalar(k), unquote_lock_scalar(v));
                     if val.is_empty() {
                         return None;
                     }
+                    let &(_, field, sep, is_pin) =
+                        POD_EXT_FIELDS.iter().find(|&&(k, _, _, _)| k == key)?;
                     let entry = ext_sources.entry(pod.clone()).or_default();
-                    match key {
-                        ":git" => insert_field(&mut entry.sources, "git", format!("git:{val}"))?,
-                        ":path" => insert_field(&mut entry.sources, "path", format!("path:{val}"))?,
-                        ":http" => insert_field(&mut entry.sources, "http", format!("http:{val}"))?,
-                        ":podspec" => {
-                            insert_field(&mut entry.sources, "podspec", format!("podspec:{val}"))?
-                        }
-                        ":branch" => {
-                            insert_field(&mut entry.sources, "branch", format!("branch={val}"))?
-                        }
-                        ":tag" => insert_field(&mut entry.sources, "tag", format!("tag={val}"))?,
-                        ":commit" => {
-                            insert_field(&mut entry.pins, "commit", format!("commit={val}"))?
-                        }
-                        ":sha256" => {
-                            insert_field(&mut entry.pins, "sha256", format!("sha256={val}"))?
-                        }
-                        ":sha1" => insert_field(&mut entry.pins, "sha1", format!("sha1={val}"))?,
-                        _ => return None,
-                    }
+                    let dst = if is_pin {
+                        &mut entry.pins
+                    } else {
+                        &mut entry.sources
+                    };
+                    insert_field(dst, field, format!("{field}{sep}{val}"))?;
                 }
                 _ => return None,
             },
             Section::SpecChecksums if indent == 2 => {
-                let (k, v) = trimmed.split_once(':')?;
-                let pod = unquote_lock_scalar(k);
-                let hash = unquote_lock_scalar(v);
-                if pod.is_empty() || hash.is_empty() {
-                    return None;
-                }
+                let (pod, hash) = split_nonempty_kv(trimmed)?;
                 checksums.insert(pod.to_owned(), hash.to_owned());
             }
             Section::CocoaPodsPlugins if indent == 2 => {
-                let (k, v) = trimmed.split_once(':')?;
-                let plugin = unquote_lock_scalar(k);
-                let version = unquote_lock_scalar(v);
-                if plugin.is_empty() || version.is_empty() {
-                    return None;
-                }
+                let (plugin, version) = split_nonempty_kv(trimmed)?;
                 plugins.push((plugin.to_owned(), version.to_owned()));
             }
             Section::Other => {}
@@ -2515,9 +2226,8 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         .iter()
         .map(|(n, _, _)| n.split('/').next().unwrap_or(n).to_owned())
         .collect();
-    let mut normalized_ext: BTreeMap<String, PodExternal> = BTreeMap::new();
-    for (key, ext) in ext_sources {
-        let target = if exact_names.contains(&key) {
+    let normalize_key = |key: String| {
+        if exact_names.contains(&key) {
             key
         } else {
             let root = key.split('/').next().unwrap_or(&key);
@@ -2526,8 +2236,11 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             } else {
                 key
             }
-        };
-        let dst = normalized_ext.entry(target).or_default();
+        }
+    };
+    let mut normalized_ext: BTreeMap<String, PodExternal> = BTreeMap::new();
+    for (key, ext) in ext_sources {
+        let dst = normalized_ext.entry(normalize_key(key)).or_default();
         for (field, val) in ext.sources {
             insert_field(&mut dst.sources, field, val)?;
         }
@@ -2537,62 +2250,54 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     }
     let mut normalized_checksums: BTreeMap<String, String> = BTreeMap::new();
     for (key, hash) in checksums {
-        let target = if exact_names.contains(&key) {
-            key
-        } else {
-            let root = key.split('/').next().unwrap_or(&key);
-            if pod_roots.contains(root) {
-                root.to_owned()
-            } else {
-                key
-            }
-        };
-        if let Some(prev) = normalized_checksums.get(&target)
-            && prev != &hash
+        let target = normalize_key(key);
+        if normalized_checksums
+            .get(&target)
+            .is_some_and(|prev| prev != &hash)
         {
             return None;
         }
         normalized_checksums.insert(target, hash);
     }
+    let format_pod_meta =
+        |ext: Option<&PodExternal>, spec_hash: Option<String>, fallback_source: Option<String>| {
+            let source = ext
+                .and_then(|e| join_nonempty(e.sources.values(), " "))
+                .or(fallback_source);
+            let ext_pins = ext.and_then(|e| join_nonempty(e.pins.values(), ", "));
+            let checksum = match (spec_hash, ext_pins) {
+                (Some(h), Some(pins)) => Some(format!("{h} ({pins})")),
+                (h, pins) => h.or(pins),
+            };
+            (source, checksum)
+        };
     let mut attached_ext: BTreeSet<String> = BTreeSet::new();
     let mut attached_checksums: BTreeSet<String> = BTreeSet::new();
     let mut packages = BTreeMap::new();
     for (name, version, deps) in pods {
         let root = name.split('/').next().unwrap_or(&name);
-        let ext = if let Some(exact) = normalized_ext.get(&name) {
-            attached_ext.insert(name.clone());
-            Some(exact)
-        } else if let Some(by_root) = normalized_ext.get(root) {
-            attached_ext.insert(root.to_owned());
-            Some(by_root)
-        } else {
-            None
-        };
-        let source = if let Some(ext) = ext
-            && !ext.sources.is_empty()
-        {
-            Some(ext.sources.values().cloned().collect::<Vec<_>>().join(" "))
-        } else {
-            repos.get(root).cloned()
-        };
-        let spec_hash = if let Some(hash) = normalized_checksums.get(&name) {
-            attached_checksums.insert(name.clone());
-            Some(hash.clone())
-        } else {
-            normalized_checksums.get(root).map(|h| {
-                attached_checksums.insert(root.to_owned());
-                h.clone()
+        let ext = normalized_ext
+            .get(&name)
+            .inspect(|_| {
+                attached_ext.insert(name.clone());
             })
-        };
-        let ext_pins = ext
-            .filter(|e| !e.pins.is_empty())
-            .map(|e| e.pins.values().cloned().collect::<Vec<_>>().join(", "));
-        let checksum = match (spec_hash, ext_pins) {
-            (Some(h), Some(pins)) => Some(format!("{h} ({pins})")),
-            (Some(h), None) => Some(h),
-            (None, Some(pins)) => Some(pins),
-            (None, None) => None,
-        };
+            .or_else(|| {
+                normalized_ext.get(root).inspect(|_| {
+                    attached_ext.insert(root.to_owned());
+                })
+            });
+        let spec_hash = normalized_checksums
+            .get(&name)
+            .inspect(|_| {
+                attached_checksums.insert(name.clone());
+            })
+            .or_else(|| {
+                normalized_checksums.get(root).inspect(|_| {
+                    attached_checksums.insert(root.to_owned());
+                })
+            })
+            .cloned();
+        let (source, checksum) = format_pod_meta(ext, spec_hash, repos.get(root).cloned());
         insert_merged(&mut packages, name, version, source, checksum, deps)?;
     }
     let orphan_keys: BTreeSet<String> = normalized_ext
@@ -2606,20 +2311,11 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         .cloned()
         .collect();
     for key in orphan_keys {
-        let ext = normalized_ext.get(&key);
-        let source = ext
-            .filter(|e| !e.sources.is_empty())
-            .map(|e| e.sources.values().cloned().collect::<Vec<_>>().join(" "));
-        let spec_hash = normalized_checksums.get(&key).cloned();
-        let ext_pins = ext
-            .filter(|e| !e.pins.is_empty())
-            .map(|e| e.pins.values().cloned().collect::<Vec<_>>().join(", "));
-        let checksum = match (spec_hash, ext_pins) {
-            (Some(h), Some(pins)) => Some(format!("{h} ({pins})")),
-            (Some(h), None) => Some(h),
-            (None, Some(pins)) => Some(pins),
-            (None, None) => None,
-        };
+        let (source, checksum) = format_pod_meta(
+            normalized_ext.get(&key),
+            normalized_checksums.get(&key).cloned(),
+            None,
+        );
         insert_merged(
             &mut packages,
             format!("external:{key}"),
@@ -2642,25 +2338,39 @@ fn podfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     Some(packages)
 }
 
+fn only_keys(obj: &serde_json::Map<String, serde_json::Value>, allowed: &[&str]) -> Option<()> {
+    obj.keys()
+        .all(|k| allowed.contains(&k.as_str()))
+        .then_some(())
+}
+
+fn json_str_set<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<BTreeSet<&'a str>> {
+    let mut set = BTreeSet::new();
+    if let Some(val) = obj.get(key) {
+        for item in val.as_array()? {
+            let s = item.as_str()?;
+            if !s.is_empty() {
+                set.insert(s);
+            }
+        }
+    }
+    Some(set)
+}
+
 /// The locked packages of a .NET NuGet `packages.lock.json`.
 fn nuget_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
     root.get("version")?.as_u64()?;
     let tfms = root.get("dependencies")?.as_object()?;
     let mut packages = BTreeMap::new();
     for tfm_val in tfms.values() {
-        let tfm_map = tfm_val.as_object()?;
-        for (name, pkg_val) in tfm_map {
+        for (name, pkg_val) in tfm_val.as_object()? {
             let pkg = pkg_val.as_object()?;
-            let pkg_type = pkg.get("type")?.as_str()?;
-            let (version, source) = match pkg
-                .get("resolved")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            let pkg_type = obj_str(pkg, "type")?;
+            let (version, source) = match obj_nonempty(pkg, "resolved") {
                 Some(ver) => (
                     ver.to_owned(),
                     (pkg_type == "Project").then(|| "project".to_owned()),
@@ -2668,18 +2378,8 @@ fn nuget_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 None if pkg_type == "Project" => ("project".to_owned(), Some("project".to_owned())),
                 None => return None,
             };
-            let checksum = pkg
-                .get("contentHash")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let mut deps = BTreeSet::new();
-            if let Some(dep_map) = pkg
-                .get("dependencies")
-                .and_then(serde_json::Value::as_object)
-            {
-                deps.extend(dep_map.keys().cloned());
-            }
+            let checksum = obj_nonempty(pkg, "contentHash").map(str::to_owned);
+            let deps = json_dep_keys(pkg_val, &["dependencies"]);
             insert_merged(&mut packages, name.clone(), version, source, checksum, deps)?;
         }
     }
@@ -2688,25 +2388,11 @@ fn nuget_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 
 /// The locked packages of a Python Pipenv `Pipfile.lock`.
 fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    if text.is_empty() {
-        return Some(BTreeMap::new());
-    }
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
     let root_obj = root.as_object()?;
-    for key in root_obj.keys() {
-        if !matches!(key.as_str(), "_meta" | "default" | "develop") {
-            return None;
-        }
-    }
+    only_keys(root_obj, &["_meta", "default", "develop"])?;
     let meta = root_obj.get("_meta")?.as_object()?;
-    for key in meta.keys() {
-        if !matches!(
-            key.as_str(),
-            "pipfile-spec" | "hash" | "requires" | "sources"
-        ) {
-            return None;
-        }
-    }
+    only_keys(meta, &["pipfile-spec", "hash", "requires", "sources"])?;
     meta.get("pipfile-spec")?.as_u64()?;
     if let Some(hash_val) = meta.get("hash") {
         hash_val.as_object()?;
@@ -2716,19 +2402,10 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
     let mut sources_map: BTreeMap<&str, String> = BTreeMap::new();
     let mut default_source: Option<String> = None;
     if let Some(sources_val) = meta.get("sources") {
-        let sources = sources_val.as_array()?;
-        for src in sources {
+        for src in sources_val.as_array()? {
             let obj = src.as_object()?;
-            for key in obj.keys() {
-                if !matches!(key.as_str(), "name" | "url" | "verify_ssl") {
-                    return None;
-                }
-            }
-            let name = obj.get("name")?.as_str()?;
-            let url = obj.get("url")?.as_str()?;
-            if name.is_empty() || url.is_empty() {
-                return None;
-            }
+            only_keys(obj, &["name", "url", "verify_ssl"])?;
+            let (name, url) = (obj_nonempty(obj, "name")?, obj_nonempty(obj, "url")?);
             let verify_ssl = match obj.get("verify_ssl") {
                 Some(v) => v.as_bool()?,
                 None => true,
@@ -2738,9 +2415,7 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             } else {
                 format!("{url} (verify_ssl=false)")
             };
-            if let Some(prev) = sources_map.get(name)
-                && prev != &encoded
-            {
+            if sources_map.get(name).is_some_and(|prev| prev != &encoded) {
                 return None;
             }
             if default_source.is_none() {
@@ -2758,8 +2433,7 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         }
     }
     if let Some(req_val) = meta.get("requires") {
-        let req_obj = req_val.as_object()?;
-        for (req_key, req_ver) in req_obj {
+        for (req_key, req_ver) in req_val.as_object()? {
             let ver = req_ver.as_str()?;
             if req_key.is_empty() || ver.is_empty() {
                 return None;
@@ -2790,34 +2464,30 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             None => Some(None),
         }
     }
+    const PKG_KEYS: &[&str] = &[
+        "version",
+        "hashes",
+        "index",
+        "git",
+        "hg",
+        "svn",
+        "bzr",
+        "uri",
+        "file",
+        "path",
+        "ref",
+        "subdirectory",
+        "editable",
+        "markers",
+        "extras",
+    ];
     for (scope, map) in [("default", Some(default_map)), ("develop", develop_map)] {
         let Some(map) = map else {
             continue;
         };
         for (name, pkg_val) in map {
             let pkg = pkg_val.as_object()?;
-            for key in pkg.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "version"
-                        | "hashes"
-                        | "index"
-                        | "git"
-                        | "hg"
-                        | "svn"
-                        | "bzr"
-                        | "uri"
-                        | "file"
-                        | "path"
-                        | "ref"
-                        | "subdirectory"
-                        | "editable"
-                        | "markers"
-                        | "extras"
-                ) {
-                    return None;
-                }
-            }
+            only_keys(pkg, PKG_KEYS)?;
             let git_ref = opt_str(pkg, "ref")?;
             let index = opt_str(pkg, "index")?;
             let git = opt_str(pkg, "git")?;
@@ -2841,7 +2511,7 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 }
                 v.to_owned()
             } else if let Some(r) = git_ref {
-                short_rev(r).to_owned()
+                short_slice(r, 12).to_owned()
             } else if path.is_some() || file.is_some() {
                 "local".to_owned()
             } else if uri.is_some() {
@@ -2861,26 +2531,18 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                         .unwrap_or_else(|| format!("index:{idx}")),
                 );
             }
-            if let Some(url) = git {
-                src_parts.push(format!("git:{url}"));
-            }
-            if let Some(url) = hg {
-                src_parts.push(format!("hg:{url}"));
-            }
-            if let Some(url) = svn {
-                src_parts.push(format!("svn:{url}"));
-            }
-            if let Some(url) = bzr {
-                src_parts.push(format!("bzr:{url}"));
-            }
-            if let Some(u) = uri {
-                src_parts.push(format!("uri:{u}"));
-            }
-            if let Some(f) = file {
-                src_parts.push(format!("file:{f}"));
-            }
-            if let Some(p) = path {
-                src_parts.push(format!("path:{p}"));
+            for (prefix, val) in [
+                ("git", git),
+                ("hg", hg),
+                ("svn", svn),
+                ("bzr", bzr),
+                ("uri", uri),
+                ("file", file),
+                ("path", path),
+            ] {
+                if let Some(v) = val {
+                    src_parts.push(format!("{prefix}:{v}"));
+                }
             }
             // Attach default `_meta.sources[0]` to registry packages lacking explicit `"index"`.
             if src_parts.is_empty()
@@ -2895,44 +2557,21 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             if editable == Some(true) {
                 src_parts.push("editable=true".to_owned());
             }
-            if let Some(extras_val) = pkg.get("extras") {
-                let arr = extras_val.as_array()?;
-                let mut extras: BTreeSet<&str> = BTreeSet::new();
-                for item in arr {
-                    let s = item.as_str()?;
-                    if !s.is_empty() {
-                        extras.insert(s);
-                    }
-                }
-                if !extras.is_empty() {
-                    src_parts.push(format!(
-                        "extras={}",
-                        extras.into_iter().collect::<Vec<_>>().join(",")
-                    ));
-                }
+            if let Some(joined) = join_nonempty(json_str_set(pkg, "extras")?, ",") {
+                src_parts.push(format!("extras={joined}"));
             }
             if let Some(m) = markers {
                 src_parts.push(format!("markers={m}"));
             }
-            let source = if src_parts.is_empty() {
-                Some(format!("[{scope}]"))
+            let source = Some(if src_parts.is_empty() {
+                format!("[{scope}]")
             } else {
-                Some(format!("{} [{scope}]", src_parts.join(" ")))
-            };
+                format!("{} [{scope}]", src_parts.join(" "))
+            });
 
             let mut checksum_parts: Vec<String> = Vec::new();
-            if let Some(val) = pkg.get("hashes") {
-                let arr = val.as_array()?;
-                let mut hashes: BTreeSet<&str> = BTreeSet::new();
-                for item in arr {
-                    let s = item.as_str()?;
-                    if !s.is_empty() {
-                        hashes.insert(s);
-                    }
-                }
-                if !hashes.is_empty() {
-                    checksum_parts.push(hashes.into_iter().collect::<Vec<_>>().join(", "));
-                }
+            if let Some(joined) = join_nonempty(json_str_set(pkg, "hashes")?, ", ") {
+                checksum_parts.push(joined);
             }
             if let Some(r) = git_ref {
                 checksum_parts.push(if checksum_parts.is_empty() {
@@ -2941,13 +2580,12 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                     format!("ref:{r}")
                 });
             }
-            let checksum = (!checksum_parts.is_empty()).then(|| checksum_parts.join(" ; "));
             insert_merged(
                 &mut packages,
                 name.clone(),
                 version,
                 source,
-                checksum,
+                join_nonempty(checksum_parts, " ; "),
                 BTreeSet::new(),
             )?;
         }
@@ -2956,6 +2594,9 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
 }
 
 fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>> {
+    if text.is_empty() {
+        return Some(BTreeMap::new());
+    }
     match format {
         LockFormat::Cargo => packages(text),
         LockFormat::Npm => npm_packages(text),
@@ -2981,32 +2622,23 @@ fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>
 /// Split raw lockfile hunk lines into per-hunk `(old_lines, new_lines)` streams,
 /// returning `None` if there are no actual `+`/`-` change lines.
 fn split_hunk_sides<'a>(hunk_lines: &[&'a str]) -> Option<Vec<(Vec<&'a str>, Vec<&'a str>)>> {
-    let mut hunks = Vec::new();
-    let mut old = Vec::new();
-    let mut new = Vec::new();
-    let mut saw_change = false;
-    for &line in hunk_lines {
-        if is_hunk_line(line) {
-            if !old.is_empty() || !new.is_empty() {
-                hunks.push((std::mem::take(&mut old), std::mem::take(&mut new)));
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(' ') {
-            old.push(rest);
-            new.push(rest);
-        } else if let Some(rest) = line.strip_prefix('-') {
-            saw_change = true;
-            old.push(rest);
-        } else if let Some(rest) = line.strip_prefix('+') {
-            saw_change = true;
-            new.push(rest);
-        }
-    }
-    if !old.is_empty() || !new.is_empty() {
-        hunks.push((old, new));
-    }
-    saw_change.then_some(hunks)
+    Some(
+        split_raw_hunks(hunk_lines)?
+            .into_iter()
+            .map(|hunk| {
+                let (mut old, mut new) = (Vec::new(), Vec::new());
+                for (kind, rest) in hunk {
+                    if kind != '+' {
+                        old.push(rest);
+                    }
+                    if kind != '-' {
+                        new.push(rest);
+                    }
+                }
+                (old, new)
+            })
+            .collect(),
+    )
 }
 
 /// Parse complete TOML `[[package]]` stanzas (including a leading fragment starting
@@ -3026,18 +2658,22 @@ fn parse_toml_hunk_side(lines: &[&str], out: &mut BTreeMap<Key, Package>) -> Opt
             return Some(());
         };
         let source = stanza.source.or_else(|| {
-            (!stanza.source_pairs.is_empty()).then(|| {
+            join_nonempty(
                 stanza
                     .source_pairs
                     .into_iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
+                    .map(|(k, v)| format!("{k}={v}")),
+                ", ",
+            )
         });
-        let checksum = (!stanza.hashes.is_empty())
-            .then(|| stanza.hashes.into_iter().collect::<Vec<_>>().join(", "));
-        insert_merged(out, name, version, source, checksum, BTreeSet::new())
+        insert_merged(
+            out,
+            name,
+            version,
+            source,
+            join_nonempty(stanza.hashes, ", "),
+            BTreeSet::new(),
+        )
     };
     let mut cur = Stanza::default();
     for &raw in lines {
@@ -3055,29 +2691,19 @@ fn parse_toml_hunk_side(lines: &[&str], out: &mut BTreeMap<Key, Package>) -> Opt
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
+            let (key, val) = (k.trim(), unquote_lock_scalar(v));
             if cur.in_source_table {
-                let s = unquote_lock_scalar(val);
-                if !s.is_empty() {
-                    cur.source_pairs.insert(key.to_owned(), s.to_owned());
+                if !val.is_empty() {
+                    cur.source_pairs.insert(key.to_owned(), val.to_owned());
                 }
                 continue;
             }
             match key {
-                "name" => cur.name = Some(unquote_lock_scalar(val).to_owned()),
-                "version" => cur.version = Some(unquote_lock_scalar(val).to_owned()),
-                "source" => {
-                    let s = unquote_lock_scalar(val);
-                    if !s.is_empty() {
-                        cur.source = Some(s.to_owned());
-                    }
-                }
-                "checksum" => {
-                    let s = unquote_lock_scalar(val);
-                    if !s.is_empty() {
-                        cur.hashes.insert(s.to_owned());
-                    }
+                "name" => cur.name = Some(val.to_owned()),
+                "version" => cur.version = Some(val.to_owned()),
+                "source" if !val.is_empty() => cur.source = Some(val.to_owned()),
+                "checksum" if !val.is_empty() => {
+                    cur.hashes.insert(val.to_owned());
                 }
                 _ => {}
             }
@@ -3085,15 +2711,25 @@ fn parse_toml_hunk_side(lines: &[&str], out: &mut BTreeMap<Key, Package>) -> Opt
         // Extract inline `hash = "sha256:..."` entries on `uv.lock` / `poetry.lock` artifact lines.
         if let Some(pos) = trimmed.find("hash = \"") {
             let after = &trimmed[pos + 8..];
-            if let Some(end) = after.find('"') {
-                let hash = &after[..end];
-                if !hash.is_empty() {
-                    cur.hashes.insert(hash.to_owned());
-                }
+            if let Some(end) = after.find('"')
+                && end > 0
+            {
+                cur.hashes.insert(after[..end].to_owned());
             }
         }
     }
     flush(cur, out)
+}
+
+fn brace_depth_step(mut depth: usize, s: &str) -> usize {
+    for ch in s.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
 }
 
 /// Extract brace-balanced JSON objects from one side of a hunk for JSON lockfiles
@@ -3119,22 +2755,13 @@ fn extract_json_hunk_entries(
                             key_path = Some(k.to_owned());
                             buf.clear();
                             buf.push_str(rest.trim());
-                            depth = 1;
-                            if buf.ends_with("},") || buf.ends_with('}') {
-                                depth = 0;
-                            }
+                            depth = usize::from(!(buf.ends_with("},") || buf.ends_with('}')));
                         }
                     }
                 } else {
                     buf.push('\n');
                     buf.push_str(trimmed);
-                    for ch in trimmed.chars() {
-                        match ch {
-                            '{' => depth += 1,
-                            '}' => depth = depth.saturating_sub(1),
-                            _ => {}
-                        }
-                    }
+                    depth = brace_depth_step(depth, trimmed);
                 }
                 if depth == 0
                     && let Some(path) = key_path.take()
@@ -3142,16 +2769,7 @@ fn extract_json_hunk_entries(
                     let obj_str = buf.trim_end_matches(',');
                     let wrapped = format!("{{\"packages\":{{\"{path}\":{obj_str}}}}}");
                     if let Some(parsed) = npm_packages(&wrapped) {
-                        for (_, pkg) in parsed {
-                            insert_merged(
-                                out,
-                                pkg.name,
-                                pkg.version,
-                                pkg.source,
-                                pkg.checksum,
-                                pkg.dependencies.into_iter().collect(),
-                            )?;
-                        }
+                        merge_parsed(parsed, out)?;
                     }
                 }
             }
@@ -3172,13 +2790,7 @@ fn extract_json_hunk_entries(
                 } else {
                     buf.push('\n');
                     buf.push_str(trimmed);
-                    for ch in trimmed.chars() {
-                        match ch {
-                            '{' => depth += 1,
-                            '}' => depth = depth.saturating_sub(1),
-                            _ => {}
-                        }
-                    }
+                    depth = brace_depth_step(depth, trimmed);
                     if depth == 0 {
                         objects.push(buf.trim_end_matches(',').to_owned());
                         buf.clear();
@@ -3196,16 +2808,7 @@ fn extract_json_hunk_entries(
                 _ => unreachable!(),
             };
             if let Some(parsed) = parse_format(format, &wrapped) {
-                for (_, pkg) in parsed {
-                    insert_merged(
-                        out,
-                        pkg.name,
-                        pkg.version,
-                        pkg.source,
-                        pkg.checksum,
-                        pkg.dependencies.into_iter().collect(),
-                    )?;
-                }
+                merge_parsed(parsed, out)?;
             }
             Some(())
         }
@@ -3233,18 +2836,11 @@ fn extract_json_hunk_entries(
                 } else {
                     buf.push('\n');
                     buf.push_str(trimmed);
-                    for ch in trimmed.chars() {
-                        match ch {
-                            '{' => depth += 1,
-                            '}' => depth = depth.saturating_sub(1),
-                            _ => {}
-                        }
-                    }
+                    depth = brace_depth_step(depth, trimmed);
                     if depth == 0
                         && let Some(name) = key.take()
                     {
-                        let obj = buf.trim_end_matches(',');
-                        nodes.push(format!("\"{name}\":{obj}"));
+                        nodes.push(format!("\"{name}\":{}", buf.trim_end_matches(',')));
                         buf.clear();
                     }
                 }
@@ -3257,16 +2853,7 @@ fn extract_json_hunk_entries(
                 nodes.join(",")
             );
             if let Some(parsed) = flake_packages(&wrapped) {
-                for (_, pkg) in parsed {
-                    insert_merged(
-                        out,
-                        pkg.name,
-                        pkg.version,
-                        pkg.source,
-                        pkg.checksum,
-                        pkg.dependencies.into_iter().collect(),
-                    )?;
-                }
+                merge_parsed(parsed, out)?;
             }
             Some(())
         }
@@ -3352,20 +2939,16 @@ fn compare_pubspec_hunks(
                        old_pkgs: &mut BTreeMap<Key, Package>,
                        new_pkgs: &mut BTreeMap<Key, Package>|
      -> Option<()> {
-        let was_changed = *changed;
-        *changed = false;
-        let old_blk = std::mem::take(old_lines);
-        let new_blk = std::mem::take(new_lines);
+        let was_changed = std::mem::take(changed);
+        let (old_blk, new_blk) = (std::mem::take(old_lines), std::mem::take(new_lines));
         if !was_changed {
             return Some(());
         }
-        if !old_blk.is_empty() {
-            let snippet = format!("packages:\n{}\n", old_blk.join("\n"));
-            merge_parsed(pubspec_packages(&snippet)?, old_pkgs)?;
-        }
-        if !new_blk.is_empty() {
-            let snippet = format!("packages:\n{}\n", new_blk.join("\n"));
-            merge_parsed(pubspec_packages(&snippet)?, new_pkgs)?;
+        for (blk, dst) in [(old_blk, old_pkgs), (new_blk, new_pkgs)] {
+            if !blk.is_empty() {
+                let snippet = format!("packages:\n{}\n", blk.join("\n"));
+                merge_parsed(pubspec_packages(&snippet)?, dst)?;
+            }
         }
         Some(())
     };
@@ -3376,12 +2959,9 @@ fn compare_pubspec_hunks(
         let mut blk_new: Vec<&str> = Vec::new();
         let mut blk_changed = false;
         for (kind, rest) in hunk {
-            let line = rest.strip_suffix('\r').unwrap_or(rest);
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let Some((indent, line, trimmed)) = indent_line(rest, true) else {
                 continue;
-            }
-            let indent = line.bytes().take_while(|&b| b == b' ').count();
+            };
             if indent == 0 {
                 flush_block(
                     &mut blk_old,
@@ -3393,18 +2973,9 @@ fn compare_pubspec_hunks(
                 in_block = false;
                 match trimmed {
                     "packages:" | "packages: {}" => in_sdks = false,
-                    "sdks:" => {
-                        if kind != ' ' {
-                            return None;
-                        }
-                        in_sdks = true;
-                    }
-                    "sdks: {}" => {
-                        if kind != ' ' {
-                            return None;
-                        }
-                        in_sdks = false;
-                    }
+                    "sdks:" | "sdks: {}" if kind != ' ' => return None,
+                    "sdks:" => in_sdks = true,
+                    "sdks: {}" => in_sdks = false,
                     _ if kind != ' ' => return None,
                     _ => {}
                 }
@@ -3425,32 +2996,19 @@ fn compare_pubspec_hunks(
                     new_pkgs,
                 )?;
                 in_block = true;
-                if kind != '+' {
-                    blk_old.push(line);
-                }
-                if kind != '-' {
-                    blk_new.push(line);
-                }
+            } else if !in_block {
                 if kind != ' ' {
-                    blk_changed = true;
+                    return None;
                 }
-            } else {
-                if !in_block {
-                    if kind != ' ' {
-                        return None;
-                    }
-                    continue;
-                }
-                if kind != '+' {
-                    blk_old.push(line);
-                }
-                if kind != '-' {
-                    blk_new.push(line);
-                }
-                if kind != ' ' {
-                    blk_changed = true;
-                }
+                continue;
             }
+            if kind != '+' {
+                blk_old.push(line);
+            }
+            if kind != '-' {
+                blk_new.push(line);
+            }
+            blk_changed |= kind != ' ';
         }
         flush_block(
             &mut blk_old,
@@ -3491,12 +3049,9 @@ fn compare_podfile_hunks(
         let mut old_cur: Option<(String, String, BTreeSet<String>)> = None;
         let mut new_cur: Option<(String, String, BTreeSet<String>)> = None;
         for (kind, rest) in hunk {
-            let line = rest.strip_suffix('\r').unwrap_or(rest);
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let Some((indent, _, trimmed)) = indent_line(rest, true) else {
                 continue;
-            }
-            let indent = line.bytes().take_while(|&b| b == b' ').count();
+            };
             if indent == 0 {
                 flush_pod(old_cur.take(), old_pkgs)?;
                 flush_pod(new_cur.take(), new_pkgs)?;
@@ -3504,8 +3059,7 @@ fn compare_podfile_hunks(
                     "PODS:" => HunkSection::Pods,
                     "SPEC CHECKSUMS:" => HunkSection::SpecChecksums,
                     "DEPENDENCIES:" => HunkSection::Ignored,
-                    "SPEC REPOS:" | "EXTERNAL SOURCES:" | "CHECKOUT OPTIONS:"
-                    | "COCOAPODS PLUGINS:" => {
+                    "SPEC REPOS:" | "EXTERNAL SOURCES:" | "CHECKOUT OPTIONS:" => {
                         if kind != ' ' {
                             return None;
                         }
@@ -3556,22 +3110,17 @@ fn compare_podfile_hunks(
                     continue;
                 }
                 if section != HunkSection::Pods
-                    && let Some((k, v)) = trimmed.split_once(':')
+                    && let Some((pod, hash)) = split_nonempty_kv(trimmed)
+                    && hash.len() == 40
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
                 {
-                    let pod = unquote_lock_scalar(k);
-                    let hash = unquote_lock_scalar(v);
-                    if !pod.is_empty()
-                        && hash.len() == 40
-                        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        if kind != '+' {
-                            old_checksums.insert(pod.to_owned(), hash.to_owned());
-                        }
-                        if kind != '-' {
-                            new_checksums.insert(pod.to_owned(), hash.to_owned());
-                        }
-                        continue;
+                    if kind != '+' {
+                        old_checksums.insert(pod.to_owned(), hash.to_owned());
                     }
+                    if kind != '-' {
+                        new_checksums.insert(pod.to_owned(), hash.to_owned());
+                    }
+                    continue;
                 }
                 if kind != ' ' {
                     return None;
@@ -3586,18 +3135,13 @@ fn compare_podfile_hunks(
                     }
                     continue;
                 };
-                if kind != '+' {
-                    if let Some((_, _, deps)) = old_cur.as_mut() {
-                        deps.insert(dep.to_owned());
-                    } else if kind == '-' {
-                        return None;
-                    }
-                }
-                if kind != '-' {
-                    if let Some((_, _, deps)) = new_cur.as_mut() {
-                        deps.insert(dep.to_owned());
-                    } else if kind == '+' {
-                        return None;
+                for (skip, cur, req) in [('+', &mut old_cur, '-'), ('-', &mut new_cur, '+')] {
+                    if kind != skip {
+                        if let Some((_, _, deps)) = cur.as_mut() {
+                            deps.insert(dep.to_owned());
+                        } else if kind == req {
+                            return None;
+                        }
                     }
                 }
             } else if kind != ' ' {
@@ -3607,7 +3151,10 @@ fn compare_podfile_hunks(
         flush_pod(old_cur.take(), old_pkgs)?;
         flush_pod(new_cur.take(), new_pkgs)?;
     }
-    let attach = |checksums: &BTreeMap<String, String>, pkgs: &mut BTreeMap<Key, Package>| {
+    for (checksums, pkgs) in [
+        (&old_checksums, &mut *old_pkgs),
+        (&new_checksums, &mut *new_pkgs),
+    ] {
         for (pod, hash) in checksums {
             for pkg in pkgs.values_mut() {
                 if pkg.name == *pod {
@@ -3615,9 +3162,7 @@ fn compare_podfile_hunks(
                 }
             }
         }
-    };
-    attach(&old_checksums, old_pkgs);
-    attach(&new_checksums, new_pkgs);
+    }
     // Fail closed if a changed SPEC CHECKSUMS entry belongs to a pod absent from PODS hunks.
     for pod in old_checksums.keys().chain(new_checksums.keys()) {
         if old_checksums.get(pod) != new_checksums.get(pod)
@@ -3660,6 +3205,25 @@ fn compare_json_map_hunks(
             let mut buf = String::new();
             let mut depth = 0isize;
             let mut obj_changed = false;
+            let finish_obj =
+                |key: &mut Option<String>,
+                 key_section: &mut Option<&'static str>,
+                 buf: &mut String,
+                 obj_changed: &mut bool,
+                 entries: &mut Vec<(Option<&'static str>, String)>| {
+                    if let Some(name) = key.take()
+                        && *obj_changed
+                    {
+                        entries.push((
+                            key_section.take(),
+                            format!("\"{name}\":{}", buf.trim_end_matches(',')),
+                        ));
+                    } else {
+                        *key_section = None;
+                    }
+                    buf.clear();
+                    *obj_changed = false;
+                };
             for (idx, &(changed, raw)) in side.iter().enumerate() {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
@@ -3710,29 +3274,20 @@ fn compare_json_map_hunks(
                             let name = unquote_lock_scalar(k);
                             if format == LockFormat::Pipfile {
                                 match name {
-                                    "_meta" => {
-                                        if pipfile_section != PipfileSection::Unknown || changed {
+                                    "_meta" | "default" | "develop" => {
+                                        if pipfile_section != PipfileSection::Unknown
+                                            || (name == "_meta" && changed)
+                                        {
                                             return None;
                                         }
                                         if rest_t == "{" {
-                                            pipfile_section = PipfileSection::Meta(1);
-                                            in_meta_hash = false;
-                                            continue;
-                                        }
-                                        if rest_t.strip_suffix(',').unwrap_or(rest_t) == "{}" {
-                                            continue;
-                                        }
-                                        return None;
-                                    }
-                                    "default" | "develop" => {
-                                        if pipfile_section != PipfileSection::Unknown {
-                                            return None;
-                                        }
-                                        if rest_t == "{" {
-                                            pipfile_section = if name == "default" {
-                                                PipfileSection::Default
-                                            } else {
-                                                PipfileSection::Develop
+                                            pipfile_section = match name {
+                                                "_meta" => {
+                                                    in_meta_hash = false;
+                                                    PipfileSection::Meta(1)
+                                                }
+                                                "default" => PipfileSection::Default,
+                                                _ => PipfileSection::Develop,
                                             };
                                             continue;
                                         }
@@ -3777,18 +3332,13 @@ fn compare_json_map_hunks(
                                 depth = json_brace_delta(rest_t);
                                 if depth <= 0 {
                                     depth = 0;
-                                    if let Some(name) = key.take()
-                                        && obj_changed
-                                    {
-                                        entries.push((
-                                            key_section.take(),
-                                            format!("\"{name}\":{}", buf.trim_end_matches(',')),
-                                        ));
-                                    } else {
-                                        key_section = None;
-                                    }
-                                    buf.clear();
-                                    obj_changed = false;
+                                    finish_obj(
+                                        &mut key,
+                                        &mut key_section,
+                                        &mut buf,
+                                        &mut obj_changed,
+                                        &mut entries,
+                                    );
                                 }
                                 continue;
                             }
@@ -3803,11 +3353,8 @@ fn compare_json_map_hunks(
                     {
                         pipfile_section = PipfileSection::Unknown;
                     }
-                    if changed {
-                        let ok_outside = matches!(trimmed, "{" | "}" | "}," | "]" | "]," | ",");
-                        if !ok_outside {
-                            return None;
-                        }
+                    if changed && !matches!(trimmed, "{" | "}" | "}," | "]" | "]," | ",") {
+                        return None;
                     }
                 } else {
                     buf.push('\n');
@@ -3820,27 +3367,19 @@ fn compare_json_map_hunks(
                     depth += delta;
                     if depth <= 0 {
                         depth = 0;
-                        if let Some(name) = key.take()
-                            && obj_changed
-                        {
-                            entries.push((
-                                key_section.take(),
-                                format!("\"{name}\":{}", buf.trim_end_matches(',')),
-                            ));
-                        } else {
-                            key_section = None;
-                        }
-                        buf.clear();
-                        obj_changed = false;
+                        finish_obj(
+                            &mut key,
+                            &mut key_section,
+                            &mut buf,
+                            &mut obj_changed,
+                            &mut entries,
+                        );
                     }
                 }
             }
             if depth > 0 && obj_changed {
                 return None;
             }
-        }
-        if entries.is_empty() {
-            return Some(());
         }
         for (sec, entry) in &entries {
             let wrapped = match format {
@@ -3851,17 +3390,14 @@ fn compare_json_map_hunks(
                     Some("default") => {
                         format!("{{\"_meta\":{{\"pipfile-spec\":6}},\"default\":{{{entry}}}}}")
                     }
-                    Some("develop") => {
-                        format!(
-                            "{{\"_meta\":{{\"pipfile-spec\":6}},\"default\":{{}},\"develop\":{{{entry}}}}}"
-                        )
-                    }
+                    Some("develop") => format!(
+                        "{{\"_meta\":{{\"pipfile-spec\":6}},\"default\":{{}},\"develop\":{{{entry}}}}}"
+                    ),
                     _ => return None,
                 },
                 _ => unreachable!(),
             };
-            let parsed = parse_format(format, &wrapped)?;
-            merge_parsed(parsed, out)?;
+            merge_parsed(parse_format(format, &wrapped)?, out)?;
         }
         Some(())
     };
@@ -3877,31 +3413,48 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
     let hunks = split_hunk_sides(hunk_lines)?;
     let mut old_pkgs: BTreeMap<Key, Package> = BTreeMap::new();
     let mut new_pkgs: BTreeMap<Key, Package> = BTreeMap::new();
-    match format {
-        LockFormat::GoSum | LockFormat::Gradle => {
-            let mut old_text = String::new();
-            let mut new_text = String::new();
-            let skip_comment = format == LockFormat::Gradle;
+    let wrap_flat = |header: &str,
+                     footer: &str,
+                     accept: fn(&str) -> bool,
+                     parser: fn(&str) -> Option<BTreeMap<Key, Package>>| {
+        let build = |is_new: bool| {
+            let mut entries = String::from(header);
             for (old, new) in &hunks {
-                for line in old {
+                for line in if is_new { new } else { old } {
                     let trimmed = line.trim();
-                    if skip_comment && (trimmed.is_empty() || trimmed.starts_with('#')) {
-                        continue;
+                    if accept(trimmed) {
+                        entries.push_str(trimmed);
+                        if !trimmed.ends_with(',') {
+                            entries.push(',');
+                        }
+                        entries.push('\n');
                     }
-                    old_text.push_str(line);
-                    old_text.push('\n');
-                }
-                for line in new {
-                    let trimmed = line.trim();
-                    if skip_comment && (trimmed.is_empty() || trimmed.starts_with('#')) {
-                        continue;
-                    }
-                    new_text.push_str(line);
-                    new_text.push('\n');
                 }
             }
-            old_pkgs = parse_format(format, &old_text)?;
-            new_pkgs = parse_format(format, &new_text)?;
+            entries.push_str(footer);
+            parser(&entries)
+        };
+        Some((build(false)?, build(true)?))
+    };
+    match format {
+        LockFormat::GoSum | LockFormat::Gradle => {
+            let skip_comment = format == LockFormat::Gradle;
+            let collect = |is_new: bool| {
+                let mut text = String::new();
+                for (old, new) in &hunks {
+                    for line in if is_new { new } else { old } {
+                        let trimmed = line.trim();
+                        if skip_comment && (trimmed.is_empty() || trimmed.starts_with('#')) {
+                            continue;
+                        }
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                }
+                parse_format(format, &text)
+            };
+            old_pkgs = collect(false)?;
+            new_pkgs = collect(true)?;
         }
         LockFormat::Mix => {
             for &line in hunk_lines {
@@ -3920,60 +3473,29 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
                     }
                 }
             }
-            let build = |sides: Vec<&str>| -> Option<BTreeMap<Key, Package>> {
-                let mut entries = String::from("%{\n");
-                for line in sides {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with('"')
-                        && (trimmed.ends_with("},") || trimmed.ends_with('}'))
-                    {
-                        entries.push_str(trimmed);
-                        if !trimmed.ends_with(',') {
-                            entries.push(',');
-                        }
-                        entries.push('\n');
-                    }
-                }
-                entries.push_str("}\n");
-                mix_packages(&entries)
-            };
-            let old_all: Vec<&str> = hunks.iter().flat_map(|(o, _)| o.iter().copied()).collect();
-            let new_all: Vec<&str> = hunks.iter().flat_map(|(_, n)| n.iter().copied()).collect();
-            old_pkgs = build(old_all)?;
-            new_pkgs = build(new_all)?;
+            (old_pkgs, new_pkgs) = wrap_flat(
+                "%{\n",
+                "}\n",
+                |t| t.starts_with('"') && (t.ends_with("},") || t.ends_with('}')),
+                mix_packages,
+            )?;
         }
-        LockFormat::Pubspec => {
-            compare_pubspec_hunks(hunk_lines, &mut old_pkgs, &mut new_pkgs)?;
-        }
-        LockFormat::Podfile => {
-            compare_podfile_hunks(hunk_lines, &mut old_pkgs, &mut new_pkgs)?;
-        }
+        LockFormat::Pubspec => compare_pubspec_hunks(hunk_lines, &mut old_pkgs, &mut new_pkgs)?,
+        LockFormat::Podfile => compare_podfile_hunks(hunk_lines, &mut old_pkgs, &mut new_pkgs)?,
         LockFormat::NuGet | LockFormat::Pipfile => {
             compare_json_map_hunks(format, hunk_lines, &mut old_pkgs, &mut new_pkgs)?;
         }
         LockFormat::Bun => {
-            let build = |sides: Vec<&str>| -> Option<BTreeMap<Key, Package>> {
-                let mut entries = String::from("{\"lockfileVersion\":1,\"packages\":{\n");
-                for line in sides {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with('"')
-                        && trimmed.contains(": [")
-                        && (trimmed.ends_with("],") || trimmed.ends_with(']'))
-                    {
-                        entries.push_str(trimmed);
-                        if !trimmed.ends_with(',') {
-                            entries.push(',');
-                        }
-                        entries.push('\n');
-                    }
-                }
-                entries.push_str("}}\n");
-                bun_packages(&entries)
-            };
-            let old_all: Vec<&str> = hunks.iter().flat_map(|(o, _)| o.iter().copied()).collect();
-            let new_all: Vec<&str> = hunks.iter().flat_map(|(_, n)| n.iter().copied()).collect();
-            old_pkgs = build(old_all)?;
-            new_pkgs = build(new_all)?;
+            (old_pkgs, new_pkgs) = wrap_flat(
+                "{\"lockfileVersion\":1,\"packages\":{\n",
+                "}}\n",
+                |t| {
+                    t.starts_with('"')
+                        && t.contains(": [")
+                        && (t.ends_with("],") || t.ends_with(']'))
+                },
+                bun_packages,
+            )?;
         }
         LockFormat::Cargo | LockFormat::Uv | LockFormat::Poetry => {
             for (old, new) in &hunks {
@@ -3992,21 +3514,19 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
                     {
                         insert_merged(out, name, version, None, None, BTreeSet::new())?;
                     } else if indent == 2
-                        && let Some((spec_part, rest)) = trimmed.split_once(") ")
+                        && let Some((name, version, hash)) = parse_gem_checksum_line(trimmed)
+                        && hash.starts_with("sha")
                     {
-                        let with_paren = format!("{spec_part})");
-                        if let Some((name, version)) = parse_gem_spec(&with_paren)
-                            && rest.trim().starts_with("sha")
-                        {
-                            checksums
-                                .entry((name, version))
-                                .or_default()
-                                .insert(rest.trim().to_owned());
-                        }
+                        checksums
+                            .entry((name, version))
+                            .or_default()
+                            .insert(hash.to_owned());
                     }
                 }
                 for ((name, version), hashes) in checksums {
-                    let joined = hashes.into_iter().collect::<Vec<_>>().join(", ");
+                    let Some(joined) = join_nonempty(hashes, ", ") else {
+                        continue;
+                    };
                     let mut matched = false;
                     for pkg in out.values_mut() {
                         if pkg.name == name && pkg.version == version {
@@ -4025,58 +3545,30 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
                 parse_side(new, &mut new_pkgs)?;
             }
         }
-        LockFormat::Yarn => {
+        LockFormat::Yarn | LockFormat::Pnpm => {
             let parse_side = |lines: &[&str], out: &mut BTreeMap<Key, Package>| -> Option<()> {
-                let start = lines.iter().position(|l| {
-                    !l.trim().is_empty() && !l.starts_with(' ') && l.trim_end().ends_with(':')
-                });
-                let Some(start) = start else {
-                    return Some(());
+                let parsed = if format == LockFormat::Yarn {
+                    let Some(start) = lines.iter().position(|l| {
+                        !l.trim().is_empty() && !l.starts_with(' ') && l.trim_end().ends_with(':')
+                    }) else {
+                        return Some(());
+                    };
+                    yarn_packages(&lines[start..].join("\n"))
+                } else {
+                    let Some(start) = lines.iter().position(|l| {
+                        l.bytes().take_while(|&b| b == b' ').count() == 2
+                            && parse_pnpm_key(l.trim()).is_some()
+                    }) else {
+                        return Some(());
+                    };
+                    let snippet = format!(
+                        "lockfileVersion: '9.0'\npackages:\n{}\n",
+                        lines[start..].join("\n")
+                    );
+                    pnpm_packages(&snippet)
                 };
-                let snippet = lines[start..].join("\n");
-                if let Some(parsed) = yarn_packages(&snippet) {
-                    for (_, pkg) in parsed {
-                        insert_merged(
-                            out,
-                            pkg.name,
-                            pkg.version,
-                            pkg.source,
-                            pkg.checksum,
-                            pkg.dependencies.into_iter().collect(),
-                        )?;
-                    }
-                }
-                Some(())
-            };
-            for (old, new) in &hunks {
-                parse_side(old, &mut old_pkgs)?;
-                parse_side(new, &mut new_pkgs)?;
-            }
-        }
-        LockFormat::Pnpm => {
-            let parse_side = |lines: &[&str], out: &mut BTreeMap<Key, Package>| -> Option<()> {
-                let start = lines.iter().position(|l| {
-                    l.bytes().take_while(|&b| b == b' ').count() == 2
-                        && parse_pnpm_key(l.trim()).is_some()
-                });
-                let Some(start) = start else {
-                    return Some(());
-                };
-                let snippet = format!(
-                    "lockfileVersion: '9.0'\npackages:\n{}\n",
-                    lines[start..].join("\n")
-                );
-                if let Some(parsed) = pnpm_packages(&snippet) {
-                    for (_, pkg) in parsed {
-                        insert_merged(
-                            out,
-                            pkg.name,
-                            pkg.version,
-                            pkg.source,
-                            pkg.checksum,
-                            pkg.dependencies.into_iter().collect(),
-                        )?;
-                    }
+                if let Some(parsed) = parsed {
+                    merge_parsed(parsed, out)?;
                 }
                 Some(())
             };

@@ -42,57 +42,53 @@ pub enum Class {
 }
 
 impl Class {
-    const ALL: [Self; 12] = [
-        Self::MissingProgram,
-        Self::ZshGlob,
-        Self::ZshEquals,
-        Self::WrongDirectory,
-        Self::UnknownTarget,
-        Self::UnknownOption,
-        Self::MissingOption,
-        Self::WrongTestPath,
-        Self::EmptyTests,
-        Self::WrongPackageManager,
-        Self::PrerequisiteStep,
-        Self::ToolchainWrapper,
+    const META: [(Self, &'static str, &'static str); 12] = [
+        (Self::MissingProgram, "missing_program", "missing program"),
+        (Self::ZshGlob, "zsh_glob", "zsh glob"),
+        (Self::ZshEquals, "zsh_equals", "zsh equals"),
+        (Self::WrongDirectory, "wrong_directory", "wrong directory"),
+        (Self::UnknownTarget, "unknown_target", "unknown target"),
+        (Self::UnknownOption, "unknown_option", "unknown option"),
+        (Self::MissingOption, "missing_option", "missing option"),
+        (Self::WrongTestPath, "wrong_test_path", "wrong test path"),
+        (Self::EmptyTests, "empty_tests", "empty test run"),
+        (
+            Self::WrongPackageManager,
+            "wrong_package_manager",
+            "wrong package manager",
+        ),
+        (
+            Self::PrerequisiteStep,
+            "prerequisite_step",
+            "prerequisite step",
+        ),
+        (
+            Self::ToolchainWrapper,
+            "toolchain_wrapper",
+            "toolchain wrapper",
+        ),
     ];
 
     pub fn name(self) -> &'static str {
-        match self {
-            Self::MissingProgram => "missing_program",
-            Self::ZshGlob => "zsh_glob",
-            Self::ZshEquals => "zsh_equals",
-            Self::WrongDirectory => "wrong_directory",
-            Self::UnknownTarget => "unknown_target",
-            Self::UnknownOption => "unknown_option",
-            Self::MissingOption => "missing_option",
-            Self::WrongTestPath => "wrong_test_path",
-            Self::EmptyTests => "empty_tests",
-            Self::WrongPackageManager => "wrong_package_manager",
-            Self::PrerequisiteStep => "prerequisite_step",
-            Self::ToolchainWrapper => "toolchain_wrapper",
-        }
+        Self::META
+            .iter()
+            .find(|(c, _, _)| *c == self)
+            .expect("class meta")
+            .1
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::MissingProgram => "missing program",
-            Self::ZshGlob => "zsh glob",
-            Self::ZshEquals => "zsh equals",
-            Self::WrongDirectory => "wrong directory",
-            Self::UnknownTarget => "unknown target",
-            Self::UnknownOption => "unknown option",
-            Self::MissingOption => "missing option",
-            Self::WrongTestPath => "wrong test path",
-            Self::EmptyTests => "empty test run",
-            Self::WrongPackageManager => "wrong package manager",
-            Self::PrerequisiteStep => "prerequisite step",
-            Self::ToolchainWrapper => "toolchain wrapper",
-        }
+        Self::META
+            .iter()
+            .find(|(c, _, _)| *c == self)
+            .expect("class meta")
+            .2
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|class| class.name() == name)
+        Self::META
+            .iter()
+            .find_map(|(c, n, _)| (*n == name).then_some(*c))
     }
 }
 
@@ -400,194 +396,199 @@ impl Hit {
     }
 }
 
-struct Signatures {
-    no_makefile: Regex,
-    no_rule: Regex,
-    no_cargo_toml: Regex,
-    npm_enoent: Regex,
-    no_pyproject: Regex,
-    no_go_mod: Regex,
-    no_pubspec_yaml: Regex,
-    no_terraform_config: Regex,
-    no_dockerfile: Regex,
-    no_chart_yaml: Regex,
-    cargo_package: Regex,
-    cargo_target: Regex,
-    cargo_command: Regex,
-    git_command: Regex,
-    missing_script: Vec<Regex>,
-    options: Vec<Regex>,
-    git_option: Regex,
-    getopt: Regex,
-    required: Regex,
-    pytest_path: Regex,
-    node_path: Regex,
-    workspace: Regex,
-    corepack: Regex,
-    flutter_pub_get: Regex,
-    dart_codegen: Regex,
-    flutter_sdk_mismatch: Regex,
-    terraform_upgrade: Regex,
-    terraform_init: Regex,
-    terraform_state_lock: Regex,
-    terraform_workspace: Regex,
-    terraform_workspace_error: Regex,
-    helm_deps: Regex,
-    kubectl_not_found: Regex,
-    kubectl_empty_ns: Regex,
-    kubectl_context: Regex,
-    docker_daemon: Regex,
-    docker_buildx: Regex,
-    docker_build_failed: Regex,
-    uv_sync: Regex,
-    module_not_found: Regex,
-    uv_package: Regex,
-    pnpm_filter: Regex,
+enum Sig {
+    Plain(Hit),
+    PlainWith(&'static str, Hit),
+    Capture(fn(String) -> Hit),
+    CargoTarget,
+    GitOption,
+    Getopt,
 }
 
-static SIGNATURES: LazyLock<Signatures> = LazyLock::new(|| {
-    let re = |pattern: &str| Regex::new(pattern).expect("signature pattern");
-    Signatures {
-        // make [here]: `make: *** No targets specified and no makefile found.  Stop.`
-        no_makefile: re(r"(?m)No targets specified and no makefile found"),
-        // make [here]: macOS make 3.81 opens with a backtick, GNU make 4 with a quote.
-        no_rule: re(r"(?m)No rule to make target [`'‘]([^'’`]+)['’]"),
-        // cargo [here]
-        no_cargo_toml: re(r"(?m)could not find `Cargo\.toml` in"),
-        // npm [here], with `package.json` in the same text
-        npm_enoent: re(r"(?m)npm (?:error|ERR!) code ENOENT"),
-        // uv [here]
-        no_pyproject: re(
-            r"(?m)No `pyproject\.toml` found in current directory or any parent directory",
+static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
+    use Hit::*;
+    use Sig::*;
+    let opt = |s: String| UnknownOption(option_name(&s));
+    let entries: Vec<(&str, Sig)> = vec![
+        // make [here]
+        (
+            r"No targets specified and no makefile found",
+            Plain(NoMakefile),
         ),
-        // go [here]: `go: go.mod file not found in current directory or any parent directory; see 'go help modules'`,
-        // and `go test ./...` / `go build ./...` outside a module:
-        // `pattern ./...: directory prefix . does not contain main module or its selected dependencies`
-        no_go_mod: re(
-            r"(?m)(?:go\.mod file not found in current directory or any parent directory|directory prefix \. does not contain main module or its selected dependencies)",
+        (
+            r"No rule to make target [`'‘]([^'’`]+)['’]",
+            Capture(NoRule),
         ),
-        // flutter/dart [source]
-        no_pubspec_yaml: re(
-            r#"(?m)(?:No pubspec\.yaml file found|Could not find a file named "pubspec\.yaml")"#,
+        // cargo / npm / uv / go / flutter / terraform / docker / helm [here/source]
+        (r"could not find `Cargo\.toml` in", Plain(NoCargoToml)),
+        (
+            r"npm (?:error|ERR!) code ENOENT",
+            PlainWith("package.json", NoPackageJson),
         ),
-        // terraform / opentofu [source]
-        no_terraform_config: re(
-            r"(?m)(?:Error: No configuration files|(?:contains|has) no (?:Terraform|OpenTofu) configuration files)",
+        (
+            r"No `pyproject\.toml` found in current directory or any parent directory",
+            Plain(NoPyproject),
+        ),
+        (
+            r"(?:go\.mod file not found in current directory or any parent directory|directory prefix \. does not contain main module or its selected dependencies)",
+            Plain(NoGoMod),
+        ),
+        (
+            r#"(?:No pubspec\.yaml file found|Could not find a file named "pubspec\.yaml")"#,
+            Plain(NoPubspecYaml),
+        ),
+        (
+            r"(?:Error: No configuration files|(?:contains|has) no (?:Terraform|OpenTofu) configuration files)",
+            Plain(NoTerraformConfig),
+        ),
+        (
+            r"(?:failed to read dockerfile|unable to evaluate symlinks in Dockerfile path|open Dockerfile: no such file or directory)",
+            Plain(NoDockerfile),
+        ),
+        (r"Chart\.yaml file is missing", Plain(NoChartYaml)),
+        // cargo & git targets / subcommands [here]
+        (
+            r"package ID specification `([^`]+)` did not match any packages",
+            Capture(CargoPackage),
+        ),
+        (
+            r"no (bin|test|example|bench) target named `([^`]+)`",
+            Sig::CargoTarget,
+        ),
+        (r"no such command: `([^`]+)`", Capture(NoSuchCommand)),
+        (
+            r"git: '([^']+)' is not a git command",
+            Capture(NoSuchCommand),
+        ),
+        // npm/pnpm/yarn/bun missing script [here/source]
+        (r#"Missing script: "?([^"\s]+)"?"#, Capture(MissingScript)),
+        (
+            r#"Command "([^"\s]+)" not found\.?"#,
+            Capture(MissingScript),
+        ),
+        (
+            r#"Couldn't find a script named "([^"\s]+)""#,
+            Capture(MissingScript),
+        ),
+        (r#"Script not found "([^"\s]+)""#, Capture(MissingScript)),
+        // clap 4, clap 3, git, BSD/GNU, argparse/pytest unknown options [here]
+        (r"unexpected argument '([^']+)' found", Capture(opt)),
+        (
+            r"Found argument '([^']+)' which wasn't expected",
+            Capture(opt),
+        ),
+        (r"unrecognized argument: (\S+)", Capture(opt)),
+        (r"unrecognized option [`']([^']+)'", Capture(opt)),
+        (r"unrecognized arguments: (\S+)", Capture(opt)),
+        (r"unknown (option|switch) [`']([^']+)'", GitOption),
+        (
+            r"(?:invalid option -- '?(.)'?|illegal option -- (.))",
+            Getopt,
+        ),
+        // argparse / pytest / node --test [here/source]
+        (
+            r"the following arguments are required: (--?[\w-]+)",
+            Capture(RequiredOption),
+        ),
+        (
+            r"^ERROR: (?:file or directory not found|not found): (\S+)",
+            Capture(TestPath),
+        ),
+        (r"^Could not find '([^']+)'", Capture(TestPath)),
+        // npm / corepack [here/source]
+        (
+            r#"Unsupported URL Type "workspace:""#,
+            Plain(WorkspaceProtocol),
+        ),
+        (
+            r"This project is configured to use (npm|pnpm|yarn|bun) because",
+            Capture(Corepack),
+        ),
+        // dart/flutter (codegen checked before pub get) [source]
+        (
+            r"(?:Target of URI hasn't been generated:|Error when reading '[^']*\.(?:g|freezed|mocks|gr)\.dart')",
+            Plain(DartCodegen),
+        ),
+        (
+            r#"(?:please run ["'](?:flutter|dart) pub get["']|pubspec\.yaml has been modified since the last 'pub get'|Target of URI doesn't exist: 'package:|Couldn't resolve the package '|package_config\.json|pub get has not been run)"#,
+            Plain(FlutterPubGet),
+        ),
+        (
+            r"(?:requires (?:Flutter |a higher minimum Dart |a Dart )?SDK version|The current (?:Dart|Flutter) SDK version is|language version override can't specify a version greater than)",
+            Plain(FlutterSdkMismatch),
+        ),
+        // terraform/opentofu/terragrunt (upgrade checked before init) [source]
+        (
+            r"(?:Inconsistent dependency lock file|(?:terraform|tofu|terragrunt) init -upgrade|does not match configured version constraint)",
+            Plain(TerraformUpgrade),
+        ),
+        (
+            r#"(?:Initialization required|Plugin reinitialization required|Module not installed|Backend initialization required|Backend configuration changed|Required plugins are not installed|run "(?:terraform|tofu|terragrunt) init")"#,
+            Plain(TerraformInit),
+        ),
+        (
+            r"(?:Error acquiring the state lock|Error locking state:)",
+            Plain(TerraformStateLock),
+        ),
+        (
+            r#"Workspace "([^"]+)" doesn't exist"#,
+            Capture(TerraformWorkspace),
+        ),
+        (
+            r#"(?:currently selected workspace|not allowed in the "default" workspace|cannot be used with the "default" workspace)"#,
+            Plain(TerraformWorkspaceError),
+        ),
+        // helm / kubectl [source]
+        (
+            r"(?:found in Chart\.yaml, but missing in charts/|helm dependency (?:update|build)|Chart\.lock is out of sync)",
+            Plain(HelmDeps),
+        ),
+        (r"Error from server \(NotFound\):", Plain(KubectlNotFound)),
+        (
+            r"No resources found in ([A-Za-z0-9._-]+) namespace\.",
+            Capture(KubectlEmptyNamespace),
+        ),
+        (
+            r#"(?:connection to the server localhost:8080 was refused|current-context is not set|context "[^"]+" does not exist|Unable to connect to the server:)"#,
+            Plain(KubectlContext),
         ),
         // docker / buildkit [source]
-        no_dockerfile: re(
-            r"(?m)(?:failed to read dockerfile|unable to evaluate symlinks in Dockerfile path|open Dockerfile: no such file or directory)",
+        (
+            r"(?:Cannot connect to the Docker daemon|Is the docker daemon running\?|failed to connect to the docker (?:API|daemon))",
+            Plain(DockerDaemon),
         ),
-        // helm [source]
-        no_chart_yaml: re(r"(?m)Chart\.yaml file is missing"),
-        // cargo [here]
-        cargo_package: re(r"(?m)package ID specification `([^`]+)` did not match any packages"),
-        cargo_target: re(r"(?m)no (bin|test|example|bench) target named `([^`]+)`"),
-        cargo_command: re(r"(?m)no such command: `([^`]+)`"),
-        // git [here]
-        git_command: re(r"(?m)git: '([^']+)' is not a git command"),
-        missing_script: vec![
-            // npm & pnpm [here]: `npm error Missing script: "test"`,
-            // `ERR_PNPM_NO_SCRIPT  Missing script: nope`
-            re(r#"(?m)Missing script: "?([^"\s]+)"?"#),
-            // yarn v1 & pnpm [here]: `error Command "nope" not found.`,
-            // `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL  Command "nope" not found`
-            re(r#"(?m)Command "([^"\s]+)" not found\.?"#),
-            // yarn berry [source]: `Usage Error: Couldn't find a script named "nope".`
-            re(r#"(?m)Couldn't find a script named "([^"\s]+)""#),
-            // bun [source]: `error: Script not found "nope"`
-            re(r#"(?m)Script not found "([^"\s]+)""#),
-        ],
-        options: vec![
-            // clap 4 [here]
-            re(r"(?m)unexpected argument '([^']+)' found"),
-            // clap 3 [here, from this repository's own binary]
-            re(r"(?m)Found argument '([^']+)' which wasn't expected"),
-            // git [here]
-            re(r"(?m)unrecognized argument: (\S+)"),
-            // BSD and GNU tools [here]
-            re(r"(?m)unrecognized option [`']([^']+)'"),
-            // argparse and pytest [here]
-            re(r"(?m)unrecognized arguments: (\S+)"),
-        ],
-        // git [here]: the name comes without dashes.
-        git_option: re(r"(?m)unknown (option|switch) [`']([^']+)'"),
-        // getopt [here]
-        getopt: re(r"(?m)(?:invalid option -- '?(.)'?|illegal option -- (.))"),
-        // argparse [here]
-        required: re(r"(?m)the following arguments are required: (--?[\w-]+)"),
-        // pytest [source: resolve_collection_argument and Session.perform_collect in
-        // src/_pytest/main.py; exit 4 is ExitCode.USAGE_ERROR]
-        pytest_path: re(r"(?m)^ERROR: (?:file or directory not found|not found): (\S+)"),
-        // node --test [here, node 24]
-        node_path: re(r"(?m)^Could not find '([^']+)'"),
-        // npm [here; also in the local npm install's source]
-        workspace: re(r#"(?m)Unsupported URL Type "workspace:""#),
-        // corepack [source: the message template in the local corepack install]
-        corepack: re(r"(?m)This project is configured to use (npm|pnpm|yarn|bun) because"),
-        // flutter/dart pub get [source: dart pub & analyzer]
-        flutter_pub_get: re(
-            r#"(?m)(?:please run ["'](?:flutter|dart) pub get["']|pubspec\.yaml has been modified since the last 'pub get'|Target of URI doesn't exist: 'package:|Couldn't resolve the package '|package_config\.json|pub get has not been run)"#,
+        (
+            r"(?:Multi-platform build is not supported for the docker driver|Legacy builder is deprecated)",
+            Plain(DockerBuildx),
         ),
-        // dart/flutter build_runner codegen [source: analyzer & CFE]
-        dart_codegen: re(
-            r"(?m)(?:Target of URI hasn't been generated:|Error when reading '[^']*\.(?:g|freezed|mocks|gr)\.dart')",
+        (
+            r"(?:ERROR: failed to solve:|ERROR: failed to build:|failed to compute cache key:|invalid reference format|missing build-arg|required build arg)",
+            Plain(DockerBuildFailed),
         ),
-        // flutter/dart SDK version constraint mismatch [source: pub & analyzer]
-        flutter_sdk_mismatch: re(
-            r"(?m)(?:requires (?:Flutter |a higher minimum Dart |a Dart )?SDK version|The current (?:Dart|Flutter) SDK version is|language version override can't specify a version greater than)",
+        // uv / python / pnpm [source/here]
+        (
+            r"(?:The lockfile at `uv\.lock` needs to be updated|No virtual environment found; run `uv venv`)",
+            Plain(UvSync),
         ),
-        // terraform/opentofu provider lock upgrade [source]
-        terraform_upgrade: re(
-            r"(?m)(?:Inconsistent dependency lock file|(?:terraform|tofu|terragrunt) init -upgrade|does not match configured version constraint)",
+        (
+            r"ModuleNotFoundError: No module named '[^']+'",
+            Plain(ModuleNotFound),
         ),
-        // terraform/opentofu/terragrunt initialization required [source]
-        terraform_init: re(
-            r#"(?m)(?:Initialization required|Plugin reinitialization required|Module not installed|Backend initialization required|Backend configuration changed|Required plugins are not installed|run "(?:terraform|tofu|terragrunt) init")"#,
+        (
+            r"Package `([^`]+)` not found in workspace",
+            Capture(UvPackage),
         ),
-        // terraform/opentofu state lock [source]
-        terraform_state_lock: re(r"(?m)(?:Error acquiring the state lock|Error locking state:)"),
-        // terraform/opentofu unknown workspace [source]
-        terraform_workspace: re(r#"(?m)Workspace "([^"]+)" doesn't exist"#),
-        // terraform/opentofu wrong active workspace [source]
-        terraform_workspace_error: re(
-            r#"(?m)(?:currently selected workspace|not allowed in the "default" workspace|cannot be used with the "default" workspace)"#,
-        ),
-        // helm missing chart dependencies [source]
-        helm_deps: re(
-            r"(?m)(?:found in Chart\.yaml, but missing in charts/|helm dependency (?:update|build)|Chart\.lock is out of sync)",
-        ),
-        // kubectl NotFound [source]
-        kubectl_not_found: re(r"(?m)Error from server \(NotFound\):"),
-        // kubectl empty namespace (often exit 0) [source]
-        kubectl_empty_ns: re(r"(?m)No resources found in ([A-Za-z0-9._-]+) namespace\."),
-        // kubectl unreachable / unset context [source]
-        kubectl_context: re(
-            r#"(?m)(?:connection to the server localhost:8080 was refused|current-context is not set|context "[^"]+" does not exist|Unable to connect to the server:)"#,
-        ),
-        // docker daemon / context unreachable [source]
-        docker_daemon: re(
-            r"(?m)(?:Cannot connect to the Docker daemon|Is the docker daemon running\?|failed to connect to the docker (?:API|daemon))",
-        ),
-        // docker buildx required [source]
-        docker_buildx: re(
-            r"(?m)(?:Multi-platform build is not supported for the docker driver|Legacy builder is deprecated)",
-        ),
-        // docker BuildKit build failure [source]
-        docker_build_failed: re(
-            r"(?m)(?:ERROR: failed to solve:|ERROR: failed to build:|failed to compute cache key:|invalid reference format|missing build-arg|required build arg)",
-        ),
-        // uv lockfile / venv out of sync [source]
-        uv_sync: re(
-            r"(?m)(?:The lockfile at `uv\.lock` needs to be updated|No virtual environment found; run `uv venv`)",
-        ),
-        // python missing module (only pairs with `uv run` or `uv sync`) [here]
-        module_not_found: re(r"(?m)ModuleNotFoundError: No module named '[^']+'"),
-        // uv unknown workspace package [source]
-        uv_package: re(r"(?m)Package `([^`]+)` not found in workspace"),
-        // pnpm workspace filter mismatch [source]
-        pnpm_filter: re(r"(?m)No projects matched the filters"),
-    }
+        (r"No projects matched the filters", Plain(PnpmFilter)),
+    ];
+    entries
+        .into_iter()
+        .map(|(pattern, sig)| {
+            (
+                Regex::new(&format!("(?m){pattern}")).expect("signature pattern"),
+                sig,
+            )
+        })
+        .collect()
 });
 
 /// Words at least one of which every signature and self-evident error contains. A
@@ -692,158 +693,59 @@ fn hits(text: &str) -> Vec<Hit> {
     if !may_signal(text) {
         return Vec::new();
     }
-    let s = &*SIGNATURES;
     let mut hits = Vec::new();
     let mut add = |hit: Hit| {
         if !hits.contains(&hit) {
             hits.push(hit);
         }
     };
-    if s.no_makefile.is_match(text) {
-        add(Hit::NoMakefile);
-    }
-    for captures in s.no_rule.captures_iter(text) {
-        add(Hit::NoRule(captures[1].to_owned()));
-    }
-    if s.no_cargo_toml.is_match(text) {
-        add(Hit::NoCargoToml);
-    }
-    if s.npm_enoent.is_match(text) && text.contains("package.json") {
-        add(Hit::NoPackageJson);
-    }
-    if s.no_pyproject.is_match(text) {
-        add(Hit::NoPyproject);
-    }
-    if s.no_go_mod.is_match(text) {
-        add(Hit::NoGoMod);
-    }
-    if s.no_pubspec_yaml.is_match(text) {
-        add(Hit::NoPubspecYaml);
-    }
-    if s.no_terraform_config.is_match(text) {
-        add(Hit::NoTerraformConfig);
-    }
-    if s.no_dockerfile.is_match(text) {
-        add(Hit::NoDockerfile);
-    }
-    if s.no_chart_yaml.is_match(text) {
-        add(Hit::NoChartYaml);
-    }
-    for captures in s.cargo_package.captures_iter(text) {
-        add(Hit::CargoPackage(captures[1].to_owned()));
-    }
-    for captures in s.cargo_target.captures_iter(text) {
-        let kind = match &captures[1] {
-            "bin" => "bin",
-            "test" => "test",
-            "example" => "example",
-            _ => "bench",
-        };
-        add(Hit::CargoTarget(kind, captures[2].to_owned()));
-    }
-    for captures in s
-        .cargo_command
-        .captures_iter(text)
-        .chain(s.git_command.captures_iter(text))
-    {
-        add(Hit::NoSuchCommand(captures[1].to_owned()));
-    }
-    for pattern in &s.missing_script {
-        for captures in pattern.captures_iter(text) {
-            add(Hit::MissingScript(captures[1].to_owned()));
+    for (pattern, sig) in SIGNATURES.iter() {
+        match sig {
+            Sig::Plain(hit) => {
+                if pattern.is_match(text) {
+                    add(hit.clone());
+                }
+            }
+            Sig::PlainWith(needle, hit) => {
+                if pattern.is_match(text) && text.contains(needle) {
+                    add(hit.clone());
+                }
+            }
+            Sig::Capture(build) => {
+                for captures in pattern.captures_iter(text) {
+                    add(build(captures[1].to_owned()));
+                }
+            }
+            Sig::CargoTarget => {
+                for captures in pattern.captures_iter(text) {
+                    let kind = match &captures[1] {
+                        "bin" => "bin",
+                        "test" => "test",
+                        "example" => "example",
+                        _ => "bench",
+                    };
+                    add(Hit::CargoTarget(kind, captures[2].to_owned()));
+                }
+            }
+            Sig::GitOption => {
+                for captures in pattern.captures_iter(text) {
+                    let dashes = if &captures[1] == "switch" { "-" } else { "--" };
+                    add(Hit::UnknownOption(format!("{dashes}{}", &captures[2])));
+                }
+            }
+            Sig::Getopt => {
+                for captures in pattern.captures_iter(text) {
+                    let c = captures
+                        .get(1)
+                        .or(captures.get(2))
+                        .map_or("", |m| m.as_str());
+                    // `-- '-'` cannot name the flag.
+                    if c != "-" && !c.is_empty() {
+                        add(Hit::UnknownOption(format!("-{c}")));
+                    }
+                }
+            }
         }
-    }
-    for pattern in &s.options {
-        for captures in pattern.captures_iter(text) {
-            add(Hit::UnknownOption(option_name(&captures[1])));
-        }
-    }
-    for captures in s.git_option.captures_iter(text) {
-        let dashes = if &captures[1] == "switch" { "-" } else { "--" };
-        add(Hit::UnknownOption(format!("{dashes}{}", &captures[2])));
-    }
-    for captures in s.getopt.captures_iter(text) {
-        let c = captures
-            .get(1)
-            .or(captures.get(2))
-            .map_or("", |m| m.as_str());
-        // `-- '-'` cannot name the flag.
-        if c != "-" && !c.is_empty() {
-            add(Hit::UnknownOption(format!("-{c}")));
-        }
-    }
-    for captures in s.required.captures_iter(text) {
-        add(Hit::RequiredOption(captures[1].to_owned()));
-    }
-    for captures in s
-        .pytest_path
-        .captures_iter(text)
-        .chain(s.node_path.captures_iter(text))
-    {
-        add(Hit::TestPath(captures[1].to_owned()));
-    }
-    if s.workspace.is_match(text) {
-        add(Hit::WorkspaceProtocol);
-    }
-    for captures in s.corepack.captures_iter(text) {
-        add(Hit::Corepack(captures[1].to_owned()));
-    }
-    if s.dart_codegen.is_match(text) {
-        add(Hit::DartCodegen);
-    }
-    if s.flutter_pub_get.is_match(text) {
-        add(Hit::FlutterPubGet);
-    }
-    if s.flutter_sdk_mismatch.is_match(text) {
-        add(Hit::FlutterSdkMismatch);
-    }
-    if s.terraform_upgrade.is_match(text) {
-        add(Hit::TerraformUpgrade);
-    }
-    if s.terraform_init.is_match(text) {
-        add(Hit::TerraformInit);
-    }
-    if s.terraform_state_lock.is_match(text) {
-        add(Hit::TerraformStateLock);
-    }
-    for captures in s.terraform_workspace.captures_iter(text) {
-        add(Hit::TerraformWorkspace(captures[1].to_owned()));
-    }
-    if s.terraform_workspace_error.is_match(text) {
-        add(Hit::TerraformWorkspaceError);
-    }
-    if s.helm_deps.is_match(text) {
-        add(Hit::HelmDeps);
-    }
-    if s.kubectl_not_found.is_match(text) {
-        add(Hit::KubectlNotFound);
-    }
-    for captures in s.kubectl_empty_ns.captures_iter(text) {
-        add(Hit::KubectlEmptyNamespace(captures[1].to_owned()));
-    }
-    if s.kubectl_context.is_match(text) {
-        add(Hit::KubectlContext);
-    }
-    if s.docker_daemon.is_match(text) {
-        add(Hit::DockerDaemon);
-    }
-    if s.docker_buildx.is_match(text) {
-        add(Hit::DockerBuildx);
-    }
-    if s.docker_build_failed.is_match(text) {
-        add(Hit::DockerBuildFailed);
-    }
-    if s.uv_sync.is_match(text) {
-        add(Hit::UvSync);
-    }
-    if s.module_not_found.is_match(text) {
-        add(Hit::ModuleNotFound);
-    }
-    for captures in s.uv_package.captures_iter(text) {
-        add(Hit::UvPackage(captures[1].to_owned()));
-    }
-    if s.pnpm_filter.is_match(text) {
-        add(Hit::PnpmFilter);
     }
     hits
 }
@@ -1011,6 +913,15 @@ pub struct Analysis {
     pub nested_checkout: u64,
 }
 
+impl Wrong {
+    fn cmd(f: &Cmd) -> Self {
+        Self::Command {
+            dir: f.dir.clone(),
+            argv: f.argv.clone(),
+        }
+    }
+}
+
 struct Outcome {
     class: Class,
     key: Vec<(&'static str, String)>,
@@ -1018,6 +929,43 @@ struct Outcome {
     wrong: Option<Wrong>,
     typo: bool,
     nested: bool,
+}
+
+impl Outcome {
+    fn new(class: Class, key: Vec<(&'static str, String)>, wrong: Option<Wrong>) -> Self {
+        Self {
+            class,
+            key,
+            context: Vec::new(),
+            wrong,
+            typo: false,
+            nested: false,
+        }
+    }
+
+    fn cmd(class: Class, key: Vec<(&'static str, String)>, f: &Cmd) -> Self {
+        Self::new(class, key, Some(Wrong::cmd(f)))
+    }
+
+    fn with_dir(mut self, dir: &str) -> Self {
+        self.context.push(("dir", dir.to_owned()));
+        self
+    }
+
+    fn with_context(mut self, context: Vec<(&'static str, String)>) -> Self {
+        self.context = context;
+        self
+    }
+
+    fn with_typo(mut self, typo: bool) -> Self {
+        self.typo = typo;
+        self
+    }
+
+    fn with_nested(mut self, nested: bool) -> Self {
+        self.nested = nested;
+        self
+    }
 }
 
 struct Thread<'e> {
@@ -1338,13 +1286,13 @@ fn thread_has(thread: &Thread, event: &Event, kind: &Hit) -> bool {
     thread.has(at, kind)
 }
 
-/// The first later event in the thread, within the window, that pairs with event `at`.
-fn find<'e>(
+/// Scan later events in the thread within the time and event window.
+fn scan_window<'e, T>(
     thread: &Thread<'e>,
     at: usize,
     any_status: bool,
-    mut pair: impl FnMut(&'e Event, &'e Cmd) -> Option<Outcome>,
-) -> Option<(usize, Outcome)> {
+    mut check: impl FnMut(usize, &'e Event) -> Option<T>,
+) -> Option<T> {
     let start = thread.events[at].time_ms;
     let mut seen = 0;
     for (later, &event) in thread.events.iter().enumerate().skip(at + 1) {
@@ -1361,14 +1309,23 @@ fn find<'e>(
         if !any_status && event.status != Status::Code(0) {
             continue;
         }
-        let Some(g) = event.simple() else {
-            continue;
-        };
-        if let Some(outcome) = pair(event, g) {
-            return Some((later, outcome));
+        if let Some(found) = check(later, event) {
+            return Some(found);
         }
     }
     None
+}
+
+/// The first later event in the thread, within the window, that pairs with event `at`.
+fn find<'e>(
+    thread: &Thread<'e>,
+    at: usize,
+    any_status: bool,
+    mut pair: impl FnMut(&'e Event, &'e Cmd) -> Option<Outcome>,
+) -> Option<(usize, Outcome)> {
+    scan_window(thread, at, any_status, |later, event| {
+        Some((later, pair(event, event.simple()?)?))
+    })
 }
 
 /// The first later successful prerequisite command (standalone or inside a chain)
@@ -1391,22 +1348,7 @@ fn find_prereq(thread: &Thread, at: usize, hit: &Hit, f: &Cmd) -> Option<(usize,
     ) {
         return None;
     }
-    let start = thread.events[at].time_ms;
-    let mut seen = 0;
-    for (later, &event) in thread.events.iter().enumerate().skip(at + 1) {
-        if event.time_ms.saturating_sub(start) > WINDOW_MS {
-            break;
-        }
-        if event.status == Status::Unknown {
-            continue;
-        }
-        seen += 1;
-        if seen > WINDOW_EVENTS {
-            break;
-        }
-        if event.status != Status::Code(0) {
-            continue;
-        }
+    scan_window(thread, at, false, |later, event| {
         for cmd in event.commands() {
             let Some(outcome) = prerequisite_step(hit, f, cmd) else {
                 continue;
@@ -1418,8 +1360,7 @@ fn find_prereq(thread: &Thread, at: usize, hit: &Hit, f: &Cmd) -> Option<(usize,
                 .take(WINDOW_EVENTS)
                 .any(|(offset, retry)| {
                     retry.time_ms.saturating_sub(event.time_ms) <= WINDOW_MS
-                        && retry.status != Status::Code(0)
-                        && retry.status != Status::Unknown
+                        && !matches!(retry.status, Status::Code(0) | Status::Unknown)
                         && retry
                             .simple()
                             .is_some_and(|c| c.argv == f.argv && c.same_place(f))
@@ -1429,8 +1370,8 @@ fn find_prereq(thread: &Thread, at: usize, hit: &Hit, f: &Cmd) -> Option<(usize,
                 return Some((later, outcome));
             }
         }
-    }
-    None
+        None
+    })
 }
 
 fn pair(hit: &Hit, event: &Event, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome> {
@@ -1473,6 +1414,13 @@ fn pair(hit: &Hit, event: &Event, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome
     }
 }
 
+fn uv_stem(argv: &[String]) -> String {
+    match argv.get(1).map(String::as_str) {
+        Some(sub) if !sub.starts_with('-') => format!("uv {sub}"),
+        _ => "uv".to_owned(),
+    }
+}
+
 fn wrong_directory(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     if g.argv != f.argv || f.same_place(g) {
         return None;
@@ -1481,24 +1429,22 @@ fn wrong_directory(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     if !nested && f.dir == g.dir {
         return None;
     }
-    Some(Outcome {
-        class: Class::WrongDirectory,
-        key: vec![
-            ("program", f.program().to_owned()),
-            ("from", f.dir.clone()),
-            ("to", g.dir.clone()),
-        ],
-        context: vec![
+    Some(
+        Outcome::cmd(
+            Class::WrongDirectory,
+            vec![
+                ("program", f.program().to_owned()),
+                ("from", f.dir.clone()),
+                ("to", g.dir.clone()),
+            ],
+            f,
+        )
+        .with_context(vec![
             ("manifest", hit.manifest()?.to_owned()),
             ("command", stem(&f.argv)),
-        ],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        typo: false,
-        nested,
-    })
+        ])
+        .with_nested(nested),
+    )
 }
 
 /// Split a package-manager script invocation (`npm run X ...`, `npm test ...`,
@@ -1528,22 +1474,23 @@ fn missing_script(name: &str, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     if f_mgr != g_mgr || x != name || y == x || f_tail != g_tail {
         return None;
     }
-    Some(Outcome {
-        class: Class::UnknownTarget,
-        typo: typo(x, y),
-        key: vec![
-            ("kind", "script".to_owned()),
-            ("stem", format!("{f_mgr} run")),
-            ("name", x.to_owned()),
-            ("replacement", y.to_owned()),
-        ],
-        context: vec![("dir", g.dir.clone())],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: canonical(&f.argv),
-        }),
-        nested: false,
-    })
+    Some(
+        Outcome::new(
+            Class::UnknownTarget,
+            vec![
+                ("kind", "script".to_owned()),
+                ("stem", format!("{f_mgr} run")),
+                ("name", x.to_owned()),
+                ("replacement", y.to_owned()),
+            ],
+            Some(Wrong::Command {
+                dir: f.dir.clone(),
+                argv: canonical(&f.argv),
+            }),
+        )
+        .with_dir(&g.dir)
+        .with_typo(typo(x, y)),
+    )
 }
 
 fn unknown_target(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
@@ -1566,14 +1513,10 @@ fn unknown_target(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         (names.contains(&flag) && flag == other)
             .then(|| (x.to_owned(), y.to_owned(), flag.to_owned()))
     };
-    let (kind, stem_text, x, y, mut context) = match hit {
-        Hit::NoRule(name) if matches!(program, "make" | "gmake") && wrong == *name => (
-            "make",
-            program.to_owned(),
-            wrong.clone(),
-            right.clone(),
-            vec![],
-        ),
+    let (kind, stem_text, x, y, context) = match hit {
+        Hit::NoRule(name) if matches!(program, "make" | "gmake") && wrong == *name => {
+            ("make", program.to_owned(), wrong, right, vec![])
+        }
         Hit::CargoPackage(name) if program == "cargo" => {
             let (x, y, flag) = flag_of(&["-p", "--package"])?;
             (x == *name).then_some(())?;
@@ -1594,13 +1537,7 @@ fn unknown_target(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         Hit::NoSuchCommand(name)
             if matches!(program, "cargo" | "git") && index == 1 && wrong == *name =>
         {
-            (
-                "subcommand",
-                program.to_owned(),
-                wrong.clone(),
-                right.clone(),
-                vec![],
-            )
+            ("subcommand", program.to_owned(), wrong, right, vec![])
         }
         Hit::TerraformWorkspace(name)
             if matches!(program, "terraform" | "tofu")
@@ -1612,19 +1549,15 @@ fn unknown_target(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             (
                 "workspace",
                 format!("{program} workspace select"),
-                wrong.clone(),
-                right.clone(),
+                wrong,
+                right,
                 vec![],
             )
         }
         Hit::UvPackage(name) if program == "uv" => {
             let (x, y, flag) = flag_of(&["-p", "--package"])?;
             (x == *name).then_some(())?;
-            let uv_stem = match f.argv.get(1).map(String::as_str) {
-                Some(sub) if !sub.starts_with('-') => format!("uv {sub}"),
-                _ => "uv".to_owned(),
-            };
-            ("package", uv_stem, x, y, vec![("flag", flag)])
+            ("package", uv_stem(&f.argv), x, y, vec![("flag", flag)])
         }
         Hit::PnpmFilter if program == "pnpm" => {
             let (x, y, flag) = flag_of(&["-F", "--filter"])?;
@@ -1635,23 +1568,25 @@ fn unknown_target(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     if y.is_empty() || y.starts_with('-') {
         return None;
     }
-    context.push(("dir", g.dir.clone()));
-    Some(Outcome {
-        class: Class::UnknownTarget,
-        typo: typo(&x, &y),
-        key: vec![
-            ("kind", kind.to_owned()),
-            ("stem", stem_text),
-            ("name", x),
-            ("replacement", y),
-        ],
-        context,
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: before,
-        }),
-        nested: false,
-    })
+    let is_typo = typo(&x, &y);
+    Some(
+        Outcome::new(
+            Class::UnknownTarget,
+            vec![
+                ("kind", kind.to_owned()),
+                ("stem", stem_text),
+                ("name", x),
+                ("replacement", y),
+            ],
+            Some(Wrong::Command {
+                dir: f.dir.clone(),
+                argv: before,
+            }),
+        )
+        .with_context(context)
+        .with_dir(&g.dir)
+        .with_typo(is_typo),
+    )
 }
 
 fn unknown_option(flag: &str, f: &Cmd, g: &Cmd) -> Option<Outcome> {
@@ -1675,25 +1610,23 @@ fn unknown_option(flag: &str, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             && f.argv.get(index + 1).is_some_and(|w| !w.starts_with('-'));
         (without(1) || takes_value && without(2)).then(String::new)?
     };
-    Some(Outcome {
-        class: Class::UnknownOption,
-        typo: !replacement.is_empty()
-            && typo(
-                flag.trim_start_matches('-'),
-                replacement.trim_start_matches('-'),
-            ),
-        key: vec![
-            ("stem", stem(&f.argv)),
-            ("flag", flag.to_owned()),
-            ("replacement", replacement),
-        ],
-        context: vec![],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
-    })
+    let is_typo = !replacement.is_empty()
+        && typo(
+            flag.trim_start_matches('-'),
+            replacement.trim_start_matches('-'),
+        );
+    Some(
+        Outcome::cmd(
+            Class::UnknownOption,
+            vec![
+                ("stem", stem(&f.argv)),
+                ("flag", flag.to_owned()),
+                ("replacement", replacement),
+            ],
+            f,
+        )
+        .with_typo(is_typo),
+    )
 }
 
 fn missing_option(f: &Cmd, g: &Cmd, required: Option<&String>, event: &Event) -> Option<Outcome> {
@@ -1725,16 +1658,12 @@ fn missing_option(f: &Cmd, g: &Cmd, required: Option<&String>, event: &Event) ->
                     .any(|text| contains_word(&text.body, &flag))
         }
     };
-    named.then(|| Outcome {
-        class: Class::MissingOption,
-        typo: false,
-        key: vec![("stem", stem(&f.argv)), ("flag", flag)],
-        context: vec![],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
+    named.then(|| {
+        Outcome::cmd(
+            Class::MissingOption,
+            vec![("stem", stem(&f.argv)), ("flag", flag)],
+            f,
+        )
     })
 }
 
@@ -1766,21 +1695,19 @@ fn wrong_test_path(path: &str, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome> {
     if from.is_empty() || to.is_empty() || from == to {
         return None;
     }
-    Some(Outcome {
-        class: Class::WrongTestPath,
-        typo: typo(from, to),
-        key: vec![
-            ("stem", stem(&f.argv)),
-            ("from", from.to_owned()),
-            ("to", to.to_owned()),
-        ],
-        context: vec![("dir", f.dir.clone())],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
-    })
+    Some(
+        Outcome::cmd(
+            Class::WrongTestPath,
+            vec![
+                ("stem", stem(&f.argv)),
+                ("from", from.to_owned()),
+                ("to", to.to_owned()),
+            ],
+            f,
+        )
+        .with_dir(&f.dir)
+        .with_typo(typo(from, to)),
+    )
 }
 
 fn wrong_package_manager(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
@@ -1798,17 +1725,14 @@ fn wrong_package_manager(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     {
         return None;
     }
-    Some(Outcome {
-        class: Class::WrongPackageManager,
-        typo: false,
-        key: vec![("from", from.to_owned()), ("to", to.to_owned())],
-        context: vec![("dir", g.dir.clone())],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
-    })
+    Some(
+        Outcome::cmd(
+            Class::WrongPackageManager,
+            vec![("from", from.to_owned()), ("to", to.to_owned())],
+            f,
+        )
+        .with_dir(&g.dir),
+    )
 }
 
 fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
@@ -1820,7 +1744,12 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     let f_sub = f_words.get(1).map(String::as_str).unwrap_or("");
     let g_words = events::unwrap(&g.argv);
     let g_prog = basename(g_words.first()?);
-    let g_has_fvm = basename(g.program()) == "fvm";
+    let g_tail: Vec<&str> = g_words[1..].iter().map(String::as_str).collect();
+    let fvm_prefix = if basename(g.program()) == "fvm" {
+        "fvm "
+    } else {
+        ""
+    };
     let mut context = vec![("dir", g.dir.clone())];
 
     let (kind, prereq, stem_text): (&'static str, String, String) = match hit {
@@ -1829,33 +1758,25 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                 && !f_sub.is_empty()
                 && f_sub != "pub"
                 && matches!(g_prog, "flutter" | "dart")
-                && g_words.get(1).map(String::as_str) == Some("pub")
-                && g_words.get(2).map(String::as_str) == Some("get") =>
+                && matches!(g_tail.as_slice(), ["pub", "get", ..]) =>
         {
-            let prefix = if g_has_fvm { "fvm " } else { "" };
             (
                 "pub_get",
-                format!("{prefix}{g_prog} pub get"),
+                format!("{fvm_prefix}{g_prog} pub get"),
                 stem(&f.argv),
             )
         }
         Hit::DartCodegen if matches!(f_prog, "flutter" | "dart") && !f_sub.is_empty() => {
-            let base = match g_words
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice()
-            {
-                ["dart", "run", "build_runner", "build", ..] => "dart run build_runner build",
-                ["flutter", "pub", "run", "build_runner", "build", ..] => {
+            let base = match (g_prog, g_tail.as_slice()) {
+                ("dart", ["run", "build_runner", "build", ..]) => "dart run build_runner build",
+                ("flutter", ["pub", "run", "build_runner", "build", ..]) => {
                     "flutter pub run build_runner build"
                 }
                 _ => return None,
             };
-            let prefix = if g_has_fvm { "fvm " } else { "" };
-            let delete_flag = if g_words
+            let delete_flag = if g_tail
                 .iter()
-                .any(|w| w == "--delete-conflicting-outputs" || w == "-d")
+                .any(|w| matches!(*w, "--delete-conflicting-outputs" | "-d"))
             {
                 " --delete-conflicting-outputs"
             } else {
@@ -1863,7 +1784,7 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             };
             (
                 "build_runner",
-                format!("{prefix}{base}{delete_flag}"),
+                format!("{fvm_prefix}{base}{delete_flag}"),
                 stem(&f.argv),
             )
         }
@@ -1873,24 +1794,17 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                 && f_sub != "init"
                 && g_prog == f_prog =>
         {
-            let (is_init, run_all) = match (
-                g_words.get(1).map(String::as_str),
-                g_words.get(2).map(String::as_str),
-            ) {
-                (Some("init"), _) => (true, false),
-                (Some("run-all"), Some("init")) => (true, true),
-                _ => (false, false),
+            let run_all = match g_tail.as_slice() {
+                ["init", ..] => false,
+                ["run-all", "init", ..] => true,
+                _ => return None,
             };
-            if !is_init {
-                return None;
-            }
-            let upgrade = g_words.iter().any(|w| w == "-upgrade");
             let base = if run_all {
                 format!("{g_prog} run-all init")
             } else {
                 format!("{g_prog} init")
             };
-            let (kind, prereq) = if upgrade {
+            let (kind, prereq) = if g_tail.contains(&"-upgrade") {
                 ("tf_upgrade", format!("{base} -upgrade"))
             } else if matches!(hit, Hit::TerraformUpgrade) {
                 return None;
@@ -1903,12 +1817,11 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             if matches!(f_prog, "terraform" | "tofu" | "terragrunt")
                 && !f_sub.is_empty()
                 && f_sub != "workspace"
-                && g_prog == f_prog
-                && g_words.get(1).map(String::as_str) == Some("workspace")
-                && matches!(g_words.get(2).map(String::as_str), Some("select" | "new")) =>
+                && g_prog == f_prog =>
         {
-            let action = g_words[2].as_str();
-            let ws = g_words.get(3)?.as_str();
+            let ["workspace", action @ ("select" | "new"), ws, ..] = g_tail.as_slice() else {
+                return None;
+            };
             if ws.is_empty() || ws.starts_with('-') {
                 return None;
             }
@@ -1922,20 +1835,15 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             if f_prog == "helm"
                 && !f_sub.is_empty()
                 && !matches!(f_sub, "dependency" | "dep")
-                && g_prog == "helm"
-                && matches!(
-                    g_words.get(1).map(String::as_str),
-                    Some("dependency" | "dep")
-                ) =>
+                && g_prog == "helm" =>
         {
-            let action = match g_words.get(2).map(String::as_str) {
-                Some("update" | "up") => "update",
-                Some("build") => "build",
+            let (action, rest) = match g_tail.as_slice() {
+                ["dependency" | "dep", "update" | "up", rest @ ..] => ("update", rest),
+                ["dependency" | "dep", "build", rest @ ..] => ("build", rest),
                 _ => return None,
             };
-            if let Some(chart_dir) = g_words
+            if let Some(chart_dir) = rest
                 .iter()
-                .skip(3)
                 .find(|w| !w.starts_with('-') && !w.starts_with('/'))
             {
                 context.push(("chart_dir", chart_dir.trim_start_matches("./").to_owned()));
@@ -1946,14 +1854,10 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                 stem(&f.argv),
             )
         }
-        Hit::KubectlContext
-            if f_prog == "kubectl"
-                && f_sub != "config"
-                && g_prog == "kubectl"
-                && g_words.get(1).map(String::as_str) == Some("config")
-                && g_words.get(2).map(String::as_str) == Some("use-context") =>
-        {
-            let ctx = g_words.get(3)?.as_str();
+        Hit::KubectlContext if f_prog == "kubectl" && f_sub != "config" && g_prog == "kubectl" => {
+            let ["config", "use-context", ctx, ..] = g_tail.as_slice() else {
+                return None;
+            };
             if !safe_kubectl_context(ctx) {
                 return None;
             }
@@ -1964,28 +1868,20 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             )
         }
         Hit::DockerDaemon if f_prog == "docker" && g_prog == "docker" => {
-            let prereq = match (
-                g_words.get(1).map(String::as_str),
-                g_words.get(2).map(String::as_str),
-                g_words.get(3).map(String::as_str),
-            ) {
-                (Some("context"), Some("use"), Some(ctx))
-                    if !ctx.is_empty() && !ctx.starts_with('-') =>
-                {
-                    format!("docker context use {ctx}")
-                }
-                (Some("buildx"), Some("use"), Some(builder))
-                    if !builder.is_empty() && !builder.starts_with('-') =>
-                {
-                    format!("docker buildx use {builder}")
-                }
-                _ => return None,
+            let [sub @ ("context" | "buildx"), "use", target, ..] = g_tail.as_slice() else {
+                return None;
             };
-            ("docker_context", prereq, docker_build_stem(&f.argv))
+            if target.is_empty() || target.starts_with('-') {
+                return None;
+            }
+            (
+                "docker_context",
+                format!("docker {sub} use {target}"),
+                docker_build_stem(&f.argv),
+            )
         }
         Hit::UvSync | Hit::ModuleNotFound
             if g_prog == "uv"
-                && matches!(g_words.get(1).map(String::as_str), Some("sync" | "lock"))
                 && (basename(f.program()) == "uv"
                     && !matches!(
                         f.argv.get(1).map(String::as_str),
@@ -1993,12 +1889,11 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                     )
                     || matches!(f_prog, "python" | "python3" | "pytest" | "ruff" | "mypy")) =>
         {
-            let action = g_words[1].as_str();
+            let [action @ ("sync" | "lock"), ..] = g_tail.as_slice() else {
+                return None;
+            };
             let target_stem = if basename(f.program()) == "uv" {
-                match f.argv.get(1).map(String::as_str) {
-                    Some(sub) if !sub.starts_with('-') => format!("uv {sub}"),
-                    _ => "uv".to_owned(),
-                }
+                uv_stem(&f.argv)
             } else {
                 stem(&f.argv)
             };
@@ -2007,18 +1902,18 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         _ => return None,
     };
 
-    Some(Outcome {
-        class: Class::PrerequisiteStep,
-        typo: false,
-        key: vec![
-            ("kind", kind.to_owned()),
-            ("prereq", prereq),
-            ("stem", stem_text),
-        ],
-        context,
-        wrong: None,
-        nested: false,
-    })
+    Some(
+        Outcome::new(
+            Class::PrerequisiteStep,
+            vec![
+                ("kind", kind.to_owned()),
+                ("prereq", prereq),
+                ("stem", stem_text),
+            ],
+            None,
+        )
+        .with_context(context),
+    )
 }
 
 fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
@@ -2026,48 +1921,40 @@ fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         return None;
     }
     let f_prog = basename(f.program());
+    let g_prog = basename(g.program());
     let (kind, from, to): (&'static str, String, String) = match hit {
-        Hit::FlutterSdkMismatch if matches!(f_prog, "flutter" | "dart") => {
-            if basename(g.program()) != "fvm"
-                || g.argv.len() != f.argv.len() + 1
-                || g.argv.get(1).map(String::as_str) != Some(f_prog)
-                || g.argv[2..] != f.argv[1..]
-            {
-                return None;
-            }
+        Hit::FlutterSdkMismatch
+            if matches!(f_prog, "flutter" | "dart")
+                && g_prog == "fvm"
+                && g.argv.len() == f.argv.len() + 1
+                && g.argv.get(1).map(String::as_str) == Some(f_prog)
+                && g.argv[2..] == f.argv[1..] =>
+        {
             ("fvm", f_prog.to_owned(), format!("fvm {f_prog}"))
         }
         Hit::ModuleNotFound
-            if matches!(f_prog, "python" | "python3" | "pytest" | "ruff" | "mypy") =>
+            if matches!(f_prog, "python" | "python3" | "pytest" | "ruff" | "mypy")
+                && g_prog == "uv"
+                && g.argv.get(1).map(String::as_str) == Some("run")
+                && g.argv.len() == f.argv.len() + 2
+                && g.argv[3..] == f.argv[1..] =>
         {
-            if basename(g.program()) != "uv"
-                || g.argv.get(1).map(String::as_str) != Some("run")
-                || g.argv.len() != f.argv.len() + 2
-                || g.argv[3..] != f.argv[1..]
-            {
-                return None;
-            }
             let inner = basename(&g.argv[2]);
             let same_tool = inner == f_prog
                 || matches!(
                     (f_prog, inner),
                     ("python", "python3") | ("python3", "python")
                 );
-            if !same_tool {
-                return None;
-            }
-            ("uv", f_prog.to_owned(), format!("uv run {inner}"))
+            same_tool.then(|| ("uv", f_prog.to_owned(), format!("uv run {inner}")))?
         }
         Hit::DockerBuildx
-            if f_prog == "docker" && f.argv.get(1).map(String::as_str) == Some("build") =>
+            if f_prog == "docker"
+                && f.argv.get(1).map(String::as_str) == Some("build")
+                && g_prog == "docker"
+                && g.argv.get(1).map(String::as_str) == Some("buildx")
+                && g.argv.get(2).map(String::as_str) == Some("build")
+                && g.argv[3..] == f.argv[2..] =>
         {
-            if basename(g.program()) != "docker"
-                || g.argv.get(1).map(String::as_str) != Some("buildx")
-                || g.argv.get(2).map(String::as_str) != Some("build")
-                || g.argv[3..] != f.argv[2..]
-            {
-                return None;
-            }
             (
                 "buildx",
                 "docker build".to_owned(),
@@ -2076,17 +1963,14 @@ fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         }
         _ => return None,
     };
-    Some(Outcome {
-        class: Class::ToolchainWrapper,
-        typo: false,
-        key: vec![("kind", kind.to_owned()), ("from", from), ("to", to)],
-        context: vec![("dir", g.dir.clone())],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
-    })
+    Some(
+        Outcome::cmd(
+            Class::ToolchainWrapper,
+            vec![("kind", kind.to_owned()), ("from", from), ("to", to)],
+            f,
+        )
+        .with_dir(&g.dir),
+    )
 }
 
 fn terraform_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
@@ -2104,21 +1988,18 @@ fn terraform_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     };
     let valid = match hit {
         Hit::TerraformUpgrade => {
-            matches!(f.argv.get(1).map(String::as_str), Some("init")) && flag == "-upgrade"
+            f.argv.get(1).map(String::as_str) == Some("init") && flag == "-upgrade"
         }
         Hit::TerraformStateLock => flag == "-lock=false",
         _ => false,
     };
-    valid.then(|| Outcome {
-        class: Class::MissingOption,
-        typo: false,
-        key: vec![("stem", stem(&f.argv)), ("flag", flag.clone())],
-        context: vec![("dir", g.dir.clone())],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
+    valid.then(|| {
+        Outcome::cmd(
+            Class::MissingOption,
+            vec![("stem", stem(&f.argv)), ("flag", flag.clone())],
+            f,
+        )
+        .with_dir(&g.dir)
     })
 }
 
@@ -2205,17 +2086,11 @@ fn kubectl_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         if !from_value.is_empty() {
             key.push(("from", from_value.to_owned()));
         }
-        return Some(Outcome {
-            class: Class::MissingOption,
-            typo: !from_value.is_empty() && typo(from_value, value),
-            key,
-            context: vec![("dir", g.dir.clone())],
-            wrong: Some(Wrong::Command {
-                dir: f.dir.clone(),
-                argv: f.argv.clone(),
-            }),
-            nested: false,
-        });
+        return Some(
+            Outcome::cmd(Class::MissingOption, key, f)
+                .with_dir(&g.dir)
+                .with_typo(!from_value.is_empty() && typo(from_value, value)),
+        );
     }
     // Also recognize adding `-A` / `--all-namespaces` on empty namespace output.
     if matches!(hit, Hit::KubectlEmptyNamespace(_))
@@ -2223,17 +2098,14 @@ fn kubectl_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
         && let [flag] = added.as_slice()
         && matches!(flag.as_str(), "-A" | "--all-namespaces")
     {
-        return Some(Outcome {
-            class: Class::MissingOption,
-            typo: false,
-            key: vec![("stem", "kubectl".to_owned()), ("flag", flag.clone())],
-            context: vec![("dir", g.dir.clone())],
-            wrong: Some(Wrong::Command {
-                dir: f.dir.clone(),
-                argv: f.argv.clone(),
-            }),
-            nested: false,
-        });
+        return Some(
+            Outcome::cmd(
+                Class::MissingOption,
+                vec![("stem", "kubectl".to_owned()), ("flag", flag.clone())],
+                f,
+            )
+            .with_dir(&g.dir),
+        );
     }
     None
 }
@@ -2265,6 +2137,21 @@ fn docker_build_stem(argv: &[String]) -> String {
     }
 }
 
+fn added_flag_val<'a>(
+    added: &'a [String],
+    sep_flags: &[&str],
+    eq_flags: &[&str],
+) -> Option<(&'a str, &'a str, bool)> {
+    match added {
+        [flag, val] if sep_flags.contains(&flag.as_str()) => Some((flag, val, true)),
+        [word] => {
+            let (flag, val) = word.split_once('=')?;
+            eq_flags.contains(&flag).then_some((flag, val, false))
+        }
+        _ => None,
+    }
+}
+
 fn docker_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     let prog = basename(f.program());
     if !matches!(prog, "docker" | "podman") || basename(g.program()) != prog || !f.same_place(g) {
@@ -2272,26 +2159,14 @@ fn docker_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
     }
     let added = added_words(&f.argv, &g.argv)?;
     let (stem_text, flag, value): (String, String, Option<String>) = match hit {
-        Hit::DockerBuildFailed if is_docker_build(&f.argv) => match added.as_slice() {
-            [flag] if matches!(flag.as_str(), "--no-cache" | "--pull") => {
+        Hit::DockerBuildFailed if is_docker_build(&f.argv) => {
+            if let [flag] = added.as_slice()
+                && matches!(flag.as_str(), "--no-cache" | "--pull")
+            {
                 (docker_build_stem(&f.argv), flag.clone(), None)
-            }
-            [flag, spec] if flag == "--build-arg" => {
-                let arg_name = spec.split_once('=').map_or(spec.as_str(), |(k, _)| k);
-                if arg_name.is_empty()
-                    || arg_name.starts_with('-')
-                    || privacy::is_secret_name(arg_name)
-                {
-                    return None;
-                }
-                (
-                    docker_build_stem(&f.argv),
-                    "--build-arg".to_owned(),
-                    Some(arg_name.to_owned()),
-                )
-            }
-            [word] if word.starts_with("--build-arg=") => {
-                let spec = &word["--build-arg=".len()..];
+            } else if let Some((_, spec, _)) =
+                added_flag_val(&added, &["--build-arg"], &["--build-arg"])
+            {
                 let arg_name = spec.split_once('=').map_or(spec, |(k, _)| k);
                 if arg_name.is_empty()
                     || arg_name.starts_with('-')
@@ -2304,76 +2179,48 @@ fn docker_option(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                     "--build-arg".to_owned(),
                     Some(arg_name.to_owned()),
                 )
+            } else {
+                return None;
             }
-            _ => return None,
-        },
-        Hit::NoDockerfile if is_docker_build(&f.argv) => match added.as_slice() {
-            [flag, path] if matches!(flag.as_str(), "-f" | "--file") => {
-                if path.is_empty()
-                    || path.starts_with('-')
-                    || path.starts_with('/')
-                    || path.contains("..")
-                {
-                    return None;
-                }
-                (docker_build_stem(&f.argv), flag.clone(), Some(path.clone()))
+        }
+        Hit::NoDockerfile if is_docker_build(&f.argv) => {
+            let (flag, path, sep) = added_flag_val(&added, &["-f", "--file"], &["--file"])?;
+            if path.is_empty()
+                || (sep && path.starts_with('-'))
+                || path.starts_with('/')
+                || path.contains("..")
+            {
+                return None;
             }
-            [word] if word.starts_with("--file=") => {
-                let path = &word["--file=".len()..];
-                if path.is_empty() || path.starts_with('/') || path.contains("..") {
-                    return None;
-                }
-                (
-                    docker_build_stem(&f.argv),
-                    "--file".to_owned(),
-                    Some(path.to_owned()),
-                )
+            (
+                docker_build_stem(&f.argv),
+                flag.to_owned(),
+                Some(path.to_owned()),
+            )
+        }
+        Hit::DockerDaemon => {
+            let (flag, val, _) = added_flag_val(
+                &added,
+                &["--context", "--builder"],
+                &["--context", "--builder"],
+            )?;
+            if val.is_empty() || val.starts_with('-') {
+                return None;
             }
-            _ => return None,
-        },
-        Hit::DockerDaemon => match added.as_slice() {
-            [flag, val] if matches!(flag.as_str(), "--context" | "--builder") => {
-                if val.is_empty() || val.starts_with('-') {
-                    return None;
-                }
-                let st = if flag == "--context" {
-                    prog.to_owned()
-                } else {
-                    docker_build_stem(&f.argv)
-                };
-                (st, flag.clone(), Some(val.clone()))
-            }
-            [word] if word.starts_with("--context=") || word.starts_with("--builder=") => {
-                let (flag, val) = word.split_once('=')?;
-                if val.is_empty() || val.starts_with('-') {
-                    return None;
-                }
-                let st = if flag == "--context" {
-                    prog.to_owned()
-                } else {
-                    docker_build_stem(&f.argv)
-                };
-                (st, flag.to_owned(), Some(val.to_owned()))
-            }
-            _ => return None,
-        },
+            let st = if flag == "--context" {
+                prog.to_owned()
+            } else {
+                docker_build_stem(&f.argv)
+            };
+            (st, flag.to_owned(), Some(val.to_owned()))
+        }
         _ => return None,
     };
     let mut key = vec![("stem", stem_text), ("flag", flag)];
     if let Some(value) = value {
         key.push(("value", value));
     }
-    Some(Outcome {
-        class: Class::MissingOption,
-        typo: false,
-        key,
-        context: vec![("dir", g.dir.clone())],
-        wrong: Some(Wrong::Command {
-            dir: f.dir.clone(),
-            argv: f.argv.clone(),
-        }),
-        nested: false,
-    })
+    Some(Outcome::cmd(Class::MissingOption, key, f).with_dir(&g.dir))
 }
 
 /// Which runner ran no tests: cargo printed only `running 0 tests` lines with nothing
@@ -2424,19 +2271,19 @@ fn empty_tests(runner: Runner, f: &Cmd, g_event: &Event, g: &Cmd) -> Option<Outc
     } else {
         return None;
     };
-    Some(Outcome {
-        class: Class::EmptyTests,
-        typo: false,
-        key: vec![
-            ("form", form.to_owned()),
-            ("stem", stem(&f.argv)),
-            ("fix", fix),
-            ("from", f.dir.clone()),
-        ],
-        context: vec![],
-        wrong: Some(wrong),
-        nested,
-    })
+    Some(
+        Outcome::new(
+            Class::EmptyTests,
+            vec![
+                ("form", form.to_owned()),
+                ("stem", stem(&f.argv)),
+                ("fix", fix),
+                ("from", f.dir.clone()),
+            ],
+            Some(wrong),
+        )
+        .with_nested(nested),
+    )
 }
 
 fn test_pointer(event: &Event) -> Pointer {
@@ -2475,24 +2322,9 @@ fn alternative(
     operand: &str,
     failed: &Cmd,
 ) -> Option<(usize, String, String)> {
-    let event = thread.events[at];
     let lead = if kind == Missing::Module { 3 } else { 1 };
     let args = &failed.argv[lead..];
-    let mut seen = 0;
-    for (later, &next) in thread.events.iter().enumerate().skip(at + 1) {
-        if next.time_ms.saturating_sub(event.time_ms) > WINDOW_MS {
-            break;
-        }
-        if next.status == Status::Unknown {
-            continue;
-        }
-        seen += 1;
-        if seen > WINDOW_EVENTS {
-            break;
-        }
-        if next.status != Status::Code(0) {
-            continue;
-        }
+    scan_window(thread, at, false, |later, next| {
         for cmd in next.commands() {
             if cmd.argv.len() <= args.len() || cmd.argv[cmd.argv.len() - args.len()..] != *args {
                 continue;
@@ -2508,8 +2340,8 @@ fn alternative(
                 return Some((later, words.join(" "), cmd.dir.clone()));
             }
         }
-    }
-    None
+        None
+    })
 }
 
 fn related(kind: Missing, operand: &str, failed: &Cmd, words: &[String]) -> bool {
@@ -2668,26 +2500,13 @@ fn test_run(cmd: &Cmd, event: &Event) -> bool {
 
 /// A search or comparison that exits 1 to say it found nothing.
 fn query_exit(cmd: &Cmd, code: i32) -> bool {
+    const QUERY_PROGS: &[&str] = &[
+        "grep", "egrep", "fgrep", "rg", "ag", "ack", "diff", "cmp", "test", "[", "which", "pgrep",
+    ];
+    let (prog, sub) = (basename(cmd.program()), cmd.argv.get(1).map(String::as_str));
     code == 1
-        && matches!(
-            (basename(cmd.program()), cmd.argv.get(1).map(String::as_str)),
-            (
-                "grep"
-                    | "egrep"
-                    | "fgrep"
-                    | "rg"
-                    | "ag"
-                    | "ack"
-                    | "diff"
-                    | "cmp"
-                    | "test"
-                    | "["
-                    | "which"
-                    | "pgrep",
-                _,
-            ) | ("git", Some("grep"))
-                | ("command", Some("-v"))
-        )
+        && (QUERY_PROGS.contains(&prog)
+            || matches!((prog, sub), ("git", Some("grep")) | ("command", Some("-v"))))
 }
 
 /// The program and subcommand, as in `cargo test`, keeping a relative program as
@@ -2864,24 +2683,24 @@ pub fn scope(class: Class, slots: &BTreeMap<String, String>) -> Scope {
             }
         }
         Class::MissingOption => {
+            const PROJECT_TOOLS: &[&str] = &[
+                "terraform",
+                "tofu",
+                "terragrunt",
+                "kubectl",
+                "helm",
+                "docker",
+                "podman",
+                "flutter",
+                "dart",
+                "uv",
+            ];
             let head = get("stem").split(' ').next().unwrap_or("");
             if head == "kubectl" && get("flag") == "--context" {
                 Scope::Machine
             } else if head.contains('/')
                 || slots.contains_key("value")
-                || matches!(
-                    head,
-                    "terraform"
-                        | "tofu"
-                        | "terragrunt"
-                        | "kubectl"
-                        | "helm"
-                        | "docker"
-                        | "podman"
-                        | "flutter"
-                        | "dart"
-                        | "uv"
-                )
+                || PROJECT_TOOLS.contains(&head)
             {
                 Scope::Project
             } else {
@@ -2890,6 +2709,22 @@ pub fn scope(class: Class, slots: &BTreeMap<String, String>) -> Scope {
         }
         Class::PrerequisiteStep if get("kind") == "kubectl_context" => Scope::Machine,
         _ => Scope::Project,
+    }
+}
+
+const DOCKER_MANIFESTS: &[&str] = &[
+    "Dockerfile",
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+];
+
+fn at_dir(root: &Path, dir: &str) -> PathBuf {
+    if dir.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(dir)
     }
 }
 
@@ -2910,11 +2745,7 @@ fn find_tf_file(dir: &Path) -> Option<String> {
 fn find_upward(root: &Path, start: &str, names: &[&str]) -> Option<String> {
     let mut dir = start.to_owned();
     loop {
-        let base = if dir.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&dir)
-        };
+        let base = at_dir(root, &dir);
         if let Some(name) = names.iter().find(|name| base.join(name).is_file()) {
             return Some(joined(&dir, name));
         }
@@ -2927,11 +2758,7 @@ fn find_upward(root: &Path, start: &str, names: &[&str]) -> Option<String> {
 
 /// Find a Terraform/OpenTofu/Terragrunt manifest in `dir`.
 fn find_tf_manifest(root: &Path, dir: &str) -> Option<String> {
-    let base = if dir.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(dir)
-    };
+    let base = at_dir(root, dir);
     for name in ["terragrunt.hcl", ".terraform.lock.hcl"] {
         if base.join(name).is_file() {
             return Some(joined(dir, name));
@@ -2943,37 +2770,20 @@ fn find_tf_manifest(root: &Path, dir: &str) -> Option<String> {
 /// Verify that `dir/value` is a regular file (not a symlink) whose canonical path
 /// remains inside the canonical workspace `root`.
 fn workspace_regular_file(root: &Path, dir: &str, value: &str) -> bool {
+    let safe_rel = |p: &Path| {
+        p.components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    };
     let rel = Path::new(value);
-    if value.is_empty()
-        || !rel
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-    {
+    if value.is_empty() || !safe_rel(rel) || (!dir.is_empty() && !safe_rel(Path::new(dir))) {
         return false;
     }
-    let base = if dir.is_empty() {
-        root.to_path_buf()
-    } else {
-        let dir_path = Path::new(dir);
-        if !dir_path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-        {
-            return false;
-        }
-        root.join(dir_path)
-    };
-    let candidate = base.join(rel);
-    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-        return false;
-    };
-    if !meta.is_file() {
+    let candidate = at_dir(root, dir).join(rel);
+    if !std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
         return false;
     }
-    let Ok(canonical_root) = root.canonicalize() else {
-        return false;
-    };
-    let Ok(canonical_file) = candidate.canonicalize() else {
+    let (Ok(canonical_root), Ok(canonical_file)) = (root.canonicalize(), candidate.canonicalize())
+    else {
         return false;
     };
     canonical_file.starts_with(&canonical_root)
@@ -2982,13 +2792,7 @@ fn workspace_regular_file(root: &Path, dir: &str, value: &str) -> bool {
 /// Confirm a rule against the current tree, `PATH` or `$SHELL`, without running anything.
 pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, String>) -> Check {
     let get = |name: &str| slots.get(name).map_or("", String::as_str);
-    let at = |dir: &str| {
-        if dir.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(dir)
-        }
-    };
+    let at = |dir: &str| at_dir(root, dir);
     match class {
         Class::MissingProgram => match get("kind") {
             "relative" => {
@@ -3031,30 +2835,28 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
         Class::WrongDirectory => {
             let manifest = get("manifest");
             if manifest == ".tf" {
-                if let Some(found) = find_tf_manifest(root, get("from")) {
-                    return Check::Stale(format!("{found} exists"));
+                return if let Some(found) = find_tf_manifest(root, get("from")) {
+                    Check::Stale(format!("{found} exists"))
                 } else if let Some(found) = find_tf_manifest(root, get("to")) {
-                    return Check::Verified(found);
+                    Check::Verified(found)
                 } else {
-                    return Check::Stale(format!("{} has no .tf files", get("to")));
-                }
+                    Check::Stale(format!("{} has no .tf files", get("to")))
+                };
             }
-            let names: Vec<&str> = if manifest == "Makefile" {
-                MAKEFILES.to_vec()
+            let names: &[&str] = if manifest == "Makefile" {
+                &MAKEFILES
             } else {
-                vec![manifest]
+                std::slice::from_ref(&manifest)
             };
             let upward = !matches!(manifest, "Makefile" | "Dockerfile" | "Chart.yaml");
-            let find = |dir: &str| -> Option<String> {
-                let mut dir = dir.to_owned();
-                loop {
-                    if let Some(name) = names.iter().find(|name| at(&dir).join(name).is_file()) {
-                        return Some(joined(&dir, name));
-                    }
-                    if !upward || dir.is_empty() {
-                        return None;
-                    }
-                    dir = parent(&dir).to_owned();
+            let find = |dir: &str| {
+                if upward {
+                    find_upward(root, dir, names)
+                } else {
+                    names
+                        .iter()
+                        .find(|name| at(dir).join(name).is_file())
+                        .map(|name| joined(dir, name))
                 }
             };
             if let Some(found) = find(get("from")) {
@@ -3125,14 +2927,11 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                         Some(false) => Check::Verified(format!("cargo-{x} not on PATH")),
                     }
                 }
-                "workspace" => match find_tf_manifest(root, dir) {
-                    Some(found) => Check::Verified(found),
-                    None => Check::Unverified,
-                },
-                "filter" => match find_upward(root, dir, &["pnpm-workspace.yaml"]) {
-                    Some(found) => Check::Verified(found),
-                    None => Check::Unverified,
-                },
+                "workspace" => {
+                    find_tf_manifest(root, dir).map_or(Check::Unverified, Check::Verified)
+                }
+                "filter" => find_upward(root, dir, &["pnpm-workspace.yaml"])
+                    .map_or(Check::Unverified, Check::Verified),
                 _ => Check::Unverified,
             }
         }
@@ -3141,33 +2940,18 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
             let (stem_text, flag, value, dir) =
                 (get("stem"), get("flag"), get("value"), get("dir"));
             if matches!(flag, "-f" | "--file" | "--kubeconfig") && !value.is_empty() {
-                if workspace_regular_file(root, dir, value) {
-                    return Check::Verified(joined(dir, value));
-                }
-                return Check::Stale(format!("{} is missing", joined(dir, value)));
+                return if workspace_regular_file(root, dir, value) {
+                    Check::Verified(joined(dir, value))
+                } else {
+                    Check::Stale(format!("{} is missing", joined(dir, value)))
+                };
             }
-            let head = stem_text.split(' ').next().unwrap_or("");
-            match head {
-                "terraform" | "tofu" | "terragrunt" => match find_tf_manifest(root, dir) {
-                    Some(found) => Check::Verified(found),
-                    None => Check::Unverified,
-                },
-                "docker" | "podman" => match find_upward(
-                    root,
-                    dir,
-                    &[
-                        "Dockerfile",
-                        "compose.yaml",
-                        "compose.yml",
-                        "docker-compose.yml",
-                        "docker-compose.yaml",
-                    ],
-                ) {
-                    Some(found) => Check::Verified(found),
-                    None => Check::Unverified,
-                },
-                _ => Check::Unverified,
-            }
+            let found = match stem_text.split(' ').next().unwrap_or("") {
+                "terraform" | "tofu" | "terragrunt" => find_tf_manifest(root, dir),
+                "docker" | "podman" => find_upward(root, dir, DOCKER_MANIFESTS),
+                _ => None,
+            };
+            found.map_or(Check::Unverified, Check::Verified)
         }
         Class::WrongTestPath => {
             let base = at(get("dir"));
@@ -3248,16 +3032,7 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                     }
                 }
                 "uv_sync" => find_upward(root, dir, &["uv.lock", "pyproject.toml"]),
-                "docker_context" => find_upward(
-                    root,
-                    dir,
-                    &[
-                        "Dockerfile",
-                        "compose.yaml",
-                        "compose.yml",
-                        "docker-compose.yml",
-                    ],
-                ),
+                "docker_context" => find_upward(root, dir, &DOCKER_MANIFESTS[..4]),
                 _ => None,
             };
             found.map_or(Check::Unverified, Check::Verified)
@@ -3267,16 +3042,7 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
             let found = match get("kind") {
                 "fvm" => find_upward(root, dir, &[".fvmrc", ".fvm/fvm_config.json"]),
                 "uv" => find_upward(root, dir, &["uv.lock", "pyproject.toml"]),
-                "buildx" => find_upward(
-                    root,
-                    dir,
-                    &[
-                        "Dockerfile",
-                        "compose.yaml",
-                        "compose.yml",
-                        "docker-compose.yml",
-                    ],
-                ),
+                "buildx" => find_upward(root, dir, &DOCKER_MANIFESTS[..4]),
                 _ => None,
             };
             found.map_or(Check::Unverified, Check::Verified)
@@ -3351,6 +3117,54 @@ fn glob_example(operand: &str) -> (String, String) {
         ("*.txt".into(), "'*.txt'".into())
     }
 }
+
+const PREREQ_META: &[(&str, &str, &str)] = &[
+    (
+        "pub_get",
+        "when dependencies are out of date",
+        "flutter: pub get required",
+    ),
+    (
+        "build_runner",
+        "when generated files are missing",
+        "dart: codegen required",
+    ),
+    (
+        "tf_init",
+        "when the working directory is not initialized",
+        "terraform: init required",
+    ),
+    (
+        "tf_upgrade",
+        "when provider locks are stale",
+        "terraform: init -upgrade required",
+    ),
+    (
+        "tf_workspace",
+        "when the workspace is not selected",
+        "terraform: workspace required",
+    ),
+    (
+        "helm_deps",
+        "when chart dependencies are missing",
+        "helm: dependency update required",
+    ),
+    (
+        "kubectl_context",
+        "when the cluster context is unset",
+        "kubectl: context required",
+    ),
+    (
+        "docker_context",
+        "when the daemon context is unset",
+        "docker: daemon context required",
+    ),
+    (
+        "uv_sync",
+        "when the environment or uv.lock is out of date",
+        "uv: sync required",
+    ),
+];
 
 /// The rule's text from its slots, or `None` when a slot is not safe to show.
 pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> Option<String> {
@@ -3514,18 +3328,10 @@ pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> 
         Class::PrerequisiteStep => {
             let (kind, prereq, stem) = (get("kind"), get("prereq"), get("stem"));
             safe(&[prereq, stem]).then_some(())?;
-            let reason = match kind {
-                "pub_get" => "when dependencies are out of date",
-                "build_runner" => "when generated files are missing",
-                "tf_init" => "when the working directory is not initialized",
-                "tf_upgrade" => "when provider locks are stale",
-                "tf_workspace" => "when the workspace is not selected",
-                "helm_deps" => "when chart dependencies are missing",
-                "kubectl_context" => "when the cluster context is unset",
-                "docker_context" => "when the daemon context is unset",
-                "uv_sync" => "when the environment or uv.lock is out of date",
-                _ => "before running it",
-            };
+            let reason = PREREQ_META
+                .iter()
+                .find_map(|&(k, r, _)| (k == kind).then_some(r))
+                .unwrap_or("before running it");
             format!("Run `{prereq}` before `{stem}` {reason}.")
         }
         Class::ToolchainWrapper => {
@@ -3703,18 +3509,10 @@ pub fn example(
         ),
         Class::PrerequisiteStep => {
             let (kind, prereq, stem) = (get("kind"), get("prereq"), get("stem"));
-            let signal = match kind {
-                "pub_get" => "flutter: pub get required",
-                "build_runner" => "dart: codegen required",
-                "tf_init" => "terraform: init required",
-                "tf_upgrade" => "terraform: init -upgrade required",
-                "tf_workspace" => "terraform: workspace required",
-                "helm_deps" => "helm: dependency update required",
-                "kubectl_context" => "kubectl: context required",
-                "docker_context" => "docker: daemon context required",
-                "uv_sync" => "uv: sync required",
-                _ => "prerequisite step required",
-            };
+            let signal = PREREQ_META
+                .iter()
+                .find_map(|&(k, _, s)| (k == kind).then_some(s))
+                .unwrap_or("prerequisite step required");
             (stem.to_owned(), format!("{prereq} && {stem}"), signal)
         }
         Class::ToolchainWrapper => {

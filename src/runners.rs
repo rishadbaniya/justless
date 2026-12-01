@@ -36,55 +36,39 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    const META: [(Self, &'static str, &'static str); 13] = [
+        (Self::Cargo, "cargo", "cargo test"),
+        (Self::Nextest, "cargo nextest", "cargo nextest"),
+        (Self::Pytest, "pytest", "pytest"),
+        (Self::Jest, "jest", "jest"),
+        (Self::Vitest, "vitest", "vitest"),
+        (Self::Bun, "bun test", "bun test"),
+        (Self::NodeTest, "node --test", "node --test"),
+        (Self::Playwright, "playwright", "playwright test"),
+        (Self::DenoTest, "deno test", "deno test"),
+        (Self::DartTest, "dart test", "dart test"),
+        (Self::Rspec, "rspec", "rspec"),
+        (Self::Go, "go", "go test"),
+        (Self::Command, "command", ""),
+    ];
+
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Cargo => "cargo",
-            Self::Nextest => "cargo nextest",
-            Self::Pytest => "pytest",
-            Self::Jest => "jest",
-            Self::Vitest => "vitest",
-            Self::Bun => "bun test",
-            Self::NodeTest => "node --test",
-            Self::Playwright => "playwright",
-            Self::DenoTest => "deno test",
-            Self::DartTest => "dart test",
-            Self::Rspec => "rspec",
-            Self::Go => "go",
-            Self::Command => "command",
-        }
+        Self::META.iter().find(|(k, _, _)| *k == self).unwrap().1
     }
 
     /// The run family and command label recorded for this runner's steps.
     pub fn family(self) -> &'static str {
-        match self {
-            Self::Cargo => "cargo test",
-            Self::Nextest => "cargo nextest",
-            Self::Pytest => "pytest",
-            Self::Jest => "jest",
-            Self::Vitest => "vitest",
-            Self::Bun => "bun test",
-            Self::NodeTest => "node --test",
-            Self::Playwright => "playwright test",
-            Self::DenoTest => "deno test",
-            Self::DartTest => "dart test",
-            Self::Rspec => "rspec",
-            Self::Go => "go test",
-            Self::Command => "",
-        }
+        Self::META.iter().find(|(k, _, _)| *k == self).unwrap().2
     }
 
     /// What one selected unit is for this runner.
     pub fn unit(self) -> &'static str {
-        match self {
-            Self::Jest
-            | Self::Vitest
-            | Self::Bun
-            | Self::NodeTest
-            | Self::Playwright
-            | Self::DenoTest
-            | Self::DartTest => "test file",
-            Self::Rspec => "spec file",
-            _ => "test",
+        if self.is_js() || self == Self::DartTest {
+            "test file"
+        } else if self == Self::Rspec {
+            "spec file"
+        } else {
+            "test"
         }
     }
 
@@ -143,10 +127,35 @@ impl Runner {
         }
     }
 
+    fn with_selects(kind: Kind, root: &str, base: Vec<String>, selects: Option<String>) -> Self {
+        let mut runner = Self::new(kind, root.to_owned(), base);
+        runner.selects = selects;
+        runner
+    }
+
+    fn unknown(root: &str, base: Vec<String>, reason: impl Into<String>) -> Self {
+        let mut runner = Self::new(Kind::Command, root.to_owned(), base);
+        runner.unknown = Some(reason.into());
+        runner
+    }
+
+    fn check_local_bin(&mut self, workspace_root: &Path) {
+        if let Some(bin) = self.base.first()
+            && !workspace_root.join(&self.root).join(bin).is_file()
+        {
+            let dir = if self.root.is_empty() {
+                "."
+            } else {
+                &self.root
+            };
+            self.error = Some(format!("{bin} is not installed in {dir}"));
+        }
+    }
+
     /// Whether pytest's full suite collects a workspace-relative file: its
     /// name matches `python_files` and it lies under `testpaths`, if set.
     pub fn pytest_collects(&self, file: &str) -> bool {
-        let name = file.rsplit('/').next().unwrap_or(file);
+        let name = basename(file);
         let defaults = ["test_*.py".to_owned(), "*_test.py".to_owned()];
         let patterns = if self.python_files.is_empty() {
             &defaults[..]
@@ -169,13 +178,29 @@ impl Runner {
 
     /// `file` relative to the runner root.
     pub fn relative<'a>(&self, file: &'a str) -> &'a str {
-        if self.root.is_empty() {
-            file
-        } else {
-            file.strip_prefix(&self.root)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .unwrap_or(file)
-        }
+        rel_to(file, &self.root)
+    }
+}
+
+fn basename(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn rel_to<'a>(file: &'a str, dir: &str) -> &'a str {
+    if dir.is_empty() {
+        file
+    } else {
+        file.strip_prefix(dir)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(file)
     }
 }
 
@@ -250,12 +275,10 @@ fn pytest_options(workspace: &Workspace, directory: &str) -> Option<(Vec<String>
     let paths = paths
         .iter()
         .map(|path| {
-            let path = path.trim_start_matches("./").trim_end_matches('/');
-            if directory.is_empty() {
-                path.to_owned()
-            } else {
-                format!("{directory}/{path}")
-            }
+            join_rel(
+                directory,
+                path.trim_start_matches("./").trim_end_matches('/'),
+            )
         })
         .collect();
     Some((files, paths))
@@ -340,13 +363,20 @@ pub(crate) struct Target {
     pub index_name: String,
 }
 
+fn is_lib_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "lib" | "proc-macro" | "rlib" | "dylib" | "cdylib" | "staticlib"
+    )
+}
+
 impl Target {
     /// The flag that selects this target in `cargo test`, if one does.
     pub fn flag(&self) -> Option<Vec<String>> {
+        if self.is_lib() {
+            return Some(vec!["--lib".into()]);
+        }
         Some(match self.kind.as_str() {
-            "lib" | "proc-macro" | "rlib" | "dylib" | "cdylib" | "staticlib" => {
-                vec!["--lib".into()]
-            }
             "bin" => vec!["--bin".into(), self.name.clone()],
             "test" => vec!["--test".into(), self.name.clone()],
             "example" if self.test => vec!["--example".into(), self.name.clone()],
@@ -371,10 +401,7 @@ impl Target {
     }
 
     pub fn is_lib(&self) -> bool {
-        matches!(
-            self.kind.as_str(),
-            "lib" | "proc-macro" | "rlib" | "dylib" | "cdylib" | "staticlib"
-        )
+        is_lib_kind(&self.kind)
     }
 
     /// How the plan names the target: `ledger-core --lib`, `api --test cli`.
@@ -386,10 +413,11 @@ impl Target {
     }
     /// The binary ID `cargo nextest` prints for this target within `package`.
     pub fn nextest_id(&self, package: &str) -> String {
+        if self.is_lib() {
+            return package.to_owned();
+        }
         match self.kind.as_str() {
-            "lib" | "proc-macro" | "rlib" | "dylib" | "cdylib" | "staticlib" => package.to_owned(),
             "bin" => format!("{package}::bin/{}", self.name),
-            "test" => format!("{package}::{}", self.name),
             "example" => format!("{package}::example/{}", self.name),
             "bench" => format!("{package}::bench/{}", self.name),
             _ => format!("{package}::{}", self.name),
@@ -678,14 +706,13 @@ fn cargo_facts(
                 .map(|rest| rest.trim_start_matches('/'))
                 .unwrap_or(&src)
                 .to_owned();
-            let index_name = match kind.as_str() {
-                "lib" | "proc-macro" | "rlib" | "dylib" | "cdylib" | "staticlib" => {
-                    target_name.replace('-', "_")
-                }
-                _ if explicit => target_name.replace('-', "_"),
-                "custom-build" => format!("{rust_package}_build"),
-                _ => auto_index_name(&rust_package, &within)
-                    .unwrap_or_else(|| target_name.replace('-', "_")),
+            let index_name = if is_lib_kind(&kind) || explicit {
+                target_name.replace('-', "_")
+            } else if kind == "custom-build" {
+                format!("{rust_package}_build")
+            } else {
+                auto_index_name(&rust_package, &within)
+                    .unwrap_or_else(|| target_name.replace('-', "_"))
             };
             targets.push(Target {
                 kind,
@@ -767,9 +794,7 @@ fn cargo_facts(
     let outside = index
         .files
         .keys()
-        .filter(|file| {
-            file.ends_with("Cargo.toml") && (*file == "Cargo.toml" || file.ends_with("/Cargo.toml"))
-        })
+        .filter(|file| basename(file) == "Cargo.toml")
         .filter(|file| !member_manifests.contains(file.as_str()) && **file != root_manifest)
         .cloned()
         .collect();
@@ -812,6 +837,22 @@ fn auto_index_name(package: &str, within: &str) -> Option<String> {
     None
 }
 
+fn attach_cargo_facts(
+    workspace: &Workspace,
+    index: &Index,
+    directory: &Path,
+    manifest_path: Option<&str>,
+    runner: &mut Runner,
+) {
+    match cargo_facts(workspace, index, directory, manifest_path) {
+        Ok(facts) => {
+            runner.root = parent(&facts.root_manifest).to_owned();
+            runner.cargo = Some(facts);
+        }
+        Err(error) => runner.error = Some(format!("{error:#}")),
+    }
+}
+
 /// The runners for a base command, or for the project's markers without one.
 pub(crate) fn detect(
     workspace: &Workspace,
@@ -835,7 +876,7 @@ pub(crate) fn detect(
     let manifests: Vec<&String> = index
         .files
         .keys()
-        .filter(|file| *file == "Cargo.toml" || file.ends_with("/Cargo.toml"))
+        .filter(|file| basename(file) == "Cargo.toml")
         .collect();
     let tops: Vec<&String> = manifests
         .iter()
@@ -851,20 +892,19 @@ pub(crate) fn detect(
     for manifest in tops {
         let directory = parent(manifest).to_owned();
         let mut runner = Runner::new(Kind::Cargo, directory.clone(), words(&["cargo", "test"]));
-        match cargo_facts(workspace, index, &workspace.root.join(&directory), None) {
-            Ok(facts) => {
-                runner.root = parent(&facts.root_manifest).to_owned();
-                runner.cargo = Some(facts);
-            }
-            Err(error) => runner.error = Some(format!("{error:#}")),
-        }
+        attach_cargo_facts(
+            workspace,
+            index,
+            &workspace.root.join(&directory),
+            None,
+            &mut runner,
+        );
         runners.push(runner);
     }
     // pytest: configuration files, or test files at the root without one.
     let mut pytest_roots = BTreeSet::new();
     for file in index.files.keys() {
-        let name = file.rsplit('/').next().unwrap_or(file);
-        let marker = match name {
+        let marker = match basename(file) {
             "pytest.ini" => true,
             "pyproject.toml" => contains(workspace, file, "[tool.pytest"),
             "setup.cfg" => contains(workspace, file, "[tool:pytest]"),
@@ -880,7 +920,7 @@ pub(crate) fn detect(
     // A stray script elsewhere, such as scripts/test_tool.py, is not a suite.
     if pytest_roots.is_empty()
         && index.files.keys().any(|file| {
-            let name = file.rsplit('/').next().unwrap_or(file);
+            let name = basename(file);
             let place =
                 !file.contains('/') || file.starts_with("tests/") || file.starts_with("test/");
             place
@@ -906,7 +946,7 @@ pub(crate) fn detect(
     // JavaScript/TypeScript runners: Jest, Vitest, Bun test, Node --test, Playwright.
     let mut js_roots = BTreeSet::new();
     for file in index.files.keys() {
-        if !(file == "package.json" || file.ends_with("/package.json")) {
+        if basename(file) != "package.json" {
             continue;
         }
         let directory = parent(file).to_owned();
@@ -922,22 +962,12 @@ pub(crate) fn detect(
                 .any(|key| json[key].get(tool).is_some())
         };
         let configured = |prefix: &str| {
-            index.files.keys().any(|other| {
-                parent(other) == directory
-                    && other
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| name.starts_with(prefix))
-            })
+            index
+                .files
+                .keys()
+                .any(|other| parent(other) == directory && basename(other).starts_with(prefix))
         };
-        let has_file = |name: &str| {
-            let path = if directory.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{directory}/{name}")
-            };
-            index.files.contains_key(&path)
-        };
+        let has_file = |name: &str| index.files.contains_key(&join_rel(&directory, name));
         let jest = listed("jest") || json.get("jest").is_some() || configured("jest.config.");
         let vitest = listed("vitest") || configured("vitest.config.");
         match (jest, vitest) {
@@ -952,22 +982,7 @@ pub(crate) fn detect(
                     _ => words(&["node_modules/.bin/vitest", "run"]),
                 };
                 let mut runner = Runner::new(kind, directory.clone(), base);
-                if !workspace
-                    .root
-                    .join(&directory)
-                    .join(&runner.base[0])
-                    .is_file()
-                {
-                    runner.error = Some(format!(
-                        "{} is not installed in {}",
-                        runner.base[0],
-                        if directory.is_empty() {
-                            "."
-                        } else {
-                            &directory
-                        }
-                    ));
-                }
+                runner.check_local_bin(&workspace.root);
                 js_roots.insert(directory);
                 runners.push(runner);
                 continue;
@@ -976,39 +991,22 @@ pub(crate) fn detect(
         }
         // Check scripts.test for explicit `bun test`, `node --test`, or `playwright test`.
         if let Some(script) = json["scripts"]["test"].as_str()
-            && let Some(mut runner) = detect_script_runner(workspace, &directory, script)
+            && let Some(mut runner) = resolve_script(&directory, script, false).ok().flatten()
         {
             if runner.kind == Kind::Playwright
                 && runner
                     .base
                     .first()
                     .is_some_and(|b| b.starts_with("node_modules/"))
-                && !workspace
-                    .root
-                    .join(&directory)
-                    .join(&runner.base[0])
-                    .is_file()
             {
-                runner.error = Some(format!(
-                    "{} is not installed in {}",
-                    runner.base[0],
-                    if directory.is_empty() {
-                        "."
-                    } else {
-                        &directory
-                    }
-                ));
+                runner.check_local_bin(&workspace.root);
             }
             js_roots.insert(directory);
             runners.push(runner);
             continue;
         }
         // Bun test via bunfig.toml `[test]` or Bun lockfile + Bun types with test files.
-        let bunfig_path = if directory.is_empty() {
-            "bunfig.toml".to_owned()
-        } else {
-            format!("{directory}/bunfig.toml")
-        };
+        let bunfig_path = join_rel(&directory, "bunfig.toml");
         let bunfig_tests =
             index.files.contains_key(&bunfig_path) && contains(workspace, &bunfig_path, "[test]");
         let bun_project =
@@ -1025,7 +1023,7 @@ pub(crate) fn detect(
     }
     // Standalone bunfig.toml with [test] and no package.json in the same directory.
     for file in index.files.keys() {
-        if !(file == "bunfig.toml" || file.ends_with("/bunfig.toml")) {
+        if basename(file) != "bunfig.toml" {
             continue;
         }
         let directory = parent(file).to_owned();
@@ -1037,8 +1035,7 @@ pub(crate) fn detect(
     // Deno: `deno.json` or `deno.jsonc` alongside at least one Deno test file.
     let mut deno_roots = BTreeSet::new();
     for file in index.files.keys() {
-        let name = file.rsplit('/').next().unwrap_or(file);
-        if matches!(name, "deno.json" | "deno.jsonc") {
+        if matches!(basename(file), "deno.json" | "deno.jsonc") {
             let directory = parent(file).to_owned();
             if !js_roots.contains(&directory)
                 && index
@@ -1056,7 +1053,7 @@ pub(crate) fn detect(
     // Dart / Flutter: each `pubspec.yaml` package with at least one `test/*_test.dart`.
     let mut dart_roots = BTreeSet::new();
     for file in index.files.keys() {
-        if !(file == "pubspec.yaml" || file.ends_with("/pubspec.yaml")) {
+        if basename(file) != "pubspec.yaml" {
             continue;
         }
         let directory = parent(file).to_owned();
@@ -1079,7 +1076,7 @@ pub(crate) fn detect(
     // Ruby RSpec: `.rspec` or a Gemfile listing `rspec`, alongside at least one `*_spec.rb`.
     let mut rspec_roots = BTreeSet::new();
     for file in index.files.keys() {
-        let name = file.rsplit('/').next().unwrap_or(file);
+        let name = basename(file);
         let marker = name == ".rspec" || (name == "Gemfile" && contains(workspace, file, "rspec"));
         if marker {
             let directory = parent(file).to_owned();
@@ -1093,12 +1090,7 @@ pub(crate) fn detect(
         }
     }
     for root in rspec_roots {
-        let gemfile = if root.is_empty() {
-            "Gemfile".to_owned()
-        } else {
-            format!("{root}/Gemfile")
-        };
-        let base = if index.files.contains_key(&gemfile) {
+        let base = if index.files.contains_key(&join_rel(&root, "Gemfile")) {
             words(&["bundle", "exec", "rspec"])
         } else {
             words(&["rspec"])
@@ -1107,7 +1099,7 @@ pub(crate) fn detect(
     }
     // Go: each module.
     for file in index.files.keys() {
-        if file == "go.mod" || file.ends_with("/go.mod") {
+        if basename(file) == "go.mod" {
             runners.push(Runner::new(
                 Kind::Go,
                 parent(file).to_owned(),
@@ -1134,28 +1126,25 @@ fn contains(workspace: &Workspace, file: &str, needle: &str) -> bool {
     fs::read_to_string(workspace.root.join(file)).is_ok_and(|text| text.contains(needle))
 }
 
+fn js_test_stem(file: &str) -> Option<&str> {
+    const EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
+    let name = basename(file);
+    EXTS.iter().find_map(|ext| name.strip_suffix(ext))
+}
+
 /// Whether `file` matches Bun's default test file discovery conventions.
 pub(crate) fn is_bun_test_file(file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let Some(stem) = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]
-        .iter()
-        .find_map(|ext| name.strip_suffix(ext))
-    else {
-        return false;
-    };
-    stem.ends_with(".test")
-        || stem.ends_with(".spec")
-        || stem.ends_with("_test")
-        || stem.ends_with("_spec")
+    js_test_stem(file).is_some_and(|stem| {
+        stem.ends_with(".test")
+            || stem.ends_with(".spec")
+            || stem.ends_with("_test")
+            || stem.ends_with("_spec")
+    })
 }
 
 /// Whether `file` matches Node's `node --test` default discovery conventions.
 pub(crate) fn is_node_test_file(file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let Some(stem) = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"]
-        .iter()
-        .find_map(|ext| name.strip_suffix(ext))
-    else {
+    let Some(stem) = js_test_stem(file) else {
         return false;
     };
     let in_test_dir = Path::new(file)
@@ -1173,42 +1162,19 @@ pub(crate) fn is_node_test_file(file: &str) -> bool {
 
 /// Whether `file` matches Playwright's / Vitest's default `*.test.*` or `*.spec.*` pattern.
 pub(crate) fn is_dot_test_or_spec_file(file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let Some(stem) = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]
-        .iter()
-        .find_map(|ext| name.strip_suffix(ext))
-    else {
-        return false;
-    };
-    stem.ends_with(".test") || stem.ends_with(".spec")
+    js_test_stem(file).is_some_and(|stem| stem.ends_with(".test") || stem.ends_with(".spec"))
 }
 
 /// Whether `file` matches Deno's default `deno test` discovery conventions
 /// (`*_test.<ext>`, `*.test.<ext>`, or `test.<ext>`).
 pub(crate) fn is_deno_test_file(file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let Some(stem) = [".ts", ".tsx", ".mts", ".js", ".mjs", ".jsx", ".cjs", ".cts"]
-        .iter()
-        .find_map(|ext| name.strip_suffix(ext))
-    else {
-        return false;
-    };
-    stem == "test" || stem.ends_with("_test") || stem.ends_with(".test")
+    js_test_stem(file)
+        .is_some_and(|stem| stem == "test" || stem.ends_with("_test") || stem.ends_with(".test"))
 }
 
 /// Whether `file` is a Dart/Flutter test file under `<root>/test/` (`*_test.dart`).
 pub(crate) fn is_dart_test_file(root: &str, file: &str) -> bool {
-    if !under(file, root) || !file.ends_with("_test.dart") {
-        return false;
-    }
-    let relative = if root.is_empty() {
-        file
-    } else {
-        file.strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(file)
-    };
-    relative.starts_with("test/")
+    under(file, root) && file.ends_with("_test.dart") && rel_to(file, root).starts_with("test/")
 }
 
 /// Whether `file` looks like a Dart/Flutter test file (`test/.../*_test.dart`).
@@ -1246,87 +1212,60 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
     let base = command.to_vec();
     let mut runner = match (program, rest) {
         ("cargo", ["test", tail @ ..]) => {
-            let mut runner = Runner::new(Kind::Cargo, cwd.to_owned(), base);
-            runner.selects = cargo_selects(tail);
-            let manifest_path = flag_value(tail, "--manifest-path");
-            match cargo_facts(workspace, index, &workspace.cwd, manifest_path.as_deref()) {
-                Ok(facts) => runner.cargo = Some(facts),
-                Err(error) => runner.error = Some(format!("{error:#}")),
-            }
+            let mut runner = Runner::with_selects(Kind::Cargo, cwd, base, cargo_selects(tail));
+            attach_cargo_facts(
+                workspace,
+                index,
+                &workspace.cwd,
+                flag_value(tail, "--manifest-path").as_deref(),
+                &mut runner,
+            );
             runner
         }
         ("cargo", ["nextest", "run" | "r", tail @ ..]) => {
             if has_flag(tail, &["--list"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("cargo nextest --list".into());
-                return runner;
+                return Runner::unknown(cwd, base, "cargo nextest --list");
             }
-            let mut runner = Runner::new(Kind::Nextest, cwd.to_owned(), base);
-            runner.selects = nextest_selects(tail);
-            let manifest_path = flag_value(tail, "--manifest-path");
-            match cargo_facts(workspace, index, &workspace.cwd, manifest_path.as_deref()) {
-                Ok(facts) => runner.cargo = Some(facts),
-                Err(error) => runner.error = Some(format!("{error:#}")),
-            }
+            let mut runner = Runner::with_selects(Kind::Nextest, cwd, base, nextest_selects(tail));
+            attach_cargo_facts(
+                workspace,
+                index,
+                &workspace.cwd,
+                flag_value(tail, "--manifest-path").as_deref(),
+                &mut runner,
+            );
             runner
         }
-        ("cargo", ["nextest", ..]) => {
-            let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-            runner.unknown = Some("cargo nextest".into());
-            runner
-        }
-        ("pytest" | "py.test", tail) => {
-            let mut runner = Runner::new(Kind::Pytest, cwd.to_owned(), base);
-            runner.selects = pytest_selects(tail);
-            runner
-        }
-        ("python" | "python3", ["-m", "pytest", tail @ ..]) => {
-            let mut runner = Runner::new(Kind::Pytest, cwd.to_owned(), base);
-            runner.selects = pytest_selects(tail);
-            runner
+        ("cargo", ["nextest", ..]) => Runner::unknown(cwd, base, "cargo nextest"),
+        ("pytest" | "py.test", tail) | ("python" | "python3", ["-m", "pytest", tail @ ..]) => {
+            Runner::with_selects(Kind::Pytest, cwd, base, scan_selects(tail, &PYTEST_SPEC))
         }
         ("jest", tail) => {
             if has_flag(tail, &["--watch", "--watchAll"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("jest in watch mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "jest in watch mode");
             }
             if has_flag(tail, &["--listTests", "--showConfig"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("jest listing/config mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "jest listing/config mode");
             }
-            let mut runner = Runner::new(Kind::Jest, cwd.to_owned(), base);
-            runner.selects = js_selects(tail);
-            runner
+            Runner::with_selects(Kind::Jest, cwd, base, scan_selects(tail, &JS_SPEC))
         }
         ("vitest", tail) => {
             let tail = match tail {
                 ["run", tail @ ..] => tail,
-                ["watch" | "dev", ..] => {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some("vitest in watch mode".into());
-                    return runner;
-                }
+                ["watch" | "dev", ..] => return Runner::unknown(cwd, base, "vitest in watch mode"),
                 ["bench" | "list" | "typecheck" | "init", ..] => {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("vitest {}", tail[0]));
-                    return runner;
+                    return Runner::unknown(cwd, base, format!("vitest {}", tail[0]));
                 }
                 _ => tail,
             };
             if has_flag(tail, &["--watch", "-w"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("vitest in watch mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "vitest in watch mode");
             }
             if has_flag(tail, &["--ui"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("vitest in --ui mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "vitest in --ui mode");
             }
-            let mut runner = Runner::new(Kind::Vitest, cwd.to_owned(), base);
-            runner.selects = js_selects(tail);
+            let mut runner =
+                Runner::with_selects(Kind::Vitest, cwd, base, scan_selects(tail, &JS_SPEC));
             if !runner.base[offset..]
                 .iter()
                 .any(|word| word == "run" || word == "--run")
@@ -1338,101 +1277,63 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
         }
         ("bun", ["test", tail @ ..]) => {
             if has_flag(tail, &["--watch"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("bun test in watch mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "bun test in watch mode");
             }
-            let mut runner = Runner::new(Kind::Bun, cwd.to_owned(), base);
-            runner.selects = bun_selects(tail);
-            runner
+            Runner::with_selects(Kind::Bun, cwd, base, bun_selects(tail))
         }
         ("node", tail) if is_node_test_command(tail) => {
             if has_flag(tail, &["--watch"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("node --test in watch mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "node --test in watch mode");
             }
-            let mut runner = Runner::new(Kind::NodeTest, cwd.to_owned(), base);
-            runner.selects = node_test_selects(tail);
-            runner
+            Runner::with_selects(Kind::NodeTest, cwd, base, node_test_selects(tail))
         }
         ("playwright", ["test", tail @ ..]) => {
             if has_flag(tail, &["--ui", "--debug"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("playwright test interactive mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "playwright test interactive mode");
             }
             if has_flag(tail, &["--list"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("playwright test --list".into());
-                return runner;
+                return Runner::unknown(cwd, base, "playwright test --list");
             }
-            let mut runner = Runner::new(Kind::Playwright, cwd.to_owned(), base);
-            runner.selects = playwright_selects(tail);
-            runner
+            Runner::with_selects(Kind::Playwright, cwd, base, playwright_selects(tail))
         }
         ("deno", ["test", tail @ ..]) => {
             if has_flag(tail, &["--watch", "--watch-hmr"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("deno test in watch mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "deno test in watch mode");
             }
             if has_flag(tail, &["--doc", "--no-run", "--help", "-h"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("deno test non-subsettable mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "deno test non-subsettable mode");
             }
-            let mut runner = Runner::new(Kind::DenoTest, cwd.to_owned(), base);
-            runner.selects = deno_selects(tail);
-            runner
+            Runner::with_selects(Kind::DenoTest, cwd, base, scan_selects(tail, &DENO_SPEC))
         }
         ("dart" | "flutter", ["test", tail @ ..]) => {
             if has_flag(
                 tail,
                 &["--help", "-h", "--pause-after-load", "--start-paused"],
             ) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some(format!("{program} test interactive/help mode"));
-                return runner;
+                return Runner::unknown(cwd, base, format!("{program} test interactive/help mode"));
             }
-            let mut runner = Runner::new(Kind::DartTest, cwd.to_owned(), base);
-            runner.selects = dart_selects(tail);
-            runner
+            Runner::with_selects(Kind::DartTest, cwd, base, scan_selects(tail, &DART_SPEC))
         }
         ("rspec", tail) => {
             if has_flag(tail, &["--dry-run", "--init"]) {
-                let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                runner.unknown = Some("rspec non-run mode".into());
-                return runner;
+                return Runner::unknown(cwd, base, "rspec non-run mode");
             }
-            let mut runner = Runner::new(Kind::Rspec, cwd.to_owned(), base);
-            runner.selects = rspec_selects(tail);
-            runner
+            Runner::with_selects(Kind::Rspec, cwd, base, rspec_selects(tail))
         }
         ("go", ["test", tail @ ..]) => {
-            let mut runner = Runner::new(Kind::Go, cwd.to_owned(), base);
-            runner.selects = go_selects(tail);
-            runner
+            Runner::with_selects(Kind::Go, cwd, base, scan_selects(tail, &GO_SPEC))
         }
         ("npm" | "pnpm" | "yarn", ["test"] | ["run", "test"] | ["t"])
         | ("bun", ["run", "test"] | ["t"]) => script_runner(workspace, cwd, program, base),
         _ => {
-            let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-            runner.unknown = Some(
-                crate::history::label(&all)
-                    .split(' ')
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            runner
+            let reason = crate::history::label(&all)
+                .split(' ')
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            Runner::unknown(cwd, base, reason)
         }
     };
-    if runner.kind.is_cargo()
-        && let Some(facts) = &runner.cargo
-    {
-        runner.root = parent(&facts.root_manifest).to_owned();
-    }
     if runner.kind == Kind::Pytest {
         pytest_configure(workspace, &mut runner);
     }
@@ -1462,41 +1363,96 @@ fn pytest_configure(workspace: &Workspace, runner: &mut Runner) {
     }
 }
 
-/// Parses a plain `package.json` `scripts.test` string into a known JS runner
-/// (for auto-detection when neither Jest nor Vitest is installed directly).
-fn detect_script_runner(_workspace: &Workspace, directory: &str, script: &str) -> Option<Runner> {
+fn append_tail(prefix: &[&str], tail: &[&str]) -> Vec<String> {
+    prefix.iter().chain(tail).map(|s| (*s).to_owned()).collect()
+}
+
+/// Resolve a plain `package.json` `scripts.test` string into a known JS runner.
+/// Returns `Err(reason)` for recognized non-subsettable modes and `Ok(None)`
+/// for unrecognized or compound shell scripts.
+fn resolve_script(
+    directory: &str,
+    script: &str,
+    allow_jest_vitest: bool,
+) -> std::result::Result<Option<Runner>, &'static str> {
     let plain = !script.contains(['&', '|', ';', '>', '<', '$', '`', '(', '"', '\''])
         && !script.split_whitespace().any(|word| word.contains('='));
-    if !plain {
-        return None;
-    }
-    let parts = shlex::split(script)?;
+    let Some(parts) = plain.then(|| shlex::split(script)).flatten() else {
+        return Ok(None);
+    };
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     let unwrapped = crate::filters::unwrap_tool(&refs);
     match unwrapped {
-        ["bun", "test", tail @ ..] if !has_flag(tail, &["--watch"]) => {
-            let mut command = words(&["bun", "test"]);
-            command.extend(tail.iter().map(|s| (*s).to_owned()));
-            let mut runner = Runner::new(Kind::Bun, directory.to_owned(), command);
-            runner.selects = bun_selects(tail);
-            Some(runner)
+        ["jest", tail @ ..] if allow_jest_vitest => {
+            if has_flag(
+                tail,
+                &["--watch", "--watchAll", "--listTests", "--showConfig"],
+            ) {
+                return Err("jest watch/list");
+            }
+            Ok(Some(Runner::with_selects(
+                Kind::Jest,
+                directory,
+                append_tail(&["node_modules/.bin/jest"], tail),
+                scan_selects(tail, &JS_SPEC),
+            )))
         }
-        ["node", tail @ ..] if is_node_test_command(tail) && !has_flag(tail, &["--watch"]) => {
-            let mut command = vec!["node".to_owned()];
-            command.extend(tail.iter().map(|s| (*s).to_owned()));
-            let mut runner = Runner::new(Kind::NodeTest, directory.to_owned(), command);
-            runner.selects = node_test_selects(tail);
-            Some(runner)
+        ["vitest", tail @ ..] if allow_jest_vitest => {
+            let tail = match tail {
+                ["run", rest @ ..] => rest,
+                [
+                    "watch" | "dev" | "bench" | "list" | "typecheck" | "init",
+                    ..,
+                ] => {
+                    return Err("vitest watch");
+                }
+                _ => tail,
+            };
+            if has_flag(tail, &["--watch", "-w", "--ui"]) {
+                return Err("vitest watch");
+            }
+            Ok(Some(Runner::with_selects(
+                Kind::Vitest,
+                directory,
+                append_tail(&["node_modules/.bin/vitest", "run"], tail),
+                scan_selects(tail, &JS_SPEC),
+            )))
         }
-        ["playwright", "test", tail @ ..] if !has_flag(tail, &["--ui", "--debug", "--list"]) => {
-            let mut command = words(&["node_modules/.bin/playwright", "test"]);
-            command.extend(tail.iter().map(|s| (*s).to_owned()));
-            let mut runner = Runner::new(Kind::Playwright, directory.to_owned(), command);
-            runner.selects = playwright_selects(tail);
-            Some(runner)
+        ["bun", "test", tail @ ..] => {
+            if has_flag(tail, &["--watch"]) {
+                return Err("bun test watch");
+            }
+            Ok(Some(Runner::with_selects(
+                Kind::Bun,
+                directory,
+                append_tail(&["bun", "test"], tail),
+                bun_selects(tail),
+            )))
         }
-        ["deno", "test", tail @ ..]
-            if !has_flag(
+        ["node", tail @ ..] if is_node_test_command(tail) => {
+            if has_flag(tail, &["--watch"]) {
+                return Err("node --test watch");
+            }
+            Ok(Some(Runner::with_selects(
+                Kind::NodeTest,
+                directory,
+                append_tail(&["node"], tail),
+                node_test_selects(tail),
+            )))
+        }
+        ["playwright", "test", tail @ ..] => {
+            if has_flag(tail, &["--ui", "--debug", "--list"]) {
+                return Err("playwright interactive");
+            }
+            Ok(Some(Runner::with_selects(
+                Kind::Playwright,
+                directory,
+                append_tail(&["node_modules/.bin/playwright", "test"], tail),
+                playwright_selects(tail),
+            )))
+        }
+        ["deno", "test", tail @ ..] => {
+            if has_flag(
                 tail,
                 &[
                     "--watch",
@@ -1506,15 +1462,17 @@ fn detect_script_runner(_workspace: &Workspace, directory: &str, script: &str) -
                     "--help",
                     "-h",
                 ],
-            ) =>
-        {
-            let mut command = words(&["deno", "test"]);
-            command.extend(tail.iter().map(|s| (*s).to_owned()));
-            let mut runner = Runner::new(Kind::DenoTest, directory.to_owned(), command);
-            runner.selects = deno_selects(tail);
-            Some(runner)
+            ) {
+                return Err("deno test");
+            }
+            Ok(Some(Runner::with_selects(
+                Kind::DenoTest,
+                directory,
+                append_tail(&["deno", "test"], tail),
+                scan_selects(tail, &DENO_SPEC),
+            )))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1526,120 +1484,14 @@ fn script_runner(workspace: &Workspace, cwd: &str, program: &str, base: Vec<Stri
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|json| json["scripts"]["test"].as_str().map(str::to_owned));
-    let plain = script.as_deref().filter(|script| {
-        !script.contains(['&', '|', ';', '>', '<', '$', '`', '(', '"', '\''])
-            && !script.split_whitespace().any(|word| word.contains('='))
-    });
-    if let Some(script) = plain
-        && let Some(parts) = shlex::split(script)
-    {
-        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let unwrapped = crate::filters::unwrap_tool(&refs);
-        let binary = |name: &str| format!("node_modules/.bin/{name}");
-        match unwrapped {
-            ["jest", tail @ ..] => {
-                if has_flag(
-                    tail,
-                    &["--watch", "--watchAll", "--listTests", "--showConfig"],
-                ) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (jest watch/list)"));
-                    return runner;
-                }
-                let mut command = vec![binary("jest")];
-                command.extend(tail.iter().map(|s| (*s).to_owned()));
-                let mut runner = Runner::new(Kind::Jest, cwd.to_owned(), command);
-                runner.selects = js_selects(tail);
-                return runner;
-            }
-            ["vitest", tail @ ..] => {
-                let mut owned_tail: Vec<String> = tail.iter().map(|s| (*s).to_owned()).collect();
-                if owned_tail.first().map(String::as_str) == Some("run") {
-                    owned_tail.remove(0);
-                } else if matches!(
-                    owned_tail.first().map(String::as_str),
-                    Some("watch" | "dev" | "bench" | "list" | "typecheck" | "init")
-                ) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (vitest watch)"));
-                    return runner;
-                }
-                let tail_refs: Vec<&str> = owned_tail.iter().map(String::as_str).collect();
-                if has_flag(&tail_refs, &["--watch", "-w", "--ui"]) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (vitest watch)"));
-                    return runner;
-                }
-                let mut command = vec![binary("vitest"), "run".into()];
-                command.extend(owned_tail.iter().cloned());
-                let mut runner = Runner::new(Kind::Vitest, cwd.to_owned(), command);
-                runner.selects = js_selects(&tail_refs);
-                return runner;
-            }
-            ["bun", "test", tail @ ..] => {
-                if has_flag(tail, &["--watch"]) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (bun test watch)"));
-                    return runner;
-                }
-                let mut command = words(&["bun", "test"]);
-                command.extend(tail.iter().map(|s| (*s).to_owned()));
-                let mut runner = Runner::new(Kind::Bun, cwd.to_owned(), command);
-                runner.selects = bun_selects(tail);
-                return runner;
-            }
-            ["node", tail @ ..] if is_node_test_command(tail) => {
-                if has_flag(tail, &["--watch"]) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (node --test watch)"));
-                    return runner;
-                }
-                let mut command = vec!["node".to_owned()];
-                command.extend(tail.iter().map(|s| (*s).to_owned()));
-                let mut runner = Runner::new(Kind::NodeTest, cwd.to_owned(), command);
-                runner.selects = node_test_selects(tail);
-                return runner;
-            }
-            ["playwright", "test", tail @ ..] => {
-                if has_flag(tail, &["--ui", "--debug", "--list"]) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (playwright interactive)"));
-                    return runner;
-                }
-                let mut command = vec![binary("playwright"), "test".into()];
-                command.extend(tail.iter().map(|s| (*s).to_owned()));
-                let mut runner = Runner::new(Kind::Playwright, cwd.to_owned(), command);
-                runner.selects = playwright_selects(tail);
-                return runner;
-            }
-            ["deno", "test", tail @ ..] => {
-                if has_flag(
-                    tail,
-                    &[
-                        "--watch",
-                        "--watch-hmr",
-                        "--doc",
-                        "--no-run",
-                        "--help",
-                        "-h",
-                    ],
-                ) {
-                    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-                    runner.unknown = Some(format!("{program} test (deno test)"));
-                    return runner;
-                }
-                let mut command = words(&["deno", "test"]);
-                command.extend(tail.iter().map(|s| (*s).to_owned()));
-                let mut runner = Runner::new(Kind::DenoTest, cwd.to_owned(), command);
-                runner.selects = deno_selects(tail);
-                return runner;
-            }
-            _ => {}
+    if let Some(script) = script.as_deref() {
+        match resolve_script(cwd, script, true) {
+            Ok(Some(runner)) => return runner,
+            Err(reason) => return Runner::unknown(cwd, base, format!("{program} test ({reason})")),
+            Ok(None) => {}
         }
     }
-    let mut runner = Runner::new(Kind::Command, cwd.to_owned(), base);
-    runner.unknown = Some(format!("{program} test"));
-    runner
+    Runner::unknown(cwd, base, format!("{program} test"))
 }
 
 fn flag_value(words: &[&str], flag: &str) -> Option<String> {
@@ -1653,6 +1505,77 @@ fn flag_value(words: &[&str], flag: &str) -> Option<String> {
         }
         if let Some(value) = word.strip_prefix(&format!("{flag}=")) {
             return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum Dash {
+    None,
+    Stop,
+    ReturnNext,
+    Libtest,
+}
+
+struct ArgSpec {
+    values: &'static [&'static str],
+    extra_values: &'static [&'static str],
+    selects: &'static [&'static str],
+    extra_selects: &'static [&'static str],
+    short_prefixes: &'static [&'static str],
+    opt_digit_flag: Option<&'static str>,
+    ignore_positional: Option<&'static str>,
+    dash: Dash,
+}
+
+const BASE_SPEC: ArgSpec = ArgSpec {
+    values: &[],
+    extra_values: &[],
+    selects: &[],
+    extra_selects: &[],
+    short_prefixes: &[],
+    opt_digit_flag: None,
+    ignore_positional: None,
+    dash: Dash::None,
+};
+
+fn scan_selects(tail: &[&str], spec: &ArgSpec) -> Option<String> {
+    let mut words = tail.iter().enumerate().peekable();
+    while let Some((idx, word)) = words.next() {
+        if *word == "--" {
+            match spec.dash {
+                Dash::None => continue,
+                Dash::Stop => break,
+                Dash::ReturnNext => return words.next().map(|(_, next)| (*next).to_owned()),
+                Dash::Libtest => return scan_selects(&tail[idx + 1..], &LIBTEST_SPEC),
+            }
+        }
+        let flag = word.split_once('=').map_or(*word, |(f, _)| f);
+        if spec.selects.contains(&flag)
+            || spec.extra_selects.contains(&flag)
+            || spec
+                .short_prefixes
+                .iter()
+                .any(|p| word.starts_with(p) && word.len() > p.len())
+        {
+            return Some((*word).to_owned());
+        }
+        if spec.opt_digit_flag == Some(*word) {
+            if words
+                .peek()
+                .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                words.next();
+            }
+            continue;
+        }
+        if spec.values.contains(word) || spec.extra_values.contains(word) {
+            words.next();
+            continue;
+        }
+        if !word.starts_with('-') && spec.ignore_positional != Some(*word) {
+            return Some((*word).to_owned());
         }
     }
     None
@@ -1694,188 +1617,102 @@ const CARGO_SELECTS: &[&str] = &[
     "--doc",
 ];
 
-/// libtest options that take a separate value.
-const LIBTEST_VALUES: &[&str] = &[
-    "--test-threads",
-    "--color",
-    "--format",
-    "-Z",
-    "--logfile",
-    "--report-time",
-    "--shuffle-seed",
-];
+const LIBTEST_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "--test-threads",
+        "--color",
+        "--format",
+        "-Z",
+        "--logfile",
+        "--report-time",
+        "--shuffle-seed",
+    ],
+    selects: &["--exact", "--skip", "--ignored", "--include-ignored"],
+    ..BASE_SPEC
+};
 
-const LIBTEST_SELECTS: &[&str] = &["--exact", "--skip", "--ignored", "--include-ignored"];
+const CARGO_SPEC: ArgSpec = ArgSpec {
+    values: CARGO_VALUES,
+    selects: CARGO_SELECTS,
+    short_prefixes: &["-p"],
+    dash: Dash::Libtest,
+    ..BASE_SPEC
+};
 
-fn cargo_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if CARGO_SELECTS.contains(&flag) || word.starts_with("-p") && word.len() > 2 {
-            return Some((*word).to_owned());
-        }
-        if CARGO_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    // After `--`, libtest filters or selection flags mean the command picks tests.
-    while let Some(word) = words.next() {
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if LIBTEST_SELECTS.contains(&flag) {
-            return Some((*word).to_owned());
-        }
-        if LIBTEST_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
+const NEXTEST_SPEC: ArgSpec = ArgSpec {
+    values: CARGO_VALUES,
+    extra_values: &[
+        "-P",
+        "--profile",
+        "--cargo-profile",
+        "--build-jobs",
+        "--config-file",
+        "--user-config-file",
+        "--tool-config-file",
+        "--override-version-check",
+        "--test-threads",
+        "--retries",
+        "--status-level",
+        "--final-status-level",
+        "--failure-output",
+        "--success-output",
+        "--no-tests",
+        "--hide-progress-bar",
+        "--show-progress",
+        "--max-fail",
+        "--workspace-remap",
+        "--target-dir-remap",
+        "--cargo-metadata",
+        "--binaries-metadata",
+        "--extract-to",
+        "--cargo-message-format",
+        "--message-format-version",
+        "--stress-count",
+        "--stress-duration",
+        "--target-runner",
+    ],
+    selects: CARGO_SELECTS,
+    extra_selects: &[
+        "-E",
+        "--filterset",
+        "--filter-expr",
+        "--default-filter",
+        "--run-ignored",
+        "--partition",
+        "--archive-file",
+        "--rerun",
+    ],
+    short_prefixes: &["-p", "-E"],
+    dash: Dash::Libtest,
+    ..BASE_SPEC
+};
 
-/// `cargo nextest run` options that take a separate value.
-const NEXTEST_VALUES: &[&str] = &[
-    "-P",
-    "--profile",
-    "--cargo-profile",
-    "--build-jobs",
-    "--config-file",
-    "--user-config-file",
-    "--tool-config-file",
-    "--override-version-check",
-    "--test-threads",
-    "--retries",
-    "--status-level",
-    "--final-status-level",
-    "--failure-output",
-    "--success-output",
-    "--no-tests",
-    "--hide-progress-bar",
-    "--show-progress",
-    "--max-fail",
-    "--workspace-remap",
-    "--target-dir-remap",
-    "--cargo-metadata",
-    "--binaries-metadata",
-    "--extract-to",
-    "--cargo-message-format",
-    "--message-format-version",
-    "--stress-count",
-    "--stress-duration",
-    "--target-runner",
-];
-
-const NEXTEST_SELECTS: &[&str] = &[
-    "-E",
-    "--filterset",
-    "--filter-expr",
-    "--default-filter",
-    "--run-ignored",
-    "--partition",
-    "--archive-file",
-    "--rerun",
-];
-
-fn nextest_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if CARGO_SELECTS.contains(&flag)
-            || NEXTEST_SELECTS.contains(&flag)
-            || (word.starts_with("-p") && word.len() > 2)
-            || (word.starts_with("-E") && word.len() > 2)
-        {
-            return Some((*word).to_owned());
-        }
-        if CARGO_VALUES.contains(word) || NEXTEST_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    while let Some(word) = words.next() {
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if LIBTEST_SELECTS.contains(&flag) {
-            return Some((*word).to_owned());
-        }
-        if LIBTEST_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
-
-const BUN_VALUES: &[&str] = &[
-    "-t",
-    "--test-name-pattern",
-    "--timeout",
-    "--concurrency",
-    "--max-concurrency",
-    "--rerun-each",
-    "--reporter",
-    "--reporter-outfile",
-    "--preload",
-    "-r",
-    "--cwd",
-    "--config",
-    "-c",
-    "--env-file",
-    "--seed",
-    "--coverage-reporter",
-    "--coverage-dir",
-    "--coverage-threshold",
-];
-
-fn bun_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter().peekable();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            if let Some(next) = words.next() {
-                return Some((*next).to_owned());
-            }
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(flag, "--only" | "--todo") {
-            return Some((*word).to_owned());
-        }
-        if *word == "--bail" {
-            if words
-                .peek()
-                .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
-            {
-                words.next();
-            }
-            continue;
-        }
-        if BUN_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
+const BUN_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-t",
+        "--test-name-pattern",
+        "--timeout",
+        "--concurrency",
+        "--max-concurrency",
+        "--rerun-each",
+        "--reporter",
+        "--reporter-outfile",
+        "--preload",
+        "-r",
+        "--cwd",
+        "--config",
+        "-c",
+        "--env-file",
+        "--seed",
+        "--coverage-reporter",
+        "--coverage-dir",
+        "--coverage-threshold",
+    ],
+    selects: &["--only", "--todo"],
+    opt_digit_flag: Some("--bail"),
+    dash: Dash::ReturnNext,
+    ..BASE_SPEC
+};
 
 const NODE_TEST_VALUES: &[&str] = &[
     "--test-reporter",
@@ -1903,6 +1740,257 @@ const NODE_TEST_VALUES: &[&str] = &[
     "--diagnostic-dir",
 ];
 
+const NODE_TEST_SPEC: ArgSpec = ArgSpec {
+    values: NODE_TEST_VALUES,
+    selects: &[
+        "--test-name-pattern",
+        "--test-skip-pattern",
+        "--test-only",
+        "--test-shard",
+    ],
+    dash: Dash::ReturnNext,
+    ..BASE_SPEC
+};
+
+const PLAYWRIGHT_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-c",
+        "--config",
+        "--project",
+        "--reporter",
+        "-j",
+        "--workers",
+        "--retries",
+        "--timeout",
+        "--global-timeout",
+        "--max-failures",
+        "--output",
+        "--trace",
+        "--repeat-each",
+        "--tsconfig",
+        "--fail-on-flaky-tests",
+    ],
+    selects: &[
+        "-g",
+        "--grep",
+        "--grep-invert",
+        "--shard",
+        "--last-failed",
+        "--only-changed",
+    ],
+    dash: Dash::ReturnNext,
+    ..BASE_SPEC
+};
+
+const DENO_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-c",
+        "--config",
+        "--import-map",
+        "--lock",
+        "--cert",
+        "--seed",
+        "--reporter",
+        "--junit-path",
+        "--location",
+        "--env-file",
+        "--v8-flags",
+        "--preload",
+        "--conditions",
+        "-L",
+        "--log-level",
+        "-j",
+        "--jobs",
+        "--ext",
+    ],
+    selects: &["--filter", "--ignore"],
+    // In `deno test [OPTIONS] [FILES...] [-- SCRIPT_ARGS...]`, anything
+    // after `--` is forwarded to `Deno.args`, not treated as test files.
+    dash: Dash::Stop,
+    ..BASE_SPEC
+};
+
+const DART_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-r",
+        "--reporter",
+        "-p",
+        "--platform",
+        "-P",
+        "--preset",
+        "-j",
+        "--concurrency",
+        "--timeout",
+        "--file-reporter",
+        "--coverage-path",
+        "--dart-define",
+        "--dart-define-from-file",
+        "--flavor",
+        "--test-randomize-ordering-seed",
+        "-d",
+        "--device-id",
+        "--compiler",
+    ],
+    selects: &[
+        "-n",
+        "--name",
+        "-N",
+        "--plain-name",
+        "-t",
+        "--tags",
+        "-x",
+        "--exclude-tags",
+        "--total-shards",
+        "--shard-index",
+    ],
+    dash: Dash::ReturnNext,
+    ..BASE_SPEC
+};
+
+const RSPEC_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-f",
+        "--format",
+        "-o",
+        "--out",
+        "-I",
+        "-r",
+        "--require",
+        "-O",
+        "--options",
+        "--order",
+        "--seed",
+        "--deprecation-out",
+        "-P",
+        "--pattern",
+        "--exclude-pattern",
+        "--default-path",
+        "--failure-exit-code",
+        "--error-exit-code",
+    ],
+    selects: &[
+        "-e",
+        "--example",
+        "-E",
+        "--example-matches",
+        "-t",
+        "--tag",
+        "--only-failures",
+        "--next-failure",
+        "--examples",
+    ],
+    dash: Dash::ReturnNext,
+    ..BASE_SPEC
+};
+
+const PYTEST_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "-p",
+        "-n",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--tb",
+        "--maxfail",
+        "--durations",
+        "--color",
+        "--junitxml",
+        "--cov",
+        "--cov-report",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--log-level",
+        "--import-mode",
+        "-W",
+        "-r",
+    ],
+    selects: &[
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--sw",
+        "--stepwise",
+        "--pyargs",
+    ],
+    ..BASE_SPEC
+};
+
+const JS_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-t",
+        "--testNamePattern",
+        "-c",
+        "--config",
+        "--reporter",
+        "--reporters",
+        "--maxWorkers",
+        "-w",
+        "--project",
+        "--environment",
+        "--testTimeout",
+        "--shard",
+        "--outputFile",
+        "--root",
+        "--dir",
+    ],
+    selects: &[
+        "--testPathPattern",
+        "--testPathPatterns",
+        "--findRelatedTests",
+        "--onlyChanged",
+        "-o",
+        "--changedSince",
+        "--lastCommit",
+        "--related",
+        "--changed",
+    ],
+    ..BASE_SPEC
+};
+
+const GO_SPEC: ArgSpec = ArgSpec {
+    values: &[
+        "-count",
+        "-timeout",
+        "-p",
+        "-parallel",
+        "-tags",
+        "-cpu",
+        "-coverprofile",
+        "-covermode",
+        "-coverpkg",
+        "-exec",
+        "-o",
+        "-bench",
+        "-benchtime",
+        "-shuffle",
+        "-ldflags",
+        "-gcflags",
+        "-mod",
+        "-vet",
+    ],
+    selects: &["-run", "-skip", "-list"],
+    ignore_positional: Some("./..."),
+    ..BASE_SPEC
+};
+
+fn cargo_selects(tail: &[&str]) -> Option<String> {
+    scan_selects(tail, &CARGO_SPEC)
+}
+
+fn nextest_selects(tail: &[&str]) -> Option<String> {
+    scan_selects(tail, &NEXTEST_SPEC)
+}
+
+fn bun_selects(tail: &[&str]) -> Option<String> {
+    scan_selects(tail, &BUN_SPEC)
+}
+
 fn is_node_test_command(tail: &[&str]) -> bool {
     let mut saw_test = false;
     let mut words = tail.iter();
@@ -1926,368 +2014,15 @@ fn is_node_test_command(tail: &[&str]) -> bool {
 }
 
 fn node_test_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            if let Some(next) = words.next() {
-                return Some((*next).to_owned());
-            }
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "--test-name-pattern" | "--test-skip-pattern" | "--test-only" | "--test-shard"
-        ) {
-            return Some((*word).to_owned());
-        }
-        if NODE_TEST_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
+    scan_selects(tail, &NODE_TEST_SPEC)
 }
-
-const PLAYWRIGHT_VALUES: &[&str] = &[
-    "-c",
-    "--config",
-    "--project",
-    "--reporter",
-    "-j",
-    "--workers",
-    "--retries",
-    "--timeout",
-    "--global-timeout",
-    "--max-failures",
-    "--output",
-    "--trace",
-    "--repeat-each",
-    "--tsconfig",
-    "--fail-on-flaky-tests",
-];
 
 fn playwright_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            if let Some(next) = words.next() {
-                return Some((*next).to_owned());
-            }
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "-g" | "--grep" | "--grep-invert" | "--shard" | "--last-failed" | "--only-changed"
-        ) {
-            return Some((*word).to_owned());
-        }
-        if PLAYWRIGHT_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
+    scan_selects(tail, &PLAYWRIGHT_SPEC)
 }
-
-const DENO_VALUES: &[&str] = &[
-    "-c",
-    "--config",
-    "--import-map",
-    "--lock",
-    "--cert",
-    "--seed",
-    "--reporter",
-    "--junit-path",
-    "--location",
-    "--env-file",
-    "--v8-flags",
-    "--preload",
-    "--conditions",
-    "-L",
-    "--log-level",
-    "-j",
-    "--jobs",
-    "--ext",
-];
-
-fn deno_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        // In `deno test [OPTIONS] [FILES...] [-- SCRIPT_ARGS...]`, anything
-        // after `--` is forwarded to `Deno.args`, not treated as test files.
-        if *word == "--" {
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(flag, "--filter" | "--ignore") {
-            return Some((*word).to_owned());
-        }
-        if DENO_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
-
-const DART_VALUES: &[&str] = &[
-    "-r",
-    "--reporter",
-    "-p",
-    "--platform",
-    "-P",
-    "--preset",
-    "-j",
-    "--concurrency",
-    "--timeout",
-    "--file-reporter",
-    "--coverage-path",
-    "--dart-define",
-    "--dart-define-from-file",
-    "--flavor",
-    "--test-randomize-ordering-seed",
-    "-d",
-    "--device-id",
-    "--compiler",
-];
-
-fn dart_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            if let Some(next) = words.next() {
-                return Some((*next).to_owned());
-            }
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "-n" | "--name"
-                | "-N"
-                | "--plain-name"
-                | "-t"
-                | "--tags"
-                | "-x"
-                | "--exclude-tags"
-                | "--total-shards"
-                | "--shard-index"
-        ) {
-            return Some((*word).to_owned());
-        }
-        if DART_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
-
-const RSPEC_VALUES: &[&str] = &[
-    "-f",
-    "--format",
-    "-o",
-    "--out",
-    "-I",
-    "-r",
-    "--require",
-    "-O",
-    "--options",
-    "--order",
-    "--seed",
-    "--deprecation-out",
-    "-P",
-    "--pattern",
-    "--exclude-pattern",
-    "--default-path",
-    "--failure-exit-code",
-    "--error-exit-code",
-];
 
 fn rspec_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        if *word == "--" {
-            if let Some(next) = words.next() {
-                return Some((*next).to_owned());
-            }
-            break;
-        }
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "-e" | "--example"
-                | "-E"
-                | "--example-matches"
-                | "-t"
-                | "--tag"
-                | "--only-failures"
-                | "--next-failure"
-                | "--examples"
-        ) {
-            return Some((*word).to_owned());
-        }
-        if RSPEC_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
-
-const PYTEST_VALUES: &[&str] = &[
-    "-k",
-    "-m",
-    "-c",
-    "-o",
-    "-p",
-    "-n",
-    "--rootdir",
-    "--confcutdir",
-    "--basetemp",
-    "--tb",
-    "--maxfail",
-    "--durations",
-    "--color",
-    "--junitxml",
-    "--cov",
-    "--cov-report",
-    "--deselect",
-    "--ignore",
-    "--ignore-glob",
-    "--log-level",
-    "--import-mode",
-    "-W",
-    "-r",
-];
-
-fn pytest_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "--lf"
-                | "--last-failed"
-                | "--ff"
-                | "--failed-first"
-                | "--sw"
-                | "--stepwise"
-                | "--pyargs"
-        ) {
-            return Some((*word).to_owned());
-        }
-        if PYTEST_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
-
-const JS_VALUES: &[&str] = &[
-    "-t",
-    "--testNamePattern",
-    "-c",
-    "--config",
-    "--reporter",
-    "--reporters",
-    "--maxWorkers",
-    "-w",
-    "--project",
-    "--environment",
-    "--testTimeout",
-    "--shard",
-    "--outputFile",
-    "--root",
-    "--dir",
-];
-
-fn js_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "--testPathPattern"
-                | "--testPathPatterns"
-                | "--findRelatedTests"
-                | "--onlyChanged"
-                | "-o"
-                | "--changedSince"
-                | "--lastCommit"
-                | "--related"
-                | "--changed"
-        ) {
-            return Some((*word).to_owned());
-        }
-        if JS_VALUES.contains(word) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') {
-            return Some((*word).to_owned());
-        }
-    }
-    None
-}
-
-fn go_selects(tail: &[&str]) -> Option<String> {
-    let mut words = tail.iter();
-    while let Some(word) = words.next() {
-        let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
-        if matches!(flag, "-run" | "-skip" | "-list") {
-            return Some((*word).to_owned());
-        }
-        if matches!(
-            *word,
-            "-count"
-                | "-timeout"
-                | "-p"
-                | "-parallel"
-                | "-tags"
-                | "-cpu"
-                | "-coverprofile"
-                | "-covermode"
-                | "-coverpkg"
-                | "-exec"
-                | "-o"
-                | "-bench"
-                | "-benchtime"
-                | "-shuffle"
-                | "-ldflags"
-                | "-gcflags"
-                | "-mod"
-                | "-vet"
-        ) {
-            words.next();
-            continue;
-        }
-        if !word.starts_with('-') && *word != "./..." {
-            return Some((*word).to_owned());
-        }
-    }
-    None
+    scan_selects(tail, &RSPEC_SPEC)
 }
 
 /// What the runner's archived output says ran.
@@ -2350,56 +2085,63 @@ impl Tally {
         };
         &mut self.failures[at]
     }
+
+    fn push_failed(&mut self, name: &str) {
+        if !name.is_empty() && !self.failed.iter().any(|known| known == name) {
+            self.failed.push(name.to_owned());
+        }
+    }
+
+    fn mark_empty_if_zero(&mut self) {
+        if self.known
+            && self.ran == 0
+            && self.ignored == 0
+            && self.errors == 0
+            && self.failed.is_empty()
+        {
+            self.no_tests_matched = true;
+        }
+    }
 }
 
 /// Reads a finished step's archived streams.
 pub(crate) fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
+    let combined = || format!("{stdout}\n{stderr}");
     match kind {
         Kind::Cargo => cargo_tally(stdout, stderr),
         Kind::Nextest => nextest_tally(stdout, stderr),
-        Kind::Pytest => pytest_tally(&format!("{stdout}\n{stderr}")),
-        Kind::Jest | Kind::Vitest => js_tally(&format!("{stdout}\n{stderr}")),
-        Kind::Bun => bun_tally(&format!("{stdout}\n{stderr}")),
-        Kind::NodeTest => node_test_tally(&format!("{stdout}\n{stderr}")),
-        Kind::Playwright => playwright_tally(&format!("{stdout}\n{stderr}")),
-        Kind::DenoTest => deno_tally(&format!("{stdout}\n{stderr}")),
-        Kind::DartTest => dart_tally(&format!("{stdout}\n{stderr}")),
-        Kind::Rspec => rspec_tally(&format!("{stdout}\n{stderr}")),
+        Kind::Pytest => pytest_tally(&combined()),
+        Kind::Jest | Kind::Vitest => js_tally(&combined()),
+        Kind::Bun => bun_tally(&combined()),
+        Kind::NodeTest => node_test_tally(&combined()),
+        Kind::Playwright => playwright_tally(&combined()),
+        Kind::DenoTest => deno_tally(&combined()),
+        Kind::DartTest => dart_tally(&combined()),
+        Kind::Rspec => rspec_tally(&combined()),
         Kind::Go => go_tally(stdout),
         Kind::Command => {
-            let combined = format!("{stdout}\n{stderr}");
-            let mut tally = cargo_tally(stdout, stderr);
-            if !tally.known {
-                tally = nextest_tally(stdout, stderr);
+            let both = combined();
+            let parsers: [&dyn Fn() -> Tally; 11] = [
+                &|| cargo_tally(stdout, stderr),
+                &|| nextest_tally(stdout, stderr),
+                &|| pytest_tally(stdout),
+                &|| js_tally(&both),
+                &|| bun_tally(&both),
+                &|| node_test_tally(&both),
+                &|| playwright_tally(&both),
+                &|| deno_tally(&both),
+                &|| dart_tally(&both),
+                &|| rspec_tally(&both),
+                &|| go_tally(stdout),
+            ];
+            let mut last = Tally::default();
+            for parse in parsers {
+                last = parse();
+                if last.known {
+                    return last;
+                }
             }
-            if !tally.known {
-                tally = pytest_tally(stdout);
-            }
-            if !tally.known {
-                tally = js_tally(&combined);
-            }
-            if !tally.known {
-                tally = bun_tally(&combined);
-            }
-            if !tally.known {
-                tally = node_test_tally(&combined);
-            }
-            if !tally.known {
-                tally = playwright_tally(&combined);
-            }
-            if !tally.known {
-                tally = deno_tally(&combined);
-            }
-            if !tally.known {
-                tally = dart_tally(&combined);
-            }
-            if !tally.known {
-                tally = rspec_tally(&combined);
-            }
-            if !tally.known {
-                tally = go_tally(stdout);
-            }
-            tally
+            last
         }
     }
 }
@@ -2409,6 +2151,16 @@ pub(crate) fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
 /// when merged), and repeats `FAIL` lines after `Summary`, so outcomes are
 /// deduplicated per `(binary_id, test_name)`.
 fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
+    const BOUNDARIES: &[&str] = &[
+        "Summary [",
+        "--- STDOUT:",
+        "--- STDERR:",
+        "PASS [",
+        "FAIL [",
+        "TIMEOUT [",
+        "SKIP [",
+        "FLAKY ",
+    ];
     let mut tally = Tally::default();
     let mut seen = BTreeSet::<(String, String)>::new();
     let mut summary_run = 0usize;
@@ -2421,12 +2173,10 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
             let text = lines.join("\n").trim().to_owned();
             if !text.is_empty() {
                 let failure = tally.failure(&target, &name);
-                if failure.message.is_empty() {
-                    failure.message = text;
-                } else {
+                if !failure.message.is_empty() {
                     failure.message.push('\n');
-                    failure.message.push_str(&text);
                 }
+                failure.message.push_str(&text);
             }
         }
     };
@@ -2435,14 +2185,7 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
         finish_output(&mut tally, &mut output);
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("Summary [")
-                || trimmed.starts_with("--- STDOUT:")
-                || trimmed.starts_with("--- STDERR:")
-                || trimmed.starts_with("PASS [")
-                || trimmed.starts_with("FAIL [")
-                || trimmed.starts_with("TIMEOUT [")
-                || trimmed.starts_with("SKIP [")
-                || trimmed.starts_with("FLAKY ")
+            if BOUNDARIES.iter().any(|p| trimmed.starts_with(p))
                 || (trimmed.len() >= 6 && trimmed.bytes().all(|b| b == b'-'))
             {
                 finish_output(&mut tally, &mut output);
@@ -2467,9 +2210,7 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
             {
                 tally.known = true;
                 saw_summary = true;
-                let ran = count_before(rest, "tests")
-                    .or_else(|| count_before(rest, "test"))
-                    .unwrap_or(0);
+                let ran = count_before_any(rest, &["tests", "test"]).unwrap_or(0);
                 let skipped = count_before(rest, "skipped").unwrap_or(0);
                 summary_run += ran;
                 summary_skipped += skipped;
@@ -2487,33 +2228,21 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
             }
             if let Some((status, binary, name)) = parse_nextest_outcome(trimmed) {
                 tally.known = true;
-                match status {
-                    "PASS" | "FLAKY" => {
-                        if seen.insert((binary.to_owned(), name.to_owned())) {
-                            tally.ran += 1;
-                            tally
-                                .names
-                                .entry(binary.to_owned())
-                                .or_default()
-                                .insert(name.to_owned());
-                        }
-                    }
-                    "FAIL" | "TIMEOUT" => {
-                        if seen.insert((binary.to_owned(), name.to_owned())) {
-                            tally.ran += 1;
+                if seen.insert((binary.to_owned(), name.to_owned())) {
+                    if status == "SKIP" {
+                        tally.ignored += 1;
+                    } else {
+                        tally.ran += 1;
+                        if matches!(status, "FAIL" | "TIMEOUT") {
                             tally.failed.push(name.to_owned());
                             tally.failure(binary, name);
-                            tally
-                                .names
-                                .entry(binary.to_owned())
-                                .or_default()
-                                .insert(name.to_owned());
                         }
+                        tally
+                            .names
+                            .entry(binary.to_owned())
+                            .or_default()
+                            .insert(name.to_owned());
                     }
-                    "SKIP" if seen.insert((binary.to_owned(), name.to_owned())) => {
-                        tally.ignored += 1;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -2527,19 +2256,16 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
 }
 
 fn parse_nextest_outcome(trimmed: &str) -> Option<(&'static str, &str, &str)> {
-    let (status, after_bracket) = if let Some(rest) = trimmed.strip_prefix("PASS [") {
-        ("PASS", rest.split_once("] ")?.1)
-    } else if let Some(rest) = trimmed.strip_prefix("FAIL [") {
-        ("FAIL", rest.split_once("] ")?.1)
-    } else if let Some(rest) = trimmed.strip_prefix("TIMEOUT [") {
-        ("TIMEOUT", rest.split_once("] ")?.1)
-    } else if let Some(rest) = trimmed.strip_prefix("SKIP [") {
-        ("SKIP", rest.split_once("] ")?.1)
-    } else {
-        let rest = trimmed.strip_prefix("FLAKY ")?;
-        let (_, rest) = rest.split_once('[')?;
-        ("FLAKY", rest.split_once("] ")?.1)
-    };
+    let (status, after_bracket) = ["PASS", "FAIL", "TIMEOUT", "SKIP"]
+        .into_iter()
+        .find_map(|status| {
+            let rest = trimmed.strip_prefix(status)?.strip_prefix(" [")?;
+            Some((status, rest.split_once("] ")?.1))
+        })
+        .or_else(|| {
+            let (_, rest) = trimmed.strip_prefix("FLAKY ")?.split_once('[')?;
+            Some(("FLAKY", rest.split_once("] ")?.1))
+        })?;
     let tail = strip_nextest_retry_prefix(after_bracket.trim_start());
     let (binary, name) = split_nextest_target_name(tail)?;
     Some((status, binary, name))
@@ -2670,9 +2396,7 @@ fn cargo_tally(stdout: &str, stderr: &str) -> Tally {
             .and_then(|rest| rest.strip_suffix(" stdout ----"))
         {
             // A failure's captured output names it, in quiet output too.
-            if !tally.failed.iter().any(|failed| failed == name) {
-                tally.failed.push(name.to_owned());
-            }
+            tally.push_failed(name);
             output = Some((current.clone(), name.to_owned(), Vec::new()));
         }
     }
@@ -2691,6 +2415,10 @@ fn count_before(line: &str, word: &str) -> Option<usize> {
             None
         }
     })
+}
+
+fn count_before_any(line: &str, targets: &[&str]) -> Option<usize> {
+    targets.iter().find_map(|word| count_before(line, word))
 }
 
 fn pytest_tally(stdout: &str) -> Tally {
@@ -2725,18 +2453,14 @@ fn pytest_tally(stdout: &str) -> Tally {
         }
         if trimmed.contains(" in ")
             && trimmed.starts_with(|c: char| c.is_ascii_digit())
-            && (trimmed.contains(" passed")
-                || trimmed.contains(" failed")
-                || trimmed.contains(" error")
-                || trimmed.contains(" skipped")
-                || trimmed.contains(" deselected"))
+            && [" passed", " failed", " error", " skipped", " deselected"]
+                .iter()
+                .any(|w| trimmed.contains(w))
         {
             tally.known = true;
             let passed = count_before(trimmed, "passed").unwrap_or(0);
             let failed = count_before(trimmed, "failed").unwrap_or(0);
-            let errors = count_before(trimmed, "errors")
-                .or_else(|| count_before(trimmed, "error"))
-                .unwrap_or(0);
+            let errors = count_before_any(trimmed, &["errors", "error"]).unwrap_or(0);
             tally.ignored = count_before(trimmed, "skipped").unwrap_or(0);
             tally.ran = passed + failed + errors;
         } else if trimmed.starts_with("no tests ran") {
@@ -2785,8 +2509,7 @@ fn js_tally(text: &str) -> Tally {
         }
         // Vitest: `Errors  1 error`
         else if let Some(rest) = trimmed.strip_prefix("Errors ")
-            && let Some(count) =
-                count_before(rest, "error").or_else(|| count_before(rest, "errors"))
+            && let Some(count) = count_before_any(rest, &["error", "errors"])
         {
             tally.errors += count;
         }
@@ -2796,36 +2519,21 @@ fn js_tally(text: &str) -> Tally {
                 .filter(|rest| rest.contains(".test.") || rest.contains(".spec."))
         }) {
             let file = file.trim();
-            let file = file.split_whitespace().next().unwrap_or(file);
-            if !file.is_empty() && !tally.failed.iter().any(|known| known == file) {
-                tally.failed.push(file.to_owned());
-            }
+            tally.push_failed(file.split_whitespace().next().unwrap_or(file));
         }
     }
     if failed_suites > 0 && tally.ran == 0 {
         tally.errors += failed_suites;
     }
-    if tally.known
-        && tally.ran == 0
-        && tally.ignored == 0
-        && tally.errors == 0
-        && tally.failed.is_empty()
-    {
-        tally.no_tests_matched = true;
-    }
+    tally.mark_empty_if_zero();
     tally
 }
 
 fn bun_tally(text: &str) -> Tally {
     let mut tally = Tally::default();
     let mut current_file = String::new();
-    let mut pass_lines = 0usize;
-    let mut fail_lines = 0usize;
-    let mut skip_lines = 0usize;
-    let mut summary_pass = 0usize;
-    let mut summary_fail = 0usize;
-    let mut summary_skip = 0usize;
-    let mut summary_ran = 0usize;
+    let (mut pass_lines, mut fail_lines, mut skip_lines) = (0usize, 0usize, 0usize);
+    let (mut summary_pass, mut summary_fail, mut summary_skip, mut summary_ran) = (0, 0, 0, 0);
     let mut saw_summary_counts = false;
 
     for line in text.lines() {
@@ -2843,7 +2551,7 @@ fn bun_tally(text: &str) -> Tally {
         }
         if let Some(rest) = trimmed.strip_prefix("Ran ")
             && rest.contains(" across ")
-            && let Some(count) = count_before(rest, "tests").or_else(|| count_before(rest, "test"))
+            && let Some(count) = count_before_any(rest, &["tests", "test"])
         {
             tally.known = true;
             summary_ran = count;
@@ -2853,62 +2561,60 @@ fn bun_tally(text: &str) -> Tally {
         if words.len() == 2
             && let Ok(count) = words[0].parse::<usize>()
         {
-            match words[1] {
+            let matched = match words[1] {
                 "pass" => {
-                    tally.known = true;
                     saw_summary_counts = true;
                     summary_pass = count;
-                    continue;
+                    true
                 }
                 "fail" => {
-                    tally.known = true;
                     saw_summary_counts = true;
                     summary_fail = count;
-                    continue;
+                    true
                 }
                 "skip" | "todo" => {
-                    tally.known = true;
                     summary_skip += count;
-                    continue;
+                    true
                 }
                 "error" | "errors" => {
-                    tally.known = true;
                     tally.errors += count;
-                    continue;
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if matched {
+                tally.known = true;
+                continue;
             }
         }
-        if let Some(rest) = trimmed.strip_prefix("(pass) ") {
+        if let Some((rest, failed)) = trimmed
+            .strip_prefix("(pass) ")
+            .map(|r| (r, false))
+            .or_else(|| trimmed.strip_prefix("(fail) ").map(|r| (r, true)))
+        {
             tally.known = true;
-            pass_lines += 1;
-            let name = strip_trailing_bracket_timing(rest.trim());
-            let key = if current_file.is_empty() {
-                "*".to_owned()
+            let name = strip_trailing_timing(rest.trim(), " [", ']');
+            if failed {
+                fail_lines += 1;
+                let full = if !current_file.is_empty() && !name.contains(&current_file) {
+                    format!("{current_file} › {name}")
+                } else {
+                    name.to_owned()
+                };
+                tally.push_failed(&full);
             } else {
-                current_file.clone()
-            };
-            tally.names.entry(key).or_default().insert(name.to_owned());
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("(fail) ") {
-            tally.known = true;
-            fail_lines += 1;
-            let raw = strip_trailing_bracket_timing(rest.trim());
-            let full = if !current_file.is_empty() && !raw.contains(&current_file) {
-                format!("{current_file} › {raw}")
-            } else {
-                raw.to_owned()
-            };
-            if !tally.failed.iter().any(|known| known == &full) {
-                tally.failed.push(full);
+                pass_lines += 1;
             }
             let key = if current_file.is_empty() {
-                "*".to_owned()
+                "*"
             } else {
-                current_file.clone()
+                &current_file
             };
-            tally.names.entry(key).or_default().insert(raw.to_owned());
+            tally
+                .names
+                .entry(key.to_owned())
+                .or_default()
+                .insert(name.to_owned());
             continue;
         }
         if trimmed.starts_with("(skip) ") || trimmed.starts_with("(todo) ") {
@@ -2931,32 +2637,14 @@ fn bun_tally(text: &str) -> Tally {
     };
     tally.ran = from_counts.max(pass_lines + fail_lines);
     tally.ignored = summary_skip.max(skip_lines);
-    if tally.known
-        && tally.ran == 0
-        && tally.ignored == 0
-        && tally.errors == 0
-        && tally.failed.is_empty()
-    {
-        tally.no_tests_matched = true;
-    }
+    tally.mark_empty_if_zero();
     tally
 }
 
-fn strip_trailing_bracket_timing(text: &str) -> &str {
-    if let Some((head, tail)) = text.rsplit_once(" [")
-        && tail.ends_with(']')
-        && (tail.ends_with("ms]") || tail.ends_with("s]") || tail.ends_with("m]"))
-    {
-        head.trim_end()
-    } else {
-        text
-    }
-}
-
-fn strip_trailing_paren_timing(text: &str) -> &str {
-    if let Some((head, tail)) = text.rsplit_once(" (")
-        && tail.ends_with(')')
-        && (tail.ends_with("ms)") || tail.ends_with("s)") || tail.ends_with("m)"))
+fn strip_trailing_timing<'a>(text: &'a str, open: &str, close: char) -> &'a str {
+    if let Some((head, tail)) = text.rsplit_once(open)
+        && let Some(inner) = tail.strip_suffix(close)
+        && (inner.ends_with("ms") || inner.ends_with('s') || inner.ends_with('m'))
     {
         head.trim_end()
     } else {
@@ -2966,10 +2654,7 @@ fn strip_trailing_paren_timing(text: &str) -> &str {
 
 fn node_test_tally(text: &str) -> Tally {
     let mut tally = Tally::default();
-    let mut pass = 0usize;
-    let mut fail = 0usize;
-    let mut cancelled = 0usize;
-    let mut skipped = 0usize;
+    let (mut pass, mut fail, mut cancelled, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let mut total_tests: Option<usize> = None;
     let mut in_failing_section = false;
     let mut pending_tap_fail: Option<String> = None;
@@ -2988,33 +2673,32 @@ fn node_test_tally(text: &str) -> Tally {
             if let (Some(key), Some(val)) = (parts.next(), parts.next())
                 && let Ok(num) = val.parse::<usize>()
             {
-                match key {
+                let matched = match key {
                     "tests" => {
-                        tally.known = true;
                         total_tests = Some(num);
-                        continue;
+                        true
                     }
                     "pass" => {
-                        tally.known = true;
                         pass = num;
-                        continue;
+                        true
                     }
                     "fail" => {
-                        tally.known = true;
                         fail = num;
-                        continue;
+                        true
                     }
                     "cancelled" => {
-                        tally.known = true;
                         cancelled = num;
-                        continue;
+                        true
                     }
                     "skipped" | "todo" => {
-                        tally.known = true;
                         skipped += num;
-                        continue;
+                        true
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if matched {
+                    tally.known = true;
+                    continue;
                 }
             }
         }
@@ -3023,17 +2707,12 @@ fn node_test_tally(text: &str) -> Tally {
             continue;
         }
         if in_failing_section && let Some(rest) = trimmed.strip_prefix("✖ ") {
-            let name = strip_trailing_paren_timing(rest.trim());
-            if !name.is_empty() && !tally.failed.iter().any(|known| known == name) {
-                tally.failed.push(name.to_owned());
-            }
+            tally.push_failed(strip_trailing_timing(rest.trim(), " (", ')'));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("not ok ") {
-            if let Some(prev) = pending_tap_fail.take()
-                && !tally.failed.iter().any(|known| known == &prev)
-            {
-                tally.failed.push(prev);
+            if let Some(prev) = pending_tap_fail.take() {
+                tally.push_failed(&prev);
             }
             if let Some((_, name)) = rest.split_once(" - ") {
                 let name = name.trim();
@@ -3051,15 +2730,12 @@ fn node_test_tally(text: &str) -> Tally {
         }
         if (trimmed.starts_with("ok ") || trimmed.starts_with("1.."))
             && let Some(prev) = pending_tap_fail.take()
-            && !tally.failed.iter().any(|known| known == &prev)
         {
-            tally.failed.push(prev);
+            tally.push_failed(&prev);
         }
     }
-    if let Some(prev) = pending_tap_fail.take()
-        && !tally.failed.iter().any(|known| known == &prev)
-    {
-        tally.failed.push(prev);
+    if let Some(prev) = pending_tap_fail.take() {
+        tally.push_failed(&prev);
     }
     tally.ran = pass + fail + cancelled;
     tally.ignored = skipped;
@@ -3071,18 +2747,14 @@ fn node_test_tally(text: &str) -> Tally {
 
 fn playwright_tally(text: &str) -> Tally {
     let mut tally = Tally::default();
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut flaky = 0usize;
-    let mut interrupted = 0usize;
+    let (mut passed, mut failed, mut flaky, mut interrupted) = (0usize, 0usize, 0usize, 0usize);
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed == "Error: No tests found"
-            || trimmed == "Error: No tests found."
-            || trimmed == "No tests found"
-            || trimmed == "No tests found."
-        {
+        if matches!(
+            trimmed.trim_end_matches('.'),
+            "Error: No tests found" | "No tests found"
+        ) {
             tally.no_tests_matched = true;
             continue;
         }
@@ -3103,10 +2775,7 @@ fn playwright_tally(text: &str) -> Tally {
             && num.bytes().all(|b| b.is_ascii_digit())
             && rest.contains(" › ")
         {
-            let name = rest.trim_end_matches(['─', '-', ' ']).trim();
-            if !name.is_empty() && !tally.failed.iter().any(|known| known == name) {
-                tally.failed.push(name.to_owned());
-            }
+            tally.push_failed(rest.trim_end_matches(['─', '-', ' ']).trim());
             continue;
         }
         // Totals lines: `37 passed (18.4s)`, `2 failed`, `1 flaky`, `3 skipped`, `1 interrupted`
@@ -3118,41 +2787,23 @@ fn playwright_tally(text: &str) -> Tally {
             let timing_only = rest.is_empty()
                 || (rest.len() == 1 && rest[0].starts_with('(') && rest[0].ends_with(')'));
             if timing_only {
-                match word {
-                    "passed" => {
-                        tally.known = true;
-                        passed = count;
-                    }
-                    "failed" => {
-                        tally.known = true;
-                        failed = count;
-                    }
-                    "flaky" => {
-                        tally.known = true;
-                        flaky = count;
-                    }
-                    "skipped" => {
-                        tally.known = true;
-                        tally.ignored = count;
-                    }
-                    "interrupted" => {
-                        tally.known = true;
-                        interrupted = count;
-                    }
-                    _ => {}
+                let slot = match word {
+                    "passed" => Some(&mut passed),
+                    "failed" => Some(&mut failed),
+                    "flaky" => Some(&mut flaky),
+                    "skipped" => Some(&mut tally.ignored),
+                    "interrupted" => Some(&mut interrupted),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    tally.known = true;
+                    *slot = count;
                 }
             }
         }
     }
     tally.ran = passed + failed + flaky + interrupted;
-    if tally.known
-        && tally.ran == 0
-        && tally.ignored == 0
-        && tally.errors == 0
-        && tally.failed.is_empty()
-    {
-        tally.no_tests_matched = true;
-    }
+    tally.mark_empty_if_zero();
     tally
 }
 
@@ -3199,9 +2850,7 @@ fn deno_tally(text: &str) -> Tally {
         {
             let name = name.trim();
             if !name.is_empty() && !loc.trim().is_empty() {
-                if !tally.failed.iter().any(|known| known == name) {
-                    tally.failed.push(name.to_owned());
-                }
+                tally.push_failed(name);
                 continue;
             }
         }
@@ -3217,9 +2866,7 @@ fn deno_tally(text: &str) -> Tally {
 
 fn dart_tally(text: &str) -> Tally {
     let mut tally = Tally::default();
-    let mut passed = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
+    let (mut passed, mut skipped, mut failed) = (0usize, 0usize, 0usize);
 
     for line in text.split(['\n', '\r']) {
         let trimmed = line.trim();
@@ -3259,30 +2906,30 @@ fn dart_tally(text: &str) -> Tally {
         }
         let mut saw_count = false;
         for tok in tokens {
-            if let Some(n) = tok.strip_prefix('+').and_then(|s| s.parse::<usize>().ok()) {
-                passed = n;
-                saw_count = true;
-            } else if let Some(n) = tok.strip_prefix('~').and_then(|s| s.parse::<usize>().ok()) {
-                skipped = n;
-                saw_count = true;
-            } else if let Some(n) = tok.strip_prefix('-').and_then(|s| s.parse::<usize>().ok()) {
-                failed = n;
-                saw_count = true;
+            for (prefix, slot) in [('+', &mut passed), ('~', &mut skipped), ('-', &mut failed)] {
+                if let Some(n) = tok.strip_prefix(prefix).and_then(|s| s.parse().ok()) {
+                    *slot = n;
+                    saw_count = true;
+                    break;
+                }
             }
         }
         if !saw_count {
             continue;
         }
         let msg = message.trim();
-        if msg == "All tests passed!" || msg == "Some tests failed." || msg == "No tests ran." {
+        if matches!(
+            msg,
+            "All tests passed!" | "Some tests failed." | "No tests ran."
+        ) {
             tally.known = true;
         }
         if let Some(name) = msg.strip_suffix(" [E]") {
             let name = name.trim();
             if name.starts_with("loading ") {
                 tally.errors += 1;
-            } else if !name.is_empty() && !tally.failed.iter().any(|known| known == name) {
-                tally.failed.push(name.to_owned());
+            } else {
+                tally.push_failed(name);
             }
         }
     }
@@ -3318,10 +2965,7 @@ fn rspec_tally(text: &str) -> Tally {
             if let Some(rest) = trimmed.strip_prefix("rspec ") {
                 saw_failed_item = true;
                 let target = rest.split_whitespace().next().unwrap_or(rest);
-                let target = target.strip_prefix("./").unwrap_or(target);
-                if !target.is_empty() && !tally.failed.iter().any(|known| known == target) {
-                    tally.failed.push(target.to_owned());
-                }
+                tally.push_failed(target.strip_prefix("./").unwrap_or(target));
                 continue;
             } else if trimmed.is_empty() {
                 if saw_failed_item {
@@ -3335,18 +2979,14 @@ fn rspec_tally(text: &str) -> Tally {
         // `12 examples, 1 failure, 2 pending` or `0 examples, 0 failures, 1 error occurred outside of examples`
         if (trimmed.contains(" example,") || trimmed.contains(" examples,"))
             && (trimmed.contains(" failure") || trimmed.contains(" failures"))
-            && let Some(examples) =
-                count_before(trimmed, "examples").or_else(|| count_before(trimmed, "example"))
+            && let Some(examples) = count_before_any(trimmed, &["examples", "example"])
         {
             tally.known = true;
             let pending = count_before(trimmed, "pending").unwrap_or(0);
             tally.ignored = pending;
             tally.ran = examples.saturating_sub(pending);
             if trimmed.contains("outside of examples") {
-                let errors = count_before(trimmed, "errors")
-                    .or_else(|| count_before(trimmed, "error"))
-                    .unwrap_or(1);
-                tally.errors += errors;
+                tally.errors += count_before_any(trimmed, &["errors", "error"]).unwrap_or(1);
             }
             if examples == 0 && tally.errors == 0 {
                 tally.no_tests_matched = true;

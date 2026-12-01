@@ -16,6 +16,7 @@ use tempfile::{Builder, TempDir};
 
 use crate::history;
 use crate::summary::{Parser, Summary};
+use crate::view_util::{StreamRangeTag, any_eq_ascii_ci, short_slice, strip_ansi_cow};
 use crate::workspace::{Location, Workspace, lock_state, private_dir, write_json};
 
 pub(crate) static ANSI: LazyLock<Regex> =
@@ -105,16 +106,15 @@ pub fn diagnostic_excerpt(directory: &Path, diagnostic: &Diagnostic) -> Result<V
         }
         if line >= start {
             let text = String::from_utf8_lossy(&raw);
-            let text = ANSI.replace_all(&text, "");
+            let text = strip_ansi_cow(&text);
             let diagnostic_text =
                 cargo_message(&text).and_then(|message| rendered_message(&message));
             let text = diagnostic_text.as_deref().unwrap_or(&text).trim_end();
             let first = text.lines().next().unwrap_or("");
-            let stop = first.floor_char_boundary(first.len().min(220));
             excerpt.push(format!(
                 "  {}:{line}: {}",
                 diagnostic.stream.name(),
-                &first[..stop]
+                short_slice(first, 220)
             ));
         }
         raw.clear();
@@ -200,11 +200,11 @@ pub struct Run {
     pub produced_bytes: Vec<u64>,
     /// Set on the record written before the command starts. It stays set when
     /// Justless stopped before the command finished.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfinished: bool,
     /// A background process still held a stream when the command exited, and a
     /// drainer can keep adding its output to the archive.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drained: bool,
     /// Which stream preview(s) a structured report or view replaced (`"stdout"`
     /// or `"both"`). Absent when plain previews were kept.
@@ -215,12 +215,8 @@ pub struct Run {
     pub budget_bytes: Option<usize>,
     /// Set when the budget was supplied explicitly (such as `run --max-bytes`)
     /// rather than chosen by the adaptive preview advisor.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit_budget: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl Run {
@@ -1801,36 +1797,53 @@ impl Capture<'_> {
                         .1
                         .windows("[output clipped.".len())
                         .any(|w| w == "[output clipped.".as_bytes())));
-        let polyglot_report = if !lossless_only
-            && run.produced_bytes.is_empty()
-            && selection.profile.is_none()
-            && let Some(runner) = crate::polyglot_tests::runner_for_words(words)
-            && (!merged
-                || matches!(
-                    runner,
-                    crate::polyglot_tests::Runner::Pytest
-                        | crate::polyglot_tests::Runner::Unittest
-                        | crate::polyglot_tests::Runner::GoTest
-                        | crate::polyglot_tests::Runner::Dotnet
-                        | crate::polyglot_tests::Runner::Maven
-                        | crate::polyglot_tests::Runner::Gradle
-                        | crate::polyglot_tests::Runner::Swift
-                        | crate::polyglot_tests::Runner::Ctest
-                        | crate::polyglot_tests::Runner::Mix
-                        | crate::polyglot_tests::Runner::Deno
-                        | crate::polyglot_tests::Runner::DartTest
-                )) {
-            polyglot_test_view(
-                runner,
+        let read_stdout = |limit: u64| {
+            read_redacted_text(
+                &archive.readers[0],
+                lengths[0],
+                limit,
+                redactor,
+                secrets[0] > 0,
+            )
+        };
+        let read_pair = |check_sum: bool| {
+            read_redacted_pair(
                 &archive.readers,
                 &lengths,
                 redactor,
                 &secrets,
-                run.status,
-                max_bytes,
+                VIEW_LIMIT,
+                check_sum,
             )
-        } else {
-            None
+        };
+        let polyglot_report = {
+            use crate::polyglot_tests::Runner as PR;
+            if !lossless_only
+                && run.produced_bytes.is_empty()
+                && selection.profile.is_none()
+                && let Some(runner) = crate::polyglot_tests::runner_for_words(words)
+                && (!merged
+                    || matches!(
+                        runner,
+                        PR::Pytest
+                            | PR::Unittest
+                            | PR::GoTest
+                            | PR::Dotnet
+                            | PR::Maven
+                            | PR::Gradle
+                            | PR::Swift
+                            | PR::Ctest
+                            | PR::Mix
+                            | PR::Deno
+                            | PR::DartTest
+                    ))
+            {
+                read_pair(true).and_then(|[out, err]| {
+                    crate::polyglot_tests::format(runner, &out, &err, Some(run.status), max_bytes)
+                })
+            } else {
+                None
+            }
         };
         if let Some(poly) = &polyglot_report {
             run.summary.kind = "tests".to_owned();
@@ -1843,66 +1856,54 @@ impl Capture<'_> {
         if lossless_only {
             let stdout_over_budget =
                 previews[0].1.len() > max_bytes || lengths[0] > max_bytes as u64;
-            if let Some((blame_view, None)) = grouped
-                && !blame_view.is_empty()
-                && (stdout_over_budget && blame_view.len() < previews[0].1.len()
-                    || blame_view.len() + 64 < previews[0].1.len())
-            {
-                previews[0].1 = blame_view.into_bytes();
-                report = true;
-                run.replaced = Some("stdout".to_owned());
-            } else if !merged
+            let cur_len = previews[0].1.len();
+            let better = |len: usize| stdout_over_budget && len < cur_len || len + 64 < cur_len;
+            let can_data = !merged
                 && selection.profile.is_none()
                 && run.produced_bytes.is_empty()
                 && origin.is_none_or(|o| o.outline.is_none())
-                && (direct || stdout_over_budget)
-                && let Some(view) = json_view(
-                    &archive.readers[0],
-                    lengths[0],
-                    redactor.filter(|_| secrets[0] > 0),
-                    None,
-                    json_grouping,
-                )
-                && (stdout_over_budget && view.len() < previews[0].1.len()
-                    || view.len() + 64 < previews[0].1.len())
-            {
-                previews[0].1 = view;
-                run.replaced = Some("stdout".to_owned());
-            } else if !merged
-                && selection.profile.is_none()
-                && run.produced_bytes.is_empty()
-                && origin.is_none_or(|o| o.outline.is_none())
-                && !prints_file
-                && (direct || stdout_over_budget)
-                && let Some(view) = table_view(
-                    &archive.readers[0],
-                    lengths[0],
-                    redactor,
-                    secrets[0] > 0,
-                    usize::MAX,
-                )
-                && (stdout_over_budget && view.len() < previews[0].1.len()
-                    || view.len() + 64 < previews[0].1.len())
-            {
-                previews[0].1 = view.into_bytes();
-                run.replaced = Some("stdout".to_owned());
-            } else if !merged
-                && selection.profile.is_none()
-                && run.produced_bytes.is_empty()
-                && origin.is_none_or(|o| o.outline.is_none())
-                && !prints_file
-                && (direct || stdout_over_budget)
-                && let Some(view) = csv_view(
-                    &archive.readers[0],
-                    lengths[0],
-                    redactor,
-                    secrets[0] > 0,
-                    usize::MAX,
-                )
-                && (stdout_over_budget && view.len() < previews[0].1.len()
-                    || view.len() + 64 < previews[0].1.len())
-            {
-                previews[0].1 = view.into_bytes();
+                && (direct || stdout_over_budget);
+            let picked = grouped
+                .and_then(|(v, s)| (s.is_none() && !v.is_empty() && better(v.len())).then_some(v))
+                .map(|v| (v.into_bytes(), true))
+                .or_else(|| {
+                    can_data
+                        .then(|| {
+                            json_view(
+                                &archive.readers[0],
+                                lengths[0],
+                                redactor.filter(|_| secrets[0] > 0),
+                                None,
+                                json_grouping,
+                            )
+                            .filter(|v| better(v.len()))
+                            .map(|v| (v, false))
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    (can_data && !prints_file)
+                        .then(|| {
+                            read_stdout(crate::tableview::LIMIT as u64)
+                                .and_then(|t| crate::tableview::format(&t, usize::MAX))
+                                .filter(|v| better(v.len()))
+                                .map(|v| (v.into_bytes(), false))
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    (can_data && !prints_file)
+                        .then(|| {
+                            read_stdout(crate::csvview::LIMIT as u64)
+                                .and_then(|t| crate::csvview::format(&t, usize::MAX))
+                                .filter(|v| better(v.len()))
+                                .map(|v| (v.into_bytes(), false))
+                        })
+                        .flatten()
+                });
+            if let Some((bytes, is_report)) = picked {
+                previews[0].1 = bytes;
+                report = is_report;
                 run.replaced = Some("stdout".to_owned());
             }
         } else if let Some(prior) = &previous
@@ -1935,8 +1936,7 @@ impl Capture<'_> {
             // Output that fits the budget and is smaller than the report stays
             // verbatim, even on a rerun.
             let lines = fit(findings, max_bytes);
-            let clipped = fit_whole.contains(&false);
-            if lines.len() < shown || clipped {
+            if lines.len() < shown || fit_whole.contains(&false) {
                 previews[0].1 = lines.into_bytes();
                 previews[1].1.clear();
                 report = true;
@@ -1989,10 +1989,9 @@ impl Capture<'_> {
             run.replaced = Some(if covers_stderr { "both" } else { "stdout" }.to_owned());
         } else if run.produced_bytes.is_empty()
             && is_log_stream(words, selection.profile)
-            && let Some(folded) =
-                log_view(&archive.readers, &lengths, redactor, &secrets, max_bytes)
+            && let Some(folded) = read_pair(false)
+                .and_then(|[out, err]| crate::logview::format(&out, &err, max_bytes))
             && (fit_whole.contains(&false) || folded.len() + 64 < shown)
-            && (folded.len() < shown || fit_whole.contains(&false))
         {
             previews[0].1 = folded.into_bytes();
             previews[1].1.clear();
@@ -2000,15 +1999,9 @@ impl Capture<'_> {
             run.replaced = Some("both".to_owned());
         } else if run.produced_bytes.is_empty()
             && crate::buildkit::is_build_command(words)
-            && let Some(view) = buildkit_view(
-                words,
-                &archive.readers,
-                &lengths,
-                redactor,
-                &secrets,
-                run.status,
-                max_bytes,
-            )
+            && let Some(view) = read_pair(true).and_then(|[out, err]| {
+                crate::buildkit::format_for_command(words, &out, &err, Some(run.status), max_bytes)
+            })
             && (fit_whole.contains(&false) || view.len() + 64 < shown)
         {
             previews[0].1 = view.into_bytes();
@@ -2019,109 +2012,70 @@ impl Capture<'_> {
             && run.produced_bytes.is_empty()
             && selection.profile.is_none()
             && run.summary.kind.is_empty()
-            && let Some(view) = deptree_view(
-                words,
-                &archive.readers[0],
-                lengths[0],
-                redactor,
-                secrets[0] > 0,
-                max_bytes,
-            )
-            && (!stdout_fits || view.len() + 64 < previews[0].1.len())
         {
-            previews[0].1 = view.into_bytes();
-            report = true;
-            run.replaced = Some("stdout".to_owned());
-        } else if !merged
-            && run.produced_bytes.is_empty()
-            && selection.profile.is_none()
-            && run.summary.kind.is_empty()
-            && let Some(view) = extra_inventory_view(
-                words,
-                &archive.readers[0],
-                lengths[0],
-                redactor,
-                secrets[0] > 0,
-                max_bytes,
+            let cur_len = previews[0].1.len();
+            let better = |len: usize| !stdout_fits || len + 64 < cur_len;
+            let try_rep = |v: Option<String>| {
+                v.filter(|s| better(s.len()))
+                    .map(|s| (s.into_bytes(), true))
+            };
+            // JSON/tables reformatted for reading would break a program that parses them, so
+            // only output that reaches the agent directly, or that is clipped anyway, is shown
+            // as tables. A stream that fits takes a view only when it saves more than the footer.
+            let can_data = origin.is_none_or(|o| o.outline.is_none()) && (direct || !stdout_fits);
+            let picked = try_rep(
+                crate::deptree::is_supported(words)
+                    .then(|| {
+                        read_stdout(VIEW_LIMIT)
+                            .and_then(|t| crate::deptree::format_words(words, &t, max_bytes))
+                    })
+                    .flatten(),
             )
-            && (!stdout_fits || view.len() + 64 < previews[0].1.len())
-        {
-            previews[0].1 = view.into_bytes();
-            report = true;
-            run.replaced = Some("stdout".to_owned());
-        } else if !merged
-            && run.produced_bytes.is_empty()
-            && selection.profile.is_none()
-            && run.summary.kind.is_empty()
-            && let Some(view) = cli_view(
-                words,
-                &archive.readers[0],
-                lengths[0],
-                redactor,
-                secrets[0] > 0,
-                max_bytes,
-            )
-            && (!stdout_fits || view.len() + 64 < previews[0].1.len())
-        {
-            previews[0].1 = view.into_bytes();
-            report = true;
-            run.replaced = Some("stdout".to_owned());
-        } else if !merged
-            && run.produced_bytes.is_empty()
-            && selection.profile.is_none()
-            && run.summary.kind.is_empty()
-            && let Some(view) = cloud_view(
-                words,
-                &archive.readers[0],
-                lengths[0],
-                redactor,
-                secrets[0] > 0,
-                max_bytes,
-            )
-            && (!stdout_fits || view.len() + 64 < previews[0].1.len())
-        {
-            previews[0].1 = view.into_bytes();
-            report = true;
-            run.replaced = Some("stdout".to_owned());
-        } else if !merged
-            && selection.profile.is_none()
-            && run.summary.kind.is_empty()
-            && run.produced_bytes.is_empty()
-            && origin.is_none_or(|o| o.outline.is_none())
-            // JSON reformatted for reading would break a program that parses it, so
-            // only output that reaches the agent directly, or that is clipped anyway,
-            // is shown as tables. A stream that fits takes a view only when it saves
-            // more than the footer that then names the run, as for the floor.
-            && (direct || !stdout_fits)
-            && let Some(view) = json_view(
-                &archive.readers[0],
-                lengths[0],
-                redactor.filter(|_| secrets[0] > 0),
-                Some(max_bytes),
-                json_grouping,
-            )
-            && (!stdout_fits || view.len() + 64 < previews[0].1.len())
-        {
-            previews[0].1 = view;
-            run.replaced = Some("stdout".to_owned());
-        } else if !merged
-            && selection.profile.is_none()
-            && run.summary.kind.is_empty()
-            && run.produced_bytes.is_empty()
-            && origin.is_none_or(|o| o.outline.is_none())
-            && !crate::floor::prints_file(words)
-            && (direct || !stdout_fits)
-            && let Some(view) = table_view(
-                &archive.readers[0],
-                lengths[0],
-                redactor,
-                secrets[0] > 0,
-                max_bytes,
-            )
-            && (!stdout_fits || view.len() + 64 < previews[0].1.len())
-        {
-            previews[0].1 = view.into_bytes();
-            run.replaced = Some("stdout".to_owned());
+            .or_else(|| try_rep(extra_inventory_view(words, &read_stdout, max_bytes)))
+            .or_else(|| {
+                try_rep(
+                    crate::cli_views::kind_tag(words)
+                        .and_then(|_| read_stdout(VIEW_LIMIT))
+                        .and_then(|t| crate::cli_views::format(words, &t, max_bytes)),
+                )
+            })
+            .or_else(|| {
+                try_rep(
+                    crate::cloud_views::kind_tag(words)
+                        .and_then(|_| read_stdout(VIEW_LIMIT))
+                        .and_then(|t| crate::cloud_views::format(words, &t, max_bytes)),
+                )
+            })
+            .or_else(|| {
+                can_data
+                    .then(|| {
+                        json_view(
+                            &archive.readers[0],
+                            lengths[0],
+                            redactor.filter(|_| secrets[0] > 0),
+                            Some(max_bytes),
+                            json_grouping,
+                        )
+                        .filter(|v| better(v.len()))
+                        .map(|v| (v, false))
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                (can_data && !prints_file)
+                    .then(|| {
+                        read_stdout(crate::tableview::LIMIT as u64)
+                            .and_then(|t| crate::tableview::format(&t, max_bytes))
+                            .filter(|v| better(v.len()))
+                            .map(|v| (v.into_bytes(), false))
+                    })
+                    .flatten()
+            });
+            if let Some((bytes, is_report)) = picked {
+                previews[0].1 = bytes;
+                report = is_report;
+                run.replaced = Some("stdout".to_owned());
+            }
         }
         if let Some(view) = lock_view
             && !run.unchanged
@@ -2366,12 +2320,12 @@ fn footer(
             format!("{separator}[justless {id}{redacted}]\n")
         }
     };
+    let exit = if run.status == 0 {
+        String::new()
+    } else {
+        format!(" · exit {}", run.status)
+    };
     let line = if verbatim && shown.split {
-        let exit = if run.status == 0 {
-            String::new()
-        } else {
-            format!(" · exit {}", run.status)
-        };
         format!("{separator}[justless {id}{redacted} · stderr after stdout{exit}]\n")
     } else if verbatim && (run.status == 0 || empty_search) {
         only_count()
@@ -2379,17 +2333,9 @@ fn footer(
         if run.status == 0 {
             only_count()
         } else {
-            format!(
-                "{separator}[justless {id}{redacted} · exit {}]\n",
-                run.status
-            )
+            format!("{separator}[justless {id}{redacted}{exit}]\n")
         }
     } else {
-        let exit = if run.status == 0 {
-            String::new()
-        } else {
-            format!(" · exit {}", run.status)
-        };
         format!(
             "{separator}[justless {id} · {} of {} shown{redacted}{exit}]\n",
             history::human_bytes(run.preview_bytes as u64),
@@ -2435,31 +2381,49 @@ fn is_log_stream(words: &[&str], profile: Option<crate::filters::Profile>) -> bo
         == Some("journalctl")
 }
 
-/// Fold structured container, Kubernetes, JSON/NDJSON or `journalctl` logs via
-/// `logview`, reading redacted stream copies up to 2 MiB each.
-fn log_view(
+const VIEW_LIMIT: u64 = 2 * 1024 * 1024;
+
+/// Read up to `limit` non-empty UTF-8 bytes from `reader`, redacting secrets first.
+fn read_redacted_text(
+    reader: &File,
+    length: u64,
+    limit: u64,
+    redactor: Option<&crate::redact::Redactor>,
+    has_secrets: bool,
+) -> Option<String> {
+    if length == 0 || length > limit {
+        return None;
+    }
+    let text = read_text(reader, length, limit)?;
+    Some(match redactor.filter(|_| has_secrets) {
+        Some(r) => r.text(&text).into_owned(),
+        None => text,
+    })
+}
+
+/// Read both archived streams as redacted UTF-8 text within `limit`.
+fn read_redacted_pair(
     readers: &[File],
     lengths: &[u64],
     redactor: Option<&crate::redact::Redactor>,
     secrets: &[u64; 2],
-    max_bytes: usize,
-) -> Option<String> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
+    limit: u64,
+    check_sum: bool,
+) -> Option<[String; 2]> {
     if readers.len() < 2 || lengths.len() < 2 {
+        return None;
+    }
+    if check_sum && (lengths[0] + lengths[1] == 0 || lengths[0] + lengths[1] > limit) {
         return None;
     }
     let mut streams = [String::new(), String::new()];
     for i in 0..2 {
-        if lengths[i] == 0 {
-            continue;
+        if lengths[i] > 0 {
+            streams[i] =
+                read_redacted_text(&readers[i], lengths[i], limit, redactor, secrets[i] > 0)?;
         }
-        let text = read_text(&readers[i], lengths[i], LIMIT)?;
-        streams[i] = match redactor.filter(|_| secrets[i] > 0) {
-            Some(redactor) => redactor.text(&text).into_owned(),
-            None => text,
-        };
     }
-    crate::logview::format(&streams[0], &streams[1], max_bytes)
+    Some(streams)
 }
 
 /// Format display-table DevOps inventories handled by `inventory::{events,
@@ -2467,26 +2431,17 @@ fn log_view(
 /// `helm list`, `docker`/`podman images`), redacting before formatting.
 fn extra_inventory_view(
     words: &[&str],
-    reader: &File,
-    length: u64,
-    redactor: Option<&crate::redact::Redactor>,
-    has_secrets: bool,
+    read_stdout: &dyn Fn(u64) -> Option<String>,
     max_bytes: usize,
 ) -> Option<String> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if length == 0 || length > LIMIT {
-        return None;
-    }
     let unwrapped = crate::wrappers::hook_effective(words)?;
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
     let tool = crate::filters::unwrap_tool(&refs);
     let (&program, mut args) = tool.split_first()?;
     let program = Path::new(program).file_name()?.to_str()?;
     let has_machine_flag = |tail: &[&str], blocked: &[&str]| {
-        tail.iter().any(|arg| {
-            let flag = arg.split_once('=').map_or(*arg, |(f, _)| f);
-            blocked.contains(&flag)
-        })
+        tail.iter()
+            .any(|arg| blocked.contains(&arg.split_once('=').map_or(*arg, |(f, _)| f)))
     };
     enum Kind<'a> {
         Events,
@@ -2553,11 +2508,7 @@ fn extra_inventory_view(
         }
         _ => return None,
     };
-    let text = read_text(reader, length, LIMIT)?;
-    let text = match redactor.filter(|_| has_secrets) {
-        Some(redactor) => redactor.text(&text).into_owned(),
-        None => text,
-    };
+    let text = read_stdout(VIEW_LIMIT)?;
     match kind {
         Kind::Events => crate::inventory::events(&text, max_bytes),
         Kind::HelmList => crate::inventory::helm_list(&text, max_bytes),
@@ -2566,180 +2517,24 @@ fn extra_inventory_view(
     }
 }
 
-/// Format high-volume CLI views handled by `cli_views::format` (`kubectl describe`,
-/// `gh pr checks`/`run view`/lists, security audits, `terraform state list`,
-/// outdated/package lists), redacting before formatting.
-fn cli_view(
-    words: &[&str],
-    reader: &File,
-    length: u64,
-    redactor: Option<&crate::redact::Redactor>,
-    has_secrets: bool,
-    max_bytes: usize,
-) -> Option<String> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if length == 0 || length > LIMIT {
-        return None;
-    }
-    crate::cli_views::kind_tag(words)?;
-    let text = read_text(reader, length, LIMIT)?;
-    let text = match redactor.filter(|_| has_secrets) {
-        Some(redactor) => redactor.text(&text).into_owned(),
-        None => text,
-    };
-    crate::cli_views::format(words, &text, max_bytes)
-}
-
-/// Format cloud & Kubernetes diff/manifest/listing views handled by
-/// `cloud_views::format` (`kubectl`/`oc diff`, `helm template`/`get manifest`,
-/// `aws s3 ls`, `gcloud`/`az`/`aws` display lists), redacting before formatting.
-fn cloud_view(
-    words: &[&str],
-    reader: &File,
-    length: u64,
-    redactor: Option<&crate::redact::Redactor>,
-    has_secrets: bool,
-    max_bytes: usize,
-) -> Option<String> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if length == 0 || length > LIMIT {
-        return None;
-    }
-    crate::cloud_views::kind_tag(words)?;
-    let text = read_text(reader, length, LIMIT)?;
-    let text = match redactor.filter(|_| has_secrets) {
-        Some(redactor) => redactor.text(&text).into_owned(),
-        None => text,
-    };
-    crate::cloud_views::format(words, &text, max_bytes)
-}
-
-/// Format BuildKit / Docker / Compose / Podman build logs across stdout and
-/// stderr, redacting both streams before compaction.
-fn buildkit_view(
-    words: &[&str],
-    readers: &[File],
-    lengths: &[u64],
-    redactor: Option<&crate::redact::Redactor>,
-    secrets: &[u64],
-    status: i32,
-    max_bytes: usize,
-) -> Option<String> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if lengths[0] + lengths[1] == 0 || lengths[0] + lengths[1] > LIMIT {
-        return None;
-    }
-    let mut streams = [String::new(), String::new()];
-    for i in 0..2 {
-        if lengths[i] > 0 {
-            let text = read_text(&readers[i], lengths[i], LIMIT)?;
-            streams[i] = match redactor.filter(|_| secrets[i] > 0) {
-                Some(r) => r.text(&text).into_owned(),
-                None => text,
-            };
-        }
-    }
-    crate::buildkit::format_for_command(words, &streams[0], &streams[1], Some(status), max_bytes)
-}
-
-/// Format dependency trees and graphs (`cargo tree`, `npm ls`, `pnpm list`,
-/// `yarn list`, `pipdeptree`, `go mod graph`, `mvn dependency:tree`,
-/// `gradle dependencies`), redacting before formatting.
-fn deptree_view(
-    words: &[&str],
-    reader: &File,
-    length: u64,
-    redactor: Option<&crate::redact::Redactor>,
-    has_secrets: bool,
-    max_bytes: usize,
-) -> Option<String> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if length == 0 || length > LIMIT || !crate::deptree::is_supported(words) {
-        return None;
-    }
-    let text = read_text(reader, length, LIMIT)?;
-    let text = match redactor.filter(|_| has_secrets) {
-        Some(redactor) => redactor.text(&text).into_owned(),
-        None => text,
-    };
-    crate::deptree::format_words(words, &text, max_bytes)
-}
-
-/// Format structured polyglot test runner output (`pytest`, `unittest`,
-/// `go test`, `dotnet test`, `mvn test`, `gradle test`, `swift test`, `ctest`,
-/// `mix test`, `deno test`, `flutter test`, `dart test`), redacting both
-/// streams before formatting.
-fn polyglot_test_view(
-    runner: crate::polyglot_tests::Runner,
-    readers: &[File],
-    lengths: &[u64],
-    redactor: Option<&crate::redact::Redactor>,
-    secrets: &[u64],
-    status: i32,
-    max_bytes: usize,
-) -> Option<crate::polyglot_tests::CompactReport> {
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if lengths[0] + lengths[1] == 0 || lengths[0] + lengths[1] > LIMIT {
-        return None;
-    }
-    let mut streams = [String::new(), String::new()];
-    for i in 0..2 {
-        if lengths[i] > 0 {
-            let text = read_text(&readers[i], lengths[i], LIMIT)?;
-            streams[i] = match redactor.filter(|_| secrets[i] > 0) {
-                Some(r) => r.text(&text).into_owned(),
-                None => text,
-            };
-        }
-    }
-    crate::polyglot_tests::format(runner, &streams[0], &streams[1], Some(status), max_bytes)
-}
-
-/// Format unambiguous ASCII grid, PostgreSQL aligned, Unicode box-drawing, or
-/// Markdown tables into a lossless or bounded compact view.
-fn table_view(
-    reader: &File,
-    length: u64,
-    redactor: Option<&crate::redact::Redactor>,
-    has_secrets: bool,
-    max_bytes: usize,
-) -> Option<String> {
-    let limit = crate::tableview::LIMIT as u64;
-    if length == 0 || length > limit {
-        return None;
-    }
-    let text = read_text(reader, length, limit)?;
-    let text = match redactor.filter(|_| has_secrets) {
-        Some(redactor) => redactor.text(&text).into_owned(),
-        None => text,
-    };
-    crate::tableview::format(&text, max_bytes)
-}
-
-/// Format unambiguous RFC 4180 CSV or TSV output via `csvview`.
-fn csv_view(
-    reader: &File,
-    length: u64,
-    redactor: Option<&crate::redact::Redactor>,
-    has_secrets: bool,
-    max_bytes: usize,
-) -> Option<String> {
-    let limit = crate::csvview::LIMIT as u64;
-    if length == 0 || length > limit {
-        return None;
-    }
-    let text = read_text(reader, length, limit)?;
-    let text = match redactor.filter(|_| has_secrets) {
-        Some(redactor) => redactor.text(&text).into_owned(),
-        None => text,
-    };
-    crate::csvview::format(&text, max_bytes)
-}
-
 /// Match the 12 Wave-6 ecosystem linters routed via `known::ROUTED` (so they
 /// keep non-approvable hook behavior while still receiving grouped rule reports
 /// and clean summaries in `capture`).
 fn known_lint_tool(words: &[&str]) -> Option<crate::lint::Tool> {
+    const MACHINE_FORMATS: &[&str] = &[
+        "json",
+        "jsonl",
+        "ndjson",
+        "sarif",
+        "xml",
+        "checkstyle",
+        "junit",
+        "github",
+        "gitlab",
+        "rdjson",
+        "yaml",
+        "machine",
+    ];
     let owned = crate::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
@@ -2765,21 +2560,7 @@ fn known_lint_tool(words: &[&str]) -> Option<crate::lint::Tool> {
             "-f" | "--format" | "-format" | "--error-format" | "--formatter" | "--reporter"
             | "--output-format" => {
                 let val = inline.or_else(|| iter.next()).unwrap_or("");
-                if matches!(
-                    val.to_ascii_lowercase().as_str(),
-                    "json"
-                        | "jsonl"
-                        | "ndjson"
-                        | "sarif"
-                        | "xml"
-                        | "checkstyle"
-                        | "junit"
-                        | "github"
-                        | "gitlab"
-                        | "rdjson"
-                        | "yaml"
-                        | "machine"
-                ) {
+                if any_eq_ascii_ci(val, MACHINE_FORMATS) {
                     return None;
                 }
             }
@@ -2996,21 +2777,12 @@ fn scan(
     let mut raw = Vec::new();
     let mut end = Vec::new();
     let mut preview = Vec::new();
-    let mut head = Excerpt::new(payload / 6);
-    let mut head_covered = LineRanges::default();
     let mut section = Section::default();
     let mut failures = Failures::default();
     let tail_limit = payload / 3;
-    let mut tail: VecDeque<TailItem> = VecDeque::new();
-    let mut tail_bytes = 0;
+    let mut bufs = TruncatedBuffers::new(&workspace.root, stream.name(), payload / 6, tail_limit);
     let mut line_no = 0;
     let mut filter = crate::filters::LineFilter::new(selection, max_bytes);
-    // Display-only compaction of the head and tail; see `stacktrace` and `floor`.
-    let mut stack_stream =
-        crate::stacktrace::StreamCollapser::new(Some(&workspace.root), Some(stream.name()));
-    let mut stacked = Vec::new();
-    let mut floor = crate::floor::Floor::default();
-    let mut floored = Vec::new();
     let mut progress_omitted: usize = 0;
     let mut progress_context_until: usize = 0;
 
@@ -3023,7 +2795,7 @@ fn scan(
     while let Some(cut) = read_line(&mut file, &mut raw, line_limit, &mut end, tail_limit)? {
         line_no += 1;
         let text = String::from_utf8_lossy(&raw);
-        let text = ANSI.replace_all(&text, "");
+        let text = strip_ansi_cow(&text);
         filter.observe(&text, line_no);
         if let Some(lint) = lint.as_mut() {
             lint.observe(&text, line_no, stream);
@@ -3075,11 +2847,9 @@ fn scan(
         } else {
             let trimmed = line.trim_start();
             let diag_body = crate::filters::log_dedup_key(trimmed);
-            let is_warning = diag_body.starts_with("warning")
-                || diag_body.starts_with("WARNING")
-                || diag_body.starts_with("WARN ")
-                || diag_body.starts_with("WARN:")
-                || diag_body.starts_with("[WARN");
+            let is_warning = ["warning", "WARNING", "WARN ", "WARN:", "[WARN"]
+                .iter()
+                .any(|p| diag_body.starts_with(p));
             if !failure && !patch && (has_location || is_warning) {
                 section.add(
                     Block::new(Tier::Note, line, shown, line_no),
@@ -3103,71 +2873,20 @@ fn scan(
                     .is_some_and(|re| re.is_match(line.trim()));
             if omit_as_progress {
                 progress_omitted += 1;
-                stack_stream.flush(&mut stacked);
-                emit_stacked(
-                    &mut stacked,
-                    &mut floor,
-                    &mut floored,
-                    &mut head,
-                    &mut head_covered,
-                    &mut tail,
-                    &mut tail_bytes,
-                    tail_limit,
-                );
+                bufs.flush_stack();
             } else if cut {
-                stack_stream.flush(&mut stacked);
-                emit_stacked(
-                    &mut stacked,
-                    &mut floor,
-                    &mut floored,
-                    &mut head,
-                    &mut head_covered,
-                    &mut tail,
-                    &mut tail_bytes,
-                    tail_limit,
-                );
-                floor.flush(&mut floored);
-                for (line, repeats) in floored.drain(..) {
-                    head.push(&line);
-                    keep_tail(
-                        &mut tail,
-                        &mut tail_bytes,
-                        tail_limit,
-                        &line,
-                        false,
-                        repeats,
-                        None,
-                    );
-                }
+                bufs.flush_all();
                 // Only the start of an enormous line was scanned. Show its real end;
                 // the tail ends where the stream ends, even inside such a line.
-                head.push(shown);
+                bufs.head.push(shown);
                 let wanted = tail_limit.saturating_sub(end.len());
                 let mut suffix = raw[raw.len().saturating_sub(wanted)..].to_vec();
                 suffix.extend_from_slice(&end);
                 let suffix = String::from_utf8_lossy(&suffix);
-                let suffix = ANSI.replace_all(&suffix, "");
-                keep_tail(
-                    &mut tail,
-                    &mut tail_bytes,
-                    tail_limit,
-                    &suffix,
-                    true,
-                    false,
-                    None,
-                );
+                let suffix = strip_ansi_cow(&suffix);
+                bufs.tail.push(&suffix, true, false, None);
             } else {
-                stack_stream.push(shown, line_no, failure, &mut stacked);
-                emit_stacked(
-                    &mut stacked,
-                    &mut floor,
-                    &mut floored,
-                    &mut head,
-                    &mut head_covered,
-                    &mut tail,
-                    &mut tail_bytes,
-                    tail_limit,
-                );
+                bufs.push_line(shown, line_no, failure);
             }
         }
         raw.clear();
@@ -3179,30 +2898,7 @@ fn scan(
         section.add(open, &workspace.root, stream.name(), section_store_budget);
     }
     if truncated {
-        stack_stream.flush(&mut stacked);
-        emit_stacked(
-            &mut stacked,
-            &mut floor,
-            &mut floored,
-            &mut head,
-            &mut head_covered,
-            &mut tail,
-            &mut tail_bytes,
-            tail_limit,
-        );
-        floor.flush(&mut floored);
-        for (line, repeats) in floored.drain(..) {
-            head.push(&line);
-            keep_tail(
-                &mut tail,
-                &mut tail_bytes,
-                tail_limit,
-                &line,
-                false,
-                repeats,
-                None,
-            );
-        }
+        bufs.flush_all();
     }
 
     if let Some(buffer) = whole {
@@ -3210,28 +2906,35 @@ fn scan(
         preview = buffer;
     }
     if truncated {
-        let mut covered = head_covered;
-        for item in &tail {
+        let mut covered = bufs.head_covered;
+        for item in &bufs.tail.items {
             if let Some(range) = item.range {
                 covered.add(range);
             }
         }
         if progress_omitted > 0 {
-            let note = if progress_omitted == 1 {
-                "[1 progress line omitted]\n".to_owned()
+            let unit = if progress_omitted == 1 {
+                "line"
             } else {
-                format!("[{progress_omitted} progress lines omitted]\n")
+                "lines"
             };
-            preview.extend_from_slice(note.as_bytes());
+            preview.extend_from_slice(
+                format!("[{progress_omitted} progress {unit} omitted]\n").as_bytes(),
+            );
         }
-        preview.extend_from_slice(head.text.as_bytes());
+        preview.extend_from_slice(bufs.head.text.as_bytes());
         let diagnostics = section.render(section_budget, stream.name(), &covered);
         if !diagnostics.is_empty() {
             preview.extend_from_slice(DIAGNOSTICS);
             preview.extend_from_slice(diagnostics.as_bytes());
         }
         preview.extend_from_slice(CLIPPED);
-        preview.extend(tail.into_iter().flat_map(|item| item.text.into_bytes()));
+        preview.extend(
+            bufs.tail
+                .items
+                .into_iter()
+                .flat_map(|item| item.text.into_bytes()),
+        );
     }
     if let Some(found) = run.redaction.as_mut() {
         found.count += file.found().count;
@@ -3306,60 +3009,98 @@ impl LineRanges {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_stacked(
-    stacked: &mut Vec<crate::stacktrace::OutputLine>,
-    floor: &mut crate::floor::Floor,
-    floored: &mut Vec<crate::floor::Shown>,
-    head: &mut Excerpt,
-    head_covered: &mut LineRanges,
-    tail: &mut VecDeque<TailItem>,
-    tail_bytes: &mut usize,
-    tail_limit: usize,
-) {
-    for st in stacked.drain(..) {
-        floor.push(&st.text, st.marked, floored);
-        let emitted = floored.len();
-        for (idx, (line, repeats)) in floored.drain(..).enumerate() {
-            let range = (!repeats && idx + 1 == emitted && line == st.text).then_some(st.range);
-            if head.push(&line)
-                && let Some(r) = range
-            {
-                head_covered.add(r);
+struct TailBuf {
+    items: VecDeque<TailItem>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl TailBuf {
+    /// Add a line to the tail excerpt, dropping its oldest lines past `limit`. `cut`
+    /// marks a line whose start was left out, and `repeats` the floor's count of
+    /// repeats of the line before, which leaves the tail with that line.
+    fn push(&mut self, line: &str, cut: bool, repeats: bool, range: Option<(usize, usize)>) {
+        let mut excerpt = Excerpt::new(self.limit);
+        excerpt.push_end(line, cut);
+        if !excerpt.text.is_empty() {
+            let verbatim = !cut && line.len() <= self.limit;
+            let item_range = verbatim.then_some(range).flatten();
+            self.bytes += excerpt.text.len();
+            match self.items.back_mut() {
+                Some(last) if repeats => last.text.push_str(&excerpt.text),
+                _ => self.items.push_back(TailItem {
+                    text: excerpt.text,
+                    range: item_range,
+                }),
             }
-            keep_tail(tail, tail_bytes, tail_limit, &line, false, repeats, range);
+            while self.bytes > self.limit {
+                self.bytes -= self.items.pop_front().unwrap().text.len();
+            }
         }
     }
 }
 
-/// Add a line to the tail excerpt, dropping its oldest lines past `limit`. `cut`
-/// marks a line whose start was left out, and `repeats` the floor's count of
-/// repeats of the line before, which leaves the tail with that line.
-fn keep_tail(
-    tail: &mut VecDeque<TailItem>,
-    bytes: &mut usize,
-    limit: usize,
-    line: &str,
-    cut: bool,
-    repeats: bool,
-    range: Option<(usize, usize)>,
-) {
-    let mut excerpt = Excerpt::new(limit);
-    excerpt.push_end(line, cut);
-    if !excerpt.text.is_empty() {
-        let verbatim = !cut && line.len() <= limit;
-        let item_range = verbatim.then_some(range).flatten();
-        *bytes += excerpt.text.len();
-        match tail.back_mut() {
-            Some(last) if repeats => last.text.push_str(&excerpt.text),
-            _ => tail.push_back(TailItem {
-                text: excerpt.text,
-                range: item_range,
-            }),
+/// Head/tail excerpts and display-only stacktrace/floor compactors for a clipped stream.
+struct TruncatedBuffers {
+    head: Excerpt,
+    head_covered: LineRanges,
+    tail: TailBuf,
+    stack: crate::stacktrace::StreamCollapser,
+    stacked: Vec<crate::stacktrace::OutputLine>,
+    floor: crate::floor::Floor,
+    floored: Vec<crate::floor::Shown>,
+}
+
+impl TruncatedBuffers {
+    fn new(workspace_root: &Path, stream: &str, head_limit: usize, tail_limit: usize) -> Self {
+        Self {
+            head: Excerpt::new(head_limit),
+            head_covered: LineRanges::default(),
+            tail: TailBuf {
+                items: VecDeque::new(),
+                bytes: 0,
+                limit: tail_limit,
+            },
+            stack: crate::stacktrace::StreamCollapser::new(Some(workspace_root), Some(stream)),
+            stacked: Vec::new(),
+            floor: crate::floor::Floor::default(),
+            floored: Vec::new(),
         }
-        while *bytes > limit {
-            *bytes -= tail.pop_front().unwrap().text.len();
+    }
+
+    fn emit_stacked(&mut self) {
+        for st in self.stacked.drain(..) {
+            self.floor.push(&st.text, st.marked, &mut self.floored);
+            let emitted = self.floored.len();
+            for (idx, (line, repeats)) in self.floored.drain(..).enumerate() {
+                let range = (!repeats && idx + 1 == emitted && line == st.text).then_some(st.range);
+                if self.head.push(&line)
+                    && let Some(r) = range
+                {
+                    self.head_covered.add(r);
+                }
+                self.tail.push(&line, false, repeats, range);
+            }
         }
+    }
+
+    fn flush_stack(&mut self) {
+        self.stack.flush(&mut self.stacked);
+        self.emit_stacked();
+    }
+
+    fn flush_all(&mut self) {
+        self.flush_stack();
+        self.floor.flush(&mut self.floored);
+        for (line, repeats) in self.floored.drain(..) {
+            self.head.push(&line);
+            self.tail.push(&line, false, repeats, None);
+        }
+    }
+
+    fn push_line(&mut self, shown: &str, line_no: usize, failure: bool) {
+        self.stack.push(shown, line_no, failure, &mut self.stacked);
+        self.emit_stacked();
     }
 }
 
@@ -3538,13 +3279,9 @@ impl Block {
         } else {
             Follow::Nothing
         };
-        let mut text = shown.to_owned();
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
         Self {
             tier,
-            text,
+            text: with_newline(shown),
             first_line: line_no,
             last_line: line_no,
             indent: indentation(line),
@@ -3784,7 +3521,7 @@ pub(crate) fn failure_lines(text: &str) -> Vec<bool> {
     text.split_inclusive('\n')
         .enumerate()
         .map(|(idx, raw)| {
-            let shown = ANSI.replace_all(raw, "");
+            let shown = strip_ansi_cow(raw);
             let line = shown.trim_end_matches(['\n', '\r']);
             failures.observe(line, &shown, idx + 1, drop)
         })
@@ -3919,11 +3656,7 @@ impl Section {
                 continue;
             };
             let first_trimmed = first.trim_end_matches(['\n', '\r']);
-            let pointer = if entry.first_line == entry.last_line {
-                format!("{stream}:{}", entry.first_line)
-            } else {
-                format!("{stream}:{}-{}", entry.first_line, entry.last_line)
-            };
+            let tag = StreamRangeTag(stream, entry.first_line, entry.last_line);
             let mut rendered: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
             if entry.count > 1 {
                 if entry.timestamp_dedup || entry.tier != Tier::Indented {
@@ -3941,12 +3674,12 @@ impl Section {
                     let (mid, last) = rest.split_at(rest.len() - 1);
                     rendered.extend(mid.iter().copied().map(Cow::Borrowed));
                     let last_trimmed = last[0].trim_end_matches(['\n', '\r']);
-                    rendered.push(Cow::Owned(format!("{last_trimmed}  [{pointer}]\n")));
+                    rendered.push(Cow::Owned(format!("{last_trimmed}  {tag}\n")));
                 } else {
                     rendered.extend(rest.iter().copied().map(Cow::Borrowed));
                 }
             } else {
-                rendered.push(Cow::Owned(format!("{first_trimmed}  [{pointer}]\n")));
+                rendered.push(Cow::Owned(format!("{first_trimmed}  {tag}\n")));
                 rendered.extend(rest.iter().copied().map(Cow::Borrowed));
             }
             for line in &rendered {
@@ -4692,7 +4425,7 @@ pub fn matches(
             let newline = window.ends_with(b"\n");
             if !matched {
                 let text = String::from_utf8_lossy(&window);
-                let text = ANSI.replace_all(&text, "");
+                let text = strip_ansi_cow(&text);
                 if let Some(pos) = text.find(needle) {
                     let start = text.ceil_char_boundary(pos.saturating_sub(100));
                     let end = text.floor_char_boundary((start + 400).min(text.len()));
