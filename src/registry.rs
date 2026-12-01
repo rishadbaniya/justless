@@ -686,8 +686,20 @@ mod tests {
         )
         .unwrap();
 
+        // `touch_at` never waits on the lock. While other tests spawn children, a
+        // forked child can briefly inherit the lock descriptor until it execs, so
+        // a write that must land retries for a moment instead of failing.
+        let lands = |now| {
+            (0..100).any(|_| {
+                touch_at(&reg_dir, &worktree, now) || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    false
+                }
+            })
+        };
+
         let t0 = 1_700_000_000_000;
-        assert!(touch_at(&reg_dir, &worktree, t0));
+        assert!(lands(t0));
 
         let file = reg_dir.join(FILE);
         let bytes_before = fs::read(&file).unwrap();
@@ -715,7 +727,7 @@ mod tests {
 
         // Once the throttle window elapses, the entry updates cleanly with no duplicate.
         let t1 = t0 + REFRESH_MS;
-        assert!(touch_at(&reg_dir, &worktree, t1));
+        assert!(lands(t1));
         let refreshed = load(&reg_dir);
         assert_eq!(refreshed.projects.len(), 1);
         assert_eq!(refreshed.projects[0].root, worktree);
