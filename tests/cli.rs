@@ -5634,6 +5634,39 @@ fn directory_changes_that_can_leave_the_workspace_pass_through() {
             assert_eq!(rewrite(agent, &command), None, "{agent} {command}");
         }
     }
+    // Ambient `CDPATH` can redirect a bare `cd sub` outside the workspace, while
+    // explicit `./sub` ignores `CDPATH` and stays safe to route.
+    let outside_dir = repo.path().canonicalize().unwrap();
+    for agent in ["hook-claude", "hook-codex"] {
+        let run_cdpath = |command: &str| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_justless"))
+                .current_dir(&root)
+                .env("CDPATH", &outside_dir)
+                .args([agent, "before-command"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(call(command).to_string().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            parsed["hookSpecificOutput"]["updatedInput"]["command"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        assert_eq!(run_cdpath("cd sub && git status"), None, "{agent} cdpath");
+        assert_eq!(
+            run_cdpath("cd ./sub && git status").as_deref(),
+            Some("cd ./sub && justless run --hook -- git status"),
+            "{agent} cdpath ./sub"
+        );
+    }
 }
 
 #[test]

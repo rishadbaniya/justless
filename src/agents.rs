@@ -3004,9 +3004,20 @@ fn wrap_event(
         }
     }
     // Follow each `cd` so a later one is checked from the directory it starts in,
-    // and each wrapped command knows where it runs.
+    // and each wrapped command knows where it runs. When ambient `CDPATH` is set,
+    // a bare relative name like `cd sub` can resolve outside the workspace in bash,
+    // so only `/`, `./`, `../`, or `.` operands are predictable.
+    let cdpath_set = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
     let mut directories = vec![cwd.to_path_buf()];
     let mut plan = plan(command, rules, |entered| {
+        if cdpath_set
+            && entered != "."
+            && !entered.starts_with('/')
+            && !entered.starts_with("./")
+            && !entered.starts_with("../")
+        {
+            return false;
+        }
         let current = directories.last().map_or(cwd, PathBuf::as_path);
         match current.join(entered).canonicalize() {
             Ok(next) if next.is_dir() && next.starts_with(&workspace.root) => {

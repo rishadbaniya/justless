@@ -113,6 +113,112 @@ fn disables_justless_assignment(word: &str) -> bool {
 /// shell stage. Commands that merely mention `JUSTLESS_DISABLE=1` as a data
 /// argument (such as `rg 'JUSTLESS_DISABLE=1' src`) or set `JUSTLESS_DISABLE=0`
 /// return `false`.
+fn words_disable_justless(words: &[String], depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let mut rest: &[String] = words;
+    loop {
+        let Some(first) = rest.first() else {
+            return false;
+        };
+        if disables_justless_assignment(first) {
+            return true;
+        }
+        rest = match first.as_str() {
+            word if is_shell_assignment(word) => &rest[1..],
+            "env" => {
+                let mut i = 1;
+                while let Some(arg) = rest.get(i) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    } else if matches!(arg.as_str(), "-S" | "--split-string") {
+                        if let Some(spec) = rest.get(i + 1)
+                            && let Some(mut split) = shlex::split(spec)
+                        {
+                            split.extend(rest.get(i + 2..).unwrap_or(&[]).iter().cloned());
+                            if words_disable_justless(&split, depth + 1) {
+                                return true;
+                            }
+                        }
+                        i += 2;
+                    } else if let Some(spec) = arg
+                        .strip_prefix("--split-string=")
+                        .or_else(|| arg.strip_prefix("-S").filter(|s| !s.is_empty()))
+                    {
+                        if let Some(mut split) = shlex::split(spec) {
+                            split.extend(rest.get(i + 1..).unwrap_or(&[]).iter().cloned());
+                            if words_disable_justless(&split, depth + 1) {
+                                return true;
+                            }
+                        }
+                        i += 1;
+                    } else if matches!(
+                        arg.as_str(),
+                        "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0"
+                    ) {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                rest.get(i..).unwrap_or(&[])
+            }
+            "export" | "time" | "nohup" => &rest[1..],
+            "command" if rest.get(1).is_some_and(|w| !w.starts_with('-')) => &rest[1..],
+            "nice" => match rest.get(1).map(String::as_str) {
+                Some("-n") => rest.get(3..).unwrap_or(&[]),
+                Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
+                _ => &rest[1..],
+            },
+            "sudo" | "doas" => {
+                let mut i = 1;
+                while let Some(arg) = rest.get(i) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    } else if matches!(
+                        arg.as_str(),
+                        "-u" | "-g"
+                            | "-h"
+                            | "-p"
+                            | "-C"
+                            | "-D"
+                            | "--user"
+                            | "--group"
+                            | "--host"
+                            | "--prompt"
+                            | "--chdir"
+                            | "--close-from"
+                    ) {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                rest.get(i..).unwrap_or(&[])
+            }
+            "timeout" => {
+                let mut i = 1;
+                while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
+                    i += if matches!(option.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                rest.get(i + 1..).unwrap_or(&[])
+            }
+            _ => return false,
+        };
+    }
+}
+
 pub(crate) fn command_disables_justless(command: &str) -> bool {
     if !command.contains("JUSTLESS_DISABLE=") {
         return false;
@@ -123,83 +229,7 @@ pub(crate) fn command_disables_justless(command: &str) -> bool {
         let Some(words) = shlex::split(stage) else {
             return false;
         };
-        let mut rest: &[String] = &words;
-        loop {
-            let Some(first) = rest.first() else {
-                return false;
-            };
-            if disables_justless_assignment(first) {
-                return true;
-            }
-            rest = match first.as_str() {
-                word if is_shell_assignment(word) => &rest[1..],
-                "env" => {
-                    let mut i = 1;
-                    while let Some(arg) = rest.get(i) {
-                        if arg == "--" {
-                            i += 1;
-                            break;
-                        } else if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
-                            i += 2;
-                        } else if arg.starts_with('-') {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    rest.get(i..).unwrap_or(&[])
-                }
-                "export" | "time" | "nohup" => &rest[1..],
-                "command" if rest.get(1).is_some_and(|w| !w.starts_with('-')) => &rest[1..],
-                "nice" => match rest.get(1).map(String::as_str) {
-                    Some("-n") => rest.get(3..).unwrap_or(&[]),
-                    Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
-                    _ => &rest[1..],
-                },
-                "sudo" | "doas" => {
-                    let mut i = 1;
-                    while let Some(arg) = rest.get(i) {
-                        if arg == "--" {
-                            i += 1;
-                            break;
-                        } else if matches!(
-                            arg.as_str(),
-                            "-u" | "-g"
-                                | "-h"
-                                | "-p"
-                                | "-C"
-                                | "-D"
-                                | "--user"
-                                | "--group"
-                                | "--host"
-                                | "--prompt"
-                                | "--chdir"
-                                | "--close-from"
-                        ) {
-                            i += 2;
-                        } else if arg.starts_with('-') {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    rest.get(i..).unwrap_or(&[])
-                }
-                "timeout" => {
-                    let mut i = 1;
-                    while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
-                        i += if matches!(option.as_str(), "-s" | "--signal" | "-k" | "--kill-after")
-                        {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                    rest.get(i + 1..).unwrap_or(&[])
-                }
-                _ => return false,
-            };
-        }
+        words_disable_justless(&words, 0)
     })
 }
 
@@ -873,18 +903,47 @@ pub(crate) fn routed(command: &str, label: &str, content: &Value) -> bool {
     invokes_justless || shell_read && first.is_some_and(|text| OUTLINE.is_match(text))
 }
 
-/// Whether `word` looks like a pasted credential token: matches a known secret
-/// prefix (ASCII case-insensitively) or is a long mixed-case/alphanumeric or
-/// hex blob that no real command or subcommand name resembles.
+fn is_uuid_like(bytes: &[u8]) -> bool {
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+fn is_long_hex(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 {
+        return false;
+    }
+    let (mut digit, mut alpha, mut seen, mut unique) = (false, false, [false; 128], 0usize);
+    for &b in bytes {
+        if !b.is_ascii_hexdigit() {
+            return false;
+        }
+        digit |= b.is_ascii_digit();
+        alpha |= matches!(b, b'a'..=b'f' | b'A'..=b'F');
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            unique += 1;
+        }
+    }
+    digit && alpha && unique >= 8
+}
+
+/// Whether `word` looks like a pasted credential token: matches a shape-checked
+/// secret prefix (ASCII case-insensitively), a UUID, or a long high-entropy
+/// token, without falsely collapsing real CLI tool names (`aida64`, `pypi-server`,
+/// `hf_transfer`, `sk-check`).
 fn looks_like_secret_label_word(word: &str) -> bool {
-    const SECRET_PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
+    const AWS_KEY_PREFIXES: &[&str] = &[
+        "akia", "asia", "abia", "acca", "aida", "aipa", "anpa", "anva", "aroa",
+    ];
+    const LONG_SECRET_PREFIXES: &[&str] = &[
         "github_pat_",
-        "sk-",
         "sk_live_",
         "sk_test_",
         "sk_prod_",
@@ -892,31 +951,7 @@ fn looks_like_secret_label_word(word: &str) -> bool {
         "pk_test_",
         "rk_live_",
         "rk_test_",
-        "akia",
-        "asia",
-        "abia",
-        "acca",
-        "aida",
-        "aipa",
-        "anpa",
-        "anva",
-        "aroa",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxe-",
-        "xoxs-",
-        "xoxr-",
-        "xapp-",
-        "aiza",
-        "glpat-",
-        "glrt-",
-        "gldt-",
-        "npm_",
-        "pypi-",
         "whsec_",
-        "hf_",
-        "eyj",
         "dop_v1_",
         "sq0atp-",
         "sq0csp-",
@@ -925,36 +960,95 @@ fn looks_like_secret_label_word(word: &str) -> bool {
         "shppa_",
         "shpss_",
         "sntrys_",
+        "glpat-",
+        "glrt-",
+        "gldt-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxe-",
+        "xoxs-",
+        "xoxr-",
+        "xapp-",
+        "aiza",
+    ];
+    const SHORT_TOKEN_PREFIXES: &[&str] = &[
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "hf_", "npm_", "pypi-", "sbp_", "eyj",
     ];
     let bytes = word.as_bytes();
-    if SECRET_PREFIXES.iter().any(|prefix| {
-        bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    if is_uuid_like(bytes) {
+        return true;
+    }
+    if bytes.len() == 20
+        && bytes[4..].iter().all(u8::is_ascii_alphanumeric)
+        && AWS_KEY_PREFIXES
+            .iter()
+            .any(|prefix| bytes[..4].eq_ignore_ascii_case(prefix.as_bytes()))
+    {
+        return true;
+    }
+    if LONG_SECRET_PREFIXES.iter().any(|prefix| {
+        bytes.len() >= prefix.len() + 8
+            && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
     }) {
         return true;
     }
-    // High-entropy token without a known prefix (e.g. raw API keys / hex digests).
-    if bytes.len() >= 20 && !word.contains('/') {
+    for &prefix in SHORT_TOKEN_PREFIXES {
+        if bytes.len() >= prefix.len() + 12
+            && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            let tail = &bytes[prefix.len()..];
+            let token_chars = tail
+                .iter()
+                .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                || is_long_hex(tail);
+            if matches!(prefix, "ghp_" | "gho_" | "ghu_" | "ghs_" | "ghr_" | "eyj") || token_chars {
+                return true;
+            }
+        }
+    }
+    if let Some((_, tail)) = word.split_once(['_', '-'])
+        && is_long_hex(tail.as_bytes())
+    {
+        return true;
+    }
+    // High-entropy token without a known prefix (raw API keys, AWS secrets with
+    // internal `/`, all-caps+digit keys, alternating-case base64url, hex digests).
+    let is_path_like = word.starts_with('/') || word.starts_with("./") || word.starts_with("../");
+    if bytes.len() >= 20 && !is_path_like {
         let mut upper = false;
         let mut lower = false;
         let mut digit = false;
-        let mut all_hex = true;
-        let mut hex_alpha = false;
         let mut seen = [false; 128];
         let mut unique = 0usize;
+        let mut case_switches = 0usize;
+        let mut prev_case: Option<bool> = None;
         for &b in bytes {
             upper |= b.is_ascii_uppercase();
             lower |= b.is_ascii_lowercase();
             digit |= b.is_ascii_digit();
-            all_hex &= b.is_ascii_hexdigit();
-            hex_alpha |= matches!(b, b'a'..=b'f' | b'A'..=b'F');
+            if b.is_ascii_alphabetic() {
+                let is_up = b.is_ascii_uppercase();
+                if prev_case.is_some_and(|p| p != is_up) {
+                    case_switches += 1;
+                }
+                prev_case = Some(is_up);
+            }
             if (b as usize) < 128 && !seen[b as usize] {
                 seen[b as usize] = true;
                 unique += 1;
             }
         }
-        if (upper && lower && digit && unique >= 10)
-            || (bytes.len() >= 24 && all_hex && digit && hex_alpha && unique >= 8)
-        {
+        let has_slash = word.contains('/');
+        if !has_slash {
+            if (upper && lower && digit && unique >= 10)
+                || (upper && lower && unique >= 12 && case_switches >= 6)
+                || (upper && digit && !lower && unique >= 10)
+                || is_long_hex(bytes)
+            {
+                return true;
+            }
+        } else if bytes.len() >= 32 && upper && lower && digit && unique >= 16 {
             return true;
         }
     }
@@ -980,6 +1074,13 @@ pub(crate) fn sanitize_discover_label(label: String) -> String {
 /// unittest`, `python -m unittest`, `kubectl get events|svc|pods|…`) without
 /// ever exposing arguments, paths, namespaces or patterns.
 fn discover_label(command: &str) -> String {
+    // Check the raw program token BEFORE `Path::file_name()` splits `/` inside
+    // base64/AWS secrets like `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`.
+    if let Some(first_word) = command.split_whitespace().find(|w| !is_shell_assignment(w))
+        && looks_like_secret_label_word(first_word)
+    {
+        return "other".into();
+    }
     let words = crate::agents::command_label(command);
     let base = crate::history::label(&words.split(' ').collect::<Vec<_>>());
     if !matches!(base.as_str(), "python" | "python3" | "kubectl get") {
@@ -4449,6 +4550,10 @@ mod label_secret_tests {
         let stripe_prod = ["sk_prod", "_1234567890abcdef"].concat();
         let slack_app = ["xapp", "-1-A0123456789-abcdef"].concat();
         let random_blob = ["Zx8Qk2Lp9Vr4Tn7W", "m3Yb6Hc1Jk5Nm9Pq"].concat();
+        let alt_b64 = ["aBcDeFgHiJkLmNoP", "qRsTuVwXyZ-_aBcDeFgH"].concat();
+        let caps_key = ["K9X4M2P7Q8R5T1W", "3V6N0Y2B4C8"].concat();
+        let supa = ["sbp_", "a1b2c3d4e5f6789012345678901234567890"].concat();
+        let uuid = "deadbeef-1234-5678-9abc-def012345678".to_owned();
         for token in [
             webhook,
             jwt,
@@ -4458,11 +4563,26 @@ mod label_secret_tests {
             stripe_prod,
             slack_app,
             random_blob,
+            alt_b64,
+            caps_key,
+            supa,
+            uuid,
         ] {
             assert_eq!(sanitize_discover_label(token.clone()), "other", "{token}");
         }
-        for safe in ["cargo test", "golangci-lint", "python3 -m unittest"] {
-            assert_eq!(sanitize_discover_label(safe.into()), safe);
+        let aws_secret = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCYEXAMPLEKEY --foo"].concat();
+        assert_eq!(super::discover_label(&aws_secret), "other");
+        // Benign CLI names — including tools sharing short prefixes — must stay intact.
+        for safe in [
+            "cargo test",
+            "golangci-lint",
+            "python3 -m unittest",
+            "pypi-server",
+            "aida64",
+            "hf_transfer",
+            "sk-check",
+        ] {
+            assert_eq!(sanitize_discover_label(safe.into()), safe, "{safe}");
         }
     }
 
@@ -4476,6 +4596,10 @@ mod label_secret_tests {
         assert!(disables("# note\nJUSTLESS_DISABLE=1 cargo test"));
         assert!(disables("sudo JUSTLESS_DISABLE=1 cargo test"));
         assert!(disables("sudo -u root JUSTLESS_DISABLE=1 cargo test"));
+        assert!(disables(r#"env -S "FOO=1 JUSTLESS_DISABLE=1 git status""#));
+        assert!(disables(
+            "env --split-string='FOO=1 JUSTLESS_DISABLE=1 git status'"
+        ));
         // A `#` inside a word or quotes is not a comment.
         assert!(disables("echo a#b && JUSTLESS_DISABLE=1 git status"));
         assert!(disables("echo '#' && JUSTLESS_DISABLE=1 git status"));

@@ -213,11 +213,46 @@ fn resolve(workspace: &Workspace, given: &str, root_given: bool) -> Result<Targe
     };
     let mut outside = false;
     for base in bases {
-        let joined = lexical(&base.join(path));
+        let raw_joined = base.join(path);
+        // Reject any symlink inside the workspace (including `link_dir/..` before
+        // lexical collapsing) so `parent.canonicalize()` can neither escape the
+        // workspace nor reveal `.justless/` target existence.
+        let mut raw_cur = PathBuf::new();
+        let mut inside_root = false;
+        let mut saw_symlink = false;
+        for part in raw_joined.components() {
+            raw_cur.push(part);
+            if inside_root {
+                if fs::symlink_metadata(&raw_cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    saw_symlink = true;
+                    break;
+                }
+            } else if raw_cur == workspace.root
+                || raw_cur
+                    .canonicalize()
+                    .is_ok_and(|canon| canon == workspace.root)
+            {
+                inside_root = true;
+            } else if fs::symlink_metadata(&raw_cur).is_ok_and(|meta| meta.file_type().is_symlink())
+                && raw_cur
+                    .canonicalize()
+                    .is_ok_and(|canon| canon.starts_with(&workspace.root))
+            {
+                saw_symlink = true;
+                break;
+            }
+        }
+        if saw_symlink {
+            bail!("--path {given} is outside the workspace");
+        }
+        let joined = lexical(&raw_joined);
         outside |= !joined.starts_with(&workspace.root);
-        let Ok(metadata) = fs::metadata(&joined) else {
+        let Ok(metadata) = fs::symlink_metadata(&joined) else {
             continue;
         };
+        if metadata.file_type().is_symlink() {
+            bail!("--path {given} is outside the workspace");
+        }
         // Resolve the directories above it, such as macOS's /tmp, but not a
         // linked file or directory itself.
         let real = match (joined.parent(), joined.file_name()) {
@@ -230,6 +265,12 @@ fn resolve(workspace: &Workspace, given: &str, root_given: bool) -> Result<Targe
             outside = true;
             continue;
         };
+        if relative
+            .components()
+            .any(|part| matches!(part, Component::Normal(seg) if seg == ".justless"))
+        {
+            bail!("--path {given} is outside the workspace");
+        }
         let relative = relative
             .components()
             .map(|part| part.as_os_str().to_str())
@@ -2293,5 +2334,25 @@ fn a() {
             body,
             "q.rs:1, 2 (2×): assert_eq!(s, \"a  b\");\nq.rs:3: assert_eq!(s, \"a b\");\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rejects_symlink_into_justless_without_revealing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".justless/runs/r1")).unwrap();
+        fs::write(root.join(".justless/runs/r1/stdout"), "RAW_SECRET\n").unwrap();
+        fs::write(root.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".justless/runs/r1"), root.join("link_dir")).unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+
+        let err = resolve(&ws, "link_dir/stdout", true)
+            .err()
+            .expect("symlink into .justless must fail")
+            .to_string();
+        assert!(!err.contains(".justless"), "must not leak target: {err}");
+        assert!(resolve(&ws, "./link_dir/../.justless/runs/r1/stdout", true).is_err());
+        assert_eq!(resolve(&ws, "lib.rs", true).unwrap().relative, "lib.rs");
     }
 }
