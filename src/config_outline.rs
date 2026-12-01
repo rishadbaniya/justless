@@ -445,7 +445,7 @@ fn yaml_text_page_flags(
 ) -> Vec<(usize, bool)> {
     let total = line_starts.len().max(1);
     let mut pages = Vec::with_capacity(total.div_ceil(80));
-    let mut block_indent: Option<usize> = None;
+    let mut block_indent: Option<isize> = None;
     let mut pending_block_parent: Option<usize> = None;
     let mut quoted: Option<u8> = None;
     let mut flow_depth = 0usize;
@@ -479,7 +479,7 @@ fn yaml_text_page_flags(
         let in_block = if in_multiline {
             false
         } else if let Some(parent) = block_indent {
-            if !trimmed.is_empty() && indent <= parent {
+            if !trimmed.is_empty() && (indent as isize) <= parent {
                 block_indent = None;
                 false
             } else {
@@ -513,16 +513,38 @@ fn yaml_text_page_flags(
         if in_multiline {
             advance_yaml_flow_and_quote(line, &mut quoted, Some(&mut flow_depth));
         } else if !in_block && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let content_line = if indent == 0 {
+                trimmed
+                    .strip_prefix("--- ")
+                    .or_else(|| trimmed.strip_prefix("---\t"))
+                    .map(str::trim)
+                    .unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            if content_line.is_empty()
+                || content_line.starts_with('#')
+                || content_line == "---"
+                || content_line == "..."
+            {
+                continue;
+            }
             if sensitive_indent.is_none()
-                && let Some(col) = yaml_sensitive_ancestor_col(indent, trimmed)
+                && let Some(col) = yaml_sensitive_ancestor_col(indent, content_line)
             {
                 sensitive_indent = Some(col);
             }
-            if let Some(parent) = yaml_block_scalar_step(indent, trimmed, &mut pending_block_parent)
+            if indent == 0
+                && pending_block_parent.is_none()
+                && yaml_is_block_scalar_indicator(content_line)
             {
-                block_indent = Some(parent);
+                block_indent = Some(-1);
+            } else if let Some(parent) =
+                yaml_block_scalar_step(indent, content_line, &mut pending_block_parent)
+            {
+                block_indent = Some(parent as isize);
             } else {
-                advance_yaml_flow_and_quote(line, &mut quoted, Some(&mut flow_depth));
+                advance_yaml_flow_and_quote(content_line, &mut quoted, Some(&mut flow_depth));
             }
         }
     }
@@ -780,6 +802,52 @@ fn yaml_clean_kind_scalar(raw: &str) -> &str {
     unquote(trimmed).trim()
 }
 
+/// Whether `s` contains an unclosed double-quoted scalar ending with an unescaped
+/// trailing `\` (YAML escaped line break), which can split `"kind"` across lines.
+fn yaml_has_unclosed_backslash_quote(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            _ => match b {
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => break,
+                b'"' | b'\''
+                    if i == 0
+                        || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b'[' | b',' | b':') =>
+                {
+                    quote = Some(b);
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether the YAML document in `start..end` declares a Secret-like `kind`
 /// anywhere: at the top level, inside `List` items, on the line after `kind:`,
 /// on a `---` line, via an explicit `?` key, or inside a flow collection. Raw
@@ -789,9 +857,31 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
     let mut pending_kind = false;
     let mut first_content = true;
     let mut flow_doc = false;
+    let mut quoted: Option<u8> = None;
+    let mut flow_depth = 0usize;
+    let mut block_indent: Option<isize> = None;
+    let mut pending_block_parent: Option<usize> = None;
     for idx in start..end {
-        let t = yaml_strip_line_prefixes(line_text(text, line_starts, idx));
-        if t.is_empty() || t.starts_with('#') {
+        let raw = line_text(text, line_starts, idx);
+        let t = yaml_strip_line_prefixes(raw);
+        let indent = raw
+            .bytes()
+            .take_while(|&b| matches!(b, b' ' | b'\t'))
+            .count();
+        let trimmed = raw.trim();
+        let in_block = if quoted.is_some() || flow_depth > 0 {
+            false
+        } else if let Some(parent) = block_indent {
+            if !trimmed.is_empty() && (indent as isize) <= parent {
+                block_indent = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if t.is_empty() || (quoted.is_none() && t.starts_with('#')) {
             continue;
         }
         let stripped_t = yaml_strip_node_props(t);
@@ -799,15 +889,19 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
             first_content = false;
             flow_doc = stripped_t.starts_with(['{', '[']);
         }
-        // Explicit `?` mapping keys (`? kind\n: Secret`) cannot be screened line by line.
-        if stripped_t == "?" || stripped_t.starts_with("? ") || stripped_t.starts_with("?\t") {
+        // Explicit `?` mapping keys (`? kind\n: Secret`) and `\`-continued double-quoted
+        // strings (`"ki\\\nnd": Secret`) cannot be screened line by line.
+        if stripped_t == "?"
+            || stripped_t.starts_with("? ")
+            || stripped_t.starts_with("?\t")
+            || (quoted.is_none() && yaml_has_unclosed_backslash_quote(stripped_t))
+        {
             return true;
         }
-        let in_flow = flow_doc || t.contains(['{', '[']);
+        let in_flow = flow_doc || flow_depth > 0 || t.contains(['{', '[']);
         let flow_tail = if in_flow {
             let entry = stripped_t
-                .trim_start_matches(['{', '[', ' ', '\t'])
-                .rsplit(',')
+                .rsplit([',', '{', '['])
                 .next()
                 .unwrap_or_default()
                 .trim_start();
@@ -819,9 +913,7 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
             && (flow_tail == "?"
                 || flow_tail.starts_with("? ")
                 || flow_tail.starts_with("?\t")
-                || stripped_t == ":"
-                || stripped_t.starts_with(": ")
-                || stripped_t.starts_with(":\t"))
+                || stripped_t.starts_with(':'))
         {
             return true;
         }
@@ -833,10 +925,7 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
                 return true;
             }
         }
-        let mapping = yaml_mapping_key(t)
-            .map(|kv| (stripped_t, kv))
-            .or_else(|| in_flow.then(|| yaml_mapping_key(flow_tail).map(|kv| (flow_tail, kv)))?);
-        if let Some((key_src, (key, value))) = mapping {
+        let mut check_mapping = |key_src: &str, (key, value): (&str, &str)| -> bool {
             let may_be_kind = key.eq_ignore_ascii_case("kind")
                 || (key_src.starts_with('"') && key.contains('\\'))
                 || key_src.starts_with('*');
@@ -848,6 +937,18 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
                     return true;
                 }
             }
+            false
+        };
+        if let Some(kv) = yaml_mapping_key(t)
+            && check_mapping(stripped_t, kv)
+        {
+            return true;
+        }
+        if in_flow
+            && let Some(kv) = yaml_mapping_key(flow_tail)
+            && check_mapping(flow_tail, kv)
+        {
+            return true;
         }
         let lower = t.to_ascii_lowercase();
         if in_flow
@@ -857,6 +958,19 @@ fn yaml_doc_is_secret(text: &str, line_starts: &[usize], start: usize, end: usiz
                 || t.contains("\\x"))
         {
             return true;
+        }
+        if quoted.is_some() || flow_depth > 0 {
+            advance_yaml_flow_and_quote(raw, &mut quoted, Some(&mut flow_depth));
+        } else if !in_block {
+            if indent == 0 && pending_block_parent.is_none() && yaml_is_block_scalar_indicator(t) {
+                block_indent = Some(-1);
+            } else if let Some(parent) =
+                yaml_block_scalar_step(indent, trimmed, &mut pending_block_parent)
+            {
+                block_indent = Some(parent as isize);
+            } else {
+                advance_yaml_flow_and_quote(raw, &mut quoted, Some(&mut flow_depth));
+            }
         }
     }
     false
@@ -9978,5 +10092,70 @@ mod tests {
         ] {
             assert!(out.contains(expected), "lost benign {expected:?}:\n{out}");
         }
+    }
+
+    #[test]
+    fn yaml_multiline_escaped_key_flow_colon_and_col0_block_do_not_leak() {
+        let leak_a = concat!("RAW_ML_ESC_", "VAL_A");
+        let leak_b = concat!("RAW_FLOW_COLON_", "VAL_B");
+        let leak_c = concat!("RAW_FLOW_TAIL_", "VAL_C");
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem_body = concat!("MIIEvQIBADANBgkq", "hkiG9w0BAQEFAASCBK");
+        let pem_end = concat!("-----END ", "PRIVATE KEY-----");
+
+        // 5(a): Multiline escaped `"` key `"ki\\\nnd": Secret`.
+        let ml_esc = format!(
+            "apiVersion: v1\n\"ki\\\nnd\": Secret\nmetadata:\n  name: sec\nother: {leak_a}\n"
+        );
+        let out = shown("secret.yaml", &ml_esc);
+        assert!(
+            !out.contains(leak_a),
+            "leaked multiline escaped key:\n{out}"
+        );
+
+        // 5(b): Flow `items: [{\n "kind"\n :"Secret"\n}]` without space after `:`.
+        let flow_colon = format!(
+            "apiVersion: v1\nkind: List\nitems: [{{\n  \"kind\"\n  :\"Secret\"\n}}]\nother: {leak_b}\n"
+        );
+        let out = shown("list-colon.yaml", &flow_colon);
+        assert!(
+            !out.contains(leak_b),
+            "leaked JSON-style flow colon:\n{out}"
+        );
+
+        // 5(c): `items: [{ apiVersion: v1, kind:\n Secret }]` (and no-comma `items: [{ kind:\n Secret }]`).
+        for yaml in [
+            format!(
+                "apiVersion: v1\nkind: List\nitems: [{{ apiVersion: v1, kind:\n  Secret }}]\nother: {leak_c}\n"
+            ),
+            format!(
+                "apiVersion: v1\nkind: List\nitems: [{{ kind:\n  Secret }}]\nother: {leak_c}\n"
+            ),
+        ] {
+            let out = shown("list-tail.yaml", &yaml);
+            assert!(!out.contains(leak_c), "leaked flow tail kind:\n{out}");
+        }
+
+        // 5(d): 82-line col-0 top-level `|` (`---\n|\n...` and `--- |\n...`) hides page-2 PEM body.
+        for header in ["---\n|\n", "--- |\n"] {
+            let mut doc = format!("{header}{pem_begin}\n");
+            let pad = if header == "---\n|\n" { 77 } else { 78 };
+            for i in 0..pad {
+                doc.push_str(&format!("LINE_{i}_PADDING\n"));
+            }
+            doc.push_str(&format!("{pem_body}\n{pem_end}\n"));
+            let out = shown("key.yaml", &doc);
+            assert!(!out.contains(pem_body), "leaked col-0 block PEM:\n{out}");
+            assert!(
+                out.contains("lines-81 | \n"),
+                "missing hidden page 2:\n{out}"
+            );
+        }
+
+        // Benign control: non-Secret List with flow items keeps top-level mapping signatures.
+        let benign = "apiVersion: v1\nkind: List\nitems: [{ apiVersion: v1, kind: ConfigMap }]\nlabel: demo\n";
+        let out = shown("benign-list.yaml", benign);
+        assert!(out.contains("kind: List"), "lost benign kind:\n{out}");
+        assert!(out.contains("label: demo"), "lost benign label:\n{out}");
     }
 }

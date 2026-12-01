@@ -117,7 +117,8 @@ const NETWORK: &[&str] = &[
     "ssh-keygen",
 ];
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "time", "nohup", "command", "exec", "eval", "xargs", "timeout", "nice",
+    "sudo", "doas", "env", "time", "nohup", "command", "builtin", "exec", "eval", "xargs",
+    "timeout", "nice", "stdbuf",
 ];
 
 /// Whether a raw command, with its stripped `NAME=value` words, may carry a credential,
@@ -290,9 +291,49 @@ fn ifs_expansion_len(bytes: &[u8], i: usize) -> Option<usize> {
     if bytes.get(i..i + 5) == Some(b"${IFS") {
         match bytes.get(i + 5) {
             Some(b'}') => return Some(6),
-            Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'#' | b'/' | b'^' | b',' | b'@') => {
-                let close = bytes[i + 5..].iter().position(|&c| c == b'}')?;
-                return Some(5 + close + 1);
+            Some(
+                b'[' | b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'#' | b'/' | b'^' | b',' | b'@',
+            ) => {
+                let mut j = i + 5;
+                let mut depth = 1usize;
+                let mut in_single = false;
+                let mut in_double = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if !in_single && b == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if !in_double && b == b'\'' {
+                        in_single = !in_single;
+                        j += 1;
+                        continue;
+                    }
+                    if !in_single && b == b'"' {
+                        in_double = !in_double;
+                        j += 1;
+                        continue;
+                    }
+                    if !in_single && bytes.get(j..j + 2) == Some(b"${") {
+                        depth += 1;
+                        j += 2;
+                        continue;
+                    }
+                    if !in_single && !in_double && b == b'{' {
+                        depth += 1;
+                        j += 1;
+                        continue;
+                    }
+                    if !in_single && b == b'}' {
+                        if depth > 1 {
+                            depth -= 1;
+                        } else if !in_double {
+                            return Some(j - i + 1);
+                        }
+                    }
+                    j += 1;
+                }
+                return None;
             }
             _ => {}
         }
@@ -444,6 +485,7 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
     let mut in_single = false;
     let mut in_double = false;
     let mut sub_paren_depth = 0usize;
+    let mut prev_unescaped: Option<u8> = None;
     let mut copy_start = 0;
     let mut seg_buf = String::new();
     let mut i = 0;
@@ -462,6 +504,7 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
             if i < bytes.len() {
                 i += raw[i..].chars().next().map_or(1, char::len_utf8);
             }
+            prev_unescaped = None;
             continue;
         }
         if !in_single && !in_double && b == b'$' {
@@ -471,6 +514,7 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
                 push_posix_single_quoted(&mut seg_buf, &decoded);
                 i = next_i;
                 copy_start = i;
+                prev_unescaped = None;
                 continue;
             }
             if bytes.get(i + 1) == Some(&b'"') {
@@ -478,6 +522,7 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
                 seg_buf.push_str(&raw[copy_start..i]);
                 i += 1;
                 copy_start = i;
+                prev_unescaped = None;
                 continue;
             }
             if let Some(len) = ifs_expansion_len(bytes, i) {
@@ -485,35 +530,39 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
                 seg_buf.push(' ');
                 i += len;
                 copy_start = i;
+                prev_unescaped = None;
                 continue;
             }
         }
         if !in_double && b == b'\'' {
             in_single = !in_single;
             i += 1;
+            prev_unescaped = None;
             continue;
         }
         if !in_single && b == b'"' {
             in_double = !in_double;
             i += 1;
+            prev_unescaped = None;
             continue;
         }
         if !in_single && !in_double {
             if b == b'('
                 && (sub_paren_depth > 0
-                    || (i > 0
-                        && matches!(
-                            bytes[i - 1],
-                            b'$' | b'<' | b'>' | b'@' | b'!' | b'?' | b'*' | b'+'
-                        )))
+                    || matches!(
+                        prev_unescaped,
+                        Some(b'$' | b'<' | b'>' | b'@' | b'!' | b'?' | b'*' | b'+')
+                    ))
             {
                 sub_paren_depth += 1;
                 i += 1;
+                prev_unescaped = Some(b);
                 continue;
             }
             if b == b')' && sub_paren_depth > 0 {
                 sub_paren_depth -= 1;
                 i += 1;
+                prev_unescaped = Some(b);
                 continue;
             }
             let op = if bytes.get(i..i + 2) == Some(b"&&") {
@@ -526,11 +575,11 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
                 Some((";", 1))
             } else if b == b'|' {
                 Some(("|", 1))
-            } else if b == b')' && !(i > 0 && bytes[i - 1] == b'(') {
+            } else if b == b')' && prev_unescaped != Some(b'(') {
                 Some((")", 1))
             } else if b == b'&'
                 && !matches!(bytes.get(i + 1), Some(b'>'))
-                && !(i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+                && !matches!(prev_unescaped, Some(b'>' | b'<'))
             {
                 // A bare `&` backgrounds a command; `>&`, `<&` and `&>` are redirections.
                 Some(("&", 1))
@@ -547,8 +596,12 @@ fn split_shell_words(raw: &str) -> Vec<Word> {
                 });
                 i += len;
                 copy_start = i;
+                prev_unescaped = None;
                 continue;
             }
+            prev_unescaped = Some(b);
+        } else {
+            prev_unescaped = None;
         }
         i += 1;
     }
@@ -1096,6 +1149,7 @@ fn skip_wrapper_flags(wrapper: &str, words: &[Word], mut index: usize) -> (usize
         "xargs" => b"adEILnPsRJS",
         "timeout" => b"ks",
         "nice" => b"n",
+        "stdbuf" => b"ioe",
         _ => b"",
     };
     let long_values: &[&str] = match wrapper {
@@ -1134,6 +1188,7 @@ fn skip_wrapper_flags(wrapper: &str, words: &[Word], mut index: usize) -> (usize
         ],
         "timeout" => &["--kill-after", "--signal"],
         "nice" => &["--adjustment"],
+        "stdbuf" => &["--input", "--output", "--error"],
         _ => &[],
     };
     while let Some(w) = words.get(index) {
@@ -1844,6 +1899,38 @@ mod tests {
                 "eval make test",
                 "eval \"make test\"",
                 benign_json,
+            ],
+        );
+    }
+
+    #[test]
+    fn escaped_case_paren_nested_ifs_and_builtin_stdbuf_wrappers_are_screened() {
+        assert_screening(
+            &[
+                // 1. Escaped `\(` immediately before `case` pattern terminator `)`.
+                "bash -c \"case '(' in \\\\() ssh host;; esac\"",
+                "case '(' in \\() ssh host;; esac",
+                "case '$' in \\$(x) ssh host;; esac",
+                // 2. `${IFS[0]}` array subscript and nested-brace `${IFS:-${X}}` expansions.
+                "bash -c 'ssh${IFS[0]}host'",
+                "bash -c 'terraform${IFS:-${X}}login'",
+                "bash -c 'terraform${IFS:-${X:-${Y}}}login'",
+                "bash -c 'terraform${IFS:-\"}\"}login'",
+                // 3. `builtin` and `stdbuf` wrappers (short attached, short separate, and long flags).
+                "bash -c 'builtin eval terraform login'",
+                "bash -c 'builtin -- eval ssh host'",
+                "stdbuf -o0 ssh host",
+                "stdbuf -o 0 terraform login",
+                "stdbuf -i0 -oL -e0 ssh host",
+                "stdbuf --output=0 --error L kubectl get secrets",
+            ],
+            &[
+                "bash -c \"case '(' in \\\\() make test;; esac\"",
+                "bash -c 'make${IFS[0]}test'",
+                "bash -c 'make${IFS:-${X}}test'",
+                "bash -c 'builtin echo ok'",
+                "stdbuf -o0 cargo test",
+                "stdbuf --output=L make test",
             ],
         );
     }

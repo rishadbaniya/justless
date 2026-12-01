@@ -2421,3 +2421,236 @@ fn rename_cli_q14_rust_polyglot_precision_regressions() {
     contains(&bill_app, "def g(alpha):\n    return alpha.load()");
     contains(&bill_app, "def h():\n    return alpha.fetch()");
 }
+
+#[test]
+fn rename_cross_file_trait_dotted_ts_and_shadow_generics_are_safe() {
+    // 1(a): Cross-file inherent `impl S { fn load }` must block `Loader::load` rename from
+    // rewriting `s.load()` in another file (while still renaming trait + impl + UFCS).
+    let rs_a = tempdir().unwrap();
+    let ra = rs_a.path();
+    fs::create_dir_all(ra.join("src")).unwrap();
+    fs::write(
+        ra.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ra.join("src/lib.rs"),
+        "pub mod model;\npub mod trait_impl;\n",
+    )
+    .unwrap();
+    let model_a = "pub struct S;\nimpl S { pub fn load(&self) -> i32 { 1 } }\n";
+    fs::write(ra.join("src/model.rs"), model_a).unwrap();
+    fs::write(
+        ra.join("src/trait_impl.rs"),
+        concat!(
+            "use crate::model::S;\n",
+            "pub trait Loader { fn load(&self) -> i32; }\n",
+            "impl Loader for S { fn load(&self) -> i32 { 2 } }\n",
+            "pub fn call(s: &S) -> i32 { s.load() + S::load(s) + <S as Loader>::load(s) }\n",
+        ),
+    )
+    .unwrap();
+    let _ = json(
+        ra,
+        &[
+            "rename",
+            "demo::trait_impl::Loader::load",
+            "fetch",
+            "--json",
+        ],
+    );
+    assert_eq!(read(ra, "src/model.rs"), model_a);
+    let ti = read(ra, "src/trait_impl.rs");
+    contains(&ti, "pub trait Loader { fn fetch(&self) -> i32; }");
+    contains(&ti, "impl Loader for S { fn fetch(&self) -> i32 { 2 } }");
+    contains(
+        &ti,
+        "pub fn call(s: &S) -> i32 { s.load() + S::load(s) + <S as Loader>::fetch(s) }",
+    );
+
+    // 1(b) + 1(c): Cross-file `impl Loader for S` + caller `s.load()` + `S::load(s)` (cross-file & same-file).
+    let rs_b = tempdir().unwrap();
+    let rb = rs_b.path();
+    fs::create_dir_all(rb.join("src")).unwrap();
+    fs::write(
+        rb.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        rb.join("src/lib.rs"),
+        "pub mod model;\npub mod caller;\npub trait Loader { fn load(&self) -> i32; }\n",
+    )
+    .unwrap();
+    fs::write(
+        rb.join("src/model.rs"),
+        concat!(
+            "use crate::Loader;\n",
+            "pub struct S;\n",
+            "impl Loader for S { fn load(&self) -> i32 { 2 } }\n",
+            "pub fn local(s: &S) -> i32 { S::load(s) }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        rb.join("src/caller.rs"),
+        concat!(
+            "use crate::model::S;\n",
+            "use crate::*;\n",
+            "pub fn run(s: &S) -> i32 { s.load() + S::load(s) }\n",
+        ),
+    )
+    .unwrap();
+    let _ = json(rb, &["rename", "demo::Loader::load", "fetch", "--json"]);
+    contains(
+        &read(rb, "src/lib.rs"),
+        "pub trait Loader { fn fetch(&self) -> i32; }",
+    );
+    let model_b = read(rb, "src/model.rs");
+    contains(
+        &model_b,
+        "impl Loader for S { fn fetch(&self) -> i32 { 2 } }",
+    );
+    contains(&model_b, "pub fn local(s: &S) -> i32 { S::fetch(s) }");
+    contains(
+        &read(rb, "src/caller.rs"),
+        "pub fn run(s: &S) -> i32 { s.fetch() + S::fetch(s) }",
+    );
+
+    // 2 + 3(a): TS `tsconfig` dotted-filename matching + param default / local class / generic shadow.
+    let ts_dir = tempdir().unwrap();
+    let tr = ts_dir.path();
+    fs::create_dir_all(tr.join("src/utils")).unwrap();
+    fs::write(
+        tr.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}\n",
+    )
+    .unwrap();
+    fs::write(
+        tr.join("src/utils/auth.ts"),
+        "export interface Config { id: number; }\nexport function load(): number { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tr.join("src/utils/auth.mock.ts"),
+        "export function load(): number { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tr.join("src/utils/auth.service.ts"),
+        "export function load(): number { return 2; }\n",
+    )
+    .unwrap();
+    let mock_user = "import { load } from \"@/utils/auth.mock\";\nexport const m = load();\n";
+    fs::write(tr.join("src/mock_user.ts"), mock_user).unwrap();
+    fs::write(
+        tr.join("src/service_user.ts"),
+        "import { load } from \"@/utils/auth.service\";\nexport const s = load();\n",
+    )
+    .unwrap();
+    fs::write(
+        tr.join("src/shadow.ts"),
+        concat!(
+            "import * as ns from \"@/utils/auth\";\n",
+            "import { Config } from \"@/utils/auth\";\n",
+            "interface Loader { load(): number; }\n",
+            "export function f(ns: Loader, x = ns.load()) { return x; }\n",
+            "export function g() { class ns { static load() { return 9; } } return ns.load(); }\n",
+            "export function ok() { return ns.load(); }\n",
+            "export function h<Config>(x: Config): Config { return x; }\n",
+            "export function p(Config: Config): Config { return Config; }\n",
+        ),
+    )
+    .unwrap();
+
+    let _ = json(
+        tr,
+        &["rename", "src/utils/auth.ts::load", "fetch", "--json"],
+    );
+    assert_eq!(read(tr, "src/mock_user.ts"), mock_user);
+    let _ = json(
+        tr,
+        &[
+            "rename",
+            "src/utils/auth.service.ts::load",
+            "fetch",
+            "--json",
+        ],
+    );
+    contains(
+        &read(tr, "src/service_user.ts"),
+        "import { fetch } from \"@/utils/auth.service\";\nexport const s = fetch();",
+    );
+    let _ = json(
+        tr,
+        &["rename", "src/utils/auth.ts::Config", "Settings", "--json"],
+    );
+    let sh = read(tr, "src/shadow.ts");
+    contains(
+        &sh,
+        "export function f(ns: Loader, x = ns.load()) { return x; }",
+    );
+    contains(
+        &sh,
+        "export function g() { class ns { static load() { return 9; } } return ns.load(); }",
+    );
+    contains(&sh, "export function ok() { return ns.fetch(); }");
+    contains(
+        &sh,
+        "export function h<Config>(x: Config): Config { return x; }",
+    );
+    contains(
+        &sh,
+        "export function p(Config: Settings): Settings { return Config; }",
+    );
+
+    // 3(b): Python walrus `:=` (`named_expression`) shadows imported namespace.
+    let py_dir = tempdir().unwrap();
+    let pr = py_dir.path();
+    fs::write(pr.join("alpha.py"), "def load():\n    return 1\n").unwrap();
+    fs::write(
+        pr.join("app.py"),
+        concat!(
+            "import alpha\n",
+            "def f(box):\n",
+            "    if (alpha := box):\n",
+            "        return alpha.load()\n",
+            "def ok():\n",
+            "    return alpha.load()\n",
+        ),
+    )
+    .unwrap();
+    let _ = json(pr, &["rename", "alpha.py::load", "fetch", "--json"]);
+    let py_app = read(pr, "app.py");
+    contains(&py_app, "if (alpha := box):\n        return alpha.load()");
+    contains(&py_app, "def ok():\n    return alpha.fetch()");
+
+    // 3(c): Go generic `type_parameter_declaration` and function-local `type_spec`.
+    let go_dir = tempdir().unwrap();
+    let gr = go_dir.path();
+    fs::write(gr.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+    fs::write(
+        gr.join("main.go"),
+        concat!(
+            "package main\n\n",
+            "type Config struct{}\n",
+            "func Generic[Config any](x Config) Config { return x }\n",
+            "func Local() { type Config int; var x Config; _ = x }\n",
+            "func Ok(x Config) Config { return x }\n",
+        ),
+    )
+    .unwrap();
+    let _ = json(gr, &["rename", "main.go::Config", "Settings", "--json"]);
+    let go_src = read(gr, "main.go");
+    contains(&go_src, "type Settings struct{}");
+    contains(
+        &go_src,
+        "func Generic[Config any](x Config) Config { return x }",
+    );
+    contains(
+        &go_src,
+        "func Local() { type Config int; var x Config; _ = x }",
+    );
+    contains(&go_src, "func Ok(x Settings) Settings { return x }");
+}

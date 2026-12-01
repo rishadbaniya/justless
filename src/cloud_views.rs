@@ -1900,6 +1900,33 @@ fn flow_line_check(line: &str) -> FlowKindCheck {
     }
 }
 
+/// If an open YAML quoted scalar (`"` or `'`) closes on `line`, return the suffix after
+/// the closing quote so flow-mode screening still inspects tokens on the remainder of the line.
+fn multiline_quote_tail(line: &str, open_quote: u8) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if open_quote == b'"' {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                return Some(&line[i + 1..]);
+            }
+        } else if open_quote == b'\'' && b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(&line[i + 1..]);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// First-pass check over a `---`/`...`-delimited YAML document chunk (1-based inclusive line
 /// range): `Some(true)` for `Secret`, `SecretList`, or a `*List` (or kind-less doc) containing a
 /// `Secret`, regardless of YAML key order (e.g. `data:`/`stringData:` before `kind: Secret`).
@@ -1926,8 +1953,13 @@ fn chunk_is_secret(lines: &[Cow<'_, str>], start: usize, end: usize) -> Option<b
         }
         let ind = indent_of(raw);
         if yaml.state.in_multiline() {
-            if yaml.state.open_quote.is_none() {
-                match flow_line_check(raw) {
+            let check_slice = match yaml.state.open_quote {
+                None => Some(raw),
+                Some(q) if yaml.state.flow_depth > 0 => multiline_quote_tail(raw, q),
+                Some(_) => None,
+            };
+            if let Some(slice) = check_slice {
+                match flow_line_check(slice) {
                     FlowKindCheck::Ambiguous => return None,
                     FlowKindCheck::Secret => has_nested_secret = true,
                     FlowKindCheck::None => {}
@@ -5820,6 +5852,36 @@ spec:
             "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems: [\n  {{\n    apiVersion: v1,\n    kind: ConfigMap,\n    metadata: {{ name: cfg }},\n    data: {{ app: kind }}\n  }}\n]\n"
         );
         let view = helm_view(&benign_list).expect("benign list compacts");
+        assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+    }
+
+    #[test]
+    fn helm_flow_multiline_quote_close_secret_list_does_not_leak() {
+        let leak = concat!("LEAKED_HELM_FLOW_", "QUOTE_SECRET");
+
+        // Double-quoted multiline scalar closing mid-line before `, kind: Secret,`.
+        let dq_flow = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems:\n  - {{\n    apiVersion: \"v1\n    \", kind: Secret, metadata: {{ name: sec }}, stringData: {{ k: {leak} }}\n  }}\nWARNING: {leak}\nNOTES:\n  {leak}\n"
+        );
+        let view = helm_view(&dq_flow).unwrap_or_default();
+        for forbidden in [leak, "WARNING:", "NOTES:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // Single-quoted multiline scalar with `''` escape closing mid-line before `, kind: Secret`.
+        let sq_flow = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems:\n  - {{\n    apiVersion: 'v1\n    ''x'', kind: Secret, metadata: {{ name: sec }}, stringData: {{ k: {leak} }}\n  }}\nWARNING: {leak}\n"
+        );
+        let view = helm_view(&sq_flow).unwrap_or_default();
+        for forbidden in [leak, "WARNING:"] {
+            assert!(!view.contains(forbidden), "leaked {forbidden:?}:\n{view}");
+        }
+
+        // Benign control: multiline quote closing before `, kind: ConfigMap` still compacts.
+        let benign = format!(
+            "{HELM_BENIGN_DEPLOY}---\napiVersion: v1\nkind: List\nitems:\n  - {{\n    apiVersion: \"v1\n    \", kind: ConfigMap, metadata: {{ name: cfg }}\n  }}\n"
+        );
+        let view = helm_view(&benign).expect("benign flow list compacts");
         assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
     }
 }
