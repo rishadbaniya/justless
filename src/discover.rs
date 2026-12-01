@@ -1083,16 +1083,26 @@ fn discover_label(command: &str) -> String {
     // even behind `cd`, `env`, or quoted assignments, before `Path::file_name()` trims them
     // below the entropy length threshold.
     let base_prog = base.split(' ').next().unwrap_or("");
-    if !base_prog.is_empty()
-        && command
-            .split(|c: char| c.is_whitespace() || ";|&()'\"".contains(c))
-            .any(|tok| {
-                tok.contains('/')
-                    && Path::new(tok).file_name().and_then(|n| n.to_str()) == Some(base_prog)
-                    && looks_like_secret_label_word(tok)
-            })
-    {
-        return "other".into();
+    if !base_prog.is_empty() {
+        let token_matches_secret = |tok: &str| {
+            tok.contains('/')
+                && Path::new(tok).file_name().and_then(|n| n.to_str()) == Some(base_prog)
+                && looks_like_secret_label_word(tok)
+        };
+        let stage_secret = split_shell_stages(command).into_iter().any(|stage| {
+            shlex::split(stage).map_or_else(
+                || {
+                    stage
+                        .split_whitespace()
+                        .map(|w| w.replace(['\'', '"'], ""))
+                        .any(|tok| token_matches_secret(&tok))
+                },
+                |stage_words| stage_words.iter().any(|tok| token_matches_secret(tok)),
+            )
+        });
+        if stage_secret {
+            return "other".into();
+        }
     }
     if !matches!(base.as_str(), "python" | "python3" | "kubectl get") {
         return sanitize_discover_label(base);
@@ -4584,10 +4594,16 @@ mod label_secret_tests {
         let aws_secret = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCYEXAMPLEKEY --foo"].concat();
         assert_eq!(super::discover_label(&aws_secret), "other");
         let aws_tok = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCYEXAMPLEKEY"].concat();
+        let aws_dq = ["wJalrXUtnFEMI/", "K7MDENG/", "\"bPxRfiCYEXAMPLEKEY\""].concat();
+        let aws_sq = ["wJalrXUtnFEMI/", "'K7MDENG'/", "bPxRfiCYEXAMPLEKEY"].concat();
         for wrapped in [
             format!("cd sub && {aws_tok}"),
             format!("env {aws_tok}"),
             format!(r#"FOO="a b" {aws_tok}"#),
+            aws_dq.clone(),
+            aws_sq.clone(),
+            format!("cd sub && {aws_dq}"),
+            format!("env {aws_sq}"),
         ] {
             assert_eq!(super::discover_label(&wrapped), "other", "{wrapped}");
         }

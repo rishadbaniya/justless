@@ -1778,6 +1778,7 @@ const PLAYWRIGHT_SPEC: ArgSpec = ArgSpec {
         "--last-failed",
         "--only-changed",
     ],
+    short_prefixes: &["-g"],
     dash: Dash::ReturnNext,
     ..BASE_SPEC
 };
@@ -1843,6 +1844,7 @@ const DART_SPEC: ArgSpec = ArgSpec {
         "--total-shards",
         "--shard-index",
     ],
+    short_prefixes: &["-n", "-N", "-t", "-x"],
     dash: Dash::ReturnNext,
     ..BASE_SPEC
 };
@@ -1879,6 +1881,7 @@ const RSPEC_SPEC: ArgSpec = ArgSpec {
         "--next-failure",
         "--examples",
     ],
+    short_prefixes: &["-e", "-E", "-t"],
     dash: Dash::ReturnNext,
     ..BASE_SPEC
 };
@@ -1934,7 +1937,6 @@ const JS_SPEC: ArgSpec = ArgSpec {
         "--project",
         "--environment",
         "--testTimeout",
-        "--shard",
         "--outputFile",
         "--root",
         "--dir",
@@ -1949,6 +1951,7 @@ const JS_SPEC: ArgSpec = ArgSpec {
         "--lastCommit",
         "--related",
         "--changed",
+        "--shard",
     ],
     ..BASE_SPEC
 };
@@ -1974,7 +1977,7 @@ const GO_SPEC: ArgSpec = ArgSpec {
         "-mod",
         "-vet",
     ],
-    selects: &["-run", "-skip", "-list"],
+    selects: &["-run", "-skip", "-list", "--run", "--skip", "--list"],
     ignore_positional: Some("./..."),
     ..BASE_SPEC
 };
@@ -3450,5 +3453,43 @@ mod tests {
         );
         assert_eq!(vitest_err.errors, 1);
         assert!(!vitest_err.no_tests_matched);
+    }
+
+    #[test]
+    fn runner_selects_catch_go_double_dash_js_shard_and_attached_short_flags() {
+        assert_eq!(
+            scan_selects(&["--run=TestAlpha", "./..."], &GO_SPEC).as_deref(),
+            Some("--run=TestAlpha")
+        );
+        assert_eq!(
+            scan_selects(&["--skip", "TestSlow", "./..."], &GO_SPEC).as_deref(),
+            Some("--skip")
+        );
+        assert_eq!(
+            scan_selects(&["--list=Test.*", "./..."], &GO_SPEC).as_deref(),
+            Some("--list=Test.*")
+        );
+        assert_eq!(scan_selects(&["./..."], &GO_SPEC), None);
+        assert_eq!(
+            scan_selects(&["--shard", "1/4"], &JS_SPEC).as_deref(),
+            Some("--shard")
+        );
+        assert_eq!(
+            scan_selects(&["--shard=1/4"], &JS_SPEC).as_deref(),
+            Some("--shard=1/4")
+        );
+        assert_eq!(scan_selects(&["-ea"], &RSPEC_SPEC).as_deref(), Some("-ea"));
+        assert_eq!(
+            scan_selects(&["-tfocus"], &RSPEC_SPEC).as_deref(),
+            Some("-tfocus")
+        );
+        assert_eq!(
+            scan_selects(&["-gfoo"], &PLAYWRIGHT_SPEC).as_deref(),
+            Some("-gfoo")
+        );
+        assert_eq!(
+            scan_selects(&["-nfoo"], &DART_SPEC).as_deref(),
+            Some("-nfoo")
+        );
     }
 }
