@@ -2096,3 +2096,126 @@ fn rename_cli_q9_owner_enum_shadow_go_ts_py_vue_regressions() {
     contains(&py_app, "fn = lambda fetch_user: fetch_user + 1");
     contains(&py_app, "def run(u): return load_account(u)");
 }
+
+#[test]
+fn rename_cli_rust_cross_module_and_python_go_qualified_callers() {
+    // 1. P0-3 repro 1: cross-file Rust `alpha::load` vs `beta::load` (+ benign `alpha::solo`).
+    let rs_dir = tempdir().unwrap();
+    let rs_root = rs_dir.path();
+    fs::create_dir_all(rs_root.join("src")).unwrap();
+    fs::write(
+        rs_root.join("Cargo.toml"),
+        "[package]\nname = \"rs2\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_root.join("src/alpha.rs"),
+        "pub fn load() -> i32 { 1 }\npub fn solo() -> i32 { 7 }\n",
+    )
+    .unwrap();
+    let beta_orig = "pub fn load() -> i32 { 2 }\npub fn fetch() -> i32 { 9 }\n";
+    fs::write(rs_root.join("src/beta.rs"), beta_orig).unwrap();
+    fs::write(
+        rs_root.join("src/main.rs"),
+        "mod alpha;\nmod beta;\nfn main() { println!(\"{}, {}, {}\", alpha::load(), beta::load(), alpha::solo()); }\n",
+    )
+    .unwrap();
+
+    let rs_report = json(
+        rs_root,
+        &["rename", "rs2_bin::alpha::load", "fetch", "--json"],
+    );
+    assert_eq!(rs_report["total_replacements"], 2);
+    contains(
+        &read(rs_root, "src/alpha.rs"),
+        "pub fn fetch() -> i32 { 1 }",
+    );
+    assert_eq!(read(rs_root, "src/beta.rs"), beta_orig);
+    contains(
+        &read(rs_root, "src/main.rs"),
+        "alpha::fetch(), beta::load(), alpha::solo()",
+    );
+
+    // Benign control: unambiguous `alpha::solo` -> `single`.
+    let _ = json(
+        rs_root,
+        &["rename", "rs2_bin::alpha::solo", "single", "--json"],
+    );
+    contains(&read(rs_root, "src/main.rs"), "alpha::single()");
+
+    // 2. P0-3 repro 2: same-file Rust inline `mod a` vs `mod b`.
+    let mod_dir = tempdir().unwrap();
+    let mod_root = mod_dir.path();
+    fs::create_dir_all(mod_root.join("src")).unwrap();
+    fs::write(
+        mod_root.join("Cargo.toml"),
+        "[package]\nname = \"rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        mod_root.join("src/main.rs"),
+        "mod a { pub fn helper() -> i32 { 1 } }\nmod b { pub fn helper() -> i32 { 2 } }\nfn main() { let _ = (a::helper(), b::helper()); }\n",
+    )
+    .unwrap();
+
+    let mod_report = json(
+        mod_root,
+        &["rename", "rs_bin::a::helper", "assist", "--json"],
+    );
+    assert_eq!(mod_report["total_replacements"], 2);
+    let mod_main = read(mod_root, "src/main.rs");
+    contains(&mod_main, "mod a { pub fn assist() -> i32 { 1 } }");
+    contains(&mod_main, "mod b { pub fn helper() -> i32 { 2 } }");
+    contains(&mod_main, "(a::assist(), b::helper())");
+
+    // 3. P0-4 repro 1 (Python) & repro 2 (Go): module/package-qualified callers discovered and isolated.
+    let poly_dir = tempdir().unwrap();
+    let poly_root = poly_dir.path();
+    fs::create_dir_all(poly_root.join("alpha")).unwrap();
+    fs::create_dir_all(poly_root.join("beta")).unwrap();
+    fs::write(poly_root.join("alpha.py"), "def load():\n    return 1\n").unwrap();
+    let py_beta_orig = "def load():\n    return 2\n";
+    fs::write(poly_root.join("beta.py"), py_beta_orig).unwrap();
+    fs::write(
+        poly_root.join("main.py"),
+        "import alpha\nimport beta\ndef run():\n    return alpha.load() + beta.load()\n",
+    )
+    .unwrap();
+    fs::write(poly_root.join("go.mod"), "module example\n\ngo 1.22\n").unwrap();
+    fs::write(
+        poly_root.join("alpha/a.go"),
+        "package alpha\n\nfunc Load() int { return 1 }\n",
+    )
+    .unwrap();
+    let go_beta_orig = "package beta\n\nfunc Load() int { return 2 }\n";
+    fs::write(poly_root.join("beta/b.go"), go_beta_orig).unwrap();
+    fs::write(
+        poly_root.join("main.go"),
+        "package main\n\nimport (\n    \"example/alpha\"\n    \"example/beta\"\n)\n\nfunc main() { _ = alpha.Load() + beta.Load() }\n",
+    )
+    .unwrap();
+
+    let py_report = json(poly_root, &["rename", "alpha.py::load", "fetch", "--json"]);
+    assert_eq!(py_report["total_replacements"], 2);
+    contains(&read(poly_root, "alpha.py"), "def fetch():");
+    contains(
+        &read(poly_root, "main.py"),
+        "return alpha.fetch() + beta.load()",
+    );
+    assert_eq!(read(poly_root, "beta.py"), py_beta_orig);
+
+    let go_report = json(
+        poly_root,
+        &["rename", "alpha/a.go::Load", "Fetch", "--json"],
+    );
+    assert_eq!(go_report["total_replacements"], 2);
+    contains(
+        &read(poly_root, "alpha/a.go"),
+        "func Fetch() int { return 1 }",
+    );
+    contains(
+        &read(poly_root, "main.go"),
+        "_ = alpha.Fetch() + beta.Load()",
+    );
+    assert_eq!(read(poly_root, "beta/b.go"), go_beta_orig);
+}
