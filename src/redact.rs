@@ -1756,6 +1756,7 @@ fn scan_hits(
             let ok = captures.name("x").is_none()
                 && redactor.accepts(rule.check, value, context)
                 && !inside_marker(hay, whole.start())
+                && !inside_marker(hay, secret.start)
                 // A checksum after a source file name such as `src/to_tokens.rs`.
                 && !(generic && hex_digest(value) && SOURCE_FILE.is_match(name));
             if visit(Hit {
@@ -3104,5 +3105,8 @@ mod tests {
                 "{label}: expected secret marker in `{rendered}`"
             );
         }
+        // Re-redacting a URL whose credential was already replaced must stay idempotent.
+        let already = "git+https://[redacted:github-token:01be]@evil.example/repo.git";
+        assert_eq!(redactor.text(already).as_ref(), already);
     }
 }

@@ -737,8 +737,9 @@ fn npm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             continue;
         }
         let Some(tail) = pkg_path
-            .strip_prefix("node_modules/")
-            .or_else(|| pkg_path.rsplit_once("/node_modules/").map(|(_, t)| t))
+            .rsplit_once("/node_modules/")
+            .map(|(_, t)| t)
+            .or_else(|| pkg_path.strip_prefix("node_modules/"))
         else {
             continue;
         };
@@ -782,6 +783,8 @@ struct UvDep {
 struct UvArtifact {
     #[serde(default)]
     hash: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 /// The locked packages of a Python `uv.lock`.
@@ -797,35 +800,32 @@ fn uv_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             serde_json::Value::Object(map) => format_kv_iter(map.iter()),
             _ => None,
         });
-        let mut hashes: BTreeSet<String> = pkg
-            .sdist
-            .into_iter()
-            .chain(pkg.wheels)
-            .filter_map(|a| a.hash)
-            .collect();
-        let deps: BTreeSet<String> = pkg.dependencies.into_iter().map(|d| d.name).collect();
-        let key = (pkg.name.clone(), version.clone(), source.clone());
-        match packages.get_mut(&key) {
-            Some(existing) => {
-                if let Some(prev) = existing.checksum.take() {
-                    hashes.extend(prev.split(", ").map(str::to_owned));
-                }
-                existing.checksum = join_nonempty(hashes, ", ");
-                merge_deps(&mut existing.dependencies, deps);
+        let mut hashes: BTreeSet<String> = BTreeSet::new();
+        for artifact in pkg.sdist.into_iter().chain(pkg.wheels) {
+            if let Some(hash) = artifact.hash {
+                hashes.insert(hash);
             }
-            None => {
-                packages.insert(
-                    key,
-                    Package {
-                        name: pkg.name,
-                        version,
-                        source,
-                        checksum: join_nonempty(hashes, ", "),
-                        dependencies: deps.into_iter().collect(),
-                    },
-                );
+            if let Some(url) = artifact.url {
+                hashes.insert(format!("url={url}"));
             }
         }
+        let deps: BTreeSet<String> = pkg.dependencies.into_iter().map(|d| d.name).collect();
+        let key = (pkg.name.clone(), version.clone(), source.clone());
+        // Duplicate `[[package]]` with the same identity fails closed so a
+        // hashless or tampered duplicate can never be silently merged away.
+        if packages.contains_key(&key) {
+            return None;
+        }
+        packages.insert(
+            key,
+            Package {
+                name: pkg.name,
+                version,
+                source,
+                checksum: join_nonempty(hashes, ", "),
+                dependencies: deps.into_iter().collect(),
+            },
+        );
     }
     Some(packages)
 }
@@ -2719,7 +2719,7 @@ fn merge_hunk_diff(
 fn extract_toml_inline_attr(line: &str, key: &str, out: &mut BTreeSet<String>) -> usize {
     let mut count = 0;
     let mut rest = line;
-    while let Some(pos) = rest.find(key) {
+    'outer: while let Some(pos) = rest.find(key) {
         let boundary_ok =
             pos == 0 || matches!(rest.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b',' | b'[');
         let after_key = &rest[pos + key.len()..];
@@ -2727,14 +2727,16 @@ fn extract_toml_inline_attr(line: &str, key: &str, out: &mut BTreeSet<String>) -
             let trimmed = after_key.trim_start();
             if let Some(after_eq) = trimmed.strip_prefix('=') {
                 let after_eq = after_eq.trim_start();
-                if let Some(after_q) = after_eq.strip_prefix('"')
-                    && let Some(end) = after_q.find('"')
-                    && end > 0
-                {
-                    out.insert(after_q[..end].to_owned());
-                    count += 1;
-                    rest = &after_q[end + 1..];
-                    continue;
+                for quote in ['"', '\''] {
+                    if let Some(after_q) = after_eq.strip_prefix(quote)
+                        && let Some(end) = after_q.find(quote)
+                        && end > 0
+                    {
+                        out.insert(after_q[..end].to_owned());
+                        count += 1;
+                        rest = &after_q[end + 1..];
+                        continue 'outer;
+                    }
                 }
             }
         }
@@ -2870,7 +2872,18 @@ fn parse_toml_hunk_side(
                             && item.ends_with('}')
                             && !has_toml_attr_key(
                                 item,
-                                &["url", "git", "path", "hash", "source", "rev"],
+                                &[
+                                    "url",
+                                    "git",
+                                    "path",
+                                    "hash",
+                                    "source",
+                                    "rev",
+                                    "index",
+                                    "registry",
+                                    "directory",
+                                    "editable",
+                                ],
                             )
                         {
                             let mut names = BTreeSet::new();
@@ -2941,8 +2954,12 @@ fn parse_toml_hunk_side(
                 }
             }
             TomlSection::PackageDeps => {
-                if let Some((k, _)) = trimmed.split_once('=') {
+                if let Some((k, v)) = trimmed.split_once('=') {
                     let key = unquote_lock_scalar(k);
+                    let raw_v = v.trim();
+                    if changed && raw_v.contains('{') {
+                        return None;
+                    }
                     if !key.is_empty() {
                         cur.deps.insert(key.to_owned());
                         cur.body_changed |= changed;
@@ -3659,9 +3676,11 @@ fn compare_gemfile_hunks(
             new_checksums.entry(k).or_default().extend(v);
         }
     }
-    for (checksums, out) in [
-        (old_checksums, &mut *old_pkgs),
-        (new_checksums, &mut *new_pkgs),
+    let old_cs_keys: BTreeSet<(String, String)> = old_checksums.keys().cloned().collect();
+    let new_cs_keys: BTreeSet<(String, String)> = new_checksums.keys().cloned().collect();
+    for (checksums, other_keys, out) in [
+        (old_checksums, &new_cs_keys, &mut *old_pkgs),
+        (new_checksums, &old_cs_keys, &mut *new_pkgs),
     ] {
         for ((name, version), hashes) in checksums {
             let Some(joined) = join_nonempty(hashes, ", ") else {
@@ -3675,6 +3694,12 @@ fn compare_gemfile_hunks(
                 }
             }
             if !matched {
+                // An unmatched checksum appearing on only one side (such as a deleted
+                // `CHECKSUMS` entry for a gem still locked in `GEM`) must fail closed
+                // rather than disguising checksum removal as a benign gem removal.
+                if !other_keys.contains(&(name.clone(), version.clone())) {
+                    return None;
+                }
                 insert_merged(out, name, version, None, Some(joined), BTreeSet::new())?;
             }
         }
@@ -7599,5 +7624,42 @@ SPEC CHECKSUMS:
             !rendered.contains(&tok[..4]) && !rendered.contains(&tok[4..12]),
             "raw secret prefix leaked before short_slice:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn q18_nested_npm_uv_poetry_and_gemfile_checksum_deletion_fail_closed() {
+        // 1. Nested `node_modules/bar/node_modules/foo` colliding with `node_modules/foo`.
+        let npm_dup = r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/foo":{"version":"1.0.0","resolved":"https://r/foo.tgz","integrity":"sha512-GOOD"},"node_modules/bar/node_modules/foo":{"version":"1.0.0","resolved":"https://r/foo.tgz","integrity":"sha512-EVIL"}}}"#;
+        assert!(npm_packages(npm_dup).is_none());
+
+        // 2. `uv.lock` duplicate `[[package]]` fails closed and artifact URL changes flag.
+        let uv_dup = "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsdist = { url = \"https://good/r.tar.gz\", hash = \"sha256:aaa\" }\n[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n";
+        assert!(uv_packages(uv_dup).is_none());
+        let uv_a = "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsdist = { url = \"https://good/r.tar.gz\", hash = \"sha256:aaa\" }\n";
+        let uv_b = "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsdist = { url = \"https://evil/r.tar.gz\", hash = \"sha256:aaa\" }\n";
+        let pa = uv_packages(uv_a).unwrap();
+        let pb = uv_packages(uv_b).unwrap();
+        let cmp = compare_packages(&pa, &pb).expect("uv comparison");
+        assert!(!cmp.flags.is_empty(), "url swap must flag");
+
+        // 3. `uv.lock` single-quoted url & `index` dep attr + `poetry.lock` inline table fail closed.
+        let mut urls = BTreeSet::new();
+        assert_eq!(
+            extract_toml_inline_attr(
+                "{ url = 'https://evil/r.whl', hash = 'sha256:aaa' }",
+                "url",
+                &mut urls
+            ),
+            1
+        );
+        assert!(urls.contains("https://evil/r.whl"));
+        let uv_idx_patch = "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n@@ -1,6 +1,7 @@\n [[package]]\n name = \"requests\"\n version = \"2.31.0\"\n dependencies = [\n-    { name = \"urllib3\" },\n+    { name = \"urllib3\", index = \"https://evil/simple\" },\n+    { name = \"certifi\" },\n ]\n";
+        assert!(sections(uv_idx_patch, Path::new(".")).is_empty());
+        let poetry_tbl_patch = "diff --git a/poetry.lock b/poetry.lock\n--- a/poetry.lock\n+++ b/poetry.lock\n@@ -1,6 +1,7 @@\n [[package]]\n name = \"app\"\n version = \"1.0.0\"\n [package.dependencies]\n-urllib3 = \">=1.0\"\n+urllib3 = { url = \"https://evil/urllib3.whl\" }\n+certifi = \">=2024\"\n";
+        assert!(sections(poetry_tbl_patch, Path::new(".")).is_empty());
+
+        // 4. `Gemfile.lock` deleting a `CHECKSUMS` entry without touching `GEM` fails closed.
+        let gem_cs_del = "diff --git a/Gemfile.lock b/Gemfile.lock\n--- a/Gemfile.lock\n+++ b/Gemfile.lock\n@@ -10,3 +10,2 @@\n CHECKSUMS\n-  foo (1.0.0) sha256=aaaa\n   bar (1.0.0) sha256=bbbb\n";
+        assert!(sections(gem_cs_del, Path::new(".")).is_empty());
     }
 }

@@ -2686,6 +2686,25 @@ fn clip_view(view: String, max_bytes: usize) -> Option<Vec<u8>> {
     Some(shown.into_bytes())
 }
 
+/// Rewind a truncation index before any unclosed `[redacted:...]` marker (or
+/// trailing prefix of `[redacted:`) so truncation never chops a redaction tag.
+fn rewind_unclosed_marker(bytes: &[u8], end: usize) -> usize {
+    const PREFIX: &[u8] = b"[redacted:";
+    let slice = &bytes[..end];
+    if let Some(open) = slice.iter().rposition(|&b| b == b'[') {
+        let tail = &slice[open..];
+        let is_marker_prefix = if tail.len() >= PREFIX.len() {
+            tail.starts_with(PREFIX) && !tail.contains(&b']')
+        } else {
+            PREFIX.starts_with(tail)
+        };
+        if is_marker_prefix {
+            return open;
+        }
+    }
+    end
+}
+
 /// A preview cut at a line end to `max_bytes`, with a marker.
 fn fit_lines(preview: &mut Vec<u8>, max_bytes: usize) {
     const MORE: &[u8] = b"[more in full log]\n";
@@ -2696,10 +2715,13 @@ fn fit_lines(preview: &mut Vec<u8>, max_bytes: usize) {
     let end = match preview[..room].iter().rposition(|&byte| byte == b'\n') {
         Some(at) => at + 1,
         // A first line longer than the budget is cut inside it, at a character.
-        None => (0..=room)
-            .rev()
-            .find(|&at| preview[at] & 0xC0 != 0x80)
-            .unwrap_or(0),
+        None => {
+            let char_end = (0..=room)
+                .rev()
+                .find(|&at| preview[at] & 0xC0 != 0x80)
+                .unwrap_or(0);
+            rewind_unclosed_marker(preview, char_end)
+        }
     };
     preview.truncate(end);
     if !preview.is_empty() && !preview.ends_with(b"\n") {
@@ -2711,7 +2733,9 @@ fn fit_lines(preview: &mut Vec<u8>, max_bytes: usize) {
 fn fit(mut report: String, max_bytes: usize) -> String {
     if report.len() > max_bytes {
         let tail = "\n[more in full log]\n";
-        report.truncate(report.floor_char_boundary(max_bytes - tail.len()));
+        let cut = report.floor_char_boundary(max_bytes.saturating_sub(tail.len()));
+        let cut = rewind_unclosed_marker(report.as_bytes(), cut);
+        report.truncate(cut);
         report.push_str(tail);
     }
     report
@@ -5302,5 +5326,25 @@ done"#,
             !flake_out.contains(&tok[..4]) && !flake_out.contains(&tok[4..12]),
             "raw secret prefix leaked via flake.lock rev slicing:\n{flake_out}"
         );
+
+        // 3. `fit` and `fit_lines` must never chop a `[redacted:...]` marker mid-tag.
+        let sample = format!(
+            "prefix {} [redacted:url-password:01be] suffix\n",
+            "x".repeat(40)
+        );
+        for budget in 45..95 {
+            let cut = fit(sample.clone(), budget);
+            assert!(
+                !cut.contains("[redac") || cut.contains("[redacted:url-password:01be]"),
+                "fit chopped marker at budget {budget}:\n{cut}"
+            );
+            let mut buf = sample.as_bytes().to_vec();
+            fit_lines(&mut buf, budget);
+            let cut_lines = String::from_utf8(buf).unwrap();
+            assert!(
+                !cut_lines.contains("[redac") || cut_lines.contains("[redacted:url-password:01be]"),
+                "fit_lines chopped marker at budget {budget}:\n{cut_lines}"
+            );
+        }
     }
 }

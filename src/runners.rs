@@ -1965,6 +1965,7 @@ const JS_SPEC: ArgSpec = ArgSpec {
         "--testNamePattern",
         "-c",
         "--config",
+        "-r",
         "--reporter",
         "--reporters",
         "--maxWorkers",
@@ -1991,6 +1992,7 @@ const JS_SPEC: ArgSpec = ArgSpec {
         "-f",
         "--selectProjects",
     ],
+    short_prefixes: &["-o", "-f"],
     ..BASE_SPEC
 };
 
@@ -2020,12 +2022,14 @@ const GO_SPEC: ArgSpec = ArgSpec {
         "-skip",
         "-list",
         "-fuzz",
+        "-args",
         "-test.run",
         "-test.skip",
         "-test.list",
         "-test.fuzz",
     ],
     ignore_positional: Some("./..."),
+    dash: Dash::ReturnNext,
     double_dash_alias: true,
     ..BASE_SPEC
 };
@@ -3526,6 +3530,14 @@ mod tests {
             Some("--fuzz=FuzzB")
         );
         assert_eq!(scan_selects(&["--count", "1", "./..."], &GO_SPEC), None);
+        assert_eq!(
+            scan_selects(&["./...", "-args", "-myflag"], &GO_SPEC).as_deref(),
+            Some("-args")
+        );
+        assert_eq!(
+            scan_selects(&["./...", "--", "-myflag"], &GO_SPEC).as_deref(),
+            Some("-myflag")
+        );
         assert_eq!(scan_selects(&["./..."], &GO_SPEC), None);
         assert_eq!(
             scan_selects(&["--shard", "1/4"], &JS_SPEC).as_deref(),
@@ -3536,6 +3548,9 @@ mod tests {
             Some("--onlyFailures")
         );
         assert_eq!(scan_selects(&["-f"], &JS_SPEC).as_deref(), Some("-f"));
+        assert_eq!(scan_selects(&["-if"], &JS_SPEC).as_deref(), Some("-if"));
+        assert_eq!(scan_selects(&["-bo"], &JS_SPEC).as_deref(), Some("-bo"));
+        assert_eq!(scan_selects(&["-rfoo"], &JS_SPEC), None);
         assert_eq!(
             scan_selects(&["--selectProjects=web"], &JS_SPEC).as_deref(),
             Some("--selectProjects=web")

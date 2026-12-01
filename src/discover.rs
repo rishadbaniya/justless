@@ -1084,7 +1084,8 @@ fn discover_label(command: &str) -> String {
     // below the entropy length threshold.
     let base_prog = base.split(' ').next().unwrap_or("");
     if !base_prog.is_empty() {
-        let base_has_upper = base_prog.bytes().any(|b| b.is_ascii_uppercase());
+        let base_suspicious_tail =
+            base_prog.bytes().any(|b| b.is_ascii_uppercase()) || base_prog.len() >= 12;
         let token_matches_secret = |tok: &str| {
             if !tok.contains('/')
                 || Path::new(tok).file_name().and_then(|n| n.to_str()) != Some(base_prog)
@@ -1094,13 +1095,18 @@ fn discover_label(command: &str) -> String {
             if looks_like_secret_label_word(tok) {
                 return true;
             }
-            // Catch leading-`/` or `./` AWS/base64 secrets (e.g. `/wJalrXUtnFEMI/.../bPxRfiCYEXAMPLEKEY`)
-            // without touching normal paths to lowercase binaries like `/Users/Dev1/bin/cargo`.
-            base_has_upper
-                && tok
-                    .strip_prefix("./")
-                    .or_else(|| tok.strip_prefix('/'))
-                    .is_some_and(looks_like_secret_label_word)
+            // Strip repeated `/`, `./`, `../` prefixes so `../wJalr...`, `//wJalr...`,
+            // `././wJalr...`, and `/wJalr.../bpxrficyexamplekey` are screened without
+            // collapsing normal paths to short lowercase binaries like `/Users/Dev1/bin/cargo`.
+            let mut stripped = tok;
+            while let Some(rest) = stripped
+                .strip_prefix("../")
+                .or_else(|| stripped.strip_prefix("./"))
+                .or_else(|| stripped.strip_prefix('/'))
+            {
+                stripped = rest;
+            }
+            base_suspicious_tail && looks_like_secret_label_word(stripped)
         };
         let mut scripts = vec![command.to_owned()];
         let mut idx = 0;
@@ -1119,12 +1125,15 @@ fn discover_label(command: &str) -> String {
                     stage_secret = true;
                     break;
                 }
-                // Unwrap `sh -c SCRIPT` / `bash -c SCRIPT` (or behind wrappers) so secrets
-                // inside subshell strings are screened before `file_name()` trims them.
+                // Unwrap any single-dash shell `-c` flag bundle (`-c`, `-ce`, `-euc`,
+                // `-lc`, `-uc`, `-ic`) matching `wrappers.rs` so secrets inside subshell
+                // strings are screened before `file_name()` trims them.
                 let mut wi = 0;
                 while wi < stage_words.len() {
                     let w = stage_words[wi].as_str();
-                    if matches!(w, "-c" | "-lc" | "-ec" | "-xc")
+                    if w.starts_with('-')
+                        && !w.starts_with("--")
+                        && w[1..].contains('c')
                         && let Some(script) = stage_words.get(wi + 1)
                         && scripts.len() < 8
                     {
@@ -4642,8 +4651,17 @@ mod label_secret_tests {
             format!("env {aws_sq}"),
             format!("bash -c '{aws_tok} arg'"),
             format!("sh -c '{aws_tok} arg'"),
+            format!("sh -ce '{aws_tok} arg'"),
+            format!("bash -euc '{aws_tok} arg'"),
             format!("/{aws_tok}"),
             format!("./{aws_tok}"),
+            format!("../{aws_tok}"),
+            format!("//{aws_tok}"),
+            format!("././{aws_tok}"),
+            format!(
+                "/{}",
+                aws_tok.replace("bPxRfiCYEXAMPLEKEY", "bpxrficyexamplekey")
+            ),
         ] {
             assert_eq!(super::discover_label(&wrapped), "other", "{wrapped}");
         }
