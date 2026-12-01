@@ -1763,15 +1763,26 @@ impl Capture<'_> {
                     0
                 }
         };
-        // The Cargo.lock sections of a patch, described by their dependency changes.
+        // The lockfile sections of a patch, described by their dependency changes.
+        // Read redacted stdout and pass the redactor so local blobs are redacted
+        // before any revision slicing, flag formatting, or truncation.
         let locks = (!lossless_only
             && !merged
             && run.produced_bytes.is_empty()
             && crate::lockdiff::applies(words))
-        .then(|| read_text(&archive.readers[0], lengths[0], crate::lockdiff::LIMIT))
+        .then(|| {
+            read_redacted_text(
+                &archive.readers[0],
+                lengths[0],
+                crate::lockdiff::LIMIT,
+                redactor,
+                secrets[0] > 0,
+            )
+        })
         .flatten()
         .map(|patch| {
-            let sections = crate::lockdiff::sections(&patch, &workspace.cwd);
+            let sections =
+                crate::lockdiff::sections_with_redactor(&patch, &workspace.cwd, redactor);
             (patch, sections)
         })
         .filter(|(_, sections)| !sections.is_empty());
@@ -1924,7 +1935,7 @@ impl Capture<'_> {
                 || poly.text.len() + 64 < shown
                 || poly.text.len() < covered)
         {
-            previews[0].1 = fit(poly.text, max_bytes).into_bytes();
+            previews[0].1 = fit_redacted(poly.text, max_bytes, redactor).into_bytes();
             if poly.covers_stderr {
                 previews[1].1.clear();
             }
@@ -1935,7 +1946,7 @@ impl Capture<'_> {
             // location, and each group links to its original lines in the full log.
             // Output that fits the budget and is smaller than the report stays
             // verbatim, even on a rerun.
-            let lines = fit(findings, max_bytes);
+            let lines = fit_redacted(findings, max_bytes, redactor);
             if lines.len() < shown || fit_whole.contains(&false) {
                 previews[0].1 = lines.into_bytes();
                 previews[1].1.clear();
@@ -1956,7 +1967,7 @@ impl Capture<'_> {
                 && !groups.is_empty()
                 && (summary.is_some() || groups.len() < previews[0].1.len())
             {
-                previews[0].1 = fit(groups, max_bytes).into_bytes();
+                previews[0].1 = fit_redacted(groups, max_bytes, redactor).into_bytes();
                 report = true;
                 run.replaced = Some("stdout".to_owned());
             }
@@ -1981,7 +1992,7 @@ impl Capture<'_> {
                 }
                 _ => summary,
             };
-            previews[0].1 = fit(summary, max_bytes).into_bytes();
+            previews[0].1 = fit_redacted(summary, max_bytes, redactor).into_bytes();
             if covers_stderr {
                 previews[1].1.clear();
             }
@@ -2094,9 +2105,18 @@ impl Capture<'_> {
         {
             let flags = crate::lockdiff::flag_lines(sections, max_bytes / 4);
             if !flags.is_empty() {
+                let flags = match redactor {
+                    Some(r) => r.text(&flags).into_owned(),
+                    None => flags,
+                };
                 let index = usize::from(previews[0].1.is_empty() && !previews[1].1.is_empty());
                 let preview = &mut previews[index].1;
                 preview.splice(0..0, flags.into_bytes());
+                if let Some(r) = redactor
+                    && let Cow::Owned(redacted) = r.bytes(preview)
+                {
+                    *preview = redacted;
+                }
                 fit_lines(preview, max_bytes);
             }
         }
@@ -2695,6 +2715,22 @@ fn fit(mut report: String, max_bytes: usize) -> String {
         report.push_str(tail);
     }
     report
+}
+
+/// Redact before truncating so `fit` can never cut mid-token and leak a secret prefix.
+fn fit_redacted(
+    report: String,
+    max_bytes: usize,
+    redactor: Option<&crate::redact::Redactor>,
+) -> String {
+    let report = match redactor {
+        Some(r) => match r.text(&report) {
+            Cow::Owned(redacted) => redacted,
+            Cow::Borrowed(_) => report,
+        },
+        None => report,
+    };
+    fit(report, max_bytes)
 }
 
 // Hash the exact bytes during the same pass that extracts the bounded preview.
@@ -5146,5 +5182,125 @@ done"#,
             "truncated xcodebuild log must invalidate summary.xcodebuild"
         );
         assert!(!trunc_report, "truncated xcodebuild log must fail closed");
+    }
+
+    #[test]
+    fn q16_lockdiff_redacts_before_fit_truncation_and_rev_slicing() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&["init", "-q"]);
+
+        let tok = concat!("ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let long_old_url = format!("git+https://old.example/{}/repo.git", "a".repeat(320));
+        let evil_new_url = format!("git+https://{tok}@evil.example/repo.git");
+        let cargo_old = format!(
+            "version = 4\n\n[[package]]\nname = \"p\"\nversion = \"1.0.0\"\nsource = \"{long_old_url}\"\nchecksum = \"111\"\n"
+        );
+        let cargo_new = format!(
+            "version = 4\n\n[[package]]\nname = \"p\"\nversion = \"1.0.0\"\nsource = \"{evil_new_url}\"\nchecksum = \"111\"\n"
+        );
+        let flake_old = concat!(
+            "{\n  \"nodes\": {\n    \"nixpkgs\": {\n      \"locked\": {\n",
+            "        \"type\": \"github\",\n        \"owner\": \"NixOS\",\n",
+            "        \"repo\": \"nixpkgs\",\n        \"rev\": \"111111111111aaaa\",\n",
+            "        \"narHash\": \"sha256-old=\"\n      }\n    },\n",
+            "    \"root\": { \"inputs\": { \"nixpkgs\": \"nixpkgs\" } }\n  },\n",
+            "  \"root\": \"root\",\n  \"version\": 7\n}\n"
+        );
+        let flake_new = flake_old
+            .replace("111111111111aaaa", tok)
+            .replace("sha256-old=", "sha256-new=");
+
+        fs::write(dir.path().join("Cargo.lock"), &cargo_old).unwrap();
+        fs::write(dir.path().join("flake.lock"), flake_old).unwrap();
+        fs::write(dir.path().join("src.txt"), "line1\nline2\n").unwrap();
+        git_ok(&["add", "Cargo.lock", "flake.lock", "src.txt"]);
+        git_ok(&["commit", "-q", "-m", "init"]);
+
+        fs::write(dir.path().join("Cargo.lock"), &cargo_new).unwrap();
+        fs::write(dir.path().join("flake.lock"), &flake_new).unwrap();
+        fs::write(dir.path().join("src.txt"), "line1\nchanged\n").unwrap();
+
+        let ws = test_workspace(dir.path());
+        let settings = ws.settings().unwrap();
+        let redactor = crate::redact::for_run(&ws).unwrap();
+        assert!(redactor.is_some());
+
+        let run_git_diff = |extra_args: &[&str], max_bytes: usize, session: &str| {
+            let mut args = vec![OsString::from("git"), OsString::from("diff")];
+            args.extend(extra_args.iter().map(OsString::from));
+            let words: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+            let selection = crate::filters::Selection::for_run(&args, &settings.filters).unwrap();
+            let family = family_of(&args, &selection);
+            let mut archive = Archive::create(&ws, &family, &history::label(&words), true).unwrap();
+            let mut cmd = Command::new(&args[0]);
+            cmd.current_dir(&ws.cwd).args(&args[1..]);
+            let status = exit_code(
+                archive
+                    .run(&mut cmd, settings.max_run_bytes, false)
+                    .unwrap()
+                    .unwrap(),
+            );
+            let capture = Capture {
+                workspace: &ws,
+                args: &args,
+                words: &words,
+                selection: &selection,
+                max_bytes,
+                explicit_budget: true,
+                session,
+                fresh: true,
+                window: false,
+                hook: true,
+                agent_footer: true,
+                merge: false,
+                merged: false,
+                redactor,
+                retention: (settings.max_runs, settings.max_archive_bytes),
+                origin: None,
+                pieces: &[],
+                json_grouping: settings.json_grouping,
+                lossless_only: settings.lossless_only,
+                ends_early: false,
+            };
+            let ((previews, _), _, _) = capture.record(&mut archive, family, status, None).unwrap();
+            String::from_utf8(previews[0].1.clone()).unwrap()
+        };
+
+        // 1. Tight `--max-bytes 512` truncating Cargo.lock source-changed flag mid-line
+        //    must NEVER leak any raw GitHub token prefix.
+        let tight = run_git_diff(&["--", "Cargo.lock", "src.txt"], 512, "q16-tight");
+        assert!(tight.contains("! Cargo.lock:"), "{tight}");
+        assert!(
+            !tight.contains(&tok[..4]) && !tight.contains(&tok[4..12]),
+            "raw secret prefix leaked under tight max_bytes:\n{tight}"
+        );
+
+        // 2. Default `--max-bytes 8192` on flake.lock rev must redact before `short_slice(rev, 12)`.
+        let flake_out = run_git_diff(&["--", "flake.lock"], 8192, "q16-flake");
+        assert!(
+            flake_out.contains("[redacted:github-token]")
+                || flake_out.contains("[redacted:github-token:"),
+            "{flake_out}"
+        );
+        assert!(
+            !flake_out.contains(&tok[..4]) && !flake_out.contains(&tok[4..12]),
+            "raw secret prefix leaked via flake.lock rev slicing:\n{flake_out}"
+        );
     }
 }

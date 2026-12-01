@@ -287,9 +287,26 @@ struct ActiveSection<'a> {
 /// Describe each supported lockfile section of `patch` (from local git blobs or
 /// remote hunks) and fold large generated/snapshot file sections. Line numbers
 /// start at 1, as in `justless log`.
-pub fn sections(patch: &str, cwd: &Path) -> Vec<Section> {
+#[cfg(test)]
+fn sections(patch: &str, cwd: &Path) -> Vec<Section> {
+    sections_with_redactor(patch, cwd, None)
+}
+
+/// Describe each supported lockfile section of `patch` (from local git blobs or
+/// remote hunks) and fold large generated/snapshot file sections, redacting
+/// secrets in `patch` and in locally resolved lockfile blobs before parsing,
+/// short-slicing revisions, or formatting flags. Line numbers start at 1.
+pub fn sections_with_redactor(
+    patch: &str,
+    cwd: &Path,
+    redactor: Option<&crate::redact::Redactor>,
+) -> Vec<Section> {
     let clean = strip_ansi_cow(patch);
-    let patch = clean.as_ref();
+    let redacted = match redactor {
+        Some(r) => r.text(clean.as_ref()),
+        None => Cow::Borrowed(clean.as_ref()),
+    };
+    let patch = redacted.as_ref();
     if !patch.contains("diff --") {
         return Vec::new();
     }
@@ -307,22 +324,32 @@ pub fn sections(patch: &str, cwd: &Path) -> Vec<Section> {
                 deleted_file,
                 hunk_lines,
             } => {
-                let described = blobs
-                    .as_deref()
-                    .and_then(|ids| {
-                        describe(&section.path, format, section.first, section.last, ids, cwd)
-                    })
-                    .or_else(|| {
-                        describe_from_hunks(
-                            &section.path,
-                            format,
-                            section.first,
-                            section.last,
-                            new_file,
-                            deleted_file,
-                            &hunk_lines,
-                        )
-                    });
+                let described = match blobs.as_deref().map(|ids| {
+                    describe(
+                        &section.path,
+                        format,
+                        section.first,
+                        section.last,
+                        ids,
+                        cwd,
+                        redactor,
+                    )
+                }) {
+                    Some(DescribeOutcome::Described(sec)) => Some(sec),
+                    // Both blobs were read locally and the full-file parser explicitly
+                    // failed closed (e.g. conflicting duplicate checksums): NEVER fall
+                    // back to hunk parsing.
+                    Some(DescribeOutcome::FailedClosed) => None,
+                    Some(DescribeOutcome::MissingBlob) | None => describe_from_hunks(
+                        &section.path,
+                        format,
+                        section.first,
+                        section.last,
+                        new_file,
+                        deleted_file,
+                        &hunk_lines,
+                    ),
+                };
                 if let Some(sec) = described {
                     found.push(sec);
                 }
@@ -482,6 +509,12 @@ fn collect_prefixed(hunk_lines: &[&str], prefix: char) -> String {
     out
 }
 
+enum DescribeOutcome {
+    Described(Section),
+    MissingBlob,
+    FailedClosed,
+}
+
 fn describe(
     path: &str,
     format: LockFormat,
@@ -489,12 +522,27 @@ fn describe(
     last: usize,
     ids: &str,
     cwd: &Path,
-) -> Option<Section> {
-    let (old, new) = ids.split_once("..")?;
-    let old = revision(old, None, cwd)?;
-    let new = revision(new, Some(path), cwd)?;
-    let changes = compare_format(format, &old, &new)?;
-    Some(section_from_changes(path, first, last, changes))
+    redactor: Option<&crate::redact::Redactor>,
+) -> DescribeOutcome {
+    let Some((old, new)) = ids.split_once("..") else {
+        return DescribeOutcome::MissingBlob;
+    };
+    let Some(old) = revision(old, None, cwd) else {
+        return DescribeOutcome::MissingBlob;
+    };
+    let Some(new) = revision(new, Some(path), cwd) else {
+        return DescribeOutcome::MissingBlob;
+    };
+    let (old, new) = match redactor {
+        Some(r) => (r.text(&old), r.text(&new)),
+        None => (Cow::Borrowed(old.as_str()), Cow::Borrowed(new.as_str())),
+    };
+    match compare_format(format, old.as_ref(), new.as_ref()) {
+        Some(changes) => {
+            DescribeOutcome::Described(section_from_changes(path, first, last, changes))
+        }
+        None => DescribeOutcome::FailedClosed,
+    }
 }
 
 fn describe_from_hunks(
@@ -559,7 +607,7 @@ struct Lock {
     package: Vec<Package>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Package {
     name: String,
     version: String,
@@ -1567,6 +1615,16 @@ fn split_nonempty_kv(trimmed: &str) -> Option<(&str, &str)> {
     (!key.is_empty() && !val.is_empty()).then_some((key, val))
 }
 
+/// Shorten a VCS revision to 12 chars while keeping any `[redacted:...]` marker intact
+/// so two distinct redacted revisions never collide and markers are never chopped mid-tag.
+fn short_rev(rev: &str) -> &str {
+    if rev.contains("[redacted:") {
+        rev
+    } else {
+        short_slice(rev, 12)
+    }
+}
+
 fn format_flake_source(locked: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     let kind = obj_str(locked, "type").unwrap_or("unknown");
     if let (Some(owner), Some(repo)) = (obj_str(locked, "owner"), obj_str(locked, "repo")) {
@@ -1599,7 +1657,7 @@ fn flake_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             continue;
         };
         let version = if let Some(rev) = obj_str(locked, "rev") {
-            short_slice(rev, 12).to_owned()
+            short_rev(rev).to_owned()
         } else if let Some(ts) = locked
             .get("lastModified")
             .and_then(serde_json::Value::as_i64)
@@ -1638,10 +1696,7 @@ fn swift_resolved_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         let version = if let Some(ver) = obj_nonempty(state, "version") {
             ver.to_owned()
         } else {
-            let short = revision
-                .as_deref()
-                .map(|r| short_slice(r, 12))
-                .unwrap_or("unversioned");
+            let short = revision.as_deref().map(short_rev).unwrap_or("unversioned");
             match obj_nonempty(state, "branch") {
                 Some(branch) => format!("{branch}@{short}"),
                 None => short.to_owned(),
@@ -1784,7 +1839,7 @@ fn mix_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 // {:git, "url", "ref", [opts...]}
                 let url = parse_elixir_string(fields.get(1)?)?;
                 let reference = parse_elixir_string(fields.get(2)?)?;
-                let version = short_slice(&reference, 12).to_owned();
+                let version = short_rev(&reference).to_owned();
                 insert_merged(
                     &mut packages,
                     name,
@@ -2511,7 +2566,7 @@ fn pipfile_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
                 }
                 v.to_owned()
             } else if let Some(r) = git_ref {
-                short_slice(r, 12).to_owned()
+                short_rev(r).to_owned()
             } else if path.is_some() || file.is_some() {
                 "local".to_owned()
             } else if uri.is_some() {
@@ -2619,43 +2674,138 @@ fn parse_format(format: LockFormat, text: &str) -> Option<BTreeMap<Key, Package>
     }
 }
 
-/// Split raw lockfile hunk lines into per-hunk `(old_lines, new_lines)` streams,
-/// returning `None` if there are no actual `+`/`-` change lines.
-fn split_hunk_sides<'a>(hunk_lines: &[&'a str]) -> Option<Vec<(Vec<&'a str>, Vec<&'a str>)>> {
-    Some(
-        split_raw_hunks(hunk_lines)?
-            .into_iter()
-            .map(|hunk| {
-                let (mut old, mut new) = (Vec::new(), Vec::new());
-                for (kind, rest) in hunk {
-                    if kind != '+' {
-                        old.push(rest);
-                    }
-                    if kind != '-' {
-                        new.push(rest);
-                    }
-                }
-                (old, new)
-            })
-            .collect(),
-    )
+/// Project one side (`'-'` for old, `'+'` for new) of a raw hunk into `(changed, line)` pairs.
+fn hunk_side<'a>(hunk: &[(char, &'a str)], side_char: char) -> Vec<(bool, &'a str)> {
+    hunk.iter()
+        .filter_map(|&(kind, rest)| {
+            (kind == ' ' || kind == side_char).then_some((kind == side_char, rest))
+        })
+        .collect()
 }
 
-/// Parse complete TOML `[[package]]` stanzas (including a leading fragment starting
-/// at `name = ...`) from one side of a `Cargo.lock` / `uv.lock` / `poetry.lock` hunk.
-fn parse_toml_hunk_side(lines: &[&str], out: &mut BTreeMap<Key, Package>) -> Option<()> {
+/// Merge one hunk's parsed `(old, new)` maps into the file totals, failing closed
+/// if any touched package produced no tracked change or a changed hunk had zero effect.
+fn merge_hunk_diff(
+    mut hunk_old: BTreeMap<Key, Package>,
+    mut hunk_new: BTreeMap<Key, Package>,
+    touched: &BTreeSet<Key>,
+    hunk_changed: bool,
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    for key in touched {
+        if hunk_old.get(key) == hunk_new.get(key) {
+            return None;
+        }
+    }
+    let same: Vec<Key> = hunk_old
+        .iter()
+        .filter(|(k, v)| hunk_new.get(*k) == Some(*v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in same {
+        hunk_old.remove(&k);
+        hunk_new.remove(&k);
+    }
+    if hunk_changed && hunk_old.is_empty() && hunk_new.is_empty() {
+        return None;
+    }
+    merge_parsed(hunk_old, old_pkgs)?;
+    merge_parsed(hunk_new, new_pkgs)?;
+    Some(())
+}
+
+/// Extract all `key = "..."` attribute values from an inline TOML table/array line.
+fn extract_toml_inline_attr(line: &str, key: &str, out: &mut BTreeSet<String>) -> usize {
+    let mut count = 0;
+    let mut rest = line;
+    while let Some(pos) = rest.find(key) {
+        let boundary_ok =
+            pos == 0 || matches!(rest.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b',' | b'[');
+        let after_key = &rest[pos + key.len()..];
+        if boundary_ok {
+            let trimmed = after_key.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if let Some(after_q) = after_eq.strip_prefix('"')
+                    && let Some(end) = after_q.find('"')
+                    && end > 0
+                {
+                    out.insert(after_q[..end].to_owned());
+                    count += 1;
+                    rest = &after_q[end + 1..];
+                    continue;
+                }
+            }
+        }
+        rest = after_key;
+    }
+    count
+}
+
+fn has_toml_attr_key(line: &str, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        let mut rest = line;
+        while let Some(pos) = rest.find(key) {
+            let boundary_ok =
+                pos == 0 || matches!(rest.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b',' | b'[');
+            let after = &rest[pos + key.len()..];
+            if boundary_ok && after.trim_start().starts_with('=') {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    })
+}
+
+/// Parse TOML `[[package]]` stanzas (including a leading fragment starting at
+/// `name = ...`) from one side of a `Cargo.lock` / `uv.lock` / `poetry.lock` hunk.
+/// Fails closed if any non-blank, non-comment changed line cannot be attributed to
+/// a stanza with both `name` and `version`.
+fn parse_toml_hunk_side(
+    format: LockFormat,
+    side: &[(bool, &str)],
+    out: &mut BTreeMap<Key, Package>,
+    touched: &mut BTreeSet<Key>,
+    artifact_urls: &mut BTreeMap<(String, String), BTreeSet<String>>,
+) -> Option<()> {
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum TomlSection {
+        #[default]
+        Header,
+        PackageSource,
+        PackageDeps,
+        OtherTable,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TomlArray {
+        Dependencies,
+        Artifacts,
+    }
     #[derive(Default)]
     struct Stanza {
+        saw_header: bool,
         name: Option<String>,
         version: Option<String>,
         source: Option<String>,
         hashes: BTreeSet<String>,
-        in_source_table: bool,
+        urls: BTreeSet<String>,
+        deps: BTreeSet<String>,
+        section: TomlSection,
+        in_array: Option<TomlArray>,
         source_pairs: BTreeMap<String, String>,
+        header_changed: bool,
+        body_changed: bool,
     }
-    let flush = |stanza: Stanza, out: &mut BTreeMap<Key, Package>| -> Option<()> {
+    let flush = |stanza: Stanza,
+                 out: &mut BTreeMap<Key, Package>,
+                 touched: &mut BTreeSet<Key>,
+                 artifact_urls: &mut BTreeMap<(String, String), BTreeSet<String>>|
+     -> Option<()> {
+        let any_changed = stanza.header_changed || stanza.body_changed;
         let (Some(name), Some(version)) = (stanza.name, stanza.version) else {
-            return Some(());
+            return (!any_changed).then_some(());
         };
         let source = stanza.source.or_else(|| {
             join_nonempty(
@@ -2666,199 +2816,870 @@ fn parse_toml_hunk_side(lines: &[&str], out: &mut BTreeMap<Key, Package>) -> Opt
                 ", ",
             )
         });
+        if !stanza.urls.is_empty() {
+            artifact_urls
+                .entry((name.clone(), version.clone()))
+                .or_default()
+                .extend(stanza.urls);
+        }
+        if stanza.body_changed {
+            touched.insert((name.clone(), version.clone(), source.clone()));
+        }
         insert_merged(
             out,
             name,
             version,
             source,
             join_nonempty(stanza.hashes, ", "),
-            BTreeSet::new(),
+            stanza.deps,
         )
     };
     let mut cur = Stanza::default();
-    for &raw in lines {
+    let mut at_hunk_start = true;
+    for &(changed, raw) in side {
         let trimmed = raw.trim();
-        if trimmed == "[[package]]" {
-            flush(std::mem::take(&mut cur), out)?;
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed == "[package.source]" {
-            cur.in_source_table = true;
+        let was_start = at_hunk_start;
+        at_hunk_start = false;
+        if cur.in_array.is_none() && trimmed == "[[package]]" {
+            flush(std::mem::take(&mut cur), out, touched, artifact_urls)?;
+            cur.saw_header = true;
+            cur.header_changed = changed;
+            continue;
+        }
+        if let Some(arr) = cur.in_array {
+            if trimmed == "]" {
+                cur.in_array = None;
+                cur.body_changed |= changed;
+                continue;
+            }
+            match arr {
+                TomlArray::Dependencies => {
+                    if format == LockFormat::Cargo {
+                        let item = trimmed.strip_suffix(',').unwrap_or(trimmed).trim();
+                        if item.len() >= 2 && item.starts_with('"') && item.ends_with('"') {
+                            cur.deps.insert(item[1..item.len() - 1].to_owned());
+                            cur.body_changed |= changed;
+                            continue;
+                        }
+                    } else if format == LockFormat::Uv {
+                        let item = trimmed.strip_suffix(',').unwrap_or(trimmed).trim();
+                        if item.starts_with('{')
+                            && item.ends_with('}')
+                            && !has_toml_attr_key(
+                                item,
+                                &["url", "git", "path", "hash", "source", "rev"],
+                            )
+                        {
+                            let mut names = BTreeSet::new();
+                            if extract_toml_inline_attr(item, "name", &mut names) == 1 {
+                                cur.deps.extend(names);
+                                cur.body_changed |= changed;
+                                continue;
+                            }
+                        }
+                    }
+                    if changed {
+                        return None;
+                    }
+                }
+                TomlArray::Artifacts => {
+                    let item = trimmed.strip_suffix(',').unwrap_or(trimmed).trim();
+                    if item.starts_with('{') && item.ends_with('}') {
+                        let hashes = extract_toml_inline_attr(item, "hash", &mut cur.hashes);
+                        extract_toml_inline_attr(item, "url", &mut cur.urls);
+                        if hashes > 0 {
+                            cur.body_changed |= changed;
+                            continue;
+                        }
+                    }
+                    if changed {
+                        return None;
+                    }
+                }
+            }
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            cur.in_source_table = false;
+            match trimmed {
+                "[package.source]" => {
+                    cur.section = TomlSection::PackageSource;
+                    cur.body_changed |= changed;
+                }
+                "[package.dependencies]" => {
+                    cur.section = TomlSection::PackageDeps;
+                    cur.body_changed |= changed;
+                }
+                _ => {
+                    if changed {
+                        return None;
+                    }
+                    cur.section = TomlSection::OtherTable;
+                }
+            }
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let (key, val) = (k.trim(), unquote_lock_scalar(v));
-            if cur.in_source_table {
-                if !val.is_empty() {
-                    cur.source_pairs.insert(key.to_owned(), val.to_owned());
+        match cur.section {
+            TomlSection::OtherTable => {
+                if changed {
+                    return None;
                 }
-                continue;
             }
-            match key {
-                "name" => cur.name = Some(val.to_owned()),
-                "version" => cur.version = Some(val.to_owned()),
-                "source" if !val.is_empty() => cur.source = Some(val.to_owned()),
-                "checksum" if !val.is_empty() => {
-                    cur.hashes.insert(val.to_owned());
+            TomlSection::PackageSource => {
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let (key, val) = (k.trim(), unquote_lock_scalar(v));
+                    if !key.is_empty() && !val.is_empty() {
+                        cur.source_pairs.insert(key.to_owned(), val.to_owned());
+                        cur.body_changed |= changed;
+                        continue;
+                    }
                 }
-                _ => {}
+                if changed {
+                    return None;
+                }
             }
-        }
-        // Extract inline `hash = "sha256:..."` entries on `uv.lock` / `poetry.lock` artifact lines.
-        if let Some(pos) = trimmed.find("hash = \"") {
-            let after = &trimmed[pos + 8..];
-            if let Some(end) = after.find('"')
-                && end > 0
-            {
-                cur.hashes.insert(after[..end].to_owned());
+            TomlSection::PackageDeps => {
+                if let Some((k, _)) = trimmed.split_once('=') {
+                    let key = unquote_lock_scalar(k);
+                    if !key.is_empty() {
+                        cur.deps.insert(key.to_owned());
+                        cur.body_changed |= changed;
+                        continue;
+                    }
+                }
+                if changed {
+                    return None;
+                }
+            }
+            TomlSection::Header => {
+                let Some((k, v)) = trimmed.split_once('=') else {
+                    if changed {
+                        return None;
+                    }
+                    continue;
+                };
+                let key = k.trim();
+                let raw_val = v.trim();
+                let val = unquote_lock_scalar(raw_val);
+                match key {
+                    "name" if !val.is_empty() => {
+                        if !cur.saw_header && !was_start {
+                            if changed {
+                                return None;
+                            }
+                            continue;
+                        }
+                        if cur.name.is_some() {
+                            return None;
+                        }
+                        cur.saw_header = true;
+                        cur.name = Some(val.to_owned());
+                        cur.body_changed |= changed;
+                    }
+                    "version" if !val.is_empty() => {
+                        if !cur.saw_header || cur.version.is_some() {
+                            if changed {
+                                return None;
+                            }
+                            continue;
+                        }
+                        cur.version = Some(val.to_owned());
+                        cur.body_changed |= changed;
+                    }
+                    "source" if !val.is_empty() => {
+                        if cur.source.is_some() {
+                            return None;
+                        }
+                        cur.source = Some(val.to_owned());
+                        cur.body_changed |= changed;
+                    }
+                    "checksum" if !val.is_empty() => {
+                        cur.hashes.insert(val.to_owned());
+                        cur.body_changed |= changed;
+                    }
+                    "dependencies" => {
+                        if raw_val == "[" {
+                            cur.in_array = Some(TomlArray::Dependencies);
+                            cur.body_changed |= changed;
+                        } else if raw_val == "[]" {
+                            cur.body_changed |= changed;
+                        } else if raw_val.starts_with('[') && raw_val.ends_with(']') {
+                            if format == LockFormat::Uv {
+                                if has_toml_attr_key(
+                                    raw_val,
+                                    &["url", "git", "path", "hash", "source", "rev"],
+                                ) {
+                                    if changed {
+                                        return None;
+                                    }
+                                    continue;
+                                }
+                                let mut names = BTreeSet::new();
+                                if extract_toml_inline_attr(raw_val, "name", &mut names) > 0 {
+                                    cur.deps.extend(names);
+                                    cur.body_changed |= changed;
+                                } else if changed {
+                                    return None;
+                                }
+                            } else if format == LockFormat::Cargo {
+                                let inner = &raw_val[1..raw_val.len() - 1];
+                                let mut parsed_any = false;
+                                for part in inner.split(',') {
+                                    let part = part.trim();
+                                    if part.is_empty() {
+                                        continue;
+                                    }
+                                    if part.len() >= 2
+                                        && part.starts_with('"')
+                                        && part.ends_with('"')
+                                    {
+                                        cur.deps.insert(part[1..part.len() - 1].to_owned());
+                                        parsed_any = true;
+                                    } else if changed {
+                                        return None;
+                                    }
+                                }
+                                if parsed_any {
+                                    cur.body_changed |= changed;
+                                } else if changed {
+                                    return None;
+                                }
+                            } else if changed {
+                                return None;
+                            }
+                        } else if changed {
+                            return None;
+                        }
+                    }
+                    "wheels" | "files" if matches!(format, LockFormat::Uv | LockFormat::Poetry) => {
+                        if raw_val == "[" {
+                            cur.in_array = Some(TomlArray::Artifacts);
+                            cur.body_changed |= changed;
+                        } else if raw_val == "[]" {
+                            cur.body_changed |= changed;
+                        } else if raw_val.starts_with('[') && raw_val.ends_with(']') {
+                            let hashes = extract_toml_inline_attr(raw_val, "hash", &mut cur.hashes);
+                            extract_toml_inline_attr(raw_val, "url", &mut cur.urls);
+                            if hashes > 0 {
+                                cur.body_changed |= changed;
+                            } else if changed {
+                                return None;
+                            }
+                        } else if changed {
+                            return None;
+                        }
+                    }
+                    "sdist" if format == LockFormat::Uv => {
+                        if raw_val.starts_with('{') && raw_val.ends_with('}') {
+                            let hashes = extract_toml_inline_attr(raw_val, "hash", &mut cur.hashes);
+                            extract_toml_inline_attr(raw_val, "url", &mut cur.urls);
+                            if hashes > 0 {
+                                cur.body_changed |= changed;
+                            } else if changed {
+                                return None;
+                            }
+                        } else if changed {
+                            return None;
+                        }
+                    }
+                    _ => {
+                        if changed {
+                            return None;
+                        }
+                    }
+                }
             }
         }
     }
-    flush(cur, out)
+    flush(cur, out, touched, artifact_urls)
 }
 
-fn brace_depth_step(mut depth: usize, s: &str) -> usize {
-    for ch in s.chars() {
-        match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ => {}
+fn compare_toml_hunks(
+    format: LockFormat,
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    for hunk in hunks {
+        let hunk_changed = hunk.iter().any(|&(k, r)| {
+            let t = r.trim();
+            k != ' ' && !t.is_empty() && !t.starts_with('#')
+        });
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        let mut old_urls = BTreeMap::new();
+        let mut new_urls = BTreeMap::new();
+        parse_toml_hunk_side(
+            format,
+            &old_side,
+            &mut hunk_old,
+            &mut touched,
+            &mut old_urls,
+        )?;
+        parse_toml_hunk_side(
+            format,
+            &new_side,
+            &mut hunk_new,
+            &mut touched,
+            &mut new_urls,
+        )?;
+        // Fail closed if an artifact URL changed on an existing (name, version) without a checksum change.
+        for nv in old_urls.keys().chain(new_urls.keys()) {
+            if old_urls.get(nv) != new_urls.get(nv) {
+                let old_match = hunk_old
+                    .values()
+                    .find(|p| p.name == nv.0 && p.version == nv.1);
+                let new_match = hunk_new
+                    .values()
+                    .find(|p| p.name == nv.0 && p.version == nv.1);
+                if let (Some(o), Some(n)) = (old_match, new_match)
+                    && o.checksum == n.checksum
+                {
+                    return None;
+                }
+            }
         }
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
     }
-    depth
+    Some(())
 }
 
 /// Extract brace-balanced JSON objects from one side of a hunk for JSON lockfiles
 /// (`package-lock.json`, `composer.lock`, `flake.lock`, `Package.resolved`).
+/// Fails closed if any non-delimiter changed line falls outside a parsed package
+/// object, if a changed object is unclosed or unparseable, or if it yields no package.
 fn extract_json_hunk_entries(
     format: LockFormat,
-    lines: &[&str],
+    side: &[(bool, &str)],
     out: &mut BTreeMap<Key, Package>,
+    touched: &mut BTreeSet<Key>,
 ) -> Option<()> {
-    match format {
-        LockFormat::Npm => {
-            let mut key_path: Option<String> = None;
-            let mut buf = String::new();
-            let mut depth = 0usize;
-            for &line in lines {
-                let trimmed = line.trim();
-                if depth == 0 {
+    let finish_object = |format: LockFormat,
+                         key: Option<String>,
+                         buf: &str,
+                         obj_changed: bool,
+                         out: &mut BTreeMap<Key, Package>,
+                         touched: &mut BTreeSet<Key>|
+     -> Option<()> {
+        let obj_str = buf.trim_end_matches(',');
+        if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(obj_str).is_err() {
+            return (!obj_changed).then_some(());
+        }
+        let wrapped = match format {
+            LockFormat::Npm => {
+                let path = serde_json::to_string(&key?).ok()?;
+                format!("{{\"packages\":{{{path}:{obj_str}}}}}")
+            }
+            LockFormat::Composer => format!("{{\"packages\":[{obj_str}]}}"),
+            LockFormat::SwiftResolved => format!("{{\"version\":2,\"pins\":[{obj_str}]}}"),
+            LockFormat::Flake => {
+                let name = serde_json::to_string(&key?).ok()?;
+                format!("{{\"root\":\"root\",\"version\":7,\"nodes\":{{{name}:{obj_str}}}}}")
+            }
+            _ => return None,
+        };
+        commit_parsed_block(parse_format(format, &wrapped), obj_changed, out, touched)
+    };
+
+    let mut key: Option<String> = None;
+    let mut buf = String::new();
+    let mut depth = 0isize;
+    let mut obj_changed = false;
+    for &(changed, raw) in side {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if depth == 0 {
+            let opened = match format {
+                LockFormat::Npm => {
                     if let Some((k, rest)) = trimmed.split_once(':')
-                        && rest.trim().starts_with('{')
+                        && let rest_t = rest.trim()
+                        && rest_t.starts_with('{')
                     {
                         let k = unquote_lock_scalar(k);
                         if k.starts_with("node_modules/") || k.contains("/node_modules/") {
-                            key_path = Some(k.to_owned());
-                            buf.clear();
-                            buf.push_str(rest.trim());
-                            depth = usize::from(!(buf.ends_with("},") || buf.ends_with('}')));
+                            Some((Some(k.to_owned()), rest_t))
+                        } else {
+                            None
                         }
-                    }
-                } else {
-                    buf.push('\n');
-                    buf.push_str(trimmed);
-                    depth = brace_depth_step(depth, trimmed);
-                }
-                if depth == 0
-                    && let Some(path) = key_path.take()
-                {
-                    let obj_str = buf.trim_end_matches(',');
-                    let wrapped = format!("{{\"packages\":{{\"{path}\":{obj_str}}}}}");
-                    if let Some(parsed) = npm_packages(&wrapped) {
-                        merge_parsed(parsed, out)?;
+                    } else {
+                        None
                     }
                 }
-            }
-            Some(())
-        }
-        LockFormat::Composer | LockFormat::SwiftResolved => {
-            let mut objects = Vec::new();
-            let mut buf = String::new();
-            let mut depth = 0usize;
-            for &line in lines {
-                let trimmed = line.trim();
-                if depth == 0 {
-                    if trimmed == "{" {
-                        buf.clear();
-                        buf.push('{');
-                        depth = 1;
-                    }
-                } else {
-                    buf.push('\n');
-                    buf.push_str(trimmed);
-                    depth = brace_depth_step(depth, trimmed);
-                    if depth == 0 {
-                        objects.push(buf.trim_end_matches(',').to_owned());
-                        buf.clear();
-                    }
+                LockFormat::Composer | LockFormat::SwiftResolved => {
+                    let starts_obj = trimmed.starts_with('{')
+                        && (trimmed.len() > 1 || raw.starts_with([' ', '\t']));
+                    starts_obj.then_some((None, trimmed))
                 }
-            }
-            if objects.is_empty() {
-                return Some(());
-            }
-            let wrapped = match format {
-                LockFormat::Composer => format!("{{\"packages\":[{}]}}", objects.join(",")),
-                LockFormat::SwiftResolved => {
-                    format!("{{\"version\":2,\"pins\":[{}]}}", objects.join(","))
-                }
-                _ => unreachable!(),
-            };
-            if let Some(parsed) = parse_format(format, &wrapped) {
-                merge_parsed(parsed, out)?;
-            }
-            Some(())
-        }
-        LockFormat::Flake => {
-            let mut nodes = Vec::new();
-            let mut key: Option<String> = None;
-            let mut buf = String::new();
-            let mut depth = 0usize;
-            for &line in lines {
-                let trimmed = line.trim();
-                if depth == 0 {
+                LockFormat::Flake => {
                     if let Some((k, rest)) = trimmed.split_once(':')
-                        && rest.trim() == "{"
+                        && let rest_t = rest.trim()
+                        && rest_t.starts_with('{')
                     {
                         let name = unquote_lock_scalar(k);
                         if !name.is_empty()
-                            && !matches!(name, "nodes" | "locked" | "original" | "inputs")
+                            && !matches!(name, "nodes" | "locked" | "original" | "inputs" | "root")
                         {
-                            key = Some(name.to_owned());
-                            buf.clear();
-                            buf.push('{');
-                            depth = 1;
+                            Some((Some(name.to_owned()), rest_t))
+                        } else {
+                            None
                         }
-                    }
-                } else {
-                    buf.push('\n');
-                    buf.push_str(trimmed);
-                    depth = brace_depth_step(depth, trimmed);
-                    if depth == 0
-                        && let Some(name) = key.take()
-                    {
-                        nodes.push(format!("\"{name}\":{}", buf.trim_end_matches(',')));
-                        buf.clear();
+                    } else {
+                        None
                     }
                 }
+                _ => return None,
+            };
+            if let Some((obj_key, start_text)) = opened {
+                key = obj_key;
+                buf.clear();
+                buf.push_str(start_text);
+                obj_changed = changed;
+                depth = json_brace_delta(start_text);
+                if depth < 0 {
+                    return None;
+                }
+                if depth == 0 {
+                    finish_object(format, key.take(), &buf, obj_changed, out, touched)?;
+                    buf.clear();
+                    obj_changed = false;
+                }
+            } else if changed && !matches!(trimmed, "{" | "}" | "}," | "]" | "]," | ",") {
+                return None;
             }
-            if nodes.is_empty() {
-                return Some(());
+        } else {
+            buf.push('\n');
+            buf.push_str(trimmed);
+            let delta = json_brace_delta(trimmed);
+            let closing_only = matches!(trimmed, "}" | "},") && depth + delta <= 0;
+            if !closing_only {
+                obj_changed |= changed;
             }
-            let wrapped = format!(
-                "{{\"root\":\"root\",\"version\":7,\"nodes\":{{{}}}}}",
-                nodes.join(",")
-            );
-            if let Some(parsed) = flake_packages(&wrapped) {
-                merge_parsed(parsed, out)?;
+            depth += delta;
+            if depth < 0 {
+                return None;
+            }
+            if depth == 0 {
+                finish_object(format, key.take(), &buf, obj_changed, out, touched)?;
+                buf.clear();
+                obj_changed = false;
+            }
+        }
+    }
+    if depth > 0 && obj_changed {
+        return None;
+    }
+    Some(())
+}
+
+fn compare_hunks_with_side(
+    hunks: &[Vec<(char, &str)>],
+    is_changed_line: fn(&str) -> bool,
+    parse_side: impl Fn(&[(bool, &str)], &mut BTreeMap<Key, Package>, &mut BTreeSet<Key>) -> Option<()>,
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    for hunk in hunks {
+        let hunk_changed = hunk.iter().any(|&(k, r)| k != ' ' && is_changed_line(r));
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        parse_side(&old_side, &mut hunk_old, &mut touched)?;
+        parse_side(&new_side, &mut hunk_new, &mut touched)?;
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
+    }
+    Some(())
+}
+
+fn commit_parsed_block(
+    parsed: Option<BTreeMap<Key, Package>>,
+    was_changed: bool,
+    out: &mut BTreeMap<Key, Package>,
+    touched: &mut BTreeSet<Key>,
+) -> Option<()> {
+    match parsed {
+        Some(parsed) => {
+            if was_changed {
+                if parsed.is_empty() {
+                    return None;
+                }
+                touched.extend(parsed.keys().cloned());
+            }
+            merge_parsed(parsed, out)
+        }
+        None => (!was_changed).then_some(()),
+    }
+}
+
+fn compare_json_object_hunks(
+    format: LockFormat,
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    compare_hunks_with_side(
+        hunks,
+        |r| !r.trim().is_empty(),
+        |side, out, touched| extract_json_hunk_entries(format, side, out, touched),
+        old_pkgs,
+        new_pkgs,
+    )
+}
+
+fn is_bun_single_line_entry(trimmed: &str) -> bool {
+    trimmed.starts_with('"')
+        && trimmed.contains(": [")
+        && (trimmed.ends_with("],") || trimmed.ends_with(']'))
+}
+
+fn compare_bun_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    compare_hunks_with_side(
+        hunks,
+        |r| {
+            let t = r.trim();
+            !t.is_empty() && !t.starts_with("//")
+        },
+        |side, out, touched| {
+            for &(changed, raw) in side {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with("//") {
+                    continue;
+                }
+                if !is_bun_single_line_entry(trimmed) {
+                    if changed && !matches!(trimmed, "{" | "}" | "},") {
+                        return None;
+                    }
+                    continue;
+                }
+                let entry = trimmed.strip_suffix(',').unwrap_or(trimmed);
+                let wrapped = format!("{{\"lockfileVersion\":1,\"packages\":{{{entry}}}}}");
+                let clean = strip_jsonc_trailing_commas(&wrapped);
+                let single_key = serde_json::from_str::<serde_json::Value>(&clean)
+                    .ok()
+                    .and_then(|v| v.get("packages")?.as_object().map(|m| m.len() == 1))
+                    .unwrap_or(false);
+                if !single_key {
+                    if changed {
+                        return None;
+                    }
+                    continue;
+                }
+                commit_parsed_block(bun_packages(&wrapped), changed, out, touched)?;
             }
             Some(())
-        }
-        _ => Some(()),
+        },
+        old_pkgs,
+        new_pkgs,
+    )
+}
+
+fn compare_yarn_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    compare_hunks_with_side(
+        hunks,
+        |r| indent_line(r, true).is_some(),
+        |side, out, touched| {
+            let mut blk: Vec<&str> = Vec::new();
+            let mut blk_changed = false;
+            let flush = |blk: &mut Vec<&str>,
+                         blk_changed: &mut bool,
+                         out: &mut BTreeMap<Key, Package>,
+                         touched: &mut BTreeSet<Key>|
+             -> Option<()> {
+                if blk.is_empty() {
+                    return Some(());
+                }
+                let was_changed = std::mem::take(blk_changed);
+                let snippet = blk.join("\n");
+                blk.clear();
+                commit_parsed_block(yarn_packages(&snippet), was_changed, out, touched)
+            };
+            for &(changed, raw) in side {
+                let Some((indent, line, _)) = indent_line(raw, true) else {
+                    continue;
+                };
+                if indent == 0 {
+                    flush(&mut blk, &mut blk_changed, out, touched)?;
+                    if line.trim_end().ends_with(':') {
+                        blk.push(line);
+                        blk_changed = changed;
+                    } else if changed {
+                        return None;
+                    }
+                } else if !blk.is_empty() {
+                    blk.push(line);
+                    blk_changed |= changed;
+                } else if changed {
+                    return None;
+                }
+            }
+            flush(&mut blk, &mut blk_changed, out, touched)
+        },
+        old_pkgs,
+        new_pkgs,
+    )
+}
+
+fn compare_pnpm_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PnpmSection {
+        Unknown,
+        Packages,
+        FailClosed,
     }
+    compare_hunks_with_side(
+        hunks,
+        |r| indent_line(r, true).is_some(),
+        |side, out, touched| {
+            let mut section = PnpmSection::Unknown;
+            let mut blk: Vec<&str> = Vec::new();
+            let mut blk_changed = false;
+            let flush = |blk: &mut Vec<&str>,
+                         blk_changed: &mut bool,
+                         out: &mut BTreeMap<Key, Package>,
+                         touched: &mut BTreeSet<Key>|
+             -> Option<()> {
+                if blk.is_empty() {
+                    return Some(());
+                }
+                let was_changed = std::mem::take(blk_changed);
+                let snippet = format!("lockfileVersion: '9.0'\npackages:\n{}\n", blk.join("\n"));
+                blk.clear();
+                commit_parsed_block(pnpm_packages(&snippet), was_changed, out, touched)
+            };
+            for &(changed, raw) in side {
+                let Some((indent, line, trimmed)) = indent_line(raw, true) else {
+                    continue;
+                };
+                if indent == 0 {
+                    flush(&mut blk, &mut blk_changed, out, touched)?;
+                    if changed {
+                        return None;
+                    }
+                    section = match trimmed {
+                        "packages:" | "packages: {}" => PnpmSection::Packages,
+                        _ => PnpmSection::FailClosed,
+                    };
+                    continue;
+                }
+                if section == PnpmSection::FailClosed {
+                    if changed {
+                        return None;
+                    }
+                    continue;
+                }
+                if indent == 2 {
+                    flush(&mut blk, &mut blk_changed, out, touched)?;
+                    if parse_pnpm_key(trimmed).is_some() {
+                        blk.push(line);
+                        blk_changed = changed;
+                    } else if changed {
+                        return None;
+                    }
+                } else if indent >= 4 {
+                    if !blk.is_empty() {
+                        blk.push(line);
+                        blk_changed |= changed;
+                    } else if changed {
+                        return None;
+                    }
+                } else if changed {
+                    return None;
+                }
+            }
+            flush(&mut blk, &mut blk_changed, out, touched)
+        },
+        old_pkgs,
+        new_pkgs,
+    )
+}
+
+fn compare_gemfile_hunks(
+    hunks: &[Vec<(char, &str)>],
+    old_pkgs: &mut BTreeMap<Key, Package>,
+    new_pkgs: &mut BTreeMap<Key, Package>,
+) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GemSection {
+        Unknown,
+        Gem,
+        Git,
+        Path,
+        Checksums,
+        Other,
+    }
+    let mut old_checksums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut new_checksums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let parse_side = |side: &[(bool, &str)],
+                      out: &mut BTreeMap<Key, Package>,
+                      checksums: &mut BTreeMap<(String, String), BTreeSet<String>>,
+                      touched: &mut BTreeSet<Key>|
+     -> Option<()> {
+        let mut section = GemSection::Unknown;
+        let mut cur: Option<(String, String, BTreeSet<String>, bool)> = None;
+        let flush_gem = |cur: Option<(String, String, BTreeSet<String>, bool)>,
+                         out: &mut BTreeMap<Key, Package>,
+                         touched: &mut BTreeSet<Key>|
+         -> Option<()> {
+            if let Some((name, version, deps, gem_changed)) = cur {
+                if gem_changed {
+                    touched.insert((name.clone(), version.clone(), None));
+                }
+                insert_merged(out, name, version, None, None, deps)?;
+            }
+            Some(())
+        };
+        for &(changed, raw) in side {
+            let Some((indent, _, trimmed)) = indent_line(raw, false) else {
+                flush_gem(cur.take(), out, touched)?;
+                continue;
+            };
+            if indent == 0 {
+                flush_gem(cur.take(), out, touched)?;
+                if changed {
+                    return None;
+                }
+                section = match trimmed {
+                    "GEM" => GemSection::Gem,
+                    "GIT" => GemSection::Git,
+                    "PATH" => GemSection::Path,
+                    "CHECKSUMS" => GemSection::Checksums,
+                    _ => GemSection::Other,
+                };
+                continue;
+            }
+            if section == GemSection::Other {
+                if changed {
+                    return None;
+                }
+                continue;
+            }
+            if indent == 2 {
+                flush_gem(cur.take(), out, touched)?;
+                if matches!(section, GemSection::Checksums | GemSection::Unknown)
+                    && let Some((name, version, hash)) = parse_gem_checksum_line(trimmed)
+                    && hash.starts_with("sha")
+                {
+                    checksums
+                        .entry((name, version))
+                        .or_default()
+                        .insert(hash.to_owned());
+                    continue;
+                }
+                if changed {
+                    // Fail closed on changed `remote:`, `revision:`, `branch:`, `tag:`, `ref:`,
+                    // `specs:`, or any unrecognized indent-2 line.
+                    return None;
+                }
+            } else if indent == 4
+                && !matches!(
+                    section,
+                    GemSection::Checksums | GemSection::Git | GemSection::Path
+                )
+                && let Some((name, version)) = parse_gem_spec(trimmed)
+            {
+                flush_gem(cur.take(), out, touched)?;
+                cur = Some((name, version, BTreeSet::new(), changed));
+            } else if indent >= 6
+                && !matches!(
+                    section,
+                    GemSection::Checksums | GemSection::Git | GemSection::Path
+                )
+                && let Some(dep) = trimmed.split_whitespace().next()
+            {
+                if let Some((_, _, deps, gem_changed)) = cur.as_mut() {
+                    deps.insert(dep.to_owned());
+                    *gem_changed |= changed;
+                } else if changed {
+                    return None;
+                }
+            } else if changed {
+                return None;
+            }
+        }
+        flush_gem(cur.take(), out, touched)
+    };
+    for hunk in hunks {
+        let hunk_changed = hunk.iter().any(|&(k, r)| k != ' ' && !r.trim().is_empty());
+        let old_side = hunk_side(hunk, '-');
+        let new_side = hunk_side(hunk, '+');
+        let mut hunk_old = BTreeMap::new();
+        let mut hunk_new = BTreeMap::new();
+        let mut hunk_old_cs = BTreeMap::new();
+        let mut hunk_new_cs = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        parse_side(&old_side, &mut hunk_old, &mut hunk_old_cs, &mut touched)?;
+        parse_side(&new_side, &mut hunk_new, &mut hunk_new_cs, &mut touched)?;
+        let cs_changed = hunk_old_cs != hunk_new_cs;
+        merge_hunk_diff(
+            hunk_old,
+            hunk_new,
+            &touched,
+            hunk_changed && !cs_changed,
+            old_pkgs,
+            new_pkgs,
+        )?;
+        for (k, v) in hunk_old_cs {
+            old_checksums.entry(k).or_default().extend(v);
+        }
+        for (k, v) in hunk_new_cs {
+            new_checksums.entry(k).or_default().extend(v);
+        }
+    }
+    for (checksums, out) in [
+        (old_checksums, &mut *old_pkgs),
+        (new_checksums, &mut *new_pkgs),
+    ] {
+        for ((name, version), hashes) in checksums {
+            let Some(joined) = join_nonempty(hashes, ", ") else {
+                continue;
+            };
+            let mut matched = false;
+            for pkg in out.values_mut() {
+                if pkg.name == name && pkg.version == version {
+                    pkg.checksum = Some(joined.clone());
+                    matched = true;
+                }
+            }
+            if !matched {
+                insert_merged(out, name, version, None, Some(joined), BTreeSet::new())?;
+            }
+        }
+    }
+    Some(())
 }
 
 fn json_brace_delta(line: &str) -> isize {
@@ -2892,6 +3713,9 @@ fn split_raw_hunks<'a>(hunk_lines: &[&'a str]) -> Option<Vec<Vec<(char, &'a str)
     let mut saw_change = false;
     for &line in hunk_lines {
         if is_hunk_line(line) {
+            if combined_parents(line).is_some() {
+                return None;
+            }
             if !cur.is_empty() {
                 hunks.push(std::mem::take(&mut cur));
             }
@@ -3410,39 +4234,16 @@ fn compare_json_map_hunks(
 /// remote `gh pr diff` / `glab mr diff` patches). Conservative: returns `None` if
 /// changed lines cannot be confidently attributed to parsed packages.
 fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
-    let hunks = split_hunk_sides(hunk_lines)?;
+    let raw_hunks = split_raw_hunks(hunk_lines)?;
     let mut old_pkgs: BTreeMap<Key, Package> = BTreeMap::new();
     let mut new_pkgs: BTreeMap<Key, Package> = BTreeMap::new();
-    let wrap_flat = |header: &str,
-                     footer: &str,
-                     accept: fn(&str) -> bool,
-                     parser: fn(&str) -> Option<BTreeMap<Key, Package>>| {
-        let build = |is_new: bool| {
-            let mut entries = String::from(header);
-            for (old, new) in &hunks {
-                for line in if is_new { new } else { old } {
-                    let trimmed = line.trim();
-                    if accept(trimmed) {
-                        entries.push_str(trimmed);
-                        if !trimmed.ends_with(',') {
-                            entries.push(',');
-                        }
-                        entries.push('\n');
-                    }
-                }
-            }
-            entries.push_str(footer);
-            parser(&entries)
-        };
-        Some((build(false)?, build(true)?))
-    };
     match format {
         LockFormat::GoSum | LockFormat::Gradle => {
             let skip_comment = format == LockFormat::Gradle;
-            let collect = |is_new: bool| {
+            let collect = |side_char: char| {
                 let mut text = String::new();
-                for (old, new) in &hunks {
-                    for line in if is_new { new } else { old } {
+                for hunk in &raw_hunks {
+                    for &(_, line) in &hunk_side(hunk, side_char) {
                         let trimmed = line.trim();
                         if skip_comment && (trimmed.is_empty() || trimmed.starts_with('#')) {
                             continue;
@@ -3453,10 +4254,11 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
                 }
                 parse_format(format, &text)
             };
-            old_pkgs = collect(false)?;
-            new_pkgs = collect(true)?;
+            old_pkgs = collect('-')?;
+            new_pkgs = collect('+')?;
         }
         LockFormat::Mix => {
+            let accept = |t: &str| t.starts_with('"') && (t.ends_with("},") || t.ends_with('}'));
             for &line in hunk_lines {
                 if let Some(rest) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) {
                     let trimmed = rest.trim();
@@ -3466,122 +4268,45 @@ fn compare_hunks(format: LockFormat, hunk_lines: &[&str]) -> Option<Changes> {
                     {
                         continue;
                     }
-                    if !(trimmed.starts_with('"')
-                        && (trimmed.ends_with("},") || trimmed.ends_with('}')))
-                    {
+                    if !accept(trimmed) {
                         return None;
                     }
                 }
             }
-            (old_pkgs, new_pkgs) = wrap_flat(
-                "%{\n",
-                "}\n",
-                |t| t.starts_with('"') && (t.ends_with("},") || t.ends_with('}')),
-                mix_packages,
-            )?;
+            let build = |side_char: char| {
+                let mut entries = String::from("%{\n");
+                for hunk in &raw_hunks {
+                    for &(_, line) in &hunk_side(hunk, side_char) {
+                        let trimmed = line.trim();
+                        if accept(trimmed) {
+                            entries.push_str(trimmed);
+                            if !trimmed.ends_with(',') {
+                                entries.push(',');
+                            }
+                            entries.push('\n');
+                        }
+                    }
+                }
+                entries.push_str("}\n");
+                mix_packages(&entries)
+            };
+            old_pkgs = build('-')?;
+            new_pkgs = build('+')?;
         }
         LockFormat::Pubspec => compare_pubspec_hunks(hunk_lines, &mut old_pkgs, &mut new_pkgs)?,
         LockFormat::Podfile => compare_podfile_hunks(hunk_lines, &mut old_pkgs, &mut new_pkgs)?,
         LockFormat::NuGet | LockFormat::Pipfile => {
             compare_json_map_hunks(format, hunk_lines, &mut old_pkgs, &mut new_pkgs)?;
         }
-        LockFormat::Bun => {
-            (old_pkgs, new_pkgs) = wrap_flat(
-                "{\"lockfileVersion\":1,\"packages\":{\n",
-                "}}\n",
-                |t| {
-                    t.starts_with('"')
-                        && t.contains(": [")
-                        && (t.ends_with("],") || t.ends_with(']'))
-                },
-                bun_packages,
-            )?;
-        }
+        LockFormat::Bun => compare_bun_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
         LockFormat::Cargo | LockFormat::Uv | LockFormat::Poetry => {
-            for (old, new) in &hunks {
-                parse_toml_hunk_side(old, &mut old_pkgs)?;
-                parse_toml_hunk_side(new, &mut new_pkgs)?;
-            }
+            compare_toml_hunks(format, &raw_hunks, &mut old_pkgs, &mut new_pkgs)?;
         }
-        LockFormat::Gemfile => {
-            let parse_side = |lines: &[&str], out: &mut BTreeMap<Key, Package>| -> Option<()> {
-                let mut checksums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-                for &line in lines {
-                    let trimmed = line.trim();
-                    let indent = line.bytes().take_while(|&b| b == b' ').count();
-                    if indent == 4
-                        && let Some((name, version)) = parse_gem_spec(trimmed)
-                    {
-                        insert_merged(out, name, version, None, None, BTreeSet::new())?;
-                    } else if indent == 2
-                        && let Some((name, version, hash)) = parse_gem_checksum_line(trimmed)
-                        && hash.starts_with("sha")
-                    {
-                        checksums
-                            .entry((name, version))
-                            .or_default()
-                            .insert(hash.to_owned());
-                    }
-                }
-                for ((name, version), hashes) in checksums {
-                    let Some(joined) = join_nonempty(hashes, ", ") else {
-                        continue;
-                    };
-                    let mut matched = false;
-                    for pkg in out.values_mut() {
-                        if pkg.name == name && pkg.version == version {
-                            pkg.checksum = Some(joined.clone());
-                            matched = true;
-                        }
-                    }
-                    if !matched {
-                        insert_merged(out, name, version, None, Some(joined), BTreeSet::new())?;
-                    }
-                }
-                Some(())
-            };
-            for (old, new) in &hunks {
-                parse_side(old, &mut old_pkgs)?;
-                parse_side(new, &mut new_pkgs)?;
-            }
-        }
-        LockFormat::Yarn | LockFormat::Pnpm => {
-            let parse_side = |lines: &[&str], out: &mut BTreeMap<Key, Package>| -> Option<()> {
-                let parsed = if format == LockFormat::Yarn {
-                    let Some(start) = lines.iter().position(|l| {
-                        !l.trim().is_empty() && !l.starts_with(' ') && l.trim_end().ends_with(':')
-                    }) else {
-                        return Some(());
-                    };
-                    yarn_packages(&lines[start..].join("\n"))
-                } else {
-                    let Some(start) = lines.iter().position(|l| {
-                        l.bytes().take_while(|&b| b == b' ').count() == 2
-                            && parse_pnpm_key(l.trim()).is_some()
-                    }) else {
-                        return Some(());
-                    };
-                    let snippet = format!(
-                        "lockfileVersion: '9.0'\npackages:\n{}\n",
-                        lines[start..].join("\n")
-                    );
-                    pnpm_packages(&snippet)
-                };
-                if let Some(parsed) = parsed {
-                    merge_parsed(parsed, out)?;
-                }
-                Some(())
-            };
-            for (old, new) in &hunks {
-                parse_side(old, &mut old_pkgs)?;
-                parse_side(new, &mut new_pkgs)?;
-            }
-        }
+        LockFormat::Gemfile => compare_gemfile_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
+        LockFormat::Yarn => compare_yarn_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
+        LockFormat::Pnpm => compare_pnpm_hunks(&raw_hunks, &mut old_pkgs, &mut new_pkgs)?,
         LockFormat::Npm | LockFormat::Composer | LockFormat::Flake | LockFormat::SwiftResolved => {
-            for (old, new) in &hunks {
-                extract_json_hunk_entries(format, old, &mut old_pkgs)?;
-                extract_json_hunk_entries(format, new, &mut new_pkgs)?;
-            }
+            compare_json_object_hunks(format, &raw_hunks, &mut old_pkgs, &mut new_pkgs)?;
         }
     }
     if old_pkgs.is_empty() && new_pkgs.is_empty() {
@@ -6329,6 +7054,550 @@ SPEC CHECKSUMS:
                 .contains("requests 2.31.0 -> 2.32.0"),
             "{}",
             valid_sections[0].text()
+        );
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn q16_local_blob_fail_closed_never_falls_back_to_hunks() {
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
+        let old_lock = r#"{
+  "name": "app",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0"
+    },
+    "node_modules/a": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+      "integrity": "sha512-a1"
+    },
+    "node_modules/dup": {
+      "name": "dup",
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/dup/-/dup-2.0.0.tgz",
+      "integrity": "sha512-good"
+    },
+    "node_modules/x/node_modules/dup": {
+      "name": "dup",
+      "version": "2.0.0",
+      "license": "MIT",
+      "dev": false,
+      "optional": false,
+      "resolved": "https://registry.npmjs.org/dup/-/dup-2.0.0.tgz",
+      "integrity": "sha512-good"
+    }
+  }
+}
+"#;
+        let new_lock = old_lock
+            .replace("\"version\": \"1.0.0\",\n      \"resolved\": \"https://registry.npmjs.org/a/-/a-1.0.0.tgz\",\n      \"integrity\": \"sha512-a1\"",
+                     "\"version\": \"1.0.1\",\n      \"resolved\": \"https://registry.npmjs.org/a/-/a-1.0.1.tgz\",\n      \"integrity\": \"sha512-a2\"")
+            .replacen("\"integrity\": \"sha512-good\"", "\"integrity\": \"sha512-KEEP\"", 1)
+            .replace("\"integrity\": \"sha512-good\"", "\"integrity\": \"sha512-POISONED\"")
+            .replace("\"integrity\": \"sha512-KEEP\"", "\"integrity\": \"sha512-good\"");
+        std::fs::write(dir.path().join("package-lock.json"), old_lock).unwrap();
+        git_ok(dir.path(), &["add", "package-lock.json"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.path().join("package-lock.json"), &new_lock).unwrap();
+
+        let patch = git_ok(dir.path(), &["diff"]);
+        assert!(patch.contains("sha512-POISONED"), "{patch}");
+        // Full-file `npm_packages` intentionally fails closed on conflicting duplicate
+        // checksums; `sections()` MUST NOT fall back to `describe_from_hunks`.
+        assert!(
+            sections(&patch, dir.path()).is_empty(),
+            "local blob fail-closed rejection must not fall back to hunk parser"
+        );
+    }
+
+    #[test]
+    fn q16_unattributed_hunk_tampering_fails_closed_across_all_eleven_formats() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let tamper_cases: &[(&str, &str)] = &[
+            (
+                "Cargo.lock",
+                concat!(
+                    "diff --git a/Cargo.lock b/Cargo.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/Cargo.lock\n",
+                    "+++ b/Cargo.lock\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    " [[package]]\n",
+                    " name = \"a\"\n",
+                    "-version = \"1.0.0\"\n",
+                    "+version = \"1.0.1\"\n",
+                    " source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                    "@@ -50,4 +50,4 @@\n",
+                    " source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                    "-checksum = \"good\"\n",
+                    "+checksum = \"POISONED\"\n",
+                    " dependencies = [\n",
+                ),
+            ),
+            (
+                "uv.lock",
+                concat!(
+                    "diff --git a/uv.lock b/uv.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/uv.lock\n",
+                    "+++ b/uv.lock\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    " [[package]]\n",
+                    " name = \"a\"\n",
+                    "-version = \"1.0.0\"\n",
+                    "+version = \"1.0.1\"\n",
+                    " source = { registry = \"https://pypi.org/simple\" }\n",
+                    "@@ -50,4 +50,4 @@\n",
+                    " wheels = [\n",
+                    "-    { url = \"https://pypi.org/b-1.0.0.whl\", hash = \"sha256:good\" },\n",
+                    "+    { url = \"https://evil.example/b-1.0.0.whl\", hash = \"sha256:POISONED\" },\n",
+                    " ]\n",
+                ),
+            ),
+            (
+                "poetry.lock",
+                concat!(
+                    "diff --git a/poetry.lock b/poetry.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/poetry.lock\n",
+                    "+++ b/poetry.lock\n",
+                    "@@ -10,5 +10,5 @@\n",
+                    " [[package]]\n",
+                    " name = \"a\"\n",
+                    "-version = \"1.0.0\"\n",
+                    "+version = \"1.0.1\"\n",
+                    "@@ -50,4 +50,4 @@\n",
+                    " [package.source]\n",
+                    " type = \"legacy\"\n",
+                    "-url = \"https://pypi.org/simple\"\n",
+                    "+url = \"https://evil.example/simple\"\n",
+                ),
+            ),
+            (
+                "package-lock.json",
+                concat!(
+                    "diff --git a/package-lock.json b/package-lock.json\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/package-lock.json\n",
+                    "+++ b/package-lock.json\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    "     \"node_modules/a\": {\n",
+                    "-      \"version\": \"1.0.0\",\n",
+                    "+      \"version\": \"1.0.1\",\n",
+                    "       \"resolved\": \"https://registry.npmjs.org/a/-/a-1.0.1.tgz\",\n",
+                    "       \"integrity\": \"sha512-a\"\n",
+                    "     },\n",
+                    "@@ -50,4 +50,4 @@\n",
+                    "       \"optional\": false,\n",
+                    "-      \"integrity\": \"sha512-good\"\n",
+                    "+      \"integrity\": \"sha512-POISONED\"\n",
+                    "     }\n",
+                ),
+            ),
+            (
+                "pnpm-lock.yaml",
+                concat!(
+                    "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/pnpm-lock.yaml\n",
+                    "+++ b/pnpm-lock.yaml\n",
+                    "@@ -10,4 +10,4 @@\n",
+                    "-  a@1.0.0:\n",
+                    "-    resolution: {integrity: sha512-a1}\n",
+                    "+  a@1.0.1:\n",
+                    "+    resolution: {integrity: sha512-a2}\n",
+                    "@@ -50,4 +50,4 @@\n",
+                    "     engines: {node: '>=18'}\n",
+                    "-    resolution: {integrity: sha512-good}\n",
+                    "+    resolution: {integrity: sha512-POISONED}\n",
+                    "     dev: false\n",
+                ),
+            ),
+            (
+                "yarn.lock",
+                concat!(
+                    "diff --git a/yarn.lock b/yarn.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/yarn.lock\n",
+                    "+++ b/yarn.lock\n",
+                    "@@ -10,5 +10,5 @@\n",
+                    " a@^1.0.0:\n",
+                    "-  version \"1.0.0\"\n",
+                    "+  version \"1.0.1\"\n",
+                    "   resolved \"https://registry.yarnpkg.com/a/-/a-1.0.1.tgz\"\n",
+                    "   integrity sha512-a\n",
+                    "@@ -50,4 +50,4 @@\n",
+                    "   resolved \"https://registry.yarnpkg.com/b/-/b-2.0.0.tgz\"\n",
+                    "-  integrity sha512-good\n",
+                    "+  integrity sha512-POISONED\n",
+                ),
+            ),
+            (
+                "Gemfile.lock",
+                concat!(
+                    "diff --git a/Gemfile.lock b/Gemfile.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/Gemfile.lock\n",
+                    "+++ b/Gemfile.lock\n",
+                    "@@ -1,5 +1,5 @@\n",
+                    " GIT\n",
+                    "   remote: https://github.com/org/mygem.git\n",
+                    "-  revision: aaaa1111\n",
+                    "+  revision: evil9999\n",
+                    "   specs:\n",
+                    "@@ -20,4 +20,4 @@\n",
+                    " GEM\n",
+                    "   specs:\n",
+                    "-    a (1.0.0)\n",
+                    "+    a (1.0.1)\n",
+                ),
+            ),
+            (
+                "bun.lock",
+                concat!(
+                    "diff --git a/bun.lock b/bun.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/bun.lock\n",
+                    "+++ b/bun.lock\n",
+                    "@@ -4,3 +4,3 @@\n",
+                    "-    \"a\": [\"a@1.0.0\", \"\", {}, \"sha512-a1\"],\n",
+                    "+    \"a\": [\"a@1.0.1\", \"\", {}, \"sha512-a2\"],\n",
+                    "@@ -40,6 +40,6 @@\n",
+                    "     \"b\": [\n",
+                    "       \"b@2.0.0\",\n",
+                    "       \"\",\n",
+                    "       {},\n",
+                    "-      \"sha512-good\",\n",
+                    "+      \"sha512-POISONED\",\n",
+                    "     ],\n",
+                ),
+            ),
+            (
+                "composer.lock",
+                concat!(
+                    "diff --git a/composer.lock b/composer.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/composer.lock\n",
+                    "+++ b/composer.lock\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    "         {\n",
+                    "             \"name\": \"org/a\",\n",
+                    "-            \"version\": \"1.0.0\"\n",
+                    "+            \"version\": \"1.0.1\"\n",
+                    "         },\n",
+                    "@@ -80,5 +80,5 @@\n",
+                    "             \"dist\": {\n",
+                    "                 \"type\": \"zip\",\n",
+                    "-                \"shasum\": \"goodsha\"\n",
+                    "+                \"shasum\": \"POISONED\"\n",
+                    "             },\n",
+                ),
+            ),
+            (
+                "flake.lock",
+                concat!(
+                    "diff --git a/flake.lock b/flake.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/flake.lock\n",
+                    "+++ b/flake.lock\n",
+                    "@@ -5,6 +5,6 @@\n",
+                    "     \"nixpkgs\": {\n",
+                    "       \"locked\": {\n",
+                    "         \"type\": \"github\",\n",
+                    "         \"owner\": \"NixOS\",\n",
+                    "         \"repo\": \"nixpkgs\",\n",
+                    "-        \"rev\": \"111111111111aaaa\",\n",
+                    "+        \"rev\": \"333333333333cccc\",\n",
+                    "         \"narHash\": \"sha256-a=\"\n",
+                    "       }\n",
+                    "     },\n",
+                    "@@ -40,4 +40,4 @@\n",
+                    "       \"locked\": {\n",
+                    "-        \"narHash\": \"sha256-good=\",\n",
+                    "+        \"narHash\": \"sha256-POISONED=\",\n",
+                    "         \"owner\": \"numtide\"\n",
+                ),
+            ),
+            (
+                "Package.resolved",
+                concat!(
+                    "diff --git a/Package.resolved b/Package.resolved\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/Package.resolved\n",
+                    "+++ b/Package.resolved\n",
+                    "@@ -5,8 +5,8 @@\n",
+                    "     {\n",
+                    "       \"identity\": \"swift-nio\",\n",
+                    "       \"location\": \"https://github.com/apple/swift-nio.git\",\n",
+                    "       \"state\": {\n",
+                    "         \"revision\": \"aaa111\",\n",
+                    "-        \"version\": \"2.69.0\"\n",
+                    "+        \"version\": \"2.70.0\"\n",
+                    "       }\n",
+                    "     },\n",
+                    "@@ -40,4 +40,4 @@\n",
+                    "       \"state\": {\n",
+                    "-        \"revision\": \"goodrev\",\n",
+                    "+        \"revision\": \"POISONED\",\n",
+                    "         \"version\": \"1.5.4\"\n",
+                ),
+            ),
+        ];
+
+        for (label, patch) in tamper_cases {
+            assert!(
+                sections(patch, dir.path()).is_empty(),
+                "{label}: unattributed hunk-2 tampering must fail closed"
+            );
+        }
+
+        // Benign hunk-only controls across all 11 formats (headers present in hunk) MUST still compact cleanly.
+        let benign_cases: &[(&str, &str, &str)] = &[
+            (
+                "Cargo.lock",
+                concat!(
+                    "diff --git a/Cargo.lock b/Cargo.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/Cargo.lock\n",
+                    "+++ b/Cargo.lock\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    " [[package]]\n",
+                    " name = \"a\"\n",
+                    "-version = \"1.0.0\"\n",
+                    "+version = \"1.0.1\"\n",
+                    " source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "uv.lock",
+                concat!(
+                    "diff --git a/uv.lock b/uv.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/uv.lock\n",
+                    "+++ b/uv.lock\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    " [[package]]\n",
+                    " name = \"a\"\n",
+                    "-version = \"1.0.0\"\n",
+                    "+version = \"1.0.1\"\n",
+                    " source = { registry = \"https://pypi.org/simple\" }\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "poetry.lock",
+                concat!(
+                    "diff --git a/poetry.lock b/poetry.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/poetry.lock\n",
+                    "+++ b/poetry.lock\n",
+                    "@@ -10,5 +10,5 @@\n",
+                    " [[package]]\n",
+                    " name = \"a\"\n",
+                    "-version = \"1.0.0\"\n",
+                    "+version = \"1.0.1\"\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "package-lock.json",
+                concat!(
+                    "diff --git a/package-lock.json b/package-lock.json\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/package-lock.json\n",
+                    "+++ b/package-lock.json\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    "     \"node_modules/a\": {\n",
+                    "-      \"version\": \"1.0.0\",\n",
+                    "+      \"version\": \"1.0.1\",\n",
+                    "       \"resolved\": \"https://registry.npmjs.org/a/-/a-1.0.1.tgz\",\n",
+                    "       \"integrity\": \"sha512-a\"\n",
+                    "     },\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "pnpm-lock.yaml",
+                concat!(
+                    "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/pnpm-lock.yaml\n",
+                    "+++ b/pnpm-lock.yaml\n",
+                    "@@ -10,4 +10,4 @@\n",
+                    "-  a@1.0.0:\n",
+                    "-    resolution: {integrity: sha512-a1}\n",
+                    "+  a@1.0.1:\n",
+                    "+    resolution: {integrity: sha512-a2}\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "yarn.lock",
+                concat!(
+                    "diff --git a/yarn.lock b/yarn.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/yarn.lock\n",
+                    "+++ b/yarn.lock\n",
+                    "@@ -10,5 +10,5 @@\n",
+                    " a@^1.0.0:\n",
+                    "-  version \"1.0.0\"\n",
+                    "+  version \"1.0.1\"\n",
+                    "   resolved \"https://registry.yarnpkg.com/a/-/a-1.0.1.tgz\"\n",
+                    "   integrity sha512-a\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "Gemfile.lock",
+                concat!(
+                    "diff --git a/Gemfile.lock b/Gemfile.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/Gemfile.lock\n",
+                    "+++ b/Gemfile.lock\n",
+                    "@@ -20,4 +20,4 @@\n",
+                    " GEM\n",
+                    "   specs:\n",
+                    "-    a (1.0.0)\n",
+                    "+    a (1.0.1)\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "bun.lock",
+                concat!(
+                    "diff --git a/bun.lock b/bun.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/bun.lock\n",
+                    "+++ b/bun.lock\n",
+                    "@@ -4,3 +4,3 @@\n",
+                    "-    \"a\": [\"a@1.0.0\", \"\", {}, \"sha512-a1\"],\n",
+                    "+    \"a\": [\"a@1.0.1\", \"\", {}, \"sha512-a2\"],\n",
+                ),
+                "updated: a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "composer.lock",
+                concat!(
+                    "diff --git a/composer.lock b/composer.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/composer.lock\n",
+                    "+++ b/composer.lock\n",
+                    "@@ -10,6 +10,6 @@\n",
+                    "         {\n",
+                    "             \"name\": \"org/a\",\n",
+                    "-            \"version\": \"1.0.0\"\n",
+                    "+            \"version\": \"1.0.1\"\n",
+                    "         },\n",
+                ),
+                "updated: org/a 1.0.0 -> 1.0.1",
+            ),
+            (
+                "flake.lock",
+                concat!(
+                    "diff --git a/flake.lock b/flake.lock\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/flake.lock\n",
+                    "+++ b/flake.lock\n",
+                    "@@ -5,9 +5,9 @@\n",
+                    "     \"nixpkgs\": {\n",
+                    "       \"locked\": {\n",
+                    "         \"type\": \"github\",\n",
+                    "         \"owner\": \"NixOS\",\n",
+                    "         \"repo\": \"nixpkgs\",\n",
+                    "-        \"rev\": \"111111111111aaaa\",\n",
+                    "+        \"rev\": \"333333333333cccc\",\n",
+                    "         \"narHash\": \"sha256-a=\"\n",
+                    "       }\n",
+                    "     },\n",
+                ),
+                "updated: nixpkgs 111111111111 -> 333333333333",
+            ),
+            (
+                "Package.resolved",
+                concat!(
+                    "diff --git a/Package.resolved b/Package.resolved\n",
+                    "index deadbeef..cafebabe 100644\n",
+                    "--- a/Package.resolved\n",
+                    "+++ b/Package.resolved\n",
+                    "@@ -5,9 +5,9 @@\n",
+                    "     {\n",
+                    "       \"identity\": \"swift-nio\",\n",
+                    "       \"location\": \"https://github.com/apple/swift-nio.git\",\n",
+                    "       \"state\": {\n",
+                    "         \"revision\": \"aaa111\",\n",
+                    "-        \"version\": \"2.69.0\"\n",
+                    "+        \"version\": \"2.70.0\"\n",
+                    "       }\n",
+                    "     },\n",
+                ),
+                "updated: swift-nio 2.69.0 -> 2.70.0",
+            ),
+        ];
+
+        for (label, patch, expected) in benign_cases {
+            let found = sections(patch, dir.path());
+            assert_eq!(found.len(), 1, "{label}: benign hunk should compact");
+            assert!(
+                found[0].text().contains(expected),
+                "{label}: expected `{expected}` in:\n{}",
+                found[0].text()
+            );
+        }
+    }
+
+    #[test]
+    fn q16_flake_rev_secret_is_redacted_before_short_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
+        let tok = concat!("ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let old_flake = r#"{"nodes":{"nixpkgs":{"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"111111111111aaaa","narHash":"sha256-old="}},"root":{"inputs":{"nixpkgs":"nixpkgs"}}},"root":"root","version":7}
+"#;
+        let new_flake = format!(
+            "{{\"nodes\":{{\"nixpkgs\":{{\"locked\":{{\"type\":\"github\",\"owner\":\"NixOS\",\"repo\":\"nixpkgs\",\"rev\":\"{tok}\",\"narHash\":\"sha256-new=\"}}}},\"root\":{{\"inputs\":{{\"nixpkgs\":\"nixpkgs\"}}}}}},\"root\":\"root\",\"version\":7}}\n"
+        );
+        std::fs::write(dir.path().join("flake.lock"), old_flake).unwrap();
+        git_ok(dir.path(), &["add", "flake.lock"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.path().join("flake.lock"), &new_flake).unwrap();
+
+        let patch = git_ok(dir.path(), &["diff"]);
+        let archive_dir = dir.path().join(".justless/runs/r1");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let redactor = crate::redact::for_archive(&archive_dir).unwrap();
+        let found = sections_with_redactor(&patch, dir.path(), Some(redactor));
+        assert_eq!(found.len(), 1);
+        let rendered = found[0].text();
+        assert!(
+            rendered.contains("[redacted:github-token]")
+                || rendered.contains("[redacted:github-token:"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&tok[..4]) && !rendered.contains(&tok[4..12]),
+            "raw secret prefix leaked before short_slice:\n{rendered}"
         );
     }
 }
