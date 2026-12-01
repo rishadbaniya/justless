@@ -3914,7 +3914,7 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
                 }),
                 None => plan.other.push(range.clone()),
             },
-            Some(Some(directory)) if descends(&directory) && enter(&directory) => {
+            Some(Some(directory)) if enter(&directory) => {
                 entered += 1;
                 skippable |= conditional;
             }
@@ -4518,7 +4518,9 @@ pub fn would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -> bo
         script: false,
         pipes: false,
     };
-    let mut plan = plan(command, rules, |_| true);
+    // Without the filesystem only a `cd` below the current directory is known to
+    // stay inside the workspace, so a prediction never reports a missing hook.
+    let mut plan = plan(command, rules, descends);
     plan.exclude(command, rules, exclusions);
     !plan.wrap.is_empty()
 }
@@ -4558,7 +4560,9 @@ pub(crate) fn codex_would_route(command: &str, exclusions: &crate::rewrite::Excl
         script: true,
         pipes: true,
     };
-    let mut plan = plan(command, rules, |_| true);
+    // Without the filesystem only a `cd` below the current directory is known to
+    // stay inside the workspace, so a prediction never reports a missing hook.
+    let mut plan = plan(command, rules, descends);
     plan.exclude(command, rules, exclusions);
     !plan.wrap.is_empty()
 }
@@ -4581,7 +4585,9 @@ pub(crate) fn agy_would_route(command: &str, exclusions: &crate::rewrite::Exclus
         script: true,
         pipes: true,
     };
-    let mut plan = plan(command, rules, |_| true);
+    // Without the filesystem only a `cd` below the current directory is known to
+    // stay inside the workspace, so a prediction never reports a missing hook.
+    let mut plan = plan(command, rules, descends);
     plan.exclude(command, rules, exclusions);
     !plan.wrap.is_empty()
 }

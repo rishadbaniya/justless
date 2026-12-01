@@ -5521,6 +5521,9 @@ fn wide_ranges_name_class_members_and_hints_skip_binaries() {
     // Only files that could define symbols are named when a symbol is missing.
     let missing = stderr(&cli(root, &["query", "absent"]));
     assert_eq!(missing, "justless: symbol not found: absent\n");
+    // A near miss names indexed symbols that share its words.
+    let near = stderr(&cli(root, &["query", "engine_start"]));
+    assert!(near.contains("\nDid you mean: Engine"), "{near}");
     assert!(success(root, &["find", "absent"]).contains("Not indexed: notes.txt"));
 }
 
@@ -5604,6 +5607,21 @@ fn directory_changes_that_can_leave_the_workspace_pass_through() {
             assert_eq!(rewrite(agent, command), wrapped, "{agent} {command}");
         }
     }
+    // Agents often name the project by its absolute path; inside the workspace
+    // that routes too, while an absolute path outside it stays as written.
+    for command in [
+        format!("cd {} && git status", root.display()),
+        format!("cd {}/sub && git status", root.display()),
+    ] {
+        let wrapped = Some(command.replace("git status", "justless run --hook -- git status"));
+        for agent in ["hook-claude", "hook-codex"] {
+            assert_eq!(rewrite(agent, &command), wrapped, "{agent} {command}");
+        }
+    }
+    let outside = format!("cd {}/.. && git status", root.display());
+    for agent in ["hook-claude", "hook-codex"] {
+        assert_eq!(rewrite(agent, &outside), None, "{agent} {outside}");
+    }
 }
 
 #[test]
@@ -5614,7 +5632,8 @@ fn declined_command_lists_count_as_pass_through_and_discover_agrees() {
     let root = root.canonicalize().unwrap();
     let call = |command: &str| serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":root,"tool_input":{"command":command}});
     let claude = |command: &str| agent_hook(&root, "hook-claude", "before-command", call(command));
-    let absolute = format!("cd {} && cargo test", root.display());
+    // An absolute `cd` outside the workspace is declined (one inside it routes).
+    let absolute = "cd /tmp && cargo test".to_owned();
     for command in [absolute.as_str(), "ls && cd /tmp && git status"] {
         assert_eq!(claude(command), serde_json::json!({}), "{command}");
     }

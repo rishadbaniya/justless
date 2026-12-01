@@ -980,9 +980,11 @@ impl Index {
         match matches.as_slice() {
             [symbol] => Ok(*symbol),
             [] => Err(anyhow!(
-                "symbol not found: {name}{}",
+                "symbol not found: {name}{}{}",
                 self.skipped_note(true)
-                    .map_or_else(String::new, |note| format!("\n{note}"))
+                    .map_or_else(String::new, |note| format!("\n{note}")),
+                self.near_names(name)
+                    .map_or_else(String::new, |near| format!("\nDid you mean: {near}"))
             )),
             many => {
                 let mut names = BTreeMap::<&str, usize>::new();
@@ -1054,6 +1056,40 @@ impl Index {
             "Not indexed: {file} ({reason}){more}. Run {} index to list them.",
             self.justless
         ))
+    }
+
+    /// Up to five indexed names that share the most words with a name that was not
+    /// found, such as `pipe_parts` for `pipe_stage`, so a guess can be corrected
+    /// without falling back to grep.
+    fn near_names(&self, name: &str) -> Option<String> {
+        let short = name
+            .rsplit("::")
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase();
+        let words: Vec<&str> = short.split('_').filter(|word| word.len() >= 3).collect();
+        if words.is_empty() {
+            return None;
+        }
+        // Code before tests, then most shared words, then the shorter name.
+        let mut scored: Vec<(usize, bool, &str)> = self
+            .by_name
+            .iter()
+            .filter_map(|(candidate, ids)| {
+                let lower = candidate.to_ascii_lowercase();
+                let score = words.iter().filter(|word| lower.contains(*word)).count();
+                let test = ids.iter().all(|&id| self.definitions[id].test);
+                (score > 0).then_some((score, test, candidate.as_str()))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then(b.0.cmp(&a.0))
+                .then(a.2.len().cmp(&b.2.len()))
+                .then(a.2.cmp(b.2))
+        });
+        let near: Vec<&str> = scored.iter().take(5).map(|(_, _, name)| *name).collect();
+        (!near.is_empty()).then(|| near.join(", "))
     }
 
     fn select_all(&self, name: &str) -> Vec<usize> {
