@@ -247,6 +247,18 @@ fn resolve(workspace: &Workspace, given: &str, root_given: bool) -> Result<Targe
         }
         let joined = lexical(&raw_joined);
         outside |= !joined.starts_with(&workspace.root);
+        // Block `.justless` BEFORE `symlink_metadata` so existent vs nonexistent
+        // archive paths return the exact same error (no existence oracle).
+        if joined
+            .strip_prefix(&workspace.root)
+            .ok()
+            .is_some_and(|rel| {
+                rel.components()
+                    .any(|part| matches!(part, Component::Normal(seg) if seg == ".justless"))
+            })
+        {
+            bail!("--path {given} is outside the workspace");
+        }
         let Ok(metadata) = fs::symlink_metadata(&joined) else {
             continue;
         };
@@ -2353,6 +2365,23 @@ fn a() {
             .to_string();
         assert!(!err.contains(".justless"), "must not leak target: {err}");
         assert!(resolve(&ws, "./link_dir/../.justless/runs/r1/stdout", true).is_err());
+        // Existent vs nonexistent `.justless` paths must return the same error (no oracle).
+        let err_exists = resolve(&ws, ".justless/runs/r1/stdout", true)
+            .err()
+            .expect("existing .justless path must fail")
+            .to_string();
+        let err_missing = resolve(&ws, ".justless/runs/nonexistent/stdout", true)
+            .err()
+            .expect("missing .justless path must fail")
+            .to_string();
+        assert!(
+            err_exists.ends_with("is outside the workspace"),
+            "{err_exists}"
+        );
+        assert!(
+            err_missing.ends_with("is outside the workspace"),
+            "{err_missing}"
+        );
         assert_eq!(resolve(&ws, "lib.rs", true).unwrap().relative, "lib.rs");
     }
 }

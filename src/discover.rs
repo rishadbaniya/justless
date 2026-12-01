@@ -1074,15 +1074,26 @@ pub(crate) fn sanitize_discover_label(label: String) -> String {
 /// unittest`, `python -m unittest`, `kubectl get events|svc|pods|…`) without
 /// ever exposing arguments, paths, namespaces or patterns.
 fn discover_label(command: &str) -> String {
-    // Check the raw program token BEFORE `Path::file_name()` splits `/` inside
-    // base64/AWS secrets like `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`.
-    if let Some(first_word) = command.split_whitespace().find(|w| !is_shell_assignment(w))
-        && looks_like_secret_label_word(first_word)
+    let words = crate::agents::command_label(command);
+    if words.split(' ').any(looks_like_secret_label_word) {
+        return "other".into();
+    }
+    let base = crate::history::label(&words.split(' ').collect::<Vec<_>>());
+    // Catch base64/AWS secrets containing `/` (e.g. `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`)
+    // even behind `cd`, `env`, or quoted assignments, before `Path::file_name()` trims them
+    // below the entropy length threshold.
+    let base_prog = base.split(' ').next().unwrap_or("");
+    if !base_prog.is_empty()
+        && command
+            .split(|c: char| c.is_whitespace() || ";|&()'\"".contains(c))
+            .any(|tok| {
+                tok.contains('/')
+                    && Path::new(tok).file_name().and_then(|n| n.to_str()) == Some(base_prog)
+                    && looks_like_secret_label_word(tok)
+            })
     {
         return "other".into();
     }
-    let words = crate::agents::command_label(command);
-    let base = crate::history::label(&words.split(' ').collect::<Vec<_>>());
     if !matches!(base.as_str(), "python" | "python3" | "kubectl get") {
         return sanitize_discover_label(base);
     }
@@ -4572,6 +4583,14 @@ mod label_secret_tests {
         }
         let aws_secret = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCYEXAMPLEKEY --foo"].concat();
         assert_eq!(super::discover_label(&aws_secret), "other");
+        let aws_tok = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCYEXAMPLEKEY"].concat();
+        for wrapped in [
+            format!("cd sub && {aws_tok}"),
+            format!("env {aws_tok}"),
+            format!(r#"FOO="a b" {aws_tok}"#),
+        ] {
+            assert_eq!(super::discover_label(&wrapped), "other", "{wrapped}");
+        }
         // Benign CLI names — including tools sharing short prefixes — must stay intact.
         for safe in [
             "cargo test",

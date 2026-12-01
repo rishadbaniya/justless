@@ -8,15 +8,74 @@ use regex::Regex;
 
 use crate::capture::Stream;
 
-/// Strip ANSI CSI escape sequences with a SIMD `str::contains('\x1b')` fast
-/// path returning `Cow::Borrowed` when no escape byte is present.
+/// Strip ANSI CSI and OSC escape sequences (including truncated trailing CSI/OSC
+/// sequences at EOL or before `\r`/`\n` so clipped lines never drop parsed nodes
+/// or corrupt appended `[stream:A-B]` tags), with a SIMD `str::contains('\x1b')`
+/// fast path returning `Cow::Borrowed` when no escape byte is present.
 #[inline]
 pub(crate) fn strip_ansi_cow(text: &str) -> Cow<'_, str> {
-    if text.contains('\x1b') {
-        crate::capture::ANSI.replace_all(text, "")
-    } else {
-        Cow::Borrowed(text)
+    if !text.contains('\x1b') {
+        return Cow::Borrowed(text);
     }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut keep = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\x1b' {
+            match bytes.get(i + 1) {
+                Some(&b'[') => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                        out.push_str(&text[keep..i]);
+                        i = j + 1;
+                        keep = i;
+                        continue;
+                    }
+                    if j == bytes.len() || matches!(bytes[j], b'\r' | b'\n') {
+                        out.push_str(&text[keep..i]);
+                        i = j;
+                        keep = i;
+                        continue;
+                    }
+                }
+                Some(&b']') => {
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\x07' {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == b'\x1b' && bytes.get(j + 1) == Some(&b'\\') {
+                            j += 2;
+                            break;
+                        }
+                        if matches!(bytes[j], b'\r' | b'\n') {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    out.push_str(&text[keep..i]);
+                    i = j;
+                    keep = i;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if keep == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[keep..]);
+    Cow::Owned(out)
 }
 
 /// Number of ASCII decimal digits required to format `n`.
@@ -720,6 +779,18 @@ mod tests {
         let stripped = strip_ansi_cow(colored);
         assert!(matches!(stripped, Cow::Owned(_)));
         assert_eq!(stripped, "├── 日本語 · ✓ 🚀");
+
+        // Truncated trailing CSI/OSC escapes at EOL or before `\n` must also be
+        // stripped so `deptree` keeps nodes and `[stdout:N]` tags stay intact.
+        assert_eq!(
+            strip_ansi_cow("├── serde v1.0.215\x1b[31"),
+            "├── serde v1.0.215"
+        );
+        assert_eq!(strip_ansi_cow("WARN retrying\x1b[33"), "WARN retrying");
+        assert_eq!(
+            strip_ansi_cow("a\x1b[31\nb\x1b]8;;https://ex\x07ok\x1b]8;;"),
+            "a\nbok"
+        );
     }
 
     #[test]
