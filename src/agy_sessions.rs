@@ -14,11 +14,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::discover::{Group, Route, for_each_jsonl_line};
+use crate::discover::{Groups, Route, for_each_jsonl_line};
 
 /// One shell command Antigravity CLI ran.
 pub(crate) struct Shell {
@@ -58,9 +58,8 @@ pub(crate) fn home() -> Option<PathBuf> {
         })
 }
 
-/// Conversation IDs recorded under `root` in `<home>/history.jsonl`.
-fn workspace_sessions(home: &Path, root: &Path) -> BTreeSet<String> {
-    let mut sessions = BTreeSet::new();
+/// Each conversation ID and its workspace in `<home>/history.jsonl`.
+fn history(home: &Path, mut each: impl FnMut(&str, &str)) {
     for_each_jsonl_line(&home.join("history.jsonl"), None, |_, line| {
         if !line.contains("\"conversationId\"") || !line.contains("\"workspace\"") {
             return true;
@@ -68,13 +67,21 @@ fn workspace_sessions(home: &Path, root: &Path) -> BTreeSet<String> {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             return true;
         };
-        let (Some(id), Some(workspace)) = (
+        if let (Some(id), Some(workspace)) = (
             entry["conversationId"].as_str(),
             entry["workspace"].as_str(),
-        ) else {
-            return true;
-        };
-        let raw = Path::new(workspace.strip_prefix("file://").unwrap_or(workspace));
+        ) {
+            each(id, workspace.strip_prefix("file://").unwrap_or(workspace));
+        }
+        true
+    });
+}
+
+/// Conversation IDs recorded under `root` in `<home>/history.jsonl`.
+fn workspace_sessions(home: &Path, root: &Path) -> BTreeSet<String> {
+    let mut sessions = BTreeSet::new();
+    history(home, |id, workspace| {
+        let raw = Path::new(workspace);
         let resolved = raw.canonicalize().ok();
         if raw.starts_with(root)
             || resolved
@@ -83,9 +90,64 @@ fn workspace_sessions(home: &Path, root: &Path) -> BTreeSet<String> {
         {
             sessions.insert(id.to_owned());
         }
-        true
     });
     sessions
+}
+
+/// The workspace of each Antigravity CLI conversation whose transcript was written
+/// at or after `since_ms`, for `discover --all`.
+pub(crate) fn workspaces(since_ms: u64) -> Vec<String> {
+    let mut found = Vec::new();
+    let Some(home) = home() else {
+        return found;
+    };
+    let brain = home.join("brain");
+    if !is_regular_dir(&brain) {
+        return found;
+    }
+    let since = UNIX_EPOCH + Duration::from_millis(since_ms);
+    history(&home, |id, workspace| {
+        if transcript(&brain, id, since).is_some() {
+            found.push(workspace.to_owned());
+        }
+    });
+    found
+}
+
+/// Conversation `id`'s transcript under `brain` if it was written at or after
+/// `since`, and whether it is the compact one: never through a symlinked folder
+/// or file.
+fn transcript(brain: &Path, id: &str, since: SystemTime) -> Option<(PathBuf, bool)> {
+    // A conversation ID names one directory under `brain/`: no separators,
+    // no `..`, and no symlinked directories or transcripts leading elsewhere.
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains(['/', '\\'])
+        || !is_regular_dir(&brain.join(id))
+    {
+        return None;
+    }
+    let system = brain.join(id).join(".system_generated");
+    let logs = system.join("logs");
+    if !is_regular_dir(&system) || !is_regular_dir(&logs) {
+        return None;
+    }
+    let full = logs.join("transcript_full.jsonl");
+    let (path, compact) = if is_regular_file(&full) {
+        (full, false)
+    } else {
+        let short = logs.join("transcript.jsonl");
+        if !is_regular_file(&short) {
+            return None;
+        }
+        (short, true)
+    };
+    let stale = fs::symlink_metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .is_some_and(|modified| modified < since);
+    (!stale).then_some((path, compact))
 }
 
 /// A directory that is not a symlink.
@@ -123,39 +185,9 @@ fn scan_home(
     let since = UNIX_EPOCH + Duration::from_millis(since_ms);
     let ids = workspace_sessions(&home, root);
     for id in ids {
-        // A conversation ID names one directory under `brain/`: no separators,
-        // no `..`, and no symlinked directories or transcripts leading elsewhere.
-        if id.is_empty()
-            || id == "."
-            || id == ".."
-            || id.contains(['/', '\\'])
-            || !is_regular_dir(&brain.join(&id))
-        {
+        let Some((path, compact)) = transcript(&brain, &id, since) else {
             continue;
-        }
-        let system = brain.join(&id).join(".system_generated");
-        let logs = system.join("logs");
-        if !is_regular_dir(&system) || !is_regular_dir(&logs) {
-            continue;
-        }
-        let full = logs.join("transcript_full.jsonl");
-        let (path, compact) = if is_regular_file(&full) {
-            (full, false)
-        } else {
-            let short = logs.join("transcript.jsonl");
-            if is_regular_file(&short) {
-                (short, true)
-            } else {
-                continue;
-            }
         };
-        if fs::symlink_metadata(&path)
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .is_some_and(|modified| modified < since)
-        {
-            continue;
-        }
         scan.files += 1;
         read(&path, &id, compact, since_ms, &mut scan, &mut each);
     }
@@ -480,7 +512,9 @@ fn parse_result(raw: &str) -> (bool, Option<i32>, &str) {
 #[derive(Default)]
 pub(crate) struct Coverage {
     pub scan: Scan,
-    pub groups: BTreeMap<Route, Group>,
+    pub groups: Groups,
+    /// Each conversation's own commands.
+    pub by_session: BTreeMap<String, Groups>,
 }
 
 impl Coverage {
@@ -516,17 +550,14 @@ fn tally(
     exclusions: &crate::rewrite::Exclusions,
     scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
 ) -> Coverage {
-    let mut groups: BTreeMap<Route, Group> = BTreeMap::new();
+    let mut groups = Groups::new();
+    let mut by_session = BTreeMap::new();
     let scan = scan(&mut |shell: Shell| {
-        let _ = &shell.session;
         // `JUSTLESS_DISABLE=1` commands are the user's choice, as for every agent.
         if crate::discover::command_disables_justless(&shell.command) {
             return;
         }
-        let words = crate::agents::command_label(&shell.command);
-        let label = crate::discover::sanitize_discover_label(crate::history::label(
-            &words.split(' ').collect::<Vec<_>>(),
-        ));
+        let label = crate::discover::discover_label(&shell.command);
         let content = Value::String(shell.output);
         let routed = crate::discover::routed(&shell.command, &label, &content)
             || shell.hook_rewrote && crate::agents::agy_would_route(&shell.command, exclusions);
@@ -541,14 +572,14 @@ fn tally(
                 crate::agents::agy_would_route,
             )
         };
-        let group = groups.entry(route).or_default();
-        group.commands += 1;
-        group.output_bytes += shell.bytes;
-        let entry = group.labels.entry(label).or_default();
-        entry.0 += 1;
-        entry.1 += shell.bytes;
+        let counted = (route, label.as_str(), shell.bytes);
+        crate::discover::count(&mut groups, &mut by_session, &shell.session, counted);
     });
-    Coverage { scan, groups }
+    Coverage {
+        scan,
+        groups,
+        by_session,
+    }
 }
 
 /// Aggregate Antigravity CLI coverage across several workspaces, counting each
@@ -743,6 +774,34 @@ mod tests {
         });
         assert_eq!(coverage.commands(), 1);
         assert_eq!(coverage.bytes(), 3);
+    }
+
+    #[test]
+    fn coverage_labels_hide_secrets_and_keep_each_conversation_apart() {
+        let token = concat!("ghp", "_", "16C7e42F292c6912E7710c838347Ae178B4a");
+        let key = concat!("./wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
+        let none = crate::rewrite::Exclusions::default();
+        let coverage = super::tally(&none, |each| {
+            each(shell(&format!("{token} status")));
+            each(shell(&format!("{key} --version")));
+            let mut other = shell("cargo check");
+            other.session = "t".into();
+            each(other);
+            super::Scan::default()
+        });
+        let labels = serde_json::Value::from(crate::discover::groups_json(&coverage.groups));
+        let labels = labels.to_string();
+        for leak in [token, "K7MDENG", "EXAMPLEKEY", "--version"] {
+            assert!(!labels.contains(leak), "{leak}: {labels}");
+        }
+        assert_eq!(coverage.by_session.len(), 2);
+        let commands = |session: &str| -> u64 {
+            coverage.by_session[session]
+                .values()
+                .map(|group| group.commands)
+                .sum()
+        };
+        assert_eq!((commands("s"), commands("t")), (2, 1));
     }
 
     #[cfg(unix)]

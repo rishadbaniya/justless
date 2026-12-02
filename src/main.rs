@@ -291,6 +291,17 @@ fn cli() -> Command<'static> {
                     Arg::new("plan")
                         .long("plan")
                         .help("Rank unrouted command families by output and mark what compacts now"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .help("Rank every project agents worked in on this machine by unrouted output; not with --root"),
+                )
+                .arg(
+                    Arg::new("include-temp")
+                        .long("include-temp")
+                        .requires("all")
+                        .help("With --all, also count projects in temporary folders"),
                 ),
         )
         .subcommand(learn::command())
@@ -629,6 +640,24 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         return Ok(0);
     }
     check_root(matches)?;
+    // `discover --all` reads every project on the machine, so a root would be ignored.
+    if let Some(("discover", sub)) = matches.subcommand()
+        && sub.is_present("all")
+    {
+        ensure!(
+            root.is_none()
+                && !sub.is_present("root")
+                && leading_roots(std::env::args_os()).is_empty(),
+            "discover --all scans every project on this machine; drop --root, or drop --all to scan one project"
+        );
+        discover::discover_all(
+            read_num(sub, "days", 1)? as u64,
+            sub.is_present("json"),
+            sub.is_present("plan"),
+            sub.is_present("include-temp"),
+        )?;
+        return Ok(0);
+    }
     // Claude Code starts MCP servers with CLAUDE_PROJECT_DIR set to its launch
     // directory. Without an explicit root the server searches upward from there, as
     // hooks and commands do from theirs. `--install` writes to the current project.

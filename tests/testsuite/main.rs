@@ -10,6 +10,7 @@ mod compare;
 mod delta;
 mod diff_compact;
 mod discover;
+mod discover_all;
 mod git_views;
 mod global;
 mod grep_lists;

@@ -409,7 +409,9 @@ pub enum Skip {
     ProjectHooks,
 }
 
-fn outside(root: &Path) -> bool {
+/// Whether `root` is the filesystem root, the home folder or inside a client's
+/// configuration folder, whose settings are the user's own.
+pub fn outside(root: &Path) -> bool {
     let canonical = |path: Option<PathBuf>| path.and_then(|path| path.canonicalize().ok());
     root.parent().is_none()
         || canonical(home()).as_deref() == Some(root)
@@ -422,6 +424,13 @@ fn outside(root: &Path) -> bool {
 /// Whether the global hooks for `agent` leave the project of a call made in
 /// `cwd` alone, and why, for `mode` or any mode; `None` when they serve it.
 pub fn skip(agent: Agent, mode: Option<&str>, cwd: &Path, workspace: &Workspace) -> Option<Skip> {
+    leaves(cwd, workspace)
+        .or_else(|| project_hooks(agent, mode, cwd, &workspace.root).then_some(Skip::ProjectHooks))
+}
+
+/// Why the global hooks leave the project of a call made in `cwd` alone whatever
+/// its own hooks are, or `None` when they would serve it.
+pub fn leaves(cwd: &Path, workspace: &Workspace) -> Option<Skip> {
     if crate::workspace::marked_root(cwd).is_none() {
         return Some(Skip::Unmarked);
     }
@@ -431,9 +440,19 @@ pub fn skip(agent: Agent, mode: Option<&str>, cwd: &Path, workspace: &Workspace)
     match workspace.settings() {
         Err(_) => Some(Skip::Unreadable),
         Ok(settings) if !settings.global_hooks => Some(Skip::OptedOut),
-        Ok(_) if project_hooks(agent, mode, cwd, &workspace.root) => Some(Skip::ProjectHooks),
         Ok(_) => None,
     }
+}
+
+/// Whether the hook files in the project folder `root` itself run Justless's
+/// hook for `agent`, whatever `CLAUDE_PROJECT_DIR` names. Reads only.
+pub fn hooked_at(agent: Agent, root: &Path) -> bool {
+    if CLIENTS.contains(&agent) {
+        return hooks_in(agent, None, &[root.to_path_buf()]);
+    }
+    fs::read_to_string(root.join(agent.hook_file())).is_ok_and(|text| {
+        text.contains("justless hook-") || text.starts_with("// Managed by Justless.")
+    })
 }
 
 /// Whether a project's own settings run Justless's hook for `agent`, for `mode`
@@ -442,19 +461,25 @@ pub fn skip(agent: Agent, mode: Option<&str>, cwd: &Path, workspace: &Workspace)
 /// Antigravity CLI hook files in `cwd` and its parents up to `root`. The
 /// user-level file never counts.
 pub fn project_hooks(agent: Agent, mode: Option<&str>, cwd: &Path, root: &Path) -> bool {
-    let user = hook_file(agent).and_then(|file| file.canonicalize().ok());
     let mut directories: Vec<PathBuf> = cwd
         .ancestors()
         .take_while(|directory| directory.starts_with(root))
         .map(Path::to_path_buf)
         .collect();
+    if agent == Agent::Claude
+        && let Some(project) = variable("CLAUDE_PROJECT_DIR")
+    {
+        directories = vec![project];
+    }
+    hooks_in(agent, mode, &directories)
+}
+
+/// Whether a hook file of `agent` in one of `directories` runs its Justless
+/// hook, for `mode` or any mode. The user-level file never counts.
+fn hooks_in(agent: Agent, mode: Option<&str>, directories: &[PathBuf]) -> bool {
+    let user = hook_file(agent).and_then(|file| file.canonicalize().ok());
     let files: &[&str] = match agent {
-        Agent::Claude => {
-            if let Some(project) = variable("CLAUDE_PROJECT_DIR") {
-                directories = vec![project];
-            }
-            &[".claude/settings.json", ".claude/settings.local.json"]
-        }
+        Agent::Claude => &[".claude/settings.json", ".claude/settings.local.json"],
         Agent::Codex => &[".codex/hooks.json"],
         _ => &[
             ".agents/hooks.json",

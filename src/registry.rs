@@ -195,8 +195,8 @@ fn repository(root: &Path) -> Option<PathBuf> {
     git_common_dir(root)
 }
 
-/// The folders whose projects `stats --all` leaves out unless asked.
-fn temporary_folders() -> Vec<PathBuf> {
+/// The folders whose projects `stats --all` and `discover --all` leave out unless asked.
+pub(crate) fn temporary_folders() -> Vec<PathBuf> {
     let folders = match std::env::var_os(TEMP_OVERRIDE) {
         Some(list) => std::env::split_paths(&list).collect(),
         None => vec![

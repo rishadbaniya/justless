@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::agents::Agent;
 use crate::history::{estimated_tokens, human_bytes, now_ms, utc_date};
 use crate::rewrite::Exclusions;
 use crate::workspace::Workspace;
@@ -488,11 +489,54 @@ static OUTLINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\Arevision [0-9a-f]+ · [0-9]+ lines(?: · window L[0-9]+-[0-9]+)?\n").unwrap()
 });
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, PartialEq, Debug)]
 pub(crate) struct Group {
     pub commands: u64,
     pub output_bytes: u64,
     pub labels: BTreeMap<String, (u64, u64)>,
+}
+
+/// Commands by how they were routed.
+pub(crate) type Groups = BTreeMap<Route, Group>;
+
+impl Group {
+    fn add(groups: &mut Groups, route: Route, label: &str, commands: u64, bytes: u64) {
+        let group = groups.entry(route).or_default();
+        group.commands += commands;
+        group.output_bytes += bytes;
+        match group.labels.get_mut(label) {
+            Some(entry) => *entry = (entry.0 + commands, entry.1 + bytes),
+            None => {
+                group.labels.insert(label.to_owned(), (commands, bytes));
+            }
+        }
+    }
+}
+
+/// Count one command toward `groups` and toward its session's own groups in
+/// `sessions`, so `discover --all` can credit each session to one project.
+pub(crate) fn count(
+    groups: &mut Groups,
+    sessions: &mut BTreeMap<String, Groups>,
+    session: &str,
+    (route, label, bytes): (Route, &str, u64),
+) {
+    Group::add(groups, route, label, 1, bytes);
+    if !sessions.contains_key(session) {
+        sessions.insert(session.to_owned(), Groups::new());
+    }
+    if let Some(own) = sessions.get_mut(session) {
+        Group::add(own, route, label, 1, bytes);
+    }
+}
+
+/// Add every command in `from` to `into`.
+fn merge(into: &mut Groups, from: &Groups) {
+    for (route, group) in from {
+        for (label, &(commands, bytes)) in &group.labels {
+            Group::add(into, *route, label, commands, bytes);
+        }
+    }
 }
 
 struct Call {
@@ -502,10 +546,15 @@ struct Call {
     mode: Option<String>,
 }
 
-pub(crate) fn transcript_dir(root: &Path) -> Option<PathBuf> {
-    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+/// Claude Code's configuration folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+fn claude_home() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+}
+
+pub(crate) fn transcript_dir(root: &Path) -> Option<PathBuf> {
+    let base = claude_home()?;
     let slug: String = root
         .to_string_lossy()
         .chars()
@@ -692,6 +741,9 @@ fn collect_files_with_ext(
     max_bytes: u64,
     out: &mut Vec<PathBuf>,
 ) {
+    if !is_regular_dir(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1073,7 +1125,7 @@ pub(crate) fn sanitize_discover_label(label: String) -> String {
 /// `history::label`, and preserves allowlisted 3-word labels (`python3 -m
 /// unittest`, `python -m unittest`, `kubectl get events|svc|pods|…`) without
 /// ever exposing arguments, paths, namespaces or patterns.
-fn discover_label(command: &str) -> String {
+pub(crate) fn discover_label(command: &str) -> String {
     let words = crate::agents::command_label(command);
     if words.split(' ').any(looks_like_secret_label_word) {
         return "other".into();
@@ -1189,8 +1241,9 @@ pub(crate) struct AgentCoverage {
     pub install_hint: Option<&'static str>,
     pub hook_based: bool,
     pub root: Option<PathBuf>,
-    pub sessions: BTreeSet<String>,
-    pub groups: BTreeMap<Route, Group>,
+    /// Each session's own commands.
+    pub sessions: BTreeMap<String, Groups>,
+    pub groups: Groups,
 }
 
 impl AgentCoverage {
@@ -1207,8 +1260,8 @@ impl AgentCoverage {
             install_hint,
             hook_based,
             root,
-            sessions: BTreeSet::new(),
-            groups: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            groups: Groups::new(),
         }
     }
 
@@ -1249,13 +1302,12 @@ impl AgentCoverage {
         } else {
             Route::unrouted(trimmed, &label, exclusions, false, routes)
         };
-        let group = self.groups.entry(route).or_default();
-        group.commands += 1;
-        group.output_bytes += bytes;
-        let entry = group.labels.entry(label).or_default();
-        entry.0 += 1;
-        entry.1 += bytes;
-        self.sessions.insert(session.to_owned());
+        count(
+            &mut self.groups,
+            &mut self.sessions,
+            session,
+            (route, &label, bytes),
+        );
     }
 }
 
@@ -1402,6 +1454,26 @@ fn gemini_coverage(
     scan_gemini_in(&base, workspace, exclusions, since, since_ms)
 }
 
+/// The workspace root paths Gemini CLI's optional `projects.json` names each
+/// short project folder name for.
+fn gemini_projects(base: &Path) -> HashMap<String, Vec<String>> {
+    let mut project_map: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(raw) = read_bounded_utf8(&base.join("projects.json"), 4 * 1024 * 1024)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(obj) = val["projects"].as_object()
+    {
+        for (path, name) in obj {
+            if let Some(name) = name.as_str() {
+                project_map
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+    }
+    project_map
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DirMatch {
     Matched,
@@ -1424,27 +1496,16 @@ fn scan_gemini_in(
         true,
         Some(tmp_dir.clone()),
     );
+    if !is_regular_dir(&tmp_dir) {
+        return cov;
+    }
     let Ok(project_entries) = fs::read_dir(&tmp_dir) else {
         return cov;
     };
     let root_str = workspace.root.to_string_lossy();
     let root_hash = sha256_hex(&root_str);
 
-    // Optional `projects.json` maps workspace root paths to short project names.
-    let mut project_map: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(raw) = read_bounded_utf8(&base.join("projects.json"), 4 * 1024 * 1024)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(obj) = val["projects"].as_object()
-    {
-        for (path, name) in obj {
-            if let Some(name) = name.as_str() {
-                project_map
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(path.clone());
-            }
-        }
-    }
+    let project_map = gemini_projects(base);
 
     for entry in project_entries.flatten() {
         let proj_dir = entry.path();
@@ -1699,14 +1760,16 @@ fn scan_opencode_in(
         true,
         Some(storage.to_path_buf()),
     );
-    if !storage.is_dir() {
+    if !is_regular_dir(storage) {
         return cov;
     }
 
     // 1. Identify matching OpenCode project IDs from `storage/project/*.json`.
     let mut matching_projects = HashSet::new();
     let project_dir = storage.join("project");
-    if let Ok(entries) = fs::read_dir(&project_dir) {
+    if is_regular_dir(&project_dir)
+        && let Ok(entries) = fs::read_dir(&project_dir)
+    {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "json") {
@@ -1773,15 +1836,18 @@ fn scan_opencode_in(
     // 3. Collect candidate part JSON files, scoped to matching sessions via `message/<sid>/`
     // when available so parts from unrelated projects are never opened.
     let part_root = storage.join("part");
-    if !part_root.is_dir() {
+    if !is_regular_dir(&part_root) {
         return cov;
     }
     let message_root = storage.join("message");
     let mut part_files = Vec::new();
     let mut scoped_by_message = false;
-    if message_root.is_dir() && !matching_sessions.is_empty() {
+    if is_regular_dir(&message_root) && !matching_sessions.is_empty() {
         for sid in &matching_sessions {
             let msg_dir = message_root.join(sid);
+            if !is_regular_dir(&msg_dir) {
+                continue;
+            }
             let Ok(entries) = fs::read_dir(&msg_dir) else {
                 continue;
             };
@@ -1810,7 +1876,7 @@ fn scan_opencode_in(
             }
         }
     }
-    if !scoped_by_message && (!matching_sessions.is_empty() || !message_root.is_dir()) {
+    if !scoped_by_message && (!matching_sessions.is_empty() || !is_regular_dir(&message_root)) {
         collect_files_with_ext(
             &part_root,
             since,
@@ -1975,7 +2041,9 @@ fn scan_cursor_in(
     );
     let mut files = Vec::new();
     let mut require_explicit_cwd = false;
-    if let Ok(entries) = fs::read_dir(&projects_dir) {
+    if is_regular_dir(&projects_dir)
+        && let Ok(entries) = fs::read_dir(&projects_dir)
+    {
         for entry in entries.flatten() {
             let proj_dir = entry.path();
             if !is_regular_dir(&proj_dir) {
@@ -2304,7 +2372,7 @@ fn vscode_extension_task_dirs(env_override: &str, extension_id: &str) -> Vec<Pat
                 .join("User/globalStorage")
                 .join(extension_id)
                 .join("tasks");
-            if candidate.is_dir() && !dirs.contains(&candidate) {
+            if is_regular_dir(&candidate) && !dirs.contains(&candidate) {
                 dirs.push(candidate);
             }
         }
@@ -2365,6 +2433,22 @@ fn extract_cline_cwd_from_text(text: &str) -> Option<&str> {
     None
 }
 
+/// The folders a Cline or Roo Code conversation records working in, in order:
+/// each message's `cwd` and `workspace`, then the working directory its text names.
+fn cline_folders(messages: &[Value]) -> impl Iterator<Item = &str> {
+    messages.iter().flat_map(|msg| {
+        let keys = ["cwd", "workspace"]
+            .into_iter()
+            .filter_map(move |key| msg[key].as_str());
+        let texts: Box<dyn Iterator<Item = &str>> = match &msg["content"] {
+            Value::String(text) => Box::new(std::iter::once(text.as_str())),
+            Value::Array(parts) => Box::new(parts.iter().filter_map(|p| p["text"].as_str())),
+            _ => Box::new(std::iter::empty()),
+        };
+        keys.chain(texts.filter_map(extract_cline_cwd_from_text))
+    })
+}
+
 fn extract_xml_commands(text: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut rest = text;
@@ -2398,6 +2482,9 @@ fn scan_cline_like_in(
 ) -> AgentCoverage {
     let mut cov = AgentCoverage::new(key, name, install_hint, false, tasks_dirs.first().cloned());
     for tasks_dir in tasks_dirs {
+        if !is_regular_dir(tasks_dir) {
+            continue;
+        }
         let Ok(task_entries) = fs::read_dir(tasks_dir) else {
             continue;
         };
@@ -2451,40 +2538,10 @@ fn scan_cline_like_in(
             let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            if ws_match == DirMatch::InspectFile {
-                let mut found_in_ws = false;
-                for msg in &messages {
-                    if ["cwd", "workspace"].iter().any(|k| {
-                        msg[*k]
-                            .as_str()
-                            .is_some_and(|p| path_in_workspace(p, &workspace.root))
-                    }) {
-                        found_in_ws = true;
-                        break;
-                    }
-                    let check_text = |s: &str| {
-                        extract_cline_cwd_from_text(s)
-                            .is_some_and(|p| path_in_workspace(p, &workspace.root))
-                    };
-                    match &msg["content"] {
-                        Value::String(s) if check_text(s) => {
-                            found_in_ws = true;
-                            break;
-                        }
-                        Value::Array(parts)
-                            if parts
-                                .iter()
-                                .any(|p| p["text"].as_str().is_some_and(check_text)) =>
-                        {
-                            found_in_ws = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if !found_in_ws {
-                    continue;
-                }
+            if ws_match == DirMatch::InspectFile
+                && !cline_folders(&messages).any(|p| path_in_workspace(p, &workspace.root))
+            {
+                continue;
             }
 
             let mut pending_structured: HashMap<String, String> = HashMap::new();
@@ -2607,9 +2664,10 @@ struct ClaudeScanContext<'a> {
     post_run: Option<&'a (Exclusions, (usize, u64))>,
     rules: Option<crate::claude_permissions::Rules>,
     session_modes: HashMap<String, BTreeSet<String>>,
-    groups: BTreeMap<Route, Group>,
+    groups: Groups,
     unrouted: BTreeMap<String, PlanEntry>,
-    sessions: BTreeSet<String>,
+    /// Each session's own commands.
+    sessions: BTreeMap<String, Groups>,
 }
 
 fn scan_claude_file(
@@ -2747,13 +2805,12 @@ fn scan_claude_file(
                             entry.now_bytes += bytes;
                         }
                     }
-                    let group = ctx.groups.entry(route).or_default();
-                    group.commands += 1;
-                    group.output_bytes += bytes;
-                    let label = group.labels.entry(label).or_default();
-                    label.0 += 1;
-                    label.1 += bytes;
-                    ctx.sessions.insert(session.to_owned());
+                    count(
+                        &mut ctx.groups,
+                        &mut ctx.sessions,
+                        session,
+                        (route, &label, bytes),
+                    );
                 }
                 _ => {}
             }
@@ -2764,8 +2821,8 @@ fn scan_claude_file(
 
 struct DiscoverReport {
     claude_dir: Option<PathBuf>,
-    claude_sessions: BTreeSet<String>,
-    claude_groups: BTreeMap<Route, Group>,
+    claude_sessions: BTreeMap<String, Groups>,
+    claude_groups: Groups,
     claude_unrouted: BTreeMap<String, PlanEntry>,
     claude_unreadable_permissions: bool,
     codex: crate::rollouts::Coverage,
@@ -2929,14 +2986,35 @@ impl DiscoverReport {
     }
 }
 
-pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> Result<()> {
-    let window = Duration::from_secs(days.saturating_mul(86_400));
-    let since = SystemTime::now()
-        .checked_sub(window)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let since_ms = now_ms().saturating_sub(days.saturating_mul(86_400_000));
-    let first_date = utc_date(since_ms);
-    let claude_dir = transcript_dir(&workspace.root);
+/// The transcripts `discover` reads: those written in the last `days` days.
+struct Window {
+    since: SystemTime,
+    since_ms: u64,
+    first_date: String,
+}
+
+impl Window {
+    fn new(days: u64) -> Self {
+        let since_ms = now_ms().saturating_sub(days.saturating_mul(86_400_000));
+        Self {
+            since: SystemTime::now()
+                .checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+            since_ms,
+            first_date: utc_date(since_ms),
+        }
+    }
+}
+
+/// What `discover` finds for `workspace` in `window`: Claude Code sessions from the
+/// transcript folders `claude_dirs`, and every other client's sessions there.
+fn scan(
+    workspace: &Workspace,
+    window: &Window,
+    plan: bool,
+    claude_dirs: Vec<PathBuf>,
+) -> DiscoverReport {
+    let (since, since_ms) = (window.since, window.since_ms);
     let exclusions = Exclusions::of(workspace).unwrap_or_default();
     let codex = crate::rollouts::coverage(workspace, since_ms);
     let agy = crate::agy_sessions::coverage(workspace, since_ms);
@@ -2947,13 +3025,6 @@ pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> 
         cline_coverage(workspace, &exclusions, since, since_ms),
         roo_coverage(workspace, &exclusions, since, since_ms),
     ];
-    let any_agent_home = claude_dir.is_some()
-        || codex.scan.home.is_some()
-        || agy.scan.home.is_some()
-        || agents.iter().any(|a| a.root.is_some());
-    if !any_agent_home {
-        anyhow::bail!("cannot locate the Claude Code configuration directory");
-    }
 
     // The post-run hook leaves every result while either fails to load.
     let post_run = Exclusions::of(workspace).ok().zip(
@@ -2966,7 +3037,7 @@ pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> 
     let mut ctx = ClaudeScanContext {
         workspace,
         root: &root,
-        first_date: &first_date,
+        first_date: &window.first_date,
         plan,
         exclusions: &exclusions,
         post_run: post_run.as_ref(),
@@ -2974,9 +3045,9 @@ pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> 
         session_modes: HashMap::new(),
         groups: BTreeMap::new(),
         unrouted: BTreeMap::new(),
-        sessions: BTreeSet::new(),
+        sessions: BTreeMap::new(),
     };
-    if let Some(dir) = &claude_dir {
+    for dir in &claude_dirs {
         // Sessions keep subagent transcripts under <session>/subagents/, and workflow
         // subagents one level deeper under subagents/workflows/<run>/.
         let mut files = Vec::new();
@@ -2999,8 +3070,8 @@ pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> 
         }
     }
 
-    let report = DiscoverReport {
-        claude_dir,
+    DiscoverReport {
+        claude_dir: claude_dirs.into_iter().next(),
         claude_sessions: ctx.sessions,
         claude_groups: ctx.groups,
         claude_unrouted: ctx.unrouted,
@@ -3008,7 +3079,20 @@ pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> 
         codex,
         agy,
         agents,
-    };
+    }
+}
+
+pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> Result<()> {
+    let window = Window::new(days);
+    let claude_dir = transcript_dir(&workspace.root);
+    let report = scan(workspace, &window, plan, claude_dir.into_iter().collect());
+    let any_agent_home = report.claude_dir.is_some()
+        || report.codex.scan.home.is_some()
+        || report.agy.scan.home.is_some()
+        || report.agents.iter().any(|a| a.root.is_some());
+    if !any_agent_home {
+        anyhow::bail!("cannot locate the Claude Code configuration directory");
+    }
     if as_json {
         println!(
             "{}",
@@ -3016,6 +3100,710 @@ pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> 
         );
     } else {
         print!("{}", report.to_text(workspace, days, plan));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `discover --all`
+
+/// A folder a client recorded a session working in, as it wrote it, and the
+/// Claude Code transcript folder it came from.
+type Recorded = (String, Option<PathBuf>);
+
+/// The first string a line of the JSONL transcript `file` holds under one of
+/// `keys`, skipping Claude Code's replayed API payloads.
+fn first_recorded(file: &Path, keys: &[&str]) -> Option<String> {
+    let needles: Vec<String> = keys.iter().map(|key| format!("\"{key}\"")).collect();
+    let mut found = None;
+    for_each_jsonl_line(file, None, |_, line| {
+        if line.starts_with(CLAUDE_BLOB_PREFIX) || !needles.iter().any(|n| line.contains(n)) {
+            return true;
+        }
+        found = serde_json::from_str::<Value>(line).ok().and_then(|entry| {
+            keys.iter()
+                .find_map(|key| entry[*key].as_str().map(str::to_owned))
+        });
+        found.is_none()
+    });
+    found
+}
+
+/// The folders agents recorded sessions working in during `window`, from each
+/// client's own record of a session, never from a tool call's arguments or
+/// command text: Claude Code's and Cursor's transcript `cwd`, where Codex threads
+/// started, Antigravity CLI's conversation workspaces, Gemini CLI's
+/// `.project_root` and `projects.json`, OpenCode's session `directory`, and the
+/// folder of each Cline and Roo Code task. Reads only, and never through a
+/// symlinked transcript folder or file.
+fn recorded_folders(window: &Window) -> Vec<Recorded> {
+    let since = window.since;
+    let mut found: Vec<Recorded> = Vec::new();
+    let entries = |dir: &Path| {
+        is_regular_dir(dir)
+            .then(|| fs::read_dir(dir).ok())
+            .flatten()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_regular_dir(path))
+            .collect::<Vec<_>>()
+    };
+    if let Some(projects) = claude_home().map(|home| home.join("projects")) {
+        for dir in entries(&projects) {
+            // A session belongs where it started, which its own transcript records
+            // first; a subagent's may start in a worktree.
+            let mut files = Vec::new();
+            transcripts(&dir, since, 0, &mut files);
+            for file in files {
+                found.extend(first_recorded(&file, &["cwd"]).map(|cwd| (cwd, Some(dir.clone()))));
+            }
+        }
+    }
+    let mut add = |folder: String| found.push((folder, None));
+    crate::rollouts::started(window.since_ms)
+        .into_iter()
+        .for_each(&mut add);
+    crate::agy_sessions::workspaces(window.since_ms)
+        .into_iter()
+        .for_each(&mut add);
+    if let Some(base) = gemini_home() {
+        let names = gemini_projects(&base);
+        for project in entries(&base.join("tmp")) {
+            let mut chats = Vec::new();
+            let chats_dir = project.join("chats");
+            collect_files_with_ext(
+                &chats_dir,
+                since,
+                0,
+                "json",
+                MAX_TRANSCRIPT_BYTES,
+                &mut chats,
+            );
+            if chats.is_empty() {
+                continue;
+            }
+            match read_bounded_utf8(&project.join(".project_root"), 4096) {
+                Some(root) => add(root),
+                None => {
+                    let name = project.file_name().unwrap_or_default().to_string_lossy();
+                    names
+                        .get(&*name)
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .for_each(&mut add);
+                }
+            }
+        }
+    }
+    if let Some(storage) = opencode_storage_dir().filter(|dir| is_regular_dir(dir)) {
+        let mut sessions = Vec::new();
+        let limit = 2 * 1024 * 1024;
+        collect_files_with_ext(
+            &storage.join("session"),
+            since,
+            2,
+            "json",
+            limit,
+            &mut sessions,
+        );
+        for file in sessions {
+            let session = read_bounded_utf8(&file, limit)
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or_default();
+            ["directory", "cwd", "worktree", "path"]
+                .iter()
+                .find_map(|key| session[*key].as_str().map(str::to_owned))
+                .into_iter()
+                .for_each(&mut add);
+        }
+    }
+    if let Some(home) = cursor_home() {
+        for project in entries(&home.join("projects")) {
+            let mut files = Vec::new();
+            let dir = project.join("agent-transcripts");
+            collect_files_with_ext(&dir, since, 3, "jsonl", u64::MAX, &mut files);
+            for file in files {
+                let keys = ["cwd", "workingDirectory", "working_directory"];
+                first_recorded(&file, &keys).into_iter().for_each(&mut add);
+            }
+        }
+    }
+    for (variable, extension) in [
+        ("CLINE_TASKS_DIR", "saoudrizwan.claude-dev"),
+        ("ROO_TASKS_DIR", "rooveterinaryinc.roo-cline"),
+    ] {
+        for tasks in vscode_extension_task_dirs(variable, extension) {
+            for task in entries(&tasks) {
+                let history = task.join("api_conversation_history.json");
+                if !fs::symlink_metadata(&history)
+                    .is_ok_and(|meta| meta.is_file() && meta.modified().is_ok_and(|m| m >= since))
+                {
+                    continue;
+                }
+                let recorded = read_bounded_utf8(&task.join("task_metadata.json"), 1024 * 1024)
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|meta| {
+                        ["cwd", "workspace", "root", "projectRoot"]
+                            .iter()
+                            .find_map(|key| meta[*key].as_str().map(str::to_owned))
+                    })
+                    .or_else(|| {
+                        let raw = read_bounded_utf8(&history, MAX_TRANSCRIPT_BYTES)?;
+                        let Value::Array(messages) = serde_json::from_str(&raw).ok()? else {
+                            return None;
+                        };
+                        cline_folders(&messages).next().map(str::to_owned)
+                    });
+                recorded.into_iter().for_each(&mut add);
+            }
+        }
+    }
+    found
+}
+
+/// The project a recorded folder belongs to, as a `justless` started there finds
+/// it: its Git checkout or other marked root, else the folder itself. `None` for a
+/// relative path, or for a folder that is gone, is a file or is a symlink.
+fn project_root(recorded: &str) -> Option<PathBuf> {
+    let recorded = recorded.trim();
+    let folder = Path::new(recorded.strip_prefix("file://").unwrap_or(recorded));
+    if !folder.is_absolute() || !is_regular_dir(folder) {
+        return None;
+    }
+    Some(crate::workspace::found_root(&folder.canonicalize().ok()?).to_path_buf())
+}
+
+/// The projects to scan, each with the Claude Code transcript folders of the
+/// sessions started in it: the projects agents worked in during `window` and the
+/// registered ones. Also how many projects agents worked in are in temporary
+/// folders and left out.
+fn project_roots(
+    window: &Window,
+    include_temp: bool,
+) -> (BTreeMap<PathBuf, BTreeSet<PathBuf>>, usize) {
+    let mut roots: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    for (folder, transcripts) in recorded_folders(window) {
+        if let Some(root) = project_root(&folder) {
+            roots.entry(root).or_default().extend(transcripts);
+        }
+    }
+    let worked = roots.len();
+    let temporary = crate::registry::temporary_folders();
+    if !include_temp {
+        roots.retain(|root, _| !temporary.iter().any(|folder| root.starts_with(folder)));
+    }
+    let left_out = worked - roots.len();
+    for entry in crate::registry::projects() {
+        if is_regular_dir(&entry.root)
+            && let Ok(root) = entry.root.canonicalize()
+            && (include_temp || !temporary.iter().any(|folder| root.starts_with(folder)))
+        {
+            roots.entry(root).or_default();
+        }
+    }
+    for (root, dirs) in &mut roots {
+        dirs.extend(transcript_dir(root).filter(|dir| is_regular_dir(dir)));
+    }
+    (roots, left_out)
+}
+
+/// Whether Justless reaches a client in a project.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Hooks {
+    /// The project's own hook files run Justless's hooks.
+    Project,
+    /// `init --global` hooks serve the project.
+    Global,
+    /// The client has no hooks, and the project instructions name Justless.
+    Instructions,
+    None,
+}
+
+impl Hooks {
+    fn of(key: &str, workspace: &Workspace, served: bool, global: &[Agent]) -> Self {
+        let Ok(agent) = Agent::parse(key) else {
+            return Self::None;
+        };
+        let root = &workspace.root;
+        if !agent.has_hooks() {
+            let (start, _, _) = crate::agents::instruction_block();
+            let file = root.join(agent.instructions_for(root));
+            return match fs::read_to_string(file) {
+                Ok(text) if text.contains(start) => Self::Instructions,
+                _ => Self::None,
+            };
+        }
+        if crate::global::hooked_at(agent, root) {
+            Self::Project
+        } else if served && global.contains(&agent) {
+            Self::Global
+        } else {
+            Self::None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Project => "project hooks",
+            Self::Global => "global hooks",
+            Self::Instructions => "instructions",
+            Self::None => "no hooks",
+        }
+    }
+}
+
+/// One client's commands in a project.
+struct Used {
+    key: &'static str,
+    name: &'static str,
+    sessions: usize,
+    groups: Groups,
+    hooks: Hooks,
+}
+
+/// A row of `discover --all`: the commands of the sessions credited to a project.
+struct Project {
+    root: PathBuf,
+    /// Whether `init --global` hooks would serve the project.
+    served: bool,
+    /// The home folder, the filesystem root or a client's configuration folder,
+    /// where project hooks would be the user's own settings.
+    outside: bool,
+    agents: Vec<Used>,
+    share: Share,
+    fixes: Vec<String>,
+}
+
+/// Commands and their output bytes by how they reached the agent.
+#[derive(Default, Clone, Copy)]
+struct Share {
+    commands: u64,
+    output_bytes: u64,
+    routed: (u64, u64),
+    excluded: (u64, u64),
+    unrouted: (u64, u64),
+    now: (u64, u64),
+}
+
+impl Share {
+    fn add(&mut self, groups: &Groups) {
+        for (route, group) in groups {
+            let part = match route {
+                Route::ThroughJustless => &mut self.routed,
+                // Commands left as written by `exclude_commands` stay that way by choice.
+                Route::Excluded => &mut self.excluded,
+                _ => &mut self.unrouted,
+            };
+            part.0 += group.commands;
+            part.1 += group.output_bytes;
+            // The command hook would route it, or the post-run hook would compact it.
+            if matches!(
+                route,
+                Route::SupportedNotRouted | Route::CompactedAfterRunning
+            ) {
+                self.now.0 += group.commands;
+                self.now.1 += group.output_bytes;
+            }
+            self.commands += group.commands;
+            self.output_bytes += group.output_bytes;
+        }
+    }
+
+    fn of<'a>(groups: impl IntoIterator<Item = &'a Groups>) -> Self {
+        let mut share = Self::default();
+        groups.into_iter().for_each(|groups| share.add(groups));
+        share
+    }
+
+    fn json(&self) -> serde_json::Map<String, Value> {
+        let json = serde_json::json!({
+            "commands": self.commands,
+            "output_bytes": self.output_bytes,
+            "routed_commands": self.routed.0,
+            "routed_output_bytes": self.routed.1,
+            "excluded_commands": self.excluded.0,
+            "excluded_output_bytes": self.excluded.1,
+            "unrouted_commands": self.unrouted.0,
+            "unrouted_output_bytes": self.unrouted.1,
+            "unrouted_estimated_tokens": estimated_tokens(self.unrouted.1),
+            "compact_now_commands": self.now.0,
+            "compact_now_output_bytes": self.now.1,
+            "compact_now_estimated_tokens": estimated_tokens(self.now.1),
+        });
+        json.as_object().cloned().unwrap_or_default()
+    }
+}
+
+impl DiscoverReport {
+    /// Each client's key, name and commands by session.
+    fn by_session(&self) -> Vec<(&'static str, &'static str, &BTreeMap<String, Groups>)> {
+        let mut clients = vec![
+            ("claude", "Claude Code", &self.claude_sessions),
+            ("codex", "Codex", &self.codex.by_session),
+            ("agy", "Antigravity CLI", &self.agy.by_session),
+        ];
+        clients.extend(self.agents.iter().map(|a| (a.key, a.name, &a.sessions)));
+        clients
+    }
+}
+
+/// The rows of `discover --all`, largest unrouted output first. A project's scan
+/// also finds the sessions of the projects inside it, so each client's session is
+/// credited to the deepest project whose scan found it, and no command counts
+/// twice. `global` lists the clients with `init --global` hooks.
+fn projects(scanned: &[(Workspace, DiscoverReport)], global: &[Agent]) -> Vec<Project> {
+    let mut order: Vec<usize> = (0..scanned.len()).collect();
+    order.sort_by_key(|&i| scanned[i].0.root.components().count());
+    let mut owner: HashMap<(&str, &str), usize> = HashMap::new();
+    for &i in &order {
+        for (key, _, sessions) in scanned[i].1.by_session() {
+            for session in sessions.keys() {
+                owner.insert((key, session), i);
+            }
+        }
+    }
+    let mut projects = Vec::new();
+    for (i, (workspace, report)) in scanned.iter().enumerate() {
+        let served = crate::global::leaves(&workspace.root, workspace).is_none();
+        let mut agents = Vec::new();
+        for (key, name, sessions) in report.by_session() {
+            let mut groups = Groups::new();
+            let mut credited = 0;
+            for (session, own) in sessions {
+                if owner.get(&(key, session.as_str())) == Some(&i) {
+                    merge(&mut groups, own);
+                    credited += 1;
+                }
+            }
+            if credited > 0 {
+                let hooks = Hooks::of(key, workspace, served, global);
+                agents.push(Used {
+                    key,
+                    name,
+                    sessions: credited,
+                    groups,
+                    hooks,
+                });
+            }
+        }
+        if !agents.is_empty() {
+            projects.push(Project {
+                root: workspace.root.clone(),
+                served,
+                outside: crate::global::outside(&workspace.root),
+                share: Share::of(agents.iter().map(|used| &used.groups)),
+                agents,
+                fixes: Vec::new(),
+            });
+        }
+    }
+    projects.sort_by(|a, b| {
+        b.share
+            .unrouted
+            .1
+            .cmp(&a.share.unrouted.1)
+            .then_with(|| a.root.cmp(&b.root))
+    });
+    projects
+}
+
+/// The setup that would bring Justless to each client that ran without it: one
+/// `init --global` for a client with user-level hooks when they would serve two or
+/// more projects that lack Justless, else `init --hooks` in each project (`init`
+/// for a client that only reads instructions). A folder that holds the user's own
+/// settings, such as the home folder, gets none: hooks there would be the user's.
+fn fixes(projects: &mut [Project]) -> Vec<String> {
+    let mut wanting: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, project) in projects.iter().enumerate() {
+        for used in &project.agents {
+            if used.hooks == Hooks::None
+                && project.served
+                && Agent::parse(used.key).is_ok_and(|a| crate::global::CLIENTS.contains(&a))
+            {
+                wanting.entry(used.key).or_default().push(i);
+            }
+        }
+    }
+    wanting.retain(|_, projects| projects.len() > 1);
+    let mut all = Vec::new();
+    for (key, indices) in &wanting {
+        let fix = format!("justless init --global --agent {key}");
+        for &i in indices {
+            projects[i].fixes.push(fix.clone());
+        }
+        all.push(fix);
+    }
+    for (i, project) in projects.iter_mut().enumerate() {
+        if project.outside {
+            continue;
+        }
+        let root = crate::workspace::shell_quote(&project.root);
+        for used in &project.agents {
+            if used.hooks != Hooks::None || wanting.get(used.key).is_some_and(|w| w.contains(&i)) {
+                continue;
+            }
+            let hooks = if Agent::parse(used.key).is_ok_and(Agent::has_hooks) {
+                " --hooks"
+            } else {
+                ""
+            };
+            let fix = format!("justless --root {root} init{hooks} --agent {}", used.key);
+            project.fixes.push(fix.clone());
+            all.push(fix);
+        }
+    }
+    all
+}
+
+/// A project's unrouted command families, largest output first: label, commands,
+/// output bytes and the bytes that would compact now.
+fn families(agents: &[Used]) -> Vec<(&str, u64, u64, u64)> {
+    let mut ranked: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+    for used in agents {
+        for (route, group) in &used.groups {
+            if matches!(route, Route::ThroughJustless | Route::Excluded) {
+                continue;
+            }
+            let now = matches!(
+                route,
+                Route::SupportedNotRouted | Route::CompactedAfterRunning
+            );
+            for (label, &(commands, bytes)) in &group.labels {
+                let entry = ranked.entry(label).or_default();
+                entry.0 += commands;
+                entry.1 += bytes;
+                if now {
+                    entry.2 += bytes;
+                }
+            }
+        }
+    }
+    let mut families: Vec<_> = ranked
+        .into_iter()
+        .map(|(label, (commands, bytes, now))| (label, commands, bytes, now))
+        .collect();
+    families.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    families
+}
+
+/// The `discover --all` report and the projects it ranks.
+struct AllReport {
+    days: u64,
+    include_temp: bool,
+    scanned: usize,
+    left_out: usize,
+    projects: Vec<Project>,
+    fixes: Vec<String>,
+}
+
+impl AllReport {
+    fn totals(&self) -> Share {
+        Share::of(
+            self.projects
+                .iter()
+                .flat_map(|project| project.agents.iter().map(|used| &used.groups)),
+        )
+    }
+
+    fn to_json(&self, plan: bool) -> Value {
+        let mut total = serde_json::Map::new();
+        total.insert("projects".into(), self.projects.len().into());
+        total.extend(self.totals().json());
+        let projects: Vec<Value> = self
+            .projects
+            .iter()
+            .map(|project| {
+                let mut row = serde_json::Map::new();
+                row.insert("root".into(), project.root.to_string_lossy().into());
+                row.extend(project.share.json());
+                let agents = project.agents.iter().map(|used| {
+                    let mut agent = serde_json::Map::new();
+                    agent.insert("agent".into(), used.key.into());
+                    agent.insert("hooks".into(), serde_json::json!(used.hooks));
+                    agent.insert("sessions".into(), used.sessions.into());
+                    agent.extend(Share::of([&used.groups]).json());
+                    Value::Object(agent)
+                });
+                row.insert("agents".into(), agents.collect());
+                row.insert("fixes".into(), project.fixes.clone().into());
+                if plan {
+                    let families = families(&project.agents).into_iter().take(5).map(
+                        |(label, commands, bytes, now)| {
+                            serde_json::json!({
+                                "label": label,
+                                "commands": commands,
+                                "unrouted_output_bytes": bytes,
+                                "unrouted_estimated_tokens": estimated_tokens(bytes),
+                                "compact_now_output_bytes": now,
+                            })
+                        },
+                    );
+                    row.insert("families".into(), families.collect());
+                }
+                Value::Object(row)
+            })
+            .collect();
+        serde_json::json!({
+            "days": self.days,
+            "include_temp": self.include_temp,
+            "projects_scanned": self.scanned,
+            "temporary_projects_left_out": self.left_out,
+            "token_estimate": format!(
+                "UTF-8 bytes / {:.2}, the bytes per token measured for command output",
+                crate::tokens::Content::Logs.bytes_per_token()
+            ),
+            "totals": total,
+            "fixes": self.fixes,
+            "projects": projects,
+        })
+    }
+
+    fn to_text(&self, plan: bool) -> String {
+        let mut out = String::new();
+        let days = self.days;
+        if self.projects.is_empty() {
+            let _ = writeln!(
+                out,
+                "No agent shell commands found in any project in the last {days} day(s)."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Unrouted shell output by project, last {days} day(s), largest first (labels and byte counts only):\n"
+            );
+            let rows: Vec<[String; 5]> = self
+                .projects
+                .iter()
+                .map(|project| {
+                    let share = &project.share;
+                    let agents: Vec<String> = project
+                        .agents
+                        .iter()
+                        .map(|used| format!("{} ({})", used.name, used.hooks.label()))
+                        .collect();
+                    [
+                        human_bytes(share.unrouted.1),
+                        human_bytes(share.now.1),
+                        format!("{}/{}", share.unrouted.0, share.commands),
+                        crate::workspace::display_path(&project.root.to_string_lossy())
+                            .into_owned(),
+                        agents.join(", "),
+                    ]
+                })
+                .collect();
+            let header = [
+                "unrouted",
+                "compact now",
+                "unrouted/all",
+                "project",
+                "agents",
+            ];
+            let width = |column: usize| {
+                rows.iter()
+                    .map(|row| row[column].chars().count())
+                    .chain([header[column].len()])
+                    .max()
+                    .unwrap_or(0)
+            };
+            let (a, b, c, d) = (width(0), width(1), width(2), width(3).min(60));
+            let line = |row: [&str; 5]| {
+                format!(
+                    "  {:>a$}  {:>b$}  {:>c$}  {:<d$}  {}",
+                    row[0], row[1], row[2], row[3], row[4]
+                )
+            };
+            let _ = writeln!(out, "{}", line(header));
+            for (project, row) in self.projects.iter().zip(&rows) {
+                let _ = writeln!(out, "{}", line(row.each_ref().map(String::as_str)));
+                if plan {
+                    let shown: Vec<String> = families(&project.agents)
+                        .into_iter()
+                        .take(3)
+                        .map(|(label, commands, bytes, _)| {
+                            format!("{label} ×{commands} ({})", human_bytes(bytes))
+                        })
+                        .collect();
+                    if !shown.is_empty() {
+                        let _ = writeln!(out, "      {}", shown.join(" · "));
+                    }
+                }
+            }
+            let totals = self.totals();
+            let _ = writeln!(
+                out,
+                "\nTotal: {} unrouted of {} output (≈{} tokens, estimated) in {} of {} command(s) across {} project(s); {} would compact now through hooks or `justless run --`.",
+                human_bytes(totals.unrouted.1),
+                human_bytes(totals.output_bytes),
+                estimated_tokens(totals.unrouted.1),
+                totals.unrouted.0,
+                totals.commands,
+                self.projects.len(),
+                human_bytes(totals.now.1),
+            );
+        }
+        if !self.fixes.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nTo route these agents through Justless, run, then start new sessions:"
+            );
+            for fix in &self.fixes {
+                let _ = writeln!(out, "  {fix}");
+            }
+        }
+        if self.left_out > 0 {
+            let _ = writeln!(
+                out,
+                "\nLeft out {} project(s) in temporary folders. Add --include-temp to count them.",
+                self.left_out
+            );
+        }
+        out
+    }
+}
+
+/// `discover --all`: every project agents worked in on this machine in the last
+/// `days` days, and every registered one, ranked by the shell output that reached
+/// the agents without Justless. Reads only: it creates no `.justless/`, leaves the
+/// registry alone and writes to no project.
+pub fn discover_all(days: u64, as_json: bool, plan: bool, include_temp: bool) -> Result<()> {
+    let window = Window::new(days);
+    let (roots, left_out) = project_roots(&window, include_temp);
+    let scanned: Vec<(Workspace, DiscoverReport)> = roots
+        .into_iter()
+        .filter_map(|(root, claude_dirs)| {
+            let workspace = Workspace::discover(Some(&root)).ok()?;
+            let report = scan(
+                &workspace,
+                &window,
+                false,
+                claude_dirs.into_iter().collect(),
+            );
+            Some((workspace, report))
+        })
+        .collect();
+    let global: Vec<Agent> = crate::global::installed()
+        .into_iter()
+        .filter(|installed| installed.global > 0)
+        .map(|installed| installed.agent)
+        .collect();
+    let mut projects = projects(&scanned, &global);
+    let fixes = fixes(&mut projects);
+    let report = AllReport {
+        days,
+        include_temp,
+        scanned: scanned.len(),
+        left_out,
+        projects,
+        fixes,
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json(plan))?);
+    } else {
+        print!("{}", report.to_text(plan));
     }
     Ok(())
 }
@@ -4077,7 +4865,6 @@ mod tests {
 
     #[test]
     fn discover_output_never_leaks_arguments_secrets_or_raw_output() {
-        use std::collections::BTreeSet;
         use std::time::{Duration, SystemTime};
 
         let temp = tempfile::TempDir::new().unwrap();
@@ -4154,7 +4941,7 @@ mod tests {
 
         let report = super::DiscoverReport {
             claude_dir: Some(temp.path().join("claude_empty")),
-            claude_sessions: BTreeSet::new(),
+            claude_sessions: BTreeMap::new(),
             claude_groups: BTreeMap::new(),
             claude_unrouted: BTreeMap::new(),
             claude_unreadable_permissions: false,
@@ -4195,7 +4982,7 @@ mod tests {
 
     #[test]
     fn streaming_prefilter_preserves_exact_results_for_claude_codex_and_agy() {
-        use std::collections::{BTreeSet, HashMap};
+        use std::collections::HashMap;
 
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("prefilter_repo");
@@ -4243,7 +5030,7 @@ mod tests {
                 session_modes: HashMap::new(),
                 groups: BTreeMap::new(),
                 unrouted: BTreeMap::new(),
-                sessions: BTreeSet::new(),
+                sessions: BTreeMap::new(),
             };
             let mut parsed = 0usize;
             super::scan_claude_file(
@@ -4389,7 +5176,7 @@ mod tests {
 
     #[test]
     fn justless_disable_commands_symlinks_and_oversized_files_skip_cleanly_with_zero_leaks() {
-        use std::collections::{BTreeSet, HashMap};
+        use std::collections::HashMap;
         use std::time::{Duration, SystemTime};
 
         let none = crate::rewrite::Exclusions::default();
@@ -4485,7 +5272,7 @@ mod tests {
             session_modes: HashMap::new(),
             groups: BTreeMap::new(),
             unrouted: BTreeMap::new(),
-            sessions: BTreeSet::new(),
+            sessions: BTreeMap::new(),
         };
         super::scan_claude_file(&mut ctx, &claude_file, "s1", true, true, None);
         let total_claude: u64 = ctx.groups.values().map(|g| g.commands).sum();

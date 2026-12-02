@@ -33,7 +33,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::discover::{Group, Route, for_each_jsonl_line, ids_may_match};
+use crate::discover::{Groups, Route, for_each_jsonl_line, ids_may_match};
 
 /// One shell command Codex ran.
 pub(crate) struct Shell {
@@ -91,6 +91,16 @@ pub(crate) fn scan(root: &Path, since_ms: u64, mut each: impl FnMut(Shell)) -> S
     let Some(home) = scan.home.clone() else {
         return scan;
     };
+    let mut seen = HashSet::new();
+    for file in rollouts(&home, since_ms) {
+        read(&file, root, since_ms, &mut seen, &mut scan, &mut each);
+    }
+    scan
+}
+
+/// The rollouts under `home` written at or after `since_ms`, oldest thread first,
+/// never through a symlinked folder or file.
+fn rollouts(home: &Path, since_ms: u64) -> Vec<PathBuf> {
     let since = UNIX_EPOCH + Duration::from_millis(since_ms);
     let mut files = Vec::new();
     crate::discover::transcripts(&home.join("sessions"), since, 4, &mut files);
@@ -102,11 +112,29 @@ pub(crate) fn scan(root: &Path, since_ms: u64, mut each: impl FnMut(Shell)) -> S
     });
     // A rollout's name starts with the time its thread started.
     files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    let mut seen = HashSet::new();
-    for file in files {
-        read(&file, root, since_ms, &mut seen, &mut scan, &mut each);
+    files
+}
+
+/// The folder each Codex thread with a rollout written at or after `since_ms`
+/// started in, as its `session_meta` records it, for `discover --all`.
+pub(crate) fn started(since_ms: u64) -> Vec<String> {
+    let mut folders = Vec::new();
+    for file in home().map_or_else(Vec::new, |home| rollouts(&home, since_ms)) {
+        for_each_jsonl_line(&file, None, |_, line| {
+            if !line.contains("\"session_meta\"") {
+                return true;
+            }
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                return true;
+            };
+            if entry["type"] != "session_meta" {
+                return true;
+            }
+            folders.push(native(&entry["payload"]["cwd"]).to_owned());
+            false
+        });
     }
-    scan
+    folders
 }
 
 struct Call {
@@ -456,7 +484,9 @@ fn result(text: &str) -> Option<(Option<i32>, String)> {
 #[derive(Default)]
 pub(crate) struct Coverage {
     pub scan: Scan,
-    pub groups: BTreeMap<Route, Group>,
+    pub groups: Groups,
+    /// Each thread's own commands.
+    pub by_session: BTreeMap<String, Groups>,
     pub nested: u64,
     pub nested_bytes: u64,
 }
@@ -499,17 +529,15 @@ fn tally(
     exclusions: &crate::rewrite::Exclusions,
     scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
 ) -> Coverage {
-    let mut groups: BTreeMap<Route, Group> = BTreeMap::new();
+    let mut groups = Groups::new();
+    let mut by_session = BTreeMap::new();
     let (mut nested, mut nested_bytes) = (0, 0);
     let scan = scan(&mut |shell: Shell| {
         // `JUSTLESS_DISABLE=1` commands are the user's choice, as for every agent.
         if crate::discover::command_disables_justless(&shell.command) {
             return;
         }
-        let words = crate::agents::command_label(&shell.command);
-        let label = crate::discover::sanitize_discover_label(crate::history::label(
-            &words.split(' ').collect::<Vec<_>>(),
-        ));
+        let label = crate::discover::discover_label(&shell.command);
         let content = Value::String(shell.output);
         let route = if crate::discover::routed(&shell.command, &label, &content) {
             Route::ThroughJustless
@@ -526,16 +554,13 @@ fn tally(
             nested += 1;
             nested_bytes += shell.bytes;
         }
-        let group = groups.entry(route).or_default();
-        group.commands += 1;
-        group.output_bytes += shell.bytes;
-        let entry = group.labels.entry(label).or_default();
-        entry.0 += 1;
-        entry.1 += shell.bytes;
+        let counted = (route, label.as_str(), shell.bytes);
+        crate::discover::count(&mut groups, &mut by_session, &shell.session, counted);
     });
     Coverage {
         scan,
         groups,
+        by_session,
         nested,
         nested_bytes,
     }
