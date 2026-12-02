@@ -517,6 +517,37 @@ struct Activity {
     /// rules, by the permission mode the session reported. See `left_by_permissions`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     permission_leaves: BTreeMap<String, u64>,
+    /// The distinct range reads of each file by each session, newest session
+    /// first, for the outline hint. See `should_hint_outline`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    range_reads: Vec<SessionReads>,
+}
+
+/// The distinct range reads of a file that earn a session the outline hint.
+const HINT_READS: usize = 3;
+/// The longest outline hint.
+const HINT_BYTES: usize = 110;
+/// The sessions, and the large files of each, whose range reads `activity.json`
+/// keeps.
+const HINT_SESSIONS: usize = 6;
+const HINT_FILES: usize = 32;
+
+/// One session's range reads, newest file first.
+#[derive(Serialize, Deserialize)]
+struct SessionReads {
+    session: String,
+    files: Vec<FileReads>,
+}
+
+/// The distinct line ranges one session read of one file.
+#[derive(Serialize, Deserialize)]
+struct FileReads {
+    file: String,
+    /// Up to [`HINT_READS`] ranges, as `read --shell-range` names them.
+    ranges: Vec<String>,
+    /// The session was given the outline hint for this file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hinted: bool,
 }
 
 /// Measured semantic code-graph invocations (`map`, `query`, `path`, `context`,
@@ -1160,6 +1191,82 @@ pub(crate) fn saw_range(
         &workspace.state.join("activity.json"),
         |a: &mut Activity| record_read(a, file, from, to, digest, outline),
     );
+}
+
+/// Records that `session` read lines `ranges` of the workspace file `file`, of
+/// `lines` lines and `bytes` bytes, and says whether to suggest the file's outline
+/// now: on the session's third distinct range read of a file of at least 150
+/// lines or 6 KiB whose outline was not printed. Each session hears it once per
+/// file, and a range read again never counts twice. Outlines are recorded without
+/// a session, so an outline of the file printed in any session counts.
+pub(crate) fn should_hint_outline(
+    workspace: &Workspace,
+    session: &str,
+    file: &str,
+    ranges: &str,
+    (lines, bytes): (usize, usize),
+) -> bool {
+    if lines < 150 && bytes < 6 * 1024 || workspace.prepare_state().is_err() {
+        return false;
+    }
+    let mut hint = false;
+    let updated = update(
+        &workspace.state.join("activity.json"),
+        |a: &mut Activity| {
+            let outlined = a.outlines.seen.contains_key(file)
+                || a.reads
+                    .iter()
+                    .any(|read| read.file == file && read.outline && read.to == 0);
+            let mut entry = match a.range_reads.iter().position(|s| s.session == session) {
+                Some(at) => a.range_reads.remove(at),
+                None => SessionReads {
+                    session: session.to_owned(),
+                    files: Vec::new(),
+                },
+            };
+            let mut reads = match entry.files.iter().position(|f| f.file == file) {
+                Some(at) => entry.files.remove(at),
+                None => FileReads {
+                    file: file.to_owned(),
+                    ranges: Vec::new(),
+                    hinted: false,
+                },
+            };
+            if reads.ranges.len() < HINT_READS && !reads.ranges.iter().any(|seen| seen == ranges) {
+                reads.ranges.push(ranges.to_owned());
+                hint = reads.ranges.len() == HINT_READS && !outlined && !reads.hinted;
+                reads.hinted |= hint;
+            }
+            entry.files.insert(0, reads);
+            entry.files.truncate(HINT_FILES);
+            a.range_reads.insert(0, entry);
+            a.range_reads.truncate(HINT_SESSIONS);
+        },
+    );
+    updated.is_ok() && hint
+}
+
+/// The one-line note `should_hint_outline` calls for, at most [`HINT_BYTES`]:
+/// the commands for the file's outline and for a symbol, with the file's name and
+/// size where they fit, or with `FILE` to fill in when even the commands with
+/// the path, or with `--root`, would not.
+pub(crate) fn outline_hint(workspace: &Workspace, file: &str, lines: usize) -> String {
+    let justless = workspace.invocation().files;
+    let quoted = crate::workspace::shell_path(file);
+    let outline = format!("`{justless} read {quoted} --outline`");
+    let query = format!(" or `{justless} query SYM`");
+    let reads = format!("justless: {HINT_READS} range reads");
+    [
+        format!("{reads} of {quoted} ({lines} lines); try {outline}{query}."),
+        format!("{reads} ({lines} lines); try {outline}{query}."),
+        format!("{reads}; try {outline}{query}."),
+        format!("{reads}; try {outline}."),
+    ]
+    .into_iter()
+    .find(|hint| hint.len() <= HINT_BYTES)
+    .unwrap_or_else(|| {
+        format!("{reads} of one file; try `justless read FILE --outline` or `justless query SYM`.")
+    })
 }
 
 fn record_read(
@@ -2970,6 +3077,162 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let ws = Workspace::discover(Some(&root)).unwrap();
         (dir, ws)
+    }
+
+    #[test]
+    fn outline_hint_fires_once_on_a_sessions_third_distinct_range_of_a_large_file() {
+        let (_dir, ws) = temp_workspace();
+        let big = (300, 9000);
+        let hint = |session: &str, file: &str, ranges: &str, size: (usize, usize)| {
+            should_hint_outline(&ws, session, file, ranges, size)
+        };
+        // A range read again, another session and another file count apart.
+        assert!(!hint("s1", "src/big.rs", "10-40", big));
+        assert!(!hint("s1", "src/big.rs", "10-40", big));
+        assert!(!hint("s1", "src/big.rs", "41-80", big));
+        assert!(!hint("s2", "src/big.rs", "81-120", big));
+        assert!(!hint("s1", "src/other.rs", "1-30", big));
+        // The third distinct range calls for it, once.
+        assert!(hint("s1", "src/big.rs", "81-120", big));
+        for ranges in ["121-160", "10-40", "81-120", "+200"] {
+            assert!(!hint("s1", "src/big.rs", ranges, big), "{ranges}");
+        }
+        assert!(!hint("s2", "src/big.rs", "10-40", big));
+        assert!(hint("s2", "src/big.rs", "+5", big));
+        // A file of 150 lines or 6 KiB is large enough, and a smaller one is not.
+        for (session, size, fires) in [
+            ("a", (149, 6143), false),
+            ("b", (150, 10), true),
+            ("c", (3, 6144), true),
+        ] {
+            assert!(!hint(session, "x.rs", "1-10", size));
+            assert!(!hint(session, "x.rs", "11-20", size));
+            assert_eq!(hint(session, "x.rs", "21-30", size), fires, "{session}");
+        }
+        // Never after an outline of the file: `read --outline`, also of an earlier
+        // version or in another session, or a Claude Code Read outline. A range
+        // outline is not one.
+        saw_outline_measured(&ws, "src/outlined.rs", "old".into(), 9000, 400);
+        saw_outline(&ws, "src/read.rs", "digest".into());
+        saw_range(&ws, "src/ranged.rs", 1, 90, "digest".into(), true);
+        for file in ["src/outlined.rs", "src/read.rs", "src/ranged.rs"] {
+            let hints: Vec<bool> = ["1-10", "11-20", "21-30", "31-40"]
+                .into_iter()
+                .map(|ranges| hint("s3", file, ranges, big))
+                .collect();
+            let fires = file == "src/ranged.rs";
+            assert_eq!(hints, [false, false, fires, false], "{file}");
+        }
+    }
+
+    #[test]
+    fn outline_hint_state_loads_from_older_activity_and_stays_bounded() {
+        let (_dir, ws) = temp_workspace();
+        ws.prepare_state().unwrap();
+        let path = ws.state.join("activity.json");
+        // A file written before the outline hint existed.
+        fs::write(
+            &path,
+            r#"{"bypasses":{"cat a.rs":2},"reads":[],"repeat_reads":4}"#,
+        )
+        .unwrap();
+        for ranges in ["1-10", "11-20"] {
+            assert!(!should_hint_outline(&ws, "s", "a.rs", ranges, (200, 0)));
+        }
+        let before = fs::read_to_string(&path).unwrap();
+        let activity: serde_json::Value = serde_json::from_str(&before).unwrap();
+        assert_eq!(activity["bypasses"]["cat a.rs"], 2);
+        assert_eq!(activity["repeat_reads"], 4);
+        assert_eq!(
+            activity["range_reads"],
+            serde_json::json!([{"session": "s", "files": [{"file": "a.rs", "ranges": ["1-10", "11-20"]}]}])
+        );
+        assert!(should_hint_outline(&ws, "s", "a.rs", "21-30", (200, 0)));
+        // Small files are not tracked, and only the latest sessions and files are.
+        for session in 0..HINT_SESSIONS + 3 {
+            for file in 0..HINT_FILES + 3 {
+                let file = format!("f{file}.rs");
+                should_hint_outline(&ws, &session.to_string(), &file, "1-2", (1, 1));
+                should_hint_outline(&ws, &session.to_string(), &file, "1-2", (500, 0));
+            }
+        }
+        let activity: Activity = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(activity.range_reads.len(), HINT_SESSIONS);
+        assert_eq!(
+            activity.range_reads[0].session,
+            (HINT_SESSIONS + 2).to_string()
+        );
+        assert!(
+            activity
+                .range_reads
+                .iter()
+                .all(|session| session.files.len() == HINT_FILES)
+        );
+        assert_eq!(
+            activity.range_reads[0].files[0].file,
+            format!("f{}.rs", HINT_FILES + 2)
+        );
+    }
+
+    #[test]
+    fn outline_hint_is_one_line_of_at_most_110_bytes() {
+        let (_dir, ws) = temp_workspace();
+        fs::create_dir_all(ws.root.join(".git")).unwrap();
+        fs::create_dir_all(ws.root.join("web")).unwrap();
+        let at_root = ws.working_in(&ws.root);
+        let below = ws.working_in(&ws.root.join("web"));
+        let generic = "justless: 3 range reads of one file; try `justless read FILE --outline` or `justless query SYM`.";
+        // Each shorter form drops what fits least: the name, then the size, then
+        // the query, then the path.
+        for (file, lines, expected) in [
+            (
+                "a.rs",
+                300,
+                "justless: 3 range reads of a.rs (300 lines); try `justless read a.rs --outline` or `justless query SYM`.",
+            ),
+            (
+                "src/lib/cart.ts",
+                1200,
+                "justless: 3 range reads (1200 lines); try `justless read src/lib/cart.ts --outline` or `justless query SYM`.",
+            ),
+            (
+                "-notes.md",
+                400,
+                "justless: 3 range reads (400 lines); try `justless read ./-notes.md --outline` or `justless query SYM`.",
+            ),
+            (
+                "src/components/Button.tsx",
+                1200,
+                "justless: 3 range reads; try `justless read src/components/Button.tsx --outline` or `justless query SYM`.",
+            ),
+            (
+                "web/src/components/forms/CheckoutForm.tsx",
+                800,
+                "justless: 3 range reads; try `justless read web/src/components/forms/CheckoutForm.tsx --outline`.",
+            ),
+            (
+                "my docs/x.md",
+                400,
+                "justless: 3 range reads (400 lines); try `justless read 'my docs/x.md' --outline` or `justless query SYM`.",
+            ),
+            (&format!("src/{}.rs", "x".repeat(90)), 9000, generic),
+        ] {
+            let hint = outline_hint(&at_root, file, lines);
+            assert_eq!(hint, expected, "{file}");
+            assert!(hint.len() <= 110, "{hint}");
+        }
+        // Below the root the commands need `--root`, which leaves room only for the
+        // outline command, or with a long root for none.
+        let root = crate::workspace::shell_quote(&ws.root);
+        let hint = outline_hint(&below, "a.rs", 300);
+        let outline =
+            format!("justless: 3 range reads; try `justless --root {root} read a.rs --outline`.");
+        let expected = if outline.len() <= 110 {
+            &outline
+        } else {
+            generic
+        };
+        assert_eq!(hint, expected);
     }
 
     #[test]

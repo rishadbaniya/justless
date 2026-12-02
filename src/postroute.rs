@@ -987,7 +987,9 @@ pub(crate) fn after_run(
         // one file standing for each glob.
         let expanded = crate::batch::as_run(command, None);
         let reads = expanded.as_deref().unwrap_or(command);
-        if let Some(read) = crate::shellread::parse(reads) {
+        // Only the read list reproduces a read into `cut`, so the list below
+        // judges it, as the hook replaces it.
+        if let Some(read) = crate::shellread::parse(reads).filter(|read| !read.cut()) {
             // Outside the workspace a `git show` blob falls back to the ordinary
             // report, and a file is shown as a read list or left alone.
             if !read.inside(root, cwd) && !read.object() {

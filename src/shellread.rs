@@ -1,5 +1,6 @@
 //! Single-file shell commands that read an inclusive source range, `cat`, and
-//! `git show REV:path`, which prints a file as a revision or the index holds it.
+//! `git show REV:path`, which prints a file as a revision or the index holds it,
+//! each optionally piped into `cut -c1-N` or `cut -b1-N`.
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -55,6 +56,83 @@ impl Numbering {
         }
     }
 }
+
+/// A last `| cut -c1-N` or `| cut -b1-N` stage (also `-c 1-N`, `-c-N` and
+/// `-c -N`), which keeps the start of each line. A rewritten read keeps the stage
+/// as written, so `cut` itself still decides what is printed.
+struct Cut {
+    /// The stage as written, from the blanks before its `|`.
+    stage: String,
+    /// `-b` counts bytes. With `-c`, GNU `cut` counts bytes too and BSD `cut`
+    /// characters.
+    bytes: bool,
+    width: usize,
+}
+
+impl Cut {
+    /// `stage`, the text after a line's last `|`, when it is `cut` with only `-c`
+    /// or `-b` and a literal range from the first column: whether it counts bytes,
+    /// and the width.
+    fn parse(stage: &str) -> Option<(bool, usize)> {
+        // No byte of these is shell syntax, so the stage runs as it reads.
+        let literal = stage.bytes().all(|byte| {
+            matches!(
+                byte,
+                b' ' | b'\t' | b'\'' | b'"' | b'-' | b'0'..=b'9' | b'b' | b'c' | b't' | b'u'
+            )
+        });
+        let words = crate::agents::literal_command(stage).filter(|_| literal)?;
+        let (flag, range) = match words.as_slice() {
+            [cut, flag, range] if cut == "cut" => (flag.as_str(), range.as_str()),
+            [cut, both] if cut == "cut" => both.split_at_checked(2)?,
+            _ => return None,
+        };
+        let bytes = match flag {
+            "-b" => true,
+            "-c" => false,
+            _ => return None,
+        };
+        let width = range
+            .strip_prefix("1-")
+            .or_else(|| range.strip_prefix('-'))?;
+        Some((bytes, decimal(width)?))
+    }
+
+    /// `text` as `cut` prints it, counting characters when `characters` is
+    /// set: each line cut to its first `width` columns and ended by a newline.
+    /// `None` when counting bytes splits a character.
+    fn apply(&self, text: &str, characters: bool) -> Option<String> {
+        let mut printed = Vec::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let line = line.strip_suffix('\n').unwrap_or(line);
+            let end = if characters {
+                line.char_indices()
+                    .nth(self.width)
+                    .map_or(line.len(), |(at, _)| at)
+            } else {
+                self.width.min(line.len())
+            };
+            printed.extend_from_slice(&line.as_bytes()[..end]);
+            printed.push(b'\n');
+        }
+        String::from_utf8(printed).ok()
+    }
+
+    /// Whether `output` is what this stage prints from `text`, as GNU or BSD
+    /// `cut` count. Claude Code drops the final newlines of a result it shows.
+    fn printed(&self, text: &str, output: &str) -> bool {
+        let output = output.trim_end_matches('\n');
+        [false, true]
+            .into_iter()
+            .filter(|&characters| !(characters && self.bytes))
+            .filter_map(|characters| self.apply(text, characters))
+            .any(|cut| cut.trim_end_matches('\n') == output)
+    }
+}
+
+/// The end of a `read --shell-range` argument that prints the lines as they are,
+/// never an outline, because `cut` reads them.
+const RAW: &str = ",raw";
 
 fn decimal(text: &str) -> Option<usize> {
     if text.is_empty() || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -496,7 +574,7 @@ fn head_count(mut words: Vec<String>) -> Vec<String> {
 
 /// A recognized read: one of the forms `command` takes, or `cat FILE` piped
 /// into one `head -n N`, `tail -n N`, `tail -n +N` or `sed -n` script, each
-/// after an optional `cd DIR &&` and before an optional `| cat`.
+/// after an optional `cd DIR &&` and before an optional `| cat` or `| cut`.
 pub(crate) struct ShellRead {
     /// The `cd DIR && ` that starts the command line, as written.
     prefix: String,
@@ -506,6 +584,8 @@ pub(crate) struct ShellRead {
     range: LineRange,
     /// Where the read ends when a `| cat` follows it.
     unpiped: Option<usize>,
+    /// A last `| cut` that keeps the start of each line.
+    cut: Option<Cut>,
 }
 
 /// Whether a read of `lines` lines and `bytes` bytes keeps its text instead of an
@@ -524,16 +604,31 @@ pub(crate) fn parse(line: &str) -> Option<ShellRead> {
         return None;
     }
     let mut parts = split(line)?;
-    // A last `| cat` or `| cat -` prints the read's bytes unchanged.
-    let mut unpiped = None;
-    if let [.., (_, "|"), (last, "")] = parts.as_slice()
-        && crate::agents::literal_command(&line[last.clone()])
-            .is_some_and(|words| words == ["cat"] || words == ["cat", "-"])
-    {
-        parts.pop();
-        let read = parts.last_mut()?;
-        read.1 = "";
-        unpiped = Some(read.0.end);
+    // A last `| cat` or `| cat -` prints the read's bytes unchanged, and a last
+    // `| cut` the start of each of its lines.
+    let (mut unpiped, mut cut) = (None, None);
+    if let [.., (_, "|"), (last, "")] = parts.as_slice() {
+        let stage = &line[last.clone()];
+        let cat = crate::agents::literal_command(stage)
+            .is_some_and(|words| words == ["cat"] || words == ["cat", "-"]);
+        let cutting = if cat { None } else { Cut::parse(stage) };
+        if cat || cutting.is_some() {
+            parts.pop();
+            let read = parts.last_mut()?;
+            read.1 = "";
+            let end = read.0.end;
+            match cutting {
+                Some((bytes, width)) => {
+                    let start = line[..end].trim_end_matches([' ', '\t']).len();
+                    cut = Some(Cut {
+                        stage: line[start..].to_owned(),
+                        bytes,
+                        width,
+                    });
+                }
+                None => unpiped = Some(end),
+            }
+        }
     }
     let words = |at: usize| crate::agents::literal_command(&line[parts.get(at)?.0.clone()]);
     let (prefix, dir, first) = match parts.first()?.1 {
@@ -553,7 +648,8 @@ pub(crate) fn parse(line: &str) -> Option<ShellRead> {
     let read_refs: Vec<&str> = read.iter().map(String::as_str).collect();
     let (file, range) = match &parts[first..] {
         [(_, "")] => command_words(&read_refs)?,
-        [(_, "|"), (_, "")] => {
+        // A `cut` follows only a read that is one command, so the line has one pipe.
+        [(_, "|"), (_, "")] if cut.is_none() => {
             let filter = head_count(words(first + 1)?);
             let (program, flag, address) = match filter.as_slice() {
                 [program, flag, address] => (program.as_str(), flag.as_str(), address.as_str()),
@@ -592,12 +688,17 @@ pub(crate) fn parse(line: &str) -> Option<ShellRead> {
         }
         _ => return None,
     };
+    // A `git show` blob is routed only to be outlined, which `cut` would garble.
+    if cut.is_some() && range.object {
+        return None;
+    }
     Some(ShellRead {
         prefix,
         dir,
         file: file.to_owned(),
         range,
         unpiped,
+        cut,
     })
 }
 
@@ -618,6 +719,11 @@ impl ShellRead {
     /// Whether the read is a `cat` of the whole file.
     pub(crate) fn whole(&self) -> bool {
         self.range.whole
+    }
+
+    /// Whether `cut` keeps only the start of each line the read prints.
+    pub(crate) fn cut(&self) -> bool {
+        self.cut.is_some()
     }
 
     /// Whether the read stays in `root` when it runs from `cwd`, judged from the
@@ -784,8 +890,10 @@ impl Selection {
             .join(separator)
     }
 
-    /// The `justless read --shell-range` command that prints this selection.
-    fn shell_command(&self, ws: &Workspace, session: Option<&str>) -> String {
+    /// The `justless read --shell-range` command that prints this selection. With
+    /// `raw` it prints the lines even where an outline would fit, for a read whose
+    /// output feeds `cut`.
+    fn shell_command(&self, ws: &Workspace, session: Option<&str>, raw: bool) -> String {
         let object = match &self.object {
             Some((_, id)) => format!(" --shell-object {id}"),
             None => String::new(),
@@ -805,9 +913,10 @@ impl Selection {
             None => "",
         };
         format!(
-            "justless --root {} read --shell-range {}{numbered}{object}{session} -- {}",
+            "justless --root {} read --shell-range {}{}{numbered}{object}{session} -- {}",
             shell_quote(&ws.root),
             self.ranges(","),
+            if raw { RAW } else { "" },
             shell_quote(Path::new(self.name()))
         )
     }
@@ -848,6 +957,27 @@ impl Selection {
                 outline,
             );
         }
+    }
+
+    /// The note that suggests the file's outline, on a session's third distinct
+    /// range read of a large workspace file. See [`history::should_hint_outline`].
+    /// A read of the whole file, or of a Git blob, is not a range read, and reads
+    /// whose client names no session cannot be told apart by session.
+    fn hint(&self, ws: &Workspace, session: Option<&str>) -> Option<String> {
+        let whole = matches!(&self.windows[..], [window] if window.first == 1 && !self.closed);
+        let session = session.filter(|session| !session.is_empty())?;
+        if self.object.is_some() || whole {
+            return None;
+        }
+        let lines = self.source.line_count();
+        history::should_hint_outline(
+            ws,
+            session,
+            &self.file,
+            &self.ranges(","),
+            (lines, self.source.text.len()),
+        )
+        .then(|| history::outline_hint(ws, &self.file, lines))
     }
 
     /// A read that keeps its text (see [`small`]). `shown` is whether Claude Code
@@ -1063,6 +1193,18 @@ pub(crate) fn rewrite(
     if read.closed && !read.text().ends_with('\n') {
         return None;
     }
+    // A read into `cut` prints its lines as they are into the stage as written, so
+    // `cut` itself prints the result. Claude Code runs it as written.
+    if let Some(cut) = &shell.cut {
+        return (!claude).then(|| {
+            format!(
+                "{}{}{}",
+                shell.prefix,
+                read.shell_command(ws, session, true),
+                cut.stage
+            )
+        });
+    }
     let small = read.small(ws, claude);
     if shell.whole() && (small || read.outline(ws, read.text.len(), claude).is_none()) {
         return (!small)
@@ -1078,7 +1220,7 @@ pub(crate) fn rewrite(
     Some(format!(
         "{}{}",
         shell.prefix,
-        read.shell_command(ws, session)
+        read.shell_command(ws, session, false)
     ))
 }
 
@@ -1120,6 +1262,13 @@ pub(crate) fn piece(
     if read.closed && !read.text().ends_with('\n') {
         return None;
     }
+    if let Some(cut) = &shell.cut {
+        return Some(format!(
+            "{}{}",
+            read.shell_command(ws, session, true),
+            cut.stage
+        ));
+    }
     if shell.whole()
         && !read.small(ws, false)
         && read.outline(ws, read.text.len(), false).is_none()
@@ -1127,11 +1276,12 @@ pub(crate) fn piece(
     {
         return Some(instead);
     }
-    Some(read.shell_command(ws, session))
+    Some(read.shell_command(ws, session, false))
 }
 
 /// `read --shell-range`: `file` is a workspace file, or with `object` the name
-/// a `git show` gave blob `object`.
+/// a `git show` gave blob `object`. A range that ends in `,raw` prints the lines
+/// even where an outline would fit.
 pub(crate) fn read(
     ws: &Workspace,
     file: &str,
@@ -1139,6 +1289,10 @@ pub(crate) fn read(
     (range, numbered): (&str, Option<Numbering>),
     session: &str,
 ) -> Result<()> {
+    let (range, raw) = match range.strip_suffix(RAW) {
+        Some(range) => (range, true),
+        None => (range, false),
+    };
     let mut range = LineRange::parse(range)
         .context("expected positive line ranges A-B or +N, joined by commas")?;
     range.numbered = numbered;
@@ -1153,13 +1307,57 @@ pub(crate) fn read(
         return Ok(());
     };
     let mut out = io::stdout().lock();
-    if let Some(text) = read.compact(ws, read.text.len(), session, false) {
+    let compacted = if raw {
+        None
+    } else {
+        read.compact(ws, read.text.len(), session, false)
+    };
+    if let Some(text) = compacted {
         out.write_all(text.as_bytes())?;
     } else {
         out.write_all(read.text().as_bytes())?;
+        // Lines that `cut` shows the start of still count as read, so a repeat
+        // counts and a later outline of the file is credited in full.
         read.observe(ws, false);
     }
+    // The lines go out before any note, and an error writing them is left, as
+    // before, to the flush at exit.
+    let flushed = out.flush().is_ok();
+    drop(out);
+    // A note on stderr cannot reach the program that reads stdout, unless the
+    // two are one stream, and then the read is not counted towards it. Without
+    // `--shell-session`, the session is "terminal". An error writing the note
+    // never fails the read.
+    if flushed
+        && stderr_apart()
+        && let Some(hint) = read.hint(ws, Some(session).filter(|s| *s != "terminal"))
+    {
+        let _ = writeln!(io::stderr(), "{hint}");
+    }
     Ok(())
+}
+
+/// Whether stderr is a terminal or another file than stdout, so a note written
+/// to it stays out of the output a pipe or file takes from stdout.
+fn stderr_apart() -> bool {
+    use std::io::IsTerminal;
+    if io::stderr().is_terminal() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd, BorrowedFd};
+        use std::os::unix::fs::MetadataExt;
+        let stat = |fd: BorrowedFd<'_>| {
+            std::fs::File::from(fd.try_clone_to_owned().ok()?)
+                .metadata()
+                .ok()
+        };
+        if let (Some(out), Some(err)) = (stat(io::stdout().as_fd()), stat(io::stderr().as_fd())) {
+            return (out.dev(), out.ino()) != (err.dev(), err.ino());
+        }
+    }
+    false
 }
 
 /// The selection a Claude Code Bash result printed, its session's directory and
@@ -1202,7 +1400,13 @@ fn ran(ws: &Workspace, input: &Value, shell: &ShellRead) -> Option<(Selection, P
         (stdout, stdout.len())
     };
     let selected = read.text();
-    if output != selected && (persisted.is_some() || selected.trim_end_matches('\n') != output) {
+    let printed = match &shell.cut {
+        Some(cut) => cut.printed(selected, output),
+        None => {
+            output == selected || persisted.is_none() && selected.trim_end_matches('\n') == output
+        }
+    };
+    if !printed {
         return None;
     }
     // BSD and GNU sed differ at an unterminated EOF. A post hook can keep
@@ -1225,43 +1429,264 @@ pub(crate) fn claude(
     let Some((mut read, cwd, baseline)) = ran(ws, input, shell) else {
         return fallback();
     };
-    let session = input["session_id"]
-        .as_str()
-        .map(|s| capture::source_digest(s.as_bytes())[..24].to_owned());
-    let Some(text) = read.compact(
-        &ws.working_in(&cwd),
-        baseline,
-        session.as_deref().unwrap_or("terminal"),
-        true,
-    ) else {
-        let shown = !input["tool_response"]["persistedOutputPath"].is_string();
-        if !read.small(ws, shown)
-            && let Some(other) = fallback()
-        {
-            return Some(other);
+    let id = input["session_id"].as_str();
+    let digest = id.map(|s| capture::source_digest(s.as_bytes())[..24].to_owned());
+    let session = digest.as_deref().unwrap_or("terminal");
+    let working = ws.working_in(&cwd);
+    // Claude Code shows a result it saved to a file as a preview of its first
+    // characters. The agent did not see the lines whole, so the read is recorded
+    // as an outline of them, which never counts as a repeated read.
+    let saved = input["tool_response"]["persistedOutputPath"].is_string();
+    let shown = if shell.cut.is_some() {
+        // Only the read list reproduces `cut`, so only its report replaces the
+        // result, and records what it showed. A result it leaves counts as read,
+        // like the read alone.
+        let shown = fallback();
+        if shown.is_none() {
+            read.observe(ws, saved);
         }
-        // Claude Code shows a result it saved to a file as a preview of its first
-        // characters. The agent did not see the lines whole, so the read is
-        // recorded as an outline of them, which never counts as a repeated read.
-        let saved = input["tool_response"]["persistedOutputPath"].is_string();
-        read.observe(ws, saved);
-        return None;
+        shown
+    } else if let Some(text) = read.compact(&working, baseline, session, true) {
+        let mut updated = input["tool_response"].as_object()?.clone();
+        updated.insert("stdout".into(), json!(text));
+        for key in [
+            "persistedOutputPath",
+            "persistedOutputSize",
+            "stdoutHoldsOutputEnd",
+        ] {
+            updated.remove(key);
+        }
+        Some(
+            json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":updated}}),
+        )
+    } else {
+        let other = (!read.small(ws, !saved)).then(fallback).flatten();
+        if other.is_none() {
+            read.observe(ws, saved);
+        }
+        other
     };
-    let mut updated = input["tool_response"].as_object()?.clone();
-    updated.insert("stdout".into(), json!(text));
-    for key in [
-        "persistedOutputPath",
-        "persistedOutputSize",
-        "stdoutHoldsOutputEnd",
-    ] {
-        updated.remove(key);
-    }
-    Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":updated}}))
+    // Reads count toward the note by session, so only in one the client names.
+    let named = digest
+        .as_deref()
+        .filter(|_| id.is_some_and(|id| !id.is_empty()));
+    let Some(hint) = read.hint(&working, named) else {
+        return shown;
+    };
+    // The note goes to the model beside the result, never into it.
+    let mut shown =
+        shown.unwrap_or_else(|| json!({"hookSpecificOutput":{"hookEventName":"PostToolUse"}}));
+    let output = &mut shown["hookSpecificOutput"];
+    let context = match output["additionalContext"].as_str() {
+        Some(context) => format!("{context}\n{hint}"),
+        None => hint,
+    };
+    output["additionalContext"] = json!(context);
+    Some(shown)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Span, blob_path, command, parse};
+    use super::{Cut, Span, blob_path, command, parse, parse_script};
+
+    #[test]
+    fn a_read_into_a_literal_first_columns_cut_keeps_the_stage_as_written() {
+        // (line, `cd` prefix, file and range, the stage as written, counts bytes, width)
+        for (line, prefix, read, stage, bytes, width) in [
+            (
+                "sed -n '10,40p' a.rs | cut -c1-120",
+                "",
+                "a.rs 10-40",
+                " | cut -c1-120",
+                false,
+                120,
+            ),
+            (
+                "sed -n 10,40p a.rs|cut -c 1-80",
+                "",
+                "a.rs 10-40",
+                "|cut -c 1-80",
+                false,
+                80,
+            ),
+            (
+                "head -n 30 a.rs | cut -b1-20",
+                "",
+                "a.rs 1-30",
+                " | cut -b1-20",
+                true,
+                20,
+            ),
+            (
+                "tail -n +5 a.rs \t|  cut -b 1-20  ",
+                "",
+                "a.rs +5",
+                " \t|  cut -b 1-20  ",
+                true,
+                20,
+            ),
+            (
+                "cat a.rs | cut -c-60",
+                "",
+                "a.rs +1",
+                " | cut -c-60",
+                false,
+                60,
+            ),
+            (
+                "sed -n '1,5p;9,12p' a.rs | cut -c -7",
+                "",
+                "a.rs 1-5,9-12",
+                " | cut -c -7",
+                false,
+                7,
+            ),
+            (
+                "bat -pp -r 3:9 a.rs | cut '-b1-9'",
+                "",
+                "a.rs 3-9",
+                " | cut '-b1-9'",
+                true,
+                9,
+            ),
+            (
+                "cd src && sed -n 1,5p a.rs | cut \"-c\" 1-9",
+                "cd src && ",
+                "a.rs 1-5",
+                " | cut \"-c\" 1-9",
+                false,
+                9,
+            ),
+        ] {
+            let parsed = parse(line).unwrap_or_else(|| panic!("not a read: {line}"));
+            let spans: Vec<String> = parsed
+                .range
+                .spans
+                .iter()
+                .map(|span| match span.last {
+                    Some(last) => format!("{}-{last}", span.first),
+                    None => format!("+{}", span.first),
+                })
+                .collect();
+            assert_eq!(parsed.prefix, prefix, "{line}");
+            assert_eq!(
+                format!("{} {}", parsed.file, spans.join(",")),
+                read,
+                "{line}"
+            );
+            let cut = parsed.cut.as_ref().unwrap();
+            assert_eq!(
+                (cut.stage.as_str(), cut.bytes, cut.width),
+                (stage, bytes, width),
+                "{line}"
+            );
+            assert!(line.ends_with(&cut.stage), "{line}");
+            assert_eq!(parse_script(line).is_some(), prefix.is_empty(), "{line}");
+        }
+        // Only `cut -c` or `-b` with a literal range from the first column, as the
+        // one stage after a read that is one command, and nothing else.
+        for line in [
+            "sed -n 10,40p a.rs | cut -f1 -d:",
+            "sed -n 10,40p a.rs | cut -d: -f1",
+            "sed -n 10,40p a.rs | cut -d'|' -f1",
+            "sed -n 10,40p a.rs | sh",
+            "sed -n 10,40p a.rs | bash -c cut",
+            "sed -n 10,40p a.rs | awk '{print}'",
+            "sed -n 10,40p a.rs | xargs cut -c1-9",
+            "sed -n 10,40p a.rs | tuc -c1-9",
+            "sed -n 10,40p a.rs | /usr/bin/cut -c1-9",
+            "sed -n 10,40p a.rs | cut -c2-60",
+            "sed -n 10,40p a.rs | cut -c1-",
+            "sed -n 10,40p a.rs | cut -c-",
+            "sed -n 10,40p a.rs | cut -c1-0",
+            "sed -n 10,40p a.rs | cut -c-0",
+            "sed -n 10,40p a.rs | cut -c1-08",
+            "sed -n 10,40p a.rs | cut -c1--8",
+            "sed -n 10,40p a.rs | cut -c+1-8",
+            "sed -n 10,40p a.rs | cut -c1-99999999999999999999999",
+            "sed -n 10,40p a.rs | cut -c1-60,70-80",
+            "sed -n 10,40p a.rs | cut -c1-60 a.rs",
+            "sed -n 10,40p a.rs | cut -c1-60 -",
+            "sed -n 10,40p a.rs | cut -c 1-60 -",
+            "sed -n 10,40p a.rs | cut -c1-60 --",
+            "sed -n 10,40p a.rs | cut -s -c1-60",
+            "sed -n 10,40p a.rs | cut -c1-60 -s",
+            "sed -n 10,40p a.rs | cut -n -b1-60",
+            "sed -n 10,40p a.rs | cut -bc1-60",
+            "sed -n 10,40p a.rs | cut -tc1-60",
+            "sed -n 10,40p a.rs | cut -c 1-60 -c 1-5",
+            "sed -n 10,40p a.rs | cut --characters=1-60",
+            "sed -n 10,40p a.rs | cut --bytes 1-60",
+            "sed -n 10,40p a.rs | cut",
+            "sed -n 10,40p a.rs | cut -c",
+            "sed -n 10,40p a.rs | cut -c$W",
+            "sed -n 10,40p a.rs | cut -c1-$W",
+            "sed -n 10,40p a.rs | cut -c\"1-$W\"",
+            "sed -n 10,40p a.rs | cut -c1-`echo 5`",
+            "sed -n 10,40p a.rs | cut -c1-$(echo 5)",
+            "sed -n 10,40p a.rs | cut -c1-6'0",
+            "sed -n 10,40p a.rs | cut -c1-60 > out",
+            "sed -n 10,40p a.rs | cut -c1-60 2>&1",
+            "sed -n 10,40p a.rs | cut -c1-60 < a.rs",
+            "sed -n 10,40p a.rs | cut -c1-60 | cat",
+            "sed -n 10,40p a.rs | cut -c1-60 | cut -c1-9",
+            "sed -n 10,40p a.rs | cut -c1-60; rm a.rs",
+            "sed -n 10,40p a.rs | cut -c1-60 && rm a.rs",
+            "sed -n 10,40p a.rs | cut -c1-60 &",
+            "sed -n 10,40p a.rs | cut -c1-60\n",
+            "sed -n 10,40p a.rs | cut -c\u{ff11}-60",
+            "sed -n 10,40p a.rs |& cut -c1-60",
+            "sed -n 10,40p a.rs || cut -c1-60",
+            "sed -n 10,40p a.rs 2>&1 | cut -c1-60",
+            "sed -n 10,40p $F | cut -c1-60",
+            "cat a.rs | head -n 5 | cut -c1-60",
+            "nl -ba a.rs | sed -n 1,5p | cut -c1-60",
+            "cat a.rs | cat | cut -c1-60",
+            "cat -n a.rs | cut -c1-60",
+            "git show HEAD:a.rs | cut -c1-60",
+            "tail -n 5 a.rs | head -n 2 | cut -c1-60",
+            "| cut -c1-60",
+            "cut -c1-60 a.rs",
+        ] {
+            assert!(parse(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn cut_output_is_checked_as_gnu_or_bsd_cut_counts_it() {
+        let cut = |stage: &str| {
+            let (bytes, width) = Cut::parse(stage).unwrap();
+            Cut {
+                stage: stage.into(),
+                bytes,
+                width,
+            }
+        };
+        // Each line keeps its first columns and a newline, also the last.
+        let text = "fn alpha() {}\n\nfn beta() {}";
+        assert_eq!(
+            cut("cut -c1-4").apply(text, false).as_deref(),
+            Some("fn a\n\nfn b\n")
+        );
+        // GNU `cut -c` counts bytes like `-b`; BSD `cut -c` counts characters.
+        let text = "héllo wörld\nabc\n";
+        assert_eq!(
+            cut("cut -c1-2").apply(text, true).as_deref(),
+            Some("hé\nab\n")
+        );
+        assert_eq!(
+            cut("cut -c1-3").apply(text, false).as_deref(),
+            Some("hé\nabc\n")
+        );
+        // Bytes that split a character are not text the hook checks against.
+        assert_eq!(cut("cut -b1-2").apply(text, false), None);
+        assert!(cut("cut -c1-2").printed(text, "hé\nab"));
+        assert!(cut("cut -c1-3").printed(text, "hé\nabc\n"));
+        assert!(cut("cut -c1-3").printed(text, "hél\nabc"));
+        assert!(!cut("cut -b1-3").printed(text, "hél\nabc"));
+        assert!(!cut("cut -c1-3").printed(text, "héllo wörld\nabc"));
+        assert!(!cut("cut -c1-3").printed(text, "hé\nabc\nmore"));
+    }
 
     #[test]
     fn git_show_names_a_file_in_a_revision_or_the_index() {

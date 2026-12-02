@@ -16488,6 +16488,290 @@ fn head_tail_and_multi_range_sed_reads_are_exact_or_outlined() {
     }
 }
 
+/// `sh -c COMMAND` in `root` with this build's `justless` first on `PATH`.
+#[cfg(unix)]
+fn sh_with_justless(root: &Path, command: &str) -> Output {
+    let bin = Path::new(env!("CARGO_BIN_EXE_justless")).parent().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    Command::new("sh")
+        .args(["-c", command])
+        .current_dir(root)
+        .env("PATH", path)
+        .env_remove("JUSTLESS_DISABLE")
+        .output()
+        .unwrap()
+}
+
+/// A Python file of 480 lines, every fourth one longer than 120 bytes.
+#[cfg(unix)]
+fn wide_prices() -> String {
+    (0..120)
+        .map(|i| {
+            format!(
+                "def price_{i}(x):\n    initial = x + {i}  # {}\n    return initial * 2\n\n",
+                "wide comment ".repeat(10)
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_into_a_first_columns_cut_run_as_reads_with_the_cut_as_written() {
+    use serde_json::json;
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    write_files(
+        &root,
+        &[("package.json", "{}"), ("prices.py", &wide_prices())],
+    );
+    let quoted = shlex::try_quote(root.to_str().unwrap())
+        .unwrap()
+        .into_owned();
+    let line = "sed -n '10,40p' prices.py | cut -c1-120";
+    let raw = sh_stdout(&root, line);
+    assert!(raw.len() < sh_stdout(&root, "sed -n '10,40p' prices.py").len());
+    // Every client that runs the plain read as `justless read` runs this one too,
+    // with the stage as written after it, and no other.
+    let plain = rewrites(&root, "sed -n '10,40p' prices.py");
+    let cut = rewrites(&root, line);
+    let mut clients = Vec::new();
+    for ((client, plain), (_, cut)) in plain.into_iter().zip(cut) {
+        let expected = plain.map(|plain| {
+            plain.replace("--shell-range 10-40 ", "--shell-range 10-40,raw ") + " | cut -c1-120"
+        });
+        assert_eq!(cut, expected, "{client}");
+        if let Some(cut) = cut {
+            assert_eq!(
+                cut,
+                format!(
+                    "justless --root {quoted} read --shell-range 10-40,raw -- prices.py | cut -c1-120"
+                ),
+                "{client}"
+            );
+            let output = sh_with_justless(&root, &cut);
+            assert!(output.status.success(), "{client}: {}", stderr(&output));
+            assert_eq!(output.stdout, raw, "{client}");
+            assert_eq!(stderr(&output), "", "{client}");
+            clients.push(client);
+        }
+    }
+    assert!(clients.contains(&"codex") && clients.contains(&"cursor") && clients.contains(&"agy"));
+    assert!(!clients.contains(&"claude"));
+    // Each run counts as a read of the lines, repeats included, so a later outline
+    // of the file is credited whole.
+    text_has(&success(&root, &["resume"]), &["Read prices.py:10-40"]);
+    success(&root, &["read", "prices.py", "--outline"]);
+    let stats: serde_json::Value =
+        serde_json::from_str(&success(&root, &["stats", "--json"])).unwrap();
+    assert_eq!(
+        stats["source_outlines"]["whole_bytes"],
+        wide_prices().len(),
+        "{stats}"
+    );
+    // A wide range that the plain read outlines prints its lines into `cut` as they are.
+    let codex = |command: &str| shell_rewrite(&root, "hook-codex", &root, command);
+    let outlined = codex("sed -n '1,400p' prices.py").unwrap();
+    text_has(
+        &String::from_utf8(follow(&root, &outlined).stdout).unwrap(),
+        &["prices.py lines 1-400"],
+    );
+    for line in [
+        "sed -n '1,400p' prices.py | cut -c1-120",
+        "head -n 300 prices.py | cut -b -20",
+        "cat prices.py | cut -c 1-9",
+        "tail -n +400 prices.py|cut -c-30",
+    ] {
+        let rewritten = codex(line).unwrap_or_else(|| panic!("not rewritten: {line}"));
+        assert!(rewritten.contains(",raw -- prices.py"), "{rewritten}");
+        assert!(
+            rewritten.ends_with(&line[line.find('|').unwrap()..]),
+            "{rewritten}"
+        );
+        let output = sh_with_justless(&root, &rewritten);
+        assert_eq!(output.stdout, sh_stdout(&root, line), "{line}");
+        assert_eq!(output.status.code(), Some(0), "{line}");
+        assert_eq!(stderr(&output), "", "{line}");
+    }
+    // A list of such reads becomes the list of their rewrites.
+    let list = "sed -n 1,20p prices.py | cut -c1-80 && sed -n 21,40p prices.py | cut -c1-80";
+    let rewritten = codex(list).unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "justless --root {quoted} read --shell-range 1-20,raw -- prices.py | cut -c1-80 && justless --root {quoted} read --shell-range 21-40,raw -- prices.py | cut -c1-80"
+        )
+    );
+    assert_eq!(
+        sh_with_justless(&root, &rewritten).stdout,
+        sh_stdout(&root, list)
+    );
+    let agy = rewrites(&root, list)
+        .into_iter()
+        .find(|(client, _)| *client == "agy");
+    assert_eq!(agy, Some(("agy", Some(rewritten))));
+    // Any other stage, flag, file, pipe, redirection or expansion keeps the line
+    // as written, for every client.
+    for line in [
+        "sed -n '10,40p' prices.py | cut -f1 -d:",
+        "sed -n '10,40p' prices.py | sh",
+        "sed -n '10,40p' prices.py | cut -c1-120 | sh",
+        "sed -n '10,40p' prices.py | awk '{print $1}'",
+        "sed -n '10,40p' prices.py | xargs cut -c1-120",
+        "sed -n '10,40p' prices.py | cut -c2-120",
+        "sed -n '10,40p' prices.py | cut -c1-120 prices.py",
+        "sed -n '10,40p' prices.py | cut -s -c1-120",
+        "sed -n '10,40p' prices.py | cut -c1-120 > cut.txt",
+        "sed -n '10,40p' prices.py | cut -c1-$(id -u)",
+        "sed -n '10,40p' prices.py |& cut -c1-120",
+        "cat prices.py | head -n 5 | cut -c1-120",
+    ] {
+        for (client, rewritten) in rewrites(&root, line) {
+            assert_eq!(rewritten, None, "{client}: {line}");
+        }
+    }
+    assert!(!root.join("cut.txt").exists());
+    // `lossless_only`, `exclude_commands` and `JUSTLESS_DISABLE` keep it as written.
+    for settings in ["lossless_only = true\n", "exclude_commands = [\"^sed \"]\n"] {
+        fs::write(root.join(".justless.toml"), settings).unwrap();
+        for (client, rewritten) in rewrites(&root, line) {
+            assert_eq!(rewritten, None, "{client}: {settings}");
+        }
+    }
+    fs::remove_file(root.join(".justless.toml")).unwrap();
+    let event = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":root,
+        "tool_input":{"command":line}});
+    let mut child = Command::new(env!("CARGO_BIN_EXE_justless"))
+        .args(["hook-codex", "before-command"])
+        .current_dir(&root)
+        .envs(no_claude_settings(&root))
+        .env("JUSTLESS_DISABLE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let disabled = child.wait_with_output().unwrap();
+    assert!(disabled.status.success());
+    assert!(
+        !stdout(&disabled).contains("updatedInput"),
+        "{}",
+        stdout(&disabled)
+    );
+    assert!(codex(line).is_some());
+    // Claude Code runs it as written, and the after-bash hook keeps a result it
+    // checked against the file, as it keeps a small read.
+    let response = bash_result(std::str::from_utf8(&raw).unwrap().trim_end_matches('\n'));
+    assert_eq!(after_bash(&root, &root, line, response), json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_third_distinct_range_read_of_a_large_file_suggests_its_outline_once() {
+    use serde_json::json;
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    write_files(
+        &root,
+        &[
+            ("prices.py", &wide_prices()),
+            ("taxes.py", &wide_prices()),
+            ("small.py", "def f():\n    return 1\n"),
+        ],
+    );
+    let hint = "justless: 3 range reads (480 lines); try `justless read prices.py --outline` or `justless query SYM`.\n";
+    // Codex runs the rewritten reads, which print the note on stderr, apart from
+    // the lines on stdout.
+    let rewrite = |session: &str, command: &str| {
+        let event = json!({"hook_event_name":"PreToolUse","tool_name":"Bash",
+            "session_id":session,"cwd":root,"tool_input":{"command":command}});
+        let output = agent_hook(&root, "hook-codex", "before-command", event);
+        output["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("not rewritten: {command}"))
+            .to_owned()
+    };
+    let codex = |session: &str, command: &str| {
+        let rewritten = rewrite(session, command);
+        let output = sh_with_justless(&root, &rewritten);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(output.stdout, sh_stdout(&root, command), "{command}");
+        (rewritten, stderr(&output))
+    };
+    for (command, note) in [
+        ("sed -n '10,40p' prices.py | cut -c1-120", ""),
+        ("sed -n 10,40p prices.py", ""),
+        ("head -n 30 prices.py", ""),
+        ("cat prices.py | cut -c1-20", ""),
+        ("sed -n '50,90p' prices.py | cut -c 1-60", hint),
+        ("sed -n '100,140p' prices.py", ""),
+        ("sed -n '1,9p;200,210p' prices.py", ""),
+    ] {
+        let (rewritten, shown) = codex("codex-1", command);
+        assert!(rewritten.contains(" --shell-session "), "{rewritten}");
+        assert_eq!(shown, note, "{command}");
+    }
+    // Each session hears it once; a small file and one already outlined never.
+    assert_eq!(codex("codex-2", "sed -n 1,2p prices.py").1, "");
+    assert_eq!(codex("codex-2", "sed -n 3,4p prices.py").1, "");
+    assert_eq!(codex("codex-2", "sed -n 5,6p prices.py").1, hint);
+    for range in ["1,1p", "2,2p", "1,2p"] {
+        let (_, shown) = codex("codex-1", &format!("sed -n {range} small.py"));
+        assert_eq!(shown, "", "{range}");
+    }
+    success(&root, &["read", "taxes.py", "--outline"]);
+    for range in ["1,10p", "11,20p", "21,30p", "31,40p"] {
+        let (_, shown) = codex("codex-1", &format!("sed -n {range} taxes.py"));
+        assert_eq!(shown, "", "{range}");
+    }
+    // Reads whose client names no session cannot be counted by session.
+    for range in ["1,2p", "3,4p", "5,6p", "7,8p"] {
+        let command = format!("sed -n {range} prices.py");
+        let rewritten = shell_rewrite(&root, "hook-codex", &root, &command).unwrap();
+        assert!(!rewritten.contains("--shell-session"), "{rewritten}");
+        assert_eq!(stderr(&sh_with_justless(&root, &rewritten)), "", "{range}");
+        let stdout = String::from_utf8(sh_stdout(&root, &command)).unwrap();
+        let event = json!({"hook_event_name":"PostToolUse","tool_name":"Bash","cwd":root,
+            "tool_input":{"command":command},"tool_response":bash_result(stdout.trim_end())});
+        assert_eq!(
+            agent_hook(&root, "hook-claude", "after-bash", event),
+            json!({})
+        );
+    }
+    // A read whose stderr joins its stdout prints no note and is not counted.
+    for range in ["1,2p", "3,4p"] {
+        assert_eq!(codex("codex-3", &format!("sed -n {range} prices.py")).1, "");
+    }
+    let joined = format!("{} 2>&1", rewrite("codex-3", "sed -n 5,6p prices.py"));
+    let output = sh_with_justless(&root, &joined);
+    assert_eq!(output.stdout, sh_stdout(&root, "sed -n 5,6p prices.py"));
+    assert_eq!(codex("codex-3", "sed -n 7,8p prices.py").1, hint);
+    // Claude Code runs each read itself, and the after-bash hook gives the note
+    // beside the result, which stays as it was.
+    let claude = |command: &str| {
+        let stdout = String::from_utf8(sh_stdout(&root, command)).unwrap();
+        let response = bash_result(stdout.trim_end_matches('\n'));
+        after_bash(&root, &root, command, response)
+    };
+    let note = json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
+        "additionalContext":hint.trim_end()}});
+    for (command, expected) in [
+        ("sed -n '300,330p' prices.py | cut -c1-120", json!({})),
+        ("sed -n 300,330p prices.py", json!({})),
+        ("head -n 12 prices.py", json!({})),
+        ("sed -n 340,350p prices.py | cut -b1-30", note),
+        ("sed -n 360,370p prices.py", json!({})),
+    ] {
+        assert_eq!(claude(command), expected, "{command}");
+    }
+}
+
 #[test]
 fn cat_cd_and_piped_reads_are_exact_or_outlined_like_ranges() {
     use serde_json::json;
