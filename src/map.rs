@@ -2,8 +2,9 @@
 //! index. It reads no source files, so its cost is the index refresh plus a
 //! few linear passes over symbols and links.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
 
@@ -11,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 
-use crate::context::{Report, relationship};
+use crate::context::{Report, Since, relationship};
 use crate::index::{Definition, Edge, Index};
 use crate::polyglot::Grammar;
 use crate::rust_syntax::Kind;
@@ -68,6 +69,27 @@ pub fn command() -> Command<'static> {
                 .requires("html")
                 .help("With --html, write the HTML explorer to PATH instead of stdout"),
         )
+        .arg(
+            Arg::new("cycles")
+                .long("cycles")
+                .conflicts_with_all(&["html", "explain", "changed"])
+                .help("List circular imports between files, shortest first"),
+        )
+        .arg(
+            Arg::new("changed")
+                .long("changed")
+                .requires("html")
+                .conflicts_with_all(&["cycles", "json"])
+                .help("With --html, show the blast radius of the Git changes: changed symbols, their callers and tests"),
+        )
+        .arg(
+            Arg::new("staged")
+                .long("staged")
+                .requires("changed")
+                .conflicts_with("base")
+                .help("With --changed, use staged changes"),
+        )
+        .arg(crate::base_arg().requires("changed").conflicts_with("staged"))
 }
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
@@ -87,13 +109,26 @@ pub(crate) fn run_with_index(
             .value_of("explain")
             .map(|symbol| index.select(symbol))
             .transpose()?;
+        let changed = matches
+            .is_present("changed")
+            .then(|| changed_view(workspace, index, matches))
+            .transpose()?;
         let title = workspace
             .root
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("repository");
-        let rendered = build_html(index, title, &workspace.invocation().files, focus);
+        let rendered = build_html(
+            index,
+            title,
+            &workspace.invocation().files,
+            focus,
+            changed.as_ref(),
+        );
+        if let Some(note) = changed.as_ref().and_then(|view| view.note.as_deref()) {
+            eprintln!("justless: {note}");
+        }
         let shown_bytes = if let Some(out) = matches.value_of_os("out") {
             let path = Path::new(out);
             std::fs::write(path, &rendered.html)
@@ -103,8 +138,14 @@ pub(crate) fn run_with_index(
             } else {
                 format!("{} communities", rendered.communities)
             };
+            let roles = match rendered.roles {
+                Some([changed, impacted, context]) => {
+                    format!(" · {changed} changed, {impacted} impacted, {context} context")
+                }
+                None => String::new(),
+            };
             let status = format!(
-                "Wrote {} · {} bytes · {} · {} · {comms}\n",
+                "Wrote {} · {} bytes · {} · {} · {comms}{roles}\n",
                 path.display(),
                 rendered.html.len(),
                 plural(rendered.nodes, "node"),
@@ -127,6 +168,9 @@ pub(crate) fn run_with_index(
         return Ok(());
     }
     let json = matches.is_present("json");
+    if matches.is_present("cycles") {
+        return cycles(workspace, index, budget, json);
+    }
     if let Some(symbol) = matches.value_of("explain") {
         return explain(workspace, index, symbol, budget, json);
     }
@@ -3683,7 +3727,391 @@ fn explain(
 }
 
 // ---------------------------------------------------------------------------
+// Circular imports: `justless map --cycles`
+
+/// Cycles kept per strongly connected component, and in all.
+const CYCLES_PER_COMPONENT: usize = 32;
+const MAX_CYCLES: usize = 256;
+/// Import links the cycle search may follow in all before it stops.
+const CYCLE_SEARCH_LINKS: usize = 8_000_000;
+
+/// Which files import which, in compressed sparse rows over [`FileIndex`] ids:
+/// file `a` imports file `b` when a certain import in `a` names a definition
+/// in `b`, or a module whose items are in `b`. Each row is sorted by file, so
+/// by path, and keeps the first line of the imports between the two files.
+struct Imports {
+    offsets: Vec<u32>,
+    targets: Vec<(u32, usize)>,
+    /// The first line where a file imports its own module. Importing an item
+    /// of the same file, as `use super::x` in a nested module does, is no
+    /// self-import.
+    itself: Vec<Option<usize>>,
+}
+
+impl Imports {
+    fn new(index: &Index, files: &FileIndex<'_>) -> Self {
+        let count = files.files.len();
+        // A Rust `mod x;` line declares a module whose items are in another file,
+        // so `use crate::x` imports that file and not the declaring one. Other
+        // modules, such as C# namespaces, hold their items in their own file.
+        let mut module_files = HashMap::<&str, usize>::new();
+        for (id, definition) in index.definitions.iter().enumerate() {
+            if let Some((parent, _)) = definition.qualified.rsplit_once("::") {
+                let file = module_files.entry(parent).or_insert(files.def_file[id]);
+                *file = (*file).min(files.def_file[id]);
+            }
+        }
+        let mut itself = vec![None::<usize>; count];
+        let mut links = Vec::new();
+        for edge in &index.edges {
+            if edge.kind != Kind::Import || edge.inferred {
+                continue;
+            }
+            let target = &index.definitions[edge.to];
+            let to = match target.kind.as_str() {
+                "module" => module_files
+                    .get(target.qualified.as_str())
+                    .copied()
+                    .unwrap_or(files.def_file[edge.to]),
+                _ => files.def_file[edge.to],
+            };
+            let from = files.id_of(&edge.location.file);
+            let line = edge.location.start;
+            if from != to {
+                links.push((from as u32, to as u32, line));
+            } else if target.kind == "file" {
+                let first = &mut itself[from];
+                *first = Some(first.map_or(line, |seen| seen.min(line)));
+            }
+        }
+        links.sort_unstable();
+        links.dedup_by_key(|link| (link.0, link.1));
+        let mut offsets = vec![0u32; count + 1];
+        for &(from, _, _) in &links {
+            offsets[from as usize + 1] += 1;
+        }
+        for file in 0..count {
+            offsets[file + 1] += offsets[file];
+        }
+        let targets = links.into_iter().map(|(_, to, line)| (to, line)).collect();
+        Self {
+            offsets,
+            targets,
+            itself,
+        }
+    }
+
+    fn of(&self, file: usize) -> &[(u32, usize)] {
+        &self.targets[self.offsets[file] as usize..self.offsets[file + 1] as usize]
+    }
+
+    /// The line in `from` that imports `to`, if it does.
+    fn import(&self, from: usize, to: usize) -> Option<usize> {
+        if from == to {
+            return self.itself[from];
+        }
+        let row = self.of(from);
+        let at = row
+            .binary_search_by_key(&(to as u32), |&(target, _)| target)
+            .ok()?;
+        Some(row[at].1)
+    }
+
+    /// Who imports each file, as rows of the same shape.
+    fn reversed(&self) -> (Vec<u32>, Vec<u32>) {
+        let count = self.offsets.len() - 1;
+        let mut offsets = vec![0u32; count + 1];
+        for &(to, _) in &self.targets {
+            offsets[to as usize + 1] += 1;
+        }
+        for file in 0..count {
+            offsets[file + 1] += offsets[file];
+        }
+        let mut sources = vec![0u32; self.targets.len()];
+        let mut cursor = offsets[..count].to_vec();
+        for from in 0..count {
+            for &(to, _) in self.of(from) {
+                sources[cursor[to as usize] as usize] = from as u32;
+                cursor[to as usize] += 1;
+            }
+        }
+        (offsets, sources)
+    }
+
+    /// Tarjan's strongly connected components with more than one file, or one
+    /// file that imports itself, each sorted, in the order of their first file.
+    fn components(&self) -> Vec<Vec<usize>> {
+        const UNSEEN: usize = usize::MAX;
+        let count = self.offsets.len() - 1;
+        let (mut order, mut low) = (vec![UNSEEN; count], vec![0usize; count]);
+        let mut on_stack = vec![false; count];
+        let (mut stack, mut calls, mut components) = (Vec::new(), Vec::new(), Vec::new());
+        let mut next = 0;
+        for root in 0..count {
+            if order[root] != UNSEEN {
+                continue;
+            }
+            calls.push((root, 0usize));
+            while let Some(&(file, at)) = calls.last() {
+                if at == 0 && order[file] == UNSEEN {
+                    (order[file], low[file]) = (next, next);
+                    next += 1;
+                    stack.push(file);
+                    on_stack[file] = true;
+                }
+                if let Some(&(target, _)) = self.of(file).get(at) {
+                    calls.last_mut().expect("a call in progress").1 += 1;
+                    let target = target as usize;
+                    if order[target] == UNSEEN {
+                        calls.push((target, 0));
+                    } else if on_stack[target] {
+                        low[file] = low[file].min(order[target]);
+                    }
+                    continue;
+                }
+                calls.pop();
+                if let Some(&(parent, _)) = calls.last() {
+                    low[parent] = low[parent].min(low[file]);
+                }
+                if low[file] == order[file] {
+                    let mut component = Vec::new();
+                    while let Some(member) = stack.pop() {
+                        on_stack[member] = false;
+                        component.push(member);
+                        if member == file {
+                            break;
+                        }
+                    }
+                    if component.len() > 1 || self.itself[file].is_some() {
+                        component.sort_unstable();
+                        components.push(component);
+                    }
+                }
+            }
+        }
+        components.sort_unstable_by_key(|component| component[0]);
+        components
+    }
+
+    /// The shortest cycle through each file of each component, listed once from
+    /// its first file: shortest first, then by its files in path order. Keeps
+    /// [`CYCLES_PER_COMPONENT`] per component and [`MAX_CYCLES`] in all, and
+    /// says how many more it found and whether it stopped searching early.
+    fn cycles(&self, components: &[Vec<usize>]) -> (Vec<Vec<usize>>, usize, bool) {
+        let count = self.offsets.len() - 1;
+        let (into_offsets, sources) = self.reversed();
+        let mut component_of = vec![usize::MAX; count];
+        for (id, component) in components.iter().enumerate() {
+            for &file in component {
+                component_of[file] = id;
+            }
+        }
+        // Links from each file back to the start file of the current search.
+        let mut hops = vec![u32::MAX; count];
+        let (mut reached, mut queue) = (Vec::new(), VecDeque::new());
+        let (mut followed, mut stopped) = (0usize, false);
+        let (mut kept, mut more) = (Vec::new(), 0usize);
+        'components: for (id, component) in components.iter().enumerate() {
+            let mut found = BTreeSet::new();
+            for &start in component {
+                if self.itself[start].is_some() {
+                    found.insert((1, vec![start]));
+                }
+                let next_of = |file: usize| self.of(file).iter().map(|&(to, _)| to as usize);
+                hops[start] = 0;
+                reached.push(start);
+                queue.push_back(start);
+                let mut shortest = u32::MAX;
+                while let Some(file) = queue.pop_front() {
+                    if hops[file] >= shortest {
+                        break;
+                    }
+                    let into =
+                        &sources[into_offsets[file] as usize..into_offsets[file + 1] as usize];
+                    for &source in into {
+                        followed += 1;
+                        let source = source as usize;
+                        if component_of[source] != id || hops[source] != u32::MAX {
+                            continue;
+                        }
+                        hops[source] = hops[file] + 1;
+                        reached.push(source);
+                        queue.push_back(source);
+                        if self.import(start, source).is_some() {
+                            shortest = shortest.min(hops[source]);
+                        }
+                    }
+                }
+                if shortest != u32::MAX {
+                    // Each step takes the first file one link nearer the start.
+                    let mut cycle = vec![start];
+                    for want in (1..=shortest).rev() {
+                        let last = *cycle.last().expect("the cycle has a start");
+                        let step = next_of(last)
+                            .find(|&to| component_of[to] == id && hops[to] == want)
+                            .expect("a shortest path continues");
+                        cycle.push(step);
+                    }
+                    let first = (0..cycle.len()).min_by_key(|&at| cycle[at]).unwrap_or(0);
+                    cycle.rotate_left(first);
+                    found.insert((cycle.len(), cycle));
+                }
+                for file in reached.drain(..) {
+                    hops[file] = u32::MAX;
+                }
+                queue.clear();
+                if followed > CYCLE_SEARCH_LINKS {
+                    stopped = true;
+                    more += found.len().saturating_sub(CYCLES_PER_COMPONENT);
+                    kept.extend(found.into_iter().take(CYCLES_PER_COMPONENT));
+                    break 'components;
+                }
+            }
+            more += found.len().saturating_sub(CYCLES_PER_COMPONENT);
+            kept.extend(found.into_iter().take(CYCLES_PER_COMPONENT));
+        }
+        kept.sort_unstable();
+        more += kept.len().saturating_sub(MAX_CYCLES);
+        kept.truncate(MAX_CYCLES);
+        (
+            kept.into_iter().map(|(_, cycle)| cycle).collect(),
+            more,
+            stopped,
+        )
+    }
+}
+
+/// The report of `map --cycles`: its header, a section of the shortest
+/// circular import chains between files, each link with the line that
+/// imports, and the JSON summary.
+fn build_cycles(index: &Index) -> (Vec<String>, Vec<Section>, Map<String, Value>) {
+    let files = FileIndex::new(index);
+    let imports = Imports::new(index, &files);
+    let components = imports.components();
+    let (cycles, more, stopped) = imports.cycles(&components);
+    let in_cycles: usize = components.iter().map(Vec::len).sum();
+    let path = |file: usize| files.files[file].path;
+    let mut summary = Map::new();
+    summary.insert("scc_count".into(), json!(components.len()));
+    summary.insert("affected_files".into(), json!(in_cycles));
+    summary.insert("cycles".into(), json!([]));
+    summary.insert("capped".into(), json!(stopped));
+    if components.is_empty() {
+        return (vec!["Import cycles: none".into()], Vec::new(), summary);
+    }
+    let mut section = Section::new("cycles", "Cycles · shortest first".into(), 0);
+    for cycle in &cycles {
+        let links: Vec<(usize, usize, usize)> = (0..cycle.len())
+            .map(|at| {
+                let (from, to) = (cycle[at], cycle[(at + 1) % cycle.len()]);
+                (from, to, imports.import(from, to).unwrap_or(0))
+            })
+            .collect();
+        let chain: String = links
+            .iter()
+            .map(|&(from, _, line)| format!("{}:{line} → ", path(from)))
+            .collect();
+        section.push(
+            format!("  {chain}{}", path(cycle[0])),
+            json!({
+                "length": cycle.len(),
+                "files": cycle.iter().map(|&file| path(file)).collect::<Vec<_>>(),
+                "edges": links.iter().map(|&(from, to, line)| json!({
+                    "from": path(from), "to": path(to), "line": line,
+                })).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    section.unlisted = more;
+    let header = format!(
+        "Import cycles: {}{} across {} ({})",
+        plural(cycles.len() + more, "cycle"),
+        if stopped { " or more" } else { "" },
+        plural(components.len(), "SCC"),
+        plural(in_cycles, "file"),
+    );
+    (vec![header], vec![section], summary)
+}
+
+/// `map --cycles`, within `budget`.
+fn cycles(workspace: &Workspace, index: &Index, budget: usize, json: bool) -> Result<()> {
+    let (header, sections, summary) = build_cycles(index);
+    let footer: Vec<String> = sections
+        .iter()
+        .map(|_| {
+            format!(
+                "Next: {} expand FILE LN-N shows the import at FILE:N",
+                workspace.invocation().files
+            )
+        })
+        .collect();
+    let (shown_bytes, shown) = emit_measured(
+        &header,
+        &sections,
+        &footer,
+        &[0][..sections.len()],
+        Fill::InOrder,
+        budget,
+        json.then_some(summary),
+    )?;
+    let files: BTreeSet<&str> = sections
+        .iter()
+        .zip(&shown)
+        .flat_map(|(section, &count)| &section.values[..count])
+        .flat_map(|cycle| cycle["files"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    crate::history::record_graph_files(workspace, "map", shown_bytes, files);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Offline interactive HTML graph explorer (`justless map --html`)
+
+/// What `map --html --changed` draws: the symbols the Git changes touch, and
+/// what the changes are compared with.
+struct ChangedView {
+    against: String,
+    files: usize,
+    seeds: Vec<usize>,
+    /// Why nothing is highlighted, when nothing is.
+    note: Option<String>,
+}
+
+/// The current Git changes as `review` and `affected --changes` find them.
+fn changed_view(workspace: &Workspace, index: &Index, matches: &ArgMatches) -> Result<ChangedView> {
+    let since = Since::resolve(
+        workspace,
+        matches.is_present("staged"),
+        matches.value_of("base"),
+    )?;
+    let changes = crate::context::changes(workspace, index, &since)?;
+    let (seeds, _) = crate::impact::changed_in(workspace, index, &changes);
+    let files = changes
+        .iter()
+        .map(|(file, _)| file.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let note = if changes.is_empty() {
+        Some(since.nothing_changed(workspace))
+    } else if seeds.is_empty() {
+        Some(format!(
+            "{} changed, outside any indexed symbol.",
+            plural(files, "file")
+        ))
+    } else {
+        None
+    };
+    Ok(ChangedView {
+        against: crate::review::scope_label(&since),
+        files,
+        seeds,
+        note,
+    })
+}
+
+/// Node roles of `map --html --changed`, by their number in `build_html`.
+const ROLES: [&str; 4] = ["", "changed", "impacted", "context"];
 
 const HTML_MAX_NODES: usize = 250;
 const HTML_MAX_EDGES: usize = 1200;
@@ -3697,6 +4125,8 @@ struct HtmlOutput {
     edges: usize,
     communities: usize,
     referenced_files: Vec<String>,
+    /// Changed, impacted and context nodes, with `--changed`.
+    roles: Option<[usize; 3]>,
 }
 
 /// Escapes text for safe insertion into HTML element content (such as `<title>`).
@@ -3743,10 +4173,16 @@ pub(crate) fn render_html(
     invocation: &str,
     focus: Option<usize>,
 ) -> String {
-    build_html(index, title, invocation, focus).html
+    build_html(index, title, invocation, focus, None).html
 }
 
-fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>) -> HtmlOutput {
+fn build_html(
+    index: &Index,
+    title: &str,
+    invocation: &str,
+    focus: Option<usize>,
+    changed: Option<&ChangedView>,
+) -> HtmlOutput {
     let graph = Graph::new(index, MAX_RANKED * 40);
     let all_bridges = find_bridges(&graph);
     let def_count = index.definitions.len();
@@ -3774,96 +4210,175 @@ fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>
         true
     }
 
-    if let Some(fid) = focus
-        && fid < def_count
-    {
-        try_add(&graph, &mut selected_mask, &mut selected, fid, true);
-        let mut incoming: Vec<(bool, usize)> = index
-            .incoming(fid)
-            .filter_map(|e| e.from.filter(|&u| u != fid).map(|u| (e.inferred, u)))
+    // With `--changed`, each node's role, numbered as in `ROLES`.
+    let mut role = Vec::<u8>::new();
+    let mut capped = false;
+    if let Some(view) = changed {
+        // The changed symbols, then their direct callers as `affected` walks
+        // them and the tests `review` lists, then what the changed symbols use.
+        let seeds: HashSet<usize> = view.seeds.iter().copied().collect();
+        let mut changed_ids = view.seeds.clone();
+        changed_ids.sort_by_key(|&id| graph.rank(id));
+        let walk = crate::impact::walk(index, &view.seeds, 1);
+        let mut callers: Vec<(bool, usize)> = walk
+            .levels
+            .first()
+            .into_iter()
+            .flatten()
+            .filter_map(|reach| match reach.dependent {
+                crate::impact::Dependent::Symbol(id) => Some((reach.possible, id)),
+                crate::impact::Dependent::Scope(_) => None,
+            })
             .collect();
-        incoming.sort_by_key(|&(inf, id)| (inf, graph.rank(id)));
-        incoming.dedup_by_key(|item| item.1);
-        for (_, id) in incoming.into_iter().take(HTML_FOCUS_NEIGHBORS) {
-            try_add(&graph, &mut selected_mask, &mut selected, id, false);
-        }
-        let mut outgoing: Vec<(bool, usize)> = index
-            .outgoing(fid)
-            .filter(|e| e.to != fid)
-            .map(|e| (e.inferred, e.to))
-            .collect();
-        outgoing.sort_by_key(|&(inf, id)| (inf, graph.rank(id)));
-        outgoing.dedup_by_key(|item| item.1);
-        for (_, id) in outgoing.into_iter().take(HTML_FOCUS_NEIGHBORS) {
-            try_add(&graph, &mut selected_mask, &mut selected, id, false);
-        }
-    }
-
-    for bridge in all_bridges.iter().take(HTML_MAX_BRIDGES) {
-        let need =
-            usize::from(!selected_mask[bridge.from_id]) + usize::from(!selected_mask[bridge.to_id]);
-        if selected.len() + need <= HTML_MAX_NODES {
-            try_add(
-                &graph,
-                &mut selected_mask,
-                &mut selected,
-                bridge.from_id,
-                false,
-            );
-            try_add(
-                &graph,
-                &mut selected_mask,
-                &mut selected,
-                bridge.to_id,
-                false,
-            );
-        }
-    }
-
-    for community in graph.communities.groups.iter().take(HTML_MAX_COMMUNITIES) {
-        if selected.len() >= HTML_MAX_NODES {
-            break;
-        }
-        let mut best: [Option<usize>; 2] = [None, None];
-        for &id in &community.members {
-            let key = (!central(graph.definition(id)), graph.rank(id));
-            if best[0].is_none_or(|b| key < (!central(graph.definition(b)), graph.rank(b))) {
-                best[1] = best[0];
-                best[0] = Some(id);
-            } else if best[1].is_none_or(|b| key < (!central(graph.definition(b)), graph.rank(b))) {
-                best[1] = Some(id);
+        callers.sort_by_key(|&(possible, id)| (possible, graph.rank(id)));
+        let mut nearest = BTreeMap::<usize, (usize, bool)>::new();
+        for &id in &view.seeds {
+            for (test, hops, possible) in crate::review::changed_symbol_tests(index, id) {
+                let entry = nearest.entry(test).or_insert((hops, possible));
+                *entry = (*entry).min((hops, possible));
             }
         }
-        for id in best.into_iter().flatten() {
-            try_add(&graph, &mut selected_mask, &mut selected, id, false);
-        }
-    }
-
-    if selected.len() < HTML_MAX_NODES {
-        let remaining_slots = HTML_MAX_NODES - selected.len();
-        let mut rest: Vec<usize> = (0..def_count)
-            .filter(|&id| !selected_mask[id] && graph.definition(id).kind != "file")
+        let mut tests: Vec<(usize, bool, usize)> = nearest
+            .into_iter()
+            .map(|(test, (hops, possible))| (hops, possible, test))
             .collect();
-        let rank_key = |id: usize| {
-            (
-                graph.def_meta(id).is_support,
-                !central(graph.definition(id)),
-                graph.rank(id),
-            )
-        };
-        if rest.len() > remaining_slots {
-            rest.select_nth_unstable_by_key(remaining_slots, |&id| rank_key(id));
-            rest.truncate(remaining_slots);
+        tests.sort_by_key(|&(hops, possible, test)| (hops, possible, graph.rank(test)));
+        let mut uses: Vec<(bool, usize)> = view
+            .seeds
+            .iter()
+            .flat_map(|&id| index.outgoing(id))
+            .filter(|edge| !seeds.contains(&edge.to))
+            .map(|edge| (edge.inferred, edge.to))
+            .collect();
+        uses.sort_by_key(|&(inferred, id)| (inferred, graph.rank(id)));
+        let impacted: HashSet<usize> = callers
+            .iter()
+            .map(|&(_, id)| id)
+            .chain(tests.iter().map(|&(_, _, id)| id))
+            .collect();
+        let offers = focus
+            .filter(|&id| id < def_count)
+            .map(|id| (id, true, false))
+            .into_iter()
+            .chain(changed_ids.into_iter().map(|id| (id, true, false)))
+            .chain(callers.into_iter().map(|(_, id)| (id, false, false)))
+            .chain(tests.into_iter().map(|(_, _, id)| (id, false, false)))
+            .chain(uses.into_iter().map(|(_, id)| (id, false, true)));
+        let mut context = 0;
+        for (id, allow_file, in_context) in offers {
+            if in_context && context == HTML_FOCUS_NEIGHBORS {
+                break;
+            }
+            let added = try_add(&graph, &mut selected_mask, &mut selected, id, allow_file);
+            // A changed symbol, caller or test left out for want of room.
+            capped |= !in_context && !selected_mask[id] && selected.len() >= HTML_MAX_NODES;
+            context += usize::from(added && in_context);
         }
-        rest.sort_unstable_by_key(|&id| rank_key(id));
-        for id in rest {
-            try_add(&graph, &mut selected_mask, &mut selected, id, false);
+        role = vec![0; def_count];
+        for &id in &selected {
+            role[id] = if seeds.contains(&id) {
+                1
+            } else if impacted.contains(&id) {
+                2
+            } else {
+                3
+            };
+        }
+    } else {
+        if let Some(fid) = focus
+            && fid < def_count
+        {
+            try_add(&graph, &mut selected_mask, &mut selected, fid, true);
+            let mut incoming: Vec<(bool, usize)> = index
+                .incoming(fid)
+                .filter_map(|e| e.from.filter(|&u| u != fid).map(|u| (e.inferred, u)))
+                .collect();
+            incoming.sort_by_key(|&(inf, id)| (inf, graph.rank(id)));
+            incoming.dedup_by_key(|item| item.1);
+            for (_, id) in incoming.into_iter().take(HTML_FOCUS_NEIGHBORS) {
+                try_add(&graph, &mut selected_mask, &mut selected, id, false);
+            }
+            let mut outgoing: Vec<(bool, usize)> = index
+                .outgoing(fid)
+                .filter(|e| e.to != fid)
+                .map(|e| (e.inferred, e.to))
+                .collect();
+            outgoing.sort_by_key(|&(inf, id)| (inf, graph.rank(id)));
+            outgoing.dedup_by_key(|item| item.1);
+            for (_, id) in outgoing.into_iter().take(HTML_FOCUS_NEIGHBORS) {
+                try_add(&graph, &mut selected_mask, &mut selected, id, false);
+            }
+        }
+
+        for bridge in all_bridges.iter().take(HTML_MAX_BRIDGES) {
+            let need = usize::from(!selected_mask[bridge.from_id])
+                + usize::from(!selected_mask[bridge.to_id]);
+            if selected.len() + need <= HTML_MAX_NODES {
+                try_add(
+                    &graph,
+                    &mut selected_mask,
+                    &mut selected,
+                    bridge.from_id,
+                    false,
+                );
+                try_add(
+                    &graph,
+                    &mut selected_mask,
+                    &mut selected,
+                    bridge.to_id,
+                    false,
+                );
+            }
+        }
+
+        for community in graph.communities.groups.iter().take(HTML_MAX_COMMUNITIES) {
+            if selected.len() >= HTML_MAX_NODES {
+                break;
+            }
+            let mut best: [Option<usize>; 2] = [None, None];
+            for &id in &community.members {
+                let key = (!central(graph.definition(id)), graph.rank(id));
+                if best[0].is_none_or(|b| key < (!central(graph.definition(b)), graph.rank(b))) {
+                    best[1] = best[0];
+                    best[0] = Some(id);
+                } else if best[1]
+                    .is_none_or(|b| key < (!central(graph.definition(b)), graph.rank(b)))
+                {
+                    best[1] = Some(id);
+                }
+            }
+            for id in best.into_iter().flatten() {
+                try_add(&graph, &mut selected_mask, &mut selected, id, false);
+            }
+        }
+
+        if selected.len() < HTML_MAX_NODES {
+            let remaining_slots = HTML_MAX_NODES - selected.len();
+            let mut rest: Vec<usize> = (0..def_count)
+                .filter(|&id| !selected_mask[id] && graph.definition(id).kind != "file")
+                .collect();
+            let rank_key = |id: usize| {
+                (
+                    graph.def_meta(id).is_support,
+                    !central(graph.definition(id)),
+                    graph.rank(id),
+                )
+            };
+            if rest.len() > remaining_slots {
+                rest.select_nth_unstable_by_key(remaining_slots, |&id| rank_key(id));
+                rest.truncate(remaining_slots);
+            }
+            rest.sort_unstable_by_key(|&id| rank_key(id));
+            for id in rest {
+                try_add(&graph, &mut selected_mask, &mut selected, id, false);
+            }
         }
     }
 
     selected.sort_unstable_by_key(|&id| {
         (
             focus != Some(id),
+            role.get(id).copied().unwrap_or(0),
             graph.def_meta(id).is_support,
             !central(graph.definition(id)),
             graph.rank(id),
@@ -4064,7 +4579,7 @@ fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>
             let meta = graph.def_meta(def_id);
             let comm = graph.communities.of[def_id].and_then(|cid| comm_to_idx[cid]);
             let pr = (graph.centrality.score[def_id] * 1000.0).round() / 1000.0;
-            json!({
+            let mut node = json!({
                 "id": idx,
                 "name": name(def),
                 "qualified": def.qualified,
@@ -4081,7 +4596,11 @@ fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>
                 "caller_files": graph.centrality.caller_files[def_id],
                 "caller_areas": graph.centrality.caller_areas[def_id],
                 "support": meta.is_support,
-            })
+            });
+            if let Some(&number) = role.get(def_id) {
+                node["role"] = json!(ROLES[usize::from(number)]);
+            }
+            node
         })
         .collect();
 
@@ -4104,7 +4623,14 @@ fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>
     languages.sort_by_key(|&(lang, count)| (Reverse(count), lang));
 
     let focus_symbol = focus_idx.map(|idx| name(graph.definition(selected[idx])));
-    let payload = json!({
+    let roles = changed.map(|_| {
+        let mut counts = [0usize; 3];
+        for &id in &selected {
+            counts[usize::from(role[id]) - 1] += 1;
+        }
+        counts
+    });
+    let mut payload = json!({
         "summary": {
             "title": title,
             "files": index.files.len(),
@@ -4127,18 +4653,45 @@ fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>
         "nodes": nodes_json,
         "edges": edges_json,
     });
+    if let (Some(view), Some([shown_changed, impacted, context])) = (changed, roles) {
+        payload["summary"]["changes"] = json!({
+            "against": view.against,
+            "files": view.files,
+            "symbols": view.seeds.len(),
+            "changed": shown_changed,
+            "impacted": impacted,
+            "context": context,
+            "capped": capped,
+            "note": view.note,
+        });
+    }
 
     let raw_json = serde_json::to_string(&payload).expect("map HTML payload serializes");
     let safe_json = escape_script_json(&raw_json);
-    let page_title = match focus_symbol {
-        Some(sym) => format!(
+    let page_title = match (changed, focus_symbol) {
+        (Some(view), _) => format!(
+            "Justless Map · changes against {} · {}",
+            escape_html_text(&view.against),
+            escape_html_text(title)
+        ),
+        (None, Some(sym)) => format!(
             "Justless Map · {} · {}",
             escape_html_text(sym),
             escape_html_text(title)
         ),
-        None => format!("Justless Map · {}", escape_html_text(title)),
+        (None, None) => format!("Justless Map · {}", escape_html_text(title)),
     };
-    let (before_title, rest) = HTML_TEMPLATE
+    // A constant addition, made before the single pass that places the title
+    // and data, so nothing from the repository is ever read as page code.
+    let template = match changed {
+        Some(_) => Cow::Owned(HTML_TEMPLATE.replacen(
+            HTML_CHANGED_ANCHOR,
+            &format!("{HTML_CHANGED_SCRIPT}{HTML_CHANGED_ANCHOR}"),
+            1,
+        )),
+        None => Cow::Borrowed(HTML_TEMPLATE),
+    };
+    let (before_title, rest) = template
         .split_once("__JUSTLESS_TITLE__")
         .expect("HTML template contains title placeholder");
     let (between, after_json) = rest
@@ -4167,6 +4720,7 @@ fn build_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>
         edges: edge_list.len(),
         communities: communities_json.len(),
         referenced_files,
+        roles,
     }
 }
 
@@ -4705,6 +5259,78 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
 </script>
 </body>
 </html>
+"##;
+
+/// The line of the page script before which `--changed` adds [`HTML_CHANGED_SCRIPT`].
+const HTML_CHANGED_ANCHOR: &str = "  const initTheme = window.matchMedia";
+
+/// What `--changed` adds to the page script: node roles in the legend, which
+/// filter the graph like communities, a ring in each role's color, the role of
+/// the selected node and a list of the changed symbols. It wraps the functions
+/// the page already calls by name, so every redraw and reset goes through it.
+const HTML_CHANGED_SCRIPT: &str = r##"  const ROLE_PILLS = [['changed', 'Changed', '#ef4444'], ['impacted', 'Impacted', '#f59e0b'], ['context', 'Context', '#94a3b8']];
+  const roleColor = Object.fromEntries(ROLE_PILLS.map(r => [r[0], r[2]]));
+  const changes = sum.changes;
+  state.role = null;
+  const overviewBar = renderCommBar, overviewDimmed = nodeDimmed, overviewDraw = draw, overviewSidebar = renderSidebar, overviewReset = resetBtn.onclick;
+  renderCommBar = () => {
+    overviewBar();
+    const pills = [el('span', 'stats', 'Changes against ' + changes.against + ' · ' + changes.files + (changes.files === 1 ? ' file' : ' files'))];
+    for (const [role, label, color] of ROLE_PILLS) {
+      const b = el('button', 'pill' + (state.role === role ? ' active' : '')); b.type = 'button';
+      const d = el('span', 'dot'); d.style.background = color;
+      b.append(d, document.createTextNode(label + ' (' + nodes.filter(n => n.role === role).length + ')'));
+      b.onclick = () => {
+        state.role = state.role === role ? null : role;
+        renderCommBar();
+        fitView(state.role === null ? nodes : nodes.filter(n => n.role === state.role));
+      };
+      pills.push(b);
+    }
+    commBar.prepend(...pills);
+  };
+  nodeDimmed = n => (state.role !== null && n.role !== state.role) || overviewDimmed(n);
+  draw = () => {
+    if (!nodes.length) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = getCss('--bg'); ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = getCss('--muted'); ctx.font = '14px system-ui,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(changes.note || 'No changed symbols to show.', W / 2, H / 2);
+      return;
+    }
+    overviewDraw();
+    ctx.save(); ctx.translate(cam.x, cam.y); ctx.scale(cam.k, cam.k);
+    for (const n of nodes) {
+      ctx.globalAlpha = nodeDimmed(n) ? 0.16 : 1;
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.5 / cam.k, 0, Math.PI * 2);
+      ctx.strokeStyle = roleColor[n.role] || getCss('--iso');
+      ctx.lineWidth = (n.role === 'changed' ? 2.8 : 1.6) / cam.k; ctx.stroke();
+    }
+    ctx.restore();
+  };
+  renderSidebar = () => {
+    overviewSidebar();
+    const n = state.selected !== null ? nodes[state.selected] : null;
+    if (n) {
+      const badges = sidebar.querySelector('.badges');
+      if (badges) badges.prepend(el('span', 'badge', n.role));
+      return;
+    }
+    const sec = el('div');
+    sec.appendChild(el('div', 'section-title', 'Changed symbols'));
+    const changed = nodes.filter(m => m.role === 'changed');
+    if (!changed.length) sec.appendChild(el('div', 'stats', changes.note || 'None in view'));
+    const box = el('div', 'list');
+    for (const m of changed.slice(0, 24)) {
+      const b = el('button', 'item'); b.type = 'button';
+      b.append(el('span', 'title', m.name), el('span', 'sub', m.file + ':' + m.start));
+      b.onclick = () => { state.selected = m.id; renderSidebar(); centerOn(m.id); };
+      box.appendChild(b);
+    }
+    sec.appendChild(box);
+    sidebar.prepend(sec);
+  };
+  resetBtn.onclick = () => { state.role = null; overviewReset(); };
 "##;
 
 #[cfg(test)]
@@ -5500,9 +6126,11 @@ mod tests {
         let map_html = command()
             .try_get_matches_from(["map", "--html", "--out", out_html.to_str().unwrap()])
             .unwrap();
+        let map_cycles = command().try_get_matches_from(["map", "--cycles"]).unwrap();
         run(&ws, &map_plain).unwrap();
         run(&ws, &map_explain).unwrap();
         run(&ws, &map_html).unwrap();
+        run(&ws, &map_cycles).unwrap();
 
         let review_plain = crate::review::command()
             .try_get_matches_from(["review"])
@@ -5514,8 +6142,8 @@ mod tests {
         crate::review::run(&ws, &review_json).unwrap();
 
         let usage = crate::history::graph_usage(&ws);
-        assert_eq!(usage.calls, 5, "{usage:?}");
-        assert_eq!(usage.by_command.get("map"), Some(&3), "{usage:?}");
+        assert_eq!(usage.calls, 6, "{usage:?}");
+        assert_eq!(usage.by_command.get("map"), Some(&4), "{usage:?}");
         assert_eq!(usage.by_command.get("review"), Some(&2), "{usage:?}");
         assert!(usage.shown_bytes > 0, "{usage:?}");
         let min_expected_ref = (modified_core.len() + api_src.len()) as u64;
@@ -5529,11 +6157,349 @@ mod tests {
         assert!(!ws.state.exists());
         run_with_index(&ws, &index, &map_plain, 4096).unwrap();
         explain(&ws, &index, "compute_total", 4096, false).unwrap();
+        cycles(&ws, &index, 4096, true).unwrap();
         let since = crate::context::Since::resolve(&ws, false, None).unwrap();
         crate::review::run_with_index(&ws, &index, &since, 2, 4096, false).unwrap();
         assert!(
             !ws.state.exists(),
             "map and review must stay silent and not create .justless/ when absent"
         );
+    }
+    fn render_cycles(index: &Index, budget: usize) -> String {
+        let (header, sections, _) = build_cycles(index);
+        let footer: Vec<String> = sections
+            .iter()
+            .map(|_| "Next: justless expand FILE LN-N shows the import at FILE:N".to_owned())
+            .collect();
+        let order = &[0][..sections.len()];
+        let shown = fit(&header, &sections, &footer, order, Fill::InOrder, budget);
+        let mut report = Report::new(budget);
+        render(&header, &sections, &footer, &shown, &mut |line| {
+            report.line(line)
+        });
+        report.into_string()
+    }
+
+    #[test]
+    fn cycles_are_none_for_a_dag_and_for_imports_within_one_file() {
+        let (_dir, index) = write_repo(&[
+            (
+                "pkg/a.py",
+                "from pkg.b import fb\n\ndef fa():\n    return fb()\n",
+            ),
+            ("pkg/b.py", "def fb():\n    return 1\n"),
+            (
+                "src/lib.rs",
+                "pub fn helper() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    use super::helper;\n\n    #[test]\n    fn helps() {\n        assert_eq!(helper(), 1);\n    }\n}\n",
+            ),
+        ]);
+        assert_eq!(render_cycles(&index, 4096), "Import cycles: none\n");
+        let (_, sections, summary) = build_cycles(&index);
+        assert!(sections.is_empty());
+        assert_eq!(
+            Value::Object(summary),
+            json!({"scc_count": 0, "affected_files": 0, "cycles": [], "capped": false})
+        );
+    }
+
+    #[test]
+    fn cycles_list_each_files_shortest_chain_shortest_first_then_by_path() {
+        let (_dir, index) = write_repo(&[
+            (
+                "lib/x.py",
+                "from lib.y import fy\n\ndef fx():\n    return fy()\n",
+            ),
+            (
+                "lib/y.py",
+                "from lib.x import fx\n\ndef fy():\n    return 1\n",
+            ),
+            (
+                "pkg/a.py",
+                "from pkg.b import fb\n\ndef fa():\n    return fb()\n",
+            ),
+            (
+                "pkg/b.py",
+                "from pkg.a import fa\n\ndef fb():\n    return 1\n",
+            ),
+            // c → e → d → c, listed from its first file in import order.
+            (
+                "pkg/c.py",
+                "from pkg.e import fe\n\ndef fc():\n    return fe()\n",
+            ),
+            (
+                "pkg/d.py",
+                "from pkg.c import fc\n\ndef fd():\n    return fc()\n",
+            ),
+            (
+                "pkg/e.py",
+                "from pkg.d import fd\n\ndef fe():\n    return fd()\n",
+            ),
+            // Imports a cycle without being on one.
+            (
+                "pkg/f.py",
+                "from pkg.a import fa\n\ndef ff():\n    return fa()\n",
+            ),
+            // One component: m1 ⇄ m2 is the shortest chain through m1 and m2, and
+            // m1 → m2 → m3 → m4 → m1 through m3 and m4.
+            (
+                "ring/m1.py",
+                "from ring.m2 import g2\n\ndef g1():\n    return 1\n",
+            ),
+            (
+                "ring/m2.py",
+                "from ring.m1 import g1\nfrom ring.m3 import g3\n\ndef g2():\n    return 1\n",
+            ),
+            (
+                "ring/m3.py",
+                "from ring.m4 import g4\n\ndef g3():\n    return 1\n",
+            ),
+            (
+                "ring/m4.py",
+                "from ring.m1 import g1\n\ndef g4():\n    return 1\n",
+            ),
+            // An explicit self-import.
+            (
+                "web/self.ts",
+                "import { x } from './self';\nexport const y = 1;\nexport const x = 2;\n",
+            ),
+        ]);
+        assert_eq!(
+            render_cycles(&index, 4096),
+            concat!(
+                "Import cycles: 6 cycles across 5 SCCs (12 files)\n",
+                "Cycles · shortest first\n",
+                "  web/self.ts:1 → web/self.ts\n",
+                "  lib/x.py:1 → lib/y.py:1 → lib/x.py\n",
+                "  pkg/a.py:1 → pkg/b.py:1 → pkg/a.py\n",
+                "  ring/m1.py:1 → ring/m2.py:1 → ring/m1.py\n",
+                "  pkg/c.py:1 → pkg/e.py:1 → pkg/d.py:1 → pkg/c.py\n",
+                "  ring/m1.py:1 → ring/m2.py:2 → ring/m3.py:1 → ring/m4.py:1 → ring/m1.py\n",
+                "Next: justless expand FILE LN-N shows the import at FILE:N\n",
+            )
+        );
+
+        let (_, sections, summary) = build_cycles(&index);
+        assert_eq!(summary["scc_count"], 5);
+        assert_eq!(summary["affected_files"], 12);
+        assert_eq!(summary["capped"], false);
+        let values = &sections[0].values;
+        assert_eq!(
+            values[0],
+            json!({"length": 1, "files": ["web/self.ts"],
+                "edges": [{"from": "web/self.ts", "to": "web/self.ts", "line": 1}]})
+        );
+        assert_eq!(values[5]["length"], 4);
+        assert_eq!(
+            values[5]["edges"][1],
+            json!({"from": "ring/m2.py", "to": "ring/m3.py", "line": 2})
+        );
+        let again = build_cycles(&index).1;
+        assert_eq!(again[0].lines, sections[0].lines, "deterministic");
+
+        // A tight budget keeps the shortest chains and counts the rest.
+        let tight = render_cycles(&index, 260);
+        assert!(tight.starts_with("Import cycles: 6 cycles"), "{tight}");
+        assert!(tight.contains("  web/self.ts:1 → web/self.ts\n"), "{tight}");
+        assert!(!tight.contains("ring/m3.py"), "{tight}");
+        assert!(tight.contains("  … +"), "{tight}");
+        assert!(tight.len() <= 260, "{tight}");
+    }
+
+    #[test]
+    fn changed_html_marks_roles_and_other_pages_stay_without_them() {
+        let (_dir, index) = write_repo(&[
+            (
+                "src/core.py",
+                "def compute_total(x):\n    return helper(x) + 1\n\ndef helper(x):\n    return x\n",
+            ),
+            (
+                "src/api.py",
+                "from src.core import compute_total\n\ndef handle_request():\n    return compute_total(41)\n",
+            ),
+            (
+                "tests/test_api.py",
+                "from src.api import handle_request\n\ndef test_handle_request():\n    assert handle_request() == 42\n",
+            ),
+            ("src/other.py", "def unrelated():\n    return 0\n"),
+        ]);
+        let view = ChangedView {
+            against: "HEAD".into(),
+            files: 1,
+            seeds: vec![index.select("compute_total").unwrap()],
+            note: None,
+        };
+        let rendered = build_html(&index, "demo", "justless", None, Some(&view));
+        assert_eq!(rendered.roles, Some([1, 2, 1]));
+        let html = rendered.html;
+        assert_eq!(html.matches("</script>").count(), 2);
+        assert_eq!(html.matches("const ROLE_PILLS").count(), 1);
+        assert!(html.contains("<title>Justless Map · changes against HEAD · demo</title>"));
+        let payload = extract_embedded_json(&html);
+        let roles: BTreeMap<&str, &str> = payload["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["name"].as_str().unwrap(), n["role"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            roles,
+            BTreeMap::from([
+                ("compute_total", "changed"),
+                ("handle_request", "impacted"),
+                ("helper", "context"),
+                ("test_handle_request", "impacted"),
+            ])
+        );
+        assert_eq!(payload["nodes"][0]["name"], "compute_total");
+        assert_eq!(
+            payload["summary"]["changes"],
+            json!({"against": "HEAD", "files": 1, "symbols": 1, "changed": 1, "impacted": 2,
+                "context": 1, "capped": false, "note": null})
+        );
+
+        // Without --changed the page has no roles and no role script.
+        let plain = render_html(&index, "demo", "justless", None);
+        assert!(!plain.contains("ROLE_PILLS"));
+        let payload = extract_embedded_json(&plain);
+        assert!(payload["summary"].get("changes").is_none());
+        assert!(
+            payload["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n.get("role").is_none())
+        );
+
+        // Nothing changed: an empty page that says so.
+        let clean = ChangedView {
+            against: "staged".into(),
+            files: 0,
+            seeds: Vec::new(),
+            note: Some("No changed files.".into()),
+        };
+        let rendered = build_html(&index, "demo", "justless", None, Some(&clean));
+        assert_eq!(rendered.roles, Some([0, 0, 0]));
+        let payload = extract_embedded_json(&rendered.html);
+        assert_eq!(payload["nodes"], json!([]));
+        assert_eq!(payload["summary"]["changes"]["note"], "No changed files.");
+    }
+
+    #[test]
+    fn changed_html_stays_within_the_node_cap() {
+        let source: String = (0..300)
+            .map(|i| format!("def step_{i:03}():\n    return {i}\n\n"))
+            .collect();
+        let (_dir, index) = write_repo(&[("src/steps.py", source.as_str())]);
+        let seeds: Vec<usize> = (0..index.definitions.len())
+            .filter(|&id| index.definitions[id].kind != "file")
+            .collect();
+        assert_eq!(seeds.len(), 300);
+        let view = ChangedView {
+            against: "HEAD".into(),
+            files: 1,
+            seeds,
+            note: None,
+        };
+        let rendered = build_html(&index, "demo", "justless", None, Some(&view));
+        assert_eq!(rendered.nodes, HTML_MAX_NODES);
+        assert_eq!(rendered.roles, Some([HTML_MAX_NODES, 0, 0]));
+        let payload = extract_embedded_json(&rendered.html);
+        assert_eq!(payload["summary"]["changes"]["capped"], true);
+        assert_eq!(payload["summary"]["changes"]["symbols"], 300);
+    }
+
+    #[test]
+    fn changed_html_escapes_hostile_refs_files_and_symbols() {
+        let (_dir, mut index) = write_repo(&[(
+            "src/app.py",
+            "def safe_helper():\n    return 1\n\ndef entry():\n    return safe_helper()\n",
+        )]);
+        let xss = "</script><img src=x onerror=alert(1)>";
+        let weird = format!("{xss}<!-- & \u{2028}\u{2029} -->");
+        let old_file = index.definitions[0].location.file.clone();
+        if let Some(content) = index.files.remove(&old_file) {
+            index.files.insert(format!("evil/{xss}.py"), content);
+        }
+        for def in &mut index.definitions {
+            def.location.file = format!("evil/{xss}.py");
+            def.qualified = if def.kind == "file" {
+                format!("evil/{xss}.py")
+            } else {
+                format!("evil/{xss}.py::{weird}")
+            };
+        }
+        for edge in &mut index.edges {
+            edge.location.file = format!("evil/{xss}.py");
+        }
+        let view = ChangedView {
+            against: format!("base {weird} @ abc1234"),
+            files: 1,
+            seeds: (0..index.definitions.len()).collect(),
+            note: Some(format!("No changed files against {weird}.")),
+        };
+        let html = build_html(&index, &weird, "justless", None, Some(&view)).html;
+        assert!(
+            !html.contains(xss),
+            "unescaped XSS payload appeared in HTML"
+        );
+        assert!(!html.contains("<img src=x"), "unescaped <img> tag appeared");
+        assert!(
+            !html.contains("<!-- &"),
+            "unescaped comment opener appeared"
+        );
+        assert!(!html.contains('\u{2028}') && !html.contains('\u{2029}'));
+        assert_eq!(html.matches("</script>").count(), 2);
+        let payload = extract_embedded_json(&html);
+        assert_eq!(payload["summary"]["changes"]["against"], view.against);
+        assert_eq!(payload["summary"]["changes"]["note"], view.note.unwrap());
+        assert!(
+            payload["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["name"] == weird && n["role"] == "changed")
+        );
+    }
+
+    #[test]
+    fn changed_script_is_constant_offline_code_added_at_one_anchor() {
+        assert_eq!(HTML_TEMPLATE.matches(HTML_CHANGED_ANCHOR).count(), 1);
+        for forbidden in [
+            "__JUSTLESS_TITLE__",
+            "__JUSTLESS_JSON__",
+            "</script",
+            "<!--",
+            "http:",
+            "https:",
+            "innerHTML",
+            "fetch(",
+            "eval(",
+        ] {
+            assert!(!HTML_CHANGED_SCRIPT.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn map_cycles_and_changed_flags_combine_only_as_documented() {
+        let parses = |args: &[&str]| command().try_get_matches_from(args).is_ok();
+        assert!(parses(&["map", "--cycles", "--json", "--budget", "900"]));
+        assert!(!parses(&["map", "--cycles", "--html"]));
+        assert!(!parses(&["map", "--cycles", "--explain", "f"]));
+        assert!(!parses(&["map", "--cycles", "--html", "--changed"]));
+        assert!(parses(&["map", "--html", "--changed", "--out", "p.html"]));
+        assert!(parses(&["map", "--html", "--changed", "--staged"]));
+        assert!(parses(&["map", "--html", "--changed", "--base", "main"]));
+        assert!(!parses(&["map", "--changed"]));
+        assert!(!parses(&["map", "--html", "--changed", "--json"]));
+        assert!(!parses(&["map", "--html", "--staged"]));
+        assert!(!parses(&["map", "--html", "--base", "main"]));
+        assert!(!parses(&[
+            "map",
+            "--html",
+            "--changed",
+            "--staged",
+            "--base",
+            "main"
+        ]));
     }
 }

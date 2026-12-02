@@ -2005,6 +2005,11 @@ impl Since {
         let Some(name) = base else {
             return Ok(if staged { Since::Staged } else { Since::Head });
         };
+        // `--end-of-options` below keeps such a name from being read as an option.
+        ensure!(
+            !name.starts_with('-'),
+            "--base {name}: a Git ref cannot start with '-'"
+        );
         let inside = workspace.git(&["rev-parse", "--is-inside-work-tree"])?;
         ensure!(
             inside.status.success() && inside.stdout.starts_with(b"true"),

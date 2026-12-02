@@ -397,6 +397,9 @@ impl Server {
             Some(Value::Object(arguments)) => arguments,
             Some(_) => return Err(RpcError::params("arguments must be an object")),
         };
+        if let Some(message) = exclusive(tool.name, arguments) {
+            return Err(RpcError::params(message));
+        }
         Ok(match tool.argv(arguments) {
             Ok(mut argv) => {
                 if uses_session(tool.name, arguments) {
@@ -737,6 +740,24 @@ struct Param {
 /// Validates how a tool's arguments combine.
 type Check = fn(&Map<String, Value>) -> Result<(), String>;
 
+/// Arguments a tool never takes together, as (tool, argument, argument). A call
+/// that sets both is malformed, an invalid-params error rather than a tool error.
+const EXCLUSIVE: &[(&str, &str, &str)] = &[("map", "cycles", "explain")];
+
+/// The pair of [`EXCLUSIVE`] arguments a call sets, if it sets one. `false` and
+/// `null` leave an argument unset.
+fn exclusive(tool: &str, arguments: &Map<String, Value>) -> Option<String> {
+    let set = |name: &str| {
+        arguments
+            .get(name)
+            .is_some_and(|value| !matches!(value, Value::Null | Value::Bool(false)))
+    };
+    EXCLUSIVE
+        .iter()
+        .find(|&&(name, one, other)| name == tool && set(one) && set(other))
+        .map(|(_, one, other)| format!("{tool}: `{one}` cannot be combined with `{other}`"))
+}
+
 struct Tool {
     name: &'static str,
     command: &'static str,
@@ -921,9 +942,10 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "map",
         command: "map",
-        description: "Start here to orient: PageRank hubs, communities, explain.",
+        description: "Start here to orient: PageRank hubs, communities.",
         params: &[
-            option("explain", "explain", Kind::Text, "Explain symbol"),
+            option("explain", "explain", Kind::Text, "Symbol"),
+            option("cycles", "cycles", Kind::Flag, ""),
             BUDGET,
         ],
         check: None,
@@ -2268,6 +2290,61 @@ mod tests {
         assert!(desc("pack").contains("before raw reads"));
         assert!(desc("affected").contains("Blast radius"));
         assert!(desc("review").contains("Blast-radius") && desc("review").contains("untested"));
+    }
+
+    #[test]
+    fn map_cycles_is_a_flag_that_excludes_explain() {
+        let definition = tool("map").definition();
+        let properties = definition["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            ["explain", "cycles", "budget"]
+        );
+        assert_eq!(properties["cycles"]["type"], "boolean");
+        let defs: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
+        let bytes = serde_json::to_string(&defs).unwrap().len();
+        assert!(bytes < 6_200, "tools/list grew to {bytes} bytes");
+
+        let argv = |arguments: Value| tool("map").argv(&map(arguments));
+        assert_eq!(
+            argv(json!({"cycles": true, "budget": 900})).unwrap(),
+            ["map", "--cycles", "--budget=900"]
+        );
+        assert_eq!(argv(json!({"cycles": false})).unwrap(), ["map"]);
+        // The HTML explorer writes files, so it stays out of reach.
+        for hidden in ["html", "out", "changed", "staged", "base"] {
+            assert!(argv(json!({hidden: true})).is_err(), "{hidden}");
+        }
+
+        let both = map(json!({"cycles": true, "explain": "f"}));
+        assert_eq!(
+            exclusive("map", &both).as_deref(),
+            Some("map: `cycles` cannot be combined with `explain`")
+        );
+        assert_eq!(exclusive("context", &both), None);
+        for unset in [json!(false), Value::Null] {
+            let cycles_unset = map(json!({"cycles": unset, "explain": "f"}));
+            assert_eq!(exclusive("map", &cycles_unset), None);
+            let explain_unset = map(json!({"cycles": true, "explain": unset}));
+            assert_eq!(exclusive("map", &explain_unset), None);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::discover_from(temp.path()).unwrap();
+        let mut server = Server {
+            root: ws.root.clone(),
+            workspace: ws,
+            exe: PathBuf::from("justless"),
+            session: new_session(),
+            initialized: true,
+            version: Some(LEGACY_VERSIONS[0]),
+        };
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "map", "arguments": {"cycles": true, "explain": "f"}}});
+        let reply = server
+            .handle(request.to_string().as_bytes())
+            .expect("JSON-RPC error reply");
+        assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{reply}");
     }
 
     #[test]

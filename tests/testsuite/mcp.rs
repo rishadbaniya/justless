@@ -1166,3 +1166,58 @@ fn mcp_session_dedups_repeated_context_and_pack_calls_until_fresh() {
         "{sym_new}"
     );
 }
+
+#[test]
+fn map_cycles_over_mcp_and_cycles_with_explain_is_invalid() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    for (file, content) in [
+        (
+            "app/a.py",
+            "from app.b import fb\n\ndef fa():\n    return fb()\n",
+        ),
+        (
+            "app/b.py",
+            "from app.a import fa\n\ndef fb():\n    return 1\n",
+        ),
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let lines = [
+        legacy_initialize(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+        request("list", "tools/list", json!({})),
+        call("cycles", "map", json!({"cycles": true, "budget": 600})),
+        call("both", "map", json!({"cycles": true, "explain": "fa"})),
+        call(
+            "explain",
+            "map",
+            json!({"cycles": false, "explain": "fa", "budget": 600}),
+        ),
+    ];
+    let responses = exchange(root, &lines);
+
+    let tools = by_id(&responses, "list")["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let bytes = serde_json::to_string(tools).unwrap().len();
+    assert!(bytes < 6_200, "tools/list is {bytes} bytes");
+    let map = &find_tool(tools, "map")["inputSchema"]["properties"];
+    let names: Vec<&String> = map.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["explain", "cycles", "budget"]);
+    assert_eq!(map["cycles"]["type"], "boolean");
+
+    let cycles = succeeded(by_id(&responses, "cycles"));
+    starts(&cycles, "Import cycles: 1 cycle across 1 SCC (2 files)\n");
+    has(&cycles, "  app/a.py:1 → app/b.py:1 → app/a.py\n");
+
+    let both = by_id(&responses, "both");
+    assert_eq!(both["error"]["code"], -32602, "{both}");
+    has(
+        both["error"]["message"].as_str().unwrap(),
+        "`cycles` cannot be combined with `explain`",
+    );
+    starts(&succeeded(by_id(&responses, "explain")), "Explain · ");
+}

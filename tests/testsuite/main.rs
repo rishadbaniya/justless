@@ -18,6 +18,7 @@ mod hook_fixes;
 mod js_reports;
 mod known_commands;
 mod lookup;
+mod map_views;
 mod mcp;
 mod mixed_lists;
 mod nested_reads;

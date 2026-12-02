@@ -40,6 +40,8 @@ const RESERVE: usize = 25;
 const FILTERS: usize = 8;
 /// Maximum symbol name bytes in compact lines.
 const NAME_BYTES: usize = 80;
+/// The fewest hops `review` walks from a changed symbol to the tests that reach it.
+const TEST_WALK: usize = 4;
 
 pub fn command() -> Command<'static> {
     Command::new("review")
@@ -916,6 +918,13 @@ struct TestFileHit {
 type TestHit = (usize, usize, bool);
 type SymbolTests = (Vec<TestHit>, BTreeMap<String, TestFileHit>);
 
+/// The tests `review` lists for the changed symbol `id` at its default depth,
+/// which walks [`TEST_WALK`] hops: each test symbol, its hops and whether a
+/// link on the way is inferred.
+pub(crate) fn changed_symbol_tests(index: &Index, id: usize) -> Vec<(usize, usize, bool)> {
+    tests_for_symbol(index, id, TEST_WALK).0
+}
+
 /// Tests reaching one specific symbol `id`: returns `(test_symbol_ids, test_file_hits)`.
 fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests {
     let definitions = &index.definitions;
@@ -1254,7 +1263,7 @@ struct BlastItem<'a> {
     via_bridge: bool,
 }
 
-fn scope_label(since: &Since) -> String {
+pub(crate) fn scope_label(since: &Since) -> String {
     match since {
         Since::Head => "HEAD".to_owned(),
         Since::Staged => "staged".to_owned(),
@@ -2055,7 +2064,7 @@ fn render_review_with_files(
                 bridge_ids.insert(id);
             }
 
-            let (sym_tests, sym_files) = tests_for_symbol(index, id, depth.max(4));
+            let (sym_tests, sym_files) = tests_for_symbol(index, id, depth.max(TEST_WALK));
             let reachable_tests = sym_tests.len() + sym_files.len();
             for (tid, hops, possible) in sym_tests {
                 keep_test(tid, hops, possible);
