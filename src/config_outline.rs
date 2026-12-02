@@ -19,6 +19,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::view_util::short_slice;
+
 /// Byte threshold above which single-line/minified JSON, CSS, or XML files
 /// still produce structural sections using exact byte spans.
 const MINIFIED_THRESHOLD: usize = 2000;
@@ -136,18 +138,27 @@ fn line_text<'a>(text: &'a str, line_starts: &[usize], line: usize) -> &'a str {
         .unwrap_or_else(|| text[start..end].trim_end_matches(['\n', '\r']))
 }
 
+/// The length of a leading byte order mark, where a scan of `text` starts.
+fn bom_len(text: &str) -> usize {
+    if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    }
+}
+
+/// The index of the first `\n` in `bytes` from `i` on, or the end of `bytes`.
+fn line_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
 fn line_of(line_starts: &[usize], offset: usize) -> usize {
     line_starts
         .partition_point(|&start| start <= offset)
         .saturating_sub(1)
-}
-
-fn char_floor(text: &str, mut idx: usize) -> usize {
-    idx = idx.min(text.len());
-    while idx > 0 && !text.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 fn compact_ws(text: &str) -> String {
@@ -161,8 +172,7 @@ fn clip_label(text: &str, max: usize) -> String {
     if max < 4 {
         return String::new();
     }
-    let end = char_floor(text, max - 3);
-    format!("{}…", text[..end].trim_end())
+    format!("{}…", short_slice(text, max - 3).trim_end())
 }
 
 /// Expand `start..end` to full lines when only whitespace precedes `start` on
@@ -1309,6 +1319,57 @@ fn yaml_single_doc_sections(
     out
 }
 
+/// The section of the YAML key `name` on line `first`, which runs to line
+/// `next`, with the key's line as its header when the key has an inline value.
+fn yaml_key_section(
+    text: &str,
+    line_starts: &[usize],
+    name: String,
+    kind: &'static str,
+    first: usize,
+    next: usize,
+) -> Section {
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let has_inline_value = yaml_mapping_key(line_text(text, line_starts, first).trim())
+        .is_some_and(|(_, rest)| !rest.is_empty());
+    Section {
+        name,
+        kind,
+        bytes: offset(first)..offset(next),
+        signature_start: offset(first),
+        header_end: if has_inline_value {
+            offset(first + 1)
+        } else {
+            offset(first)
+        },
+    }
+}
+
+/// Adds a `KEY.CHILD` section for each child key of the YAML mapping `key` on
+/// lines `first..next`, when it spans 10 or more lines of real subsections.
+fn yaml_child_sections(
+    text: &str,
+    line_starts: &[usize],
+    key: &str,
+    first: usize,
+    next: usize,
+    out: &mut Vec<Section>,
+) {
+    if next.saturating_sub(first) >= 10
+        && let Some(child_indent) = yaml_first_child_indent(text, line_starts, first + 1, next)
+    {
+        let children = yaml_keys_at_indent(text, line_starts, first + 1, next, child_indent);
+        if should_expand_children(children.len(), next, &children) {
+            for (cpos, (cfirst, ckey)) in children.iter().enumerate() {
+                let cnext = children.get(cpos + 1).map_or(next, |c| c.0);
+                let name = format!("{key}.{ckey}");
+                let section = yaml_key_section(text, line_starts, name, "section", *cfirst, cnext);
+                out.push(section);
+            }
+        }
+    }
+}
+
 fn should_expand_children(count: usize, parent_end: usize, children: &[(usize, String)]) -> bool {
     if !(2..=64).contains(&count) {
         return false;
@@ -1904,19 +1965,8 @@ fn github_actions_yaml_sections(
     let mut out = Vec::new();
     for (pos, (first, key)) in top_keys.iter().enumerate() {
         let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
-        let has_inline_value = yaml_mapping_key(line_text(text, line_starts, *first).trim())
-            .is_some_and(|(_, rest)| !rest.is_empty());
-        out.push(Section {
-            name: key.clone(),
-            kind: "key",
-            bytes: offset(*first)..offset(next),
-            signature_start: offset(*first),
-            header_end: if has_inline_value {
-                offset(*first + 1)
-            } else {
-                offset(*first)
-            },
-        });
+        let section = yaml_key_section(text, line_starts, key.clone(), "key", *first, next);
+        out.push(section);
 
         if key == "jobs" {
             for job in &jobs {
@@ -1944,29 +1994,8 @@ fn github_actions_yaml_sections(
         } else if !yaml_key_is_escaped(line_text(text, line_starts, *first), key)
             && !yaml_is_secret_data_key(key)
             && key != "secrets"
-            && next.saturating_sub(*first) >= 10
-            && let Some(child_indent) = yaml_first_child_indent(text, line_starts, *first + 1, next)
         {
-            let children = yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
-            if should_expand_children(children.len(), next, &children) {
-                for (cpos, (cfirst, ckey)) in children.iter().enumerate() {
-                    let cnext = children.get(cpos + 1).map_or(next, |c| c.0);
-                    let child_has_value =
-                        yaml_mapping_key(line_text(text, line_starts, *cfirst).trim())
-                            .is_some_and(|(_, rest)| !rest.is_empty());
-                    out.push(Section {
-                        name: format!("{key}.{ckey}"),
-                        kind: "section",
-                        bytes: offset(*cfirst)..offset(cnext),
-                        signature_start: offset(*cfirst),
-                        header_end: if child_has_value {
-                            offset(*cfirst + 1)
-                        } else {
-                            offset(*cfirst)
-                        },
-                    });
-                }
-            }
+            yaml_child_sections(text, line_starts, key, *first, next, &mut out);
         }
     }
 
@@ -2185,19 +2214,8 @@ fn openapi_yaml_sections(
     let mut out = Vec::new();
     for (pos, (first, key)) in top_keys.iter().enumerate() {
         let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
-        let has_inline_value = yaml_mapping_key(line_text(text, line_starts, *first).trim())
-            .is_some_and(|(_, rest)| !rest.is_empty());
-        out.push(Section {
-            name: key.clone(),
-            kind: "key",
-            bytes: offset(*first)..offset(next),
-            signature_start: offset(*first),
-            header_end: if has_inline_value {
-                offset(*first + 1)
-            } else {
-                offset(*first)
-            },
-        });
+        let section = yaml_key_section(text, line_starts, key.clone(), "key", *first, next);
+        out.push(section);
 
         match key.as_str() {
             "paths" | "webhooks" => {
@@ -2304,34 +2322,7 @@ fn openapi_yaml_sections(
                     }
                 }
             }
-            _ => {
-                if next.saturating_sub(*first) >= 10
-                    && let Some(child_indent) =
-                        yaml_first_child_indent(text, line_starts, *first + 1, next)
-                {
-                    let children =
-                        yaml_keys_at_indent(text, line_starts, *first + 1, next, child_indent);
-                    if should_expand_children(children.len(), next, &children) {
-                        for (cpos, (cfirst, ckey)) in children.iter().enumerate() {
-                            let cnext = children.get(cpos + 1).map_or(next, |c| c.0);
-                            let child_has_value =
-                                yaml_mapping_key(line_text(text, line_starts, *cfirst).trim())
-                                    .is_some_and(|(_, rest)| !rest.is_empty());
-                            out.push(Section {
-                                name: format!("{key}.{ckey}"),
-                                kind: "section",
-                                bytes: offset(*cfirst)..offset(cnext),
-                                signature_start: offset(*cfirst),
-                                header_end: if child_has_value {
-                                    offset(*cfirst + 1)
-                                } else {
-                                    offset(*cfirst)
-                                },
-                            });
-                        }
-                    }
-                }
-            }
+            _ => yaml_child_sections(text, line_starts, key, *first, next, &mut out),
         }
     }
 
@@ -2355,8 +2346,8 @@ fn format_bracketed_label(base: &str, parts: &[String], max_bytes: usize) -> Str
     let overhead = base.len() + " […]".len();
     if overhead < max_bytes {
         let budget = max_bytes - overhead;
-        let cut = char_floor(&summary, budget);
-        let head = summary[..cut].trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+        let head =
+            short_slice(&summary, budget).trim_end_matches(|c: char| c.is_whitespace() || c == ',');
         if !head.is_empty() {
             return format!("{base} [{head}…]");
         }
@@ -3569,7 +3560,7 @@ fn json_array_sections(
             elem.start..elem.end
         };
         let header_end = if first_line == last_line && elem.end - elem.start > 100 {
-            char_floor(text, elem.start + 100).min(bytes.end)
+            text.floor_char_boundary(elem.start + 100).min(bytes.end)
         } else {
             offset(first_line + 1).min(bytes.end)
         };
@@ -4562,11 +4553,7 @@ fn css_sections(text: &str, line_starts: &[usize], allow_line_comments: bool) ->
     let mut depth = 0usize;
     let mut stmt_start: Option<usize> = None;
     let mut open_brace = 0usize;
-    let mut i = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
+    let mut i = bom_len(text);
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -4581,9 +4568,7 @@ fn css_sections(text: &str, line_starts: &[usize], allow_line_comments: bool) ->
         // Single-line comment `// ...` in SCSS / Less
         if allow_line_comments && bytes[i..].starts_with(b"//") {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = line_end(bytes, i);
             continue;
         }
         // Quoted strings
@@ -4832,9 +4817,7 @@ fn strip_c_comments(input: &str, allow_line_comments: bool) -> String {
         if allow_line_comments && bytes[i..].starts_with(b"//") {
             out.push(' ');
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = line_end(bytes, i);
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -4875,11 +4858,7 @@ fn idl_sections(text: &str, line_starts: &[usize], idl: IdlKind) -> Vec<Section>
     let mut decls: Vec<IdlDecl> = Vec::new();
     let mut stack: Vec<IdlScope> = Vec::new();
     let mut stmt_start: Option<usize> = None;
-    let mut i = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
+    let mut i = bom_len(text);
 
     let capture_here = |stack: &[IdlScope]| {
         stack.is_empty()
@@ -4893,9 +4872,7 @@ fn idl_sections(text: &str, line_starts: &[usize], idl: IdlKind) -> Vec<Section>
             IdlKind::Proto | IdlKind::Prisma => {
                 if bytes[i..].starts_with(b"//") {
                     i += 2;
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
-                    }
+                    i = line_end(bytes, i);
                     continue;
                 }
                 if bytes[i..].starts_with(b"/*") {
@@ -4909,9 +4886,7 @@ fn idl_sections(text: &str, line_starts: &[usize], idl: IdlKind) -> Vec<Section>
             IdlKind::GraphQl => {
                 if b == b'#' {
                     i += 1;
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
-                    }
+                    i = line_end(bytes, i);
                     continue;
                 }
                 if bytes[i..].starts_with(b"\"\"\"") {
@@ -5275,11 +5250,7 @@ fn xml_sections(text: &str, line_starts: &[usize], is_html: bool) -> Vec<Section
     let bytes = text.as_bytes();
     let mut elems: Vec<XmlElem> = Vec::new();
     let mut stack: Vec<XmlOpen> = Vec::new();
-    let mut i = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
+    let mut i = bom_len(text);
 
     while i < bytes.len() {
         let Some(rel) = text[i..].find('<') else {
@@ -5482,7 +5453,7 @@ fn xml_sections(text: &str, line_starts: &[usize], is_html: bool) -> Vec<Section
         let first_line = line_of(line_starts, elem.start);
         let last_line = line_of(line_starts, elem.end.saturating_sub(1));
         let header_end = if first_line == last_line {
-            char_floor(text, elem.start + 120)
+            text.floor_char_boundary(elem.start + 120)
                 .min(offset(first_line + 1))
                 .min(bytes.end)
         } else if elem.has_attrs {
@@ -5690,14 +5661,44 @@ struct NixScan<'a> {
     trivia_end: BTreeMap<usize, usize>,
 }
 
+/// What the Nix and HCL scanners are inside of: a bracket or string opened at a
+/// byte, or a `${`/`%{` interpolation that the next unmatched `}` ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NixFrame {
+enum ScanFrame {
     Brace(usize),
     Bracket(usize),
     Paren(usize),
     DoubleQuote(usize),
     IndentedString(usize),
-    InterpBrace,
+    Interp,
+}
+
+/// Opens a frame for `{`, `[` or `(` at byte `i`, or closes the innermost one
+/// for `}`, `]` or `)`, recording a bracket's closing byte as the pair end of
+/// its opening byte. A `}` also ends an interpolation. Other bytes change
+/// nothing; `None` when a closing byte does not match the innermost frame.
+fn scan_bracket(
+    byte: u8,
+    i: usize,
+    stack: &mut Vec<ScanFrame>,
+    pair_end: &mut BTreeMap<usize, usize>,
+) -> Option<()> {
+    match byte {
+        b'{' => stack.push(ScanFrame::Brace(i)),
+        b'[' => stack.push(ScanFrame::Bracket(i)),
+        b'(' => stack.push(ScanFrame::Paren(i)),
+        b'}' | b']' | b')' => match (byte, stack.pop()?) {
+            (b'}', ScanFrame::Brace(open))
+            | (b']', ScanFrame::Bracket(open))
+            | (b')', ScanFrame::Paren(open)) => {
+                pair_end.insert(open, i);
+            }
+            (b'}', ScanFrame::Interp) => {}
+            _ => return None,
+        },
+        _ => {}
+    }
+    Some(())
 }
 
 impl<'a> NixScan<'a> {
@@ -5705,16 +5706,12 @@ impl<'a> NixScan<'a> {
         let bytes = src.as_bytes();
         let mut pair_end = BTreeMap::new();
         let mut trivia_end = BTreeMap::new();
-        let mut stack: Vec<NixFrame> = Vec::new();
-        let mut i = if src.starts_with('\u{feff}') {
-            '\u{feff}'.len_utf8()
-        } else {
-            0
-        };
+        let mut stack: Vec<ScanFrame> = Vec::new();
+        let mut i = bom_len(src);
 
         while i < bytes.len() {
             match stack.last().copied() {
-                Some(NixFrame::DoubleQuote(str_start)) => match bytes[i] {
+                Some(ScanFrame::DoubleQuote(str_start)) => match bytes[i] {
                     b'\\' => {
                         i += 2;
                         if i > bytes.len() {
@@ -5722,7 +5719,7 @@ impl<'a> NixScan<'a> {
                         }
                     }
                     b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                        stack.push(NixFrame::InterpBrace);
+                        stack.push(ScanFrame::Interp);
                         i += 2;
                     }
                     b'"' => {
@@ -5732,10 +5729,10 @@ impl<'a> NixScan<'a> {
                             || matches!(
                                 stack.last(),
                                 Some(
-                                    NixFrame::Brace(_)
-                                        | NixFrame::Bracket(_)
-                                        | NixFrame::Paren(_)
-                                        | NixFrame::InterpBrace
+                                    ScanFrame::Brace(_)
+                                        | ScanFrame::Bracket(_)
+                                        | ScanFrame::Paren(_)
+                                        | ScanFrame::Interp
                                 )
                             )
                         {
@@ -5744,7 +5741,7 @@ impl<'a> NixScan<'a> {
                     }
                     _ => i += 1,
                 },
-                Some(NixFrame::IndentedString(str_start)) => {
+                Some(ScanFrame::IndentedString(str_start)) => {
                     if bytes[i..].starts_with(b"'''") || bytes[i..].starts_with(b"''$") {
                         i += 3;
                     } else if bytes[i..].starts_with(b"''\\") {
@@ -5755,7 +5752,7 @@ impl<'a> NixScan<'a> {
                             return None;
                         }
                     } else if bytes[i..].starts_with(b"${") {
-                        stack.push(NixFrame::InterpBrace);
+                        stack.push(ScanFrame::Interp);
                         i += 2;
                     } else if bytes[i..].starts_with(b"''") {
                         stack.pop();
@@ -5769,9 +5766,7 @@ impl<'a> NixScan<'a> {
                     if bytes[i] == b'#' {
                         let start = i;
                         i += 1;
-                        while i < bytes.len() && bytes[i] != b'\n' {
-                            i += 1;
-                        }
+                        i = line_end(bytes, i);
                         trivia_end.insert(start, i);
                         continue;
                     }
@@ -5783,54 +5778,17 @@ impl<'a> NixScan<'a> {
                         continue;
                     }
                     if bytes[i] == b'"' {
-                        stack.push(NixFrame::DoubleQuote(i));
+                        stack.push(ScanFrame::DoubleQuote(i));
                         i += 1;
                         continue;
                     }
                     if bytes[i..].starts_with(b"''") {
-                        stack.push(NixFrame::IndentedString(i));
+                        stack.push(ScanFrame::IndentedString(i));
                         i += 2;
                         continue;
                     }
-                    match bytes[i] {
-                        b'{' => {
-                            stack.push(NixFrame::Brace(i));
-                            i += 1;
-                        }
-                        b'}' => match stack.pop()? {
-                            NixFrame::Brace(open) => {
-                                pair_end.insert(open, i);
-                                i += 1;
-                            }
-                            NixFrame::InterpBrace => {
-                                i += 1;
-                            }
-                            _ => return None,
-                        },
-                        b'[' => {
-                            stack.push(NixFrame::Bracket(i));
-                            i += 1;
-                        }
-                        b']' => match stack.pop()? {
-                            NixFrame::Bracket(open) => {
-                                pair_end.insert(open, i);
-                                i += 1;
-                            }
-                            _ => return None,
-                        },
-                        b'(' => {
-                            stack.push(NixFrame::Paren(i));
-                            i += 1;
-                        }
-                        b')' => match stack.pop()? {
-                            NixFrame::Paren(open) => {
-                                pair_end.insert(open, i);
-                                i += 1;
-                            }
-                            _ => return None,
-                        },
-                        _ => i += 1,
-                    }
+                    scan_bracket(bytes[i], i, &mut stack, &mut pair_end)?;
+                    i += 1;
                 }
             }
         }
@@ -6458,11 +6416,7 @@ struct BraceBlock {
 
 fn parse_nginx_blocks(text: &str) -> Option<Vec<BraceBlock>> {
     let bytes = text.as_bytes();
-    let mut i = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
+    let mut i = bom_len(text);
     let mut stack: Vec<(usize, usize, Vec<BraceBlock>)> = Vec::new();
     let mut roots: Vec<BraceBlock> = Vec::new();
     let mut stmt_start: Option<usize> = None;
@@ -6470,9 +6424,7 @@ fn parse_nginx_blocks(text: &str) -> Option<Vec<BraceBlock>> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = line_end(bytes, i);
             continue;
         }
         if matches!(b, b'"' | b'\'') {
@@ -6745,11 +6697,7 @@ fn is_caddy_block_brace(bytes: &[u8], idx: usize) -> bool {
 
 fn parse_caddy_blocks(text: &str) -> Option<Vec<BraceBlock>> {
     let bytes = text.as_bytes();
-    let mut i = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
+    let mut i = bom_len(text);
     let mut stack: Vec<(usize, usize, Vec<BraceBlock>)> = Vec::new();
     let mut roots: Vec<BraceBlock> = Vec::new();
     let mut stmt_start: Option<usize> = None;
@@ -6757,9 +6705,7 @@ fn parse_caddy_blocks(text: &str) -> Option<Vec<BraceBlock>> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = line_end(bytes, i);
             continue;
         }
         if b == b'"' {
@@ -7046,14 +6992,6 @@ fn haproxy_sections(text: &str, line_starts: &[usize], explicit: bool) -> Vec<Se
 // Terraform / OpenTofu / Terragrunt HCL (*.tf, *.tofu, *.hcl, *.tfvars)
 // ---------------------------------------------------------------------------
 
-enum HclFrame {
-    DoubleQuote(usize),
-    TemplateBrace,
-    Brace(usize),
-    Bracket(usize),
-    Paren(usize),
-}
-
 struct HclScan<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -7128,15 +7066,11 @@ impl<'a> HclScan<'a> {
         let bytes = src.as_bytes();
         let mut pair_end = BTreeMap::new();
         let mut trivia_end = BTreeMap::new();
-        let mut stack: Vec<HclFrame> = Vec::new();
-        let mut i = if src.starts_with('\u{feff}') {
-            '\u{feff}'.len_utf8()
-        } else {
-            0
-        };
+        let mut stack: Vec<ScanFrame> = Vec::new();
+        let mut i = bom_len(src);
 
         while i < bytes.len() {
-            if let Some(&HclFrame::DoubleQuote(str_start)) = stack.last() {
+            if let Some(&ScanFrame::DoubleQuote(str_start)) = stack.last() {
                 match bytes[i] {
                     b'\\' => {
                         i += 1;
@@ -7149,7 +7083,7 @@ impl<'a> HclScan<'a> {
                     b'$' if bytes[i..].starts_with(b"$$") => i += 2,
                     b'%' if bytes[i..].starts_with(b"%%") => i += 2,
                     b'$' | b'%' if bytes.get(i + 1) == Some(&b'{') => {
-                        stack.push(HclFrame::TemplateBrace);
+                        stack.push(ScanFrame::Interp);
                         i += 2;
                     }
                     b'"' => {
@@ -7165,9 +7099,7 @@ impl<'a> HclScan<'a> {
             let b = bytes[i];
             if b == b'#' || bytes[i..].starts_with(b"//") {
                 let start = i;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = line_end(bytes, i);
                 trivia_end.insert(start, i);
                 continue;
             }
@@ -7179,7 +7111,7 @@ impl<'a> HclScan<'a> {
                 continue;
             }
             if b == b'"' {
-                stack.push(HclFrame::DoubleQuote(i));
+                stack.push(ScanFrame::DoubleQuote(i));
                 i += 1;
                 continue;
             }
@@ -7189,43 +7121,8 @@ impl<'a> HclScan<'a> {
                 i = end;
                 continue;
             }
-            match b {
-                b'{' => {
-                    stack.push(HclFrame::Brace(i));
-                    i += 1;
-                }
-                b'}' => match stack.pop()? {
-                    HclFrame::Brace(open) => {
-                        pair_end.insert(open, i);
-                        i += 1;
-                    }
-                    HclFrame::TemplateBrace => i += 1,
-                    _ => return None,
-                },
-                b'[' => {
-                    stack.push(HclFrame::Bracket(i));
-                    i += 1;
-                }
-                b']' => match stack.pop()? {
-                    HclFrame::Bracket(open) => {
-                        pair_end.insert(open, i);
-                        i += 1;
-                    }
-                    _ => return None,
-                },
-                b'(' => {
-                    stack.push(HclFrame::Paren(i));
-                    i += 1;
-                }
-                b')' => match stack.pop()? {
-                    HclFrame::Paren(open) => {
-                        pair_end.insert(open, i);
-                        i += 1;
-                    }
-                    _ => return None,
-                },
-                _ => i += 1,
-            }
+            scan_bracket(b, i, &mut stack, &mut pair_end)?;
+            i += 1;
         }
 
         if !stack.is_empty() {
