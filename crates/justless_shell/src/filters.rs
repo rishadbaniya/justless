@@ -1,6 +1,6 @@
 //! Command selection and line filters shared by explicit runs and agent hooks.
-use crate::view_util::any_eq_ascii_ci;
 use crate::wrappers::{EffectiveWords, effective_words};
+use justless_core::view_util::any_eq_ascii_ci;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
@@ -179,7 +179,7 @@ fn strip_prefix_opts<'a, 'b>(
 /// Whether `arg` is a safe workspace-relative directory or file path:
 /// non-empty, not a flag, not absolute, not under `~`, no `$`, no `..`, and
 /// no Windows drive prefix or backslash.
-pub(crate) fn is_local_dir(arg: &str) -> bool {
+pub fn is_local_dir(arg: &str) -> bool {
     !arg.is_empty()
         && !arg.starts_with('-')
         && !arg.starts_with(['/', '\\', '~'])
@@ -214,7 +214,7 @@ fn is_workspace_filter(arg: &str) -> bool {
 
 /// Whether `word` is a safe rustup toolchain selector such as `+nightly`,
 /// `+stable`, `+1.91`, or `+nightly-2026-01-01`.
-pub(crate) fn is_cargo_toolchain(word: &str) -> bool {
+pub fn is_cargo_toolchain(word: &str) -> bool {
     let Some(name) = word.strip_prefix('+') else {
         return false;
     };
@@ -227,7 +227,7 @@ pub(crate) fn is_cargo_toolchain(word: &str) -> bool {
 }
 
 /// Cargo arguments after an optional leading rustup `+TOOLCHAIN` selector.
-pub(crate) fn cargo_args<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+pub fn cargo_args<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
     match args {
         [toolchain, rest @ ..] if is_cargo_toolchain(toolchain) => rest,
         _ => args,
@@ -237,10 +237,7 @@ pub(crate) fn cargo_args<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
 /// Skip safe workspace/filter flags before a `pnpm`, `npm`, or `yarn`
 /// subcommand. Returns `None` when a workspace flag has a missing or unsafe
 /// value (such as `-C /tmp`, `--dir ../outside`, `--prefix ~/x`, `--cwd /etc`).
-pub(crate) fn js_workspace_args<'a, 'b>(
-    program: &str,
-    args: &'a [&'b str],
-) -> Option<&'a [&'b str]> {
+pub fn js_workspace_args<'a, 'b>(program: &str, args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     const PNPM: &[PrefixValued] = &[
         PrefixValued::new(&["-F", "--filter"], &["-F"], is_workspace_filter),
         PrefixValued::new(&["-C", "--dir"], &["-C"], is_local_dir),
@@ -283,7 +280,7 @@ fn is_compose_name(value: &str) -> bool {
 /// subcommand (`ps`, `logs`, `build`). Enforces `is_local_dir` on `-f`/`--file`,
 /// `--project-directory`, and `--env-file` so files outside the workspace stay
 /// rejected. Returns `None` on invalid, unsafe, or unknown global options.
-pub(crate) fn compose_subcommand<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn compose_subcommand<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     const OPTS: &[PrefixValued] = &[
         PrefixValued::new(
             &["-f", "--file", "--project-directory", "--env-file"],
@@ -1332,7 +1329,7 @@ const GIT_GLOBAL_FLAGS: &[&str] = &[
 /// Skip Git global options that only disable pagers/locks, control pathspec
 /// matching, or set allowlisted display-only `-c` keys without changing
 /// directory or repository.
-pub(crate) fn git_display_subcommand<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+pub fn git_display_subcommand<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
     const OPTS: &[PrefixValued] = &[PrefixValued::new(&["-c"], &["-c"], is_safe_git_config)];
     strip_prefix_opts(args, GIT_GLOBAL_FLAGS, OPTS, false, false).unwrap_or(args)
 }
@@ -1363,7 +1360,7 @@ fn git_display_match(sub: &[&str]) -> bool {
 /// Whether `words` is a read-only Git display command that uses only validated
 /// local `-C <LOCAL_DIR>` and/or allowlisted display `-c` options, suitable for
 /// ask-mode routing (such as Antigravity CLI Tier 2) without auto-approval.
-pub(crate) fn git_local_routed(words: &[&str]) -> bool {
+pub fn git_local_routed(words: &[&str]) -> bool {
     let Some((&program, rest)) = words.split_first() else {
         return false;
     };
@@ -2612,7 +2609,7 @@ fn local_argument(arg: &str) -> bool {
         && !is_local_value(chars.as_str()))
 }
 
-pub use crate::workspace::Rule;
+pub use justless_core::workspace::Rule;
 
 pub struct Selection {
     pub profile: Option<Profile>,
@@ -2802,7 +2799,7 @@ impl<'a> LineFilter<'a> {
 /// Key used to detect consecutive repeated lines in `Profile::Logs` (`docker logs`
 /// / `kubectl logs`), ignoring a leading timestamp so identical periodic lines
 /// (such as health checks) fold even when each line carries a fresh timestamp.
-pub(crate) fn log_dedup_key(line: &str) -> &str {
+pub fn log_dedup_key(line: &str) -> &str {
     let bytes = line.as_bytes();
     if bytes.len() < 9 {
         return line;
@@ -2850,7 +2847,7 @@ pub(crate) fn log_dedup_key(line: &str) -> &str {
     line
 }
 
-pub(crate) fn diagnostic(line: &str) -> bool {
+pub fn diagnostic(line: &str) -> bool {
     let bytes = line.as_bytes();
     for i in 0..bytes.len() {
         let rem = &bytes[i..];

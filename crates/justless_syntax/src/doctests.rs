@@ -16,7 +16,7 @@ use syn::{Expr, Lit, Meta};
 
 /// A code block in documentation, as inclusive source lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Example {
+pub struct Example {
     pub start: usize,
     pub end: usize,
     /// Marked `ignore`: listed by rustdoc, run only with `--ignored`.
@@ -25,7 +25,7 @@ pub(crate) struct Example {
 
 /// One item's documentation, or a file's or module's own.
 #[derive(Debug, Default)]
-pub(crate) struct Group {
+pub struct Group {
     /// `//!` and `#![doc]`: the documentation of the enclosing file or module.
     pub inner: bool,
     /// Lines its doc comments and attributes cover.
@@ -39,24 +39,24 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    pub(crate) fn first(&self) -> usize {
+    pub fn first(&self) -> usize {
         self.lines.first().copied().unwrap_or(0)
     }
 
     /// Whether `line` holds part of this documentation.
-    pub(crate) fn covers(&self, line: usize) -> bool {
+    pub fn covers(&self, line: usize) -> bool {
         self.lines.contains(&line)
     }
 
     /// Whether rustdoc runs an example here, `--ignored` ones included or not.
-    pub(crate) fn runs(&self, ignored: bool) -> bool {
+    pub fn runs(&self, ignored: bool) -> bool {
         self.examples
             .iter()
             .any(|example| ignored || !example.ignored)
     }
 
     /// Whether `line` lies in a code block rustdoc runs.
-    pub(crate) fn in_example(&self, line: usize, ignored: bool) -> bool {
+    pub fn in_example(&self, line: usize, ignored: bool) -> bool {
         self.examples.iter().any(|example| {
             (ignored || !example.ignored) && example.start <= line && line <= example.end
         })
@@ -65,7 +65,7 @@ impl Group {
 
 /// The documentation of one Rust file.
 #[derive(Debug, Default)]
-pub(crate) struct Docs {
+pub struct Docs {
     pub groups: Vec<Group>,
     /// Macro invocations, whose doc comments the parser does not see.
     macros: Vec<(usize, usize)>,
@@ -74,7 +74,7 @@ pub(crate) struct Docs {
 }
 
 impl Docs {
-    pub(crate) fn read(text: &str) -> Docs {
+    pub fn read(text: &str) -> Docs {
         let Ok(file) = crate::rust_syntax::parse_file(text) else {
             return Docs::default();
         };
@@ -138,14 +138,14 @@ impl Docs {
     }
 
     /// The documentation `line` belongs to.
-    pub(crate) fn at(&self, line: usize) -> Option<&Group> {
+    pub fn at(&self, line: usize) -> Option<&Group> {
         self.groups.iter().find(|group| group.covers(line))
     }
 
     /// Whether `line`, reading `text`, looks like documentation that cannot be
     /// read: a doc comment inside a macro invocation, or any in a file that
     /// does not parse.
-    pub(crate) fn opaque(&self, line: usize, text: &str) -> bool {
+    pub fn opaque(&self, line: usize, text: &str) -> bool {
         doc_like(text)
             && self.at(line).is_none()
             && (!self.parsed
@@ -156,7 +156,7 @@ impl Docs {
     }
 
     /// The outer documentation of an item spanning `start` to its declaration.
-    pub(crate) fn outer(&self, start: usize, declaration: usize) -> impl Iterator<Item = &Group> {
+    pub fn outer(&self, start: usize, declaration: usize) -> impl Iterator<Item = &Group> {
         self.groups.iter().filter(move |group| {
             !group.inner && start <= group.first() && group.first() < declaration
         })
@@ -164,7 +164,7 @@ impl Docs {
 }
 
 /// Whether a line looks like documentation from its text alone.
-pub(crate) fn doc_like(line: &str) -> bool {
+pub fn doc_like(line: &str) -> bool {
     let line = line.trim_start();
     (line.starts_with("///") && !line.starts_with("////"))
         || line.starts_with("//!")
@@ -179,7 +179,7 @@ pub(crate) fn doc_like(line: &str) -> bool {
 /// documentation on their own: inside a `/** */` block or a `#[doc]` string
 /// that spans lines. Without that, [`doc_like`] finds every doc line, and the
 /// file need not be parsed for a line that is not one.
-pub(crate) fn spans_lines(text: &str) -> bool {
+pub fn spans_lines(text: &str) -> bool {
     text.contains("/**") || text.contains("/*!") || text.contains("doc =") || text.contains("doc=")
 }
 
@@ -187,7 +187,7 @@ pub(crate) fn spans_lines(text: &str) -> bool {
 /// without parsing it: a fence, documentation that [`spans_lines`], or a doc
 /// comment with four columns of whitespace, which an indented block needs.
 /// A file without any of these has no example to find.
-pub(crate) fn may_hold_examples(text: &str) -> bool {
+pub fn may_hold_examples(text: &str) -> bool {
     text.contains("```")
         || text.contains("~~~")
         || spans_lines(text)
@@ -199,7 +199,7 @@ pub(crate) fn may_hold_examples(text: &str) -> bool {
 }
 
 /// Code blocks in a Markdown file that documentation includes, with 1-based lines.
-pub(crate) fn markdown_examples(text: &str) -> Vec<Example> {
+pub fn markdown_examples(text: &str) -> Vec<Example> {
     let lines: Vec<(usize, String)> = text
         .lines()
         .enumerate()

@@ -17,7 +17,7 @@ const FOLLOW: &[&str] = &["-f", "--follow"];
 
 /// The words each routed command starts with, after any package runner, and the
 /// options that keep it as written.
-pub(crate) const ROUTED: &[(&[&str], &[&str])] = &[
+pub const ROUTED: &[(&[&str], &[&str])] = &[
     // Rust
     (&["cargo", "audit"], &["fix"]),
     (&["cargo", "fmt"], &[]),

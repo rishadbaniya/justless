@@ -397,9 +397,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "dekobon-tree-sitter-groovy",
  "httparse",
  "ignore",
+ "justless_core",
+ "justless_shell",
+ "justless_syntax",
  "libc",
  "proc-macro2",
  "regex",
@@ -410,6 +412,49 @@ dependencies = [
  "shlex",
  "syn 2.0.119",
  "tempfile",
+ "toml_edit",
+ "tree-sitter",
+ "ureq",
+]
+
+[[package]]
+name = "justless_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "toml_edit",
+]
+
+[[package]]
+name = "justless_shell"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "justless_core",
+ "regex",
+ "shlex",
+]
+
+[[package]]
+name = "justless_syntax"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dekobon-tree-sitter-groovy",
+ "justless_core",
+ "proc-macro2",
+ "regex",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
  "toml_edit",
  "tree-sitter",
  "tree-sitter-bash",
@@ -435,7 +480,6 @@ dependencies = [
  "tree-sitter-swift",
  "tree-sitter-typescript",
  "tree-sitter-zig",
- "ureq",
 ]
 
 [[package]]

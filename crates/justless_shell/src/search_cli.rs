@@ -11,7 +11,7 @@ use crate::filters::Profile;
 /// Accepted options for one tool. Any other option selects no profile, so a new
 /// flag or output format reaches the ordinary preview.
 /// Each field is a space-separated list.
-pub(crate) struct Spec {
+pub struct Spec {
     flags: &'static str,
     valued: &'static str,
     /// Options accepted bare or with `=value`, such as grep's `--color`.
@@ -20,7 +20,7 @@ pub(crate) struct Spec {
     lists: &'static str,
 }
 
-pub(crate) const RG: Spec = Spec {
+pub const RG: Spec = Spec {
     flags: "-i --ignore-case -s --case-sensitive -S --smart-case -w --word-regexp -x \
         --line-regexp -F --fixed-strings --no-fixed-strings -n --line-number -N --no-line-number \
         -H --with-filename --hidden --no-hidden -. -u --unrestricted --no-ignore --no-ignore-vcs \
@@ -82,7 +82,7 @@ const RG_READS: Spec = Spec {
     lists: "",
 };
 
-pub(crate) const GREP: Spec = Spec {
+pub const GREP: Spec = Spec {
     flags: "-r -R --recursive --dereference-recursive -n --line-number -i --ignore-case \
         --no-ignore-case -y -w --word-regexp -x --line-regexp -v --invert-match -E \
         --extended-regexp -F --fixed-strings -G --basic-regexp -P --perl-regexp -o \
@@ -96,7 +96,7 @@ pub(crate) const GREP: Spec = Spec {
     lists: "-l --files-with-matches -L --files-without-match",
 };
 
-pub(crate) const GIT_GREP: Spec = Spec {
+pub const GIT_GREP: Spec = Spec {
     flags: "-n --line-number -i --ignore-case -w --word-regexp -v --invert-match -E \
         --extended-regexp -F --fixed-strings -G --basic-regexp -P --perl-regexp -I -a \
         --text --untracked --cached --exclude-standard --recurse-submodules -o \
@@ -108,7 +108,7 @@ pub(crate) const GIT_GREP: Spec = Spec {
     lists: "-l --files-with-matches --name-only -L --files-without-match",
 };
 
-pub(crate) const AG: Spec = Spec {
+pub const AG: Spec = Spec {
     flags: "-i --ignore-case -s --case-sensitive -S --smart-case -w --word-regexp -Q \
         --literal -v --invert-match -o --only-matching -u --unrestricted -U \
         --skip-vcs-ignores --hidden -a --all-types -t --all-text -f --follow --color \
@@ -120,7 +120,7 @@ pub(crate) const AG: Spec = Spec {
     lists: "-l --files-with-matches -L --files-without-matches -g",
 };
 
-pub(crate) const ACK: Spec = Spec {
+pub const ACK: Spec = Spec {
     flags: "-i --ignore-case -I --no-ignore-case -S --smart-case -w --word-regexp -x \
         --line-regexp -Q --literal -v --invert-match -o -H --with-filename --nocolor \
         --nogroup --noheading --column -k --known-types -r -R --recurse -s --follow \
@@ -132,7 +132,7 @@ pub(crate) const ACK: Spec = Spec {
     lists: "-l --files-with-matches -L --files-without-matches -f -g",
 };
 
-pub(crate) const LS: Spec = Spec {
+pub const LS: Spec = Spec {
     flags: "-a -A -l -R -h -F -p -t -S -r -1 -U -c -u -G -d -n -L -s -i --all --almost-all \
         --recursive --human-readable --classify --reverse --full-time \
         --group-directories-first",
@@ -171,8 +171,8 @@ const LS_FILES: Spec = Spec {
 };
 
 #[derive(Default)]
-pub(crate) struct Parsed<'a> {
-    pub(crate) seen: Vec<(&'static str, Option<&'a str>)>,
+pub struct Parsed<'a> {
+    pub seen: Vec<(&'static str, Option<&'a str>)>,
     pub positional: Vec<&'a str>,
 }
 
@@ -181,11 +181,11 @@ impl Parsed<'_> {
         self.seen.iter().any(|(flag, _)| names.contains(flag))
     }
 
-    pub(crate) fn has_any(&self, list: &str) -> bool {
+    pub fn has_any(&self, list: &str) -> bool {
         list.split_whitespace().any(|name| self.has(&[name]))
     }
 
-    pub(crate) fn value(&self, names: &[&str]) -> Option<&str> {
+    pub fn value(&self, names: &[&str]) -> Option<&str> {
         self.seen
             .iter()
             .find(|(flag, _)| names.contains(flag))
@@ -194,7 +194,7 @@ impl Parsed<'_> {
 }
 
 /// Parse options against a spec, including short clusters such as `-rnI` and `-A3`.
-pub(crate) fn parse<'a>(args: &[&'a str], spec: &Spec) -> Option<Parsed<'a>> {
+pub fn parse<'a>(args: &[&'a str], spec: &Spec) -> Option<Parsed<'a>> {
     let known = |name: &str, list: &'static str| list.split_whitespace().find(|f| *f == name);
     let mut parsed = Parsed {
         seen: Vec::with_capacity(args.len()),
@@ -243,7 +243,7 @@ pub(crate) fn parse<'a>(args: &[&'a str], spec: &Spec) -> Option<Parsed<'a>> {
     Some(parsed)
 }
 
-pub(crate) fn basename(program: &str) -> &str {
+pub fn basename(program: &str) -> &str {
     Path::new(program)
         .file_name()
         .and_then(|p| p.to_str())
@@ -332,7 +332,7 @@ pub fn select(words: &[&str]) -> Option<Profile> {
 }
 
 /// Options that print lines around each match.
-pub(crate) const CONTEXT: &[&str] = &[
+pub const CONTEXT: &[&str] = &[
     "-A",
     "-B",
     "-C",
@@ -345,7 +345,7 @@ pub(crate) const CONTEXT: &[&str] = &[
 
 /// A search tool's spec and options, unless it lists file names, such as
 /// `rg --files .`, which prints no lines and may have no pattern.
-pub(crate) fn searched<'a>(words: &[&'a str]) -> Option<(&'static Spec, Parsed<'a>)> {
+pub fn searched<'a>(words: &[&'a str]) -> Option<(&'static Spec, Parsed<'a>)> {
     let (&program, args) = words.split_first()?;
     let (spec, args) = match (basename(program), args) {
         ("rg", _) => (&RG, args),
@@ -363,7 +363,7 @@ pub(crate) fn searched<'a>(words: &[&'a str]) -> Option<(&'static Spec, Parsed<'
 }
 
 /// The patterns and the path operands of a search.
-pub(crate) fn operands<'p, 'a>(parsed: &'p Parsed<'a>) -> (Vec<&'a str>, &'p [&'a str]) {
+pub fn operands<'p, 'a>(parsed: &'p Parsed<'a>) -> (Vec<&'a str>, &'p [&'a str]) {
     let explicit: Vec<&str> = parsed
         .seen
         .iter()
@@ -381,13 +381,13 @@ pub(crate) fn operands<'p, 'a>(parsed: &'p Parsed<'a>) -> (Vec<&'a str>, &'p [&'
 
 /// Whether a search prints lines around its matches, such as `grep -A5`. Its
 /// report shows blocks rather than matching lines.
-pub(crate) fn prints_context(words: &[&str]) -> bool {
+pub fn prints_context(words: &[&str]) -> bool {
     searched(words).is_some_and(|(_, parsed)| parsed.has(CONTEXT))
 }
 
 /// Whether a search pattern matches every line, such as `grep -rn "" file`. The
 /// agent asked for those lines, and a report grouped by file would show only a few.
-pub(crate) fn matches_every_line(words: &[&str]) -> bool {
+pub fn matches_every_line(words: &[&str]) -> bool {
     const EVERY_LINE: &[&str] = &["", "^", "$", ".", ".*", "^.*", ".*$", "^.*$"];
     searched(words).is_some_and(|(_, parsed)| {
         operands(&parsed)

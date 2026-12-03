@@ -16,14 +16,14 @@ use crate::view_util::short_slice;
 
 /// Parsers recurse once per level of source nesting, so a deep but valid file
 /// needs more stack than the default main thread has.
-pub(crate) const STACK_BYTES: usize = 512 << 20;
+pub const STACK_BYTES: usize = 512 << 20;
 
 /// The largest `limit` an MCP tool takes. A cut notice that a tool can return
 /// never suggests more.
-pub(crate) const MCP_MAX_LIMIT: usize = 1000;
+pub const MCP_MAX_LIMIT: usize = 1000;
 
 /// ANSI CSI escape sequence matcher.
-pub(crate) static ANSI: LazyLock<Regex> =
+pub static ANSI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("ANSI pattern"));
 
 /// Set while `justless rewrite` asks a hook, so the hook records nothing.
@@ -35,7 +35,7 @@ pub fn previewing() -> bool {
 }
 
 /// Toggle preview mode for `justless rewrite`.
-pub(crate) fn set_previewing(active: bool) {
+pub fn set_previewing(active: bool) {
     PREVIEW.store(active, Ordering::Relaxed);
 }
 
@@ -47,7 +47,7 @@ pub enum Stream {
 }
 
 impl Stream {
-    pub(crate) const BOTH: [Self; 2] = [Self::Stdout, Self::Stderr];
+    pub const BOTH: [Self; 2] = [Self::Stdout, Self::Stderr];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -64,14 +64,14 @@ impl Stream {
         }
     }
 
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         match self {
             Self::Stdout => 0,
             Self::Stderr => 1,
         }
     }
 
-    pub(crate) fn print(self, bytes: &[u8]) -> io::Result<()> {
+    pub fn print(self, bytes: &[u8]) -> io::Result<()> {
         match self {
             // Flush a final partial line now, so a shell's `2>&1` keeps it ahead of
             // the stderr preview and the footer.
@@ -88,7 +88,7 @@ pub fn source_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub(crate) fn revision_for(file: &str, bytes: &[u8]) -> String {
+pub fn revision_for(file: &str, bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"justless-source-v1\0");
     hash.update(file.as_bytes());
@@ -101,24 +101,24 @@ pub fn short(s: &str, len: usize) -> String {
     short_slice(s, len).to_owned()
 }
 
-pub(crate) fn plural(count: usize, one: &str, many: &str) -> String {
+pub fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// The interpreter named by a leading `#!` line, plus any options or environment
 /// variables an `env` form sets.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Shebang {
-    pub(crate) program: String,
-    pub(crate) options: Vec<String>,
-    pub(crate) env: Vec<(String, String)>,
+pub struct Shebang {
+    pub program: String,
+    pub options: Vec<String>,
+    pub env: Vec<(String, String)>,
 }
 
 impl Shebang {
     /// Reads `#!/bin/sh -e`, `#!/usr/bin/env -S bash -eu` or
     /// `#!/usr/bin/env PYTHONUTF8=1 python3`. Options are split at whitespace, as
     /// macOS does; Linux would pass them as one argument.
-    pub(crate) fn parse(code: &[u8]) -> Option<Self> {
+    pub fn parse(code: &[u8]) -> Option<Self> {
         let line = code.strip_prefix(b"#!")?;
         let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
         let line = String::from_utf8_lossy(line);
@@ -152,7 +152,7 @@ impl Shebang {
 /// Whether a path names a file that commonly holds credentials (`.env`, `.env.*`,
 /// private keys, `.npmrc`, `.git-credentials`), or anything under `.ssh/`,
 /// `.gnupg/`, `.aws/`, `.docker/`, `.kube/` or `.git/`.
-pub(crate) fn secret_path(path: &Path) -> bool {
+pub fn secret_path(path: &Path) -> bool {
     const FOLDERS: [&str; 6] = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git"];
     const NAMES: [&str; 14] = [
         ".envrc",
@@ -197,7 +197,7 @@ pub(crate) fn secret_path(path: &Path) -> bool {
 /// Any non-regular file in `.justless/`, including one in a sibling linked
 /// worktree `stats` reads too, is an `InvalidInput` error rather than an open or
 /// a read that never returns.
-pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
+pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     let refuse = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
     if !fs::metadata(path)?.is_file() {
         return Err(refuse());
@@ -219,7 +219,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
     }
 }
 
-pub(crate) fn millis(time: SystemTime) -> u64 {
+pub fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
@@ -237,12 +237,12 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// [`human_bytes`] for net savings, which can be negative.
-pub(crate) fn signed_bytes(bytes: i64) -> String {
+pub fn signed_bytes(bytes: i64) -> String {
     let size = human_bytes(bytes.unsigned_abs());
     if bytes < 0 { format!("-{size}") } else { size }
 }
 
-pub(crate) fn signed_percent(part: i64, whole: u64) -> f64 {
+pub fn signed_percent(part: i64, whole: u64) -> f64 {
     if whole == 0 {
         0.0
     } else {
@@ -250,11 +250,11 @@ pub(crate) fn signed_percent(part: i64, whole: u64) -> f64 {
     }
 }
 
-pub(crate) fn rounded(percent: f64) -> f64 {
+pub fn rounded(percent: f64) -> f64 {
     (percent * 10.0).round() / 10.0
 }
 
-pub(crate) fn percent(part: u64, whole: u64) -> f64 {
+pub fn percent(part: u64, whole: u64) -> f64 {
     if whole == 0 {
         0.0
     } else {
@@ -267,7 +267,7 @@ pub fn utc_date(ms: u64) -> String {
     utc_date_from_day(ms / 86_400_000)
 }
 
-pub(crate) fn utc_date_from_day(day: u64) -> String {
+pub fn utc_date_from_day(day: u64) -> String {
     // Civil-from-days conversion for the proleptic Gregorian calendar.
     let z = day as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -283,7 +283,7 @@ pub(crate) fn utc_date_from_day(day: u64) -> String {
 
 /// Format a run's exit status, noting when a post-routed pipe or command list
 /// only carries the exit code of the pipeline or final command.
-pub(crate) fn exit_status_label(status: i32, note: &str, label: &str, has_pieces: bool) -> String {
+pub fn exit_status_label(status: i32, note: &str, label: &str, has_pieces: bool) -> String {
     if note.is_empty() {
         status.to_string()
     } else if label.contains(" | ") {
@@ -296,16 +296,16 @@ pub(crate) fn exit_status_label(status: i32, note: &str, label: &str, has_pieces
 }
 
 /// Budgeted line accumulator used by `context`, `seen` and `resume`.
-pub(crate) struct Report {
+pub struct Report {
     output: String,
     cap: usize,
-    pub(crate) clipped: bool,
+    pub clipped: bool,
 }
 
 impl Report {
-    pub(crate) const CLIPPED: &str = "[context budget reached]\n";
+    pub const CLIPPED: &str = "[context budget reached]\n";
 
-    pub(crate) fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self {
             output: String::with_capacity(cap.min(8192)),
             cap,
@@ -313,7 +313,7 @@ impl Report {
         }
     }
 
-    pub(crate) fn line(&mut self, line: impl AsRef<str>) {
+    pub fn line(&mut self, line: impl AsRef<str>) {
         let line = line.as_ref();
         let left = self
             .cap
@@ -335,19 +335,19 @@ impl Report {
 
     /// Bytes still available before the budget is reached. A line is kept
     /// whole while it is shorter than this.
-    pub(crate) fn left(&self) -> usize {
+    pub fn left(&self) -> usize {
         self.cap
             .saturating_sub(self.output.len() + Self::CLIPPED.len())
     }
 
-    pub(crate) fn into_string(mut self) -> String {
+    pub fn into_string(mut self) -> String {
         if self.clipped {
             self.output.push_str(Self::CLIPPED);
         }
         self.output
     }
 
-    pub(crate) fn finish(self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         io::stdout()
             .lock()
             .write_all(self.into_string().as_bytes())?;

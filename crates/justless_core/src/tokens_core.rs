@@ -9,10 +9,10 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 /// The model whose token counts the ratios come from.
-pub(crate) const MODEL: &str = "claude-sonnet-5-5";
+pub const MODEL: &str = "claude-sonnet-5-5";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Content {
+pub enum Content {
     Code,
     Json,
     Prose,
@@ -80,12 +80,12 @@ impl Content {
     }
 
     #[inline]
-    pub(crate) const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         self.calibration().name
     }
 
     #[inline]
-    pub(crate) const fn bytes_per_token(self) -> f64 {
+    pub const fn bytes_per_token(self) -> f64 {
         let c = self.calibration();
         c.bytes as f64 / c.tokens as f64
     }
@@ -94,7 +94,7 @@ impl Content {
     /// Exact integer ceiling arithmetic in `u128` avoids overflow and
     /// floating-point precision loss across all `u64` byte sizes.
     #[inline]
-    pub(crate) const fn tokens(self, bytes: u64) -> u64 {
+    pub const fn tokens(self, bytes: u64) -> u64 {
         if bytes == 0 {
             return 0;
         }
@@ -109,7 +109,7 @@ impl Content {
 
     /// [`Content::tokens`] for net savings, which can be negative.
     #[inline]
-    pub(crate) const fn tokens_signed(self, bytes: i64) -> i64 {
+    pub const fn tokens_signed(self, bytes: i64) -> i64 {
         let raw = self.tokens(bytes.unsigned_abs());
         let tokens = if raw > i64::MAX as u64 {
             i64::MAX
@@ -121,7 +121,7 @@ impl Content {
 }
 
 /// How reports describe the estimate.
-pub(crate) fn method() -> String {
+pub fn method() -> String {
     let mut out = format!("UTF-8 bytes / bytes per token by content type, measured with {MODEL}: ");
     for (i, c) in Content::ALL.iter().enumerate() {
         if i > 0 {
@@ -136,26 +136,26 @@ pub(crate) fn method() -> String {
 /// whose preview outgrew its output subtracts from its type's savings, as it
 /// does from the byte totals.
 #[derive(Default)]
-pub(crate) struct Estimate {
+pub struct Estimate {
     saved: [i64; 4],
     net: [i64; 4],
 }
 
 impl Estimate {
-    pub(crate) fn add(&mut self, content: Content, saved: i64, net: i64) {
+    pub fn add(&mut self, content: Content, saved: i64, net: i64) {
         let i = content as usize;
         self.saved[i] = self.saved[i].saturating_add(saved);
         self.net[i] = self.net[i].saturating_add(net);
     }
 
     /// Adds another estimate's bytes, as when several projects' totals are summed.
-    pub(crate) fn merge(&mut self, other: &Estimate) {
+    pub fn merge(&mut self, other: &Estimate) {
         for c in Content::ALL {
             self.add(c, other.saved[c as usize], other.net[c as usize]);
         }
     }
 
-    pub(crate) fn saved_tokens(&self) -> u64 {
+    pub fn saved_tokens(&self) -> u64 {
         let mut total = 0i128;
         for c in Content::ALL {
             total += i128::from(c.tokens_signed(self.saved[c as usize]));
@@ -167,7 +167,7 @@ impl Estimate {
         }
     }
 
-    pub(crate) fn net_tokens(&self) -> i64 {
+    pub fn net_tokens(&self) -> i64 {
         let mut total = 0i128;
         for c in Content::ALL {
             total += i128::from(c.tokens_signed(self.net[c as usize]));
@@ -176,7 +176,7 @@ impl Estimate {
     }
 
     /// Each type's bytes and calibration, so a reader can redo the arithmetic.
-    pub(crate) fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         let mut types = serde_json::Map::new();
         for c in Content::ALL {
             let cal = c.calibration();
@@ -198,7 +198,7 @@ impl Estimate {
 
     /// The ratios applied, most saved bytes first, such as
     /// `2.21 bytes per token for logs, 2.57 for code`.
-    pub(crate) fn basis(&self) -> String {
+    pub fn basis(&self) -> String {
         let mut used = [Content::Logs; 4];
         let mut count = 0usize;
         for c in Content::ALL {
@@ -225,11 +225,11 @@ impl Estimate {
 }
 
 /// Bytes of a run's archived streams read to decide its content type.
-pub(crate) const SNIFF: u64 = 8192;
+pub const SNIFF: u64 = 8192;
 
 /// The content type of a run's output, from the start of its archived stdout and
 /// then stderr. Without an archive, command output counts as logs.
-pub(crate) fn run_content(directory: &Path) -> Content {
+pub fn run_content(directory: &Path) -> Content {
     let mut sample = [0u8; SNIFF as usize];
     let mut len = 0usize;
     for stream in ["stdout", "stderr"] {
@@ -255,7 +255,7 @@ pub(crate) fn run_content(directory: &Path) -> Content {
 /// source or a patch; prose when half read as sentences or Markdown; else logs.
 /// A line that starts with a location or a level, as compilers and linters
 /// print them, counts as neither code nor prose.
-pub(crate) fn classify(sample: &[u8]) -> Content {
+pub fn classify(sample: &[u8]) -> Content {
     if sample.is_empty() {
         return Content::Logs;
     }
@@ -420,7 +420,12 @@ mod tests {
     use super::*;
 
     fn read(path: &str) -> Vec<u8> {
-        let mut bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+        let mut bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path),
+        )
+        .unwrap();
         bytes.truncate(SNIFF as usize);
         bytes
     }

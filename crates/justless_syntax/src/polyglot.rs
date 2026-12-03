@@ -656,7 +656,9 @@ impl Grammar {
                 if path.file_name().is_some_and(|name| name == "Jenkinsfile") {
                     return Some(Self::Groovy);
                 }
-                Self::for_interpreter(&crate::text::Shebang::parse(text.as_bytes())?.program)
+                Self::for_interpreter(
+                    &justless_core::text::Shebang::parse(text.as_bytes())?.program,
+                )
             }
             grammar => grammar,
         }
@@ -1039,7 +1041,8 @@ impl Parsers {
     pub fn parse(&mut self, grammar: Grammar, source: &str) -> anyhow::Result<Facts> {
         let (syntax, text) = match grammar {
             Grammar::Vue | Grammar::Svelte | Grammar::Astro => {
-                let (text, jsx) = crate::components::scripts(source, grammar == Grammar::Astro);
+                let (text, jsx) =
+                    justless_core::components::scripts(source, grammar == Grammar::Astro);
                 (
                     if jsx {
                         Grammar::Tsx
@@ -2441,7 +2444,7 @@ fn ts_annotation_type(annotation: Node<'_>, source: &str) -> Option<String> {
 }
 
 /// The kinds of C# type that can be nested, and that can hold one.
-pub(crate) const CSHARP_NESTED_TYPES: &[&str] = &["class", "struct", "interface", "record", "enum"];
+pub const CSHARP_NESTED_TYPES: &[&str] = &["class", "struct", "interface", "record", "enum"];
 const CSHARP_TYPE_OWNERS: &[&str] = &["class", "struct", "interface", "record"];
 
 /// What qualifies a C# type name, as `Outer` in `Outer.Inner` and `A.B` in
@@ -5432,7 +5435,7 @@ mod tests {
 
     #[test]
     fn fixtures_mixed_polyglot_extraction_remains_intact() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/mixed");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mixed");
         let mut parsers = Parsers::default();
 
         let orders_ts = std::fs::read_to_string(root.join("frontend/orders.ts")).unwrap();

@@ -65,7 +65,6 @@ pub struct Invocation {
     pub files: String,
 }
 
-#[cfg(test)]
 impl Invocation {
     pub fn plain() -> Self {
         Self {
@@ -103,7 +102,7 @@ pub fn shell_text(text: &str) -> String {
     }
 }
 
-pub(crate) const PROJECT_MARKERS: &[&str] = &[
+pub const PROJECT_MARKERS: &[&str] = &[
     ".justless.toml",
     "Cargo.toml",
     "package.json",

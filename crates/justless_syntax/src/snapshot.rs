@@ -13,34 +13,34 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::polyglot::{Grammar, Parsers};
-pub(crate) use crate::text::revision_for;
-use crate::workspace::Workspace;
+pub use justless_core::text::revision_for;
+use justless_core::workspace::Workspace;
 
-pub(crate) struct Entry {
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    pub(crate) bytes: Range<usize>,
+pub struct Entry {
+    pub name: String,
+    pub kind: String,
+    pub bytes: Range<usize>,
     /// Where the outline signature starts, after Rust attributes and docs and
     /// after TypeScript member decorators.
-    pub(crate) signature_start: usize,
-    pub(crate) header_end: usize,
+    pub signature_start: usize,
+    pub header_end: usize,
 }
 
 pub struct Snapshot {
     pub text: String,
-    pub(crate) revision: String,
-    pub(crate) lines: Vec<usize>,
-    pub(crate) entries: Vec<Entry>,
+    pub revision: String,
+    pub lines: Vec<usize>,
+    pub entries: Vec<Entry>,
     /// Why the language parser produced no entries, such as a Rust syntax error.
-    pub(crate) parse_error: Option<String>,
+    pub parse_error: Option<String>,
     /// Whether this snapshot was indexed as a Rust source file.
-    pub(crate) is_rust: bool,
+    pub is_rust: bool,
     /// Whether this snapshot was indexed as a Markdown source file.
-    pub(crate) is_markdown: bool,
+    pub is_markdown: bool,
     /// Whether this snapshot was indexed as a Jupyter notebook (`.ipynb`).
-    pub(crate) is_notebook: bool,
+    pub is_notebook: bool,
     /// Tree-sitter grammar used when indexed as a polyglot source file.
-    pub(crate) grammar: Option<Grammar>,
+    pub grammar: Option<Grammar>,
 }
 
 impl Snapshot {
@@ -98,25 +98,25 @@ impl Snapshot {
     }
 
     /// The number of lines, counting a final line without a newline.
-    pub(crate) fn line_count(&self) -> usize {
+    pub fn line_count(&self) -> usize {
         self.lines.len()
     }
 
-    pub(crate) fn line_window(&self, first: usize, last: usize) -> Option<(usize, Range<usize>)> {
+    pub fn line_window(&self, first: usize, last: usize) -> Option<(usize, Range<usize>)> {
         let start = *self.lines.get(first.checked_sub(1)?)?;
         let last = last.min(self.lines.len());
         let end = self.lines.get(last).copied().unwrap_or(self.text.len());
         (start < end).then_some((last, start..end))
     }
 
-    pub(crate) fn line(&self, offset: usize) -> usize {
+    pub fn line(&self, offset: usize) -> usize {
         self.lines.partition_point(|&start| start <= offset)
     }
 
     /// Whether `span` covers every non-whitespace byte on its first and last
     /// lines, so recording it by line range never hides a sibling declaration
     /// sharing the same line.
-    pub(crate) fn is_full_lines(&self, span: &Range<usize>) -> bool {
+    pub fn is_full_lines(&self, span: &Range<usize>) -> bool {
         if span.is_empty() {
             return false;
         }
@@ -130,7 +130,7 @@ impl Snapshot {
 
     /// The start of `offset`'s line when only indentation precedes it, so a
     /// symbol insertion goes before the whole line.
-    pub(crate) fn line_aligned_start(&self, offset: usize) -> usize {
+    pub fn line_aligned_start(&self, offset: usize) -> usize {
         let start = self.text[..offset].rfind('\n').map_or(0, |i| i + 1);
         if self.text[start..offset].trim().is_empty() {
             start
@@ -141,7 +141,7 @@ impl Snapshot {
 
     /// Just past the line ending after `offset` when only whitespace follows
     /// it on that line, so a symbol insertion goes after the whole line.
-    pub(crate) fn line_aligned_end(&self, offset: usize) -> usize {
+    pub fn line_aligned_end(&self, offset: usize) -> usize {
         if offset == 0 || self.text.as_bytes()[offset - 1] == b'\n' {
             return offset;
         }
@@ -251,7 +251,7 @@ impl Snapshot {
                     text.strip_suffix('\n').unwrap_or(text)
                 })
                 .collect();
-            let entries: Vec<Entry> = crate::markdown::outline_blocks(&lines)
+            let entries: Vec<Entry> = justless_core::markdown::outline_blocks(&lines)
                 .into_iter()
                 .map(|block| Entry {
                     name: block.name,
@@ -304,7 +304,7 @@ impl Snapshot {
         Ok(start..end)
     }
 
-    pub(crate) fn resolve(
+    pub fn resolve(
         &self,
         selector: &str,
         revision: Option<&str>,
@@ -364,7 +364,7 @@ impl Snapshot {
         Ok(entry.bytes.clone())
     }
 
-    pub(crate) fn resolve_span(
+    pub fn resolve_span(
         &self,
         selector: &str,
         revision: Option<&str>,
@@ -400,7 +400,7 @@ impl Snapshot {
         })
     }
 
-    pub(crate) fn coalesce_spans(&self, mut resolved: Vec<ResolvedSpan>) -> Vec<CoalescedSpan> {
+    pub fn coalesce_spans(&self, mut resolved: Vec<ResolvedSpan>) -> Vec<CoalescedSpan> {
         resolved.sort_by_key(|item| {
             (
                 item.span.start,
@@ -681,7 +681,7 @@ impl Snapshot {
     /// `justless expand FILE REV#N` follow-up, folds 3+ imports/modules and 5+
     /// single-line constants, and (when unfiltered) collapses inline Rust test
     /// modules into a single module row so production API signatures stay first.
-    pub(crate) fn skeleton_rows(&self, filter: &str) -> Vec<Row> {
+    pub fn skeleton_rows(&self, filter: &str) -> Vec<Row> {
         let filter_lower = filter.to_lowercase();
         let terms = parse_match_terms(&filter_lower);
         let words = |raw: &str| raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1206,12 +1206,12 @@ fn notebook_outputs_suffix(outputs: Option<&serde_json::Value>) -> String {
         suffix.push_str(&format!(" [error: {}]", clipped(&err, 56)));
     }
     if let Some((_, _, mime)) = best_media {
-        let total = crate::text::human_bytes((media_bytes + text_bytes) as u64);
+        let total = justless_core::text::human_bytes((media_bytes + text_bytes) as u64);
         suffix.push_str(&format!(" (+output: {total} {})", clipped(mime, 24)));
     } else if text_bytes >= 512
         && let Some((_, label)) = best_text
     {
-        let total = crate::text::human_bytes(text_bytes as u64);
+        let total = justless_core::text::human_bytes(text_bytes as u64);
         suffix.push_str(&format!(" (+output: {total} {})", clipped(label, 24)));
     }
     suffix
@@ -1438,26 +1438,26 @@ fn is_const_or_static(tokens: &[proc_macro2::TokenTree]) -> bool {
     }
 }
 
-pub(crate) struct ResolvedSpan {
-    pub(crate) order: usize,
-    pub(crate) span: Range<usize>,
-    pub(crate) first: usize,
-    pub(crate) last: usize,
-    pub(crate) id_label: Option<String>,
-    pub(crate) anchor: String,
+pub struct ResolvedSpan {
+    pub order: usize,
+    pub span: Range<usize>,
+    pub first: usize,
+    pub last: usize,
+    pub id_label: Option<String>,
+    pub anchor: String,
 }
 
-pub(crate) struct CoalescedSpan {
-    pub(crate) span: Range<usize>,
-    pub(crate) first: usize,
-    pub(crate) last: usize,
-    pub(crate) anchor: String,
-    pub(crate) label: String,
+pub struct CoalescedSpan {
+    pub span: Range<usize>,
+    pub first: usize,
+    pub last: usize,
+    pub anchor: String,
+    pub label: String,
 }
 
 /// The inclusive 1-based `(first, last)` outline-entry IDs of an `A..#B` or
 /// `A..B` target (after the leading `#` has been stripped by `split_selector`).
-pub(crate) fn entry_range(target: &str) -> Option<(usize, usize)> {
+pub fn entry_range(target: &str) -> Option<(usize, usize)> {
     let (start, end) = target.split_once("..")?;
     let end = end.strip_prefix('#').unwrap_or(end);
     let first = start.parse::<usize>().ok()?;
@@ -1466,7 +1466,7 @@ pub(crate) fn entry_range(target: &str) -> Option<(usize, usize)> {
 }
 
 /// A selector's embedded revision, if any, and its target.
-pub(crate) fn split_selector(selector: &str) -> (Option<&str>, &str) {
+pub fn split_selector(selector: &str) -> (Option<&str>, &str) {
     selector
         .split_once('#')
         .filter(|(r, t)| {
@@ -1476,7 +1476,7 @@ pub(crate) fn split_selector(selector: &str) -> (Option<&str>, &str) {
         .map_or((None, selector), |(r, t)| ((!r.is_empty()).then_some(r), t))
 }
 
-pub(crate) fn has_windows_drive_prefix(spec: &str) -> bool {
+pub fn has_windows_drive_prefix(spec: &str) -> bool {
     let bytes = spec.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -1485,7 +1485,7 @@ pub(crate) fn has_windows_drive_prefix(spec: &str) -> bool {
 }
 
 /// The `A-B` of an `LA-B` or `LA-LB` target.
-pub(crate) fn line_range(target: &str) -> Option<&str> {
+pub fn line_range(target: &str) -> Option<&str> {
     target.strip_prefix('L').filter(|range| {
         range.starts_with(|c: char| c.is_ascii_digit())
             && range
@@ -1497,7 +1497,7 @@ pub(crate) fn line_range(target: &str) -> Option<&str> {
 /// Split a comma-separated list of selectors (`REV#10,#11,#20`, `L1-5,L20-25`,
 /// `foo,bar`) while leaving prose selectors such as Markdown headings containing
 /// commas (`"Setup, usage, and tips"`) intact.
-pub(crate) fn split_expand_selectors<'a>(source: &Snapshot, selector: &'a str) -> Vec<&'a str> {
+pub fn split_expand_selectors<'a>(source: &Snapshot, selector: &'a str) -> Vec<&'a str> {
     if !selector.contains(',') {
         return vec![selector];
     }
@@ -1519,7 +1519,7 @@ pub(crate) fn split_expand_selectors<'a>(source: &Snapshot, selector: &'a str) -
 }
 
 /// Line ranges resolve without the outline, so they skip the parser.
-pub(crate) fn needs_outline(selector: &str) -> bool {
+pub fn needs_outline(selector: &str) -> bool {
     if selector.contains(',') {
         let parts: Vec<&str> = selector.split(',').map(str::trim).collect();
         if parts.len() >= 2
@@ -1535,7 +1535,7 @@ pub(crate) fn needs_outline(selector: &str) -> bool {
     line_range(split_selector(selector).1).is_none()
 }
 
-pub(crate) fn clipped(text: &str, max: usize) -> String {
+pub fn clipped(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
@@ -1551,33 +1551,33 @@ pub(crate) fn clipped(text: &str, max: usize) -> String {
 
 #[derive(Serialize)]
 pub struct Page {
-    pub(crate) revision: String,
-    pub(crate) lines: usize,
-    pub(crate) total_entries: usize,
+    pub revision: String,
+    pub lines: usize,
+    pub total_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) parse_error: Option<String>,
-    pub(crate) entries: Vec<Row>,
-    pub(crate) next: Option<String>,
+    pub parse_error: Option<String>,
+    pub entries: Vec<Row>,
+    pub next: Option<String>,
     #[serde(skip)]
-    pub(crate) progress: Option<String>,
+    pub progress: Option<String>,
 }
 #[derive(Clone, Serialize)]
-pub(crate) struct Row {
-    pub(crate) id: usize,
+pub struct Row {
+    pub id: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) end_id: Option<usize>,
-    pub(crate) kind: String,
-    pub(crate) name: String,
-    pub(crate) first: usize,
-    pub(crate) last: usize,
-    pub(crate) signature: String,
+    pub end_id: Option<usize>,
+    pub kind: String,
+    pub name: String,
+    pub first: usize,
+    pub last: usize,
+    pub signature: String,
 }
 impl Row {
-    pub(crate) fn display(&self) -> String {
+    pub fn display(&self) -> String {
         self.display_with_signatures(true)
     }
 
-    pub(crate) fn display_with_signatures(&self, signatures: bool) -> String {
+    pub fn display_with_signatures(&self, signatures: bool) -> String {
         if let Some(end_id) = self.end_id {
             format!(
                 "#{}..#{} L{}-{} {} ({})\n",
@@ -1606,7 +1606,7 @@ impl Row {
     }
 }
 impl Page {
-    pub(crate) fn next_index(&self) -> Option<usize> {
+    pub fn next_index(&self) -> Option<usize> {
         self.next
             .as_deref()?
             .split_once('#')?
@@ -1634,7 +1634,7 @@ impl Page {
     }
 }
 
-pub(crate) fn prefers_hcl_config_outline(file: &str) -> bool {
+pub fn prefers_hcl_config_outline(file: &str) -> bool {
     Path::new(file)
         .file_name()
         .and_then(|name| name.to_str())

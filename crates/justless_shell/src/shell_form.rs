@@ -103,7 +103,7 @@ fn is_plain_single_stage(bytes: &[u8]) -> bool {
 /// tracking single/double quotes, backslash escapes outside single quotes, and
 /// `$(...)`, `${...}`, `(...)`, `{...}`, `[[...]]` nesting. Returns `None` on
 /// unbalanced quotes/brackets or empty pipe stages.
-pub(crate) fn pipe_stages(segment: &str) -> Option<Vec<Range<usize>>> {
+pub fn pipe_stages(segment: &str) -> Option<Vec<Range<usize>>> {
     let bytes = segment.as_bytes();
     if is_plain_single_stage(bytes) {
         let lead = segment.len() - segment.trim_start_matches(BLANKS).len();
@@ -243,7 +243,7 @@ pub(crate) fn pipe_stages(segment: &str) -> Option<Vec<Range<usize>>> {
 /// Whether `stage` is a parenthesized subshell `(...)` (never `((...))` arithmetic)
 /// followed only by optional whitespace and non-mutating redirections. A subshell
 /// runs in a child process and cannot change the outer shell's directory or variables.
-pub(crate) fn is_subshell(stage: &str) -> bool {
+pub fn is_subshell(stage: &str) -> bool {
     let trimmed = stage.trim_matches(BLANKS);
     let bytes = trimmed.as_bytes();
     if bytes.first() != Some(&b'(') || bytes.get(1) == Some(&b'(') {
@@ -340,7 +340,7 @@ pub(crate) fn is_subshell(stage: &str) -> bool {
 /// Whether `stage` contains shell expansion syntax that can mutate shell variables
 /// as a side effect: arithmetic evaluation/expansion (`$((...))` or `((...))`) or
 /// an assignment-capable `${...=...}` parameter expansion outside single quotes.
-pub(crate) fn mutates_via_expansion(stage: &str) -> bool {
+pub fn mutates_via_expansion(stage: &str) -> bool {
     let bytes = stage.as_bytes();
     if !bytes.iter().any(|&b| matches!(b, b'$' | b'(' | b'\\')) {
         return false;
@@ -560,10 +560,7 @@ fn redirect_takes_next(redir: &str) -> bool {
 /// Drop redirection tokens (and separate filename targets) from a stage's raw
 /// words, splitting any glued suffix redirection (such as `PATH=/x>out`) so the
 /// leading word stays visible to safety checks.
-pub(crate) fn strip_stage_redirections(
-    stage: &str,
-    raw_words: &[Range<usize>],
-) -> Vec<Range<usize>> {
+pub fn strip_stage_redirections(stage: &str, raw_words: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut kept = Vec::with_capacity(raw_words.len());
     let mut skip_next = false;
     for range in raw_words {
@@ -592,7 +589,7 @@ pub(crate) fn strip_stage_redirections(
 /// Whether a raw shell word may dynamically expand (variable/command substitution,
 /// grouping, brace/glob/tilde expansion) when interpreted as a program or variable
 /// name. Exact `[` and `[[` are the literal test builtins and are not dynamic.
-pub(crate) fn raw_word_is_dynamic(raw: &str) -> bool {
+pub fn raw_word_is_dynamic(raw: &str) -> bool {
     if raw.is_empty() {
         return true;
     }
@@ -870,7 +867,7 @@ const SPECIAL: &[&str] = &[
 /// `PATH` and `CDPATH` (and zsh's `path`/`cdpath`), `LD_*` and `DYLD_*`, which
 /// load code into it, and `JUSTLESS_*`, which configure it. An empty name stands
 /// for an assignment the shell would not take literally.
-pub(crate) fn steers(name: &str) -> bool {
+pub fn steers(name: &str) -> bool {
     name.is_empty()
         || matches!(name, "PATH" | "path" | "CDPATH" | "cdpath")
         || name.starts_with("LD_")
@@ -880,7 +877,7 @@ pub(crate) fn steers(name: &str) -> bool {
 
 /// Whether `name=value` is a display/diagnostic assignment with a plain value,
 /// safe for a client that auto-approves rewritten commands (outside `make`).
-pub(crate) fn display_assignment(name: &str, value: &str) -> bool {
+pub fn display_assignment(name: &str, value: &str) -> bool {
     (DISPLAY.contains(&name) || name.starts_with("LC_"))
         && value
             .chars()
@@ -1105,7 +1102,7 @@ fn assignment(word: &str) -> bool {
 
 /// The byte range of each word, split at blanks outside quotes and nested
 /// `$(...)`, `${...}`, `(...)`, `{...}` groups, keeping backslash escapes intact.
-pub(crate) fn words(text: &str) -> Option<Vec<Range<usize>>> {
+pub fn words(text: &str) -> Option<Vec<Range<usize>>> {
     let bytes = text.as_bytes();
     let mut words = Vec::new();
     let mut start: Option<usize> = None;

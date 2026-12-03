@@ -628,7 +628,7 @@ fn enables_features(text: &str) -> bool {
 fn both(file: &str, before: &str, after: &str) -> Option<(Parse, Option<Parse>)> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
-            .stack_size(crate::text::STACK_BYTES)
+            .stack_size(justless_core::text::STACK_BYTES)
             .spawn_scoped(scope, || parse(file, before));
         let now = parse(file, after);
         let was = match worker {
@@ -1097,7 +1097,8 @@ mod tests {
     /// nothing in it.
     #[test]
     fn valid_code_in_every_checked_language_has_no_problems() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/parse_check");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/parse_check");
         let mut failures = Vec::new();
         let mut checked = 0;
         for entry in std::fs::read_dir(&dir).unwrap() {

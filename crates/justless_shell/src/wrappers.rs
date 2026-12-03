@@ -6,7 +6,7 @@
 //! the wrappers.
 
 /// A shell variable assignment such as `NAME=value`.
-pub(crate) fn assignment(word: &str) -> bool {
+pub fn assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };
@@ -46,7 +46,7 @@ fn env_rest_slice<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
 /// and prevent auto-approval behind toolchain runners that may sync packages
 /// or run environment hooks.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct HookEffective {
+pub struct HookEffective {
     pub words: Vec<String>,
     /// Whether an `env` wrapper passed `-i`/`--ignore-environment` or `-u`/`--unset`.
     pub env_clears: bool,
@@ -62,7 +62,7 @@ pub(crate) struct HookEffective {
 
 /// Zero-allocation borrowed counterpart of [`HookEffective`] for hot-path hook
 /// checks (`filters::approvable`, `filters::profile`, `shell_form::Form::approvable`).
-pub(crate) struct HookEffectiveRef<'a, 'b> {
+pub struct HookEffectiveRef<'a, 'b> {
     pub words: &'a [&'b str],
     pub env_clears: bool,
     pub env_assignments: Vec<(&'b str, &'b str)>,
@@ -74,7 +74,7 @@ pub(crate) struct HookEffectiveRef<'a, 'b> {
 
 /// Borrowed-or-owned result of [`effective_words`], avoiding `Vec<String>` clones
 /// on the common path where no `git` flag stripping or `bash -c` splitting occurs.
-pub(crate) enum EffectiveWords<'a, 'b> {
+pub enum EffectiveWords<'a, 'b> {
     Borrowed(&'a [&'b str]),
     Owned(Vec<String>),
 }
@@ -179,7 +179,7 @@ fn is_safe_runner_name(value: &str) -> bool {
 /// flags. Rejects package-fetching/execution flags such as `--with`,
 /// `--with-requirements`, `--from`, `--python-fetch`, `--script`, and non-local
 /// `--directory`/`--project` paths.
-pub(crate) fn uv_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn uv_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     while let Some((&word, rest)) = args.split_first() {
         match word {
             "--" => {
@@ -224,7 +224,7 @@ pub(crate) fn uv_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b st
 }
 
 /// Remaining command words after `pixi run` and safe read-only/env-selection flags.
-pub(crate) fn pixi_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn pixi_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     while let Some((&word, rest)) = args.split_first() {
         match word {
             "--" => {
@@ -258,7 +258,7 @@ pub(crate) fn pixi_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b 
 /// Remaining command words after `fvm` (`fvm flutter ...` / `fvm dart ...`),
 /// keeping `"flutter"` or `"dart"` as the unwrapped program and rejecting bare
 /// or `--help`/`-h`/`--version`/`-V` invocations.
-pub(crate) fn fvm_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn fvm_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
     match words {
         [_, "flutter" | "dart", arg, ..]
             if !matches!(*arg, "-h" | "--help" | "-V" | "--version") =>
@@ -272,7 +272,7 @@ pub(crate) fn fvm_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
 /// Remaining command words after `corepack` (`corepack pnpm|yarn|npm ...`),
 /// keeping the package manager as the unwrapped program and rejecting bare or
 /// `--help`/`-h`/`--version`/`-V` invocations.
-pub(crate) fn corepack_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn corepack_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
     match words {
         [_, "pnpm" | "yarn" | "npm", arg, ..]
             if !matches!(*arg, "-h" | "--help" | "-V" | "--version") =>
@@ -286,7 +286,7 @@ pub(crate) fn corepack_rest<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str
 /// Remaining command words after `volta run` and safe toolchain version selectors
 /// (`--node`, `--npm`, `--yarn`, `--pnpm`, `--bundled-npm`, `--no-yarn`, `--quiet`,
 /// `--verbose`). Rejects `--env`, `--help`/`-h`, and unknown flags.
-pub(crate) fn volta_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn volta_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     while let Some((&word, rest)) = args.split_first() {
         match word {
             "--" => {
@@ -321,7 +321,7 @@ pub(crate) fn volta_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b
 
 /// Remaining command words after `fnm exec [--using=X | --using X] -- CMD...`.
 /// Requires `--` before the command and rejects `--help`/`-h` and unknown flags.
-pub(crate) fn fnm_exec_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn fnm_exec_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     let mut saw_sep = false;
     while let Some((&word, rest)) = args.split_first() {
         match word {
@@ -353,7 +353,7 @@ pub(crate) fn fnm_exec_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b 
 /// Remaining command words after shim-exec wrappers (`asdf exec`, `pyenv exec`,
 /// `rbenv exec`), requiring a non-empty bare command name with no leading `-`,
 /// `/` or `\`.
-pub(crate) fn shim_exec_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn shim_exec_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     args.first()
         .is_some_and(|cmd| !cmd.is_empty() && !cmd.starts_with('-') && !cmd.contains(['/', '\\']))
         .then_some(args)
@@ -361,7 +361,7 @@ pub(crate) fn shim_exec_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str
 
 /// Remaining command words after `pdm run` and safe quiet/local-project/venv flags.
 /// Rejects `--list`/`-l`, `--help`/`-h`, non-local `-p`/`--project`, and unknown flags.
-pub(crate) fn pdm_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn pdm_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     while let Some((&word, rest)) = args.split_first() {
         match word {
             "--" => {
@@ -406,7 +406,7 @@ pub(crate) fn pdm_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b s
 
 /// Remaining command words after `poetry run`, skipping only `-q`/`--quiet`
 /// and `--` while rejecting `-h`/`--help` and unknown flags.
-pub(crate) fn poetry_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn poetry_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     while let Some((&word, rest)) = args.split_first() {
         match word {
             "--" => {
@@ -424,7 +424,7 @@ pub(crate) fn poetry_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'
 /// Remaining command words after `pipenv run`, allowing only an optional `--`
 /// separator before a non-flag command. (`-q`/`--quiet` is a global Pipenv
 /// flag before `run`, not a `run` subcommand option.)
-pub(crate) fn pipenv_run_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn pipenv_run_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     let rest = match args {
         ["--", tail @ ..] => tail,
         _ => args,
@@ -439,17 +439,17 @@ pub(crate) fn pipenv_run_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b st
 /// for command-hook routing and profile selection.
 /// Never unwraps `bash -c`, `sh -c`, `time`, `nohup`, `command`, `sudo`, `su`,
 /// `eval`, `exec`, `make`, `just`, `task`, or relative scripts.
-pub(crate) fn hook_effective(words: &[&str]) -> Option<Vec<String>> {
+pub fn hook_effective(words: &[&str]) -> Option<Vec<String>> {
     hook_effective_slice(words).map(|slice| slice.iter().map(|w| (*w).to_owned()).collect())
 }
 
 /// Zero-allocation borrowed counterpart of [`hook_effective`].
-pub(crate) fn hook_effective_slice<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
+pub fn hook_effective_slice<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
     unwrap_hook_slice(words, false).map(|detail| detail.words)
 }
 
 /// Zero-allocation borrowed counterpart of [`hook_effective_detail`].
-pub(crate) fn hook_effective_ref<'a, 'b>(words: &'a [&'b str]) -> Option<HookEffectiveRef<'a, 'b>> {
+pub fn hook_effective_ref<'a, 'b>(words: &'a [&'b str]) -> Option<HookEffectiveRef<'a, 'b>> {
     unwrap_hook_slice(words, true)
 }
 
@@ -457,7 +457,7 @@ pub(crate) fn hook_effective_ref<'a, 'b>(words: &'a [&'b str]) -> Option<HookEff
 /// whether an unwrapped toolchain runner requires client approval so
 /// `filters::approvable` can keep auto-approved clients strictly safe.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn hook_effective_detail(words: &[&str]) -> Option<HookEffective> {
+pub fn hook_effective_detail(words: &[&str]) -> Option<HookEffective> {
     let detail = hook_effective_ref(words)?;
     Some(HookEffective {
         words: detail.words.iter().map(|w| (*w).to_owned()).collect(),
@@ -754,13 +754,13 @@ fn unwrap_hook_slice<'a, 'b>(
 
 /// The command a wrapper actually runs, or `None` for a wrapper option this
 /// does not know.
-pub(crate) fn effective(words: &[&str]) -> Option<Vec<String>> {
+pub fn effective(words: &[&str]) -> Option<Vec<String>> {
     effective_words(words).map(EffectiveWords::into_owned)
 }
 
 /// Zero-allocation fast-path counterpart of [`effective`], returning a borrowed
 /// subslice whenever no `git` flag stripping or `bash -c` splitting occurs.
-pub(crate) fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords<'a, 'b>> {
+pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords<'a, 'b>> {
     loop {
         while let Some((&first, rest)) = refs.split_first() {
             if assignment(first) {

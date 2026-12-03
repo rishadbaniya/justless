@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::view_util::short_slice;
+use justless_core::view_util::short_slice;
 
 /// Byte threshold above which single-line/minified JSON, CSS, or XML files
 /// still produce structural sections using exact byte spans.
@@ -2331,7 +2331,7 @@ fn workflow_step_label(
     // A label shows even where the step's signature is hidden. One whose text holds
     // a secret value, as a run's redaction finds it, gives way to the ordinal;
     // words that only name a credential, as in `Create GitHub App token`, stay.
-    if crate::redact::finds_secret(&raw_label) {
+    if justless_core::redact::finds_secret(&raw_label) {
         return (format!("step-{ordinal}"), has_named_or_uses);
     }
     (clip_label(&compact_ws(&raw_label), 72), has_named_or_uses)

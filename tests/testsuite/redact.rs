@@ -676,9 +676,12 @@ fn real_build_and_source_output_have_nothing_to_redact() {
         .iter()
         .map(|file| checkout.join(file))
         .collect();
-    // Every source file, in `src/` and the module folders under it.
-    let mut folders = vec![checkout.join("src")];
+    // Every source file, in `src/` and all workspace crates under `crates/`.
+    let mut folders = vec![checkout.join("src"), checkout.join("crates")];
     while let Some(folder) = folders.pop() {
+        if !folder.is_dir() {
+            continue;
+        }
         for entry in fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {

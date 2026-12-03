@@ -1,0 +1,13 @@
+[package]
+name = "justless_shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+justless_core.workspace = true
+regex.workspace = true
+shlex.workspace = true

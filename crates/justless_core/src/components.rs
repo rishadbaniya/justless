@@ -8,7 +8,7 @@ use std::ops::Range;
 /// `source` with everything outside its scripts (and, with `frontmatter`, its
 /// Astro frontmatter) replaced by spaces, keeping line breaks, and whether any
 /// script is JSX or TSX.
-pub(crate) fn scripts(source: &str, frontmatter: bool) -> (String, bool) {
+pub fn scripts(source: &str, frontmatter: bool) -> (String, bool) {
     let mut keep = Vec::<Range<usize>>::new();
     let mut jsx = false;
     let mut at = 0;
