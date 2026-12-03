@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -523,6 +523,25 @@ struct Activity {
     range_reads: Vec<SessionReads>,
 }
 
+impl Activity {
+    /// Adds a linked worktree's measured outlines, changed-since-read views and
+    /// code-graph use, for `stats`.
+    fn include_worktree(&mut self, other: &Activity) {
+        let (outlines, theirs) = (&mut self.outlines, &other.outlines);
+        outlines.views = outlines.views.saturating_add(theirs.views);
+        outlines.whole_bytes = outlines.whole_bytes.saturating_add(theirs.whole_bytes);
+        outlines.shown_bytes = outlines.shown_bytes.saturating_add(theirs.shown_bytes);
+        outlines.expanded_bytes = outlines
+            .expanded_bytes
+            .saturating_add(theirs.expanded_bytes);
+        let (deltas, theirs) = (&mut self.deltas, &other.deltas);
+        deltas.views = deltas.views.saturating_add(theirs.views);
+        deltas.whole_bytes = deltas.whole_bytes.saturating_add(theirs.whole_bytes);
+        deltas.shown_bytes = deltas.shown_bytes.saturating_add(theirs.shown_bytes);
+        self.graph.add(&other.graph);
+    }
+}
+
 /// The distinct range reads of a file that earn a session the outline hint.
 const HINT_READS: usize = 3;
 /// The longest outline hint.
@@ -572,6 +591,18 @@ impl GraphUsage {
 
     pub fn net_saved_bytes(&self) -> i64 {
         net_bytes(self.referenced_file_bytes, self.shown_bytes, 0)
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.shown_bytes = self.shown_bytes.saturating_add(other.shown_bytes);
+        self.referenced_file_bytes = self
+            .referenced_file_bytes
+            .saturating_add(other.referenced_file_bytes);
+        for (command, calls) in &other.by_command {
+            let total = self.by_command.entry(command.clone()).or_default();
+            *total = total.saturating_add(*calls);
+        }
     }
 
     pub fn json(&self) -> serde_json::Value {
@@ -1783,8 +1814,10 @@ struct ViewAccum {
     estimate: crate::tokens::Estimate,
 }
 
-/// Single-pass streaming scan of `.justless/runs/` for `stats`.
-fn collect_stats(workspace: &Workspace, since: u64) -> Result<StatsData> {
+/// Single-pass streaming scan of the `runs/` folder of each state folder in
+/// `states` for `stats`: the project's own first, then its linked worktrees',
+/// whose unreadable folders are passed over. A run ID found twice counts once.
+fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
     let mut count = 0u64;
     let mut skipped_runs = 0u64;
     let mut totals = Totals::default();
@@ -1794,9 +1827,18 @@ fn collect_stats(workspace: &Workspace, since: u64) -> Result<StatsData> {
     let mut families: BTreeMap<String, FamilyAccum> = BTreeMap::new();
     let mut view_accums: [ViewAccum; ViewKind::COUNT] = Default::default();
     let mut timeline: BTreeMap<u64, DayStats> = BTreeMap::new();
-    let runs_path = workspace.state.join("runs");
-    if runs_path.exists() {
-        for entry in fs::read_dir(&runs_path)? {
+    let mut ids = HashSet::new();
+    for (position, state) in states.iter().enumerate() {
+        let runs_path = state.join("runs");
+        if !runs_path.exists() {
+            continue;
+        }
+        let entries = match fs::read_dir(&runs_path) {
+            Ok(entries) => entries,
+            Err(_) if position > 0 => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
@@ -1809,6 +1851,9 @@ fn collect_stats(workspace: &Workspace, since: u64) -> Result<StatsData> {
                     skipped(&id, &anyhow::anyhow!("invalid run ID"));
                     skipped_runs += 1;
                 }
+                continue;
+            }
+            if !ids.insert(id.clone()) {
                 continue;
             }
             let (
@@ -2092,8 +2137,20 @@ fn build_stats_json(
 
 pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) -> Result<()> {
     let since = now_ms().saturating_sub(days.saturating_mul(86_400_000));
-    let data = collect_stats(workspace, since)?;
-    let activity: Activity = get_or_warn(&workspace.state.join("activity.json"));
+    // The runs and source and code-graph activity of the repository's other
+    // linked worktrees count here too, read without changing them.
+    let linked = workspace.linked_worktree_state_dirs();
+    let states: Vec<&Path> = std::iter::once(workspace.state.as_path())
+        .chain(linked.iter().map(PathBuf::as_path))
+        .collect();
+    let data = collect_stats(&states, since)?;
+    let mut activity: Activity = get_or_warn(&workspace.state.join("activity.json"));
+    for state in &linked {
+        let other: Activity = get(&state.join("activity.json")).unwrap_or_default();
+        activity.include_worktree(&other);
+    }
+    let including =
+        (!linked.is_empty()).then(|| format!(" (including {} linked worktree(s))", linked.len()));
     let recalls = archive_recalls(&workspace.state, since);
     let proxy = crate::proxy::report(workspace, since, recalls.proxy_bytes)?;
     let codex = crate::rollouts::stats(workspace, since);
@@ -2105,7 +2162,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
     let deltas = DeltasSummary::from_activity(&activity.deltas);
     let observations = observations_summary(workspace);
     if as_json {
-        let report = build_stats_json(
+        let mut report = build_stats_json(
             workspace,
             data,
             &activity,
@@ -2118,6 +2175,9 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
             &deltas,
             &observations,
         );
+        if !linked.is_empty() {
+            report["linked_worktrees"] = serde_json::json!(linked.len());
+        }
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
@@ -2127,10 +2187,11 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
         data.totals.initial(),
         data.totals.net_saved_bytes,
     );
+    let including = including.unwrap_or_default();
     if count == 0 {
         let justless = workspace.justless();
         println!(
-            "No captured runs yet. Run a command with `{justless} run -- COMMAND`, install hooks with `{justless} init --hooks`, or check setup with `{justless} doctor`."
+            "No captured runs yet{including}. Run a command with `{justless} run -- COMMAND`, install hooks with `{justless} init --hooks`, or check setup with `{justless} doctor`."
         );
         if data.skipped_runs > 0 {
             println!(
@@ -2140,7 +2201,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
         }
     } else {
         println!(
-            "Kept {} of {} command output out of context at first preview ({:.1}%) across {count} run(s)",
+            "Kept {} of {} command output out of context at first preview ({:.1}%) across {count} run(s){including}",
             human_bytes(saved),
             human_bytes(raw),
             percent(saved, raw)
@@ -3599,7 +3660,7 @@ mod tests {
         write_run("run-cat1", "cat", 5_000, 2_000, false, None, "");
         write_run("run-sh1", "sh", 100, 100, false, None, "");
 
-        let data = collect_stats(&ws, since).unwrap();
+        let data = collect_stats(&[&ws.state], since).unwrap();
         assert_eq!(data.count, 7);
         assert_eq!(data.skipped_runs, 4);
         assert_eq!(data.totals.raw_bytes, 57_100);
@@ -3691,7 +3752,7 @@ mod tests {
 
         let render_json = |ws: &Workspace| -> serde_json::Value {
             let since = now_ms().saturating_sub(14 * 86_400_000);
-            let data = collect_stats(ws, since).unwrap();
+            let data = collect_stats(&[&ws.state], since).unwrap();
             let activity: Activity = get(&ws.state.join("activity.json")).unwrap_or_default();
             let recalls = archive_recalls(&ws.state, since);
             let outlines = OutlinesSummary::from_activity(&activity.outlines);

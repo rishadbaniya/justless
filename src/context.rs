@@ -485,8 +485,47 @@ fn workspace_for_index(index: &Index) -> Option<Workspace> {
     }
 }
 
-pub fn query(index: &Index, name: &str, view: &str, cap: usize) -> Result<()> {
-    let (report, files) = query_report_with_files(index, name, view, cap)?;
+/// The files `query --exclude GLOB` leaves out: a file a glob matches, or one
+/// in a directory a glob matches, the way `find --glob '!GLOB'` leaves it out.
+#[derive(Default)]
+pub struct Exclude {
+    matcher: Option<ignore::overrides::Override>,
+}
+
+impl Exclude {
+    pub fn new(root: &Path, globs: &[&str]) -> Result<Self> {
+        if globs.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut builder = ignore::overrides::OverrideBuilder::new(root);
+        for glob in globs {
+            ensure!(
+                !glob.trim().is_empty(),
+                "--exclude needs a glob, such as 'tests/**' or '*.test.ts'"
+            );
+            ensure!(
+                !glob.starts_with('!'),
+                "--exclude {glob}: name the files to leave out, without a leading `!`"
+            );
+            builder
+                .add(&format!("!{glob}"))
+                .with_context(|| format!("invalid --exclude glob {glob}"))?;
+        }
+        let matcher = builder.build().context("invalid --exclude glob")?;
+        Ok(Self {
+            matcher: Some(matcher),
+        })
+    }
+
+    pub fn keeps(&self, file: &str) -> bool {
+        self.matcher
+            .as_ref()
+            .is_none_or(|matcher| !crate::find::touches(matcher, file, |found| found.is_ignore()))
+    }
+}
+
+pub fn query(index: &Index, name: &str, view: &str, cap: usize, exclude: &Exclude) -> Result<()> {
+    let (report, files) = query_report_with_files(index, name, view, cap, exclude)?;
     let text = report.into_string();
     io::stdout().lock().write_all(text.as_bytes())?;
     if let Some(workspace) = workspace_for_index(index) {
@@ -502,7 +541,7 @@ pub fn query(index: &Index, name: &str, view: &str, cap: usize) -> Result<()> {
 
 #[cfg(test)]
 fn query_report(index: &Index, name: &str, view: &str, cap: usize) -> Result<Report> {
-    query_report_with_files(index, name, view, cap).map(|(report, _)| report)
+    query_report_with_files(index, name, view, cap, &Exclude::default()).map(|(report, _)| report)
 }
 
 fn query_report_with_files(
@@ -510,8 +549,10 @@ fn query_report_with_files(
     name: &str,
     view: &str,
     cap: usize,
+    exclude: &Exclude,
 ) -> Result<(Report, BTreeSet<String>)> {
-    let id = index.select(name)?;
+    let keep = |file: &str| exclude.keeps(file);
+    let id = index.select_where(name, keep)?;
     let mut report = Report::new(cap);
     let mut files = BTreeSet::new();
     files.insert(index.definitions[id].location.file.clone());
@@ -528,7 +569,7 @@ fn query_report_with_files(
         let mut by_key: HashMap<IncomingKey<'_>, usize> = HashMap::new();
         for edge in index
             .incoming(id)
-            .filter(|edge| view != "callers" || is_call(edge.kind))
+            .filter(|edge| (view != "callers" || is_call(edge.kind)) && keep(&edge.location.file))
         {
             let key = (
                 edge.from,
@@ -554,7 +595,10 @@ fn query_report_with_files(
     let outgoing_groups = if matches!(view, "dependencies" | "all") {
         let mut groups: Vec<(OutgoingKey<'_>, BTreeSet<(usize, usize)>)> = Vec::new();
         let mut by_key: HashMap<OutgoingKey<'_>, usize> = HashMap::new();
-        for edge in index.outgoing(id) {
+        for edge in index
+            .outgoing(id)
+            .filter(|edge| keep(&index.definitions[edge.to].location.file))
+        {
             let key = (
                 edge.to,
                 relationship(edge.kind),
@@ -576,7 +620,7 @@ fn query_report_with_files(
     };
 
     let related_tests = if matches!(view, "tests" | "all") {
-        Some(index.related_tests(id, 16))
+        Some(index.related_tests_where(id, 16, keep))
     } else {
         None
     };
@@ -3147,6 +3191,119 @@ mod tests {
     }
 
     #[test]
+    fn query_exclude_leaves_out_matching_files_in_every_section() {
+        let manifest = "[package]\nname = \"exdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = concat!(
+            "pub mod a;\npub mod callers;\npub mod checks;\npub mod util;\npub mod vendored;\n\n",
+            "pub fn core_fn() -> u32 {\n    util::helper() + vendored::helper_dep()\n}\n",
+        );
+        let vendored = concat!(
+            "pub fn helper_dep() -> u32 {\n    2\n}\n\n",
+            "pub fn dup() -> u32 {\n    4\n}\n\n",
+            "pub fn core_only_vendored() -> u32 {\n    5\n}\n\n",
+            "pub fn vendored_caller() -> u32 {\n    crate::core_fn()\n}\n\n",
+            "#[test]\nfn vendored_checks() {\n    assert_eq!(crate::core_fn(), 3);\n}\n",
+        );
+        let checks = concat!(
+            "#[test]\nfn checks_core() {\n    assert_eq!(crate::core_fn(), 3);\n}\n\n",
+            "#[test]\nfn indirect() {\n    assert_eq!(crate::vendored::vendored_caller(), 3);\n}\n",
+        );
+        let (_dir, workspace) = temp_workspace(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/a.rs", "pub fn dup() -> u32 {\n    3\n}\n"),
+            ("src/util.rs", "pub fn helper() -> u32 {\n    1\n}\n"),
+            (
+                "src/callers.rs",
+                "pub fn caller() -> u32 {\n    crate::core_fn()\n}\n",
+            ),
+            ("src/checks.rs", checks),
+            ("src/vendored/mod.rs", vendored),
+        ]);
+        let index = Index::open(&workspace).unwrap();
+        let root = &workspace.root;
+        let report = |name: &str, globs: &[&str]| {
+            query_report_with_files(
+                &index,
+                name,
+                "all",
+                8000,
+                &Exclude::new(root, globs).unwrap(),
+            )
+            .map(|(report, _)| report.into_string())
+        };
+
+        // Without --exclude, nothing changes.
+        let plain = report("core_fn", &[]).unwrap();
+        assert_eq!(
+            plain,
+            query_report(&index, "core_fn", "all", 8000)
+                .unwrap()
+                .into_string()
+        );
+        for expected in [
+            "vendored_caller",
+            "helper_dep",
+            "vendored_checks",
+            "indirect",
+        ] {
+            assert!(plain.contains(expected), "{expected} in {plain}");
+        }
+
+        // Callers, dependencies and tests in excluded files are left out, and
+        // tests are not reached through an excluded caller either.
+        for globs in [
+            &["src/vendored/**"][..],
+            &["vendored"],
+            &["*/vendored/*", "nothing/**"],
+        ] {
+            let out = report("core_fn", globs).unwrap();
+            for kept in ["callers::caller", "util::helper", "checks::checks_core"] {
+                assert!(out.contains(kept), "{globs:?}: {kept} in {out}");
+            }
+            for gone in ["vendored", "helper_dep", "indirect"] {
+                assert!(!out.contains(gone), "{globs:?}: {gone} in {out}");
+            }
+        }
+
+        // A name defined in excluded and kept files selects the kept one.
+        let ambiguous = report("dup", &[]).unwrap_err().to_string();
+        assert!(ambiguous.starts_with("ambiguous symbol dup"), "{ambiguous}");
+        let picked = report("dup", &["src/vendored/**"]).unwrap();
+        assert!(picked.starts_with("exdemo::a::dup [function]"), "{picked}");
+
+        // A name defined only in excluded files is not found, says why, and
+        // suggests only names from kept files.
+        let gone = report("helper_dep", &["src/vendored/**"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            gone.contains("Its only definition is in an excluded file."),
+            "{gone}"
+        );
+        let near = report("core_zzz", &[]).unwrap_err().to_string();
+        assert!(near.contains("core_only_vendored"), "{near}");
+        let near = report("core_zzz", &["src/vendored/**"])
+            .unwrap_err()
+            .to_string();
+        assert!(near.contains("Did you mean: core_fn"), "{near}");
+        assert!(!near.contains("core_only_vendored"), "{near}");
+
+        // Bad globs are refused before anything runs.
+        let invalid = Exclude::new(root, &["src/[oops"]).err().unwrap();
+        assert!(
+            format!("{invalid:#}").contains("invalid --exclude glob src/[oops"),
+            "{invalid:#}"
+        );
+        let negated = Exclude::new(root, &["!src/a.rs"]).err().unwrap();
+        assert!(
+            negated.to_string().contains("without a leading `!`"),
+            "{negated}"
+        );
+        assert!(Exclude::new(root, &[" "]).is_err());
+    }
+
+    #[test]
     fn query_groups_duplicate_edges_and_saves_bytes() {
         let manifest = "[package]\nname = \"hubdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
         let lib =
@@ -3723,7 +3880,7 @@ mod tests {
         init_git(&workspace);
         let index = Index::open(&workspace).unwrap();
 
-        query(&index, "core_fn", "references", 4096).unwrap();
+        query(&index, "core_fn", "references", 4096, &Exclude::default()).unwrap();
         let after_query = crate::history::graph_usage(&workspace);
         assert_eq!(after_query.calls, 1, "{after_query:?}");
         assert_eq!(after_query.by_command.get("query"), Some(&1));
@@ -3761,7 +3918,7 @@ mod tests {
         // Removing `.justless/` keeps `query`, `path`, and `pack` fail-silent with no state created.
         fs::remove_dir_all(&workspace.state).unwrap();
         assert!(!workspace.state.exists());
-        query(&index, "core_fn", "references", 4096).unwrap();
+        query(&index, "core_fn", "references", 4096, &Exclude::default()).unwrap();
         path(&index, "entry_fn", "core_fn", 4096).unwrap();
         crate::pack::pack(&workspace, &index, "core_fn", 4096, None).unwrap();
         assert!(

@@ -272,6 +272,31 @@ fn linked_worktree_common_dir(root: &Path) -> Option<PathBuf> {
     (backptr == expected_gitfile).then_some(common)
 }
 
+/// The checkout an entry of `<common>/worktrees` belongs to: the folder its
+/// `gitdir` file names the `.git` file of, when that `.git` file is a regular
+/// file naming this same entry and `common` with a back-pointer that resolves to
+/// it, as [`linked_worktree_common_dir`] checks. `worktrees` is the canonical
+/// `<common>/worktrees`.
+fn linked_worktree_root(entry: &Path, common: &Path, worktrees: &Path) -> Option<PathBuf> {
+    // A link among the entries is not followed.
+    if !fs::symlink_metadata(entry).is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    let gitdir = entry.canonicalize().ok()?;
+    if gitdir == worktrees || !gitdir.starts_with(worktrees) {
+        return None;
+    }
+    let pointer = read_git_pointer(&gitdir.join("gitdir"))?;
+    let pointer = pointer.trim();
+    if pointer.is_empty() {
+        return None;
+    }
+    let root = gitdir.join(pointer).parent()?.to_path_buf();
+    let (named, _) = parse_gitfile(&root)?;
+    (named == gitdir && linked_worktree_common_dir(&root).as_deref() == Some(common))
+        .then_some(root)
+}
+
 /// Resolves the common Git directory for `root` using only filesystem reads
 /// (zero subprocesses):
 /// - For a normal checkout (`<root>/.git` directory), returns the canonicalized
@@ -321,29 +346,104 @@ pub fn found_root(start: &Path) -> &Path {
     marked_root(start).unwrap_or(start)
 }
 
+/// Whether an error means a path is gone: removed, or under something that is
+/// not a directory.
+fn gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// The canonical directory at or nearest above `path`, for a hook whose `cwd` was
+/// removed, such as a build folder an agent deleted while working in it. Only an
+/// absolute path without `..` is walked, one component at a time, past parts
+/// that are gone; a link whose target is gone stops the walk, since the
+/// directory the agent was in was where the link led, not beside the link.
+pub fn existing_dir(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return None;
+    }
+    for ancestor in path.ancestors() {
+        match fs::metadata(ancestor) {
+            Ok(metadata) if metadata.is_dir() => return ancestor.canonicalize().ok(),
+            // A `cwd` under a file names no directory there.
+            Ok(_) => {}
+            Err(error) if gone(&error) => {
+                if fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink()) {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 impl Workspace {
     pub fn discover(root: Option<&Path>) -> Result<Self> {
-        Self::locate(root, None)
+        Self::locate(root, None, false)
     }
 
     /// Searches upward from `start` instead of the working directory, the way
     /// a command run from `start` would find its project.
     pub fn discover_from(start: &Path) -> Result<Self> {
-        Self::locate(None, Some(start))
+        Self::locate(None, Some(start), false)
     }
 
-    fn locate(root: Option<&Path>, start: Option<&Path>) -> Result<Self> {
-        let cwd = std::env::current_dir()?.canonicalize()?;
+    /// The workspace a hook serves: the one [`Workspace::discover`] finds, or,
+    /// when the directory the hook runs in was removed and no root is given, the
+    /// one the `cwd` its input names would find, searched from the nearest
+    /// directory above it that still exists. A hook given a root serves it from
+    /// wherever it runs. Commands keep failing in a removed directory instead,
+    /// since they would run somewhere else.
+    pub fn for_hook(root: Option<&Path>, cwd: Option<&Path>) -> Result<Self> {
+        if root.is_some() {
+            return Self::locate(root, None, true);
+        }
+        match (Self::discover(None), cwd) {
+            (Err(_), Some(cwd)) if std::env::current_dir().is_err_and(|error| gone(&error)) => {
+                Self::locate(None, Some(cwd), true)
+            }
+            (found, _) => found,
+        }
+    }
+
+    /// For a hook, with `stand_in`, a `start` that is gone is searched from the
+    /// nearest directory above it that still exists, and the start or root given
+    /// stands in for a working directory that was removed.
+    fn locate(root: Option<&Path>, start: Option<&Path>, stand_in: bool) -> Result<Self> {
+        let current = std::env::current_dir().and_then(|dir| dir.canonicalize());
         let start = match start {
-            Some(start) => start
-                .canonicalize()
-                .with_context(|| format!("open {}", start.display()))?,
-            None => cwd.clone(),
+            Some(start) => Some(match start.canonicalize() {
+                Err(error) if stand_in && gone(&error) => existing_dir(start)
+                    .ok_or(error)
+                    .with_context(|| format!("open {}", start.display()))?,
+                found => found.with_context(|| format!("open {}", start.display()))?,
+            }),
+            None => None,
         };
         let root = match root {
-            Some(root) => root
-                .canonicalize()
-                .with_context(|| format!("open {}", root.display()))?,
+            Some(root) => Some(
+                root.canonicalize()
+                    .with_context(|| format!("open {}", root.display()))?,
+            ),
+            None => None,
+        };
+        let cwd = match current {
+            Ok(cwd) => cwd,
+            Err(error) if stand_in && gone(&error) => {
+                start.clone().or_else(|| root.clone()).ok_or(error)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let start = start.unwrap_or_else(|| cwd.clone());
+        let root = match root {
+            Some(root) => root,
             None => found_root(&start).to_path_buf(),
         };
         ensure!(root.is_dir(), "{} is not a directory", root.display());
@@ -460,6 +560,44 @@ impl Workspace {
             return None;
         }
         Some(shared_state)
+    }
+
+    /// The `.justless/` folders of the other linked worktrees of this checkout's
+    /// repository, found from `<common>/worktrees/*/gitdir` with filesystem reads
+    /// alone. Each worktree must point back at its entry, its state must be a
+    /// folder rather than a link, and none is this workspace's own state. Sorted
+    /// and without duplicates by canonical path.
+    pub fn linked_worktree_state_dirs(&self) -> Vec<PathBuf> {
+        let Some(common) = git_common_dir(&self.root) else {
+            return Vec::new();
+        };
+        let worktrees = common.join("worktrees");
+        if !fs::symlink_metadata(&worktrees).is_ok_and(|meta| meta.is_dir()) {
+            return Vec::new();
+        }
+        let (Ok(worktrees), Ok(entries)) = (worktrees.canonicalize(), fs::read_dir(&worktrees))
+        else {
+            return Vec::new();
+        };
+        let own = self
+            .state
+            .canonicalize()
+            .unwrap_or_else(|_| self.state.clone());
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| linked_worktree_root(&entry.path(), &common, &worktrees))
+            .filter_map(|root| {
+                let state = root.join(".justless");
+                fs::symlink_metadata(&state)
+                    .is_ok_and(|meta| meta.is_dir())
+                    .then(|| state.canonicalize().ok())
+                    .flatten()
+            })
+            .filter(|state| *state != own)
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
     }
 
     pub fn source_path(&self, file: &str) -> Result<PathBuf> {
@@ -906,6 +1044,71 @@ mod tests {
     }
 
     #[test]
+    fn linked_worktree_state_dirs_follow_only_entries_that_point_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let primary = base.join("primary");
+        let admin = primary.join(".git/worktrees");
+        fs::create_dir_all(primary.join(".justless")).unwrap();
+        // A worktree as `git worktree add` leaves it, with its own state.
+        let add = |name: &str, pointer: &str| {
+            let entry = admin.join(name);
+            let checkout = base.join(name);
+            fs::create_dir_all(&entry).unwrap();
+            fs::create_dir_all(&checkout).unwrap();
+            fs::write(entry.join("commondir"), "../..\n").unwrap();
+            fs::write(entry.join("gitdir"), format!("{pointer}\n")).unwrap();
+            fs::write(
+                checkout.join(".git"),
+                format!("gitdir: {}\n", entry.display()),
+            )
+            .unwrap();
+            fs::create_dir_all(checkout.join(".justless")).unwrap();
+            checkout
+        };
+        let absolute = add(
+            "absolute",
+            &base.join("absolute/.git").display().to_string(),
+        );
+        // Git 2.48's `worktree.useRelativePaths` writes the pointer relative.
+        let relative = add("relative", "../../../../relative/.git");
+        // A worktree whose state is a link to another state.
+        let linked = add("linked", &base.join("linked/.git").display().to_string());
+        fs::remove_dir(linked.join(".justless")).unwrap();
+        std::os::unix::fs::symlink(absolute.join(".justless"), linked.join(".justless")).unwrap();
+        // An entry whose checkout was removed, and one whose checkout names
+        // another entry.
+        let removed = add("removed", &base.join("removed/.git").display().to_string());
+        fs::remove_dir_all(&removed).unwrap();
+        let liar = admin.join("liar");
+        fs::create_dir_all(&liar).unwrap();
+        fs::write(liar.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            liar.join("gitdir"),
+            format!("{}\n", absolute.join(".git").display()),
+        )
+        .unwrap();
+        // A link among the entries, and a worktree without state.
+        std::os::unix::fs::symlink(admin.join("absolute"), admin.join("alias")).unwrap();
+        let stateless = add(
+            "stateless",
+            &base.join("stateless/.git").display().to_string(),
+        );
+        fs::remove_dir(stateless.join(".justless")).unwrap();
+
+        let states = |root: &Path| workspace(root, root).linked_worktree_state_dirs();
+        let both = vec![absolute.join(".justless"), relative.join(".justless")];
+        assert_eq!(states(&primary), both);
+        // From a linked worktree: the others, never its own state.
+        assert_eq!(states(&absolute), vec![relative.join(".justless")]);
+        assert_eq!(states(&stateless), both);
+        // No worktrees, or no repository.
+        fs::remove_dir_all(&admin).unwrap();
+        assert!(states(&primary).is_empty());
+        assert!(states(&base).is_empty());
+    }
+
+    #[test]
     fn crafted_git_pointers_outside_worktrees_or_without_valid_backpointer_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
@@ -1017,6 +1220,43 @@ mod tests {
             let ws_sym = workspace(&sym_checkout, &sym_checkout);
             assert!(!ws_sym.is_linked_worktree());
             assert_eq!(ws_sym.shared_worktree_state_dir(), None);
+        }
+    }
+
+    #[test]
+    fn existing_dir_walks_up_past_removed_parts_but_not_past_links_or_dot_dots() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("project/src")).unwrap();
+        fs::write(base.join("project/file.txt"), "x").unwrap();
+        assert_eq!(
+            existing_dir(&base.join("project/src")),
+            Some(base.join("project/src"))
+        );
+        // Removed parts, and parts under a file, give the nearest directory above.
+        assert_eq!(
+            existing_dir(&base.join("project/build/tmp/deeper")),
+            Some(base.join("project"))
+        );
+        assert_eq!(
+            existing_dir(&base.join("project/file.txt/sub")),
+            Some(base.join("project"))
+        );
+        // Only absolute paths without `..` are walked.
+        assert_eq!(existing_dir(Path::new("project/gone")), None);
+        assert_eq!(existing_dir(&base.join("project/gone/../src")), None);
+        #[cfg(unix)]
+        {
+            // A live link resolves as a directory there would; a link whose
+            // target is gone stops the walk rather than leaving where it led.
+            std::os::unix::fs::symlink(base.join("project"), base.join("link")).unwrap();
+            assert_eq!(
+                existing_dir(&base.join("link/gone")),
+                Some(base.join("project"))
+            );
+            std::os::unix::fs::symlink(base.join("nowhere"), base.join("project/dangling"))
+                .unwrap();
+            assert_eq!(existing_dir(&base.join("project/dangling/sub")), None);
         }
     }
 }

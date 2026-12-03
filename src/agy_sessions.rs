@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::discover::{Groups, Route, for_each_jsonl_line};
+use crate::discover::{Groups, Part, Route, for_each_jsonl_line};
 
 /// One shell command Antigravity CLI ran.
 pub(crate) struct Shell {
@@ -44,6 +44,8 @@ pub(crate) struct Scan {
     /// Transcript files belonging to the workspace that were read.
     pub files: u64,
     pub sessions: BTreeSet<String>,
+    /// Where in the workspace each conversation's own workspace lies.
+    pub places: BTreeMap<String, PathBuf>,
 }
 
 const REWRITE_PREFIX: &str =
@@ -77,21 +79,25 @@ fn history(home: &Path, mut each: impl FnMut(&str, &str)) {
     });
 }
 
-/// Conversation IDs recorded under `root` in `<home>/history.jsonl`.
-fn workspace_sessions(home: &Path, root: &Path) -> BTreeSet<String> {
-    let mut sessions = BTreeSet::new();
+/// Conversation IDs recorded under `root` in `<home>/history.jsonl`, each with
+/// where it ran: the first workspace recorded for it, the same in every project's
+/// scan that finds it. Workspaces compare by real path, so one reached through a
+/// symlink or `..` counts where it is.
+fn workspace_sessions(home: &Path, root: &Path) -> BTreeMap<String, PathBuf> {
+    // Each conversation's first workspace, and whether any lies under `root`.
+    let mut seen: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
     history(home, |id, workspace| {
-        let raw = Path::new(workspace);
-        let resolved = raw.canonicalize().ok();
-        if raw.starts_with(root)
-            || resolved
-                .as_deref()
-                .is_some_and(|path| path.starts_with(root))
-        {
-            sessions.insert(id.to_owned());
-        }
+        let Some(place) = crate::discover::normalized(Path::new(workspace)) else {
+            return;
+        };
+        let inside = place.starts_with(root);
+        let (_, any) = seen.entry(id.to_owned()).or_insert((place, false));
+        *any |= inside;
     });
-    sessions
+    (seen.into_iter())
+        .filter(|(_, (_, inside))| *inside)
+        .map(|(id, (place, _))| (id, place))
+        .collect()
 }
 
 /// The workspace of each Antigravity CLI conversation whose transcript was written
@@ -184,12 +190,13 @@ fn scan_home(
     }
     let since = UNIX_EPOCH + Duration::from_millis(since_ms);
     let ids = workspace_sessions(&home, root);
-    for id in ids {
+    for (id, place) in ids {
         let Some((path, compact)) = transcript(&brain, &id, since) else {
             continue;
         };
         scan.files += 1;
         read(&path, &id, compact, since_ms, &mut scan, &mut each);
+        scan.places.insert(id, place);
     }
     scan
 }
@@ -513,8 +520,8 @@ fn parse_result(raw: &str) -> (bool, Option<i32>, &str) {
 pub(crate) struct Coverage {
     pub scan: Scan,
     pub groups: Groups,
-    /// Each conversation's own commands.
-    pub by_session: BTreeMap<String, Groups>,
+    /// Each conversation's commands by the folder they ran in: its workspace.
+    pub parts: BTreeMap<Part, Groups>,
 }
 
 impl Coverage {
@@ -551,7 +558,7 @@ fn tally(
     scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
 ) -> Coverage {
     let mut groups = Groups::new();
-    let mut by_session = BTreeMap::new();
+    let mut parts = BTreeMap::new();
     let scan = scan(&mut |shell: Shell| {
         // `JUSTLESS_DISABLE=1` commands are the user's choice, as for every agent.
         if crate::discover::command_disables_justless(&shell.command) {
@@ -573,12 +580,20 @@ fn tally(
             )
         };
         let counted = (route, label.as_str(), shell.bytes);
-        crate::discover::count(&mut groups, &mut by_session, &shell.session, counted);
+        let at = (shell.session.as_str(), None);
+        crate::discover::count(&mut groups, &mut parts, at, counted);
     });
+    // A conversation runs in its workspace.
+    let parts = (parts.into_iter())
+        .map(|((session, _), groups)| {
+            let place = scan.places.get(&session).cloned();
+            ((session, place), groups)
+        })
+        .collect();
     Coverage {
         scan,
         groups,
-        by_session,
+        parts,
     }
 }
 
@@ -794,9 +809,9 @@ mod tests {
         for leak in [token, "K7MDENG", "EXAMPLEKEY", "--version"] {
             assert!(!labels.contains(leak), "{leak}: {labels}");
         }
-        assert_eq!(coverage.by_session.len(), 2);
+        assert_eq!(coverage.parts.len(), 2);
         let commands = |session: &str| -> u64 {
-            coverage.by_session[session]
+            coverage.parts[&(session.to_owned(), None)]
                 .values()
                 .map(|group| group.commands)
                 .sum()

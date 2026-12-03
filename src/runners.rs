@@ -237,12 +237,31 @@ pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// pytest's `python_files` and `testpaths` from the configuration in
+/// What one pytest configuration file sets.
+struct PytestConfig {
+    files: Vec<String>,
+    paths: Vec<String>,
+    /// `addopts` as words, or `None` when its text does not split into words.
+    addopts: Option<Vec<String>>,
+    /// The configuration file, workspace-relative.
+    source: String,
+}
+
+/// pytest's `python_files`, `testpaths` and `addopts` from the configuration in
 /// `directory`, checked in pytest's order, with testpaths made workspace-relative.
-fn pytest_options(workspace: &Workspace, directory: &str) -> Option<(Vec<String>, Vec<String>)> {
+fn pytest_options(workspace: &Workspace, directory: &str) -> Option<PytestConfig> {
     let read = |name: &str| fs::read_to_string(workspace.root.join(directory).join(name)).ok();
-    let (files, paths) = if let Some(text) = read("pytest.ini") {
-        ini_options(&text, "pytest")?
+    let ini = |name: &'static str, section: &str| {
+        let text = read(name)?;
+        let (files, paths) = ini_options(&text, section)?;
+        let addopts = match ini_value(&text, section, "addopts") {
+            Some(raw) => shlex::split(&raw),
+            None => Some(Vec::new()),
+        };
+        Some((name, files, paths, addopts))
+    };
+    let (name, files, paths, addopts) = if read("pytest.ini").is_some() {
+        ini("pytest.ini", "pytest")?
     } else if let Some(options) = read("pyproject.toml").and_then(|text| {
         let document = text.parse::<toml_edit::DocumentMut>().ok()?;
         let section = document.get("tool")?.get("pytest")?.get("ini_options")?;
@@ -264,13 +283,28 @@ fn pytest_options(workspace: &Workspace, directory: &str) -> Option<(Vec<String>
                 None => Vec::new(),
             }
         };
-        Some((list("python_files"), list("testpaths")))
+        let addopts = match section.get("addopts") {
+            None => Some(Vec::new()),
+            Some(item) => match item.as_array() {
+                Some(array) => array
+                    .iter()
+                    .map(|value| value.as_str().map(str::to_owned))
+                    .collect(),
+                None => item.as_str().and_then(shlex::split),
+            },
+        };
+        Some((
+            "pyproject.toml",
+            list("python_files"),
+            list("testpaths"),
+            addopts,
+        ))
     }) {
         options
-    } else if let Some(options) = read("tox.ini").and_then(|text| ini_options(&text, "pytest")) {
+    } else if let Some(options) = ini("tox.ini", "pytest") {
         options
     } else {
-        read("setup.cfg").and_then(|text| ini_options(&text, "tool:pytest"))?
+        ini("setup.cfg", "tool:pytest")?
     };
     let paths = paths
         .iter()
@@ -281,16 +315,22 @@ fn pytest_options(workspace: &Workspace, directory: &str) -> Option<(Vec<String>
             )
         })
         .collect();
-    Some((files, paths))
+    Some(PytestConfig {
+        files,
+        paths,
+        addopts,
+        source: join_rel(directory, name),
+    })
 }
 
-/// `python_files` and `testpaths` in an ini file's section, or `None` without the section.
-fn ini_options(text: &str, section: &str) -> Option<(Vec<String>, Vec<String>)> {
+/// Each key's text in an ini file's section, continuation lines joined with
+/// spaces, or `None` without the section.
+fn ini_section(text: &str, section: &str) -> Option<BTreeMap<String, String>> {
     let header = format!("[{section}]");
     let mut inside = false;
     let mut found = false;
     let mut key = String::new();
-    let mut values = BTreeMap::<String, Vec<String>>::new();
+    let mut values = BTreeMap::<String, String>::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
@@ -302,24 +342,39 @@ fn ini_options(text: &str, section: &str) -> Option<(Vec<String>, Vec<String>)> 
         if !inside || trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
             continue;
         }
-        let words =
-            |value: &str| -> Vec<String> { value.split_whitespace().map(str::to_owned).collect() };
-        if line.starts_with(char::is_whitespace) && !key.is_empty() {
-            values
-                .entry(key.clone())
-                .or_default()
-                .extend(words(trimmed));
+        let value = if line.starts_with(char::is_whitespace) && !key.is_empty() {
+            trimmed
         } else if let Some((name, value)) = trimmed.split_once(['=', ':']) {
             key = name.trim().to_owned();
-            values.entry(key.clone()).or_default().extend(words(value));
+            value.trim()
+        } else {
+            continue;
+        };
+        let entry = values.entry(key.clone()).or_default();
+        if !entry.is_empty() && !value.is_empty() {
+            entry.push(' ');
         }
+        entry.push_str(value);
     }
-    found.then(|| {
-        (
-            values.remove("python_files").unwrap_or_default(),
-            values.remove("testpaths").unwrap_or_default(),
-        )
-    })
+    found.then_some(values)
+}
+
+/// `python_files` and `testpaths` in an ini file's section, or `None` without the section.
+fn ini_options(text: &str, section: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let mut values = ini_section(text, section)?;
+    let mut words = |key: &str| -> Vec<String> {
+        values
+            .remove(key)
+            .map(|value| value.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let files = words("python_files");
+    Some((files, words("testpaths")))
+}
+
+/// One key's text in an ini file's section.
+fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
+    ini_section(text, section)?.remove(key)
 }
 
 fn parent(file: &str) -> &str {
@@ -1348,19 +1403,42 @@ fn has_flag(tail: &[&str], flags: &[&str]) -> bool {
 }
 
 /// Reads pytest's options from the nearest configuration at or above the root.
+/// `addopts` there or in `PYTEST_ADDOPTS` joins the command line, so an option
+/// in it that narrows the suite keeps the command as given.
 fn pytest_configure(workspace: &Workspace, runner: &mut Runner) {
     let mut directory = runner.root.clone();
     loop {
-        if let Some((files, paths)) = pytest_options(workspace, &directory) {
-            runner.python_files = files;
-            runner.testpaths = paths;
-            return;
+        if let Some(config) = pytest_options(workspace, &directory) {
+            runner.python_files = config.files;
+            runner.testpaths = config.paths;
+            if runner.selects.is_none() {
+                runner.selects = addopts_selects(
+                    config.addopts.as_deref(),
+                    &format!("{} addopts", config.source),
+                );
+            }
+            break;
         }
         if directory.is_empty() {
-            return;
+            break;
         }
         directory = parent(&directory).to_owned();
     }
+    if runner.selects.is_none()
+        && let Ok(raw) = std::env::var("PYTEST_ADDOPTS")
+    {
+        runner.selects = addopts_selects(shlex::split(&raw).as_deref(), "PYTEST_ADDOPTS");
+    }
+}
+
+/// The word of pytest `addopts` from `label` that selects tests, as on the
+/// command line, or the whole option when it does not split into words.
+fn addopts_selects(words: Option<&[String]>, label: &str) -> Option<String> {
+    let Some(words) = words else {
+        return Some(format!("{label} that do not split into words"));
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    scan_selects(&words, &PYTEST_SPEC).map(|word| format!("{word} in {label}"))
 }
 
 fn append_tail(prefix: &[&str], tail: &[&str]) -> Vec<String> {
@@ -1803,7 +1881,6 @@ const PLAYWRIGHT_SPEC: ArgSpec = ArgSpec {
         "--trace",
         "--repeat-each",
         "--tsconfig",
-        "--fail-on-flaky-tests",
     ],
     selects: &[
         "-g",
@@ -1898,13 +1975,11 @@ const RSPEC_SPEC: ArgSpec = ArgSpec {
         "--order",
         "--seed",
         "--deprecation-out",
-        "-P",
-        "--pattern",
-        "--exclude-pattern",
-        "--default-path",
         "--failure-exit-code",
         "--error-exit-code",
     ],
+    // `--pattern`, `--exclude-pattern` and `--default-path` decide which
+    // spec files the command loads, so appended files could escape them.
     selects: &[
         "-e",
         "--example",
@@ -1915,15 +1990,18 @@ const RSPEC_SPEC: ArgSpec = ArgSpec {
         "--only-failures",
         "--next-failure",
         "--examples",
+        "-P",
+        "--pattern",
+        "--exclude-pattern",
+        "--default-path",
     ],
-    short_prefixes: &["-e", "-E", "-t"],
+    short_prefixes: &["-e", "-E", "-t", "-P"],
     dash: Dash::ReturnNext,
     ..BASE_SPEC
 };
 
 const PYTEST_SPEC: ArgSpec = ArgSpec {
     values: &[
-        "-k",
         "-m",
         "-c",
         "-o",
@@ -1939,14 +2017,28 @@ const PYTEST_SPEC: ArgSpec = ArgSpec {
         "--junitxml",
         "--cov",
         "--cov-report",
-        "--deselect",
-        "--ignore",
-        "--ignore-glob",
+        "--cov-config",
+        "--cov-fail-under",
         "--log-level",
+        "--log-cli-level",
+        "--log-file",
+        "--log-file-level",
+        "--log-format",
+        "--log-date-format",
+        "--capture",
+        "--durations-min",
+        "--junit-prefix",
         "--import-mode",
+        "--timeout",
+        "--reruns",
+        "--reruns-delay",
+        "--dist",
+        "--html",
         "-W",
         "-r",
     ],
+    // `-k`, `--deselect` and `--ignore[-glob]` drop tests or files from the
+    // run, so a subset that names files could run one the command skips.
     selects: &[
         "--lf",
         "--last-failed",
@@ -1955,7 +2047,12 @@ const PYTEST_SPEC: ArgSpec = ArgSpec {
         "--sw",
         "--stepwise",
         "--pyargs",
+        "-k",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
     ],
+    short_prefixes: &["-k"],
     ..BASE_SPEC
 };
 
@@ -2108,6 +2205,9 @@ pub(crate) struct Tally {
     pub no_tests_matched: bool,
     /// Non-test suite/load/compile errors reported by the runner (never widened as 0-ran).
     pub errors: usize,
+    /// Test files the runner reported running: Jest suites, Vitest test files,
+    /// Bun files. `None` when it printed no such count.
+    pub files: Option<usize>,
 }
 
 /// A failing test and the runner's message about it.
@@ -2539,6 +2639,17 @@ fn js_tally(text: &str) -> Tally {
         // Jest: `Test Suites: 1 failed, 1 total`
         if let Some(rest) = trimmed.strip_prefix("Test Suites:") {
             failed_suites = failed_suites.max(count_before(rest, "failed").unwrap_or(0));
+            if let Some(total) = count_before(rest, "total") {
+                tally.files = Some(total);
+            }
+        }
+        // Vitest: `Test Files  1 failed | 1 passed (2)`
+        if let Some(total) = trimmed
+            .strip_prefix("Test Files ")
+            .and_then(|rest| rest.trim().rsplit_once('('))
+            .and_then(|(_, total)| total.trim_end_matches(')').trim().parse::<usize>().ok())
+        {
+            tally.files = Some(total);
         }
         // Jest: `Tests:       1 failed, 6 passed, 7 total`
         if let Some(rest) = trimmed.strip_prefix("Tests:") {
@@ -2610,6 +2721,8 @@ fn bun_tally(text: &str) -> Tally {
         {
             tally.known = true;
             summary_ran = count;
+            // `Ran 3 tests across 2 files. [4.00ms]`
+            tally.files = count_before_any(rest, &["files.", "file.", "files", "file"]);
             continue;
         }
         let words: Vec<&str> = trimmed.split_whitespace().collect();
@@ -3577,6 +3690,74 @@ mod tests {
         assert_eq!(
             scan_selects(&["-nfoo"], &DART_SPEC).as_deref(),
             Some("-nfoo")
+        );
+    }
+
+    #[test]
+    fn playwright_fail_on_flaky_tests_takes_no_value() {
+        // A boolean flag must not swallow the file the command already names.
+        assert_eq!(
+            scan_selects(
+                &["--fail-on-flaky-tests", "tests/login.spec.ts"],
+                &PLAYWRIGHT_SPEC
+            )
+            .as_deref(),
+            Some("tests/login.spec.ts")
+        );
+        assert_eq!(
+            scan_selects(
+                &["--fail-on-flaky-tests", "--workers", "2"],
+                &PLAYWRIGHT_SPEC
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn rspec_and_pytest_exclusion_flags_keep_the_command_as_given() {
+        // These flags narrow which files the base command runs, so a subset that
+        // appends files could run one the base command never would.
+        for tail in [
+            &["--pattern", "spec/models/**/*_spec.rb"][..],
+            &["--pattern=spec/models/**/*_spec.rb"][..],
+            &["-P", "spec/models/**/*_spec.rb"][..],
+            &["-Pspec/models/**/*_spec.rb"][..],
+            &["--exclude-pattern", "spec/requests/**/*_spec.rb"][..],
+            &["--default-path", "spec/unit"][..],
+        ] {
+            assert_eq!(
+                scan_selects(tail, &RSPEC_SPEC).as_deref(),
+                Some(tail[0]),
+                "rspec {tail:?}"
+            );
+        }
+        for tail in [
+            &["--ignore", "tests/integration"][..],
+            &["--ignore=tests/integration"][..],
+            &["--ignore-glob", "tests/*_slow.py"][..],
+            &["--deselect", "tests/test_api.py::test_call"][..],
+            &["-k", "not slow"][..],
+            &["-knot_slow"][..],
+            &["-vk", "fast"][..],
+        ] {
+            assert_eq!(
+                scan_selects(tail, &PYTEST_SPEC).as_deref(),
+                Some(tail[0]),
+                "pytest {tail:?}"
+            );
+        }
+        // Value flags and plain switches still leave the command narrowable.
+        assert_eq!(
+            scan_selects(&["-q", "-x", "-m", "not slow"], &PYTEST_SPEC),
+            None
+        );
+        assert_eq!(
+            scan_selects(&["-p", "no:cacheprovider", "-rfE"], &PYTEST_SPEC),
+            None
+        );
+        assert_eq!(
+            scan_selects(&["--format", "documentation"], &RSPEC_SPEC),
+            None
         );
     }
 }

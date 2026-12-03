@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
@@ -11,7 +12,7 @@ use serde_json::{Map, json};
 
 use crate::context::{Change, Deletion, Since, changes, relationship};
 use crate::index::{Definition, Edge, Index};
-use crate::map::{Fill, Section, emit, is_test_file, label, name, node, plural};
+use crate::map::{Fill, Section, emit_measured, is_test_file, label, name, node, plural};
 use crate::polyglot::Grammar;
 use crate::rust_syntax::Kind;
 use crate::workspace::{Location, Workspace};
@@ -100,13 +101,20 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
             } = seeds;
             let seeds: Vec<usize> = seeds.into_iter().collect();
             if section.lines.is_empty() {
-                if matches.is_present("json") {
+                let out = if matches.is_present("json") {
                     summary.insert("changed".into(), json!([]));
                     summary.insert("reached".into(), json!(0));
-                    println!("{}", serde_json::to_string(&summary)?);
+                    serde_json::to_string(&summary)?
                 } else {
-                    println!("{}", since.nothing_changed(workspace));
-                }
+                    since.nothing_changed(workspace)
+                } + "\n";
+                std::io::stdout().lock().write_all(out.as_bytes())?;
+                crate::history::record_graph_files(
+                    workspace,
+                    "affected",
+                    out.len() as u64,
+                    std::iter::empty(),
+                );
                 return Ok(());
             }
             sections.push(section);
@@ -144,7 +152,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
     summary.insert("beyond_depth".into(), json!(walk.beyond));
     summary.insert("notes".into(), json!(footer));
     summary.insert("capped".into(), json!(walk.full || !walk.fanned.is_empty()));
-    emit(
+    let (shown_bytes, _) = emit_measured(
         &header,
         &sections,
         &footer,
@@ -152,7 +160,30 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         Fill::InOrder,
         budget,
         matches.is_present("json").then_some(summary),
-    )
+    )?;
+    // The files of the target or changes, of every dependent reached and of the
+    // tests found, whether or not the budget left room to list them.
+    let mut referenced: BTreeSet<&str> = seeds
+        .iter()
+        .map(|&id| definitions[id].location.file.as_str())
+        .collect();
+    referenced.extend(
+        walk.levels
+            .iter()
+            .flatten()
+            .map(|reach| match reach.dependent {
+                Dependent::Symbol(id) => definitions[id].location.file.as_str(),
+                Dependent::Scope(file) => file,
+            }),
+    );
+    referenced.extend(
+        tests
+            .iter()
+            .map(|&(id, ..)| definitions[id].location.file.as_str()),
+    );
+    referenced.extend(files.keys().map(String::as_str));
+    crate::history::record_graph_files(workspace, "affected", shown_bytes, referenced);
+    Ok(())
 }
 
 fn distance_sections(index: &Index, walk: &Walk, several: bool) -> Vec<Section> {

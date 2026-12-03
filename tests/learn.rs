@@ -1998,3 +1998,43 @@ fn learn_hardens_privacy_eks_arn_and_symlink_kubeconfig() {
         assert_eq!(reason(&report, "missing_option"), "stale");
     }
 }
+
+/// A key pasted after an empty assignment, or run on its own, is quoted by the
+/// shell's error. It never reaches a rule, a report or a written file.
+#[test]
+fn learn_never_quotes_keys_that_shell_errors_repeat() {
+    let lab = git_lab();
+    lab.write("AGENTS.md", "# Agents\n");
+    let hex = concat!("9f86d081884c7d65", "9a2feaa0c55ad015");
+    let hf = format!(
+        "{}{}",
+        concat!("h", "f_"),
+        concat!("vqAeXbKpLmNoQrStUvW", "xYzAbCdEfGhPaoL")
+    );
+    let missing = |word: &str| fail(127, format!("zsh:1: command not found: {word}"));
+    let calls = [
+        call(&format!("HF_KEY= {hf} python train.py"), missing(&hf)),
+        call(&format!("DATADOG_KEY= {hex} ./deploy.sh"), missing(hex)),
+        call(&format!("export DD_API_KEY=\n{hex}"), missing(hex)),
+        call(hex, missing(hex)),
+        call("pnpm install", missing("pnpm")),
+    ];
+    lab.sessions_of("key", 2, &calls);
+    let report = lab.json(&[]);
+    let applied = lab.text(&["--apply", "--include-machine"]);
+    let shown = lab.text(&[]) + &report.to_string() + &applied;
+    let written = lab.read("AGENTS.md") + &lab.read(STATE);
+    for secret in [hex, hf.as_str()] {
+        assert!(!shown.contains(secret), "{secret}: {shown}");
+        assert!(!written.contains(secret), "{secret}: {written}");
+    }
+    assert_eq!(report["skipped"]["credentials"], 6, "{report:#}");
+    let pnpm = "`pnpm` is not installed on this machine.";
+    assert!(
+        held(&report, "missing_program")
+            .iter()
+            .any(|held| held["text"] == pnpm),
+        "{report:#}"
+    );
+    contains(&written, pnpm);
+}

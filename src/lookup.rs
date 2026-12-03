@@ -741,16 +741,18 @@ fn counts(ranking: &Ranking, shown: usize, limit: Option<usize>) -> String {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn render_text(ranking: &Ranking, budget: usize) -> String {
-    render_text_with_graph(ranking, None, false, budget)
+    render_text_with_graph(ranking, None, false, budget).0
 }
 
+/// The text page, and how many of the ranked results it shows.
 fn render_text_with_graph(
     ranking: &Ranking,
     graph_paths: Option<&[graph::GraphPath]>,
     explicit_graph: bool,
     budget: usize,
-) -> String {
+) -> (String, usize) {
     if ranking.hits.is_empty() {
         let mut limit = MAX_WORDS;
         loop {
@@ -760,7 +762,7 @@ fn render_text_with_graph(
                 ranking.justless.command
             );
             if line.len() <= budget || limit <= 8 {
-                return line;
+                return (line, 0);
             }
             limit -= 8;
         }
@@ -777,7 +779,7 @@ fn render_text_with_graph(
     if blocks.iter().map(String::len).sum::<usize>() + full_graph.len() + all.len() + next.len()
         <= budget
     {
-        return blocks.concat() + &full_graph + &all + &next;
+        return (blocks.concat() + &full_graph + &all + &next, blocks.len());
     }
     // Reserve the footer, then add whole results in rank order while they
     // fit. A footer too large for the budget shortens its word lists first,
@@ -836,7 +838,7 @@ fn render_text_with_graph(
     if shown == 0
         && let Some(output) = squeezed(ranking, &blocks[0], next.as_deref(), budget)
     {
-        return output;
+        return (output, 1);
     }
     if shown == 0 {
         next = None;
@@ -847,7 +849,7 @@ fn render_text_with_graph(
     output.push_str(&counts(ranking, shown, limit));
     output.push_str(MARKER);
     output.push_str(next.as_deref().unwrap_or_default());
-    output
+    (output, shown)
 }
 
 /// The top result alone, for a budget too small to show it beside the word
@@ -919,16 +921,18 @@ fn cut(words: &[String], limit: usize) -> (&[String], usize) {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn render_json(question: &str, ranking: &Ranking, budget: usize) -> Result<String> {
-    render_json_with_graph(question, ranking, None, budget)
+    Ok(render_json_with_graph(question, ranking, None, budget)?.0)
 }
 
+/// The JSON page, and how many of the ranked results it shows.
 fn render_json_with_graph(
     question: &str,
     ranking: &Ranking,
     graph_paths: Option<&[graph::GraphPath]>,
     budget: usize,
-) -> Result<String> {
+) -> Result<(String, usize)> {
     let results = ranking
         .hits
         .iter()
@@ -1030,7 +1034,7 @@ fn render_json_with_graph(
     let base = base
         .strip_suffix("[]}")
         .expect("results come last in the envelope");
-    Ok(format!("{base}{body}}}\n"))
+    Ok((format!("{base}{body}}}\n"), kept))
 }
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
@@ -1053,13 +1057,23 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         None
     };
     let json = matches.is_present("json");
-    let output = if json {
+    let (output, shown) = if json {
         render_json_with_graph(&question, &ranking, graph_paths.as_deref(), budget)?
     } else {
         render_text_with_graph(&ranking, graph_paths.as_deref(), explicit_graph, budget)
     };
     io::stdout().lock().write_all(output.as_bytes())?;
     note_log_windows(workspace, &ranking, &output, json);
+    // The source files of the results shown; log windows count as retrievals.
+    crate::history::record_graph_files(
+        workspace,
+        "lookup",
+        output.len() as u64,
+        ranking.hits[..shown]
+            .iter()
+            .filter(|hit| hit.run.is_none() && hit.source != Source::Log)
+            .map(|hit| hit.location.file.as_str()),
+    );
     Ok(())
 }
 

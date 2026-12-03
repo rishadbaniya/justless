@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -374,18 +374,14 @@ pub fn run_hook(agent: Agent, mode: &str) {
 
 /// The project a global hook serves for this call, if any.
 fn project(agent: Agent, mode: &str, input: &Value) -> Option<Workspace> {
-    let cwd = if agent == Agent::Agy {
-        agents::agy_input_cwd(mode, input)?
-    } else {
-        let cwd = input["cwd"].as_str()?;
-        Path::new(cwd.strip_prefix("file://").unwrap_or(cwd))
-    };
+    let cwd = agents::hook_cwd(agent, mode, input)?;
     if !cwd.is_absolute() {
         return None;
     }
-    let cwd = cwd.canonicalize().ok()?;
+    // A `cwd` the agent removed is served from the nearest directory above it.
+    let cwd = crate::workspace::existing_dir(cwd)?;
     let root = crate::workspace::marked_root(&cwd)?;
-    let workspace = Workspace::discover(Some(root)).ok()?;
+    let workspace = Workspace::for_hook(Some(root), None).ok()?;
     skip(agent, Some(mode), &cwd, &workspace)
         .is_none()
         .then_some(workspace)
@@ -450,9 +446,56 @@ pub fn hooked_at(agent: Agent, root: &Path) -> bool {
     if CLIENTS.contains(&agent) {
         return hooks_in(agent, None, &[root.to_path_buf()]);
     }
-    fs::read_to_string(root.join(agent.hook_file())).is_ok_and(|text| {
+    read_project_file(&root.join(agent.hook_file())).is_some_and(|text| {
         text.contains("justless hook-") || text.starts_with("// Managed by Justless.")
     })
+}
+
+/// The most of a project's hook, instructions or settings file that is read, like
+/// the cap on a transcript read whole.
+const MAX_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The text of a project's hook or instructions file, or `None` when
+/// [`read_regular_file`] refuses or cannot read it.
+pub(crate) fn read_project_file(path: &Path) -> Option<String> {
+    read_regular_file(path).ok()
+}
+
+/// The text of `path` when it is, after following symlinks, a regular file of at
+/// most `MAX_PROJECT_FILE_BYTES`. A named pipe, a device or a larger file is an
+/// error and is never read, so a project's files can neither block a hook nor
+/// fill memory. A missing file is `NotFound` or `NotADirectory`, as from
+/// `fs::read_to_string`, so a caller can tell it from one it must not trust.
+pub(crate) fn read_regular_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Error;
+    let check = |meta: fs::Metadata| {
+        if !meta.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        if meta.len() > MAX_PROJECT_FILE_BYTES {
+            return Err(Error::new(ErrorKind::InvalidData, "larger than 16 MiB"));
+        }
+        Ok(())
+    };
+    check(fs::metadata(path)?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // A file swapped for a named pipe after the check still opens at once, and
+    // the check on the open file then refuses it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    check(file.metadata()?)?;
+    let mut text = String::new();
+    file.take(MAX_PROJECT_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "larger than 16 MiB"));
+    }
+    Ok(text)
 }
 
 /// Whether a project's own settings run Justless's hook for `agent`, for `mode`
@@ -494,8 +537,7 @@ fn hooks_in(agent: Agent, mode: Option<&str>, directories: &[PathBuf]) -> bool {
             if path.canonicalize().ok() == user {
                 return false;
             }
-            fs::read_to_string(&path)
-                .ok()
+            read_project_file(&path)
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                 .is_some_and(|config| handlers(&config, agent, mode, false) > 0)
         })

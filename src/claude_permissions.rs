@@ -224,8 +224,11 @@ enum Loaded {
     Settings(Value),
 }
 
+/// A settings file as Claude Code would read it, through symlinks. A named pipe,
+/// a device or a file too large to be settings is broken, never read, so a
+/// project's files can neither block a hook nor drop the rules they might hold.
 fn read(path: &Path) -> Loaded {
-    match fs::read_to_string(path) {
+    match crate::global::read_regular_file(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(value) if value.is_object() => Loaded::Settings(value),
             Ok(_) => Loaded::Broken("not a JSON object".into()),
@@ -1064,6 +1067,64 @@ mod tests {
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    /// A settings file that is not a regular file is one that might deny, and
+    /// reading it never blocks.
+    #[cfg(unix)]
+    #[test]
+    fn settings_files_that_are_not_regular_files_might_deny_without_blocking() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().to_path_buf();
+        let settings = dir.join("project/.claude/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&settings)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let at = dir.clone();
+        std::thread::spawn(move || {
+            let loaded = load(&sources(&at));
+            let broken: Vec<(PathBuf, String)> = (loaded.broken().iter())
+                .map(|broken| (broken.path.clone(), broken.problem.clone()))
+                .collect();
+            let _ = sender.send((loaded.verdict(&["git status"]), broken));
+        });
+        let (verdict, broken) = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading a named pipe settings file blocked");
+        assert_eq!(verdict, Verdict::Deny);
+        assert_eq!(
+            broken,
+            [(settings.clone(), "not a regular file".to_owned())]
+        );
+        fs::remove_file(&settings).unwrap();
+        // A link to a device that never ends, and a file larger than any
+        // settings, are not read either.
+        std::os::unix::fs::symlink("/dev/zero", &settings).unwrap();
+        let loaded = load(&sources(&dir));
+        assert_eq!(loaded.verdict(&["git status"]), Verdict::Deny);
+        assert_eq!(loaded.broken()[0].problem, "not a regular file");
+        fs::remove_file(&settings).unwrap();
+        fs::File::create(&settings)
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        let loaded = load(&sources(&dir));
+        assert_eq!(loaded.verdict(&["git status"]), Verdict::Deny);
+        assert_eq!(loaded.broken()[0].problem, "larger than 16 MiB");
+        fs::remove_file(&settings).unwrap();
+        // A link to a regular settings file is read through, as Claude Code
+        // reads it, so its rules still apply.
+        let target = dir.join("shared.json");
+        write(&target, r#"{"permissions":{"deny":["Bash(git push:*)"]}}"#);
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+        let loaded = load(&sources(&dir));
+        assert!(loaded.broken().is_empty(), "{:?}", loaded.broken());
+        assert_eq!(loaded.verdict(&["git push"]), Verdict::Deny);
+        assert_eq!(loaded.verdict(&["git status"]), Verdict::Unknown);
     }
 
     #[test]

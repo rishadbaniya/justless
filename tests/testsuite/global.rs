@@ -4,13 +4,15 @@
 //! Command hooks pass every command through on Windows, so these run on Unix.
 #![cfg(unix)]
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::{BIN, git, has, lacks, piped, starts, text, words};
+use crate::common::{BIN, executable, git, has, lacks, piped, starts, text, tree, words};
 
 struct Lab {
     _temp: TempDir,
@@ -49,10 +51,42 @@ impl Lab {
         input: Option<&Value>,
         env: &[(&str, &str)],
     ) -> Output {
+        let mut command = self.command(cwd, args, env);
+        let input = input.map_or(String::new(), Value::to_string);
+        piped(&mut command, input.as_bytes())
+    }
+
+    /// `justless ARGS` in `cwd` with the lab's home, state and client folders.
+    fn command(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut command = Command::new(BIN);
+        command.args(args).current_dir(cwd);
+        self.isolate(&mut command, env);
         command
+    }
+
+    /// `justless ARGS` started in `dir`, which is removed before it runs, as when
+    /// an agent deletes the folder its shell is in.
+    fn output_in_removed(&self, dir: &Path, args: &[&str], input: Option<&Value>) -> Output {
+        fs::create_dir_all(dir).unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "cd \"$1\" && rmdir \"$1\" && shift && exec \"$@\"",
+                "sh",
+            ])
+            .arg(dir)
+            .arg(BIN)
             .args(args)
-            .current_dir(cwd)
+            .current_dir(&self.base);
+        self.isolate(&mut command, &[]);
+        let input = input.map_or(String::new(), Value::to_string);
+        piped(&mut command, input.as_bytes())
+    }
+
+    /// Gives `command` the lab's home, state and client folders, then `env`.
+    fn isolate(&self, command: &mut Command, env: &[(&str, &str)]) {
+        command
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
@@ -66,8 +100,32 @@ impl Lab {
             .env_remove("CLAUDE_PROJECT_DIR")
             .env_remove("JUSTLESS_DISABLE")
             .envs(env.iter().copied());
-        let input = input.map_or(String::new(), Value::to_string);
-        piped(&mut command, input.as_bytes())
+    }
+
+    /// The hook's answer to `input`, or `None` when it still runs after ten
+    /// seconds, then killed.
+    fn answer_within(&self, cwd: &Path, args: &[&str], input: &Value) -> Option<String> {
+        let mut command = self.command(cwd, args, &[]);
+        let mut child = (command.stdin(Stdio::piped()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                assert!(output.status.success(), "{}", text(&output.stderr));
+                return Some(String::from_utf8(output.stdout).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.kill().ok();
+        child.wait().ok();
+        None
     }
 
     fn hook(&self, cwd: &Path, args: &[&str], input: &Value, env: &[(&str, &str)]) -> String {
@@ -585,6 +643,92 @@ fn global_hooks_serve_each_project_once_and_remove_cleanly() {
 }
 
 #[test]
+fn global_hooks_follow_linked_project_settings_and_never_block_on_a_fifo() {
+    let lab = Lab::new();
+    let source = lab.project("source", "");
+    lab.run(&source, &words("init --hooks --agent claude"));
+    lab.run(
+        &lab.base,
+        &words("init --global --agent claude --agent codex"),
+    );
+    // A settings file that links to one with Justless's hooks holds the project's
+    // own hooks, which take precedence over the global ones.
+    let linked = lab.project("linked", "");
+    fs::create_dir_all(linked.join(".claude")).unwrap();
+    let settings = source.join(".claude/settings.json");
+    std::os::unix::fs::symlink(&settings, linked.join(".claude/settings.json")).unwrap();
+    // A hook file that is a named pipe holds no hooks, and reading it never blocks.
+    let piped = lab.project("piped", "");
+    for file in [".claude/settings.json", ".codex/hooks.json"] {
+        let path = piped.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let before = |agent: &str, cwd: &Path| {
+        let input = bash(cwd, "cargo test", None);
+        let args = [agent, "before-command", "--global"];
+        let answer = lab.answer_within(&lab.base, &args, &input);
+        routed(&answer.unwrap_or_else(|| panic!("{agent} blocked in {}", cwd.display())))
+    };
+    let wrapped = Some("justless run --hook -- cargo test".to_owned());
+    assert_eq!(before("hook-claude", &linked), None);
+    assert_eq!(before("hook-codex", &linked), wrapped);
+    assert_eq!(before("hook-claude", &piped), wrapped);
+    assert_eq!(before("hook-codex", &piped), wrapped);
+}
+
+#[test]
+fn claude_permission_checks_never_block_on_a_settings_pipe_and_never_approve() {
+    let lab = Lab::new();
+    lab.run(&lab.base, &words("init --global --agent claude"));
+    // The user's own rules allow the command, so only a project file that might
+    // deny it keeps the hook from approving it.
+    let user = lab.home.join(".claude/settings.json");
+    let mut settings: Value = serde_json::from_str(&fs::read_to_string(&user).unwrap()).unwrap();
+    settings["permissions"] = json!({"allow": ["Bash(cargo test:*)"]});
+    fs::write(&user, settings.to_string()).unwrap();
+    let args = ["hook-claude", "before-command", "--global"];
+    let decision = |answer: &str| {
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        answer["hookSpecificOutput"]["permissionDecision"].clone()
+    };
+    let plain = lab.project("plain", "");
+    let answer = lab.hook(
+        &lab.base,
+        &args,
+        &bash(&plain, "cargo test", Some("default")),
+        &[],
+    );
+    assert_eq!(decision(&answer), "allow", "{answer}");
+    // A project settings file that is a named pipe cannot be read, so it might
+    // deny anything: the command stays as written in every mode, at once.
+    let piped = lab.project("piped", "");
+    let path = piped.join(".claude/settings.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for mode in ["default", "bypassPermissions", "auto"] {
+        let input = bash(&piped, "cargo test", Some(mode));
+        let answer = lab
+            .answer_within(&lab.base, &args, &input)
+            .unwrap_or_else(|| panic!("hook-claude blocked on a settings pipe in {mode} mode"));
+        assert_eq!(routed(&answer), None, "{mode}: {answer}");
+        lacks(&answer, "allow");
+    }
+}
+
+#[test]
 fn global_agy_hooks_serve_each_project_once_and_remove_cleanly() {
     let lab = Lab::new();
     let agy = lab.home.join(".gemini/config/hooks.json");
@@ -912,4 +1056,213 @@ fn discover_and_stats_read_antigravity_cli_transcripts() {
         stats_json["agy"]["through_justless_commands"], 2,
         "{stats_json}"
     );
+}
+
+#[test]
+fn hooks_whose_cwd_is_gone_serve_the_nearest_existing_project() {
+    let lab = Lab::new();
+    let plain = lab.project("plain", "");
+    let opted = lab.project("opted", "global_hooks = false\n");
+    let broken = lab.project("broken", "[[[broken\n");
+    let own = lab.project("own", "");
+    lab.run(&own, &words("init --hooks --agent claude"));
+    lab.run(
+        &lab.base,
+        &words("init --global --agent claude --agent codex"),
+    );
+    std::os::unix::fs::symlink(lab.base.join("nowhere"), plain.join("dangling")).unwrap();
+    // A call whose `cwd` is gone, for a command run in `workdir`.
+    let before = |agent: &str, cwd: &Path, workdir: Option<&Path>| {
+        let mut input = bash(cwd, "cargo test", Some("bypassPermissions"));
+        if let Some(workdir) = workdir {
+            input["tool_input"]["workdir"] = json!(workdir);
+        }
+        let answer = lab.hook(
+            &lab.base,
+            &[agent, "before-command", "--global"],
+            &input,
+            &[],
+        );
+        routed(&answer)
+    };
+    let wrapped = Some("justless run --hook -- cargo test".to_owned());
+    let src = plain.join("src");
+
+    // The project of a removed folder, or of one under a file, is found above it.
+    assert_eq!(
+        before("hook-claude", &plain.join("build/gone"), Some(&src)),
+        wrapped
+    );
+    assert_eq!(
+        before("hook-codex", &plain.join("build/gone/deeper"), Some(&src)),
+        wrapped
+    );
+    assert_eq!(
+        before("hook-claude", &plain.join("Cargo.toml/sub"), Some(&src)),
+        wrapped
+    );
+    assert_eq!(before("hook-codex", &own.join("gone"), Some(&own)), wrapped);
+    // A command that would itself run in the removed folder is left as written.
+    assert_eq!(before("hook-claude", &plain.join("build/gone"), None), None);
+    // Every reason to leave a project alone still holds above the removed folder.
+    for (agent, cwd, workdir) in [
+        (
+            "hook-claude",
+            lab.home.join("gone/deeper"),
+            lab.home.clone(),
+        ),
+        ("hook-claude", opted.join("gone"), opted.clone()),
+        ("hook-codex", broken.join("gone"), broken.clone()),
+        ("hook-claude", own.join("gone"), own.clone()),
+        // `..` is never walked, nor a link whose target is gone.
+        ("hook-claude", plain.join("gone/../src"), src.clone()),
+        ("hook-codex", plain.join("dangling/sub"), src.clone()),
+    ] {
+        assert_eq!(before(agent, &cwd, Some(&workdir)), None, "{agent} {cwd:?}");
+    }
+
+    // A project hook started in a folder removed under it finds the project from
+    // the input's `cwd`.
+    lab.run(&plain, &words("init --hooks --agent codex"));
+    let removed = plain.join("build/tmp");
+    let codex = |cwd: &Path| {
+        let input = bash(cwd, "cargo test", None);
+        let hook = lab.output_in_removed(&removed, &["hook-codex", "before-command"], Some(&input));
+        assert!(hook.status.success(), "{}", text(&hook.stderr));
+        routed(&text(&hook.stdout))
+    };
+    assert_eq!(codex(&src), wrapped);
+    assert_eq!(codex(&removed), None);
+
+    // An explicit root that does not exist still fails, from anywhere, and a
+    // command started in a removed folder fails rather than run somewhere else.
+    let missing = lab.base.join("missing");
+    let missing = missing.to_str().unwrap();
+    let input = bash(&src, "cargo test", None);
+    let failed = [
+        lab.output_in_removed(
+            &removed,
+            &["--root", missing, "hook-codex", "before-command"],
+            Some(&input),
+        ),
+        lab.output(&plain, &["--root", missing, "doctor"], None, &[]),
+    ];
+    for output in &failed {
+        assert!(!output.status.success());
+        has(&text(&output.stderr), missing);
+    }
+    let root = plain.to_str().unwrap();
+    let run = lab.output_in_removed(&removed, &["--root", root, "run", "--", "echo", "hi"], None);
+    assert!(!run.status.success(), "{}", text(&run.stdout));
+}
+
+#[test]
+fn doctor_fix_runs_only_project_init_fixes_and_never_touches_user_settings() {
+    let lab = Lab::new();
+    // A PATH with only a Claude Code CLI, `git`, and `justless` when it is listed.
+    let bin = lab.base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    executable(&bin.join("claude"), "#!/bin/sh\necho 1.0.0\n");
+    let git_path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(git_path, bin.join("git")).unwrap();
+    let with_justless = lab.base.join("with");
+    fs::create_dir_all(&with_justless).unwrap();
+    std::os::unix::fs::symlink(BIN, with_justless.join("justless")).unwrap();
+    let path_without = bin.to_str().unwrap().to_owned();
+    let path_with = format!("{}:{path_without}", with_justless.display());
+    // The user's own client settings, which no fix may change.
+    for (file, text) in [
+        (".claude/settings.json", "{\"model\": \"opus\"}\n"),
+        (".codex/config.toml", "model = \"o3\"\n"),
+        (".gemini/settings.json", "{}\n"),
+    ] {
+        let path = lab.home.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let user = tree(&lab.home);
+    let plain = lab.project("plain", "");
+    git(&plain, &["init", "-q"]);
+    let doctor =
+        |cwd: &Path, args: &[&str], path: &str| lab.output(cwd, args, None, &[("PATH", path)]);
+
+    // Plain doctor, with or without --json, changes nothing.
+    let project = tree(&plain);
+    for args in [&["doctor"][..], &["doctor", "--json"]] {
+        let report = doctor(&plain, args, &path_with);
+        assert_eq!(report.status.code(), Some(1), "{}", text(&report.stdout));
+    }
+    assert_eq!(tree(&plain), project);
+    assert!(!plain.join(".justless").exists());
+
+    // --fix runs the init fix, checks again and exits 0 once nothing fails.
+    let fixed = doctor(&plain, &["doctor", "--fix", "--json"], &path_with);
+    let json: Value = serde_json::from_slice(&fixed.stdout).unwrap();
+    assert_eq!(fixed.status.code(), Some(0), "{json:#}");
+    assert_eq!(json["problems"], 0, "{json:#}");
+    assert_eq!(
+        json["applied"][0]["command"], "justless init --hooks --agent claude",
+        "{json:#}"
+    );
+    assert_eq!(json["applied"][0]["agents"], json!(["claude"]));
+    let files = json["applied"][0]["files"].to_string();
+    has(&files, ".claude/settings.json");
+    has(&files, "CLAUDE.md");
+    assert_eq!(json["skipped"], json!([]));
+    assert!(plain.join(".claude/settings.json").is_file());
+    // A second run finds nothing to apply.
+    let again = doctor(&plain, &["doctor", "--fix"], &path_with);
+    assert_eq!(again.status.code(), Some(0));
+    starts(&text(&again.stdout), "Nothing to fix.\n");
+    // `init --remove` undoes what the fix wrote.
+    lab.run(&plain, &words("init --remove --agent claude"));
+    assert!(!plain.join(".claude/settings.json").exists());
+    assert!(!plain.join("CLAUDE.md").exists());
+
+    // A command fix is listed, never run, and its problem keeps the exit status.
+    let listed = doctor(&plain, &["doctor", "--fix", "--json"], &path_without);
+    let json: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed.status.code(), Some(1), "{json:#}");
+    let skipped = json["skipped"].to_string();
+    has(&skipped, "export PATH=");
+    has(&skipped, "never runs");
+    assert_eq!(
+        json["applied"][0]["command"],
+        "justless init --hooks --agent claude"
+    );
+
+    // Where a client's own settings folder is in the project, as when
+    // CLAUDE_CONFIG_DIR names it, the init fix that would write there is left.
+    let inside = lab.project("inside", "");
+    git(&inside, &["init", "-q"]);
+    let config = inside.join(".claude");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("settings.json"), "{\"model\": \"opus\"}\n").unwrap();
+    let own = tree(&config);
+    let env = [
+        ("PATH", path_with.as_str()),
+        ("CLAUDE_CONFIG_DIR", config.to_str().unwrap()),
+    ];
+    let refused = lab.output(&inside, &["doctor", "--fix", "--json"], None, &env);
+    let json: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{json:#}");
+    assert_eq!(json["applied"], json!([]), "{json:#}");
+    has(&json["skipped"].to_string(), "in your own client settings");
+    assert_eq!(tree(&config), own);
+    assert!(!inside.join("CLAUDE.md").exists());
+
+    // No fix changed the user's own settings.
+    let after: Vec<_> = tree(&lab.home)
+        .into_iter()
+        .filter(|(path, _)| {
+            [".claude", ".codex", ".gemini"]
+                .iter()
+                .any(|dir| path.starts_with(lab.home.join(dir)))
+        })
+        .collect();
+    let before: Vec<_> = user.into_iter().collect();
+    assert_eq!(after, before);
 }

@@ -676,9 +676,19 @@ fn real_build_and_source_output_have_nothing_to_redact() {
         .iter()
         .map(|file| checkout.join(file))
         .collect();
-    for entry in fs::read_dir(checkout.join("src")).unwrap() {
-        files.push(entry.unwrap().path());
+    // Every source file, in `src/` and the module folders under it.
+    let mut folders = vec![checkout.join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
     }
+    files.sort();
     for file in &files {
         commands.push(vec!["cat", file.to_str().unwrap()]);
     }
@@ -1070,4 +1080,42 @@ fn exec_outline_keeps_a_split_private_key_hidden() {
     for line in body.as_bytes().chunks(64).filter(|line| line.len() == 64) {
         lacks(&shown, std::str::from_utf8(line).unwrap());
     }
+}
+
+/// `grep --color=always ghp` colors the prefix inside a token, and `tail` prints a
+/// key without its header. Every view of such a run hides both.
+#[test]
+fn colored_tokens_and_headerless_key_bodies_stay_hidden_in_run_views() {
+    let project = Project::new();
+    let token = github("colored");
+    let script = format!(
+        "printf 'bot \\033[01;31m\\033[Kghp\\033[m\\033[K%s\\n' '{}'",
+        &token[3..]
+    );
+    let output = project.ok(&["run", "--", "sh", "-c", &script]);
+    let id = run_id(&output);
+    let preview = text(&output.stdout) + &text(&output.stderr);
+    let log = project.stdout(&format!("log {id}"));
+    let found = project.stdout(&format!("search {id} redacted:github-token"));
+    for shown in [&preview, &log, &found] {
+        assert!(hidden(shown, &token[3..]), "{shown}");
+    }
+    starts(&found, "stdout:1: bot [redacted:github-token:");
+    assert_eq!(
+        project.stdout(&format!("search {id} {}", &token[4..16])),
+        ""
+    );
+
+    let (key, body) = private_key("headerless", 64);
+    fs::write(project.root().join("id_rsa"), &key).unwrap();
+    let output = project.ok(&["run", "--", "tail", "-n", "21", "id_rsa"]);
+    let id = run_id(&output);
+    let preview = text(&output.stdout);
+    let log = project.stdout(&format!("log {id}"));
+    let found = project.stdout(&format!("search {id} redacted:private-key"));
+    for shown in [&preview, &log, &found] {
+        assert!(body_hidden(shown, &body), "{shown}");
+    }
+    has(&log, "PRIVATE KEY-----");
+    assert_eq!(project.record(&id)["redaction"]["count"], 1);
 }

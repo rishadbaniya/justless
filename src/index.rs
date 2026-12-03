@@ -14,7 +14,7 @@ use crate::polyglot::{self, Grammar, Parsers};
 use crate::rust_syntax::{self, Import, Kind, Reference, Syntax};
 use crate::workspace::{Location, Workspace, display_path, lock_state};
 
-pub(crate) const VERSION: u32 = 12;
+pub(crate) const VERSION: u32 = 13;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {
@@ -669,6 +669,11 @@ impl Index {
         let mut families = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
         let mut hcl_by_dir = BTreeMap::<(Cow<'_, str>, &str), Vec<usize>>::new();
         let mut units_by_family = BTreeMap::<Grammar, Vec<&str>>::new();
+        // Definitions by file and path, for a member a reference qualifies by
+        // its type, and the TypeScript interface and type alias members that
+        // only such a reference links to.
+        let mut by_path = HashMap::<(&str, &str), Vec<usize>>::new();
+        let mut signatures = HashSet::<usize>::new();
         for file in cache.files.keys() {
             let Some(facts) = &overlay.parsed(cache, file).foreign else {
                 continue;
@@ -692,6 +697,16 @@ impl Index {
             let hcl_dir = (family == Grammar::Hcl).then(|| parent_dir_key(file));
             units.insert(file.as_str(), (module, origin, facts));
             units_by_family.entry(family).or_default().push(file);
+            let signature_owners: HashSet<&str> = if family == Grammar::JavaScript {
+                facts
+                    .definitions
+                    .iter()
+                    .filter(|definition| matches!(definition.kind.as_str(), "interface" | "type"))
+                    .map(|definition| definition.path.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             for (position, tag) in facts.definitions.iter().enumerate() {
                 if let Some(entry) = overlay.restores(file, position) {
                     restored.push((entry, self.definitions.len()));
@@ -711,6 +726,23 @@ impl Index {
                     },
                 );
                 families.entry((family, &tag.name)).or_default().push(id);
+                by_path
+                    .entry((file.as_str(), tag.path.as_str()))
+                    .or_default()
+                    .push(id);
+                if let Some((owner, _)) = tag.path.rsplit_once("::")
+                    && signature_owners.contains(owner)
+                {
+                    signatures.insert(id);
+                }
+                // A C# type nested in another is named `Outer.Inner`, and a
+                // query may still name it `Inner`, as it did before.
+                if facts.grammar == Grammar::CSharp
+                    && polyglot::CSHARP_NESTED_TYPES.contains(&tag.kind.as_str())
+                    && let Some((_, short)) = tag.name.rsplit_once('.')
+                {
+                    self.by_name.entry(short.to_owned()).or_default().push(id);
+                }
                 if let Some(ref dir) = hcl_dir {
                     hcl_by_dir
                         .entry((dir.clone(), &tag.name))
@@ -808,13 +840,55 @@ impl Index {
                         .or_else(|| {
                             only(hcl_by_dir.get(&(hcl_dir.clone()?, name))).map(|id| (id, true))
                         }),
-                    _ => locals
-                        .get(name)
-                        .copied()
-                        .flatten()
-                        .or_else(|| only(aliases.get(name)))
-                        .map(|id| (id, false))
-                        .or_else(|| only(families.get(&(family, name))).map(|id| (id, true))),
+                    _ => {
+                        let resolve = |name: &str| {
+                            locals
+                                .get(name)
+                                .copied()
+                                .flatten()
+                                .or_else(|| only(aliases.get(name)))
+                                .map(|id| (id, false))
+                                .or_else(|| {
+                                    only(families.get(&(family, name))).map(|id| (id, true))
+                                })
+                        };
+                        // A member of the type the reference names, as `run` of
+                        // `Svc` for `svc.run()` with `svc: Svc`: the qualifier
+                        // resolves like a name, the longest form first, so
+                        // `App.Outer` also finds `Outer`.
+                        let member = || {
+                            let qualifier = reference.qualifier.as_deref()?;
+                            let (owner, inferred) = std::iter::successors(Some(qualifier), |q| {
+                                q.split_once('.').map(|(_, rest)| rest)
+                            })
+                            .find_map(resolve)?;
+                            let owner_file = &self.definitions[owner].location.file;
+                            let owner_path = units
+                                .get(owner_file.as_str())
+                                .and_then(|&(_, owner_origin, owner_facts)| {
+                                    owner_facts
+                                        .definitions
+                                        .get(owner.checked_sub(owner_origin)?)
+                                })?
+                                .path
+                                .as_str();
+                            let path = format!("{owner_path}::{name}");
+                            only(by_path.get(&(owner_file.as_str(), path.as_str())))
+                                .map(|id| (id, inferred))
+                        };
+                        match reference
+                            .target
+                            .filter(|&target| target < facts.definitions.len())
+                        {
+                            Some(target) => Some((origin + target, false)),
+                            None => member().or_else(|| {
+                                // An interface or type alias member is named only
+                                // through its type, so a name alone, as in
+                                // `obj.run()`, does not guess it.
+                                resolve(name).filter(|(id, _)| !signatures.contains(id))
+                            }),
+                        }
+                    }
                 };
                 if let Some((to, inferred)) = resolution {
                     attach(from, to, reference.kind, reference.line, inferred);
@@ -958,6 +1032,14 @@ impl Index {
     /// Selects one definition by name, qualified name, or `NAME@FILE:LINE` for
     /// definitions that share a qualified name, such as cfg-gated twins.
     pub fn select(&self, name: &str) -> Result<usize> {
+        self.select_where(name, |_| true)
+    }
+
+    /// [`Index::select`] among the definitions in files `keep` accepts, as
+    /// `query --exclude` leaves some files out. The names it suggests and the
+    /// skipped files it mentions come from those files too.
+    pub fn select_where(&self, name: &str, keep: impl Fn(&str) -> bool) -> Result<usize> {
+        let kept = |id: usize| keep(&self.definitions[id].location.file);
         let name = name.trim_start_matches("::");
         if let Some((symbol, place)) = name.rsplit_once('@')
             && let Some((file, line)) = place.rsplit_once(':')
@@ -973,17 +1055,23 @@ impl Index {
             return self
                 .at(&here)
                 .into_iter()
-                .find(|id| selected.contains(id))
+                .find(|&id| selected.contains(&id) && kept(id))
                 .with_context(|| format!("symbol not found: {symbol} at {file}:{line}"));
         }
-        let matches = self.select_all(name);
+        let all = self.select_all(name);
+        let matches: Vec<usize> = all.iter().copied().filter(|&id| kept(id)).collect();
         match matches.as_slice() {
             [symbol] => Ok(*symbol),
             [] => Err(anyhow!(
-                "symbol not found: {name}{}{}",
-                self.skipped_note(true)
+                "symbol not found: {name}{}{}{}",
+                match all.len() {
+                    0 => String::new(),
+                    1 => "\nIts only definition is in an excluded file.".to_owned(),
+                    count => format!("\nAll {count} of its definitions are in excluded files."),
+                },
+                self.skipped_note_where(true, &keep)
                     .map_or_else(String::new, |note| format!("\n{note}")),
-                self.near_names(name)
+                self.near_names(name, &keep)
                     .map_or_else(String::new, |near| format!("\nDid you mean: {near}"))
             )),
             many => {
@@ -1061,7 +1149,7 @@ impl Index {
     /// Up to five indexed names that share the most words with a name that was not
     /// found, such as `pipe_parts` for `pipe_stage`, so a guess can be corrected
     /// without falling back to grep.
-    fn near_names(&self, name: &str) -> Option<String> {
+    fn near_names(&self, name: &str, keep: impl Fn(&str) -> bool) -> Option<String> {
         let short = name
             .rsplit("::")
             .next()
@@ -1078,8 +1166,16 @@ impl Index {
             .filter_map(|(candidate, ids)| {
                 let lower = candidate.to_ascii_lowercase();
                 let score = words.iter().filter(|word| lower.contains(*word)).count();
-                let test = ids.iter().all(|&id| self.definitions[id].test);
-                (score > 0).then_some((score, test, candidate.as_str()))
+                if score == 0 {
+                    return None;
+                }
+                let mut kept = ids
+                    .iter()
+                    .filter(|&&id| keep(&self.definitions[id].location.file))
+                    .peekable();
+                kept.peek()?;
+                let test = kept.all(|&id| self.definitions[id].test);
+                Some((score, test, candidate.as_str()))
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -1197,6 +1293,16 @@ impl Index {
     }
 
     pub fn related_tests(&self, id: usize, limit: usize) -> Vec<(usize, usize, bool)> {
+        self.related_tests_where(id, limit, |_| true)
+    }
+
+    /// [`Index::related_tests`] through callers in files `keep` accepts only.
+    pub fn related_tests_where(
+        &self,
+        id: usize,
+        limit: usize,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<(usize, usize, bool)> {
         let mut queue = VecDeque::from([(id, 0, false)]);
         let mut seen = BTreeSet::from([id]);
         let mut tests = Vec::new();
@@ -1209,6 +1315,7 @@ impl Index {
             if hops < 8 {
                 for edge in self.incoming(id).filter(|edge| is_call(edge.kind)) {
                     if let Some(from) = edge.from
+                        && keep(&self.definitions[from].location.file)
                         && seen.insert(from)
                     {
                         queue.push_back((from, hops + 1, inferred || edge.inferred));
@@ -3572,6 +3679,8 @@ mod binary {
             let line = reference.line as u64;
             write_zigzag(out, line.wrapping_sub(prev_line) as i64);
             prev_line = line;
+            write_opt_interned(out, interner, reference.qualifier.as_deref());
+            write_opt_usize(out, reference.target);
         }
 
         write_varint(out, facts.imports.len() as u64);
@@ -3641,7 +3750,17 @@ mod binary {
             let line_u64 = prev_line.wrapping_add(delta as u64);
             prev_line = line_u64;
             let line = usize::try_from(line_u64)?;
+            let qualifier = reader.read_opt_interned(strings)?;
+            let target = reader.read_opt_usize()?;
+            if let Some(id) = target {
+                ensure!(
+                    id < definitions.len(),
+                    "invalid foreign reference target {id}"
+                );
+            }
             references.push(polyglot::Reference {
+                qualifier,
+                target,
                 name,
                 from,
                 line,
@@ -3769,6 +3888,8 @@ mod binary {
             prev_line = line_u64;
             let line = usize::try_from(line_u64)?;
             references.push(polyglot::Reference {
+                qualifier: None,
+                target: None,
                 name,
                 from,
                 line,
@@ -4178,12 +4299,16 @@ mod tests {
                     }],
                     references: vec![
                         polyglot::Reference {
+                            qualifier: Some("OrderService".into()),
+                            target: Some(0),
                             name: "/orders".into(),
                             from: Some(0),
                             line: 10,
                             kind: Kind::Route,
                         },
                         polyglot::Reference {
+                            qualifier: None,
+                            target: None,
                             name: "orders".into(),
                             from: None,
                             line: 8,
@@ -4495,6 +4620,151 @@ mod tests {
         let wt_warm = Index::open(&wt_ws).unwrap();
         assert_eq!(wt_warm.refresh.parsed, 0);
         assert_eq!(wt_warm.refresh.reused, 2);
+    }
+
+    /// The definitions `from` links to, by qualified name, with whether each
+    /// link is inferred.
+    fn links_from(index: &Index, from: &str) -> Vec<(String, bool)> {
+        let id = index.select(from).unwrap();
+        index
+            .outgoing(id)
+            .map(|edge| (index.definitions[edge.to].qualified.clone(), edge.inferred))
+            .collect()
+    }
+
+    #[test]
+    fn foreign_links_follow_receiver_types_local_scopes_and_nested_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (path, text) in [
+            (
+                "web/svc.ts",
+                concat!(
+                    "export interface Svc { run(): void; stop: (code: number) => void }\n",
+                    "export type Port = { cb: () => void };\n",
+                    "export class Impl { start() {} }\n",
+                ),
+            ),
+            (
+                "web/use.ts",
+                concat!(
+                    "import { Svc, Port } from \"./svc\";\n",
+                    "export function useIt(svc: Svc, obj: any, port: Port) {\n",
+                    "  svc.run();\n",
+                    "  obj.stop(1);\n",
+                    "  port.cb();\n",
+                    "  obj.start();\n",
+                    "}\n",
+                ),
+            ),
+            ("app/__init__.py", ""),
+            ("app/helpers.py", "def load():\n    return 2\n"),
+            (
+                "app/tasks.py",
+                concat!(
+                    "from app.helpers import load\n",
+                    "\n",
+                    "def run(load):\n",
+                    "    return load()\n",
+                    "\n",
+                    "def outer():\n",
+                    "    def load():\n",
+                    "        return 1\n",
+                    "    return load()\n",
+                    "\n",
+                    "def plain():\n",
+                    "    return load()\n",
+                ),
+            ),
+            (
+                "Shop.cs",
+                concat!(
+                    "namespace App.Shop {\n",
+                    "  public class Outer {\n",
+                    "    public class Inner {}\n",
+                    "    public void Use() { var a = new Inner(); }\n",
+                    "  }\n",
+                    "  public class Inner {}\n",
+                    "  public class Other {\n",
+                    "    public void F() { var c = new Inner(); var d = new Outer.Inner(); }\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "shapes.cpp",
+                "class Shape {};\nclass Circle : public Shape {};\n",
+            ),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let index = Index::open(&test_workspace(root)).unwrap();
+
+        // A typed receiver links to its type's member; an untyped one never
+        // guesses an interface or type alias member, but still finds a class's.
+        let ts = links_from(&index, "web/use.ts::useIt");
+        assert!(
+            ts.contains(&("web/svc.ts::Svc::run".into(), false)),
+            "{ts:?}"
+        );
+        assert!(
+            ts.contains(&("web/svc.ts::Port::cb".into(), false)),
+            "{ts:?}"
+        );
+        assert!(!ts.iter().any(|(to, _)| to.ends_with("::stop")), "{ts:?}");
+        assert!(
+            ts.contains(&("web/svc.ts::Impl::start".into(), true)),
+            "{ts:?}"
+        );
+
+        // A parameter calls no definition; a nested `def` is the one called.
+        let run = links_from(&index, "app/tasks.py::run");
+        assert!(!run.iter().any(|(to, _)| to.ends_with("::load")), "{run:?}");
+        let outer = links_from(&index, "app/tasks.py::outer");
+        assert!(
+            outer.contains(&("app/tasks.py::outer::load".into(), false)),
+            "{outer:?}"
+        );
+        assert!(
+            !outer.iter().any(|(to, _)| to == "app/helpers.py::load"),
+            "{outer:?}"
+        );
+        let plain = links_from(&index, "app/tasks.py::plain");
+        assert!(
+            plain.iter().any(|(to, _)| to == "app/helpers.py::load"),
+            "{plain:?}"
+        );
+
+        // A nested type is named through its enclosing type, inside and out.
+        let inside = links_from(&index, "Shop.cs::App.Shop::Outer::Use");
+        assert!(
+            inside
+                .iter()
+                .any(|(to, _)| to == "Shop.cs::App.Shop::Outer::Inner"),
+            "{inside:?}"
+        );
+        let outside = links_from(&index, "Shop.cs::App.Shop::Other::F");
+        for expected in [
+            "Shop.cs::App.Shop::Inner",
+            "Shop.cs::App.Shop::Outer::Inner",
+        ] {
+            assert!(outside.iter().any(|(to, _)| to == expected), "{outside:?}");
+        }
+        let nested = index.select("Outer.Inner").unwrap();
+        assert_eq!(
+            index.definitions[nested].qualified,
+            "Shop.cs::App.Shop::Outer::Inner"
+        );
+        assert_eq!(index.select_all("Inner").len(), 2);
+
+        // A C++ base class is a link from the class deriving from it.
+        let circle = links_from(&index, "shapes.cpp::Circle");
+        assert!(
+            circle.iter().any(|(to, _)| to == "shapes.cpp::Shape"),
+            "{circle:?}"
+        );
     }
 
     #[test]
@@ -4896,6 +5166,8 @@ mod tests {
                     lines: 1,
                     definitions: Vec::new(),
                     references: vec![polyglot::Reference {
+                        qualifier: None,
+                        target: None,
                         name: "values.replicaCount".into(),
                         from: Some(9999),
                         line: 1,
@@ -4957,6 +5229,8 @@ mod tests {
                         test: false,
                     }],
                     references: vec![polyglot::Reference {
+                        qualifier: None,
+                        target: None,
                         name: "target".into(),
                         from: Some(9999),
                         line: 2,
@@ -5006,6 +5280,8 @@ mod tests {
                     lines: 2,
                     definitions: Vec::new(),
                     references: vec![polyglot::Reference {
+                        qualifier: None,
+                        target: None,
                         name: "/boom".into(),
                         from: None,
                         line: 2,

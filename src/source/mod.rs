@@ -1912,7 +1912,7 @@ fn reject_symlinks_in_path(ws_root: &Path, candidate: &Path, raw: &str) -> Resul
     Ok(())
 }
 
-fn reject_workspace_symlinks(
+pub(crate) fn reject_workspace_symlinks(
     ws_root: &Path,
     joined: &Path,
     lexical: &Path,
@@ -1930,7 +1930,7 @@ fn reject_workspace_symlinks(
 /// `--root`, as hooks pass it, a bare path is root-relative first. Paths that
 /// start with `./` or `../`, and absolute paths, always resolve from the
 /// current directory.
-fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<String> {
+pub(crate) fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<String> {
     let path = Path::new(file);
     let bare = path
         .components()
@@ -2218,7 +2218,7 @@ const SKELETON_MIN_PER_FILE: usize = 220;
 /// large tree; remaining files are still counted in totals and summarized.
 const SKELETON_MAX_EAGER_PARSE: usize = 512;
 
-fn lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn lexical_path(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {

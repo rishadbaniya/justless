@@ -25,6 +25,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bey[A-Za-z0-9_-]{10,}\.ey[A-Za-z0-9_-]{10,}\.",
         r"|-----BEGIN [A-Z ]*PRIVATE KEY",
         r"|hooks\.slack\.com/",
+        r"|\bhf_[A-Za-z0-9]{30,}",
     ))
     .expect("token patterns")
 });
@@ -695,6 +696,15 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
         {
             return true;
         }
+        // `export API_KEY=` with its value pasted on the next line, which the shell
+        // then runs as a command of its own.
+        if lhs.ends_with('=')
+            && next_w.is_some_and(|w| w.is_op && w.as_str() == ";")
+            && let Some(val) = next2.filter(|v| !v.is_empty())
+            && secret_assignment(&format!("{lhs}{val}"))
+        {
+            return true;
+        }
         if let Some(val) = non_op_next.and_then(|v| v.strip_prefix('='))
             && !val.is_empty()
             && secret_assignment(&format!("{lhs}={val}"))
@@ -785,6 +795,8 @@ pub fn safe_token(token: &str) -> bool {
         && !token.contains("://")
         && (!token.contains('@') || SCOPE.is_match(token))
         && !random(token)
+        && !TOKENS.is_match(token)
+        && !key_shaped(token)
 }
 
 /// Whether a finished rule is one short line that cannot open or close markup.
@@ -812,8 +824,34 @@ fn is_secret_kv(segment: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '[' | ']'))
             && !value.is_empty()
-            && keyword(name)
+            && (keyword(name) || names_key(name))
     })
+}
+
+/// Whether a name has `key` as a word, split at punctuation, case changes and
+/// digits: `DATADOG_KEY`, `hf.key`, `masterKey` and `HMACKey` do; `KEYBOARD`,
+/// `MONKEY`, `hotkeys` and `keyboardLayout` do not.
+fn names_key(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    for index in 0..=bytes.len() {
+        let end = index == bytes.len() || !bytes[index].is_ascii_alphanumeric();
+        let hump = !end
+            && index > start
+            && bytes[index - 1].is_ascii_alphanumeric()
+            && ((bytes[index - 1].is_ascii_lowercase() && bytes[index].is_ascii_uppercase())
+                || (bytes[index - 1].is_ascii_uppercase()
+                    && bytes[index].is_ascii_uppercase()
+                    && bytes.get(index + 1).is_some_and(u8::is_ascii_lowercase))
+                || bytes[index - 1].is_ascii_digit() != bytes[index].is_ascii_digit());
+        if end || hump {
+            if bytes[start..index].eq_ignore_ascii_case(b"key") {
+                return true;
+            }
+            start = if end { index + 1 } else { index };
+        }
+    }
+    false
 }
 
 /// Decode JSON string escapes (`\uXXXX`, `\"`, `\\`, etc.) so escaped keys such as
@@ -943,6 +981,41 @@ fn random(word: &str) -> bool {
         && word.bytes().any(|b| b.is_ascii_alphabetic())
         && word.bytes().any(|b| b.is_ascii_digit())
         && entropy(word) > 4.0
+}
+
+/// A long word only a key would be, which `random` lets pass because hashes and
+/// names share its alphabet: hex of 16 digits or more, or letters whose case flips
+/// at random, as a Hugging Face token's do after its prefix.
+fn key_shaped(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let hex = bytes.len() >= 16
+        && bytes.iter().all(u8::is_ascii_hexdigit)
+        && bytes.iter().any(u8::is_ascii_digit)
+        && bytes.iter().any(u8::is_ascii_alphabetic);
+    hex || random_letters(word)
+}
+
+/// Letters whose case flips in at least 2 of every 5 neighbouring pairs, with
+/// lowercase runs of 2.5 letters on average or fewer, and high entropy. A name
+/// changes case only between words, so `getUserAccountSettingsFromCache` passes.
+fn random_letters(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if bytes.len() < 20 || !bytes.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let flips = bytes
+        .windows(2)
+        .filter(|pair| pair[0].is_ascii_uppercase() != pair[1].is_ascii_uppercase())
+        .count();
+    let lower = bytes.iter().filter(|b| b.is_ascii_lowercase()).count();
+    let runs = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(index, b)| {
+            b.is_ascii_lowercase() && (index == 0 || !bytes[index - 1].is_ascii_lowercase())
+        })
+        .count();
+    flips * 5 >= (bytes.len() - 1) * 2 && lower * 2 <= runs * 5 && entropy(word) > 4.0
 }
 
 fn entropy(word: &str) -> f64 {
@@ -1933,5 +2006,50 @@ mod tests {
                 "stdbuf --output=L make test",
             ],
         );
+    }
+
+    #[test]
+    fn key_assignments_and_key_shaped_slots_are_withheld() {
+        let hex = concat!("9f86d081884c7d65", "9a2feaa0c55ad015");
+        let letters = concat!("vqAeXbKpLmNoQrStUvW", "xYzAbCdEfGhPaoL");
+        let hf = format!("{}{letters}", concat!("h", "f_"));
+        for raw in [
+            format!("HF_KEY= {hf} python train.py"),
+            format!("DATADOG_KEY= {hex} ./deploy.sh"),
+            format!("DATADOG_KEY={hex} ./deploy.sh"),
+            format!("masterKey={hex} ./deploy.sh"),
+            format!("export DD_API_KEY=\n{hex}"),
+            format!("export DATADOG_KEY=\n{hex}\n./deploy.sh"),
+            format!("python upload.py {hf}"),
+        ] {
+            assert!(carries_credential(&raw, &[]), "should drop: {raw}");
+        }
+        assert!(carries_credential(
+            "./deploy.sh",
+            &[format!("DATADOG_KEY={hex}")]
+        ));
+        for raw in [
+            "pnpm install",
+            "KEYBOARD=us setxkbmap",
+            "MONKEY=1 make test",
+            "sort -k2 data.txt",
+            "export EDITOR=\nvim notes.txt",
+            "cargo test -p core keyword_parser",
+        ] {
+            assert!(!carries_credential(raw, &[]), "should keep: {raw}");
+        }
+        for token in [hex, letters, hf.as_str()] {
+            assert!(!safe_token(token), "{token}");
+        }
+        for token in [
+            "pnpm",
+            "deadbeef",
+            "x86_64-unknown-linux-gnu",
+            "buildIntegrationTests",
+            "getUserAccountSettingsFromCache",
+            "kubernetes-dashboard",
+        ] {
+            assert!(safe_token(token), "{token}");
+        }
     }
 }

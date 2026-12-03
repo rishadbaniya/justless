@@ -290,3 +290,303 @@ fn map_html_changed_draws_the_blast_radius_of_git_changes() {
         );
     }
 }
+
+#[test]
+fn map_cycles_follow_a_package_init_to_the_submodules_it_imports() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    write(
+        root,
+        &[
+            ("pkg/__init__.py", "from . import helper\n"),
+            ("pkg/helper.py", "def util():\n    return 1\n"),
+            (
+                "tools/__init__.py",
+                "from tools import cli\n\n\ndef top():\n    return cli.run()\n",
+            ),
+            ("tools/cli.py", "def run():\n    return 0\n"),
+            // Submodules without a Python file in the index: a compiled or
+            // generated module, and a folder without an `__init__.py`.
+            ("ext/__init__.py", "from . import _native\n"),
+            ("ns/__init__.py", "from . import plugins\n"),
+            ("ns/plugins/base.py", "def run():\n    return 0\n"),
+        ],
+    );
+    // A package that imports its own submodules imports their files, if any,
+    // and never itself.
+    assert_eq!(ok(root, &["map", "--cycles"]).0, "Import cycles: none\n");
+
+    // A submodule that imports the package importing it closes a real cycle.
+    write(
+        root,
+        &[
+            ("app/__init__.py", "VERSION = 1\nfrom . import helper\n"),
+            (
+                "app/helper.py",
+                "from app import VERSION\n\n\ndef version():\n    return VERSION\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        ok(root, &["map", "--cycles"]).0,
+        concat!(
+            "Import cycles: 1 cycle across 1 SCC (2 files)\n",
+            "Cycles · shortest first\n",
+            "  app/__init__.py:2 → app/helper.py:1 → app/__init__.py\n",
+            "Next: justless expand FILE LN-N shows the import at FILE:N\n",
+        )
+    );
+}
+
+#[test]
+fn map_cycles_follow_a_module_in_a_package_to_the_sibling_submodules_it_imports() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    write(
+        root,
+        &[
+            // `from . import models` imports `shop/models.py`, not the package
+            // that is importing `views`.
+            ("shop/__init__.py", "from . import views\n"),
+            (
+                "shop/views.py",
+                "from . import models\n\n\ndef index():\n    return models.X\n",
+            ),
+            ("shop/models.py", "X = 1\n"),
+            // Siblings that import each other by their package's name or `.`.
+            ("ring/__init__.py", "\"\"\"A ring.\"\"\"\n"),
+            (
+                "ring/a.py",
+                "from . import b\n\n\ndef fa():\n    return b.fb()\n",
+            ),
+            (
+                "ring/b.py",
+                "from . import a\n\n\ndef fb():\n    return a.fa()\n",
+            ),
+            ("loop/__init__.py", "\"\"\"A loop.\"\"\"\n"),
+            (
+                "loop/a.py",
+                "from loop import b\n\n\ndef fa():\n    return b.fb()\n",
+            ),
+            (
+                "loop/b.py",
+                "from loop import a\n\n\ndef fb():\n    return a.fa()\n",
+            ),
+            // Python takes the `helper` that `lib/__init__.py` defines before the
+            // submodule `lib/helper.py`, so `lib/user.py` imports the package.
+            (
+                "lib/__init__.py",
+                "def helper():\n    return 1\n\n\nfrom . import user\n",
+            ),
+            ("lib/helper.py", "from .user import ping\n"),
+            (
+                "lib/user.py",
+                "from . import helper\n\n\ndef ping():\n    return helper()\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        ok(root, &["map", "--cycles"]).0,
+        concat!(
+            "Import cycles: 3 cycles across 3 SCCs (6 files)\n",
+            "Cycles · shortest first\n",
+            "  lib/__init__.py:5 → lib/user.py:1 → lib/__init__.py\n",
+            "  loop/a.py:1 → loop/b.py:1 → loop/a.py\n",
+            "  ring/a.py:1 → ring/b.py:1 → ring/a.py\n",
+            "Next: justless expand FILE LN-N shows the import at FILE:N\n",
+        )
+    );
+}
+
+#[test]
+fn map_cycles_link_a_use_of_a_module_without_items_to_its_own_file() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    write(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"cyc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod net;\npub mod prelude;\npub use a::A;\n",
+            ),
+            (
+                "src/a.rs",
+                "use crate::net::wire;\nuse crate::prelude;\n\npub struct A;\n\npub fn make() -> prelude::B {\n    wire::B\n}\n",
+            ),
+            ("src/b.rs", "pub struct B;\n"),
+            ("src/net.rs", "pub mod wire;\n"),
+            ("src/net/wire.rs", "pub use crate::b::B;\n"),
+            ("src/prelude.rs", "pub use crate::b::B;\n"),
+        ],
+    );
+    // `prelude` and `net::wire` only re-export, from their own files: using them
+    // imports those files, not `lib.rs` or `net.rs`, so `pub use a::A` closes nothing.
+    assert_eq!(ok(root, &["map", "--cycles"]).0, "Import cycles: none\n");
+
+    // Re-exporting `A` from such a module does close a cycle.
+    write(
+        root,
+        &[(
+            "src/net/wire.rs",
+            "pub use crate::a::A;\npub use crate::b::B;\n",
+        )],
+    );
+    assert_eq!(
+        ok(root, &["map", "--cycles"]).0,
+        concat!(
+            "Import cycles: 1 cycle across 1 SCC (2 files)\n",
+            "Cycles · shortest first\n",
+            "  src/a.rs:1 → src/net/wire.rs:1 → src/a.rs\n",
+            "Next: justless expand FILE LN-N shows the import at FILE:N\n",
+        )
+    );
+}
+
+/// The stderr of a `map --html --out OUT` run that must be refused before it
+/// writes anything.
+fn refused(root: &Path, out: &str) -> String {
+    let output = justless(root, &["map", "--html", "--out", out]);
+    assert!(
+        !output.status.success(),
+        "--out {out} was written: {}",
+        text(&output.stdout)
+    );
+    assert!(output.stdout.is_empty(), "--out {out}");
+    text(&output.stderr)
+}
+
+/// Temporary files left in `dir`.
+fn leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".tmp"))
+        .collect()
+}
+
+#[test]
+fn map_html_out_replaces_a_file_and_refuses_symlinks_and_tool_folders() {
+    let scratch = TempDir::new().unwrap();
+    let root = &scratch.path().join("repo");
+    let outside = &scratch.path().join("outside");
+    fs::create_dir_all(outside).unwrap();
+    write(root, &[("a.py", "def f():\n    return 1\n")]);
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    let config = fs::read_to_string(root.join(".git/config")).unwrap();
+
+    // A new page, then a page over an existing file, which keeps its permissions.
+    let (status, _) = ok(root, &["map", "--html", "--out", "graph.html"]);
+    starts(&status, "Wrote graph.html · ");
+    starts(
+        &fs::read_to_string(root.join("graph.html")).unwrap(),
+        "<!DOCTYPE html>",
+    );
+    fs::write(root.join("graph.html"), "old\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let readable = fs::Permissions::from_mode(0o640);
+        fs::set_permissions(root.join("graph.html"), readable).unwrap();
+    }
+    ok(root, &["map", "--html", "--out", "graph.html"]);
+    starts(
+        &fs::read_to_string(root.join("graph.html")).unwrap(),
+        "<!DOCTYPE html>",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(root.join("graph.html"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+    }
+
+    // A path outside the workspace, as typed.
+    let elsewhere = outside.join("elsewhere.html");
+    let elsewhere_arg = elsewhere.to_str().unwrap();
+    let (status, _) = ok(root, &["map", "--html", "--out", elsewhere_arg]);
+    starts(&status, &format!("Wrote {elsewhere_arg} · "));
+    starts(&fs::read_to_string(&elsewhere).unwrap(), "<!DOCTYPE html>");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A symlink at the path is never written through, whether its target
+        // exists or not, and outside the workspace too.
+        fs::write(outside.join("victim.txt"), "precious\n").unwrap();
+        symlink(outside.join("victim.txt"), root.join("linked.html")).unwrap();
+        has(
+            &refused(root, "linked.html"),
+            "justless: refusing to write linked.html: it is a symlink\n",
+        );
+        symlink(outside.join("created.html"), root.join("dangling.html")).unwrap();
+        has(&refused(root, "dangling.html"), "it is a symlink");
+        assert!(!outside.join("created.html").exists());
+        symlink(outside.join("victim.txt"), outside.join("link.html")).unwrap();
+        has(
+            &refused(root, outside.join("link.html").to_str().unwrap()),
+            "it is a symlink",
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "precious\n"
+        );
+        assert!(
+            fs::symlink_metadata(root.join("linked.html"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A folder in the workspace that resolves outside it, or into `.git/`.
+        symlink(outside, root.join("site")).unwrap();
+        has(
+            &refused(root, "site/graph.html"),
+            "justless: refusing to write site/graph.html: its folder is outside the workspace\n",
+        );
+        assert!(!outside.join("graph.html").exists());
+        symlink(root.join(".git"), root.join("meta")).unwrap();
+        has(&refused(root, "meta/config"), "it is inside .git/");
+    }
+
+    // Git's and Justless's own folders.
+    has(
+        &refused(root, ".git/config"),
+        "justless: refusing to write .git/config: it is inside .git/\n",
+    );
+    has(
+        &refused(root, "sub/../.git/description"),
+        "it is inside .git/",
+    );
+    fs::create_dir_all(root.join(".justless")).unwrap();
+    has(
+        &refused(root, ".justless/graph.html"),
+        "it is inside .justless/",
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".git/config")).unwrap(),
+        config
+    );
+    git(root, &["status", "--short"]);
+
+    // Only a regular file is replaced: renaming over a folder or a device
+    // would not write into it.
+    fs::create_dir(root.join("folder.html")).unwrap();
+    has(
+        &refused(root, "folder.html"),
+        "justless: refusing to write folder.html: it is not a regular file\n",
+    );
+    assert!(root.join("folder.html").is_dir());
+    #[cfg(unix)]
+    has(&refused(root, "/dev/null"), "it is not a regular file");
+    assert!(leftovers(root).is_empty(), "{:?}", leftovers(root));
+    assert!(leftovers(outside).is_empty(), "{:?}", leftovers(outside));
+}

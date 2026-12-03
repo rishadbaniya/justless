@@ -28,6 +28,10 @@ pub fn command() -> Command<'static> {
     Command::new("doctor")
         .about("Check this project's Justless setup and print a fix for each problem")
         .arg(Arg::new("json").long("json").help("Print a JSON report"))
+        .arg(Arg::new("fix").long("fix").help(
+            "Run the `justless init` fixes for this project's problems, then check again. \
+             Commands and edits by hand are listed, never run",
+        ))
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -72,12 +76,115 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, explicit_root: bool) -> 
         at_root: here.as_deref() == Some(workspace.root.as_path()),
     };
     let report = doctor.report(here.as_deref());
-    if matches.is_present("json") {
-        println!("{}", serde_json::to_string_pretty(&doctor.json(&report))?);
-    } else {
-        print!("{}", doctor.text(&report));
+    let json = matches.is_present("json");
+    if !matches.is_present("fix") {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&doctor.json(&report))?);
+        } else {
+            print!("{}", doctor.text(&report));
+        }
+        return Ok(i32::from(report.count(Status::Fail) > 0));
     }
-    Ok(i32::from(report.count(Status::Fail) > 0))
+    let (applied, skipped) = doctor.repair(&report);
+    let after = doctor.report(here.as_deref());
+    if json {
+        let mut value = doctor.json(&after);
+        value["applied"] = applied.iter().map(Applied::json).collect();
+        value["skipped"] = skipped.iter().map(Skipped::json).collect();
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        let mut out = String::new();
+        for applied in &applied {
+            let _ = writeln!(out, "Applied: {}", applied.command);
+            if !applied.files.is_empty() {
+                let _ = writeln!(out, "  updated {}", applied.files.join(", "));
+            }
+        }
+        for skipped in &skipped {
+            let _ = writeln!(out, "Not applied: {} ({})", skipped.fix, skipped.reason);
+        }
+        if applied.is_empty() && skipped.is_empty() {
+            out.push_str("Nothing to fix.\n");
+        }
+        out.push('\n');
+        out.push_str(&doctor.text(&after));
+        print!("{out}");
+    }
+    Ok(i32::from(after.count(Status::Fail) > 0))
+}
+
+/// A fix `doctor --fix` ran: the `init` command it stands for, and the files it
+/// wrote, relative to the root.
+struct Applied {
+    command: String,
+    agents: Vec<&'static str>,
+    hooks: bool,
+    files: Vec<String>,
+}
+
+impl Applied {
+    fn json(&self) -> Value {
+        json!({
+            "command": self.command,
+            "agents": self.agents,
+            "hooks": self.hooks,
+            "files": self.files,
+        })
+    }
+}
+
+/// A fix `doctor --fix` left for the user, and why.
+struct Skipped {
+    fix: String,
+    manual: bool,
+    reason: String,
+}
+
+impl Skipped {
+    fn json(&self) -> Value {
+        let key = if self.manual { "manual" } else { "command" };
+        json!({ key: self.fix, "reason": self.reason })
+    }
+}
+
+/// The user's own client configuration folders, which `doctor --fix` never
+/// writes in: `~/.claude`, `~/.codex` and `~/.gemini`, and the folders
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_CLI_HOME` name instead.
+fn user_config_dirs() -> Vec<PathBuf> {
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let mut dirs = Vec::new();
+    if let Some(home) = variable(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        let home = PathBuf::from(home);
+        dirs.extend([".claude", ".codex", ".gemini"].map(|folder| home.join(folder)));
+    }
+    dirs.extend(
+        ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+            .iter()
+            .filter_map(|name| variable(name).map(PathBuf::from)),
+    );
+    if let Some(gemini) = variable("GEMINI_CLI_HOME") {
+        dirs.push(PathBuf::from(gemini).join(".gemini"));
+    }
+    dirs.extend(
+        crate::global::CLIENTS
+            .into_iter()
+            .filter_map(crate::global::config_dir),
+    );
+    dirs
+}
+
+/// Whether `path`, or the nearest folder above it that exists, is in one of
+/// `dirs`, as written or after links are resolved.
+fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
+    let resolved = crate::workspace::existing_dir(path);
+    dirs.iter().any(|dir| {
+        path.starts_with(dir)
+            || dir.canonicalize().is_ok_and(|dir| {
+                resolved
+                    .as_ref()
+                    .is_some_and(|resolved| resolved.starts_with(&dir))
+            })
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1687,6 +1794,18 @@ impl Doctor<'_> {
     /// combined into one command, then the edits by hand. Each `init` fix was
     /// planned on its own, so none of them depends on an edit by hand.
     fn fixes(&self, report: &Report) -> Vec<(bool, String)> {
+        self.steps(report)
+            .into_iter()
+            .map(|step| match step {
+                Fix::Init { agents, hooks } => (false, self.init(&agents, hooks)),
+                Fix::Command(text) => (false, text),
+                Fix::Manual(text) => (true, text),
+            })
+            .collect()
+    }
+
+    /// The fixes [`Doctor::fixes`] prints, in its order.
+    fn steps(&self, report: &Report) -> Vec<Fix> {
         let mut hooked: Vec<&'static str> = Vec::new();
         let mut plain: Vec<&'static str> = Vec::new();
         let mut commands = Vec::new();
@@ -1710,7 +1829,7 @@ impl Doctor<'_> {
         }
         // `init --hooks` also writes the instructions.
         plain.retain(|agent| !hooked.contains(agent));
-        let mut fixes: Vec<(bool, String)> = commands.into_iter().map(|fix| (false, fix)).collect();
+        let mut fixes: Vec<Fix> = commands.into_iter().map(Fix::Command).collect();
         for (agents, hooks) in [(hooked, true), (plain, false)] {
             if agents.is_empty() {
                 continue;
@@ -1718,17 +1837,100 @@ impl Doctor<'_> {
             // `init` plans every file before it writes one, so one agent's file
             // could stop the others in a combined run.
             if agents.len() == 1 || self.setup_error(&agents, hooks).is_none() {
-                fixes.push((false, self.init(&agents, hooks)));
+                fixes.push(Fix::Init { agents, hooks });
             } else {
-                fixes.extend(
-                    agents
-                        .iter()
-                        .map(|agent| (false, self.init(&[agent], hooks))),
-                );
+                fixes.extend(agents.iter().map(|&agent| Fix::Init {
+                    agents: vec![agent],
+                    hooks,
+                }));
             }
         }
-        fixes.extend(manual.into_iter().map(|fix| (true, fix)));
+        fixes.extend(manual.into_iter().map(Fix::Manual));
         fixes
+    }
+
+    /// Runs the `init` fixes for the report's problems, which write only the
+    /// project's own files and record each for `init --remove`. Commands are
+    /// never run and edits by hand never made; neither is an `init` that would
+    /// write in the user's own client settings, or one for a project that is
+    /// the home folder or inside a client's settings.
+    fn repair(&self, report: &Report) -> (Vec<Applied>, Vec<Skipped>) {
+        let root = &self.workspace.root;
+        let user_dirs = user_config_dirs();
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        for step in self.steps(report) {
+            let text = self.fix_text(&step);
+            let mut skip = |manual: bool, reason: String| {
+                skipped.push(Skipped {
+                    fix: text.clone(),
+                    manual,
+                    reason,
+                });
+            };
+            let (names, hooks) = match step {
+                Fix::Init { agents, hooks } => (agents, hooks),
+                Fix::Command(_) => {
+                    skip(false, "a command, which doctor --fix never runs".into());
+                    continue;
+                }
+                Fix::Manual(_) => {
+                    skip(true, "an edit by hand".into());
+                    continue;
+                }
+            };
+            if crate::global::outside(root) {
+                skip(
+                    false,
+                    "the project is the home folder, the filesystem root or a client's settings folder"
+                        .into(),
+                );
+                continue;
+            }
+            let Ok(agents) = names
+                .iter()
+                .map(|name| Agent::parse(name))
+                .collect::<Result<Vec<Agent>>>()
+            else {
+                skip(false, "it names an agent this build cannot set up".into());
+                continue;
+            };
+            let planned = match agents::planned_files(self.workspace, &agents, hooks) {
+                Ok(planned) => planned,
+                Err(error) => {
+                    skip(false, self.relative(&format!("{error:#}")));
+                    continue;
+                }
+            };
+            if let Some(file) = planned.iter().find(|file| inside_any(file, &user_dirs)) {
+                skip(
+                    false,
+                    format!(
+                        "it would write {}, in your own client settings",
+                        file.display()
+                    ),
+                );
+                continue;
+            }
+            match agents::setup(self.workspace, &agents, hooks, false) {
+                Ok(files) => applied.push(Applied {
+                    command: text,
+                    agents: names,
+                    hooks,
+                    files: files
+                        .iter()
+                        .map(|file| {
+                            file.strip_prefix(root)
+                                .unwrap_or(file)
+                                .display()
+                                .to_string()
+                        })
+                        .collect(),
+                }),
+                Err(error) => skip(false, self.relative(&format!("{error:#}"))),
+            }
+        }
+        (applied, skipped)
     }
 
     fn json(&self, report: &Report) -> Value {

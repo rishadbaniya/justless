@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -812,7 +812,13 @@ impl Grammar {
             tags.push_str(
                 "\n(type_alias_declaration name: (_) @name) @definition.type
                 (enum_declaration name: (_) @name) @definition.enum
-                (class_declaration name: (type_identifier) @name) @definition.class\n",
+                (class_declaration name: (type_identifier) @name) @definition.class
+                (property_signature
+                  name: (property_identifier) @name
+                  type: (type_annotation [
+                    (function_type)
+                    (parenthesized_type (function_type))
+                  ])) @definition.method\n",
             );
         }
         if self.family() == Self::JavaScript {
@@ -823,6 +829,24 @@ impl Grammar {
         }
         if matches!(self, Self::C | Self::Cpp | Self::ObjectiveC) {
             tags.push_str("\n(call_expression function: (identifier) @name) @reference.call\n");
+        }
+        // `class B : public A, ns::C, Base<T>, ns::Base<A, B>` names its bases,
+        // not the template arguments or namespaces around them.
+        if self == Self::Cpp {
+            tags.push_str(
+                "\n(base_class_clause [
+                  (type_identifier) @name
+                  (template_type name: (type_identifier) @name)
+                  (qualified_identifier name: [
+                    (type_identifier) @name
+                    (template_type name: (type_identifier) @name)
+                    (qualified_identifier name: [
+                      (type_identifier) @name
+                      (template_type name: (type_identifier) @name)
+                    ])
+                  ])
+                ]) @reference.implementation\n",
+            );
         }
         if self == Self::ObjectiveC {
             tags.push_str(tree_sitter_c::TAGS_QUERY);
@@ -899,6 +923,17 @@ pub struct Reference {
     pub from: Option<usize>,
     pub line: usize,
     pub kind: Kind,
+    /// The type the name is a member of, where the source says so: the
+    /// declared type of a TypeScript call's receiver, as `Svc` for
+    /// `svc.run()` with `svc: Svc`, or the qualifier of a C# type name, as
+    /// `Outer` for `Outer.Inner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
+    /// The definition of this file the name binds to, where its scope says
+    /// so: a Python function's own nested `def`, or a C# type nested in an
+    /// enclosing type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1181,6 +1216,20 @@ impl Parsers {
                 (None, extension) => extension.map(|(_, extended)| extended),
             };
             let path = owner.map_or_else(|| name.clone(), |owner| format!("{owner}::{name}"));
+            // C# names a type nested in another the way code outside spells
+            // it, `Outer.Inner`, so it neither shadows nor is shadowed by a
+            // namespace's own `Inner`.
+            let name = match parent {
+                Some(parent)
+                    if grammar == Grammar::CSharp
+                        && CSHARP_NESTED_TYPES.contains(&kind)
+                        && CSHARP_TYPE_OWNERS
+                            .contains(&facts.definitions[parent].kind.as_str()) =>
+                {
+                    format!("{}.{name}", facts.definitions[parent].name)
+                }
+                _ => name,
+            };
             let callable = matches!(kind, "function" | "method");
             let test = kind == "test"
                 || match grammar {
@@ -1251,14 +1300,26 @@ impl Parsers {
             merge_sql_dollar_routines(&mut facts.definitions, &mut def_spans, &sql_routines);
         }
         // Deduplicate references in O(1) without cloning owned strings per lookup.
-        let mut seen: HashSet<(u8, usize, Option<usize>, Cow<'_, str>)> =
-            HashSet::with_capacity(references.len());
+        let mut seen: HashSet<ReferenceKey<'_>> = HashSet::with_capacity(references.len());
         // Where a call names the function it defines, as Elixir and Julia
         // heads do, the name is the definition, not a call to it.
         let mut declared = HashSet::with_capacity(definitions.len());
         for tag in &definitions {
             declared.insert((tag.name_node.start_byte(), tag.name_node.end_byte()));
         }
+        let python = grammar == Grammar::Python;
+        let typescript = grammar.family() == Grammar::JavaScript && grammar != Grammar::JavaScript;
+        let csharp = grammar == Grammar::CSharp;
+        let def_by_node: HashMap<usize, usize> = if python {
+            definitions
+                .iter()
+                .enumerate()
+                .map(|(id, tag)| (tag.node.id(), id))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut python_scopes = HashMap::new();
         for tag in references {
             if declared.contains(&(tag.name_node.start_byte(), tag.name_node.end_byte()))
                 || (grammar == Grammar::Elixir && module_attribute(tag.node))
@@ -1266,6 +1327,41 @@ impl Parsers {
                 continue;
             }
             let kind = tag.kind;
+            let mut qualifier = None;
+            let mut target = None;
+            if python && kind == Kind::Call {
+                match python_binding(tag.name_node, source, &mut python_scopes) {
+                    PyBinding::Free => {}
+                    // A parameter or local variable: no definition is called.
+                    PyBinding::Variable => continue,
+                    PyBinding::Definition(node) => target = def_by_node.get(&node).copied(),
+                }
+            } else if typescript && kind == Kind::Call {
+                qualifier = ts_receiver_type(tag.name_node, source);
+            } else if csharp && kind == Kind::Reference {
+                let nested = |name: &str| {
+                    csharp_nested_target(
+                        &facts.definitions,
+                        &def_spans,
+                        tag.node.byte_range(),
+                        name,
+                    )
+                };
+                match csharp_qualifier(tag.name_node, source) {
+                    // `Deep.Leaf` inside `Outer` names `Outer.Deep.Leaf`.
+                    Some(spelled) => {
+                        let (first, rest) = spelled
+                            .split_once('.')
+                            .map_or((spelled.as_str(), ""), |(first, rest)| (first, rest));
+                        qualifier = Some(match nested(first) {
+                            Some(id) if rest.is_empty() => facts.definitions[id].name.clone(),
+                            Some(id) => format!("{}.{rest}", facts.definitions[id].name),
+                            None => spelled.clone(),
+                        });
+                    }
+                    None => target = nested(tag.name),
+                }
+            }
             let name = if kind == Kind::Data {
                 sql_name_cow(tag.name)
             } else {
@@ -1273,11 +1369,14 @@ impl Parsers {
             };
             let line = tag.name_node.start_position().row + 1;
             let from = parent_symbol(&def_spans, tag.node.byte_range());
-            let key = (kind as u8, line, from, name);
+            let key = (kind as u8, line, from, name, qualifier, target);
             if !seen.contains(&key) {
                 let owned = key.3.as_ref().to_owned();
+                let qualifier = key.4.clone();
                 seen.insert(key);
                 facts.references.push(Reference {
+                    qualifier,
+                    target,
                     name: owned,
                     from,
                     line,
@@ -1289,11 +1388,20 @@ impl Parsers {
             let from = parent_symbol(&def_spans, routine.full_range.clone());
             let body = &source[routine.body_content_range.clone()];
             for (table_name, line) in extract_sql_body_table_refs(body, routine.body_start_line) {
-                let key = (Kind::Data as u8, line, from, Cow::Owned(table_name));
+                let key = (
+                    Kind::Data as u8,
+                    line,
+                    from,
+                    Cow::Owned(table_name),
+                    None,
+                    None,
+                );
                 if !seen.contains(&key) {
                     let owned = key.3.as_ref().to_owned();
                     seen.insert(key);
                     facts.references.push(Reference {
+                        qualifier: None,
+                        target: None,
                         name: owned,
                         from,
                         line,
@@ -1329,11 +1437,20 @@ impl Parsers {
             {
                 let line = node.start_position().row + 1;
                 let from = parent_symbol(&def_spans, node.byte_range());
-                let key = (Kind::Reference as u8, line, from, Cow::Owned(name));
+                let key = (
+                    Kind::Reference as u8,
+                    line,
+                    from,
+                    Cow::Owned(name),
+                    None,
+                    None,
+                );
                 if !seen.contains(&key) {
                     let owned = key.3.as_ref().to_owned();
                     seen.insert(key);
                     facts.references.push(Reference {
+                        qualifier: None,
+                        target: None,
                         name: owned,
                         from,
                         line,
@@ -1353,6 +1470,8 @@ impl Parsers {
                     }
                 } else {
                     facts.references.push(Reference {
+                        qualifier: None,
+                        target: None,
                         name: route.to_owned(),
                         from: parent_symbol(&def_spans, node.byte_range()),
                         line: argument.start_position().row + 1,
@@ -1913,6 +2032,475 @@ fn last_line(node: Node<'_>) -> usize {
 fn parent_symbol(spans: &[(usize, usize)], range: std::ops::Range<usize>) -> Option<usize> {
     let end = spans.partition_point(|&(start, _)| start <= range.start);
     (0..end).rev().find(|&id| spans[id].1 >= range.end)
+}
+
+/// What makes a reference a separate one: its kind, line, owner and name, and
+/// the type or definition its receiver or scope binds it to, so two calls of
+/// one name on a line stay apart when they mean different definitions.
+type ReferenceKey<'a> = (
+    u8,
+    usize,
+    Option<usize>,
+    Cow<'a, str>,
+    Option<String>,
+    Option<usize>,
+);
+
+/// What a name called bare inside a Python function is bound to there.
+#[derive(Clone, Copy)]
+enum PyBinding {
+    /// Nothing in an enclosing function binds it: the module's or an import's.
+    Free,
+    /// A nested `def` or `class` of an enclosing function, by node id.
+    Definition(usize),
+    /// A parameter or another local variable, which no definition stands for.
+    Variable,
+}
+
+/// The names one Python function, lambda or comprehension binds.
+#[derive(Default)]
+struct PyScope {
+    variables: HashSet<String>,
+    definitions: Vec<(String, usize, usize)>,
+    imports: HashSet<String>,
+    globals: HashSet<String>,
+    nonlocals: HashSet<String>,
+}
+
+impl PyScope {
+    fn of(scope: Node<'_>, source: &str) -> Self {
+        let mut bindings = Self::default();
+        match scope.kind() {
+            "function_definition" | "lambda" => {
+                if let Some(parameters) = scope.child_by_field_name("parameters") {
+                    let mut cursor = parameters.walk();
+                    for parameter in parameters.named_children(&mut cursor) {
+                        py_pattern_names(parameter, source, &mut bindings.variables);
+                    }
+                }
+                if let Some(body) = scope.child_by_field_name("body") {
+                    bindings.collect(body, source);
+                }
+            }
+            _ => {
+                let mut cursor = scope.walk();
+                for clause in scope.named_children(&mut cursor) {
+                    if clause.kind() == "for_in_clause"
+                        && let Some(left) = clause.child_by_field_name("left")
+                    {
+                        py_pattern_names(left, source, &mut bindings.variables);
+                    }
+                }
+            }
+        }
+        bindings
+    }
+
+    /// Collects what the statements under `root` bind in this scope, leaving
+    /// out the insides of the functions, classes, lambdas and comprehensions
+    /// nested there, which are scopes of their own.
+    fn collect(&mut self, root: Node<'_>, source: &str) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let field = |name| node.child_by_field_name(name);
+            match node.kind() {
+                "function_definition" | "class_definition" => {
+                    if let Some(name) = field("name") {
+                        let name = text(name, source).to_owned();
+                        self.definitions.push((name, node.start_byte(), node.id()));
+                    }
+                    continue;
+                }
+                "lambda"
+                | "list_comprehension"
+                | "set_comprehension"
+                | "dictionary_comprehension"
+                | "generator_expression" => continue,
+                "assignment" | "augmented_assignment" | "for_statement" => {
+                    if let Some(left) = field("left") {
+                        py_pattern_names(left, source, &mut self.variables);
+                    }
+                }
+                "named_expression" => {
+                    if let Some(name) = field("name") {
+                        py_pattern_names(name, source, &mut self.variables);
+                    }
+                }
+                "as_pattern" | "except_clause" => {
+                    if let Some(alias) = field("alias") {
+                        py_pattern_names(alias, source, &mut self.variables);
+                    }
+                }
+                "global_statement" | "nonlocal_statement" => {
+                    let names = if node.kind() == "global_statement" {
+                        &mut self.globals
+                    } else {
+                        &mut self.nonlocals
+                    };
+                    let mut cursor = node.walk();
+                    for name in node.named_children(&mut cursor) {
+                        names.insert(text(name, source).to_owned());
+                    }
+                    continue;
+                }
+                "import_statement" | "import_from_statement" => {
+                    let mut cursor = node.walk();
+                    for name in node.children_by_field_name("name", &mut cursor) {
+                        let bound = match name.kind() {
+                            "aliased_import" => name.child_by_field_name("alias"),
+                            _ => Some(name),
+                        };
+                        if let Some(bound) = bound {
+                            let bound = text(bound, source);
+                            // `import a.b` binds `a`, `from m import a` binds `a`.
+                            let bound = if node.kind() == "import_statement" {
+                                bound.split('.').next().unwrap_or(bound)
+                            } else {
+                                bound
+                            };
+                            self.imports.insert(bound.trim().to_owned());
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+    }
+
+    fn lookup(&self, name: &str, at: usize) -> Option<PyBinding> {
+        if self.globals.contains(name) {
+            return Some(PyBinding::Free);
+        }
+        if self.nonlocals.contains(name) {
+            return None;
+        }
+        if self.variables.contains(name) {
+            return Some(PyBinding::Variable);
+        }
+        let defined = self
+            .definitions
+            .iter()
+            .filter(|(defined, ..)| defined == name);
+        // The latest `def` before the call, as the function body runs.
+        if let Some(&(_, _, id)) = defined
+            .clone()
+            .rfind(|&&(_, start, _)| start < at)
+            .or_else(|| defined.clone().next())
+        {
+            return Some(PyBinding::Definition(id));
+        }
+        self.imports.contains(name).then_some(PyBinding::Free)
+    }
+}
+
+/// The names a Python parameter or assignment target binds: `x`, `x=1`,
+/// `x: int`, `*args`, `**kw`, `a, b`, `[a, *rest]`; not `obj.x` or `xs[0]`.
+fn py_pattern_names(node: Node<'_>, source: &str, names: &mut HashSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            names.insert(text(node, source).to_owned());
+        }
+        "default_parameter" | "typed_default_parameter" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                py_pattern_names(name, source, names);
+            }
+        }
+        "as_pattern_target" if node.named_child_count() == 0 => {
+            names.insert(text(node, source).to_owned());
+        }
+        "typed_parameter"
+        | "list_splat_pattern"
+        | "dictionary_splat_pattern"
+        | "tuple_pattern"
+        | "list_pattern"
+        | "pattern_list"
+        | "as_pattern_target"
+        | "parenthesized_expression" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() != "type" {
+                    py_pattern_names(child, source, names);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Python's scoping for a bare call such as `helper()`: a name a function
+/// binds anywhere in its body, or as a parameter, is that function's own, and
+/// so it stays in functions nested inside unless they bind it again. Class
+/// bodies do not enclose their methods, and `global` and `nonlocal` hand the
+/// name to the module or to the next function out.
+fn python_binding(
+    name_node: Node<'_>,
+    source: &str,
+    scopes: &mut HashMap<usize, PyScope>,
+) -> PyBinding {
+    let Some(call) = name_node.parent().filter(|call| {
+        call.kind() == "call" && call.child_by_field_name("function") == Some(name_node)
+    }) else {
+        return PyBinding::Free;
+    };
+    let name = text(name_node, source);
+    let mut child = call;
+    while let Some(scope) = child.parent() {
+        let inside = match scope.kind() {
+            // Defaults, annotations and decorators run in the scope outside.
+            "function_definition" | "lambda" => scope.child_by_field_name("body") == Some(child),
+            // So does a comprehension's first iterable.
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let mut cursor = scope.walk();
+                let first = scope
+                    .named_children(&mut cursor)
+                    .find(|clause| clause.kind() == "for_in_clause");
+                first != Some(child)
+            }
+            _ => false,
+        };
+        if inside
+            && let Some(binding) = scopes
+                .entry(scope.id())
+                .or_insert_with(|| PyScope::of(scope, source))
+                .lookup(name, name_node.start_byte())
+        {
+            return binding;
+        }
+        child = scope;
+    }
+    PyBinding::Free
+}
+
+/// The declared type of a TypeScript call's receiver: `Svc` for `svc.run()`
+/// where `svc: Svc` is a parameter or an annotated local of an enclosing
+/// function, or for `this.svc.run()` where `svc: Svc` is a property of the
+/// enclosing class. Only a named type counts, as in `Svc`, `Svc<T>` or `ns.Svc`.
+fn ts_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
+    let function = name_node
+        .parent()
+        .filter(|function| function.kind() == "member_expression")?;
+    let call = function.parent().filter(|call| {
+        call.kind() == "call_expression" && call.child_by_field_name("function") == Some(function)
+    })?;
+    if function.child_by_field_name("property") != Some(name_node) {
+        return None;
+    }
+    let object = function.child_by_field_name("object")?;
+    match object.kind() {
+        "identifier" => ts_binding_type(call, text(object, source), source),
+        "member_expression"
+            if object
+                .child_by_field_name("object")
+                .is_some_and(|inner| inner.kind() == "this") =>
+        {
+            let property = object.child_by_field_name("property")?;
+            ts_property_type(call, text(property, source), source)
+        }
+        _ => None,
+    }
+}
+
+/// The type a TypeScript variable is declared with where `from` uses it,
+/// looking through the enclosing blocks and functions from the inside out.
+/// The nearest declaration decides, so an unannotated one gives no type.
+fn ts_binding_type(from: Node<'_>, name: &str, source: &str) -> Option<String> {
+    let named = |node: Option<Node<'_>>| {
+        node.is_some_and(|node| node.kind() == "identifier" && text(node, source) == name)
+    };
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        match scope.kind() {
+            "statement_block" | "program" => {
+                let mut cursor = scope.walk();
+                for statement in scope.named_children(&mut cursor) {
+                    if statement.start_byte() >= child.start_byte() {
+                        break;
+                    }
+                    if !matches!(
+                        statement.kind(),
+                        "lexical_declaration" | "variable_declaration"
+                    ) {
+                        continue;
+                    }
+                    let mut inner = statement.walk();
+                    for declarator in statement.named_children(&mut inner) {
+                        if declarator.kind() == "variable_declarator"
+                            && named(declarator.child_by_field_name("name"))
+                        {
+                            return ts_annotation_type(
+                                declarator.child_by_field_name("type")?,
+                                source,
+                            );
+                        }
+                    }
+                }
+            }
+            "for_in_statement" if named(scope.child_by_field_name("left")) => return None,
+            "catch_clause" if named(scope.child_by_field_name("parameter")) => return None,
+            "arrow_function" if named(scope.child_by_field_name("parameter")) => return None,
+            _ => {}
+        }
+        if let Some(parameters) = scope
+            .child_by_field_name("parameters")
+            .filter(|parameters| parameters.kind() == "formal_parameters")
+            && parameters != child
+        {
+            let mut cursor = parameters.walk();
+            for parameter in parameters.named_children(&mut cursor) {
+                if matches!(
+                    parameter.kind(),
+                    "required_parameter" | "optional_parameter"
+                ) && named(parameter.child_by_field_name("pattern"))
+                {
+                    return ts_annotation_type(parameter.child_by_field_name("type")?, source);
+                }
+            }
+        }
+        child = scope;
+    }
+    None
+}
+
+/// The type of property `name` of the class whose method `from` is in: a
+/// field such as `port: Port`, or a constructor parameter property such as
+/// `constructor(private port: Port)`. A plain `function` in between has a
+/// `this` of its own.
+fn ts_property_type(from: Node<'_>, name: &str, source: &str) -> Option<String> {
+    let mut node = from;
+    let body = loop {
+        node = node.parent()?;
+        match node.kind() {
+            "class_body" => break node,
+            "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration" => return None,
+            _ => {}
+        }
+    };
+    let named = |node: Option<Node<'_>>| node.is_some_and(|node| text(node, source) == name);
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "public_field_definition" if named(member.child_by_field_name("name")) => {
+                return ts_annotation_type(member.child_by_field_name("type")?, source);
+            }
+            "method_definition"
+                if member
+                    .child_by_field_name("name")
+                    .is_some_and(|method| text(method, source) == "constructor") =>
+            {
+                let parameters = member.child_by_field_name("parameters")?;
+                let mut inner = parameters.walk();
+                for parameter in parameters.named_children(&mut inner) {
+                    let property = {
+                        let mut marks = parameter.walk();
+                        parameter.children(&mut marks).any(|mark| {
+                            matches!(mark.kind(), "accessibility_modifier" | "readonly")
+                        })
+                    };
+                    if property && named(parameter.child_by_field_name("pattern")) {
+                        return ts_annotation_type(parameter.child_by_field_name("type")?, source);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The named type of a TypeScript annotation: `Svc` for `: Svc`, `: Svc<T>`
+/// and `: ns.Svc`; nothing for unions, literals or built-in types.
+fn ts_annotation_type(annotation: Node<'_>, source: &str) -> Option<String> {
+    let mut ty = annotation.named_child(0)?;
+    if ty.kind() == "generic_type" {
+        ty = ty.child_by_field_name("name")?;
+    }
+    if ty.kind() == "nested_type_identifier" {
+        ty = ty.child_by_field_name("name")?;
+    }
+    (ty.kind() == "type_identifier").then(|| text(ty, source).to_owned())
+}
+
+/// The kinds of C# type that can be nested, and that can hold one.
+pub(crate) const CSHARP_NESTED_TYPES: &[&str] = &["class", "struct", "interface", "record", "enum"];
+const CSHARP_TYPE_OWNERS: &[&str] = &["class", "struct", "interface", "record"];
+
+/// What qualifies a C# type name, as `Outer` in `Outer.Inner` and `A.B` in
+/// `A.B.C`: the identifiers before it, generic arguments left out.
+fn csharp_qualifier(name_node: Node<'_>, source: &str) -> Option<String> {
+    let mut node = name_node;
+    if node.parent()?.kind() == "generic_name" {
+        node = node.parent()?;
+    }
+    let parent = node.parent()?;
+    if parent.child_by_field_name("name") != Some(node) {
+        return None;
+    }
+    let left = match parent.kind() {
+        "qualified_name" => parent.child_by_field_name("qualifier")?,
+        "member_access_expression" => parent.child_by_field_name("expression")?,
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    csharp_name_parts(left, source, &mut parts)?;
+    Some(parts.join("."))
+}
+
+fn csharp_name_parts<'s>(node: Node<'_>, source: &'s str, parts: &mut Vec<&'s str>) -> Option<()> {
+    match node.kind() {
+        "identifier" => parts.push(text(node, source)),
+        "generic_name" => parts.push(text(node.named_child(0)?, source)),
+        "qualified_name" => {
+            csharp_name_parts(node.child_by_field_name("qualifier")?, source, parts)?;
+            csharp_name_parts(node.child_by_field_name("name")?, source, parts)?;
+        }
+        "member_access_expression" => {
+            csharp_name_parts(node.child_by_field_name("expression")?, source, parts)?;
+            csharp_name_parts(node.child_by_field_name("name")?, source, parts)?;
+        }
+        // `global::App` names a namespace, which a type path leaves out.
+        "alias_qualified_name" => {
+            csharp_name_parts(node.child_by_field_name("name")?, source, parts)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The type nested in an enclosing type that a bare C# type name inside it
+/// means, as `Outer.Inner` for `new Inner()` in a method of `Outer`: C#
+/// looks in the enclosing types, innermost first, before the namespace.
+fn csharp_nested_target(
+    definitions: &[Definition],
+    spans: &[(usize, usize)],
+    range: std::ops::Range<usize>,
+    name: &str,
+) -> Option<usize> {
+    let mut owners: Vec<usize> = (0..definitions.len())
+        .filter(|&id| {
+            spans[id].0 <= range.start
+                && range.end <= spans[id].1
+                && CSHARP_TYPE_OWNERS.contains(&definitions[id].kind.as_str())
+        })
+        .collect();
+    owners.sort_by_key(|&id| std::cmp::Reverse(spans[id].0));
+    owners.into_iter().find_map(|owner| {
+        let nested = format!("{}.{name}", definitions[owner].name);
+        let mut found = (0..definitions.len()).filter(|&id| {
+            definitions[id].name == nested
+                && CSHARP_NESTED_TYPES.contains(&definitions[id].kind.as_str())
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    })
 }
 
 fn walk(root: Node<'_>, mut visit: impl FnMut(Node<'_>)) {
@@ -4087,6 +4675,8 @@ fn parse_helm_template(chart_root: String, source: &str) -> HelmFacts {
                 let mut push_ref = |name: String, ref_line: usize, kind: Kind| {
                     if seen.insert((kind as u8, ref_line, from, name.clone())) {
                         references.push(Reference {
+                            qualifier: None,
+                            target: None,
                             name,
                             from,
                             line: ref_line,
@@ -5026,5 +5616,323 @@ mod tests {
         // Verify stripping `*/-}}` leaves zero stray `-` tokens.
         assert!(tokenize_helm_action(strip_helm_action_trim("- /* comment */-"), 1).is_empty());
         assert!(tokenize_helm_action(strip_helm_action_trim("-/* comment */-"), 1).is_empty());
+    }
+    /// `(kind, name, qualifier, target name)` of every reference, for asserts.
+    fn reference_rows(facts: &Facts) -> Vec<(Kind, String, Option<String>, Option<String>)> {
+        facts
+            .references
+            .iter()
+            .map(|reference| {
+                (
+                    reference.kind,
+                    reference.name.clone(),
+                    reference.qualifier.clone(),
+                    reference
+                        .target
+                        .map(|target| facts.definitions[target].path.clone()),
+                )
+            })
+            .collect()
+    }
+
+    fn owner_of<'a>(facts: &'a Facts, reference: &Reference) -> Option<&'a str> {
+        reference
+            .from
+            .map(|from| facts.definitions[from].path.as_str())
+    }
+
+    #[test]
+    fn cpp_base_classes_are_implementation_references_of_the_derived_class() {
+        let mut parsers = Parsers::default();
+        let cpp = concat!(
+            "namespace ns { class A {}; template <typename T> class Base {}; namespace deep { class C {}; } }\n",
+            "class A {};\n",
+            "template <typename T> class Base {};\n",
+            "class Plain : public A {};\n",
+            "class Many : public ns::A, protected Base<int>, private ns::Base<A, Plain>, ns::deep::C {};\n",
+            "template <typename T> class Templ : public Base<T> {};\n",
+            "struct Data : A { int value; };\n",
+        );
+        let facts = parsers.parse(Grammar::Cpp, cpp).unwrap();
+        let bases: Vec<(&str, &str)> = facts
+            .references
+            .iter()
+            .filter(|reference| reference.kind == Kind::Reference)
+            .filter_map(|reference| Some((owner_of(&facts, reference)?, reference.name.as_str())))
+            .collect();
+        for expected in [
+            ("Plain", "A"),
+            ("Many", "A"),
+            ("Many", "Base"),
+            ("Many", "C"),
+            ("Templ", "Base"),
+            ("Data", "A"),
+        ] {
+            assert!(bases.contains(&expected), "{expected:?} in {bases:?}");
+        }
+        // Template arguments and namespaces around a base are not bases.
+        for absent in [
+            ("Many", "Plain"),
+            ("Many", "ns"),
+            ("Many", "deep"),
+            ("Templ", "T"),
+        ] {
+            assert!(!bases.contains(&absent), "{absent:?} in {bases:?}");
+        }
+    }
+
+    #[test]
+    fn typescript_signature_members_are_definitions_and_typed_receivers_qualify_calls() {
+        let mut parsers = Parsers::default();
+        let ts = concat!(
+            "type Port = { cb: () => void; name: string; send(msg: string): void; later?: (x: number) => Promise<void> };\n",
+            "interface Svc { run(): void; stop: (code: number) => void; label: string }\n",
+            "export function use(svc: Svc, obj: any, port: Port) {\n",
+            "  svc.run();\n",
+            "  obj.run();\n",
+            "  port.cb();\n",
+            "  const typed: Svc = make();\n",
+            "  typed.stop(1);\n",
+            "  const untyped = make();\n",
+            "  untyped.run();\n",
+            "  [1].forEach((svc) => svc.run());\n",
+            "}\n",
+            "class App {\n",
+            "  private port: Port;\n",
+            "  constructor(private readonly svc: Svc, plain: Svc) { this.port = make(); }\n",
+            "  go() { this.port.cb(); this.svc.run(); }\n",
+            "  later() { function inner(this: any) { this.port.cb(); } }\n",
+            "  other() { this.other.run(); this.plain.run(); obj.run(); }\n",
+            "}\n",
+        );
+        let facts = parsers.parse(Grammar::TypeScript, ts).unwrap();
+        let defs: Vec<(&str, &str)> = facts
+            .definitions
+            .iter()
+            .map(|definition| (definition.kind.as_str(), definition.path.as_str()))
+            .collect();
+        for expected in [
+            ("method", "Port::cb"),
+            ("method", "Port::send"),
+            ("method", "Port::later"),
+            ("method", "Svc::run"),
+            ("method", "Svc::stop"),
+        ] {
+            assert!(defs.contains(&expected), "{expected:?} in {defs:?}");
+        }
+        // A property that is not a function is not a definition.
+        assert!(
+            !defs
+                .iter()
+                .any(|(_, path)| matches!(*path, "Port::name" | "Svc::label")),
+            "{defs:?}"
+        );
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|reference| reference.kind == Kind::Call)
+            .map(|reference| {
+                (
+                    reference.line,
+                    reference.name.as_str(),
+                    reference.qualifier.as_deref(),
+                )
+            })
+            .collect();
+        for expected in [
+            (4, "run", Some("Svc")),
+            (5, "run", None),
+            (6, "cb", Some("Port")),
+            (8, "stop", Some("Svc")),
+            (10, "run", None),
+            // The arrow's own parameter shadows the typed one.
+            (11, "run", None),
+            (16, "cb", Some("Port")),
+            (16, "run", Some("Svc")),
+            // A plain function has a `this` of its own.
+            (17, "cb", None),
+            // Undeclared properties and plain constructor parameters give no type.
+            (18, "run", None),
+        ] {
+            assert!(calls.contains(&expected), "{expected:?} in {calls:?}");
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|&(line, _, qualifier)| line == 18 && qualifier.is_some()),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn python_local_bindings_shadow_module_callables_and_nested_defs_bind_calls() {
+        let mut parsers = Parsers::default();
+        let py = concat!(
+            "from helpers import load, save, make\n",
+            "\n",
+            "def run(load, items, *rest, key=None, **options):\n",
+            "    load()\n",
+            "    for save in items:\n",
+            "        save()\n",
+            "    rest()\n",
+            "    options()\n",
+            "    key()\n",
+            "\n",
+            "def outer():\n",
+            "    def load():\n",
+            "        return 1\n",
+            "    load()\n",
+            "    helper = make()\n",
+            "    helper()\n",
+            "    def inner():\n",
+            "        load()\n",
+            "        make()\n",
+            "    with open('x') as handle:\n",
+            "        handle()\n",
+            "    return [fn() for fn in (save,)]\n",
+            "\n",
+            "def global_user():\n",
+            "    global load\n",
+            "    load()\n",
+            "\n",
+            "def defaults(load=load()):\n",
+            "    return load()\n",
+            "\n",
+            "class Box:\n",
+            "    save = staticmethod(save)\n",
+            "    def method(self):\n",
+            "        return save()\n",
+            "\n",
+            "def plain():\n",
+            "    load()\n",
+            "    (lambda make: make())(1)\n",
+            "    if (found := make()):\n",
+            "        found()\n",
+            "    try:\n",
+            "        pass\n",
+            "    except Exception as error:\n",
+            "        error()\n",
+            "    make()\n",
+        );
+        let facts = parsers.parse(Grammar::Python, py).unwrap();
+        let calls: Vec<(usize, &str, Option<String>)> = facts
+            .references
+            .iter()
+            .filter(|reference| reference.kind == Kind::Call)
+            .map(|reference| {
+                (
+                    reference.line,
+                    reference.name.as_str(),
+                    reference
+                        .target
+                        .map(|target| facts.definitions[target].path.clone()),
+                )
+            })
+            .collect();
+        // Parameters, loop variables, locals, `with` and `except` targets,
+        // comprehension variables, lambda parameters and walrus names are no
+        // definition's.
+        for line in [4, 6, 7, 8, 9, 16, 21, 22, 29, 38, 40, 44] {
+            assert!(
+                !calls.iter().any(|call| call.0 == line),
+                "line {line} in {calls:?}"
+            );
+        }
+        for expected in [
+            // A nested `def` binds the call, also in a function nested deeper.
+            (14, "load", Some("outer::load".to_owned())),
+            (18, "load", Some("outer::load".to_owned())),
+            (19, "make", None),
+            // `global` hands the name to the module.
+            (26, "load", None),
+            // A default runs outside the function, where `load` is the
+            // import; in the body the parameter shadows it.
+            (28, "load", None),
+            // A class body does not enclose its methods.
+            (34, "save", None),
+            (37, "load", None),
+            (45, "make", None),
+        ] {
+            assert!(calls.contains(&expected), "{expected:?} in {calls:?}");
+        }
+    }
+
+    #[test]
+    fn csharp_nested_types_are_named_through_their_enclosing_type() {
+        let mut parsers = Parsers::default();
+        let cs = concat!(
+            "namespace App.Shop\n",
+            "{\n",
+            "    public class Outer\n",
+            "    {\n",
+            "        public class Inner { public void Go() {} }\n",
+            "        public enum Mode { On }\n",
+            "        public struct Deep { public record Leaf(int X); }\n",
+            "        public void Use()\n",
+            "        {\n",
+            "            var a = new Inner();\n",
+            "            Outer.Inner b = null;\n",
+            "            Mode m = default;\n",
+            "            var l = new Deep.Leaf(1);\n",
+            "        }\n",
+            "    }\n",
+            "    public class Inner {}\n",
+            "    public class Other\n",
+            "    {\n",
+            "        public void F()\n",
+            "        {\n",
+            "            var c = new Inner();\n",
+            "            var d = new Outer.Inner();\n",
+            "            var e = new App.Shop.Outer.Inner();\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let facts = parsers.parse(Grammar::CSharp, cs).unwrap();
+        let defs: Vec<(&str, &str, &str)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.kind.as_str(), d.name.as_str(), d.path.as_str()))
+            .collect();
+        for expected in [
+            ("class", "Outer", "App.Shop::Outer"),
+            ("class", "Outer.Inner", "App.Shop::Outer::Inner"),
+            ("enum", "Outer.Mode", "App.Shop::Outer::Mode"),
+            ("struct", "Outer.Deep", "App.Shop::Outer::Deep"),
+            ("record", "Outer.Deep.Leaf", "App.Shop::Outer::Deep::Leaf"),
+            ("class", "Inner", "App.Shop::Inner"),
+            ("method", "Go", "App.Shop::Outer::Inner::Go"),
+        ] {
+            assert!(defs.contains(&expected), "{expected:?} in {defs:?}");
+        }
+        let rows = reference_rows(&facts);
+        let at = |line: usize| -> Vec<(String, Option<String>, Option<String>)> {
+            facts
+                .references
+                .iter()
+                .zip(&rows)
+                .filter(|(reference, _)| {
+                    reference.line == line && reference.kind == Kind::Reference
+                })
+                .map(|(_, row)| (row.1.clone(), row.2.clone(), row.3.clone()))
+                .collect()
+        };
+        let has = |line: usize, name: &str, qualifier: Option<&str>, target: Option<&str>| {
+            let found = at(line);
+            assert!(
+                found.iter().any(|row| row.0 == name
+                    && row.1.as_deref() == qualifier
+                    && row.2.as_deref() == target),
+                "line {line}: ({name}, {qualifier:?}, {target:?}) in {found:?}"
+            );
+        };
+        has(10, "Inner", None, Some("App.Shop::Outer::Inner"));
+        has(11, "Inner", Some("Outer"), None);
+        has(12, "Mode", None, Some("App.Shop::Outer::Mode"));
+        has(13, "Leaf", Some("Outer.Deep"), None);
+        // Outside `Outer`, a bare `Inner` is the namespace's own.
+        has(21, "Inner", None, None);
+        has(22, "Inner", Some("Outer"), None);
+        has(23, "Inner", Some("App.Shop.Outer"), None);
     }
 }

@@ -33,7 +33,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::discover::{Groups, Route, for_each_jsonl_line, ids_may_match};
+use crate::discover::{Groups, Part, Route, for_each_jsonl_line, ids_may_match};
 
 /// One shell command Codex ran.
 pub(crate) struct Shell {
@@ -92,8 +92,16 @@ pub(crate) fn scan(root: &Path, since_ms: u64, mut each: impl FnMut(Shell)) -> S
         return scan;
     };
     let mut seen = HashSet::new();
+    let mut inside = HashMap::new();
     for file in rollouts(&home, since_ms) {
-        read(&file, root, since_ms, &mut seen, &mut scan, &mut each);
+        read(
+            &file,
+            root,
+            since_ms,
+            (&mut seen, &mut inside),
+            &mut scan,
+            &mut each,
+        );
     }
     scan
 }
@@ -168,15 +176,17 @@ fn rollout_line_wanted(
             && ids_may_match(scripts.iter().map(String::as_str), scripts.len(), line))
 }
 
+/// Read one rollout into `scan`. `seen` holds the calls already read, and
+/// `inside` whether each recorded folder lies in `root`.
 fn read(
     file: &Path,
     root: &Path,
     since_ms: u64,
-    seen: &mut HashSet<String>,
+    (seen, inside): (&mut HashSet<String>, &mut HashMap<String, bool>),
     scan: &mut Scan,
     each: &mut impl FnMut(Shell),
 ) {
-    read_inner(file, root, since_ms, seen, scan, true, None, each);
+    read_inner(file, root, since_ms, (seen, inside), scan, true, None, each);
 }
 
 #[cfg(test)]
@@ -194,7 +204,7 @@ pub(crate) fn read_for_test(
         file,
         root,
         since_ms,
-        &mut seen,
+        (&mut seen, &mut HashMap::new()),
         &mut scan,
         use_prefilter,
         Some(&mut parsed),
@@ -208,13 +218,23 @@ fn read_inner(
     file: &Path,
     root: &Path,
     since_ms: u64,
-    seen: &mut HashSet<String>,
+    (seen, inside): (&mut HashSet<String>, &mut HashMap<String, bool>),
     scan: &mut Scan,
     use_prefilter: bool,
     mut parsed_lines: Option<&mut usize>,
     each: &mut impl FnMut(Shell),
 ) {
-    let within = |cwd: &str| Path::new(cwd).starts_with(root);
+    // By the folder's real path, so one reached through a symlink or `..` counts
+    // where it is.
+    let mut within = |cwd: &str| {
+        if let Some(&known) = inside.get(cwd) {
+            return known;
+        }
+        let place = crate::discover::normalized(Path::new(cwd));
+        let found = place.is_some_and(|place| place.starts_with(root));
+        inside.insert(cwd.to_owned(), found);
+        found
+    };
     let mut session: Option<String> = None;
     let mut turn = String::new();
     let mut calls: HashMap<String, Call> = HashMap::new();
@@ -485,8 +505,8 @@ fn result(text: &str) -> Option<(Option<i32>, String)> {
 pub(crate) struct Coverage {
     pub scan: Scan,
     pub groups: Groups,
-    /// Each thread's own commands.
-    pub by_session: BTreeMap<String, Groups>,
+    /// Each thread's commands by the folder each ran in.
+    pub parts: BTreeMap<Part, Groups>,
     pub nested: u64,
     pub nested_bytes: u64,
 }
@@ -530,7 +550,8 @@ fn tally(
     scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
 ) -> Coverage {
     let mut groups = Groups::new();
-    let mut by_session = BTreeMap::new();
+    let mut parts = BTreeMap::new();
+    let mut places: HashMap<String, Option<PathBuf>> = HashMap::new();
     let (mut nested, mut nested_bytes) = (0, 0);
     let scan = scan(&mut |shell: Shell| {
         // `JUSTLESS_DISABLE=1` commands are the user's choice, as for every agent.
@@ -554,13 +575,16 @@ fn tally(
             nested += 1;
             nested_bytes += shell.bytes;
         }
+        let place = (places.entry(shell.cwd))
+            .or_insert_with_key(|cwd| crate::discover::normalized(Path::new(cwd)));
         let counted = (route, label.as_str(), shell.bytes);
-        crate::discover::count(&mut groups, &mut by_session, &shell.session, counted);
+        let at = (shell.session.as_str(), place.as_deref());
+        crate::discover::count(&mut groups, &mut parts, at, counted);
     });
     Coverage {
         scan,
         groups,
-        by_session,
+        parts,
         nested,
         nested_bytes,
     }

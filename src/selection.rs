@@ -2782,7 +2782,7 @@ fn plan_runner(
     let definitions = &index.definitions;
     // Only tests the runner's plan keeps count: a test file pytest would not
     // collect satisfies nothing, so its change falls back instead.
-    let runnable = |file: &str| in_scope(runner, file) && collects(runner, file);
+    let runnable = |file: &str| in_scope(runner, file) && collects(index, runner, file);
     let user_args = cargo_user_args(&runner.base);
     // The same rules the runner's plan keeps a test by: a Cargo target the base
     // command runs (a test with no target runs with its package), a Go test,
@@ -4051,8 +4051,9 @@ fn collectable_js(file: &str) -> bool {
 
 /// Whether the runner's full suite runs tests in `file`: pytest's
 /// `python_files` and `testpaths`, Jest/Vitest/Bun/Node/Playwright/Deno test
-/// files, Dart/Flutter `test/*_test.dart` files, RSpec spec files, Go test files.
-fn collects(runner: &Runner, file: &str) -> bool {
+/// files, Dart/Flutter `test/*_test.dart` files, RSpec spec files, Go test
+/// files in packages `./...` matches.
+fn collects(index: &Index, runner: &Runner, file: &str) -> bool {
     runner.contains(file)
         && match runner.kind {
             Kind::Pytest => runner.pytest_collects(file),
@@ -4063,9 +4064,38 @@ fn collects(runner: &Runner, file: &str) -> bool {
             Kind::DenoTest => is_deno_test_file(file),
             Kind::DartTest => is_dart_test_file(&runner.root, file),
             Kind::Rspec => file.ends_with("_spec.rb"),
-            Kind::Go => file.ends_with("_test.go"),
+            Kind::Go => go_collects(index, runner, file),
             Kind::Cargo | Kind::Nextest | Kind::Command => true,
         }
+}
+
+/// Whether `go test ./...` in the runner root runs the tests in `file`. The
+/// pattern skips directories and files whose names start with `.` or `_`,
+/// `testdata` and `vendor` directories, and directories with a `go.mod` of
+/// their own, which hold another module.
+fn go_collects(index: &Index, runner: &Runner, file: &str) -> bool {
+    if !file.ends_with("_test.go") || !runner.contains(file) {
+        return false;
+    }
+    let mut parts: Vec<&str> = runner.relative(file).split('/').collect();
+    let name = parts.pop().unwrap_or_default();
+    if name.starts_with(['.', '_']) {
+        return false;
+    }
+    let mut directory = runner.root.clone();
+    for part in parts {
+        if part.starts_with(['.', '_']) || part == "testdata" || part == "vendor" {
+            return false;
+        }
+        if !directory.is_empty() {
+            directory.push('/');
+        }
+        directory.push_str(part);
+        if index.files.contains_key(&format!("{directory}/go.mod")) {
+            return false;
+        }
+    }
+    true
 }
 
 /// pytest (node IDs) and file-based runners (Jest/Vitest/Bun/Node/Playwright/Deno/Dart/RSpec):
@@ -4082,7 +4112,7 @@ fn file_plan(
     let mut plan = full_plan(runner, Vec::new());
     plan.mode = Mode::Subset;
     plan.steps.clear();
-    let collectable = |file: &str| collects(runner, file);
+    let collectable = |file: &str| collects(index, runner, file);
     let (tests, files) = gather(index, runner, analysis);
     let mut units = BTreeMap::<String, Selected>::new();
     let mut whole_files = BTreeSet::new();
@@ -4262,6 +4292,36 @@ fn file_plan(
             .collect();
         ids.dedup();
     }
+    match runner.kind {
+        // Jest and Playwright read each argument as a regular expression; a
+        // path with a syntax character other than `.` is escaped.
+        // A `.` matches itself among other characters, so only a path with
+        // another syntax character needs escaping to match itself.
+        Kind::Jest | Kind::Playwright
+            if !runner.base.iter().any(|word| word == "--runTestsByPath") =>
+        {
+            for id in &mut ids {
+                if id.contains(|c: char| "^$\\*+?()[]{}|".contains(c)) {
+                    *id = regex_escaped(id);
+                }
+            }
+        }
+        // `node --test` expands glob patterns in its arguments on Node 21+
+        // and not before, so no escaping holds.
+        Kind::NodeTest => {
+            if let Some(id) = ids.iter().find(|id| id.contains(GLOB_CHARS)) {
+                let label = runner.kind.label();
+                return full_plan(
+                    runner,
+                    vec![Reason::new(
+                        "glob-path",
+                        format!("{id} holds glob characters, which {label} would expand"),
+                    )],
+                );
+            }
+        }
+        _ => {}
+    }
     if !ids.is_empty() {
         let mut argv = runner.base.clone();
         if runner.kind == Kind::DenoTest
@@ -4281,6 +4341,22 @@ fn file_plan(
     plan.selected = count;
     plan.tests = units.into_values().collect();
     plan
+}
+
+/// Characters a glob pattern gives meaning to.
+const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}', '(', ')', '!', '\\'];
+
+/// `text` as a regular expression that matches it literally. Only syntax
+/// characters are escaped, which JavaScript accepts with or without the `u` flag.
+fn regex_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if "^$\\.*+?()[]{}|".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// What `go test` runs: tests, examples and fuzz seeds in `_test.go` files. An
@@ -4329,7 +4405,7 @@ fn go_plan(
     let mut whole = BTreeSet::<String>::new();
     let mut selected = Vec::new();
     let test_like = |definition: &Definition| {
-        go_test_like(definition) && runner.contains(&definition.location.file)
+        go_test_like(definition) && go_collects(index, runner, &definition.location.file)
     };
     // `-run` matches only top-level `func TestX(t *testing.T)`; a suite method
     // such as `func (s *CartSuite) TestCount()` runs as a subtest of another.
@@ -4369,7 +4445,7 @@ fn go_plan(
         }
     }
     for (file, hit) in &files {
-        if file.ends_with("_test.go") && runner.contains(file) {
+        if go_collects(index, runner, file) {
             for definition in definitions
                 .iter()
                 .filter(|d| &d.location.file == file && test_like(d))
@@ -5531,5 +5607,240 @@ mod tests {
                 .iter()
                 .any(|r| r.code == "test-config" && r.message.contains("test/support/helper.rb"))
         );
+    }
+
+    fn step_lines(plan: &RunnerPlan) -> Vec<String> {
+        plan.steps.iter().map(|step| step.argv.join(" ")).collect()
+    }
+
+    fn reason_lines(plan: &RunnerPlan) -> Vec<String> {
+        plan.reasons
+            .iter()
+            .map(|reason| format!("{}: {}", reason.code, reason.message))
+            .collect()
+    }
+
+    #[test]
+    fn go_subsets_skip_what_go_test_dot_dot_dot_skips() {
+        let test = |package: &str, name: &str| {
+            format!("package {package}\n\nimport \"testing\"\n\nfunc {name}(t *testing.T) {{}}\n")
+        };
+        let files: Vec<(&str, String)> = vec![
+            ("go.mod", "module example.com/demo\n\ngo 1.22\n".into()),
+            ("p1/p_test.go", test("p1", "TestP1")),
+            ("p2/p_test.go", test("p2", "TestP2")),
+            ("p2/_skip_test.go", test("p2", "TestSkip")),
+            ("p3/p_test.go", test("p3", "TestP3")),
+            ("p4/p_test.go", test("p4", "TestP4")),
+            ("p5/p_test.go", test("p5", "TestP5")),
+            ("p6/p_test.go", test("p6", "TestP6")),
+            ("p7/p_test.go", test("p7", "TestP7")),
+            ("p8/p_test.go", test("p8", "TestP8")),
+            ("p9/p_test.go", test("p9", "TestP9")),
+            ("_examples/demo/demo_test.go", test("demo", "TestDemo")),
+            ("testdata/fix/fix_test.go", test("fix", "TestFix")),
+            ("vendor/example.com/v/v_test.go", test("v", "TestVendor")),
+            (
+                "tools/go.mod",
+                "module example.com/tools\n\ngo 1.22\n".into(),
+            ),
+            ("tools/gen/gen_test.go", test("gen", "TestGen")),
+            ("tools/lint/lint_test.go", test("lint", "TestLint")),
+            ("tools/fmt/fmt_test.go", test("fmt", "TestFmt")),
+        ];
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let (dir, workspace) = git_repo(&refs);
+        for (file, _) in &files {
+            // Every test file but the untouched packages' own.
+            let untouched = (file.ends_with("/p_test.go") && *file != "p1/p_test.go")
+                || file.starts_with("tools/lint/")
+                || file.starts_with("tools/fmt/");
+            if file.ends_with("_test.go") && !untouched {
+                let path = dir.path().join(file);
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(&path, text.replace("T) {}", "T) { _ = 1 }")).unwrap();
+            }
+        }
+        // `go test ./...` from the root runs p1 only: it skips `_` and `.`
+        // names, testdata, vendor and the nested tools module.
+        let p = plan_for(&workspace, Some(&["go", "test", "./..."]), false);
+        let runner = &p.runners[0];
+        assert_eq!(runner.mode, Mode::Subset, "{:?}", reason_lines(runner));
+        assert_eq!(step_lines(runner), ["go test -v ./p1 -run ^(TestP1)$"]);
+        // Detected without a command, the nested module is its own runner.
+        let detected = plan_for(&workspace, None, false);
+        let lines: Vec<(String, Vec<String>)> = detected
+            .runners
+            .iter()
+            .map(|runner| (runner.root.clone(), step_lines(runner)))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (
+                    String::new(),
+                    vec!["go test -v ./p1 -run ^(TestP1)$".to_owned()]
+                ),
+                (
+                    "tools".to_owned(),
+                    vec!["go test -v ./gen -run ^(TestGen)$".to_owned()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn selected_paths_reach_glob_and_regex_runners_escaped() {
+        let (dir, workspace) = git_repo(&[
+            ("package.json", "{\"name\":\"pages\"}\n"),
+            (
+                "src/lib/fmt.js",
+                "export function fmt(id) { return '#' + id; }\n",
+            ),
+            (
+                "src/pages/[id]/page.js",
+                "import { fmt } from '../../lib/fmt';\nexport function page(id) { return fmt(id); }\n",
+            ),
+            (
+                "src/pages/[id]/page.test.js",
+                "import { page } from './page';\ntest('page', () => page(1));\n",
+            ),
+            (
+                "src/lib/fmt.test.js",
+                "import { fmt } from './fmt';\ntest('fmt', () => fmt(2));\n",
+            ),
+            ("src/lib/other.test.js", "test('other', () => {});\n"),
+            ("src/lib/more.test.js", "test('more', () => {});\n"),
+            ("src/lib/extra.test.js", "test('extra', () => {});\n"),
+            ("src/lib/spare.test.js", "test('spare', () => {});\n"),
+        ]);
+        fs::write(
+            dir.path().join("src/lib/fmt.js"),
+            "export function fmt(id) { return '#' + (id === 1 ? 'one' : id); }\n",
+        )
+        .unwrap();
+        // Jest and Playwright read each argument as a regular expression; a
+        // path with a syntax character other than `.` is escaped.
+        let jest = plan_for(&workspace, Some(&["jest"]), false);
+        assert_eq!(
+            jest.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&jest.runners[0])
+        );
+        assert_eq!(
+            step_lines(&jest.runners[0]),
+            [r"jest src/lib/fmt.test.js src/pages/\[id\]/page\.test\.js"]
+        );
+        let playwright = plan_for(&workspace, Some(&["playwright", "test"]), false);
+        assert_eq!(
+            step_lines(&playwright.runners[0]),
+            [r"playwright test src/lib/fmt.test.js src/pages/\[id\]/page\.test\.js"]
+        );
+        // `node --test` expands globs in its arguments (Node 21+), and older
+        // versions do not, so no escaping works for every version: the
+        // command runs as given.
+        let node = plan_for(&workspace, Some(&["node", "--test"]), false);
+        let runner = &node.runners[0];
+        assert_ne!(runner.mode, Mode::Subset, "{:?}", step_lines(runner));
+        assert_eq!(step_lines(runner), ["node --test"]);
+        assert!(
+            runner
+                .reasons
+                .iter()
+                .any(|reason| reason.code == "glob-path"
+                    && reason.message.contains("src/pages/[id]/page.test.js")),
+            "{:?}",
+            reason_lines(runner)
+        );
+        // Vitest and Bun match plain substrings, so paths pass as they are.
+        let vitest = plan_for(&workspace, Some(&["vitest", "run"]), false);
+        assert_eq!(
+            step_lines(&vitest.runners[0]),
+            ["vitest run src/lib/fmt.test.js src/pages/[id]/page.test.js"]
+        );
+    }
+
+    #[test]
+    fn pytest_addopts_that_narrow_the_suite_keep_the_command_as_given() {
+        let sources = [
+            ("app/__init__.py", ""),
+            ("app/api.py", "def call():\n    return 1\n"),
+            (
+                "tests/integration/test_api.py",
+                "from app.api import call\n\n\ndef test_call():\n    assert call() == 1\n",
+            ),
+            (
+                "tests/unit/test_other.py",
+                "def test_one():\n    assert 1\n\n\ndef test_two():\n    assert 2\n\n\ndef test_three():\n    assert 3\n",
+            ),
+        ];
+        let cases = [
+            (
+                "pytest.ini",
+                "[pytest]\naddopts = -q -p no:cacheprovider\n",
+                None,
+            ),
+            (
+                "pytest.ini",
+                "[pytest]\naddopts = -q --ignore=tests/integration\n",
+                Some("--ignore=tests/integration in pytest.ini addopts"),
+            ),
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\naddopts = \"--ignore-glob=tests/integration/*\"\n",
+                Some("--ignore-glob=tests/integration/* in pyproject.toml addopts"),
+            ),
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\naddopts = [\"--deselect\", \"tests/integration/test_api.py::test_call\"]\n",
+                Some("--deselect in pyproject.toml addopts"),
+            ),
+            (
+                "setup.cfg",
+                "[tool:pytest]\naddopts =\n    -q\n    --ignore tests/integration\n",
+                Some("--ignore in setup.cfg addopts"),
+            ),
+            (
+                "tox.ini",
+                "[pytest]\naddopts = -k 'not slow'\n",
+                Some("-k in tox.ini addopts"),
+            ),
+            (
+                "pytest.ini",
+                "[pytest]\naddopts = tests/unit\n",
+                Some("tests/unit in pytest.ini addopts"),
+            ),
+        ];
+        for (config, text, selects) in cases {
+            let mut files = sources.to_vec();
+            files.push((config, text));
+            let (dir, workspace) = git_repo(&files);
+            fs::write(dir.path().join("app/api.py"), "def call():\n    return 2\n").unwrap();
+            let p = plan_for(&workspace, Some(&["pytest"]), false);
+            let runner = &p.runners[0];
+            match selects {
+                None => assert_eq!(
+                    runner.mode,
+                    Mode::Subset,
+                    "{config}: {:?}",
+                    reason_lines(runner)
+                ),
+                Some(selects) => {
+                    assert_eq!(
+                        runner.mode,
+                        Mode::Command,
+                        "{config} {text:?} ran {:?}",
+                        step_lines(runner)
+                    );
+                    assert_eq!(step_lines(runner), ["pytest"]);
+                    assert_eq!(runner.reasons[0].code, "command-selects");
+                    assert_eq!(
+                        runner.reasons[0].message,
+                        format!("the command already selects tests ({selects})")
+                    );
+                }
+            }
+        }
     }
 }

@@ -186,7 +186,7 @@ impl Scope {
 /// Whether `test` holds for the match of `file` or of any directory above it,
 /// the way a directory walk meets them: an excluded directory takes its files
 /// with it.
-fn touches(
+pub(crate) fn touches(
     matcher: &Override,
     file: &str,
     test: impl Fn(&ignore::Match<ignore::overrides::Glob<'_>>) -> bool,
@@ -847,7 +847,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
     let scope_line = scope
         .narrowed()
         .then(|| scope.line(in_scope.len(), index.files.len()));
-    let output = if request.json {
+    let (output, shown) = if request.json {
         let scope_value = scope.narrowed().then(|| {
             json!({
                 "paths": scope.targets.iter().map(Target::label).collect::<Vec<_>>(),
@@ -866,6 +866,12 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
         page.text(header)
     };
     io::stdout().lock().write_all(output.as_bytes())?;
+    crate::history::record_graph_files(
+        workspace,
+        "find",
+        output.len() as u64,
+        found.page[..shown].iter().map(|hit| hit.file.as_str()),
+    );
     Ok(())
 }
 
@@ -1088,15 +1094,16 @@ impl Page<'_> {
     /// identical lines within a file while keeping `Cursor` anchored to the
     /// exact last represented `Hit` in `found.page`. The first match is always
     /// shown, centered around the matched term when it would not fit.
-    fn text(&self, header: String) -> String {
+    /// The text page, and how many of the page's matches it shows.
+    fn text(&self, header: String) -> (String, usize) {
         let total = self.found.page.len();
         if total == 0 {
-            return format!("{header}{}", self.footer(0));
+            return (format!("{header}{}", self.footer(0)), 0);
         }
         let budget = self.request.budget;
         let full = self.render_prefix(&header, total);
         if full.len() <= budget {
-            return full;
+            return (full, total);
         }
         let mut lo = 1usize;
         let mut hi = total - 1;
@@ -1125,7 +1132,7 @@ impl Page<'_> {
                 }
                 probe += 1;
             }
-            return output;
+            return (output, shown);
         }
         // Even the first hit alone exceeds budget: window it around the match
         // so the search term remains visible within the remaining room.
@@ -1135,7 +1142,7 @@ impl Page<'_> {
         let room = budget.saturating_sub(header.len() + footer.len());
         let keep = room.saturating_sub(prefix.len() + 1);
         let snippet = hit.window_to(keep);
-        format!("{header}{prefix}{snippet}\n{footer}")
+        (format!("{header}{prefix}{snippet}\n{footer}"), 1)
     }
 
     fn render_prefix(&self, header: &str, shown: usize) -> String {
@@ -1148,7 +1155,8 @@ impl Page<'_> {
         out
     }
 
-    fn json(&self, scope: Option<Value>, notes: &[String]) -> Result<String> {
+    /// The JSON page, and how many of the page's matches it shows.
+    fn json(&self, scope: Option<Value>, notes: &[String]) -> Result<(String, usize)> {
         // One byte stays free for the closing newline.
         let budget = self.request.budget.saturating_sub(1);
         let base = |shown: usize| {
@@ -1205,9 +1213,10 @@ impl Page<'_> {
             }
             break;
         }
-        let mut value = base(kept.len());
+        let shown = kept.len();
+        let mut value = base(shown);
         value.insert("matches".into(), Value::Array(kept));
-        Ok(serde_json::to_string(&Value::Object(value))? + "\n")
+        Ok((serde_json::to_string(&Value::Object(value))? + "\n", shown))
     }
 }
 
@@ -1768,7 +1777,7 @@ mod tests {
             search: "0123abcd",
             index: &index,
         };
-        let compact = page.text(String::new());
+        let compact = page.text(String::new()).0;
         let flat = baseline_flat(&found.page);
 
         assert!(
@@ -1834,7 +1843,7 @@ fn process(mode: u8) -> Result<(), Error> {
             search: "0123abcd",
             index: &index,
         };
-        let compact = page.text(String::new());
+        let compact = page.text(String::new()).0;
         let flat = baseline_flat(&found.page);
 
         assert!(
@@ -1887,7 +1896,7 @@ fn process(mode: u8) -> Result<(), Error> {
             search: "0123abcd",
             index: &index2,
         };
-        let first = tight_page.text(String::new());
+        let first = tight_page.text(String::new()).0;
         assert!(first.len() <= 420, "len={}\n{first}", first.len());
         let cursor_str = first
             .split_whitespace()
@@ -2033,7 +2042,7 @@ fn process(mode: u8) -> Result<(), Error> {
             search: "0123abcd",
             index: &index,
         };
-        let rendered = page.text(String::new());
+        let rendered = page.text(String::new()).0;
         assert!(rendered.len() <= 72, "len={}: {rendered}", rendered.len());
         assert!(rendered.starts_with("dist/bundle.min.js:1: "), "{rendered}");
         assert!(
@@ -2050,7 +2059,7 @@ fn process(mode: u8) -> Result<(), Error> {
             search: "0123abcd",
             index: &index,
         };
-        let raw_json = json_page.json(None, &[]).unwrap();
+        let raw_json = json_page.json(None, &[]).unwrap().0;
         assert!(raw_json.len() <= 140, "len={}: {raw_json}", raw_json.len());
         let parsed: Value = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(parsed["total"], 1);
@@ -2143,7 +2152,7 @@ fn a() {
                     search: "0123abcd",
                     index: &index,
                 };
-                let text = page.text(String::new());
+                let text = page.text(String::new()).0;
                 assert!(
                     text.len() <= budget,
                     "budget={budget}, len={}\n{text}",
@@ -2225,7 +2234,7 @@ fn a() {
             search: "0123abcd",
             index: &index,
         };
-        let compact = page.text(String::new());
+        let compact = page.text(String::new()).0;
         let flat = baseline_flat(&found.page);
         assert!(
             compact.starts_with(&format!("base: … = {deep}/\n")),
@@ -2274,7 +2283,7 @@ fn a() {
                 search: "0123abcd",
                 index: &index,
             };
-            let text = p.text(String::new());
+            let text = p.text(String::new()).0;
             assert!(text.len() <= 320, "len={}\n{text}", text.len());
             if let Some(c_str) = text
                 .split_whitespace()

@@ -1,0 +1,4942 @@
+//! `justless move OLD NEW`: moves one file inside the workspace and rewrites the
+//! imports that name it, as one change that lands whole or not at all.
+//!
+//! Planning only reads. It resolves both paths strictly inside the workspace,
+//! snapshots a digest of the moved file and of every file it will edit, and
+//! finds each import with the language's parser: Tree-sitter for JavaScript,
+//! TypeScript, Python and Go, and syn for Rust. An edit replaces only the bytes
+//! of one specifier or one path segment, never text in comments or strings. A
+//! specifier is rewritten only when its new spelling resolves, after the move,
+//! to the file it named before; anything else is listed for manual review.
+//!
+//! Applying takes the edit lock, checks every digest again, refuses an edit that
+//! leaves a file unparseable, moves the file without replacing anything at the
+//! destination and writes each edited file through a temporary file. A failure
+//! at any step restores every written file, moves the file back and removes the
+//! directories the move created.
+//!
+//! Rust modules are renamed only within their directory: `mod old;`, the paths
+//! that name the module and the `use` items that import it are rewritten. A move
+//! to another directory would change the module tree, so it is refused, unless
+//! every declaration names the file with `#[path = "…"]`, whose literal is then
+//! rewritten. Go imports name package directories: a move within a directory
+//! changes no import, and a move of a package's only file to a new directory
+//! rewrites the import paths. Other languages are moved without edits.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Arg, ArgMatches, Command};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::polyglot::Grammar;
+use crate::syntax_check::{self, Change, Verdict};
+use crate::workspace::{Workspace, lock_state};
+
+pub fn command() -> Command<'static> {
+    Command::new("move")
+        .about("Move a file inside the workspace and rewrite the imports that name it")
+        .arg(
+            Arg::new("old")
+                .required(true)
+                .value_name("OLD")
+                .help("The file to move"),
+        )
+        .arg(
+            Arg::new("new")
+                .required(true)
+                .value_name("NEW")
+                .help("Where to move it; must not exist"),
+        )
+        .arg(
+            Arg::new("dry-run")
+                .long("dry-run")
+                .help("Preview the move and every import rewrite without changing any file"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .help("Print a machine-readable JSON plan or report"),
+        )
+}
+
+pub fn run(workspace: &Workspace, sub: &ArgMatches, root_given: bool) -> Result<()> {
+    let plan = plan_move(
+        workspace,
+        sub.value_of("old").unwrap_or_default(),
+        sub.value_of("new").unwrap_or_default(),
+        root_given,
+    )?;
+    let revisions = if sub.is_present("dry-run") {
+        None
+    } else {
+        let revisions = apply_move(workspace, &plan)?;
+        // Refresh the index so `query` finds the moved file's symbols at NEW.
+        let _ = crate::index::Index::open(workspace);
+        Some(revisions)
+    };
+    if sub.is_present("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan_json(&plan, revisions.as_ref()))?
+        );
+    } else {
+        print!("{}", render(&plan, revisions.as_ref()));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------------
+
+/// One replacement in one file: the bytes of an import specifier, a module name
+/// or a path segment, and the text that replaces them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub bytes: Range<usize>,
+    pub line: usize,
+    pub old: String,
+    pub new: String,
+}
+
+/// Every edit planned for one file, bound to the digest of the bytes it was
+/// planned from.
+#[derive(Clone, Debug)]
+pub struct FileEdits {
+    /// The file's path before the move. The moved file's is OLD.
+    pub path: String,
+    pub moved: bool,
+    /// The text the edits were planned on, and its digest.
+    original: String,
+    digest: String,
+    pub edits: Vec<Edit>,
+}
+
+/// An import or mention the move does not rewrite, for a person to check.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Review {
+    pub file: String,
+    pub line: usize,
+    pub specifier: String,
+    pub reason: String,
+}
+
+/// A read-only plan: the two paths, the edits and what needs manual review.
+#[derive(Clone, Debug)]
+pub struct MovePlan {
+    pub old: String,
+    pub new: String,
+    /// The moved file's language, as reports name it.
+    pub language: String,
+    /// Whether imports of this language are rewritten at all.
+    pub rewriting: bool,
+    /// The moved file's bytes when planned, and their digest.
+    old_bytes: Vec<u8>,
+    old_digest: String,
+    pub files: Vec<FileEdits>,
+    pub review: Vec<Review>,
+    pub notes: Vec<String>,
+    /// Parent directories of NEW that do not exist yet, outermost first.
+    pub created_dirs: Vec<String>,
+}
+
+impl MovePlan {
+    pub fn total_edits(&self) -> usize {
+        self.files.iter().map(|file| file.edits.len()).sum()
+    }
+
+    /// Where a planned file lives once the move is done.
+    fn final_path<'a>(&'a self, file: &'a FileEdits) -> &'a str {
+        if file.moved { &self.new } else { &file.path }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Script,
+    Python,
+    Rust,
+    Go,
+    Other,
+}
+
+fn family(file: &str, text: Option<&str>) -> (Family, Option<Grammar>) {
+    if Path::new(file).extension().is_some_and(|ext| ext == "rs") {
+        return (Family::Rust, None);
+    }
+    let grammar = text
+        .and_then(|text| Grammar::detect(file, text))
+        .or_else(|| Grammar::for_file(file));
+    let family = match grammar.map(Grammar::family) {
+        Some(Grammar::JavaScript) => Family::Script,
+        Some(Grammar::Python) => Family::Python,
+        Some(Grammar::Go) => Family::Go,
+        _ => Family::Other,
+    };
+    (family, grammar)
+}
+
+fn language_label(family: Family, grammar: Option<Grammar>) -> String {
+    match (family, grammar) {
+        (Family::Rust, _) => "Rust".into(),
+        (_, Some(grammar)) => grammar.name().into(),
+        (_, None) => "file".into(),
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count()
+        + 1
+}
+
+fn parent_dir(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn file_name(file: &str) -> &str {
+    file.rsplit_once('/').map_or(file, |(_, name)| name)
+}
+
+fn segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+/// Plans moving `old_raw` to `new_raw`, reading files but writing none.
+pub fn plan_move(
+    workspace: &Workspace,
+    old_raw: &str,
+    new_raw: &str,
+    root_given: bool,
+) -> Result<MovePlan> {
+    let (old, old_from_root) = resolve_old(workspace, old_raw, root_given)?;
+    let new = resolve_new(workspace, new_raw, old_from_root)?;
+    ensure!(
+        old != new,
+        "{old_raw} and {new_raw} name the same file ({old})"
+    );
+    let created_dirs = check_new(workspace, &new, new_raw)?;
+    let old_bytes = fs::read(workspace.root.join(&old)).with_context(|| format!("read {old}"))?;
+    let max_bytes = workspace.settings()?.max_file_bytes;
+    let old_text = text_of(&old_bytes, max_bytes);
+    let (old_family, old_grammar) = family(&old, old_text);
+    let (new_family, new_grammar) = family(&new, old_text);
+    ensure!(
+        old_family == new_family,
+        "{old} is a {} file and {new} would be read as {}; justless move keeps a file's language",
+        language_label(old_family, old_grammar),
+        language_label(new_family, new_grammar)
+    );
+
+    let mut skipped = BTreeMap::new();
+    let listed = crate::index::inputs(workspace, &mut skipped)?;
+    let mut present = BTreeSet::new();
+    let mut editable = BTreeSet::new();
+    for file in listed {
+        let Ok(meta) = fs::symlink_metadata(workspace.root.join(&file)) else {
+            continue;
+        };
+        if meta.is_file() {
+            editable.insert(file.clone());
+        }
+        if meta.is_file() || meta.file_type().is_symlink() {
+            present.insert(file);
+        }
+    }
+    present.insert(old.clone());
+    editable.insert(old.clone());
+    let mut after = present.clone();
+    after.remove(&old);
+    after.insert(new.clone());
+
+    let mut planner = Planner {
+        ws: workspace,
+        old: old.clone(),
+        new: new.clone(),
+        max_bytes,
+        before: present,
+        after,
+        editable,
+        old_source: old_text.map(|text| Source {
+            path: old.clone(),
+            text: text.to_owned(),
+            digest: digest(&old_bytes),
+        }),
+        files: BTreeMap::new(),
+        review: Vec::new(),
+        notes: Vec::new(),
+        unread: RefCell::default(),
+    };
+    let label = language_label(old_family, old_grammar);
+    let rewriting = match old_family {
+        Family::Script => {
+            planner.plan_scripts(true, &label);
+            true
+        }
+        Family::Python => planner.plan_python(),
+        Family::Rust => {
+            planner.plan_rust()?;
+            true
+        }
+        Family::Go => {
+            planner.plan_go();
+            true
+        }
+        Family::Other => {
+            planner.notes.push(format!(
+                "no import rewriting was attempted for {} files; the file is moved as is",
+                if old_grammar.is_some() {
+                    label.as_str()
+                } else {
+                    "these"
+                }
+            ));
+            planner.plan_scripts(false, &label);
+            false
+        }
+    };
+    planner.plan_literal_paths();
+    if old_text.is_none() && old_family != Family::Other {
+        planner.notes.push(format!(
+            "{old} is not UTF-8 text within max_file_bytes, so its own imports were not read"
+        ));
+    }
+    let Planner {
+        files,
+        mut review,
+        mut notes,
+        unread,
+        ..
+    } = planner;
+    let unread = unread.into_inner();
+    if !unread.is_empty() {
+        let shown: Vec<&str> = unread.iter().take(5).map(String::as_str).collect();
+        let more = unread.len().saturating_sub(shown.len());
+        notes.push(format!(
+            "not checked, as larger than max_file_bytes or not UTF-8 text: {}{}",
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    let mut files: Vec<FileEdits> = files
+        .into_values()
+        .filter(|file| !file.edits.is_empty())
+        .map(|mut file| {
+            file.edits
+                .sort_by_key(|edit| (edit.bytes.start, edit.bytes.end));
+            file
+        })
+        .collect();
+    // Listed, and written, in the order of their paths after the move.
+    files.sort_by(|a, b| {
+        let at = |file: &FileEdits| {
+            if file.moved {
+                new.clone()
+            } else {
+                file.path.clone()
+            }
+        };
+        at(a).cmp(&at(b))
+    });
+    for file in &files {
+        for pair in file.edits.windows(2) {
+            ensure!(
+                pair[0].bytes.end <= pair[1].bytes.start,
+                "overlapping edits planned in {}; move refused",
+                file.path
+            );
+        }
+    }
+    review.sort();
+    review.dedup();
+    Ok(MovePlan {
+        old,
+        new,
+        language: label,
+        rewriting,
+        old_digest: digest(&old_bytes),
+        old_bytes,
+        files,
+        review,
+        notes,
+        created_dirs,
+    })
+}
+
+fn text_of(bytes: &[u8], max_bytes: u64) -> Option<&str> {
+    if bytes.len() as u64 > max_bytes || bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// `raw` as a workspace-relative path of normal components joined with `/`.
+fn clean_relative(raw: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in Path::new(raw).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn is_bare(raw: &str) -> bool {
+    !raw.is_empty()
+        && Path::new(raw)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Refuses a path with a `.git` or `.justless` component at any depth.
+fn reject_reserved(relative: &str, raw: &str) -> Result<()> {
+    if let Some(part) = relative
+        .split('/')
+        .find(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".justless"))
+    {
+        bail!("{raw} is inside {part}/, which justless move never changes");
+    }
+    Ok(())
+}
+
+/// OLD as a workspace-relative path, and whether a bare OLD was found from the
+/// workspace root rather than from the current directory.
+fn resolve_old(ws: &Workspace, raw: &str, root_given: bool) -> Result<(String, bool)> {
+    ensure!(!raw.trim().is_empty(), "expected the file to move");
+    let resolved = crate::source::workspace_file(ws, raw, root_given)
+        .with_context(|| format!("{raw} must be a workspace file reached without symlinks"))?;
+    let relative =
+        clean_relative(&resolved).with_context(|| format!("{raw} is outside the workspace"))?;
+    reject_reserved(&relative, raw)?;
+    let path = ws.root.join(&relative);
+    // Walk every component so a symlinked parent or file is named as such.
+    let mut current = ws.root.clone();
+    for part in relative.split('/') {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "{raw}: {} is a symlink; justless move only moves real files through real directories",
+                    current.strip_prefix(&ws.root).unwrap_or(&current).display()
+                )
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                bail!("{raw} does not exist")
+            }
+            Err(error) => return Err(error).with_context(|| format!("inspect {raw}")),
+        }
+    }
+    let meta = fs::symlink_metadata(&path).with_context(|| format!("inspect {raw}"))?;
+    ensure!(
+        !meta.is_dir(),
+        "{raw} is a directory; justless move moves one file"
+    );
+    ensure!(meta.is_file(), "{raw} is not a regular file");
+    ws.source_path(&relative)?;
+    let from_root =
+        is_bare(raw) && ws.cwd != ws.root && clean_relative(raw) == Some(relative.clone());
+    Ok((relative, from_root))
+}
+
+/// NEW as a workspace-relative path. A bare NEW is read from where OLD was
+/// found: the workspace root when a bare OLD resolved there, and otherwise the
+/// current directory, like a shell path.
+fn resolve_new(ws: &Workspace, raw: &str, old_from_root: bool) -> Result<String> {
+    ensure!(!raw.trim().is_empty(), "expected the destination path");
+    let relative = if is_bare(raw) {
+        if old_from_root || ws.cwd == ws.root {
+            raw.to_owned()
+        } else {
+            let here = ws
+                .cwd
+                .strip_prefix(&ws.root)
+                .ok()
+                .and_then(Path::to_str)
+                .unwrap_or_default();
+            format!("{here}/{raw}")
+        }
+    } else {
+        let joined = ws.cwd.join(raw);
+        let lexical = crate::source::lexical_path(&joined);
+        crate::source::reject_workspace_symlinks(&ws.root, &joined, &lexical, raw)
+            .with_context(|| format!("{raw} must be a workspace path reached without symlinks"))?;
+        // Resolve the deepest existing directory, such as macOS's /tmp, and
+        // keep the rest, which the move creates.
+        let mut existing = lexical.as_path();
+        let mut rest = Vec::new();
+        while fs::symlink_metadata(existing).is_err() {
+            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                break;
+            };
+            rest.push(name.to_owned());
+            existing = parent;
+        }
+        let mut resolved = existing
+            .canonicalize()
+            .unwrap_or_else(|_| existing.to_path_buf());
+        // An existing NEW stays as written, so the existence check names it.
+        if rest.is_empty() {
+            resolved = lexical.clone();
+            if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
+                && let Ok(parent) = parent.canonicalize()
+            {
+                resolved = parent.join(name);
+            }
+        }
+        for name in rest.iter().rev() {
+            resolved.push(name);
+        }
+        resolved
+            .strip_prefix(&ws.root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .with_context(|| format!("{raw} is outside the workspace"))?
+    };
+    let relative =
+        clean_relative(&relative).with_context(|| format!("{raw} is outside the workspace"))?;
+    reject_reserved(&relative, raw)?;
+    Ok(relative)
+}
+
+/// Checks that NEW is free and that every existing parent is a real directory,
+/// and returns the parents the move must create, outermost first.
+fn check_new(ws: &Workspace, new: &str, raw: &str) -> Result<Vec<String>> {
+    let parts = segments(new);
+    let mut current = ws.root.clone();
+    let mut missing = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        current.push(part);
+        let last = at + 1 == parts.len();
+        let shown = parts[..=at].join("/");
+        if !missing.is_empty() {
+            if !last {
+                missing.push(shown);
+            }
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if last => {
+                if meta.is_dir() {
+                    bail!("{raw} is an existing directory; give the full destination file path");
+                }
+                bail!("{raw} already exists; justless move never replaces a file");
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "{raw}: {shown} is a symlink; justless move only moves files through real directories"
+                )
+            }
+            Ok(meta) if !meta.is_dir() => bail!("{raw}: {shown} is not a directory"),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !last {
+                    missing.push(shown);
+                }
+            }
+            Err(error) => return Err(error).with_context(|| format!("inspect {shown}")),
+        }
+    }
+    Ok(missing)
+}
+
+/// Rechecks OLD, as `resolve_old` did, before the move is applied.
+fn check_old(ws: &Workspace, old: &str) -> Result<()> {
+    let mut current = ws.root.clone();
+    for part in segments(old) {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).with_context(|| {
+            format!("{old} no longer exists; move aborted with 0 files changed")
+        })?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "{old} now goes through a symlink; move aborted with 0 files changed"
+        );
+    }
+    ensure!(
+        fs::symlink_metadata(&current).is_ok_and(|meta| meta.is_file()),
+        "{old} is no longer a regular file; move aborted with 0 files changed"
+    );
+    Ok(())
+}
+
+/// The relative path from directory `from` to `to`, with `/` separators: `.`
+/// for the same directory and a `./` or `../` prefix otherwise.
+fn relative_spec(from: &str, to: &str) -> String {
+    let from = segments(from);
+    let to = segments(to);
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let ups = from.len() - common;
+    let rest = to[common..].join("/");
+    match (ups, rest.is_empty()) {
+        (0, true) => ".".into(),
+        (0, false) => format!("./{rest}"),
+        (_, true) => vec![".."; ups].join("/"),
+        (_, false) => format!("{}{rest}", "../".repeat(ups)),
+    }
+}
+
+/// `spec`, relative to directory `dir`, as a workspace-relative path, or `None`
+/// when it climbs out of the workspace.
+fn join_relative(dir: &str, spec: &str) -> Option<String> {
+    let mut parts: Vec<&str> = segments(dir);
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+// ---------------------------------------------------------------------------
+// Planning state
+// ---------------------------------------------------------------------------
+
+/// A file's text and the digest of its bytes when it was read.
+struct Source {
+    path: String,
+    text: String,
+    digest: String,
+}
+
+struct Planner<'a> {
+    ws: &'a Workspace,
+    old: String,
+    new: String,
+    max_bytes: u64,
+    /// Files that exist before the move, and after it.
+    before: BTreeSet<String>,
+    after: BTreeSet<String>,
+    /// Regular files the move may edit.
+    editable: BTreeSet<String>,
+    old_source: Option<Source>,
+    files: BTreeMap<String, FileEdits>,
+    review: Vec<Review>,
+    notes: Vec<String>,
+    /// Files the planner wanted to read but could not: too large or not text.
+    unread: RefCell<BTreeSet<String>>,
+}
+
+impl Planner<'_> {
+    /// A file's text: a regular UTF-8 file within `max_file_bytes`.
+    fn read(&self, file: &str) -> Option<Source> {
+        let source = self.read_text(file);
+        if source.is_none() && file != self.old {
+            self.unread.borrow_mut().insert(file.to_owned());
+        }
+        source
+    }
+
+    fn read_text(&self, file: &str) -> Option<Source> {
+        if file == self.old {
+            return self.old_source.as_ref().map(|source| Source {
+                path: source.path.clone(),
+                text: source.text.clone(),
+                digest: source.digest.clone(),
+            });
+        }
+        let path = self.ws.root.join(file);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > self.max_bytes {
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        let text = text_of(&bytes, self.max_bytes)?.to_owned();
+        Some(Source {
+            path: file.to_owned(),
+            digest: digest(&bytes),
+            text,
+        })
+    }
+
+    /// Where `file` lives after the move.
+    fn located<'b>(&'b self, file: &'b str) -> &'b str {
+        if file == self.old { &self.new } else { file }
+    }
+
+    /// The display name of `file` in edits and reviews: where it lives after the move.
+    fn shown(&self, file: &str) -> String {
+        self.located(file).to_owned()
+    }
+
+    fn edit(&mut self, source: &Source, bytes: Range<usize>, new: impl Into<String>) {
+        let new = new.into();
+        let old = source.text[bytes.clone()].to_owned();
+        if old == new {
+            return;
+        }
+        let moved = source.path == self.old;
+        let entry = self
+            .files
+            .entry(source.path.clone())
+            .or_insert_with(|| FileEdits {
+                path: source.path.clone(),
+                moved,
+                original: source.text.clone(),
+                digest: source.digest.clone(),
+                edits: Vec::new(),
+            });
+        if entry.edits.iter().any(|edit| edit.bytes == bytes) {
+            return;
+        }
+        entry.edits.push(Edit {
+            line: line_of(&source.text, bytes.start),
+            bytes,
+            old,
+            new,
+        });
+    }
+
+    fn flag(&mut self, file: &str, line: usize, specifier: &str, reason: impl Into<String>) {
+        self.review.push(Review {
+            file: self.shown(file),
+            line,
+            specifier: specifier.to_owned(),
+            reason: reason.into(),
+        });
+    }
+
+    fn files_of(&self, wanted: Family) -> Vec<String> {
+        self.editable
+            .iter()
+            .filter(|file| {
+                if *file == &self.old {
+                    let text = self.old_source.as_ref().map(|source| source.text.as_str());
+                    family(file, text).0 == wanted
+                } else {
+                    family(file, None).0 == wanted
+                }
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript and TypeScript
+// ---------------------------------------------------------------------------
+
+/// Extensions tried, in order, after an extensionless specifier and after
+/// `index` in a directory.
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "ts", "tsx", "d.ts", "js", "jsx", "mts", "cts", "mjs", "cjs", "json",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptStyle {
+    /// `./old.ts` names the file with its own extension.
+    Exact,
+    /// `./old` leaves the extension out.
+    Extensionless,
+    /// `./old.js` names `old.ts`, as TypeScript's ES module output does.
+    Substituted,
+    /// `./dir` names `dir/index.ts`.
+    Directory,
+}
+
+/// A file's script extension, such as `ts` or `d.ts`, and the path before it.
+fn script_extension(path: &str) -> Option<(&str, &str)> {
+    let name = file_name(path);
+    for compound in ["d.ts", "d.mts", "d.cts"] {
+        if let Some(stem) = name.strip_suffix(compound)
+            && let Some(stem) = stem.strip_suffix('.')
+            && !stem.is_empty()
+        {
+            return Some((&path[..path.len() - compound.len() - 1], compound));
+        }
+    }
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()).then(|| (&path[..path.len() - ext.len() - 1], ext))
+}
+
+/// The file a relative specifier names from directory `dir`, as Node and
+/// TypeScript look it up, and how the specifier spells it.
+fn resolve_script(
+    files: &BTreeSet<String>,
+    dir: &str,
+    spec: &str,
+) -> Option<(String, ScriptStyle)> {
+    let directory_only = spec.len() > 1 && spec.ends_with('/');
+    let joined = join_relative(dir, spec)?;
+    if !directory_only && !joined.is_empty() {
+        if files.contains(&joined) {
+            return Some((joined, ScriptStyle::Exact));
+        }
+        for ext in SCRIPT_EXTENSIONS {
+            let candidate = format!("{joined}.{ext}");
+            if files.contains(&candidate) {
+                return Some((candidate, ScriptStyle::Extensionless));
+            }
+        }
+        if let Some((stem, ext)) = script_extension(&joined) {
+            let substitutes: &[&str] = match ext {
+                "js" => &["ts", "tsx", "d.ts"],
+                "jsx" => &["tsx"],
+                "mjs" => &["mts", "d.mts"],
+                "cjs" => &["cts", "d.cts"],
+                _ => &[],
+            };
+            for substitute in substitutes {
+                let candidate = format!("{stem}.{substitute}");
+                if files.contains(&candidate) {
+                    return Some((candidate, ScriptStyle::Substituted));
+                }
+            }
+        }
+    }
+    let prefix = if joined.is_empty() {
+        String::new()
+    } else {
+        format!("{joined}/")
+    };
+    SCRIPT_EXTENSIONS.iter().find_map(|ext| {
+        let candidate = format!("{prefix}index.{ext}");
+        files
+            .contains(&candidate)
+            .then_some((candidate, ScriptStyle::Directory))
+    })
+}
+
+/// A specifier from directory `dir` for `target`, spelled in `style` like
+/// `original`.
+fn script_specifier(dir: &str, target: &str, style: ScriptStyle, original: &str) -> String {
+    let extensionless = |target: &str| match script_extension(target) {
+        Some((stem, _)) => relative_spec(dir, stem),
+        None => relative_spec(dir, target),
+    };
+    match style {
+        ScriptStyle::Exact => relative_spec(dir, target),
+        ScriptStyle::Extensionless => extensionless(target),
+        ScriptStyle::Substituted => {
+            let written = script_extension(original).map_or("js", |(_, ext)| ext);
+            match script_extension(target) {
+                Some((stem, ext)) => {
+                    let ext = match ext {
+                        "ts" | "d.ts" => "js",
+                        "tsx" if written == "jsx" => "jsx",
+                        "tsx" => "js",
+                        "mts" | "d.mts" => "mjs",
+                        "cts" | "d.cts" => "cjs",
+                        other => other,
+                    };
+                    relative_spec(dir, &format!("{stem}.{ext}"))
+                }
+                None => relative_spec(dir, target),
+            }
+        }
+        ScriptStyle::Directory => {
+            let index =
+                script_extension(file_name(target)).is_some_and(|(stem, _)| stem == "index");
+            if index {
+                let spec = relative_spec(dir, parent_dir(target));
+                if original.len() > 1 && original.ends_with('/') {
+                    format!("{spec}/")
+                } else {
+                    spec
+                }
+            } else {
+                extensionless(target)
+            }
+        }
+    }
+}
+
+fn is_relative_spec(spec: &str) -> bool {
+    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+}
+
+/// One static module specifier: the bytes between its quotes and their text.
+struct ScriptSpec {
+    content: Range<usize>,
+    value: String,
+    escaped: bool,
+    /// An `import`, `export … from`, `require()` or `import()`, rather than a
+    /// string passed to a call such as `jest.mock()` or `require.resolve()`.
+    load: bool,
+}
+
+/// Methods whose first argument names a module the way an import does, such
+/// as `jest.mock()`, `vi.importActual()` and `require.resolve()`.
+const SCRIPT_MENTIONS: &[&str] = &[
+    "mock",
+    "doMock",
+    "unmock",
+    "dontMock",
+    "setMock",
+    "requireActual",
+    "requireMock",
+    "importActual",
+    "importMock",
+    "resolve",
+];
+
+fn parse_tree(grammar: Grammar, text: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&grammar.language()).ok()?;
+    parser.parse(text, None)
+}
+
+/// Visits every node of `tree` in document order; `visit` returns whether to
+/// go on into the node's children.
+fn walk_tree<'t>(
+    tree: &'t tree_sitter::Tree,
+    mut visit: impl FnMut(tree_sitter::Node<'t>) -> bool,
+) {
+    let mut cursor = tree.walk();
+    loop {
+        if visit(cursor.node()) && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+fn node_text<'a>(node: tree_sitter::Node<'_>, text: &'a str) -> &'a str {
+    text.get(node.byte_range()).unwrap_or_default()
+}
+
+/// The specifier in a `string` or substitution-free `template_string` node.
+fn string_spec(node: tree_sitter::Node<'_>, text: &str) -> Option<ScriptSpec> {
+    if !matches!(node.kind(), "string" | "template_string") {
+        return None;
+    }
+    let range = node.byte_range();
+    if range.len() < 2 {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let mut escaped = false;
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "template_substitution" => return None,
+            "escape_sequence" => escaped = true,
+            _ => {}
+        }
+    }
+    let content = range.start + 1..range.end - 1;
+    Some(ScriptSpec {
+        value: text.get(content.clone())?.to_owned(),
+        content,
+        escaped,
+        load: true,
+    })
+}
+
+/// Every static specifier of an `import`, `export … from`, `require()` or
+/// `import()` in a script, found with its grammar, and the strings passed to
+/// `jest.mock()`-style calls.
+fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
+    let (language, parsed): (Grammar, Cow<'_, str>) = match grammar {
+        Grammar::Vue | Grammar::Svelte | Grammar::Astro => {
+            let (blanked, jsx) = crate::components::scripts(text, grammar == Grammar::Astro);
+            let language = if jsx {
+                Grammar::Tsx
+            } else {
+                Grammar::TypeScript
+            };
+            (language, Cow::Owned(blanked))
+        }
+        other => (other, Cow::Borrowed(text)),
+    };
+    let Some(tree) = parse_tree(language, &parsed) else {
+        return Vec::new();
+    };
+    let mut specs = Vec::new();
+    walk_tree(&tree, |node| {
+        let mut load = true;
+        let source = match node.kind() {
+            "import_statement" => node.child_by_field_name("source").or_else(|| {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .find(|child| child.kind() == "import_require_clause")
+                    .and_then(|clause| clause.child_by_field_name("source"))
+            }),
+            "export_statement" => node.child_by_field_name("source"),
+            "call_expression" => node.child_by_field_name("function").and_then(|function| {
+                let loads = function.kind() == "import"
+                    || (function.kind() == "identifier"
+                        && node_text(function, &parsed) == "require");
+                load = loads;
+                let mentions = function.kind() == "member_expression"
+                    && function
+                        .child_by_field_name("property")
+                        .is_some_and(|property| {
+                            SCRIPT_MENTIONS.contains(&node_text(property, &parsed))
+                        });
+                (loads || mentions)
+                    .then(|| node.child_by_field_name("arguments")?.named_child(0))
+                    .flatten()
+            }),
+            // `new URL('./x', import.meta.url)` resolves from the module too.
+            "new_expression" => {
+                load = false;
+                let arguments = node.child_by_field_name("arguments");
+                let url = node
+                    .child_by_field_name("constructor")
+                    .is_some_and(|constructor| node_text(constructor, &parsed) == "URL")
+                    && arguments
+                        .and_then(|arguments| arguments.named_child(1))
+                        .is_some_and(|base| node_text(base, &parsed) == "import.meta.url");
+                url.then(|| arguments?.named_child(0)).flatten()
+            }
+            _ => None,
+        };
+        if let Some(mut spec) = source.and_then(|source| string_spec(source, text)) {
+            spec.load = load;
+            specs.push(spec);
+        }
+        true
+    });
+    specs
+}
+
+/// Whether a script may name `file` in a relative specifier: by its stem, or by
+/// its directory when it is an `index` file.
+fn may_name(text: &str, file: &str) -> bool {
+    let stem = script_extension(file).map_or(file, |(stem, _)| stem);
+    let name = file_name(stem);
+    if name == "index" {
+        return true;
+    }
+    text.contains(name)
+}
+
+impl Planner<'_> {
+    /// Rewrites relative specifiers that name OLD in every script, and the
+    /// moved script's own relative specifiers. Without `rewrite`, imports of
+    /// OLD are only listed for review.
+    fn plan_scripts(&mut self, rewrite: bool, label: &str) {
+        let config = crate::source::load_js_ts_config(self.ws);
+        for file in self.files_of(Family::Script) {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            // A file that spells neither name imports neither file, unless a
+            // tsconfig alias names the file exactly, so with one every file
+            // is read.
+            if file != self.old
+                && config.is_none()
+                && !may_name(&source.text, &self.old)
+                && !may_name(&source.text, &self.new)
+            {
+                continue;
+            }
+            let Some(grammar) = Grammar::detect(&file, &source.text) else {
+                continue;
+            };
+            if grammar.family() != Grammar::JavaScript {
+                continue;
+            }
+            let component = matches!(grammar, Grammar::Vue | Grammar::Svelte | Grammar::Astro);
+            for spec in script_specifiers(grammar, &source.text) {
+                let line = line_of(&source.text, spec.content.start);
+                if !spec.load {
+                    self.plan_script_mention(&file, &spec, line);
+                    continue;
+                }
+                if is_relative_spec(&spec.value) {
+                    self.plan_script_spec(&source, &spec, line, rewrite && !component, label);
+                } else if file != self.old
+                    && crate::source::js_alias_matches(
+                        &file,
+                        &spec.value,
+                        &self.old,
+                        config.as_ref(),
+                    )
+                {
+                    self.flag(
+                        &file,
+                        line,
+                        &spec.value,
+                        "non-relative specifier (path alias, baseUrl or package name) resolves to the moved file; not rewritten",
+                    );
+                }
+            }
+        }
+    }
+
+    /// A path passed to `jest.mock()`, `require.resolve()` or `new URL()`: listed
+    /// when it names the moved file, or when the moved file's own path stops
+    /// resolving.
+    fn plan_script_mention(&mut self, file: &str, spec: &ScriptSpec, line: usize) {
+        if !is_relative_spec(&spec.value) {
+            return;
+        }
+        let path_part = spec.value.split(['?', '#']).next().unwrap_or_default();
+        let before = resolve_script(&self.before, parent_dir(file), path_part);
+        if before
+            .as_ref()
+            .is_some_and(|(target, _)| *target == self.old)
+        {
+            self.flag(
+                file,
+                line,
+                &spec.value,
+                "names the moved file in a mock, resolve or URL call; not rewritten",
+            );
+        } else if file == self.old
+            && let Some((target, _)) = before
+            && resolve_script(&self.after, parent_dir(&self.new), path_part)
+                .is_none_or(|(found, _)| found != target)
+        {
+            let reason = format!(
+                "names {target} relative to the moved file, which no longer reaches it; not rewritten"
+            );
+            self.flag(file, line, &spec.value, reason);
+        }
+    }
+
+    fn plan_script_spec(
+        &mut self,
+        source: &Source,
+        spec: &ScriptSpec,
+        line: usize,
+        rewrite: bool,
+        label: &str,
+    ) {
+        let file = source.path.as_str();
+        // A query or hash suffix, as bundlers allow, is kept as written.
+        let (path_part, suffix) = match spec.value.find(['?', '#']) {
+            Some(at) => spec.value.split_at(at),
+            None => (spec.value.as_str(), ""),
+        };
+        let before_dir = parent_dir(file).to_owned();
+        let after_dir = parent_dir(self.located(file)).to_owned();
+        let before = resolve_script(&self.before, &before_dir, path_part);
+        let after = resolve_script(&self.after, &after_dir, path_part).map(|(target, _)| target);
+        let Some((target, style)) = before else {
+            if after.as_deref() == Some(self.new.as_str()) {
+                let reason = format!(
+                    "after the move this specifier resolves to {}; check it",
+                    self.new
+                );
+                self.flag(file, line, &spec.value, reason);
+            } else if file == self.old && before_dir != after_dir && after.is_none() {
+                self.flag(
+                    file,
+                    line,
+                    &spec.value,
+                    "relative specifier in the moved file names no workspace file; not rewritten",
+                );
+            }
+            return;
+        };
+        let names_old = target == self.old;
+        let desired = if names_old {
+            self.new.clone()
+        } else {
+            target.clone()
+        };
+        if after.as_deref() == Some(desired.as_str()) {
+            return;
+        }
+        if !names_old && file != self.old {
+            let reason = format!(
+                "after the move this specifier resolves to {} instead of {target}; not rewritten",
+                after.as_deref().unwrap_or("no file")
+            );
+            self.flag(file, line, &spec.value, reason);
+            return;
+        }
+        if !rewrite {
+            let component = Grammar::for_file(file).is_some_and(|grammar| {
+                matches!(grammar, Grammar::Vue | Grammar::Svelte | Grammar::Astro)
+            });
+            let reason = match (file == self.old, component) {
+                (true, _) => format!(
+                    "relative specifier in the moved component no longer reaches {desired}; component scripts are not rewritten"
+                ),
+                (false, true) => {
+                    "component script imports the moved file; component scripts are not rewritten"
+                        .to_owned()
+                }
+                (false, false) => {
+                    format!("imports the moved file; imports of {label} files are not rewritten")
+                }
+            };
+            self.flag(file, line, &spec.value, reason);
+            return;
+        }
+        let rewritten = format!(
+            "{}{suffix}",
+            script_specifier(&after_dir, &desired, style, path_part)
+        );
+        let resolves = resolve_script(
+            &self.after,
+            &after_dir,
+            &rewritten[..rewritten.len() - suffix.len()],
+        )
+        .is_some_and(|(found, _)| found == desired);
+        let printable =
+            !rewritten.contains(['\'', '"', '`', '\\', '\n', '\r']) && !rewritten.contains("${");
+        if spec.escaped || !resolves || !printable {
+            let reason = format!(
+                "no relative specifier written like this one resolves to {desired} after the move; not rewritten"
+            );
+            self.flag(file, line, &spec.value, reason);
+            return;
+        }
+        self.edit(source, spec.content.clone(), rewritten);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Python
+// ---------------------------------------------------------------------------
+
+/// Directories a `src` layout imports from, when they are not packages.
+const PY_SOURCE_ROOTS: &[&str] = &["src", "lib", "python"];
+
+/// What a Python module path names: a module file, a regular package (its
+/// `__init__.py` and directory) or a namespace package (a directory alone).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PyHit {
+    file: Option<String>,
+    dir: Option<String>,
+}
+
+/// A module as an import spells it: leading dots and the dotted name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PyModule {
+    dots: usize,
+    dotted: String,
+}
+
+fn has_dir(files: &BTreeSet<String>, dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    let prefix = format!("{dir}/");
+    files
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|file| file.starts_with(&prefix))
+}
+
+fn join_dir(base: &str, rest: &str) -> String {
+    match (base.is_empty(), rest.is_empty()) {
+        (true, _) => rest.to_owned(),
+        (false, true) => base.to_owned(),
+        (false, false) => format!("{base}/{rest}"),
+    }
+}
+
+/// The module `parts` names under directory `base`, as Python's path finder
+/// looks for it: a package, then a module file, then a namespace directory.
+fn py_lookup(files: &BTreeSet<String>, base: &str, parts: &[&str]) -> Option<PyHit> {
+    let path = join_dir(base, &parts.join("/"));
+    for init in ["__init__.py", "__init__.pyi"] {
+        let file = join_dir(&path, init);
+        if files.contains(&file) {
+            return Some(PyHit {
+                file: Some(file),
+                dir: Some(path),
+            });
+        }
+    }
+    if !parts.is_empty() {
+        for ext in ["py", "pyi"] {
+            let file = format!("{path}.{ext}");
+            if files.contains(&file) {
+                return Some(PyHit {
+                    file: Some(file),
+                    dir: None,
+                });
+            }
+        }
+    }
+    has_dir(files, &path).then_some(PyHit {
+        file: None,
+        dir: Some(path),
+    })
+}
+
+fn py_identifier(name: &str) -> bool {
+    const KEYWORDS: &str = "False None True and as assert async await break class continue def \
+        del elif else except finally for from global if import in is lambda nonlocal not or pass \
+        raise return try while with yield";
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+        && !KEYWORDS
+            .split_ascii_whitespace()
+            .any(|keyword| keyword == name)
+}
+
+/// A dotted name's identifiers joined with dots, when the node holds nothing
+/// else but whitespace.
+fn py_dotted(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    if node.kind() != "dotted_name" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let parts: Vec<&str> = node
+        .named_children(&mut cursor)
+        .map(|child| (child.kind() == "identifier").then(|| node_text(child, text)))
+        .collect::<Option<_>>()?;
+    let dotted = parts.join(".");
+    let written: String = node_text(node, text)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    (written == dotted && !dotted.is_empty()).then_some(dotted)
+}
+
+fn py_module(node: tree_sitter::Node<'_>, text: &str) -> Option<PyModule> {
+    match node.kind() {
+        "dotted_name" => Some(PyModule {
+            dots: 0,
+            dotted: py_dotted(node, text)?,
+        }),
+        "relative_import" => {
+            let mut cursor = node.walk();
+            let mut dots = 0;
+            let mut dotted = String::new();
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "import_prefix" => dots = node_text(child, text).matches('.').count(),
+                    "dotted_name" => dotted = py_dotted(child, text)?,
+                    _ => return None,
+                }
+            }
+            (dots > 0).then_some(PyModule { dots, dotted })
+        }
+        _ => None,
+    }
+}
+
+/// A module's dotted path from directory parts, for a module file or a package
+/// directory.
+fn py_target_path(hit: &PyHit) -> Option<String> {
+    match (&hit.dir, &hit.file) {
+        (Some(dir), _) => Some(dir.clone()),
+        (None, Some(file)) => file
+            .strip_suffix(".py")
+            .or_else(|| file.strip_suffix(".pyi"))
+            .map(str::to_owned),
+        (None, None) => None,
+    }
+}
+
+/// The text between a Python string's quotes, when it has no interpolation or
+/// escapes.
+fn py_string_value<'a>(node: tree_sitter::Node<'_>, text: &'a str) -> Option<&'a str> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let mut content = None;
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "string_content" => content = Some(node_text(child, text)),
+            "string_start" | "string_end" => {}
+            _ => return None,
+        }
+    }
+    content
+}
+
+/// The dotted chain of an attribute expression such as `a.b.c`.
+fn py_attribute_chain(node: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(node, text).to_owned()),
+        "attribute" => {
+            let object = node.child_by_field_name("object")?;
+            let attribute = node.child_by_field_name("attribute")?;
+            Some(format!(
+                "{}.{}",
+                py_attribute_chain(object, text)?,
+                node_text(attribute, text)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The nodes of one Python file that the planner reads.
+#[derive(Default)]
+struct PyNodes<'t> {
+    imports: Vec<tree_sitter::Node<'t>>,
+    froms: Vec<tree_sitter::Node<'t>>,
+    calls: Vec<tree_sitter::Node<'t>>,
+    strings: Vec<tree_sitter::Node<'t>>,
+    attributes: Vec<tree_sitter::Node<'t>>,
+    identifiers: Vec<tree_sitter::Node<'t>>,
+}
+
+impl Planner<'_> {
+    /// Directories absolute imports in a file at `location` may start from:
+    /// its own directory and every one above it, then `src`-style roots.
+    fn py_roots(&self, location: &str) -> Vec<String> {
+        let mut roots = Vec::new();
+        let mut dir = parent_dir(location);
+        loop {
+            roots.push(dir.to_owned());
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(dir);
+        }
+        for root in PY_SOURCE_ROOTS {
+            if has_dir(&self.before, root)
+                && !self.before.contains(&format!("{root}/__init__.py"))
+                && !roots.iter().any(|known| known == root)
+            {
+                roots.push((*root).to_owned());
+            }
+        }
+        roots
+    }
+
+    /// What `module` names from a file at `location`, and for an absolute
+    /// import the root it was found under.
+    fn py_resolve(
+        &self,
+        files: &BTreeSet<String>,
+        location: &str,
+        module: &PyModule,
+    ) -> Option<(PyHit, Option<String>)> {
+        if module.dots > 0 {
+            let mut base = parent_dir(location).to_owned();
+            for _ in 1..module.dots {
+                if base.is_empty() {
+                    return None;
+                }
+                base = parent_dir(&base).to_owned();
+            }
+            let parts: Vec<&str> = if module.dotted.is_empty() {
+                Vec::new()
+            } else {
+                module.dotted.split('.').collect()
+            };
+            return py_lookup(files, &base, &parts).map(|hit| (hit, None));
+        }
+        let parts: Vec<&str> = module.dotted.split('.').collect();
+        let mut namespace = None;
+        for root in self.py_roots(location) {
+            match py_lookup(files, &root, &parts) {
+                Some(hit) if hit.file.is_some() => return Some((hit, Some(root))),
+                Some(hit) => {
+                    namespace.get_or_insert((hit, Some(root)));
+                }
+                None => {}
+            }
+        }
+        namespace
+    }
+
+    fn py_moved(&self, hit: PyHit) -> PyHit {
+        if hit.file.as_deref() == Some(self.old.as_str()) {
+            PyHit {
+                file: Some(self.new.clone()),
+                dir: hit.dir,
+            }
+        } else {
+            hit
+        }
+    }
+
+    /// How a file at `location` spells `desired` in the style of `original`:
+    /// absolute from the same root, or relative. A relative import climbs
+    /// higher than the original only into a regular package.
+    fn py_module_text(
+        &self,
+        location: &str,
+        desired: &PyHit,
+        original: &PyModule,
+        root: Option<&str>,
+    ) -> Option<String> {
+        let target = py_target_path(desired)?;
+        let text = if original.dots == 0 {
+            let root = root?;
+            let rest = if root.is_empty() {
+                target.as_str()
+            } else {
+                target.strip_prefix(root)?.strip_prefix('/')?
+            };
+            let parts = segments(rest);
+            if parts.is_empty() || !parts.iter().all(|part| py_identifier(part)) {
+                return None;
+            }
+            parts.join(".")
+        } else {
+            let from = segments(parent_dir(location));
+            let to = segments(&target);
+            let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+            let dots = from.len() - common + 1;
+            if dots > original.dots {
+                let anchor = from[..common].join("/");
+                if common == 0 || !self.after.contains(&format!("{anchor}/__init__.py")) {
+                    return None;
+                }
+            }
+            let rest = &to[common..];
+            if !rest.iter().all(|part| py_identifier(part)) {
+                return None;
+            }
+            format!("{}{}", ".".repeat(dots), rest.join("."))
+        };
+        let parsed = match text.trim_start_matches('.') {
+            dotted if text.starts_with('.') => PyModule {
+                dots: text.len() - dotted.len(),
+                dotted: dotted.to_owned(),
+            },
+            _ => PyModule {
+                dots: 0,
+                dotted: text.clone(),
+            },
+        };
+        let found = self.py_resolve(&self.after, location, &parsed)?.0;
+        (found == *desired).then_some(text)
+    }
+
+    /// Rewrites absolute and relative imports of OLD in every Python file and
+    /// the moved file's own relative imports. Returns whether imports are
+    /// rewritten: a package `__init__` move only lists them.
+    fn plan_python(&mut self) -> bool {
+        let init = |file: &str| matches!(file_name(file), "__init__.py" | "__init__.pyi");
+        let rewrite = !(init(&self.old) || init(&self.new));
+        if !rewrite {
+            self.notes.push(
+                "moving a package's __init__ file changes the package itself; imports of it are listed for review, not rewritten".to_owned(),
+            );
+        }
+        // Dotted names of OLD under the import roots, for strings that name it.
+        let mut old_names = BTreeSet::new();
+        for root in std::iter::once("").chain(PY_SOURCE_ROOTS.iter().copied()) {
+            let rest = if root.is_empty() {
+                Some(self.old.as_str())
+            } else {
+                self.old
+                    .strip_prefix(root)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            if let Some(name) = rest
+                .and_then(|rest| {
+                    rest.strip_suffix(".py")
+                        .or_else(|| rest.strip_suffix(".pyi"))
+                })
+                .map(|rest| rest.replace('/', "."))
+                && name.split('.').all(py_identifier)
+            {
+                old_names.insert(name);
+            }
+        }
+        let stem = |file: &str| {
+            let name = file_name(file);
+            name.strip_suffix(".pyi")
+                .or_else(|| name.strip_suffix(".py"))
+                .unwrap_or(name)
+                .to_owned()
+        };
+        let (old_stem, new_stem) = (stem(&self.old), stem(&self.new));
+        for file in self.files_of(Family::Python) {
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            // Every import of a module spells its name, except `from . import`
+            // forms of a package, whose `__init__` moves are not rewritten.
+            if rewrite
+                && file != self.old
+                && !source.text.contains(old_stem.as_str())
+                && !source.text.contains(new_stem.as_str())
+            {
+                continue;
+            }
+            let Some(tree) = parse_tree(Grammar::Python, &source.text) else {
+                continue;
+            };
+            let mut nodes = PyNodes::default();
+            walk_tree(&tree, |node| {
+                match node.kind() {
+                    "import_statement" => nodes.imports.push(node),
+                    "import_from_statement" => nodes.froms.push(node),
+                    "call" => nodes.calls.push(node),
+                    "string" => nodes.strings.push(node),
+                    "attribute" => nodes.attributes.push(node),
+                    "identifier" => nodes.identifiers.push(node),
+                    _ => {}
+                }
+                true
+            });
+            for &node in &nodes.imports {
+                self.plan_py_import(&source, node, &nodes, rewrite);
+            }
+            for &node in &nodes.froms {
+                self.plan_py_from(&source, node, rewrite);
+            }
+            self.plan_py_mentions(&source, &nodes, &old_names);
+        }
+        rewrite
+    }
+
+    /// `import a.b.old` and `import a.b.old as m`. Without an alias the
+    /// module's dotted uses in the file are rewritten with it, or neither is.
+    fn plan_py_import(
+        &mut self,
+        source: &Source,
+        node: tree_sitter::Node<'_>,
+        nodes: &PyNodes<'_>,
+        rewrite: bool,
+    ) {
+        let text = source.text.as_str();
+        let file = source.path.as_str();
+        let mut cursor = node.walk();
+        let items: Vec<_> = node.children_by_field_name("name", &mut cursor).collect();
+        for item in items {
+            let (name, aliased) = if item.kind() == "aliased_import" {
+                let Some(name) = item.child_by_field_name("name") else {
+                    continue;
+                };
+                (name, true)
+            } else {
+                (item, false)
+            };
+            let Some(dotted) = py_dotted(name, text) else {
+                continue;
+            };
+            let module = PyModule { dots: 0, dotted };
+            let Some((hit, root)) = self.py_resolve(&self.before, file, &module) else {
+                continue;
+            };
+            let line = line_of(text, name.start_byte());
+            let located = self.located(file).to_owned();
+            if hit.file.as_deref() != Some(self.old.as_str()) {
+                let after = self
+                    .py_resolve(&self.after, &located, &module)
+                    .map(|found| found.0);
+                if after.as_ref() != Some(&hit) {
+                    let reason = format!(
+                        "after the move this import resolves to {} instead of {}; not rewritten",
+                        after
+                            .and_then(|found| found.file.or(found.dir))
+                            .unwrap_or_else(|| "no module".into()),
+                        hit.file.or(hit.dir).unwrap_or_default()
+                    );
+                    self.flag(file, line, &module.dotted, reason);
+                }
+                continue;
+            }
+            if !rewrite {
+                self.flag(
+                    file,
+                    line,
+                    &module.dotted,
+                    "imports the moved package __init__; not rewritten",
+                );
+                continue;
+            }
+            let desired = self.py_moved(hit);
+            let Some(new_dotted) =
+                self.py_module_text(&located, &desired, &module, root.as_deref())
+            else {
+                let reason = format!(
+                    "{} has no importable module name from here; not rewritten",
+                    self.new
+                );
+                self.flag(file, line, &module.dotted, reason);
+                continue;
+            };
+            if aliased {
+                self.edit(source, name.byte_range(), new_dotted);
+                continue;
+            }
+            // `import a.b.old` binds `a`, and the file reaches the module as
+            // `a.b.old`: rewrite those chains too, or nothing at all.
+            let old_top = module.dotted.split('.').next().unwrap_or_default();
+            let new_top = new_dotted.split('.').next().unwrap_or_default();
+            let chains: Vec<Range<usize>> = if module.dotted.contains('.') {
+                nodes
+                    .attributes
+                    .iter()
+                    .filter(|chain| {
+                        py_attribute_chain(**chain, text).as_deref() == Some(module.dotted.as_str())
+                    })
+                    .map(|chain| chain.byte_range())
+                    .collect()
+            } else {
+                py_references(nodes, text, old_top)
+                    .into_iter()
+                    .filter(|ident| py_object_of_attribute(*ident))
+                    .map(|ident| ident.byte_range())
+                    .collect()
+            };
+            let clean = chains.iter().all(|range| {
+                text[range.clone()]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    == module.dotted
+            });
+            let in_chain = |ident: &tree_sitter::Node<'_>| {
+                chains
+                    .iter()
+                    .any(|range| range.contains(&ident.start_byte()))
+            };
+            let loose = old_top != new_top
+                && !self.py_binds(nodes, text, old_top, item.byte_range())
+                && py_references(nodes, text, old_top)
+                    .iter()
+                    .any(|ident| !in_chain(ident));
+            let taken = old_top != new_top
+                && !self.py_binds(nodes, text, new_top, item.byte_range())
+                && !py_references(nodes, text, new_top).is_empty();
+            if !clean || loose || taken {
+                let reason = if taken {
+                    format!(
+                        "the file already uses the name `{new_top}`, which the rewritten import would bind; not rewritten"
+                    )
+                } else {
+                    format!(
+                        "the file uses `{old_top}` beyond `{}`, so rewriting the import would leave it unbound; not rewritten",
+                        module.dotted
+                    )
+                };
+                self.flag(file, line, &module.dotted, reason);
+                continue;
+            }
+            self.edit(source, name.byte_range(), new_dotted.clone());
+            for range in chains {
+                self.edit(source, range, new_dotted.clone());
+            }
+        }
+    }
+
+    /// Whether an import other than the one at `except` binds `name` in the file.
+    fn py_binds(&self, nodes: &PyNodes<'_>, text: &str, name: &str, except: Range<usize>) -> bool {
+        nodes.imports.iter().chain(&nodes.froms).any(|statement| {
+            let mut cursor = statement.walk();
+            statement
+                .children_by_field_name("name", &mut cursor)
+                .any(|item| {
+                    if item.byte_range() == except {
+                        return false;
+                    }
+                    let bound = if item.kind() == "aliased_import" {
+                        item.child_by_field_name("alias")
+                            .map(|alias| node_text(alias, text).to_owned())
+                    } else if statement.kind() == "import_statement" {
+                        py_dotted(item, text)
+                            .map(|dotted| dotted.split('.').next().unwrap_or_default().to_owned())
+                    } else {
+                        py_dotted(item, text)
+                    };
+                    bound.as_deref() == Some(name)
+                })
+        })
+    }
+
+    /// `from MODULE import names`: MODULE may be OLD, or a package OLD is a
+    /// submodule of, or, in the moved file, a relative import to keep.
+    fn plan_py_from(&mut self, source: &Source, node: tree_sitter::Node<'_>, rewrite: bool) {
+        let text = source.text.as_str();
+        let file = source.path.as_str();
+        let Some(module_node) = node.child_by_field_name("module_name") else {
+            return;
+        };
+        let Some(module) = py_module(module_node, text) else {
+            return;
+        };
+        let shown = node_text(module_node, text).to_owned();
+        let line = line_of(text, module_node.start_byte());
+        let located = self.located(file).to_owned();
+        let Some((hit, root)) = self.py_resolve(&self.before, file, &module) else {
+            if file == self.old && module.dots > 0 && parent_dir(&self.old) != parent_dir(&self.new)
+            {
+                self.flag(
+                    file,
+                    line,
+                    &shown,
+                    "relative import in the moved file names no workspace module; not rewritten",
+                );
+            }
+            return;
+        };
+        if hit.file.as_deref() == Some(self.old.as_str()) {
+            if !rewrite {
+                self.flag(
+                    file,
+                    line,
+                    &shown,
+                    "imports the moved package __init__; not rewritten",
+                );
+                return;
+            }
+            let desired = self.py_moved(hit);
+            match self.py_module_text(&located, &desired, &module, root.as_deref()) {
+                Some(new) => self.edit(source, module_node.byte_range(), new),
+                None => {
+                    let reason = format!(
+                        "{} has no importable module name from here; not rewritten",
+                        self.new
+                    );
+                    self.flag(file, line, &shown, reason);
+                }
+            }
+            return;
+        }
+        // Names imported from a package that OLD is a submodule of.
+        let mut cursor = node.walk();
+        let names: Vec<(tree_sitter::Node<'_>, bool)> = node
+            .children_by_field_name("name", &mut cursor)
+            .filter_map(|item| {
+                if item.kind() == "aliased_import" {
+                    Some((item.child_by_field_name("name")?, true))
+                } else {
+                    Some((item, false))
+                }
+            })
+            .collect();
+        let submodule = |planner: &Self, name: tree_sitter::Node<'_>| {
+            let dir = hit.dir.as_deref()?;
+            let dotted = py_dotted(name, text)?;
+            (!dotted.contains('.')
+                && py_lookup(&planner.before, dir, &[dotted.as_str()])?
+                    .file
+                    .as_deref()
+                    == Some(planner.old.as_str()))
+            .then_some(dotted)
+        };
+        let importing: Vec<(tree_sitter::Node<'_>, bool, String)> = names
+            .iter()
+            .filter_map(|&(name, aliased)| Some((name, aliased, submodule(self, name)?)))
+            .collect();
+        if let [(name, aliased, old_name)] = importing.as_slice() {
+            let name_line = line_of(text, name.start_byte());
+            if !rewrite {
+                self.flag(
+                    file,
+                    name_line,
+                    old_name,
+                    "imports the moved package __init__; not rewritten",
+                );
+                return;
+            }
+            let new_stem = file_name(&self.new)
+                .trim_end_matches(".pyi")
+                .trim_end_matches(".py")
+                .to_owned();
+            if !py_identifier(&new_stem) {
+                let reason = format!(
+                    "{} is not an importable module name; not rewritten",
+                    self.new
+                );
+                self.flag(file, name_line, old_name, reason);
+                return;
+            }
+            let new_dir = parent_dir(&self.new).to_owned();
+            let replacement = if *aliased || new_stem == *old_name {
+                new_stem.clone()
+            } else {
+                format!("{new_stem} as {old_name}")
+            };
+            if hit.dir.as_deref() == Some(new_dir.as_str()) {
+                self.edit(source, name.byte_range(), replacement);
+                return;
+            }
+            if names.len() > 1 {
+                let reason = format!(
+                    "imports {old_name} with other names from {shown}; {} is in another package, so split the import by hand",
+                    self.new
+                );
+                self.flag(file, name_line, old_name, reason);
+                return;
+            }
+            let desired = py_lookup(&self.after, &new_dir, &[]);
+            let text_new = desired.and_then(|desired| {
+                self.py_module_text(&located, &desired, &module, root.as_deref())
+            });
+            match text_new {
+                Some(new_module) => {
+                    self.edit(source, module_node.byte_range(), new_module);
+                    self.edit(source, name.byte_range(), replacement);
+                }
+                None => {
+                    let reason = format!(
+                        "{new_dir} has no importable package name from here; not rewritten"
+                    );
+                    self.flag(file, name_line, old_name, reason);
+                }
+            }
+            return;
+        }
+        if importing.len() > 1 {
+            self.flag(
+                file,
+                line,
+                &shown,
+                "imports the moved module more than once; not rewritten",
+            );
+            return;
+        }
+        // Anything else must name the same module after the move.
+        let after = self
+            .py_resolve(&self.after, &located, &module)
+            .map(|found| found.0);
+        if after.as_ref() == Some(&hit) {
+            return;
+        }
+        if file != self.old {
+            let reason = format!(
+                "after the move this import resolves to {} instead of {}; not rewritten",
+                after
+                    .and_then(|found| found.file.or(found.dir))
+                    .unwrap_or_else(|| "no module".into()),
+                hit.file.clone().or(hit.dir.clone()).unwrap_or_default()
+            );
+            self.flag(file, line, &shown, reason);
+            return;
+        }
+        match self.py_module_text(&located, &hit, &module, root.as_deref()) {
+            Some(new) => self.edit(source, module_node.byte_range(), new),
+            None => self.flag(
+                file,
+                line,
+                &shown,
+                "no import written like this one reaches the same module from the new location; not rewritten",
+            ),
+        }
+    }
+
+    /// `importlib.import_module("…")`, `__import__("…")` and other strings that
+    /// name OLD's module, which are listed, never edited.
+    fn plan_py_mentions(
+        &mut self,
+        source: &Source,
+        nodes: &PyNodes<'_>,
+        old_names: &BTreeSet<String>,
+    ) {
+        let text = source.text.as_str();
+        let file = source.path.as_str();
+        let mut flagged = Vec::new();
+        for call in &nodes.calls {
+            let Some(function) = call.child_by_field_name("function") else {
+                continue;
+            };
+            if !matches!(
+                node_text(function, text),
+                "importlib.import_module" | "import_module" | "__import__"
+            ) {
+                continue;
+            }
+            let Some(argument) = call
+                .child_by_field_name("arguments")
+                .and_then(|arguments| arguments.named_child(0))
+            else {
+                continue;
+            };
+            let Some(value) = py_string_value(argument, text) else {
+                continue;
+            };
+            let module = PyModule {
+                dots: 0,
+                dotted: value.to_owned(),
+            };
+            let names_old = !value.starts_with('.')
+                && self
+                    .py_resolve(&self.before, file, &module)
+                    .is_some_and(|(hit, _)| hit.file.as_deref() == Some(self.old.as_str()));
+            if names_old || old_names.contains(value) {
+                flagged.push(argument.byte_range());
+                self.flag(
+                    file,
+                    line_of(text, argument.start_byte()),
+                    value,
+                    "dynamic import of the moved module; not rewritten",
+                );
+            }
+        }
+        for string in &nodes.strings {
+            if flagged.contains(&string.byte_range()) {
+                continue;
+            }
+            let Some(value) = py_string_value(*string, text) else {
+                continue;
+            };
+            let names = old_names.iter().any(|name| {
+                name.contains('.')
+                    && (value == name
+                        || value
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with('.')))
+            });
+            if names {
+                self.flag(
+                    file,
+                    line_of(text, string.start_byte()),
+                    value,
+                    "string names the moved module; not rewritten",
+                );
+            }
+        }
+    }
+}
+
+/// The identifiers named `name` that refer to a binding: not in an import, and
+/// not the attribute name in `x.name` or a keyword in `f(name=…)`.
+fn py_references<'t>(nodes: &PyNodes<'t>, text: &str, name: &str) -> Vec<tree_sitter::Node<'t>> {
+    nodes
+        .identifiers
+        .iter()
+        .copied()
+        .filter(|ident| node_text(*ident, text) == name && !in_import(*ident))
+        .filter(|ident| {
+            ident.parent().is_none_or(|parent| {
+                let field = |field: &str| {
+                    parent
+                        .child_by_field_name(field)
+                        .is_some_and(|child| child.id() == ident.id())
+                };
+                !(parent.kind() == "attribute" && field("attribute"))
+                    && !(parent.kind() == "keyword_argument" && field("name"))
+            })
+        })
+        .collect()
+}
+
+/// Whether an identifier is the object of an attribute, as `m` in `m.f`.
+fn py_object_of_attribute(ident: tree_sitter::Node<'_>) -> bool {
+    ident.parent().is_some_and(|parent| {
+        parent.kind() == "attribute"
+            && parent
+                .child_by_field_name("object")
+                .is_some_and(|object| object.id() == ident.id())
+    })
+}
+
+fn in_import(node: tree_sitter::Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "import_statement" | "import_from_statement" | "future_import_statement"
+        ) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Go
+// ---------------------------------------------------------------------------
+
+fn go_identifier(name: &str) -> bool {
+    const KEYWORDS: &str = "break case chan const continue default defer else fallthrough for \
+        func go goto if import interface map package range return select struct switch type var";
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+        && !KEYWORDS
+            .split_ascii_whitespace()
+            .any(|keyword| keyword == name)
+}
+
+/// One Go import spec: its path literal's content and the name it binds.
+struct GoImport {
+    content: Range<usize>,
+    value: String,
+    name: Option<String>,
+    escaped: bool,
+}
+
+fn go_imports(tree: &tree_sitter::Tree, text: &str) -> Vec<GoImport> {
+    let mut found = Vec::new();
+    walk_tree(tree, |node| {
+        if node.kind() == "import_spec"
+            && let Some(path) = node.child_by_field_name("path")
+        {
+            let range = path.byte_range();
+            if range.len() >= 2 {
+                let content = range.start + 1..range.end - 1;
+                let value = text[content.clone()].to_owned();
+                found.push(GoImport {
+                    escaped: path.kind() == "interpreted_string_literal" && value.contains('\\'),
+                    content,
+                    value,
+                    name: node
+                        .child_by_field_name("name")
+                        .map(|name| node_text(name, text).to_owned()),
+                });
+            }
+        }
+        !matches!(node.kind(), "function_declaration" | "method_declaration")
+    });
+    found
+}
+
+/// The package clause's name and its bytes.
+fn go_package(tree: &tree_sitter::Tree, text: &str) -> Option<(String, Range<usize>)> {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let clause = root
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "package_clause")?;
+    let mut inner = clause.walk();
+    let name = clause
+        .named_children(&mut inner)
+        .find(|child| child.kind() == "package_identifier")?;
+    Some((node_text(name, text).to_owned(), name.byte_range()))
+}
+
+/// The exported names a Go file declares at its top level.
+fn go_exports(tree: &tree_sitter::Tree, text: &str) -> BTreeSet<String> {
+    let mut names = go_top_names(tree, text);
+    names.retain(|name| name.chars().next().is_some_and(char::is_uppercase));
+    names
+}
+
+/// The first place a Go file names each of `names` as a plain identifier.
+fn go_mentions(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    names: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let mut found = BTreeMap::new();
+    walk_tree(tree, |node| {
+        if matches!(node.kind(), "identifier" | "type_identifier")
+            && names.contains(node_text(node, text))
+        {
+            found
+                .entry(node_text(node, text).to_owned())
+                .or_insert(node.start_byte());
+        }
+        true
+    });
+    found
+}
+
+/// The names a Go file declares at its top level, methods aside.
+fn go_top_names(tree: &tree_sitter::Tree, text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for declaration in root.named_children(&mut cursor) {
+        match declaration.kind() {
+            "function_declaration" => {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    names.insert(node_text(name, text).to_owned());
+                }
+            }
+            "type_declaration" | "const_declaration" | "var_declaration" => {
+                let mut stack = vec![declaration];
+                while let Some(node) = stack.pop() {
+                    let mut inner = node.walk();
+                    for child in node.named_children(&mut inner) {
+                        if child.kind().ends_with("_spec") || child.kind() == "type_alias" {
+                            let mut specs = child.walk();
+                            for name in child.children_by_field_name("name", &mut specs) {
+                                names.insert(node_text(name, text).to_owned());
+                            }
+                        } else if child.kind().ends_with("_spec_list") {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names.remove("_");
+    names.remove("init");
+    names
+}
+
+/// The names from `exports` that a file reaches through the package it
+/// imports as `local`.
+fn go_uses(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    local: &str,
+    exports: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut used = BTreeSet::new();
+    walk_tree(tree, |node| {
+        let pair = match node.kind() {
+            "selector_expression" => node
+                .child_by_field_name("operand")
+                .zip(node.child_by_field_name("field")),
+            "qualified_type" => node
+                .child_by_field_name("package")
+                .zip(node.child_by_field_name("name")),
+            _ => None,
+        };
+        if let Some((package, name)) = pair
+            && node_text(package, text) == local
+            && exports.contains(node_text(name, text))
+        {
+            used.insert(node_text(name, text).to_owned());
+        }
+        true
+    });
+    used
+}
+
+/// A file that imports the moved file's package.
+struct GoImporter {
+    source: Source,
+    import: GoImport,
+    /// Exported names of the moved file it uses through the import.
+    uses: BTreeSet<String>,
+    /// Whether it already imports the destination package too.
+    imports_new: bool,
+}
+
+impl Planner<'_> {
+    /// The directory of the `go.mod` that governs `file`.
+    fn go_mod_dir(&self, file: &str) -> Option<String> {
+        let mut dir = parent_dir(file).to_owned();
+        loop {
+            if self.ws.root.join(join_dir(&dir, "go.mod")).is_file() {
+                return Some(dir);
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = parent_dir(&dir).to_owned();
+        }
+    }
+
+    /// Go imports name directories. A move within one changes no import. A
+    /// package's only file moved within its module to a directory of the same
+    /// package, or of none, takes its importers along. Any other move to
+    /// another directory lists what it breaks for review.
+    fn plan_go(&mut self) {
+        let old_dir = parent_dir(&self.old).to_owned();
+        let new_dir = parent_dir(&self.new).to_owned();
+        if old_dir == new_dir {
+            self.notes.push(
+                "same directory: Go imports name the package directory, so no import changes"
+                    .to_owned(),
+            );
+            return;
+        }
+        let Some(source) = self.read(&self.old.clone()) else {
+            return;
+        };
+        let Some(tree) = parse_tree(Grammar::Go, &source.text) else {
+            return;
+        };
+        let Some((package, clause)) = go_package(&tree, &source.text) else {
+            self.notes.push(format!(
+                "{} has no package clause; Go imports were not rewritten",
+                self.old
+            ));
+            return;
+        };
+        let (Some(old_path), Some(new_path)) = (
+            crate::source::go_module_import_path(self.ws, &self.old),
+            crate::source::go_module_import_path(self.ws, &self.new),
+        ) else {
+            self.notes.push(
+                "no go.mod module path covers both directories, so Go imports were not rewritten"
+                    .to_owned(),
+            );
+            return;
+        };
+        let same_module = self.go_mod_dir(&self.old) == self.go_mod_dir(&self.new);
+        let go_in = |dir: &str| -> Vec<String> {
+            self.before
+                .iter()
+                .filter(|file| file.ends_with(".go") && parent_dir(file) == dir)
+                .filter(|file| **file != self.old)
+                .cloned()
+                .collect()
+        };
+        let (siblings, residents) = (go_in(&old_dir), go_in(&new_dir));
+        let moved_names = go_top_names(&tree, &source.text);
+        let mut resident_package = None;
+        let mut clashes = BTreeSet::new();
+        for file in &residents {
+            let Some(resident) = self.read(file) else {
+                continue;
+            };
+            let Some(resident_tree) = parse_tree(Grammar::Go, &resident.text) else {
+                continue;
+            };
+            let Some((name, _)) = go_package(&resident_tree, &resident.text) else {
+                continue;
+            };
+            if name.ends_with("_test") && !package.ends_with("_test") {
+                continue;
+            }
+            if name == package {
+                let names = go_top_names(&resident_tree, &resident.text);
+                clashes.extend(moved_names.intersection(&names).cloned());
+            }
+            resident_package.get_or_insert(name);
+        }
+        let exports = go_exports(&tree, &source.text);
+        let whole = same_module
+            && siblings.is_empty()
+            && clashes.is_empty()
+            && resident_package
+                .as_deref()
+                .is_none_or(|resident| resident == package);
+
+        let mut importers = Vec::new();
+        for file in self.files_of(Family::Go) {
+            if file == self.old
+                || segments(&file)
+                    .iter()
+                    .any(|part| matches!(*part, "vendor" | "testdata"))
+            {
+                continue;
+            }
+            let Some(caller) = self.read(&file) else {
+                continue;
+            };
+            if !caller.text.contains(old_path.as_str()) {
+                continue;
+            }
+            let Some(caller_tree) = parse_tree(Grammar::Go, &caller.text) else {
+                continue;
+            };
+            let imports = go_imports(&caller_tree, &caller.text);
+            let imports_new = imports.iter().any(|import| import.value == new_path);
+            for import in imports {
+                if import.value != old_path {
+                    continue;
+                }
+                let local = import.name.clone().unwrap_or_else(|| package.clone());
+                let uses = go_uses(&caller_tree, &caller.text, &local, &exports);
+                importers.push(GoImporter {
+                    source: Source {
+                        path: caller.path.clone(),
+                        text: caller.text.clone(),
+                        digest: caller.digest.clone(),
+                    },
+                    import,
+                    uses,
+                    imports_new,
+                });
+            }
+        }
+        let old = self.old.clone();
+        for (at, line) in source.text.lines().enumerate() {
+            if let Some(patterns) = line.trim_start().strip_prefix("//go:embed") {
+                self.flag(
+                    &old,
+                    at + 1,
+                    patterns.trim(),
+                    "go:embed patterns resolve from the package directory; check them",
+                );
+            }
+        }
+        for import in go_imports(&tree, &source.text) {
+            if import.value == new_path {
+                let line = line_of(&source.text, import.content.start);
+                self.flag(
+                    &old,
+                    line,
+                    &import.value,
+                    "the moved file imports its own new package; remove that import by hand",
+                );
+            }
+        }
+        if !clashes.is_empty() {
+            let names: Vec<&str> = clashes.iter().map(String::as_str).collect();
+            let reason = format!(
+                "declares {}, which files in {new_dir} already declare; not merged",
+                names.join(", ")
+            );
+            self.flag(&old, line_of(&source.text, clause.start), "package", reason);
+        }
+        if whole {
+            self.plan_go_whole(&importers, &new_path, &new_dir);
+            let base = file_name(&new_dir);
+            let conventional = package == file_name(&old_dir);
+            if package != "main" && package != base && resident_package.is_none() && conventional {
+                let unaliased = importers
+                    .iter()
+                    .filter(|importer| importer.import.name.is_none())
+                    .count();
+                if go_identifier(base) && unaliased == 0 {
+                    self.edit(&source, clause, base.to_owned());
+                } else {
+                    self.notes.push(format!(
+                        "kept `package {package}` in {new_dir}: renaming it would change the qualifier in {unaliased} importing file(s)"
+                    ));
+                }
+            }
+            return;
+        }
+        if !same_module {
+            self.notes.push(format!(
+                "{} and {} are in different Go modules, so imports were not rewritten",
+                self.old, self.new
+            ));
+        }
+        for importer in &importers {
+            let line = line_of(&importer.source.text, importer.import.content.start);
+            let reason = if siblings.is_empty() {
+                format!("imports {old_path}, which has no Go files after the move; not rewritten")
+            } else if importer.import.name.as_deref() == Some(".") {
+                format!(
+                    "dot-imports {old_path}; declarations of the moved file now belong to {new_path}"
+                )
+            } else if !importer.uses.is_empty() {
+                let names: Vec<&str> = importer.uses.iter().map(String::as_str).collect();
+                format!(
+                    "uses {} from the moved file, which now belongs to {new_path}; not rewritten",
+                    names.join(", ")
+                )
+            } else {
+                continue;
+            };
+            self.flag(&importer.source.path, line, &importer.import.value, reason);
+        }
+        if !siblings.is_empty() {
+            self.notes.push(format!(
+                "package {old_path} keeps its other files, so imports of it were left as they are"
+            ));
+            self.plan_go_split(&source, &tree, &package, &siblings, &old_path);
+        }
+        if let Some(resident) = resident_package
+            && resident != package
+        {
+            let line = line_of(&source.text, clause.start);
+            let reason = format!(
+                "files already in {new_dir} are package {resident}; change the package clause by hand"
+            );
+            self.flag(&old, line, &format!("package {package}"), reason);
+        }
+    }
+
+    /// Rewrites every import of the moved package's old path, unless the
+    /// importer already imports the new one or may not import it.
+    fn plan_go_whole(&mut self, importers: &[GoImporter], new_path: &str, new_dir: &str) {
+        for importer in importers {
+            let line = line_of(&importer.source.text, importer.import.content.start);
+            let file = importer.source.path.as_str();
+            let reason = if importer.import.escaped {
+                "import path uses escapes; not rewritten".to_owned()
+            } else if importer.imports_new {
+                format!("already imports {new_path}; merge the two imports by hand")
+            } else if let Some(scope) = go_internal_scope(new_dir)
+                && !(scope.is_empty() || file.starts_with(&format!("{scope}/")))
+            {
+                format!("{new_path} is internal to {scope}/, so this file may not import it")
+            } else {
+                self.edit(&importer.source, importer.import.content.clone(), new_path);
+                continue;
+            };
+            self.flag(file, line, &importer.import.value, reason);
+        }
+    }
+
+    /// Lists the references between the moved file and the files of the
+    /// package it leaves, which no longer compile together.
+    fn plan_go_split(
+        &mut self,
+        source: &Source,
+        tree: &tree_sitter::Tree,
+        package: &str,
+        siblings: &[String],
+        old_path: &str,
+    ) {
+        let moved_names = go_top_names(tree, &source.text);
+        let mut staying = BTreeMap::new();
+        for file in siblings {
+            let Some(sibling) = self.read(file) else {
+                continue;
+            };
+            let Some(sibling_tree) = parse_tree(Grammar::Go, &sibling.text) else {
+                continue;
+            };
+            if go_package(&sibling_tree, &sibling.text).is_none_or(|(name, _)| name != package) {
+                continue;
+            }
+            for (name, at) in go_mentions(&sibling_tree, &sibling.text, &moved_names) {
+                let reason = format!("uses {name}, which the moved file declares; not rewritten");
+                self.flag(file, line_of(&sibling.text, at), &name, reason);
+            }
+            for name in go_top_names(&sibling_tree, &sibling.text) {
+                staying.entry(name).or_insert_with(|| file.clone());
+            }
+        }
+        let names: BTreeSet<String> = staying.keys().cloned().collect();
+        let old = self.old.clone();
+        for (name, at) in go_mentions(tree, &source.text, &names) {
+            let reason = format!(
+                "uses {name}, declared in {}, which stays in {old_path}; not rewritten",
+                staying[&name]
+            );
+            self.flag(&old, line_of(&source.text, at), &name, reason);
+        }
+    }
+}
+
+/// The directory whose tree may import packages under `dir`, when `dir` is
+/// inside an `internal` directory.
+fn go_internal_scope(dir: &str) -> Option<String> {
+    let parts = segments(dir);
+    let at = parts.iter().rposition(|part| *part == "internal")?;
+    Some(parts[..at].join("/"))
+}
+
+// ---------------------------------------------------------------------------
+// Rust
+// ---------------------------------------------------------------------------
+
+/// A crate root: the file a Cargo target starts compiling from.
+struct RustRoot {
+    file: String,
+    lib: bool,
+}
+
+/// An out-of-line `mod name;` item and the file it loads.
+struct RustDecl {
+    root: usize,
+    parent: String,
+    child: String,
+    name: String,
+    /// The module name's bytes in `parent`.
+    ident: Range<usize>,
+    /// A `#[path = "…"]` attribute: its literal's content bytes and value.
+    path_attr: Option<(Range<usize>, String)>,
+    /// The inline `mod { }` blocks around the item.
+    inline: Vec<String>,
+    /// The loaded module's path in its crate.
+    module: Vec<String>,
+    /// Declared `pub mod`.
+    public: bool,
+}
+
+/// The module trees of one Cargo package's crates.
+#[derive(Default)]
+struct RustTree {
+    roots: Vec<RustRoot>,
+    lib_name: Option<String>,
+    /// For each file, the crates that compile it and its module path there.
+    units: BTreeMap<String, Vec<(usize, Vec<String>)>>,
+    decls: Vec<RustDecl>,
+    /// Lines of Cargo.toml target `path` entries that name OLD.
+    manifest_mentions: Vec<(String, usize, String)>,
+    /// The names the package's dependencies take in its code.
+    deps: BTreeSet<String>,
+}
+
+/// One `mod` item without a body, as found in a file.
+struct RustModItem {
+    name: String,
+    ident: Range<usize>,
+    inline: Vec<String>,
+    path_attr: Option<(Range<usize>, String)>,
+    public: bool,
+}
+
+/// Crates every Rust crate can name without a dependency.
+const PRELUDE_CRATES: &[&str] = &["std", "core", "alloc", "proc_macro", "test"];
+
+const RUST_KEYWORDS: &str = "as async await break const continue crate dyn else enum extern false \
+    fn for gen if impl in let loop match mod move mut pub ref return self Self static struct super \
+    trait true type unsafe use where while abstract become box do final macro override priv try \
+    typeof unsized virtual yield";
+
+fn rust_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && name != "_"
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+        && !RUST_KEYWORDS
+            .split_ascii_whitespace()
+            .any(|keyword| keyword == name)
+}
+
+fn clean_ident(ident: &syn::Ident) -> String {
+    let text = ident.to_string();
+    text.strip_prefix("r#").map_or(text.clone(), str::to_owned)
+}
+
+/// Where syn's offsets start in `text`: after a byte order mark and a `#!` line.
+fn rust_offset(text: &str, file: &syn::File) -> usize {
+    usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8()
+        + file.shebang.as_ref().map_or(0, String::len)
+}
+
+/// The `#[path = "…"]` value of an item and its literal's content bytes.
+fn path_attribute(
+    attrs: &[syn::Attribute],
+    text: &str,
+    offset: usize,
+) -> Option<(Range<usize>, String)> {
+    attrs.iter().find_map(|attribute| {
+        if !attribute.path().is_ident("path") {
+            return None;
+        }
+        let syn::Meta::NameValue(meta) = &attribute.meta else {
+            return None;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        }) = &meta.value
+        else {
+            return None;
+        };
+        let span = literal.span().byte_range();
+        let raw = text.get(span.start + offset..span.end + offset)?;
+        let open = raw.find('"')? + 1;
+        let close = raw.rfind('"')?;
+        (open <= close).then(|| {
+            (
+                span.start + offset + open..span.start + offset + close,
+                literal.value(),
+            )
+        })
+    })
+}
+
+fn collect_rust_mods(
+    items: &[syn::Item],
+    inline: &mut Vec<String>,
+    text: &str,
+    offset: usize,
+    out: &mut Vec<RustModItem>,
+) {
+    for item in items {
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        match &module.content {
+            Some((_, inner)) => {
+                inline.push(clean_ident(&module.ident));
+                collect_rust_mods(inner, inline, text, offset, out);
+                inline.pop();
+            }
+            None => {
+                let span = module.ident.span().byte_range();
+                out.push(RustModItem {
+                    name: clean_ident(&module.ident),
+                    ident: span.start + offset..span.end + offset,
+                    inline: inline.clone(),
+                    path_attr: path_attribute(&module.attrs, text, offset),
+                    public: matches!(module.vis, syn::Visibility::Public(_)),
+                });
+            }
+        }
+    }
+}
+
+/// What in a Rust file depends on its own directory: modules it loads, and
+/// `include!`-family macros.
+#[derive(Default)]
+struct RustDependents {
+    /// `mod x;` items without `#[path]`, at any depth.
+    children: Vec<String>,
+    /// `mod x;` items with `#[path]`, and whether each is inside an inline module.
+    path_attrs: Vec<bool>,
+    includes: usize,
+}
+
+struct IncludeCounter(usize);
+
+impl<'ast> syn::visit::Visit<'ast> for IncludeCounter {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac.path.segments.last().is_some_and(|segment| {
+            matches!(
+                segment.ident.to_string().as_str(),
+                "include" | "include_str" | "include_bytes"
+            )
+        }) {
+            self.0 += 1;
+        }
+    }
+}
+
+fn rust_dependents(text: &str) -> RustDependents {
+    let mut found = RustDependents::default();
+    let Ok(file) = crate::rust_syntax::parse_file(text) else {
+        return found;
+    };
+    let offset = rust_offset(text, &file);
+    let mut mods = Vec::new();
+    collect_rust_mods(&file.items, &mut Vec::new(), text, offset, &mut mods);
+    for module in mods {
+        if module.path_attr.is_some() {
+            found.path_attrs.push(!module.inline.is_empty());
+        } else {
+            found.children.push(module.name);
+        }
+    }
+    let mut counter = IncludeCounter(0);
+    syn::visit::Visit::visit_file(&mut counter, &file);
+    found.includes = counter.0;
+    found
+}
+
+/// The item list of the inline module at `inline` inside `items`.
+fn items_at<'a>(items: &'a [syn::Item], inline: &[String]) -> Option<&'a [syn::Item]> {
+    let Some((first, rest)) = inline.split_first() else {
+        return Some(items);
+    };
+    items.iter().find_map(|item| match item {
+        syn::Item::Mod(module) if clean_ident(&module.ident) == *first => {
+            items_at(&module.content.as_ref()?.1, rest)
+        }
+        _ => None,
+    })
+}
+
+/// Names an item list declares in the type namespace, with whether each is a
+/// module, plus the names its `use` items bind.
+fn type_names(items: &[&syn::Item]) -> BTreeMap<String, bool> {
+    let mut names = BTreeMap::new();
+    for item in items {
+        let (ident, module) = match item {
+            syn::Item::Mod(item) => (&item.ident, true),
+            syn::Item::Struct(item) => (&item.ident, false),
+            syn::Item::Enum(item) => (&item.ident, false),
+            syn::Item::Union(item) => (&item.ident, false),
+            syn::Item::Trait(item) => (&item.ident, false),
+            syn::Item::TraitAlias(item) => (&item.ident, false),
+            syn::Item::Type(item) => (&item.ident, false),
+            syn::Item::ExternCrate(item) => (
+                item.rename
+                    .as_ref()
+                    .map_or(&item.ident, |(_, rename)| rename),
+                false,
+            ),
+            _ => continue,
+        };
+        names.insert(clean_ident(ident), module);
+    }
+    names
+}
+
+fn use_bound_names(tree: &syn::UseTree, last: Option<&syn::Ident>, out: &mut BTreeSet<String>) {
+    match tree {
+        syn::UseTree::Path(path) => use_bound_names(&path.tree, Some(&path.ident), out),
+        syn::UseTree::Name(name) if name.ident == "self" => {
+            if let Some(last) = last {
+                out.insert(clean_ident(last));
+            }
+        }
+        syn::UseTree::Name(name) => {
+            out.insert(clean_ident(&name.ident));
+        }
+        syn::UseTree::Rename(rename) => {
+            out.insert(clean_ident(&rename.rename));
+        }
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                use_bound_names(tree, last, out);
+            }
+        }
+    }
+}
+
+/// What the module being renamed is and what it becomes.
+struct RustTarget<'a> {
+    /// Its path in its crate.
+    module: &'a [String],
+    name: &'a str,
+    new_name: &'a str,
+    /// The crate name other crates reach it through, when its crate is a library.
+    lib: Option<&'a str>,
+    /// The paths of the out-of-line modules its crate declares.
+    known: &'a BTreeSet<Vec<String>>,
+    /// A dependency shares the module's name, so `name::` may be that crate.
+    shared_name: bool,
+}
+
+/// A name a scope binds to a module path that leads to the target.
+#[derive(Clone)]
+struct Bound {
+    path: Vec<String>,
+    /// The name is the module's own and is renamed with it.
+    follows: bool,
+}
+
+/// One module body or block: the type-namespace items it declares, the names
+/// its `use` items bind and the modules it glob-imports.
+#[derive(Default)]
+struct RustScope {
+    /// A module body's path in its crate; `None` for a block.
+    module: Option<Vec<String>>,
+    items: BTreeMap<String, bool>,
+    /// Every name its `use` items bind, wherever they lead.
+    imported: BTreeSet<String>,
+    bindings: BTreeMap<String, Bound>,
+    globs: Vec<Vec<String>>,
+}
+
+/// What a scope makes of a name: nothing, something other than a path to the
+/// target, or a module path and whether the name follows the rename.
+enum Named {
+    Nothing,
+    Other,
+    Path(Vec<String>, bool),
+}
+
+/// Finds every path segment, `use` item and macro mention that names the
+/// target module in one file, resolving `crate::`, `self::`, `super::`, the
+/// library's name, bindings from `use` and glob imports through each scope.
+/// A path that may reach the module through an import it cannot follow is
+/// listed for review.
+struct RustVisitor<'a> {
+    text: &'a str,
+    offset: usize,
+    target: &'a RustTarget<'a>,
+    same_crate: bool,
+    module: Vec<String>,
+    scopes: Vec<RustScope>,
+    edits: Vec<(Range<usize>, String)>,
+    reviews: Vec<(usize, String, String)>,
+}
+
+impl RustVisitor<'_> {
+    fn span(&self, ident: &syn::Ident) -> Range<usize> {
+        let raw = ident.span().byte_range();
+        raw.start + self.offset..raw.end + self.offset
+    }
+
+    fn leads(&self, path: &[String]) -> bool {
+        self.target.module.starts_with(path)
+    }
+
+    /// The open module body of this file whose path is `path`.
+    fn open_module(&self, path: &[String]) -> Option<&RustScope> {
+        self.scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.module.as_deref() == Some(path))
+    }
+
+    /// Whether a path can still lead to the target: a prefix of the target's
+    /// path, or a module of this file whose imports may reach it.
+    fn reaches(&self, path: &[String]) -> bool {
+        self.leads(path) || self.open_module(path).is_some()
+    }
+
+    fn rename(&mut self, ident: &syn::Ident) {
+        let range = self.span(ident);
+        let name = self.target.name;
+        if self
+            .text
+            .get(range.clone())
+            .is_some_and(|text| text == name || text.strip_prefix("r#") == Some(name))
+        {
+            self.edits.push((range, self.target.new_name.to_owned()));
+        }
+    }
+
+    fn review(&mut self, ident: &syn::Ident, specifier: String, reason: &str) {
+        let at = self.span(ident).start;
+        self.reviews.push((at, specifier, reason.to_owned()));
+    }
+
+    /// Lists a path through the module's name that could not be resolved.
+    fn unresolved(&mut self, ident: &syn::Ident, specifier: String) {
+        self.review(
+            ident,
+            specifier,
+            "may name the moved module through an import justless could not follow; not rewritten",
+        );
+    }
+
+    /// What `name` names in `scope`: a binding, a module item, or a name a
+    /// glob brings in, following globs of module bodies open in this file.
+    fn in_scope(&self, scope: &RustScope, name: &str, depth: usize) -> Named {
+        if let Some(bound) = scope.bindings.get(name) {
+            return Named::Path(bound.path.clone(), bound.follows);
+        }
+        if let Some(&module) = scope.items.get(name) {
+            return match &scope.module {
+                Some(path) if module && self.same_crate => {
+                    let mut path = path.clone();
+                    path.push(name.to_owned());
+                    Named::Path(path, true)
+                }
+                _ => Named::Other,
+            };
+        }
+        if scope.imported.contains(name) {
+            return Named::Other;
+        }
+        for glob in &scope.globs {
+            if depth < 4
+                && let Some(source) = self.open_module(glob)
+            {
+                match self.in_scope(source, name, depth + 1) {
+                    Named::Nothing => {}
+                    found => return found,
+                }
+            }
+            let mut path = glob.clone();
+            path.push(name.to_owned());
+            if self.leads(&path) {
+                return Named::Path(path, true);
+            }
+        }
+        Named::Nothing
+    }
+
+    /// What a leading name resolves to, and whether that name is the module's
+    /// own and follows its rename.
+    fn lookup(&self, name: &str) -> Named {
+        for scope in self.scopes.iter().rev() {
+            match self.in_scope(scope, name, 0) {
+                Named::Nothing => {}
+                found => return found,
+            }
+            if scope.module.is_some() {
+                break;
+            }
+        }
+        if !self.same_crate && Some(name) == self.target.lib {
+            return Named::Path(Vec::new(), false);
+        }
+        Named::Nothing
+    }
+
+    /// Where a path's first segment leads, and whether nothing in scope
+    /// explains it.
+    fn first(&self, name: &str, leading_colon: bool) -> (Option<(Vec<String>, bool)>, bool) {
+        if leading_colon {
+            let lib = !self.same_crate && Some(name) == self.target.lib;
+            return (lib.then(|| (Vec::new(), false)), false);
+        }
+        let found = match name {
+            "crate" => self.same_crate.then(|| (Vec::new(), false)),
+            "self" => self.same_crate.then(|| (self.module.clone(), false)),
+            "super" => {
+                let mut path = self.module.clone();
+                let parent = path.pop().is_some() && self.same_crate;
+                parent.then_some((path, false))
+            }
+            "Self" => None,
+            _ => match self.lookup(name) {
+                Named::Path(path, follows) => Some((path, follows)),
+                Named::Other => None,
+                Named::Nothing => return (None, true),
+            },
+        };
+        (found, false)
+    }
+
+    /// One step of a path: `None` at the start, then each segment.
+    fn step(
+        &self,
+        base: Option<&Vec<String>>,
+        ident: &syn::Ident,
+        leading_colon: bool,
+    ) -> Option<(Vec<String>, bool)> {
+        let name = clean_ident(ident);
+        let Some(base) = base else {
+            return self.first(&name, leading_colon).0;
+        };
+        let mut path = base.clone();
+        match name.as_str() {
+            "super" => {
+                path.pop()?;
+            }
+            "self" => {}
+            _ => {
+                // A module of this file reaches a name through its imports.
+                if let Some(scope) = self.open_module(base)
+                    && let Named::Path(found, follows) = self.in_scope(scope, &name, 0)
+                {
+                    return Some((found, follows));
+                }
+                path.push(name);
+            }
+        }
+        Some((path, true))
+    }
+
+    /// Whether a step to `next` through `ident` is one to list: the module's
+    /// name, reached through a path that names no known module.
+    fn lost(&self, ident: &syn::Ident, next: &[String]) -> bool {
+        clean_ident(ident) == self.target.name
+            && self.same_crate
+            && !self.target.known.contains(next)
+            && next != self.target.module
+    }
+
+    /// Whether a leading `name` that nothing in scope explains should be
+    /// listed: the module's name, in a file that can reach it.
+    fn lost_first(&self, ident: &syn::Ident) -> bool {
+        clean_ident(ident) == self.target.name
+            && !self.target.shared_name
+            && (self.same_crate || self.target.lib.is_some_and(|lib| self.text.contains(lib)))
+    }
+
+    /// Checks the first `usable` segments of `path`: a segment that turns its
+    /// prefix into the target module is renamed.
+    fn check_segments(&mut self, path: &syn::Path, usable: usize) {
+        let leading = path.leading_colon.is_some();
+        let segments: Vec<&syn::PathSegment> = path.segments.iter().collect();
+        let mut base: Option<Vec<String>> = None;
+        for (at, segment) in segments.iter().enumerate().take(usable) {
+            let shown = || {
+                let parts: Vec<String> = segments[..=at]
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                format!("{}::…", parts.join("::"))
+            };
+            let next = match &base {
+                None => {
+                    let (found, unexplained) = self.first(&clean_ident(&segment.ident), leading);
+                    if found.is_none() && unexplained && self.lost_first(&segment.ident) {
+                        self.unresolved(&segment.ident, shown());
+                    }
+                    found
+                }
+                Some(_) => self.step(base.as_ref(), &segment.ident, leading),
+            };
+            let Some((next, follows)) = next else {
+                return;
+            };
+            if next.as_slice() == self.target.module {
+                if follows && clean_ident(&segment.ident) == self.target.name {
+                    self.rename(&segment.ident);
+                }
+                return;
+            }
+            if base.is_some() && self.lost(&segment.ident, &next) {
+                self.unresolved(&segment.ident, shown());
+                return;
+            }
+            if !self.reaches(&next) {
+                return;
+            }
+            base = Some(next);
+        }
+    }
+
+    fn check_path(&mut self, path: &syn::Path) {
+        self.check_segments(path, path.segments.len().saturating_sub(1));
+    }
+
+    /// The first step of a `use` tree, listing a leading module name that
+    /// nothing explains.
+    fn use_step(
+        &mut self,
+        base: Option<&Vec<String>>,
+        ident: &syn::Ident,
+        leading_colon: bool,
+    ) -> Option<(Vec<String>, bool)> {
+        if base.is_some() {
+            let next = self.step(base, ident, leading_colon)?;
+            if next.0.as_slice() != self.target.module && self.lost(ident, &next.0) {
+                self.unresolved(ident, format!("use …::{}", self.target.name));
+                return None;
+            }
+            return Some(next);
+        }
+        let (found, unexplained) = self.first(&clean_ident(ident), leading_colon);
+        if found.is_none() && unexplained && self.lost_first(ident) {
+            self.unresolved(ident, format!("use {}::…", self.target.name));
+        }
+        found
+    }
+
+    /// Rewrites a `use` tree's segments that name the target.
+    fn check_use(
+        &mut self,
+        tree: &syn::UseTree,
+        base: Option<Vec<String>>,
+        leading_colon: bool,
+        public: bool,
+    ) {
+        let reexport = "re-exports the module under its own name, which is now the new name; check users of the re-export";
+        match tree {
+            syn::UseTree::Path(path) => {
+                let Some((next, follows)) =
+                    self.use_step(base.as_ref(), &path.ident, leading_colon)
+                else {
+                    return;
+                };
+                if next.as_slice() == self.target.module {
+                    if follows && clean_ident(&path.ident) == self.target.name {
+                        self.rename(&path.ident);
+                        if public && use_tree_reexports_self(&path.tree) {
+                            self.review(
+                                &path.ident,
+                                format!("pub use …::{}", self.target.name),
+                                reexport,
+                            );
+                        }
+                    }
+                    return;
+                }
+                if self.reaches(&next) {
+                    self.check_use(&path.tree, Some(next), false, public);
+                }
+            }
+            syn::UseTree::Name(name) => {
+                if name.ident == "self" || base.is_none() {
+                    return;
+                }
+                if let Some((next, follows)) =
+                    self.use_step(base.as_ref(), &name.ident, leading_colon)
+                    && next.as_slice() == self.target.module
+                    && follows
+                    && clean_ident(&name.ident) == self.target.name
+                {
+                    self.rename(&name.ident);
+                    if public {
+                        self.review(
+                            &name.ident,
+                            format!("pub use …::{}", self.target.name),
+                            reexport,
+                        );
+                    }
+                }
+            }
+            syn::UseTree::Rename(rename) => {
+                if rename.ident == "self" || base.is_none() {
+                    return;
+                }
+                if let Some((next, follows)) =
+                    self.use_step(base.as_ref(), &rename.ident, leading_colon)
+                    && next.as_slice() == self.target.module
+                    && follows
+                    && clean_ident(&rename.ident) == self.target.name
+                {
+                    self.rename(&rename.ident);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+            syn::UseTree::Group(group) => {
+                for tree in &group.items {
+                    self.check_use(tree, base.clone(), leading_colon, public);
+                }
+            }
+        }
+    }
+
+    /// Collects the bindings a `use` tree adds to `scope`.
+    fn bind_use(
+        &self,
+        tree: &syn::UseTree,
+        base: Option<Vec<String>>,
+        leading_colon: bool,
+        scope: &mut RustScope,
+    ) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                if let Some((next, _)) = self.step(base.as_ref(), &path.ident, leading_colon)
+                    && self.reaches(&next)
+                {
+                    let last = Some(clean_ident(&path.ident));
+                    self.bind_use_inner(&path.tree, next, last, scope);
+                }
+            }
+            other => {
+                if let Some(base) = base {
+                    self.bind_use_inner(other, base, None, scope);
+                } else if let syn::UseTree::Name(name) = other
+                    && let Some((path, follows)) =
+                        self.first(&clean_ident(&name.ident), leading_colon).0
+                    && self.leads(&path)
+                {
+                    let own = path.as_slice() == self.target.module && follows;
+                    scope
+                        .bindings
+                        .insert(clean_ident(&name.ident), Bound { path, follows: own });
+                } else if let syn::UseTree::Rename(rename) = other
+                    && let Some((path, _)) =
+                        self.first(&clean_ident(&rename.ident), leading_colon).0
+                    && self.leads(&path)
+                {
+                    scope.bindings.insert(
+                        clean_ident(&rename.rename),
+                        Bound {
+                            path,
+                            follows: false,
+                        },
+                    );
+                } else if let syn::UseTree::Group(group) = other {
+                    for tree in &group.items {
+                        self.bind_use(tree, None, leading_colon, scope);
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_use_inner(
+        &self,
+        tree: &syn::UseTree,
+        base: Vec<String>,
+        last: Option<String>,
+        scope: &mut RustScope,
+    ) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                if let Some((next, _)) = self.step(Some(&base), &path.ident, false)
+                    && self.reaches(&next)
+                {
+                    self.bind_use_inner(&path.tree, next, Some(clean_ident(&path.ident)), scope);
+                }
+            }
+            syn::UseTree::Name(name) => {
+                let (bound, path, own) = if name.ident == "self" {
+                    let Some(last) = last else {
+                        return;
+                    };
+                    (last, base, true)
+                } else {
+                    let Some((path, follows)) = self.step(Some(&base), &name.ident, false) else {
+                        return;
+                    };
+                    (clean_ident(&name.ident), path, follows)
+                };
+                if self.leads(&path) {
+                    let follows =
+                        own && path.as_slice() == self.target.module && bound == self.target.name;
+                    scope.bindings.insert(bound, Bound { path, follows });
+                }
+            }
+            syn::UseTree::Rename(rename) => {
+                let path = if rename.ident == "self" {
+                    Some(base)
+                } else {
+                    self.step(Some(&base), &rename.ident, false)
+                        .map(|(path, _)| path)
+                };
+                if let Some(path) = path
+                    && self.leads(&path)
+                    && rename.rename != "_"
+                {
+                    scope.bindings.insert(
+                        clean_ident(&rename.rename),
+                        Bound {
+                            path,
+                            follows: false,
+                        },
+                    );
+                }
+            }
+            syn::UseTree::Glob(_) => {
+                if self.reaches(&base) && base.as_slice() != self.target.module {
+                    scope.globs.push(base);
+                }
+            }
+            syn::UseTree::Group(group) => {
+                for tree in &group.items {
+                    self.bind_use_inner(tree, base.clone(), last.clone(), scope);
+                }
+            }
+        }
+    }
+
+    /// Opens a scope for `items`, resolving its `use` bindings, which may
+    /// build on each other, until they settle.
+    fn open(&mut self, items: &[&syn::Item], module: bool) {
+        let mut imported = BTreeSet::new();
+        for item in items {
+            if let syn::Item::Use(item) = item {
+                use_bound_names(&item.tree, None, &mut imported);
+            }
+        }
+        self.scopes.push(RustScope {
+            module: module.then(|| self.module.clone()),
+            items: type_names(items),
+            imported,
+            ..RustScope::default()
+        });
+        for _ in 0..4 {
+            let mut scope = RustScope::default();
+            for item in items {
+                if let syn::Item::Use(item) = item {
+                    self.bind_use(&item.tree, None, item.leading_colon.is_some(), &mut scope);
+                }
+            }
+            let top = self.scopes.last_mut().expect("scope just pushed");
+            let settled =
+                top.bindings.len() == scope.bindings.len() && top.globs.len() == scope.globs.len();
+            top.bindings = scope.bindings;
+            top.globs = scope.globs;
+            if settled {
+                break;
+            }
+        }
+    }
+}
+
+/// What a token stream says about a module: the first identifier `name` joined
+/// to a `::`, the first string literal that spells a path through `name`, and
+/// whether the identifier `lib` appears.
+#[derive(Default)]
+struct TokenScan {
+    path: Option<proc_macro2::Ident>,
+    literal: Option<proc_macro2::Literal>,
+    lib: bool,
+}
+
+fn scan_tokens(tokens: proc_macro2::TokenStream, name: &str, lib: Option<&str>) -> TokenScan {
+    use proc_macro2::TokenTree;
+    let flat: Vec<TokenTree> = tokens.into_iter().collect();
+    let colon = |token: Option<&TokenTree>| matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ':');
+    let mut scan = TokenScan::default();
+    for (at, token) in flat.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                let inner = scan_tokens(group.stream(), name, lib);
+                scan.lib |= inner.lib;
+                if scan.path.is_none() {
+                    scan.path = inner.path;
+                }
+                if scan.literal.is_none() {
+                    scan.literal = inner.literal;
+                }
+            }
+            TokenTree::Ident(ident) => {
+                let text = ident.to_string();
+                let text = text.strip_prefix("r#").unwrap_or(&text);
+                scan.lib |= Some(text) == lib;
+                let joined = colon(flat.get(at + 1)) && colon(flat.get(at + 2))
+                    || at >= 2 && colon(flat.get(at - 1)) && colon(flat.get(at - 2));
+                if text == name && joined && scan.path.is_none() {
+                    scan.path = Some(ident.clone());
+                }
+            }
+            TokenTree::Literal(literal) => {
+                let text = literal.to_string();
+                let spelled = text
+                    .strip_prefix('"')
+                    .and_then(|text| text.strip_suffix('"'))
+                    .is_some_and(|value| {
+                        let parts: Vec<&str> = value.split("::").collect();
+                        parts.len() > 1
+                            && parts.contains(&name)
+                            && parts.iter().all(|part| {
+                                rust_identifier(part)
+                                    || *part == "crate"
+                                    || *part == "self"
+                                    || *part == "super"
+                            })
+                    });
+                if spelled && scan.literal.is_none() {
+                    scan.literal = Some(literal.clone());
+                }
+            }
+            TokenTree::Punct(_) => {}
+        }
+    }
+    scan
+}
+
+/// Standard macros whose arguments are comma-separated expressions.
+const EXPRESSION_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "format",
+    "format_args",
+    "write",
+    "writeln",
+    "panic",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "dbg",
+    "vec",
+];
+
+/// Whether a `use` subtree under the module re-exports it as itself, as in
+/// `pub use crate::old::{self}`.
+fn use_tree_reexports_self(tree: &syn::UseTree) -> bool {
+    match tree {
+        syn::UseTree::Name(name) => name.ident == "self",
+        syn::UseTree::Group(group) => group.items.iter().any(use_tree_reexports_self),
+        _ => false,
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for RustVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        for attribute in &node.attrs {
+            self.visit_attribute(attribute);
+        }
+        self.visit_visibility(&node.vis);
+        if let Some((_, items)) = &node.content {
+            self.module.push(clean_ident(&node.ident));
+            let refs: Vec<&syn::Item> = items.iter().collect();
+            self.open(&refs, true);
+            for item in items {
+                self.visit_item(item);
+            }
+            self.scopes.pop();
+            self.module.pop();
+        }
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let items: Vec<&syn::Item> = node
+            .stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                syn::Stmt::Item(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        self.open(&items, false);
+        syn::visit::visit_block(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let public = !matches!(node.vis, syn::Visibility::Inherited);
+        self.check_use(&node.tree, None, node.leading_colon.is_some(), public);
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        self.check_path(node);
+        syn::visit::visit_path(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        for attribute in &node.attrs {
+            self.visit_attribute(attribute);
+        }
+        match &node.qself {
+            Some(qself) => {
+                self.visit_type(&qself.ty);
+                self.check_segments(&node.path, qself.position);
+                for segment in &node.path.segments {
+                    self.visit_path_arguments(&segment.arguments);
+                }
+            }
+            None => self.visit_path(&node.path),
+        }
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        match &node.qself {
+            Some(qself) => {
+                self.visit_type(&qself.ty);
+                self.check_segments(&node.path, qself.position);
+                for segment in &node.path.segments {
+                    self.visit_path_arguments(&segment.arguments);
+                }
+            }
+            None => self.visit_path(&node.path),
+        }
+    }
+
+    fn visit_vis_restricted(&mut self, node: &'ast syn::VisRestricted) {
+        self.check_segments(&node.path, node.path.segments.len());
+    }
+
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if let syn::Meta::List(list) = &node.meta {
+            let lib = if self.same_crate {
+                None
+            } else {
+                self.target.lib
+            };
+            let scan = scan_tokens(list.tokens.clone(), self.target.name, lib);
+            let at = match (scan.path, scan.literal) {
+                (Some(ident), _) if lib.is_none() || scan.lib => {
+                    Some(ident.span().byte_range().start)
+                }
+                (_, Some(literal)) => Some(literal.span().byte_range().start),
+                _ => None,
+            };
+            if let Some(at) = at {
+                let shown = node.path().segments.last().map_or_else(
+                    || "attribute".to_owned(),
+                    |segment| format!("#[{}]", segment.ident),
+                );
+                self.reviews.push((
+                    at + self.offset,
+                    shown,
+                    format!(
+                        "attribute names `{}` in its tokens; attributes are not rewritten",
+                        self.target.name
+                    ),
+                ));
+            }
+        }
+        syn::visit::visit_attribute(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.visit_path(&node.path);
+        // The standard macros that take expressions are parsed as such, so
+        // their paths are found like any other.
+        let segments: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let standard = match segments.as_slice() {
+            [name] => EXPRESSION_MACROS.contains(&name.as_str()),
+            [krate, name] => {
+                matches!(krate.as_str(), "std" | "core" | "alloc")
+                    && EXPRESSION_MACROS.contains(&name.as_str())
+            }
+            _ => false,
+        };
+        if standard
+            && let Ok(arguments) = node.parse_body_with(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            )
+        {
+            for argument in &arguments {
+                self.visit_expr(argument);
+            }
+            return;
+        }
+        let lib = if self.same_crate {
+            None
+        } else {
+            self.target.lib
+        };
+        let scan = scan_tokens(node.tokens.clone(), self.target.name, lib);
+        if let Some(ident) = scan.path.filter(|_| lib.is_none() || scan.lib) {
+            let start = ident.span().byte_range().start + self.offset;
+            let shown = node.path.segments.last().map_or_else(
+                || "macro".to_owned(),
+                |segment| format!("{}!", segment.ident),
+            );
+            self.reviews.push((
+                start,
+                shown,
+                format!(
+                    "macro tokens name `{}::`; macros are not rewritten",
+                    self.target.name
+                ),
+            ));
+        }
+    }
+}
+
+impl Planner<'_> {
+    /// The Cargo package around OLD: its crate roots, library name and the
+    /// target paths its manifest names.
+    fn rust_roots(&self) -> RustTree {
+        let mut dir = parent_dir(&self.old).to_owned();
+        loop {
+            let manifest = join_dir(&dir, "Cargo.toml");
+            if let Ok(text) = fs::read_to_string(self.ws.root.join(&manifest))
+                && let Ok(document) = text.parse::<toml_edit::DocumentMut>()
+                && document.get("package").is_some()
+            {
+                return self.package_roots(&dir, &manifest, &text, &document);
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(&dir).to_owned();
+        }
+        // Without a manifest, each `lib.rs` or `main.rs` above OLD is a root.
+        let mut roots = Vec::new();
+        let mut dir = parent_dir(&self.old).to_owned();
+        loop {
+            for (name, lib) in [("lib.rs", true), ("main.rs", false)] {
+                let file = join_dir(&dir, name);
+                if self.before.contains(&file) {
+                    roots.push(RustRoot { file, lib });
+                }
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(&dir).to_owned();
+        }
+        RustTree {
+            roots,
+            ..RustTree::default()
+        }
+    }
+
+    fn package_roots(
+        &self,
+        dir: &str,
+        manifest: &str,
+        text: &str,
+        document: &toml_edit::DocumentMut,
+    ) -> RustTree {
+        let inside = |relative: &str| {
+            clean_relative(&relative.replace('\\', "/")).map(|relative| join_dir(dir, &relative))
+        };
+        let mut roots: Vec<RustRoot> = Vec::new();
+        let push = |roots: &mut Vec<RustRoot>, file: String, lib: bool| {
+            if self.before.contains(&file) && !roots.iter().any(|root| root.file == file) {
+                roots.push(RustRoot { file, lib });
+            }
+        };
+        let mut mentions = Vec::new();
+        let mut explicit = Vec::new();
+        let lib_path = document
+            .get("lib")
+            .and_then(|lib| lib.get("path"))
+            .and_then(|path| path.as_str());
+        if let Some(path) = lib_path {
+            explicit.push(path.to_owned());
+        }
+        let lib_file = inside(lib_path.unwrap_or("src/lib.rs"));
+        let mut lib_name = None;
+        if let Some(file) = lib_file
+            && self.before.contains(&file)
+        {
+            lib_name = document
+                .get("lib")
+                .and_then(|lib| lib.get("name"))
+                .and_then(|name| name.as_str())
+                .or_else(|| {
+                    document
+                        .get("package")
+                        .and_then(|package| package.get("name"))
+                        .and_then(|name| name.as_str())
+                })
+                .map(|name| name.replace('-', "_"));
+            push(&mut roots, file, true);
+        }
+        for section in ["bin", "test", "example", "bench"] {
+            if let Some(tables) = document
+                .get(section)
+                .and_then(|item| item.as_array_of_tables())
+            {
+                for table in tables {
+                    if let Some(path) = table.get("path").and_then(|path| path.as_str()) {
+                        explicit.push(path.to_owned());
+                        if let Some(file) = inside(path) {
+                            push(&mut roots, file, false);
+                        }
+                    }
+                }
+            }
+        }
+        let build = document
+            .get("package")
+            .and_then(|package| package.get("build"))
+            .and_then(|build| build.as_str())
+            .unwrap_or("build.rs");
+        for fixed in ["src/main.rs", build] {
+            if let Some(file) = inside(fixed) {
+                push(&mut roots, file, false);
+            }
+        }
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let auto: Vec<String> = self
+            .before
+            .iter()
+            .filter_map(|file| {
+                let relative = file.strip_prefix(&prefix)?;
+                let parts = segments(relative);
+                let rust = relative.ends_with(".rs");
+                let root = match parts.as_slice() {
+                    ["src", "bin", _] | ["tests", _] | ["examples", _] | ["benches", _] => rust,
+                    ["src", "bin", _, "main.rs"] | ["examples", _, "main.rs"] => true,
+                    _ => false,
+                };
+                root.then(|| file.clone())
+            })
+            .collect();
+        for file in auto {
+            push(&mut roots, file, false);
+        }
+        for path in explicit {
+            if inside(&path).as_deref() == Some(self.old.as_str()) {
+                let line = text
+                    .lines()
+                    .position(|line| line.contains(&path))
+                    .map_or(1, |at| at + 1);
+                mentions.push((manifest.to_owned(), line, path));
+            }
+        }
+        let mut deps = BTreeSet::new();
+        let mut tables: Vec<&toml_edit::Item> =
+            ["dependencies", "dev-dependencies", "build-dependencies"]
+                .iter()
+                .filter_map(|key| document.get(key))
+                .collect();
+        if let Some(targets) = document.get("target").and_then(|item| item.as_table_like()) {
+            for (_, target) in targets.iter() {
+                for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(table) = target.get(key) {
+                        tables.push(table);
+                    }
+                }
+            }
+        }
+        for table in tables {
+            if let Some(table) = table.as_table_like() {
+                deps.extend(table.iter().map(|(name, _)| name.replace('-', "_")));
+            }
+        }
+        RustTree {
+            roots,
+            lib_name,
+            manifest_mentions: mentions,
+            deps,
+            ..RustTree::default()
+        }
+    }
+
+    /// Every crate's module tree, following `mod` items from each root.
+    fn rust_tree(&self) -> RustTree {
+        let mut tree = self.rust_roots();
+        for index in 0..tree.roots.len() {
+            let mut queue = std::collections::VecDeque::from([(
+                tree.roots[index].file.clone(),
+                Vec::<String>::new(),
+                true,
+            )]);
+            let mut seen = BTreeSet::new();
+            while let Some((file, module, mod_rs)) = queue.pop_front() {
+                if !seen.insert(file.clone()) {
+                    continue;
+                }
+                tree.units
+                    .entry(file.clone())
+                    .or_default()
+                    .push((index, module.clone()));
+                let Some(source) = self.read(&file) else {
+                    continue;
+                };
+                let Ok(ast) = crate::rust_syntax::parse_file(&source.text) else {
+                    continue;
+                };
+                let offset = rust_offset(&source.text, &ast);
+                let mut mods = Vec::new();
+                collect_rust_mods(&ast.items, &mut Vec::new(), &source.text, offset, &mut mods);
+                let base = if mod_rs {
+                    parent_dir(&file).to_owned()
+                } else {
+                    file.strip_suffix(".rs").unwrap_or(&file).to_owned()
+                };
+                for item in mods {
+                    let inline_dir = join_dir(&base, &item.inline.join("/"));
+                    let options: Vec<String> = match &item.path_attr {
+                        Some((_, value)) => {
+                            let from = if item.inline.is_empty() {
+                                parent_dir(&file)
+                            } else {
+                                inline_dir.as_str()
+                            };
+                            join_relative(from, &value.replace('\\', "/"))
+                                .into_iter()
+                                .collect()
+                        }
+                        None => vec![
+                            join_dir(&inline_dir, &format!("{}.rs", item.name)),
+                            join_dir(&inline_dir, &format!("{}/mod.rs", item.name)),
+                        ],
+                    };
+                    let Some(child) = options
+                        .into_iter()
+                        .find(|option| self.before.contains(option))
+                    else {
+                        continue;
+                    };
+                    let mut child_module = module.clone();
+                    child_module.extend(item.inline.iter().cloned());
+                    child_module.push(item.name.clone());
+                    let child_mod_rs = item.path_attr.is_some() || file_name(&child) == "mod.rs";
+                    queue.push_back((child.clone(), child_module.clone(), child_mod_rs));
+                    tree.decls.push(RustDecl {
+                        root: index,
+                        parent: file.clone(),
+                        child,
+                        name: item.name,
+                        ident: item.ident,
+                        path_attr: item.path_attr,
+                        inline: item.inline,
+                        module: child_module,
+                        public: item.public,
+                    });
+                }
+            }
+        }
+        tree
+    }
+
+    /// Renames a Rust module within its directory, or rewrites the `#[path]`
+    /// attributes that load it. A move that would change the module tree is
+    /// refused.
+    fn plan_rust(&mut self) -> Result<()> {
+        for path in [&self.old, &self.new] {
+            ensure!(
+                !matches!(
+                    file_name(path),
+                    "lib.rs" | "main.rs" | "mod.rs" | "build.rs"
+                ),
+                "{path} is a crate root or a mod.rs file; moving it changes the module tree, which justless move does not rewrite. Move it by hand."
+            );
+        }
+        let tree = self.rust_tree();
+        let decls: Vec<&RustDecl> = tree
+            .decls
+            .iter()
+            .filter(|decl| decl.child == self.old)
+            .collect();
+        let same_dir = parent_dir(&self.old) == parent_dir(&self.new);
+        let dependents = self
+            .old_source
+            .as_ref()
+            .map(|source| rust_dependents(&source.text))
+            .unwrap_or_default();
+        let moves_dir_dependents = !same_dir
+            && (!dependents.children.is_empty()
+                || !dependents.path_attrs.is_empty()
+                || dependents.includes > 0);
+        for (manifest, line, path) in &tree.manifest_mentions {
+            self.review.push(Review {
+                file: manifest.clone(),
+                line: *line,
+                specifier: path.clone(),
+                reason: "Cargo.toml names the moved file as a target path; update it by hand"
+                    .to_owned(),
+            });
+        }
+        match decls.as_slice() {
+            [] => {
+                ensure!(
+                    !moves_dir_dependents,
+                    "{} loads modules or files relative to its directory (mod items, #[path] or include!); moving it to another directory would break them. Move it by hand.",
+                    self.old
+                );
+                if tree.roots.iter().any(|root| root.file == self.old) {
+                    self.notes.push(format!(
+                        "{} is the root of a Cargo target, which takes its name from the file",
+                        self.old
+                    ));
+                } else {
+                    self.notes.push(format!(
+                        "no mod item in this Cargo package declares {}, so no Rust paths were rewritten",
+                        self.old
+                    ));
+                }
+                Ok(())
+            }
+            [decl] if decl.path_attr.is_some() => {
+                self.plan_rust_path_attr(decl, moves_dir_dependents)
+            }
+            [decl] => self.plan_rust_rename(&tree, decl, same_dir, &dependents),
+            many => {
+                let parents: Vec<&str> = many.iter().map(|decl| decl.parent.as_str()).collect();
+                bail!(
+                    "{} is declared as a module by {} items ({}); justless move renames a Rust module declared once",
+                    self.old,
+                    many.len(),
+                    parents.join(", ")
+                )
+            }
+        }
+    }
+
+    /// A module loaded with `#[path = "…"]`: only the literal changes.
+    fn plan_rust_path_attr(&mut self, decl: &RustDecl, moves_dir_dependents: bool) -> Result<()> {
+        ensure!(
+            decl.inline.is_empty(),
+            "{} is loaded by #[path] inside an inline module in {}; move it by hand",
+            self.old,
+            decl.parent
+        );
+        ensure!(
+            !moves_dir_dependents,
+            "{} loads modules or files relative to its directory (mod items, #[path] or include!); moving it to another directory would break them. Move it by hand.",
+            self.old
+        );
+        let Some((content, value)) = &decl.path_attr else {
+            return Ok(());
+        };
+        let source = self
+            .read(&decl.parent)
+            .with_context(|| format!("read {}", decl.parent))?;
+        ensure!(
+            source.text.get(content.clone()) == Some(value.as_str()),
+            "the #[path] literal in {} uses escapes; move {} by hand",
+            decl.parent,
+            self.old
+        );
+        let from = parent_dir(&decl.parent);
+        let spec = relative_spec(from, &self.new);
+        let new_value = spec.strip_prefix("./").unwrap_or(&spec).to_owned();
+        ensure!(
+            join_relative(from, &new_value).as_deref() == Some(self.new.as_str())
+                && !new_value.contains(['"', '\\']),
+            "cannot express {} as a #[path] from {}",
+            self.new,
+            decl.parent
+        );
+        self.edit(&source, content.clone(), new_value);
+        Ok(())
+    }
+
+    /// A module declared by `mod old;`: renamed in place, with every path that
+    /// names it.
+    fn plan_rust_rename(
+        &mut self,
+        tree: &RustTree,
+        decl: &RustDecl,
+        same_dir: bool,
+        dependents: &RustDependents,
+    ) -> Result<()> {
+        let dir = parent_dir(&self.old).to_owned();
+        ensure!(
+            same_dir,
+            "{} is the Rust module `{}`, declared by `mod {};` in {}. Moving it to another directory changes the module tree, which justless move does not rewrite: rename it within {}, or load it with #[path = \"…\"] first",
+            self.old,
+            decl.name,
+            decl.name,
+            decl.parent,
+            if dir.is_empty() {
+                "the workspace root"
+            } else {
+                dir.as_str()
+            }
+        );
+        ensure!(
+            dependents.children.is_empty(),
+            "{} declares child modules ({}) in {}/, which would not move with it; move them by hand",
+            self.old,
+            dependents.children.join(", "),
+            self.old.strip_suffix(".rs").unwrap_or(&self.old)
+        );
+        let new_name = file_name(&self.new)
+            .strip_suffix(".rs")
+            .unwrap_or_default()
+            .to_owned();
+        ensure!(
+            rust_identifier(&new_name),
+            "{} would name the module `{new_name}`, which is not a usable Rust identifier",
+            self.new
+        );
+        ensure!(
+            !tree.deps.contains(&new_name) && !PRELUDE_CRATES.contains(&new_name.as_str()),
+            "`{new_name}` is also the name of a crate this package uses, so a module of that name would make its paths ambiguous; move refused"
+        );
+        let conflict = join_dir(&dir, &format!("{new_name}/mod.rs"));
+        ensure!(
+            !self.before.contains(&conflict),
+            "{conflict} exists, so `mod {new_name};` would be ambiguous; move refused"
+        );
+        let parent = self
+            .read(&decl.parent)
+            .with_context(|| format!("read {}", decl.parent))?;
+        let parent_ast = crate::rust_syntax::parse_file(&parent.text)
+            .map_err(|error| anyhow::anyhow!("parse {}: {error}", decl.parent))?;
+        let siblings = items_at(&parent_ast.items, &decl.inline).unwrap_or_default();
+        let refs: Vec<&syn::Item> = siblings.iter().collect();
+        let mut taken: BTreeSet<String> = type_names(&refs).into_keys().collect();
+        for item in siblings {
+            if let syn::Item::Use(item) = item {
+                use_bound_names(&item.tree, None, &mut taken);
+            }
+        }
+        ensure!(
+            !taken.contains(&new_name),
+            "{} already has an item named `{new_name}` beside `mod {}`; move refused",
+            decl.parent,
+            decl.name
+        );
+        if dependents.path_attrs.iter().any(|&inline| inline) {
+            self.flag(
+                &self.old.clone(),
+                1,
+                "#[path]",
+                "a #[path] inside an inline module resolves from the module's own name, which changes; check it by hand",
+            );
+        }
+        self.edit(&parent, decl.ident.clone(), new_name.clone());
+
+        let lib = tree.roots[decl.root]
+            .lib
+            .then_some(tree.lib_name.as_deref())
+            .flatten();
+        if decl.public
+            && let Some(lib) = lib
+        {
+            let reason = format!(
+                "public module of library `{lib}`: code outside this workspace that names `{lib}::{}` must change too",
+                decl.module.join("::")
+            );
+            let line = line_of(&parent.text, decl.ident.start);
+            self.flag(
+                &decl.parent,
+                line,
+                &format!("pub mod {}", decl.name),
+                reason,
+            );
+        }
+        let known: BTreeSet<Vec<String>> = tree
+            .decls
+            .iter()
+            .filter(|other| other.root == decl.root)
+            .map(|other| other.module.clone())
+            .collect();
+        let target = RustTarget {
+            module: &decl.module,
+            name: &decl.name,
+            new_name: &new_name,
+            lib,
+            known: &known,
+            shared_name: tree.deps.contains(&decl.name),
+        };
+        for file in self.files_of(Family::Rust) {
+            let unit = tree
+                .units
+                .get(&file)
+                .and_then(|units| units.iter().find(|(root, _)| *root == decl.root));
+            if unit.is_none() && lib.is_none() {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            if !source.text.contains(decl.name.as_str()) {
+                continue;
+            }
+            let Ok(ast) = crate::rust_syntax::parse_file(&source.text) else {
+                if unit.is_some() {
+                    self.flag(
+                        &file,
+                        1,
+                        &decl.name,
+                        "does not parse, so its paths to the module were not checked",
+                    );
+                }
+                continue;
+            };
+            let mut visitor = RustVisitor {
+                text: &source.text,
+                offset: rust_offset(&source.text, &ast),
+                target: &target,
+                same_crate: unit.is_some(),
+                module: unit.map(|(_, module)| module.clone()).unwrap_or_default(),
+                scopes: Vec::new(),
+                edits: Vec::new(),
+                reviews: Vec::new(),
+            };
+            let items: Vec<&syn::Item> = ast.items.iter().collect();
+            visitor.open(&items, true);
+            for item in &ast.items {
+                syn::visit::Visit::visit_item(&mut visitor, item);
+            }
+            let RustVisitor { edits, reviews, .. } = visitor;
+            for (range, new) in edits {
+                self.edit(&source, range, new);
+            }
+            for (at, specifier, reason) in reviews {
+                self.flag(&file, line_of(&source.text, at), &specifier, reason);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// String arguments of `include!`-family macros and `#[path]` values on `mod`
+/// items in one Rust file: each literal's start, its value, whether it is a
+/// `#[path]`, and the inline modules around it.
+struct LiteralPaths<'a> {
+    text: &'a str,
+    offset: usize,
+    inline: Vec<String>,
+    found: Vec<(usize, String, bool, Vec<String>)>,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for LiteralPaths<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        match &node.content {
+            None => {
+                if let Some((range, value)) = path_attribute(&node.attrs, self.text, self.offset) {
+                    self.found
+                        .push((range.start, value, true, self.inline.clone()));
+                }
+            }
+            Some((_, items)) => {
+                self.inline.push(clean_ident(&node.ident));
+                for item in items {
+                    self.visit_item(item);
+                }
+                self.inline.pop();
+            }
+        }
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let include = node.path.segments.last().is_some_and(|segment| {
+            matches!(
+                segment.ident.to_string().as_str(),
+                "include" | "include_str" | "include_bytes"
+            )
+        });
+        if include && let Ok(literal) = node.parse_body::<syn::LitStr>() {
+            let start = literal.span().byte_range().start + self.offset;
+            self.found.push((start, literal.value(), false, Vec::new()));
+        }
+    }
+}
+
+impl Planner<'_> {
+    /// Lists `include!`-family macros and `#[path]` attributes in Rust files
+    /// that name the moved file and that the plan does not already rewrite.
+    fn plan_literal_paths(&mut self) {
+        let name = file_name(&self.old).to_owned();
+        for file in self.files_of(Family::Rust) {
+            if file == self.old {
+                continue;
+            }
+            let Some(source) = self.read(&file) else {
+                continue;
+            };
+            if !source.text.contains(name.as_str()) {
+                continue;
+            }
+            let Ok(ast) = crate::rust_syntax::parse_file(&source.text) else {
+                continue;
+            };
+            let mut visitor = LiteralPaths {
+                text: &source.text,
+                offset: rust_offset(&source.text, &ast),
+                inline: Vec::new(),
+                found: Vec::new(),
+            };
+            syn::visit::Visit::visit_file(&mut visitor, &ast);
+            let dir = parent_dir(&file).to_owned();
+            let stem = file.strip_suffix(".rs").unwrap_or(&file).to_owned();
+            for (at, value, path_attr, inline) in visitor.found {
+                let value = value.replace('\\', "/");
+                let bases = if path_attr && !inline.is_empty() {
+                    vec![
+                        join_dir(&dir, &inline.join("/")),
+                        join_dir(&stem, &inline.join("/")),
+                    ]
+                } else {
+                    vec![dir.clone()]
+                };
+                let names_old = bases
+                    .iter()
+                    .any(|base| join_relative(base, &value).as_deref() == Some(self.old.as_str()));
+                let rewritten = self
+                    .files
+                    .get(&file)
+                    .is_some_and(|planned| planned.edits.iter().any(|edit| edit.bytes.start == at));
+                if names_old && !rewritten {
+                    let reason = if path_attr {
+                        "#[path] names the moved file; not rewritten"
+                    } else {
+                        "include! names the moved file; macros are not rewritten"
+                    };
+                    self.flag(&file, line_of(&source.text, at), &value, reason);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Applying
+// ---------------------------------------------------------------------------
+
+/// `text` with `edits`, sorted and disjoint, replaced, and each change's
+/// span before and after. Every edit's bytes must still hold its old text.
+fn splice(file: &str, text: &str, edits: &[Edit]) -> Result<(String, Vec<Change>)> {
+    let mut out = String::with_capacity(text.len());
+    let mut changes = Vec::with_capacity(edits.len());
+    let mut at = 0;
+    for edit in edits {
+        ensure!(
+            edit.bytes.start >= at
+                && edit.bytes.end <= text.len()
+                && text.is_char_boundary(edit.bytes.start)
+                && text.is_char_boundary(edit.bytes.end)
+                && text[edit.bytes.clone()] == edit.old,
+            "{file}:{} no longer holds `{}`; move aborted with 0 files changed",
+            edit.line,
+            edit.old
+        );
+        out.push_str(&text[at..edit.bytes.start]);
+        let start = out.len();
+        out.push_str(&edit.new);
+        changes.push(Change {
+            before: edit.bytes.clone(),
+            after: start..out.len(),
+        });
+        at = edit.bytes.end;
+    }
+    out.push_str(&text[at..]);
+    Ok((out, changes))
+}
+
+/// Refuses an edit that leaves a file its parser accepted unparseable.
+fn gate(root: &Path, file: &str, before: &str, after: &str, changes: &[Change]) -> Result<()> {
+    if let Some(Verdict::Introduced {
+        problem,
+        parsed_before: true,
+        ..
+    }) = syntax_check::judge(root, file, Some(before), after, changes, true)
+    {
+        bail!(
+            "move aborted with 0 files changed: rewriting imports would leave {file} unparseable: {}",
+            syntax_check::located(file, after, &problem)
+        );
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to`, failing rather than replacing anything at `to`.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        // A file system without the flag gets the checked rename.
+        Err(error) if error == Errno::INVAL || error == Errno::NOSYS || error == Errno::NOTSUP => {
+            move_checked(from, to)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    move_checked(from, to)
+}
+
+fn move_checked(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
+
+/// What the apply step changed, so a failure can put it back.
+#[derive(Default)]
+struct Undo {
+    created: Vec<PathBuf>,
+    moved: Option<(PathBuf, PathBuf)>,
+    written: Vec<(PathBuf, Vec<u8>, String)>,
+}
+
+impl Undo {
+    /// Restores every written file, moves the file back and removes the
+    /// directories the move created, returning what could not be undone.
+    fn rollback(self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (path, original, name) in self.written.into_iter().rev() {
+            if fs::read(&path).is_ok_and(|bytes| bytes == original) {
+                continue;
+            }
+            if let Err(error) = crate::source::write_rename_bytes(&path, &original) {
+                errors.push(format!("restore {name}: {error:#}"));
+            }
+        }
+        if let Some((new, old)) = self.moved
+            && let Err(error) = move_no_replace(&new, &old)
+        {
+            errors.push(format!(
+                "move {} back to {}: {error}",
+                new.display(),
+                old.display()
+            ));
+        }
+        for dir in self.created.iter().rev() {
+            match fs::remove_dir(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => errors.push(format!("remove {}: {error}", dir.display())),
+            }
+        }
+        errors
+    }
+}
+
+/// One file's bytes before and after its edits, ready to write.
+struct Prepared {
+    name: String,
+    path: PathBuf,
+    original: Vec<u8>,
+    edited: Vec<u8>,
+}
+
+/// Applies `plan` under the edit lock. Returns each edited file's new
+/// revision, by its path after the move.
+pub fn apply_move(workspace: &Workspace, plan: &MovePlan) -> Result<BTreeMap<String, String>> {
+    workspace.prepare_state()?;
+    let _lock = lock_state(&workspace.state.join("edit.lock"))?;
+    let old_path = workspace.root.join(&plan.old);
+    let new_path = workspace.root.join(&plan.new);
+    check_old(workspace, &plan.old)?;
+    let missing =
+        check_new(workspace, &plan.new, &plan.new).context("move aborted with 0 files changed")?;
+    let old_bytes = fs::read(&old_path).with_context(|| format!("read {}", plan.old))?;
+    ensure!(
+        digest(&old_bytes) == plan.old_digest && old_bytes == plan.old_bytes,
+        "stale plan: {} changed since the move was planned; move aborted with 0 files changed",
+        plan.old
+    );
+
+    // Phase 1: every check and edit in memory before anything changes.
+    let mut prepared = Vec::with_capacity(plan.files.len());
+    let mut revisions = BTreeMap::new();
+    for file in &plan.files {
+        let final_name = plan.final_path(file).to_owned();
+        let bytes = if file.moved {
+            old_bytes.clone()
+        } else {
+            let path = workspace.source_path(&file.path).with_context(|| {
+                format!(
+                    "{} is no longer a workspace file; move aborted with 0 files changed",
+                    file.path
+                )
+            })?;
+            fs::read(path).with_context(|| format!("read {}", file.path))?
+        };
+        ensure!(
+            digest(&bytes) == file.digest && bytes == file.original.as_bytes(),
+            "stale plan: {} changed since the move was planned; move aborted with 0 files changed",
+            file.path
+        );
+        let text = file.original.clone();
+        let (edited, changes) = splice(&file.path, &text, &file.edits)?;
+        gate(&workspace.root, &final_name, &text, &edited, &changes)?;
+        revisions.insert(
+            final_name.clone(),
+            crate::source::revision_for(&final_name, edited.as_bytes()),
+        );
+        prepared.push(Prepared {
+            path: workspace.root.join(&final_name),
+            name: final_name,
+            original: text.into_bytes(),
+            edited: edited.into_bytes(),
+        });
+    }
+
+    // Phase 2: create the parents, move the file and write each edit.
+    let mut undo = Undo::default();
+    let result = (|| -> Result<()> {
+        for dir in &missing {
+            let path = workspace.root.join(dir);
+            fs::create_dir(&path).with_context(|| format!("create {dir}"))?;
+            undo.created.push(path);
+        }
+        move_no_replace(&old_path, &new_path)
+            .with_context(|| format!("move {} to {}", plan.old, plan.new))?;
+        undo.moved = Some((new_path.clone(), old_path.clone()));
+        for item in &prepared {
+            // Recorded first, so a write that fails halfway is restored too.
+            undo.written
+                .push((item.path.clone(), item.original.clone(), item.name.clone()));
+            crate::source::write_rename_bytes(&item.path, &item.edited)
+                .with_context(|| format!("write {}", item.name))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let moved = undo.moved.is_some();
+        let errors = undo.rollback();
+        if errors.is_empty() {
+            let back = if moved {
+                format!("; moved {} back to {}", plan.new, plan.old)
+            } else {
+                String::new()
+            };
+            return Err(error.context(format!(
+                "move failed and was rolled back: every file holds its original bytes{back}; new directories removed"
+            )));
+        }
+        return Err(error.context(format!(
+            "move failed and rollback was incomplete: {}",
+            errors.join("; ")
+        )));
+    }
+    Ok(revisions)
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The plan or, with `revisions`, the applied move as compact text.
+pub fn render(plan: &MovePlan, revisions: Option<&BTreeMap<String, String>>) -> String {
+    let tag = if revisions.is_some() {
+        "move"
+    } else {
+        "move dry-run"
+    };
+    let total = plan.total_edits();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "[{tag}] {} -> {} ({} · {}, {}{})",
+        plan.old,
+        plan.new,
+        plan.language,
+        plural(plan.files.len(), "file", "files"),
+        plural(total, "edit", "edits"),
+        if revisions.is_some() { "" } else { " planned" }
+    );
+    for dir in &plan.created_dirs {
+        let _ = writeln!(out, "creates {dir}/");
+    }
+    for file in &plan.files {
+        let name = plan.final_path(file);
+        let moved = if file.moved { " (moved)" } else { "" };
+        match revisions.and_then(|revisions| revisions.get(name)) {
+            Some(revision) => {
+                let _ = writeln!(out, "{name}{moved} · rev {revision}");
+            }
+            None => {
+                let _ = writeln!(out, "{name}{moved}");
+            }
+        }
+        for edit in &file.edits {
+            let _ = writeln!(out, "  L{}: {} → {}", edit.line, edit.old, edit.new);
+        }
+    }
+    if !plan.review.is_empty() {
+        let _ = writeln!(out, "needs_manual_review ({}):", plan.review.len());
+        for item in &plan.review {
+            let _ = writeln!(
+                out,
+                "  {}:{} {}: {}",
+                item.file, item.line, item.specifier, item.reason
+            );
+        }
+    }
+    for note in &plan.notes {
+        let _ = writeln!(out, "note: {note}");
+    }
+    out
+}
+
+/// The plan or applied move as JSON.
+pub fn plan_json(plan: &MovePlan, revisions: Option<&BTreeMap<String, String>>) -> Value {
+    let files: Vec<Value> = plan
+        .files
+        .iter()
+        .map(|file| {
+            let name = plan.final_path(file);
+            let edits: Vec<Value> = file
+                .edits
+                .iter()
+                .map(|edit| {
+                    json!({
+                        "line": edit.line,
+                        "start": edit.bytes.start,
+                        "end": edit.bytes.end,
+                        "old": edit.old,
+                        "new": edit.new,
+                    })
+                })
+                .collect();
+            let mut value = json!({ "path": name, "edits": edits });
+            if file.moved {
+                value["moved_from"] = json!(plan.old);
+            }
+            if let Some(revision) = revisions.and_then(|revisions| revisions.get(name)) {
+                value["revision"] = json!(revision);
+            }
+            value
+        })
+        .collect();
+    let review: Vec<Value> = plan
+        .review
+        .iter()
+        .map(|item| {
+            json!({
+                "file": item.file,
+                "line": item.line,
+                "specifier": item.specifier,
+                "reason": item.reason,
+            })
+        })
+        .collect();
+    json!({
+        "dry_run": revisions.is_none(),
+        "old": plan.old,
+        "new": plan.new,
+        "language": plan.language,
+        "import_rewriting": plan.rewriting,
+        "created_dirs": plan.created_dirs,
+        "files": files,
+        "total_edits": plan.total_edits(),
+        "needs_manual_review": review,
+        "notes": plan.notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn workspace(files: &[(&str, &str)]) -> (TempDir, Workspace) {
+        let dir = TempDir::new().unwrap();
+        for (path, body) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let workspace = Workspace::discover(Some(dir.path())).unwrap();
+        (dir, workspace)
+    }
+
+    /// Every file under `root` outside `.justless`, with its bytes, and every
+    /// directory.
+    fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if name == ".justless" {
+                    continue;
+                }
+                if path.is_dir() {
+                    found.insert(format!("{name}/"), Vec::new());
+                    stack.push(path);
+                } else {
+                    found.insert(name, fs::read(&path).unwrap());
+                }
+            }
+        }
+        found
+    }
+
+    fn set(files: &[&str]) -> BTreeSet<String> {
+        files.iter().map(|file| (*file).to_owned()).collect()
+    }
+
+    fn edits_of(plan: &MovePlan, file: &str) -> Vec<(usize, String, String)> {
+        plan.files
+            .iter()
+            .find(|planned| plan.final_path(planned) == file)
+            .map(|planned| {
+                planned
+                    .edits
+                    .iter()
+                    .map(|edit| (edit.line, edit.old.clone(), edit.new.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn relative_paths_are_the_shortest_spelling() {
+        assert_eq!(relative_spec("src", "src/a"), "./a");
+        assert_eq!(relative_spec("src/x", "lib/y"), "../../lib/y");
+        assert_eq!(relative_spec("src", "src"), ".");
+        assert_eq!(relative_spec("src/a", "src"), "..");
+        assert_eq!(relative_spec("", "a/b"), "./a/b");
+        assert_eq!(join_relative("src/x", "../y"), Some("src/y".to_owned()));
+        assert_eq!(join_relative("src", "./a/./b"), Some("src/a/b".to_owned()));
+        assert_eq!(join_relative("src", "../../y"), None);
+        assert_eq!(clean_relative("./a/b"), Some("a/b".to_owned()));
+        assert_eq!(clean_relative("a/../b"), None);
+        assert_eq!(clean_relative("/etc/passwd"), None);
+    }
+
+    #[test]
+    fn reserved_directories_are_refused_at_any_depth() {
+        assert!(reject_reserved("src/a.ts", "src/a.ts").is_ok());
+        assert!(reject_reserved(".git/config", "x").is_err());
+        assert!(reject_reserved("vendor/lib/.git/HEAD", "x").is_err());
+        assert!(reject_reserved("a/.justless/state", "x").is_err());
+        assert!(reject_reserved("a/.GIT/x", "x").is_err());
+        assert!(reject_reserved("a/.github/x", "x").is_ok());
+    }
+
+    #[test]
+    fn script_specifiers_resolve_like_node_and_typescript() {
+        let files = set(&[
+            "src/a.ts",
+            "src/b.tsx",
+            "src/dir/index.ts",
+            "src/d.d.ts",
+            "src/e.mts",
+            "src/plain",
+        ]);
+        let found = |dir: &str, spec: &str| resolve_script(&files, dir, spec);
+        assert_eq!(
+            found("src", "./a"),
+            Some(("src/a.ts".into(), ScriptStyle::Extensionless))
+        );
+        assert_eq!(
+            found("src", "./a.ts"),
+            Some(("src/a.ts".into(), ScriptStyle::Exact))
+        );
+        assert_eq!(
+            found("src", "./a.js"),
+            Some(("src/a.ts".into(), ScriptStyle::Substituted))
+        );
+        assert_eq!(
+            found("src", "./b.jsx"),
+            Some(("src/b.tsx".into(), ScriptStyle::Substituted))
+        );
+        assert_eq!(
+            found("src", "./e.mjs"),
+            Some(("src/e.mts".into(), ScriptStyle::Substituted))
+        );
+        assert_eq!(
+            found("src", "./dir"),
+            Some(("src/dir/index.ts".into(), ScriptStyle::Directory))
+        );
+        assert_eq!(
+            found("src", "./dir/"),
+            Some(("src/dir/index.ts".into(), ScriptStyle::Directory))
+        );
+        assert_eq!(
+            found("src/dir", "."),
+            Some(("src/dir/index.ts".into(), ScriptStyle::Directory))
+        );
+        assert_eq!(
+            found("src", "./d"),
+            Some(("src/d.d.ts".into(), ScriptStyle::Extensionless))
+        );
+        assert_eq!(
+            found("src", "./plain"),
+            Some(("src/plain".into(), ScriptStyle::Exact))
+        );
+        assert_eq!(found("src", "./missing"), None);
+        assert_eq!(found("src", "../../x"), None);
+
+        let spell = script_specifier;
+        assert_eq!(
+            spell("lib", "src/a.ts", ScriptStyle::Substituted, "./a.js"),
+            "../src/a.js"
+        );
+        assert_eq!(
+            spell("src", "src/b.tsx", ScriptStyle::Substituted, "./b.jsx"),
+            "./b.jsx"
+        );
+        assert_eq!(
+            spell("src", "src/e.mts", ScriptStyle::Substituted, "./e.mjs"),
+            "./e.mjs"
+        );
+        assert_eq!(
+            spell("src", "lib/x/index.ts", ScriptStyle::Directory, "./dir/"),
+            "../lib/x/"
+        );
+        assert_eq!(
+            spell("src", "lib/x/index.ts", ScriptStyle::Directory, "./dir"),
+            "../lib/x"
+        );
+        assert_eq!(
+            spell("src", "lib/x/main.ts", ScriptStyle::Directory, "./dir"),
+            "../lib/x/main"
+        );
+        assert_eq!(
+            spell("src", "src/d.d.ts", ScriptStyle::Extensionless, "./old"),
+            "./d"
+        );
+    }
+
+    #[test]
+    fn script_specifiers_skip_comments_strings_and_templates_with_substitutions() {
+        let text = "import a from './a';\n// import b from './b';\nconst c = './c';\nconst d = require(`./d`);\nconst e = import(`./${name}`);\njest.mock('./f');\nexport * from \"./g\";\n";
+        let specs = script_specifiers(Grammar::TypeScript, text);
+        let found: Vec<(&str, bool)> = specs
+            .iter()
+            .map(|spec| (spec.value.as_str(), spec.load))
+            .collect();
+        assert_eq!(
+            found,
+            [("./a", true), ("./d", true), ("./f", false), ("./g", true)]
+        );
+        assert_eq!(&text[specs[0].content.clone()], "./a");
+    }
+
+    #[test]
+    fn python_lookup_prefers_packages_then_modules_then_namespaces() {
+        let files = set(&[
+            "pkg/__init__.py",
+            "pkg/mod.py",
+            "ns/inner.py",
+            "both.py",
+            "both/__init__.py",
+        ]);
+        let hit = |parts: &[&str]| py_lookup(&files, "", parts);
+        assert_eq!(
+            hit(&["pkg"]),
+            Some(PyHit {
+                file: Some("pkg/__init__.py".into()),
+                dir: Some("pkg".into()),
+            })
+        );
+        assert_eq!(
+            hit(&["pkg", "mod"]),
+            Some(PyHit {
+                file: Some("pkg/mod.py".into()),
+                dir: None,
+            })
+        );
+        assert_eq!(
+            hit(&["ns"]),
+            Some(PyHit {
+                file: None,
+                dir: Some("ns".into()),
+            })
+        );
+        assert_eq!(
+            hit(&["both"]).and_then(|found| found.file),
+            Some("both/__init__.py".into())
+        );
+        assert_eq!(hit(&["missing"]), None);
+        assert!(py_identifier("snake_case"));
+        assert!(!py_identifier("class"));
+        assert!(!py_identifier("kebab-case"));
+    }
+
+    #[test]
+    fn go_internal_directories_limit_their_importers() {
+        assert_eq!(go_internal_scope("a/internal/b"), Some("a".into()));
+        assert_eq!(go_internal_scope("internal/x"), Some(String::new()));
+        assert_eq!(go_internal_scope("a/b"), None);
+        assert_eq!(
+            go_internal_scope("a/internal/b/internal/c"),
+            Some("a/internal/b".into())
+        );
+    }
+
+    #[test]
+    fn rust_paths_resolve_through_scopes_globs_and_shadowing() {
+        let (_dir, ws) = workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod old;\nmod a;\nmod b;\nmod c;\nmod d;\nmod prelude;\n",
+            ),
+            ("src/old.rs", "pub fn f() {}\n"),
+            (
+                "src/c.rs",
+                "use crate::old;\n\npub fn g() {\n    old::f();\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use super::old as aliased;\n\n    #[test]\n    fn t() {\n        old::f();\n        super::old::f();\n        aliased::f();\n    }\n}\n",
+            ),
+            (
+                "src/d.rs",
+                "use crate::prelude::*;\n\npub fn h() {\n    old::f();\n}\n",
+            ),
+            ("src/prelude.rs", "pub use crate::old;\n"),
+            (
+                "src/a.rs",
+                "mod old {\n    pub fn f() {}\n}\n\npub fn g() {\n    old::f();\n    crate::old::f();\n}\n",
+            ),
+            (
+                "src/b.rs",
+                "use crate::*;\n\npub fn h() {\n    old::f();\n}\n\nfn k() {\n    use crate::old as o;\n    o::f();\n    let old = 1;\n    let _ = old;\n}\n",
+            ),
+        ]);
+        let plan = plan_move(&ws, "src/old.rs", "src/renamed.rs", true).unwrap();
+        assert_eq!(
+            edits_of(&plan, "src/lib.rs"),
+            [(1, "old".into(), "renamed".into())]
+        );
+        // `old::f()` in a.rs names its own inline module, which stays.
+        assert_eq!(
+            edits_of(&plan, "src/a.rs"),
+            [(7, "old".into(), "renamed".into())]
+        );
+        assert_eq!(
+            edits_of(&plan, "src/b.rs"),
+            [
+                (4, "old".into(), "renamed".into()),
+                (8, "old".into(), "renamed".into()),
+            ]
+        );
+        // A test module reaches the module through `use super::*`, and
+        // `super::old` through its parent's import.
+        let renamed = |line: usize| (line, "old".to_owned(), "renamed".to_owned());
+        assert_eq!(
+            edits_of(&plan, "src/c.rs"),
+            [
+                renamed(1),
+                renamed(4),
+                renamed(10),
+                renamed(14),
+                renamed(15)
+            ]
+        );
+        // A re-export is rewritten and listed; a glob through it is listed.
+        assert_eq!(edits_of(&plan, "src/prelude.rs"), [renamed(1)]);
+        assert!(edits_of(&plan, "src/d.rs").is_empty());
+        let review: Vec<(&str, usize)> = plan
+            .review
+            .iter()
+            .map(|item| (item.file.as_str(), item.line))
+            .collect();
+        assert_eq!(review, [("src/d.rs", 4), ("src/prelude.rs", 1)]);
+    }
+
+    #[test]
+    fn a_caller_changed_after_planning_aborts_with_nothing_changed() {
+        let (dir, ws) = workspace(&[
+            ("src/old.ts", "export const a = 1;\n"),
+            ("src/main.ts", "import { a } from './old';\n"),
+        ]);
+        let plan = plan_move(&ws, "src/old.ts", "lib/new.ts", true).unwrap();
+        assert_eq!(plan.total_edits(), 1);
+        fs::write(
+            dir.path().join("src/main.ts"),
+            "import { a } from './old';\n// edited\n",
+        )
+        .unwrap();
+        let before = snapshot(dir.path());
+        let error = format!("{:#}", apply_move(&ws, &plan).unwrap_err());
+        assert!(error.contains("stale plan: src/main.ts"), "{error}");
+        assert!(error.contains("0 files changed"), "{error}");
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    #[test]
+    fn a_moved_file_changed_after_planning_aborts_with_nothing_changed() {
+        let (dir, ws) = workspace(&[("src/old.ts", "export const a = 1;\n")]);
+        let plan = plan_move(&ws, "src/old.ts", "src/new.ts", true).unwrap();
+        fs::write(dir.path().join("src/old.ts"), "export const a = 2;\n").unwrap();
+        let before = snapshot(dir.path());
+        let error = format!("{:#}", apply_move(&ws, &plan).unwrap_err());
+        assert!(error.contains("stale plan: src/old.ts"), "{error}");
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    #[test]
+    fn a_destination_created_after_planning_aborts_with_nothing_changed() {
+        let (dir, ws) = workspace(&[("src/old.ts", "export const a = 1;\n")]);
+        let plan = plan_move(&ws, "src/old.ts", "src/new.ts", true).unwrap();
+        fs::write(dir.path().join("src/new.ts"), "taken\n").unwrap();
+        let before = snapshot(dir.path());
+        let error = format!("{:#}", apply_move(&ws, &plan).unwrap_err());
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    #[test]
+    fn an_edit_that_breaks_the_parse_is_refused_before_anything_changes() {
+        let (dir, ws) = workspace(&[
+            ("src/old.ts", "export const a = 1;\n"),
+            (
+                "src/main.ts",
+                "import { a } from './old';\nexport const b = a;\n",
+            ),
+        ]);
+        let mut plan = plan_move(&ws, "src/old.ts", "lib/new.ts", true).unwrap();
+        let main = plan
+            .files
+            .iter_mut()
+            .find(|file| file.path == "src/main.ts")
+            .unwrap();
+        main.edits[0].new = "x' +".to_owned();
+        let before = snapshot(dir.path());
+        let error = format!("{:#}", apply_move(&ws, &plan).unwrap_err());
+        assert!(error.contains("unparseable"), "{error}");
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    #[test]
+    fn splice_refuses_text_that_moved_under_an_edit() {
+        let edit = Edit {
+            bytes: 0..3,
+            line: 1,
+            old: "abc".into(),
+            new: "xyz".into(),
+        };
+        let (text, changes) = splice("f", "abcdef", std::slice::from_ref(&edit)).unwrap();
+        assert_eq!(text, "xyzdef");
+        assert_eq!(changes[0].after, 0..3);
+        assert!(splice("f", "abXdef", &[edit]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_restores_every_file_and_removes_new_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, ws) = workspace(&[
+            (
+                "src/old.ts",
+                "import { c } from './c';\nexport const a = c;\n",
+            ),
+            ("src/c.ts", "export const c = 1;\n"),
+            ("src/a_caller.ts", "import { a } from './old';\n"),
+            ("src/z_caller.ts", "import { a } from './old';\n"),
+        ]);
+        let plan = plan_move(&ws, "src/old.ts", "lib/deep/new.ts", true).unwrap();
+        assert_eq!(plan.files.len(), 3);
+        let locked = dir.path().join("src/z_caller.ts");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&locked).is_ok() {
+            // Running as root: permissions do not stop the write.
+            return;
+        }
+        let before = snapshot(dir.path());
+        let error = format!("{:#}", apply_move(&ws, &plan).unwrap_err());
+        assert!(error.contains("rolled back"), "{error}");
+        assert!(
+            error.contains("moved lib/deep/new.ts back to src/old.ts"),
+            "{error}"
+        );
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(!dir.path().join("lib").exists());
+    }
+}

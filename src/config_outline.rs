@@ -445,9 +445,10 @@ fn yaml_sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> 
 }
 
 /// For each 80-line text page start in `text`, return `(line_idx, hide_signature)`.
-/// Tracks active block scalars (including next-line `|`/`>`), multiline quoted/flow
-/// constructs, and enclosing sensitive ancestor keys so page-2+ fallback headers
-/// never leak PEM bodies, flow payloads, or nested credentials.
+/// Tracks active block scalars (including next-line `|`/`>` and those opened after
+/// a key it cannot read), multiline quoted/flow constructs, multiline plain scalars,
+/// and enclosing sensitive ancestor keys so page-2+ fallback headers never leak PEM
+/// bodies, flow payloads, or nested credentials.
 fn yaml_text_page_flags(
     text: &str,
     line_starts: &[usize],
@@ -459,6 +460,11 @@ fn yaml_text_page_flags(
     let mut pending_block_parent: Option<usize> = None;
     let mut quoted: Option<u8> = None;
     let mut flow_depth = 0usize;
+    // The indent of the line that opened a multiline quoted or flow construct.
+    let mut multiline_indent = 0usize;
+    // Lines more indented than this continue a plain scalar: text, not structure,
+    // such as a key body pasted unquoted after `blob:` or `-`.
+    let mut plain_parent: Option<isize> = None;
     let mut sensitive_indent: Option<usize> = None;
 
     for idx in 0..total {
@@ -483,6 +489,7 @@ fn yaml_text_page_flags(
         {
             block_indent = None;
             pending_block_parent = None;
+            plain_parent = None;
             sensitive_indent = None;
         }
 
@@ -498,9 +505,16 @@ fn yaml_text_page_flags(
         } else {
             false
         };
+        let in_plain = !in_multiline
+            && !in_block
+            && plain_parent.is_some_and(|parent| trimmed.is_empty() || indent as isize > parent);
+        if !in_multiline && !in_block && !in_plain {
+            plain_parent = None;
+        }
 
         if !in_multiline
             && !in_block
+            && !in_plain
             && !trimmed.is_empty()
             && !trimmed.starts_with('#')
             && let Some(s_ind) = sensitive_indent
@@ -515,6 +529,7 @@ fn yaml_text_page_flags(
             let hide = secret_docs.iter().any(|&(s, e)| (s..e).contains(&idx))
                 || in_multiline
                 || in_block
+                || in_plain
                 || sensitive_indent.is_some()
                 || yaml_signature_is_sensitive(line);
             pages.push((idx, hide));
@@ -522,7 +537,11 @@ fn yaml_text_page_flags(
 
         if in_multiline {
             advance_yaml_flow_and_quote(line, &mut quoted, Some(&mut flow_depth));
-        } else if !in_block && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            // A multiline quoted or flow key can close with a block indicator.
+            if quoted.is_none() && flow_depth == 0 && yaml_ends_with_block_indicator(line) {
+                block_indent = Some(multiline_indent as isize);
+            }
+        } else if !in_block && !in_plain && !trimmed.is_empty() && !trimmed.starts_with('#') {
             let content_line = if indent == 0 {
                 trimmed
                     .strip_prefix("--- ")
@@ -544,6 +563,7 @@ fn yaml_text_page_flags(
             {
                 sensitive_indent = Some(col);
             }
+            let pending = pending_block_parent;
             if indent == 0
                 && pending_block_parent.is_none()
                 && yaml_is_block_scalar_indicator(content_line)
@@ -555,10 +575,77 @@ fn yaml_text_page_flags(
                 block_indent = Some(parent as isize);
             } else {
                 advance_yaml_flow_and_quote(content_line, &mut quoted, Some(&mut flow_depth));
+                if quoted.is_some() || flow_depth > 0 {
+                    multiline_indent = indent;
+                } else if let Some(parent) = yaml_unread_block_parent(indent, content_line) {
+                    block_indent = Some(parent as isize);
+                } else {
+                    plain_parent = yaml_plain_scalar_parent(indent, content_line, pending);
+                }
             }
         }
     }
     pages
+}
+
+/// Whether a line ends with `: ` and a block scalar indicator, whatever key comes
+/// before it: an empty one in `: |`, or a flow one in `[a, b]: >-`.
+fn yaml_ends_with_block_indicator(line: &str) -> bool {
+    let clean = strip_yaml_comment(line).trim_end();
+    clean
+        .rsplit_once(": ")
+        .or_else(|| clean.rsplit_once(":\t"))
+        .is_some_and(|(_, rest)| yaml_is_block_scalar_indicator(rest))
+}
+
+/// The column a block scalar opened after a key the tracker cannot read belongs to.
+fn yaml_unread_block_parent(indent: usize, trimmed: &str) -> Option<usize> {
+    let (content, _) = yaml_strip_sequence_dashes(indent, trimmed);
+    yaml_ends_with_block_indicator(content).then(|| indent + (trimmed.len() - content.len()))
+}
+
+/// The column a plain scalar starting on this line belongs to: lines indented more
+/// continue it. `pending` is the parent a bare `key:` or `-` left for this line.
+fn yaml_plain_scalar_parent(indent: usize, trimmed: &str, pending: Option<usize>) -> Option<isize> {
+    let (content, dash_col) = yaml_strip_sequence_dashes(indent, trimmed);
+    if content == "-" {
+        return None;
+    }
+    let (parent, value) = match (yaml_mapping_key(content), dash_col) {
+        (Some((_, value)), _) => (indent + (trimmed.len() - content.len()), value),
+        (None, Some(dash_col)) => (dash_col, content),
+        // A bare scalar under `key:` or `-`, or one with no parent, which lines
+        // at its own indent continue.
+        (None, None) => match pending.filter(|&parent| parent < indent) {
+            Some(parent) => (parent, content),
+            None => {
+                let value = yaml_strip_node_props(strip_yaml_comment(content).trim());
+                return yaml_starts_plain(value).then_some(indent as isize - 1);
+            }
+        },
+    };
+    let value = yaml_strip_node_props(strip_yaml_comment(value).trim());
+    yaml_starts_plain(value).then_some(parent as isize)
+}
+
+/// Whether a value is a plain scalar, which can go on over more indented lines.
+fn yaml_starts_plain(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with(['"', '\'', '{', '[', '|', '>', '#'])
+}
+
+/// `trimmed` without the `- ` (or `-\t`) markers of the sequence entries it opens,
+/// and the column of the last marker.
+fn yaml_strip_sequence_dashes(indent: usize, trimmed: &str) -> (&str, Option<usize>) {
+    let mut content = trimmed;
+    let mut dash_col = None;
+    while let Some(rest) = content
+        .strip_prefix("- ")
+        .or_else(|| content.strip_prefix("-\t"))
+    {
+        dash_col = Some(indent + (trimmed.len() - content.len()));
+        content = rest.trim_start_matches([' ', '\t']);
+    }
+    (content, dash_col)
 }
 
 fn yaml_sensitive_ancestor_col(indent: usize, trimmed: &str) -> Option<usize> {
@@ -689,6 +776,7 @@ fn yaml_text_names_credential(lower: &str) -> bool {
         "private.key",
         "privatekey",
         "private",
+        "passcode",
     ];
     if SUBSTRINGS.iter().any(|word| lower.contains(word)) {
         return true;
@@ -707,9 +795,57 @@ fn yaml_key_names_credential(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     key.eq_ignore_ascii_case("authorization")
         || yaml_text_names_credential(&lower)
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| matches!(part, "key" | "auth" | "cert" | "signing" | "bearer"))
+        || yaml_key_words(key).iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "key"
+                    | "auth"
+                    | "cert"
+                    | "signing"
+                    | "bearer"
+                    | "pass"
+                    | "pwd"
+                    | "pw"
+                    | "creds"
+                    | "cred"
+                    | "cookie"
+                    | "jwt"
+                    | "dsn"
+            )
+        })
+}
+
+/// The lowercased words of a key, split at punctuation, where case changes in
+/// `masterKey`, before an acronym's last capital in `HMACKey`, and around digits in
+/// `aes256Key`. `keyboardLayout` holds no `key` word, so it stays a name.
+fn yaml_key_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (index, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        if let Some(&previous) = index.checked_sub(1).and_then(|i| chars.get(i))
+            && previous.is_ascii_alphanumeric()
+        {
+            let next_lower = chars.get(index + 1).is_some_and(char::is_ascii_lowercase);
+            let boundary = (previous.is_ascii_lowercase() && c.is_ascii_uppercase())
+                || (previous.is_ascii_uppercase() && c.is_ascii_uppercase() && next_lower)
+                || previous.is_ascii_digit() != c.is_ascii_digit();
+            if boundary && !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        }
+        word.push(c.to_ascii_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
 }
 
 fn yaml_key_is_escaped(raw_line: &str, key: &str) -> bool {
@@ -2170,6 +2306,12 @@ fn workflow_step_label(
     } else {
         format!("step-{ordinal}")
     };
+    // A label shows even where the step's signature is hidden. One whose text holds
+    // a secret value, as a run's redaction finds it, gives way to the ordinal;
+    // words that only name a credential, as in `Create GitHub App token`, stay.
+    if crate::redact::finds_secret(&raw_label) {
+        return (format!("step-{ordinal}"), has_named_or_uses);
+    }
     (clip_label(&compact_ws(&raw_label), 72), has_named_or_uses)
 }
 
@@ -10054,5 +10196,161 @@ mod tests {
         let out = shown("benign-list.yaml", benign);
         assert!(out.contains("kind: List"), "lost benign kind:\n{out}");
         assert!(out.contains("label: demo"), "lost benign label:\n{out}");
+    }
+
+    /// The outline a reader sees for `text`, text pages included.
+    fn outline_page(file: &str, text: &str) -> String {
+        let mut snap = crate::source::Snapshot::from_text(file, text.to_owned());
+        snap.index(file).unwrap();
+        snap.page("", None, 400, 1 << 20).unwrap().display()
+    }
+
+    #[test]
+    fn workflow_step_labels_with_secrets_fall_back_to_their_ordinal() {
+        let token = concat!("gh", "p_", "mYbMOCjhPQfIpGuLh", "bJrKCdAVItnFFNRPFVw");
+        let password = concat!("Zq9xK2", "mW7pL4");
+        let header = concat!("9f86d081884c7d65", "9a2feaa0c55ad015");
+        let clone = format!("https://bot:{}@github.com/acme/private-repo", password);
+        let auth = format!("Authorization: token {}", header);
+        let wf = [
+            "name: ci",
+            "on: [push]",
+            "jobs:",
+            "  build:",
+            "    runs-on: ubuntu-latest",
+            "    steps:",
+            "      - uses: actions/checkout@v4",
+            &format!("      - run: git clone {clone}"),
+            "      - run: |",
+            &format!("          echo {token} | docker login ghcr.io -u bot --password-stdin"),
+            "          make build",
+            &format!("      - run: curl -H \"{auth}\" https://api.github.com/user"),
+            &format!("      - name: Login with {token}"),
+            "        run: make login",
+            "      - name: Create GitHub App token",
+            "        uses: actions/create-github-app-token@v1",
+            "      - uses: aws-actions/configure-aws-credentials@v4",
+            "      - run: echo \"${{ secrets.DEPLOY_TOKEN }}\" | docker login -u bot --password-stdin",
+            "",
+        ]
+        .join("\n");
+        let file = ".github/workflows/ci.yml";
+        let found = sections(file, &wf, &line_starts(&wf));
+        assert_section_invariants(&wf, &found);
+        let steps: Vec<&str> = found
+            .iter()
+            .filter(|s| s.kind == "step")
+            .map(|s| s.name.as_str())
+            .collect();
+        let page = outline_page(file, &wf);
+        for secret in [token, password, header] {
+            assert!(!steps.iter().any(|s| s.contains(secret)), "{steps:?}");
+            assert!(!page.contains(secret), "leaked {secret:?}:\n{page}");
+        }
+        assert_eq!(
+            steps[..7],
+            [
+                "actions/checkout@v4",
+                "step-2",
+                "step-3",
+                "step-4",
+                "step-5",
+                "Create GitHub App token",
+                "aws-actions/configure-aws-credentials@v4",
+            ]
+        );
+        // A secret reference is no secret, so that label stays.
+        assert!(
+            steps[7].starts_with("run: echo \"${{ secrets.DEPLOY_TOKEN }}\""),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn camel_case_credential_keys_hide_their_values() {
+        let leak = concat!("LEAK_", "CAMEL_77");
+        let mut text = String::new();
+        for key in [
+            "masterKey",
+            "erlangCookie",
+            "signingKey",
+            "replicaSetKey",
+            "encryptionKey",
+            "licenseKey",
+            "sessionKey",
+            "hmacKey",
+            "HMACKey",
+            "aes256Key",
+            "tlsCert",
+            "passcode",
+            "rootPw",
+            "admin_pw",
+        ] {
+            text.push_str(&format!("{key}: {leak}\n"));
+        }
+        let controls = [
+            "replicaCount: 3",
+            "imageTag: v1",
+            "keyboardLayout: us",
+            "monkey: banana",
+            "turkey: gobble",
+            "hotkeys: enabled",
+            "hotKeys: on",
+            "keyspace: users",
+            "passthrough: true",
+        ];
+        for control in controls {
+            text.push_str(control);
+            text.push('\n');
+        }
+        let out = shown("values.yaml", &text);
+        assert!(!out.contains(leak), "leaked a camelCase credential:\n{out}");
+        for control in controls {
+            assert!(out.contains(control), "hid {control:?}:\n{out}");
+        }
+        // Nested keys follow the same rule.
+        let mut nested = String::from("meilisearch:\n");
+        for i in 0..6 {
+            nested.push_str(&format!("  extra{i}:\n    a: {i}\n"));
+        }
+        nested.push_str(&format!("  masterKey: {leak}\n  replicaCount: 2\n"));
+        let out = shown("values.yaml", &nested);
+        assert!(!out.contains(leak), "leaked a nested camelCase key:\n{out}");
+    }
+
+    #[test]
+    fn text_pages_hide_untracked_block_and_plain_scalar_bodies() {
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let end = concat!("-----END ", "PRIVATE KEY-----");
+        let body = concat!("MIIEvQIBADANBgkqhkiG9w0BAQEF", "AASC");
+        let cases = [
+            (format!(": |\n  {begin}"), "  "),
+            (format!("[a, b]: |\n  {begin}"), "  "),
+            (format!("- [a, b]: >-\n    {begin}"), "    "),
+            (format!("blob: {begin}"), "  "),
+            (format!("blob:\n  {begin}"), "  "),
+            (format!("-\n  {begin}"), "  "),
+        ];
+        for (head, indent) in cases {
+            let mut doc = format!("{head}\n");
+            for i in 0..120 {
+                doc.push_str(&format!("{indent}{body}{i:04}\n"));
+            }
+            doc.push_str(&format!("{indent}{end}\n"));
+            let page = outline_page("key.yaml", &doc);
+            assert!(
+                !page.contains(body),
+                "leaked a key body:\n{page}\nfrom {head:?}"
+            );
+            assert!(page.contains("lines-81"), "{page}");
+        }
+        // Control: a page that starts after a multi-line plain scalar ends keeps its
+        // first line.
+        let mut items = String::from("- password: x\n- first\n  continued\n");
+        for i in 3..120 {
+            items.push_str(&format!("- item {i}\n"));
+        }
+        let page = outline_page("items.yaml", &items);
+        assert!(page.contains("lines-81  - item 80"), "{page}");
     }
 }

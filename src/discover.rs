@@ -513,21 +513,24 @@ impl Group {
     }
 }
 
-/// Count one command toward `groups` and toward its session's own groups in
-/// `sessions`, so `discover --all` can credit each session to one project.
+/// The commands of a session that ran in one folder: the session, and the folder
+/// as `normalized` gives it, or `None` where the transcript records none.
+pub(crate) type Part = (String, Option<PathBuf>);
+
+/// Count one command toward `groups`, and toward the part of its session that ran
+/// in `place` in `parts`, so `discover --all` can credit each command to the
+/// project it ran in.
 pub(crate) fn count(
     groups: &mut Groups,
-    sessions: &mut BTreeMap<String, Groups>,
-    session: &str,
+    parts: &mut BTreeMap<Part, Groups>,
+    (session, place): (&str, Option<&Path>),
     (route, label, bytes): (Route, &str, u64),
 ) {
     Group::add(groups, route, label, 1, bytes);
-    if !sessions.contains_key(session) {
-        sessions.insert(session.to_owned(), Groups::new());
-    }
-    if let Some(own) = sessions.get_mut(session) {
-        Group::add(own, route, label, 1, bytes);
-    }
+    let part = parts
+        .entry((session.to_owned(), place.map(Path::to_path_buf)))
+        .or_default();
+    Group::add(part, route, label, 1, bytes);
 }
 
 /// Add every command in `from` to `into`.
@@ -544,6 +547,8 @@ struct Call {
     date: String,
     /// The permission mode the transcript last recorded before the call.
     mode: Option<String>,
+    /// Where the call ran, as `normalized` gives the folder its line records.
+    place: Option<PathBuf>,
 }
 
 /// Claude Code's configuration folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
@@ -561,6 +566,16 @@ pub(crate) fn transcript_dir(root: &Path) -> Option<PathBuf> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     Some(base.join("projects").join(slug))
+}
+
+/// Whether `name` is one plain file name, which names an entry of the folder it is
+/// joined to: no separator, not `.` or `..`, and not empty or absolute.
+fn is_plain_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) && !name.contains(['/', '\\'])
 }
 
 fn is_regular_dir(path: &Path) -> bool {
@@ -777,19 +792,73 @@ fn env_non_empty(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn path_in_workspace(candidate: &str, root: &Path) -> bool {
+/// `path` as it compares with a project root, which is canonical: canonical itself
+/// where it exists, else, where it is gone, its nearest existing folder made
+/// canonical with the rest resolved by name, as none of the rest exists to be a
+/// symlink. `None` where it cannot be compared safely: a relative path, whose
+/// meaning depends on where it was used, or one that leads through a broken or
+/// looping symlink, a file or a folder that cannot be read.
+pub(crate) fn normalized(path: &Path) -> Option<PathBuf> {
+    use std::io::ErrorKind::NotFound;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
+    match path.canonicalize() {
+        Ok(canonical) => return Some(canonical),
+        Err(error) if error.kind() != NotFound => return None,
+        Err(_) => {}
+    }
+    for existing in path.ancestors().skip(1) {
+        match fs::symlink_metadata(existing) {
+            Err(error) if error.kind() == NotFound => continue,
+            Err(_) => return None,
+            Ok(_) => {}
+        }
+        let mut resolved = existing.canonicalize().ok()?;
+        for component in path.strip_prefix(existing).ok()?.components() {
+            match component {
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(name) => resolved.push(name),
+                _ => {}
+            }
+        }
+        return Some(resolved);
+    }
+    None
+}
+
+/// A folder a client recorded, as `normalized` gives it.
+fn recorded_place(candidate: &str) -> Option<PathBuf> {
     let trimmed = candidate.trim();
-    if trimmed.is_empty() {
-        return false;
+    normalized(Path::new(
+        trimmed.strip_prefix("file://").unwrap_or(trimmed),
+    ))
+}
+
+/// Where the folder `candidate` a client recorded lies, by `recorded_place`, when
+/// that is `root` or inside it. A recorded `..` or symlink never places a folder
+/// in a project it is not really in.
+fn place_in(candidate: &str, root: &Path) -> Option<PathBuf> {
+    recorded_place(candidate).filter(|place| place.starts_with(root))
+}
+
+/// Where a session ran, when it ran in `root`: of the folders a client recorded
+/// for it, the first, by `recorded_place`, when any of them lies in `root`. Every
+/// project's scan that finds the session gives it the same place, so `discover
+/// --all` credits it once.
+fn session_place<'a>(folders: impl IntoIterator<Item = &'a str>, root: &Path) -> Option<PathBuf> {
+    let mut first = None;
+    for place in folders.into_iter().filter_map(recorded_place) {
+        let inside = place.starts_with(root);
+        let start = first.get_or_insert(place);
+        if inside {
+            return Some(start.clone());
+        }
     }
-    let raw = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-    let path = Path::new(raw);
-    if path.starts_with(root) {
-        return true;
-    }
-    path.canonicalize()
-        .ok()
-        .is_some_and(|canon| canon.starts_with(root))
+    None
 }
 
 fn normalize_slug_exact(s: &str) -> String {
@@ -1064,6 +1133,23 @@ fn looks_like_secret_label_word(word: &str) -> bool {
     {
         return true;
     }
+    // A long unbroken run of letters and digits in what a label would show, as in
+    // a lowercase key, `key-…` or a hex digest with a suffix. Real program names
+    // keep theirs short between separators (`x86_64-linux-gnu-gcc`), and a label
+    // shows only a path's last part, so a hashed folder on the way to a program
+    // (`/nix/store/<hash>-python3/bin/python3`) never shows.
+    let shown = word.rsplit('/').next().unwrap_or(word);
+    if shown
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| {
+            let bytes = run.as_bytes();
+            let digit = bytes.iter().any(u8::is_ascii_digit);
+            let letter = bytes.iter().any(u8::is_ascii_alphabetic);
+            (bytes.len() >= 20 && digit && letter) || bytes.len() >= 24
+        })
+    {
+        return true;
+    }
     // High-entropy token without a known prefix (raw API keys, AWS secrets with
     // internal `/`, all-caps+digit keys, alternating-case base64url, hex digests).
     let is_path_like = word.starts_with('/') || word.starts_with("./") || word.starts_with("../");
@@ -1241,9 +1327,36 @@ pub(crate) struct AgentCoverage {
     pub install_hint: Option<&'static str>,
     pub hook_based: bool,
     pub root: Option<PathBuf>,
-    /// Each session's own commands.
-    pub sessions: BTreeMap<String, Groups>,
+    pub sessions: BTreeSet<String>,
+    /// Each session's commands by the folder each ran in.
+    pub parts: BTreeMap<Part, Groups>,
     pub groups: Groups,
+}
+
+/// A command a transcript shows, with what no project's settings change: its
+/// label, and whether its output shows that it ran through Justless.
+struct Seen {
+    command: String,
+    label: String,
+    through: bool,
+    bytes: u64,
+}
+
+impl Seen {
+    /// `None` for an empty command or one that turns Justless off.
+    fn of(command: &str, content: &Value, bytes: u64) -> Option<Self> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() || command_disables_justless(trimmed) {
+            return None;
+        }
+        let label = discover_label(trimmed);
+        Some(Self {
+            through: routed(trimmed, &label, content),
+            command: trimmed.to_owned(),
+            label,
+            bytes,
+        })
+    }
 }
 
 impl AgentCoverage {
@@ -1260,7 +1373,8 @@ impl AgentCoverage {
             install_hint,
             hook_based,
             root,
-            sessions: BTreeMap::new(),
+            sessions: BTreeSet::new(),
+            parts: BTreeMap::new(),
             groups: Groups::new(),
         }
     }
@@ -1283,31 +1397,37 @@ impl AgentCoverage {
         })
     }
 
+    /// Count `command`, which ran in `place` during `session`.
     fn record(
         &mut self,
-        session: &str,
+        at: (&str, Option<&Path>),
         command: &str,
         content: &Value,
         bytes: u64,
         exclusions: &Exclusions,
         routes: impl Fn(&str, &Exclusions) -> bool,
     ) {
-        let trimmed = command.trim();
-        if trimmed.is_empty() || command_disables_justless(trimmed) {
-            return;
+        if let Some(seen) = Seen::of(command, content, bytes) {
+            self.count_seen(at, &seen, exclusions, routes);
         }
-        let label = discover_label(trimmed);
-        let route = if routed(trimmed, &label, content) {
+    }
+
+    /// Count a command already seen, with the project's own settings.
+    fn count_seen(
+        &mut self,
+        at: (&str, Option<&Path>),
+        seen: &Seen,
+        exclusions: &Exclusions,
+        routes: impl Fn(&str, &Exclusions) -> bool,
+    ) {
+        let route = if seen.through {
             Route::ThroughJustless
         } else {
-            Route::unrouted(trimmed, &label, exclusions, false, routes)
+            Route::unrouted(&seen.command, &seen.label, exclusions, false, routes)
         };
-        count(
-            &mut self.groups,
-            &mut self.sessions,
-            session,
-            (route, &label, bytes),
-        );
+        self.sessions.insert(at.0.to_owned());
+        let counted = (route, seen.label.as_str(), seen.bytes);
+        count(&mut self.groups, &mut self.parts, at, counted);
     }
 }
 
@@ -1481,6 +1601,10 @@ enum DirMatch {
     InspectFile,
 }
 
+/// A Gemini CLI function call waiting for its response: its id, its command, when
+/// it was made, and, when it ran in the workspace, where if the chat records it.
+type PendingCall = (Option<String>, String, Option<u64>, Option<Option<PathBuf>>);
+
 fn scan_gemini_in(
     base: &Path,
     workspace: &Workspace,
@@ -1517,27 +1641,28 @@ fn scan_gemini_in(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().into_owned();
-        let dir_match =
+        // Where the project folder lies when it records one in the workspace; one
+        // named after the workspace records none.
+        let named = |place: Option<PathBuf>| match place {
+            Some(place) => (DirMatch::Matched, Some(place)),
+            None => (DirMatch::Rejected, None),
+        };
+        let (dir_match, dir_place) =
             if let Some(proj_root) = read_bounded_utf8(&proj_dir.join(".project_root"), 4096) {
-                if path_in_workspace(&proj_root, &workspace.root) {
-                    DirMatch::Matched
-                } else {
-                    DirMatch::Rejected
-                }
+                named(place_in(&proj_root, &workspace.root))
             } else if dir_name.eq_ignore_ascii_case(&root_hash) {
-                DirMatch::Matched
+                (DirMatch::Matched, None)
             } else if dir_name.len() == 64 && dir_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                DirMatch::Rejected
+                (DirMatch::Rejected, None)
             } else if let Some(paths) = project_map.get(&dir_name) {
-                if paths.iter().any(|p| path_in_workspace(p, &workspace.root)) {
-                    DirMatch::Matched
-                } else {
-                    DirMatch::Rejected
-                }
+                named(session_place(
+                    paths.iter().map(String::as_str),
+                    &workspace.root,
+                ))
             } else if slug_matches_workspace(&dir_name, &workspace.root) {
-                DirMatch::Matched
+                (DirMatch::Matched, None)
             } else {
-                DirMatch::InspectFile
+                (DirMatch::InspectFile, None)
             };
         if dir_match == DirMatch::Rejected {
             continue;
@@ -1571,17 +1696,20 @@ fn scan_gemini_in(
             let Ok(session_val) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            let session_matched = dir_match == DirMatch::Matched
-                || session_val["projectHash"]
-                    .as_str()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&root_hash))
-                || ["cwd", "workingDirectory", "workspace", "projectRoot"]
+            // Whether the session ran in the workspace, and where when its project
+            // folder or the chat records it: the folder `discover --all` records for
+            // the project folder, else the first the chat records, the same in every
+            // project's scan that finds it.
+            let own = || {
+                ["cwd", "workingDirectory", "workspace", "projectRoot"]
                     .iter()
-                    .any(|key| {
-                        session_val[*key]
-                            .as_str()
-                            .is_some_and(|p| path_in_workspace(p, &workspace.root))
-                    });
+                    .filter_map(|key| session_val[*key].as_str())
+            };
+            let session_at = (dir_match == DirMatch::Matched
+                || (session_val["projectHash"].as_str())
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&root_hash))
+                || session_place(own(), &workspace.root).is_some())
+            .then(|| dir_place.clone().or_else(|| own().find_map(recorded_place)));
             let session_id = session_val["sessionId"]
                 .as_str()
                 .map(str::to_owned)
@@ -1597,8 +1725,7 @@ fn scan_gemini_in(
                 continue;
             };
 
-            let mut pending_fc: VecDeque<(Option<String>, String, Option<u64>, bool)> =
-                VecDeque::new();
+            let mut pending_fc: VecDeque<PendingCall> = VecDeque::new();
             for msg in messages {
                 let msg_ts = parse_any_timestamp_ms(&msg["timestamp"]).or(session_ts);
                 // Format A: Gemini CLI `toolCalls` array on assistant messages.
@@ -1615,15 +1742,15 @@ fn scan_gemini_in(
                             .as_str()
                             .or_else(|| tc["args"]["dir_path"].as_str())
                             .or_else(|| tc["args"]["cwd"].as_str());
-                        let in_ws = match call_dir {
+                        let at = match call_dir {
                             Some(dir) if Path::new(dir).is_absolute() => {
-                                path_in_workspace(dir, &workspace.root)
+                                place_in(dir, &workspace.root).map(Some)
                             }
-                            _ => session_matched,
+                            _ => session_at.clone(),
                         };
-                        if !in_ws {
+                        let Some(place) = at else {
                             continue;
-                        }
+                        };
                         let ts = parse_any_timestamp_ms(&tc["timestamp"]).or(msg_ts);
                         if ts.is_some_and(|t| t < since_ms) {
                             continue;
@@ -1636,7 +1763,7 @@ fn scan_gemini_in(
                         let bytes = output.len() as u64;
                         let content = Value::String(output);
                         cov.record(
-                            &session_id,
+                            (&session_id, place.as_deref()),
                             &command,
                             &content,
                             bytes,
@@ -1660,14 +1787,14 @@ fn scan_gemini_in(
                                 .as_str()
                                 .or_else(|| fc["args"]["dir_path"].as_str())
                                 .or_else(|| fc["args"]["cwd"].as_str());
-                            let in_ws = match call_dir {
+                            let at = match call_dir {
                                 Some(dir) if Path::new(dir).is_absolute() => {
-                                    path_in_workspace(dir, &workspace.root)
+                                    place_in(dir, &workspace.root).map(Some)
                                 }
-                                _ => session_matched,
+                                _ => session_at.clone(),
                             };
                             let id = fc["id"].as_str().map(str::to_owned);
-                            pending_fc.push_back((id, command, msg_ts, in_ws));
+                            pending_fc.push_back((id, command, msg_ts, at));
                         } else if let Some(fr) = part.get("functionResponse")
                             && !pending_fc.is_empty()
                         {
@@ -1685,18 +1812,19 @@ fn scan_gemini_in(
                                         .map(|_| 0)
                                 });
                             if let Some(idx) = idx
-                                && let Some((_, command, call_ts, in_ws)) = pending_fc.remove(idx)
+                                && let Some((_, command, call_ts, at)) = pending_fc.remove(idx)
                             {
                                 let ts = msg_ts.or(call_ts);
-                                if !in_ws || ts.is_some_and(|t| t < since_ms) {
+                                let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms))
+                                else {
                                     continue;
-                                }
+                                };
                                 let output =
                                     extract_output_text(&fr["response"]).unwrap_or_default();
                                 let bytes = output.len() as u64;
                                 let content = Value::String(output);
                                 cov.record(
-                                    &session_id,
+                                    (&session_id, place.as_deref()),
                                     &command,
                                     &content,
                                     bytes,
@@ -1764,8 +1892,9 @@ fn scan_opencode_in(
         return cov;
     }
 
-    // 1. Identify matching OpenCode project IDs from `storage/project/*.json`.
-    let mut matching_projects = HashSet::new();
+    // 1. Identify matching OpenCode project IDs from `storage/project/*.json`,
+    // each with where its folder lies in the workspace.
+    let mut matching_projects = HashMap::new();
     let project_dir = storage.join("project");
     if is_regular_dir(&project_dir)
         && let Ok(entries) = fs::read_dir(&project_dir)
@@ -1778,24 +1907,24 @@ fn scan_opencode_in(
             if let Some(raw) = read_bounded_utf8(&path, 1024 * 1024)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
-                let in_ws = ["worktree", "directory", "path", "cwd"].iter().any(|k| {
-                    val[*k]
-                        .as_str()
-                        .is_some_and(|p| path_in_workspace(p, &workspace.root))
-                });
-                if in_ws
+                let keys = ["worktree", "directory", "path", "cwd"];
+                let at = session_place(
+                    keys.iter().filter_map(|k| val[*k].as_str()),
+                    &workspace.root,
+                );
+                if let Some(place) = at
                     && let Some(id) = val["id"]
                         .as_str()
                         .or_else(|| path.file_stem().and_then(|s| s.to_str()))
                 {
-                    matching_projects.insert(id.to_owned());
+                    matching_projects.insert(id.to_owned(), place);
                 }
             }
         }
     }
 
-    // 2. Identify workspace sessions from `storage/session/`.
-    let mut matching_sessions = HashSet::new();
+    // 2. Identify workspace sessions from `storage/session/`, each with where it ran.
+    let mut matching_sessions = HashMap::new();
     let mut other_sessions = HashSet::new();
     let mut session_files = Vec::new();
     collect_files_with_ext(
@@ -1817,16 +1946,17 @@ fn scan_opencode_in(
             let Some(sid) = sid else {
                 continue;
             };
-            let dir_match = ["directory", "cwd", "worktree", "path"].iter().any(|k| {
-                val[*k]
-                    .as_str()
-                    .is_some_and(|p| path_in_workspace(p, &workspace.root))
-            });
-            let proj_match = val["projectID"]
-                .as_str()
-                .is_some_and(|pid| matching_projects.contains(pid));
-            if dir_match || proj_match {
-                matching_sessions.insert(sid);
+            let own = || {
+                ["directory", "cwd", "worktree", "path"]
+                    .iter()
+                    .filter_map(|k| val[*k].as_str())
+            };
+            let project = (val["projectID"].as_str()).and_then(|pid| matching_projects.get(pid));
+            if session_place(own(), &workspace.root).is_some() || project.is_some() {
+                // The first folder the session records, else its project's, the same
+                // in every project's scan that finds it.
+                let place = own().find_map(recorded_place).or_else(|| project.cloned());
+                matching_sessions.insert(sid, place);
             } else {
                 other_sessions.insert(sid);
             }
@@ -1841,9 +1971,16 @@ fn scan_opencode_in(
     }
     let message_root = storage.join("message");
     let mut part_files = Vec::new();
+    // Where the session of each part collected through its messages ran.
+    let mut scoped_places = HashMap::new();
     let mut scoped_by_message = false;
     if is_regular_dir(&message_root) && !matching_sessions.is_empty() {
-        for sid in &matching_sessions {
+        for (sid, place) in &matching_sessions {
+            // A session id names its folder under `message/`, so only a plain file
+            // name stays inside the storage.
+            if !is_plain_name(sid) {
+                continue;
+            }
             let msg_dir = message_root.join(sid);
             if !is_regular_dir(&msg_dir) {
                 continue;
@@ -1864,6 +2001,7 @@ fn scan_opencode_in(
                     continue;
                 }
                 if let Some(mid) = path.file_stem() {
+                    let before = part_files.len();
                     collect_files_with_ext(
                         &part_root.join(mid),
                         since,
@@ -1872,6 +2010,9 @@ fn scan_opencode_in(
                         MAX_TRANSCRIPT_BYTES,
                         &mut part_files,
                     );
+                    for file in &part_files[before..] {
+                        scoped_places.insert(file.clone(), place.clone());
+                    }
                 }
             }
         }
@@ -1919,21 +2060,22 @@ fn scan_opencode_in(
         if !sid.is_empty() && other_sessions.contains(sid) {
             continue;
         }
-        let in_ws = (!sid.is_empty() && matching_sessions.contains(sid))
-            || scoped_by_message
-            || ["directory", "cwd"].iter().any(|k| {
-                part[*k]
-                    .as_str()
-                    .is_some_and(|p| path_in_workspace(p, &workspace.root))
-            })
-            || ["workdir", "cwd", "directory"].iter().any(|k| {
-                part["state"]["input"][*k]
-                    .as_str()
-                    .is_some_and(|p| path_in_workspace(p, &workspace.root))
+        // Whether the command ran in the workspace, and where: its session's place,
+        // or the first folder the part records.
+        let at = (!sid.is_empty())
+            .then(|| matching_sessions.get(sid).cloned())
+            .flatten()
+            .or_else(|| scoped_places.get(&file).cloned())
+            .or_else(|| {
+                let input = ["workdir", "cwd", "directory"].map(|k| &part["state"]["input"][k]);
+                let folders = input
+                    .into_iter()
+                    .chain(["directory", "cwd"].map(|k| &part[k]));
+                session_place(folders.filter_map(Value::as_str), &workspace.root).map(Some)
             });
-        if !in_ws {
+        let Some(place) = at else {
             continue;
-        }
+        };
         let state = &part["state"];
         let input = if state["input"].is_object() {
             &state["input"]
@@ -1969,7 +2111,7 @@ fn scan_opencode_in(
         let bytes = output.len() as u64;
         let content = Value::String(output);
         cov.record(
-            &session_label,
+            (&session_label, place.as_deref()),
             &command,
             &content,
             bytes,
@@ -2023,6 +2165,10 @@ fn cursor_line_wanted(line: &str, has_pending: bool) -> bool {
             || line.contains("\"output\""));
     may_start || may_finish
 }
+
+/// A Cursor shell call waiting for its result: its command, when it was made, and,
+/// when it ran in the workspace, where if the transcript records it.
+type CursorCall = (String, Option<u64>, Option<Option<PathBuf>>);
 
 fn scan_cursor_in(
     base: &Path,
@@ -2079,8 +2225,8 @@ fn scan_cursor_in(
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let mut pending: HashMap<String, (String, Option<u64>, bool)> = HashMap::new();
-        let mut anonymous: VecDeque<(String, Option<u64>, bool)> = VecDeque::new();
+        let mut pending: HashMap<String, CursorCall> = HashMap::new();
+        let mut anonymous: VecDeque<CursorCall> = VecDeque::new();
         for_each_jsonl_line(&file, None, |_, line| {
             let has_pending = !pending.is_empty() || !anonymous.is_empty();
             if !cursor_line_wanted(line, has_pending) {
@@ -2093,25 +2239,27 @@ fn scan_cursor_in(
                 .as_str()
                 .or_else(|| entry["workingDirectory"].as_str())
                 .or_else(|| entry["working_directory"].as_str());
-            let line_cwd_ok = match line_cwd {
+            // Whether the line's commands ran in the workspace, and where when the
+            // line records it.
+            let line_place = match line_cwd {
                 Some(cwd) if Path::new(cwd).is_absolute() => {
-                    path_in_workspace(cwd, &workspace.root)
+                    place_in(cwd, &workspace.root).map(Some)
                 }
-                _ => !require_explicit_cwd,
+                _ => (!require_explicit_cwd).then_some(None),
             };
             let line_ts = parse_any_timestamp_ms(&entry["timestamp"])
                 .or_else(|| parse_any_timestamp_ms(&entry["createdAt"]));
 
-            let check_call_cwd = |args: &Value| -> bool {
+            let check_call_cwd = |args: &Value| -> Option<Option<PathBuf>> {
                 let arg_cwd = args["working_directory"]
                     .as_str()
                     .or_else(|| args["workingDirectory"].as_str())
                     .or_else(|| args["cwd"].as_str());
                 match arg_cwd {
                     Some(cwd) if Path::new(cwd).is_absolute() => {
-                        path_in_workspace(cwd, &workspace.root)
+                        place_in(cwd, &workspace.root).map(Some)
                     }
-                    _ => line_cwd_ok,
+                    _ => line_place.clone(),
                 }
             };
 
@@ -2126,11 +2274,11 @@ fn scan_cursor_in(
                             if part["name"].as_str().is_some_and(is_shell_tool_name) =>
                         {
                             if let Some(command) = extract_command_from_args(&part["input"]) {
-                                let in_ws = check_call_cwd(&part["input"]);
+                                let at = check_call_cwd(&part["input"]);
                                 if let Some(id) = part["id"].as_str() {
-                                    pending.insert(id.to_owned(), (command, line_ts, in_ws));
+                                    pending.insert(id.to_owned(), (command, line_ts, at));
                                 } else {
-                                    anonymous.push_back((command, line_ts, in_ws));
+                                    anonymous.push_back((command, line_ts, at));
                                 }
                             }
                         }
@@ -2139,11 +2287,12 @@ fn scan_cursor_in(
                                 Some(id) => pending.remove(id),
                                 None => anonymous.pop_front(),
                             };
-                            if let Some((command, call_ts, in_ws)) = matched {
+                            if let Some((command, call_ts, at)) = matched {
                                 let ts = line_ts.or(call_ts);
-                                if !in_ws || ts.is_some_and(|t| t < since_ms) {
+                                let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms))
+                                else {
                                     continue;
-                                }
+                                };
                                 let content_owned;
                                 let (record_content, bytes) = match &part["content"] {
                                     Value::String(s) => (&part["content"], s.len() as u64),
@@ -2158,7 +2307,7 @@ fn scan_cursor_in(
                                     }
                                 };
                                 cov.record(
-                                    &session,
+                                    (&session, place.as_deref()),
                                     &command,
                                     record_content,
                                     bytes,
@@ -2199,11 +2348,11 @@ fn scan_cursor_in(
                             }
                             other => other.clone(),
                         };
-                        let in_ws = check_call_cwd(&parsed_args);
+                        let at = check_call_cwd(&parsed_args);
                         if let Some(id) = tc["id"].as_str() {
-                            pending.insert(id.to_owned(), (command, line_ts, in_ws));
+                            pending.insert(id.to_owned(), (command, line_ts, at));
                         } else {
-                            anonymous.push_back((command, line_ts, in_ws));
+                            anonymous.push_back((command, line_ts, at));
                         }
                     }
                 }
@@ -2219,9 +2368,9 @@ fn scan_cursor_in(
                     Some(id) => pending.remove(id),
                     None => anonymous.pop_front(),
                 };
-                if let Some((command, call_ts, in_ws)) = matched {
+                if let Some((command, call_ts, at)) = matched {
                     let ts = line_ts.or(call_ts);
-                    if in_ws && !ts.is_some_and(|t| t < since_ms) {
+                    if let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms)) {
                         let content = if !entry["content"].is_null() {
                             &entry["content"]
                         } else {
@@ -2231,7 +2380,7 @@ fn scan_cursor_in(
                         let bytes = output.len() as u64;
                         let content_val = Value::String(output);
                         cov.record(
-                            &session,
+                            (&session, place.as_deref()),
                             &command,
                             &content_val,
                             bytes,
@@ -2258,15 +2407,18 @@ fn scan_cursor_in(
                             &entry["arguments"]
                         };
                         if let Some(command) = extract_command_from_args(args_val) {
-                            let in_ws = check_call_cwd(args_val);
+                            let at = check_call_cwd(args_val);
                             let immediate = extract_output_text(&entry["output"])
                                 .or_else(|| extract_output_text(&entry["result"]));
                             if let Some(output) = immediate {
-                                if in_ws && !line_ts.is_some_and(|t| t < since_ms) {
+                                if let Some(place) = at
+                                    .as_ref()
+                                    .filter(|_| !line_ts.is_some_and(|t| t < since_ms))
+                                {
                                     let bytes = output.len() as u64;
                                     let content_val = Value::String(output);
                                     cov.record(
-                                        &session,
+                                        (&session, place.as_deref()),
                                         &command,
                                         &content_val,
                                         bytes,
@@ -2277,9 +2429,9 @@ fn scan_cursor_in(
                             } else if let Some(id) =
                                 entry["id"].as_str().or_else(|| entry["call_id"].as_str())
                             {
-                                pending.insert(id.to_owned(), (command, line_ts, in_ws));
+                                pending.insert(id.to_owned(), (command, line_ts, at));
                             } else {
-                                anonymous.push_back((command, line_ts, in_ws));
+                                anonymous.push_back((command, line_ts, at));
                             }
                         }
                     }
@@ -2293,9 +2445,9 @@ fn scan_cursor_in(
                         Some(id) => pending.remove(id),
                         None => anonymous.pop_front(),
                     };
-                    if let Some((command, call_ts, in_ws)) = matched {
+                    if let Some((command, call_ts, at)) = matched {
                         let ts = line_ts.or(call_ts);
-                        if in_ws && !ts.is_some_and(|t| t < since_ms) {
+                        if let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms)) {
                             let output = extract_output_text(&entry["output"])
                                 .or_else(|| extract_output_text(&entry["result"]))
                                 .or_else(|| extract_output_text(&entry["content"]))
@@ -2303,7 +2455,7 @@ fn scan_cursor_in(
                             let bytes = output.len() as u64;
                             let content_val = Value::String(output);
                             cov.record(
-                                &session,
+                                (&session, place.as_deref()),
                                 &command,
                                 &content_val,
                                 bytes,
@@ -2327,14 +2479,14 @@ fn scan_cursor_in(
                     &tfd["params"]
                 };
                 if let Some(command) = extract_command_from_args(args_val)
-                    && line_cwd_ok
+                    && let Some(place) = &line_place
                     && !line_ts.is_some_and(|t| t < since_ms)
                     && let Some(output) = extract_output_text(&tfd["result"])
                 {
                     let bytes = output.len() as u64;
                     let content_val = Value::String(output);
                     cov.record(
-                        &session,
+                        (&session, place.as_deref()),
                         &command,
                         &content_val,
                         bytes,
@@ -2381,40 +2533,40 @@ fn vscode_extension_task_dirs(env_override: &str, extension_id: &str) -> Vec<Pat
 }
 
 fn cline_coverage(
+    tasks: &mut Tasks,
     workspace: &Workspace,
     exclusions: &Exclusions,
     since: SystemTime,
     since_ms: u64,
 ) -> AgentCoverage {
     let dirs = vscode_extension_task_dirs("CLINE_TASKS_DIR", "saoudrizwan.claude-dev");
+    let client = ("cline", "Cline", Some("init --agent cline"));
     scan_cline_like_in(
+        tasks,
         &dirs,
-        "cline",
-        "Cline",
-        Some("init --agent cline"),
+        client,
         workspace,
         exclusions,
-        since,
-        since_ms,
+        (since, since_ms),
     )
 }
 
 fn roo_coverage(
+    tasks: &mut Tasks,
     workspace: &Workspace,
     exclusions: &Exclusions,
     since: SystemTime,
     since_ms: u64,
 ) -> AgentCoverage {
     let dirs = vscode_extension_task_dirs("ROO_TASKS_DIR", "rooveterinaryinc.roo-cline");
+    let client = ("roo", "Roo Code", Some("init --agent roo"));
     scan_cline_like_in(
+        tasks,
         &dirs,
-        "roo",
-        "Roo Code",
-        Some("init --agent roo"),
+        client,
         workspace,
         exclusions,
-        since,
-        since_ms,
+        (since, since_ms),
     )
 }
 
@@ -2469,16 +2621,153 @@ fn extract_xml_commands(text: &str) -> Vec<String> {
     commands
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The Cline and Roo Code task conversations one run has read, each read and
+/// parsed once however many projects `discover --all` scans.
+#[derive(Default)]
+pub(crate) struct Tasks(HashMap<PathBuf, Option<TaskRead>>);
+
+/// What a task's conversation holds for `discover`.
+struct TaskRead {
+    /// The folders it records working in, in order, or `None` when it was not
+    /// parsed because it names no shell tool.
+    folders: Option<Vec<String>>,
+    /// Its shell commands in the window.
+    calls: Vec<Seen>,
+}
+
+impl Tasks {
+    /// The conversation in `history`, read once. `folders` asks for the folders of
+    /// one that names no shell tool too; `None` when it cannot be read or parsed.
+    fn read(&mut self, history: &Path, since_ms: u64, folders: bool) -> Option<&TaskRead> {
+        let unread = self
+            .0
+            .get(history)
+            .is_none_or(|read| folders && read.as_ref().is_some_and(|read| read.folders.is_none()));
+        if unread {
+            let read = TaskRead::load(history, since_ms, folders);
+            self.0.insert(history.to_path_buf(), read);
+        }
+        self.0.get(history)?.as_ref()
+    }
+}
+
+impl TaskRead {
+    fn load(history: &Path, since_ms: u64, folders: bool) -> Option<Self> {
+        let raw = read_bounded_utf8(history, MAX_TRANSCRIPT_BYTES)?;
+        // Fast prefilter before JSON parsing.
+        let shell = text_may_mention_shell_tool(&raw);
+        if !shell && !folders {
+            return Some(Self {
+                folders: None,
+                calls: Vec::new(),
+            });
+        }
+        let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(&raw) else {
+            return None;
+        };
+        let calls = if shell {
+            task_calls(&messages, since_ms)
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            folders: Some(cline_folders(&messages).map(str::to_owned).collect()),
+            calls,
+        })
+    }
+}
+
+/// The shell commands a Cline or Roo Code conversation ran at or after `since_ms`,
+/// in order.
+fn task_calls(messages: &[Value], since_ms: u64) -> Vec<Seen> {
+    let mut calls = Vec::new();
+    let mut pending_structured: HashMap<String, String> = HashMap::new();
+    let mut pending_xml: VecDeque<String> = VecDeque::new();
+    for msg in messages {
+        if let Some(ts) =
+            parse_any_timestamp_ms(&msg["ts"]).or_else(|| parse_any_timestamp_ms(&msg["timestamp"]))
+            && ts < since_ms
+        {
+            continue;
+        }
+        let role = msg["role"].as_str().unwrap_or_default();
+        match &msg["content"] {
+            Value::String(s) => {
+                if role == "assistant" {
+                    for cmd in extract_xml_commands(s) {
+                        pending_xml.push_back(cmd);
+                    }
+                } else if role == "user"
+                    && !pending_xml.is_empty()
+                    && (s.contains("[execute_command") || s.contains("Command executed"))
+                    && let Some(cmd) = pending_xml.pop_front()
+                {
+                    let bytes = s.len() as u64;
+                    let content = Value::String(s.clone());
+                    calls.extend(Seen::of(&cmd, &content, bytes));
+                }
+            }
+            Value::Array(parts) => {
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("tool_use")
+                            if part["name"].as_str().is_some_and(is_shell_tool_name) =>
+                        {
+                            if let (Some(id), Some(cmd)) = (
+                                part["id"].as_str(),
+                                extract_command_from_args(&part["input"]),
+                            ) {
+                                pending_structured.insert(id.to_owned(), cmd);
+                            }
+                        }
+                        Some("tool_result") => {
+                            if let Some(cmd) = part["tool_use_id"]
+                                .as_str()
+                                .and_then(|id| pending_structured.remove(id))
+                            {
+                                let content = &part["content"];
+                                let bytes = text_bytes(content);
+                                calls.extend(Seen::of(&cmd, content, bytes));
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(s) = part["text"].as_str() {
+                                if role == "assistant" {
+                                    for cmd in extract_xml_commands(s) {
+                                        pending_xml.push_back(cmd);
+                                    }
+                                } else if role == "user"
+                                    && !pending_xml.is_empty()
+                                    && (s.contains("[execute_command")
+                                        || s.contains("Command executed"))
+                                    && let Some(cmd) = pending_xml.pop_front()
+                                {
+                                    let bytes = s.len() as u64;
+                                    let content = Value::String(s.to_owned());
+                                    calls.extend(Seen::of(&cmd, &content, bytes));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// The commands of the Cline or Roo Code (`client`: key, name and setup hint)
+/// tasks under `tasks_dirs` that ran in `workspace`, each task's conversation read
+/// once per run through `tasks`.
 fn scan_cline_like_in(
+    tasks: &mut Tasks,
     tasks_dirs: &[PathBuf],
-    key: &'static str,
-    name: &'static str,
-    install_hint: Option<&'static str>,
+    (key, name, install_hint): (&'static str, &'static str, Option<&'static str>),
     workspace: &Workspace,
     exclusions: &Exclusions,
-    since: SystemTime,
-    since_ms: u64,
+    (since, since_ms): (SystemTime, u64),
 ) -> AgentCoverage {
     let mut cov = AgentCoverage::new(key, name, install_hint, false, tasks_dirs.first().cloned());
     for tasks_dir in tasks_dirs {
@@ -2504,8 +2793,10 @@ fn scan_cline_like_in(
                 continue;
             }
             let task_id = task_entry.file_name().to_string_lossy().into_owned();
-            // Optional `task_metadata.json` lets us reject unrelated workspaces early.
+            // Optional `task_metadata.json` lets us reject unrelated workspaces early,
+            // and says where in the workspace the task ran.
             let mut ws_match = DirMatch::InspectFile;
+            let mut place = None;
             if let Some(meta_raw) =
                 read_bounded_utf8(&task_dir.join("task_metadata.json"), 1024 * 1024)
                 && let Ok(meta_val) = serde_json::from_str::<Value>(&meta_raw)
@@ -2515,10 +2806,8 @@ fn scan_cline_like_in(
                     .filter_map(|k| meta_val[*k].as_str())
                     .collect();
                 if !explicit.is_empty() {
-                    ws_match = if explicit
-                        .iter()
-                        .any(|p| path_in_workspace(p, &workspace.root))
-                    {
+                    place = session_place(explicit, &workspace.root);
+                    ws_match = if place.is_some() {
                         DirMatch::Matched
                     } else {
                         DirMatch::Rejected
@@ -2528,116 +2817,22 @@ fn scan_cline_like_in(
             if ws_match == DirMatch::Rejected {
                 continue;
             }
-            let Some(raw) = read_bounded_utf8(&hist_path, MAX_TRANSCRIPT_BYTES) else {
+            let Some(read) = tasks.read(&hist_path, since_ms, false) else {
                 continue;
             };
-            // Fast prefilter before JSON parsing.
-            if !text_may_mention_shell_tool(&raw) {
+            if read.calls.is_empty() {
                 continue;
             }
-            let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(&raw) else {
+            if ws_match == DirMatch::InspectFile {
+                let folders = read.folders.iter().flatten().map(String::as_str);
+                place = session_place(folders, &workspace.root);
+            }
+            let Some(place) = place else {
                 continue;
             };
-            if ws_match == DirMatch::InspectFile
-                && !cline_folders(&messages).any(|p| path_in_workspace(p, &workspace.root))
-            {
-                continue;
-            }
-
-            let mut pending_structured: HashMap<String, String> = HashMap::new();
-            let mut pending_xml: VecDeque<String> = VecDeque::new();
-            for msg in &messages {
-                if let Some(ts) = parse_any_timestamp_ms(&msg["ts"])
-                    .or_else(|| parse_any_timestamp_ms(&msg["timestamp"]))
-                    && ts < since_ms
-                {
-                    continue;
-                }
-                let role = msg["role"].as_str().unwrap_or_default();
-                match &msg["content"] {
-                    Value::String(s) => {
-                        if role == "assistant" {
-                            for cmd in extract_xml_commands(s) {
-                                pending_xml.push_back(cmd);
-                            }
-                        } else if role == "user"
-                            && !pending_xml.is_empty()
-                            && (s.contains("[execute_command") || s.contains("Command executed"))
-                            && let Some(cmd) = pending_xml.pop_front()
-                        {
-                            let bytes = s.len() as u64;
-                            let content = Value::String(s.clone());
-                            cov.record(
-                                &task_id,
-                                &cmd,
-                                &content,
-                                bytes,
-                                exclusions,
-                                crate::agents::agy_would_route,
-                            );
-                        }
-                    }
-                    Value::Array(parts) => {
-                        for part in parts {
-                            match part["type"].as_str() {
-                                Some("tool_use")
-                                    if part["name"].as_str().is_some_and(is_shell_tool_name) =>
-                                {
-                                    if let (Some(id), Some(cmd)) = (
-                                        part["id"].as_str(),
-                                        extract_command_from_args(&part["input"]),
-                                    ) {
-                                        pending_structured.insert(id.to_owned(), cmd);
-                                    }
-                                }
-                                Some("tool_result") => {
-                                    if let Some(cmd) = part["tool_use_id"]
-                                        .as_str()
-                                        .and_then(|id| pending_structured.remove(id))
-                                    {
-                                        let content = &part["content"];
-                                        let bytes = text_bytes(content);
-                                        cov.record(
-                                            &task_id,
-                                            &cmd,
-                                            content,
-                                            bytes,
-                                            exclusions,
-                                            crate::agents::agy_would_route,
-                                        );
-                                    }
-                                }
-                                Some("text") => {
-                                    if let Some(s) = part["text"].as_str() {
-                                        if role == "assistant" {
-                                            for cmd in extract_xml_commands(s) {
-                                                pending_xml.push_back(cmd);
-                                            }
-                                        } else if role == "user"
-                                            && !pending_xml.is_empty()
-                                            && (s.contains("[execute_command")
-                                                || s.contains("Command executed"))
-                                            && let Some(cmd) = pending_xml.pop_front()
-                                        {
-                                            let bytes = s.len() as u64;
-                                            let content = Value::String(s.to_owned());
-                                            cov.record(
-                                                &task_id,
-                                                &cmd,
-                                                &content,
-                                                bytes,
-                                                exclusions,
-                                                crate::agents::agy_would_route,
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            for seen in &read.calls {
+                let at = (task_id.as_str(), Some(place.as_path()));
+                cov.count_seen(at, seen, exclusions, crate::agents::agy_would_route);
             }
         }
     }
@@ -2657,7 +2852,6 @@ fn claude_line_wanted(line: &str, calls: &HashMap<String, Call>) -> bool {
 
 struct ClaudeScanContext<'a> {
     workspace: &'a Workspace,
-    root: &'a str,
     first_date: &'a str,
     plan: bool,
     exclusions: &'a Exclusions,
@@ -2666,8 +2860,24 @@ struct ClaudeScanContext<'a> {
     session_modes: HashMap<String, BTreeSet<String>>,
     groups: Groups,
     unrouted: BTreeMap<String, PlanEntry>,
-    /// Each session's own commands.
-    sessions: BTreeMap<String, Groups>,
+    sessions: BTreeSet<String>,
+    /// Each session's commands by the folder each ran in.
+    parts: BTreeMap<Part, Groups>,
+    /// Where each folder a line records lies in the project, `None` when outside it.
+    places: HashMap<String, Option<PathBuf>>,
+}
+
+impl ClaudeScanContext<'_> {
+    /// Where the recorded folder `cwd` lies in the project, `None` when it lies
+    /// outside, worked out once per folder.
+    fn place(&mut self, cwd: &str) -> Option<PathBuf> {
+        if let Some(known) = self.places.get(cwd) {
+            return known.clone();
+        }
+        let place = place_in(cwd, &self.workspace.root);
+        self.places.insert(cwd.to_owned(), place.clone());
+        place
+    }
 }
 
 fn scan_claude_file(
@@ -2704,12 +2914,16 @@ fn scan_claude_file(
                     .insert(recorded.to_owned());
             }
         }
-        if entry["cwd"]
-            .as_str()
-            .is_some_and(|cwd| cwd != ctx.root && !cwd.starts_with(&format!("{}/", ctx.root)))
-        {
-            return true;
-        }
+        // A line in a folder outside the project is another project's, by the
+        // folder's real path, so one reached through a symlink or `..` counts where
+        // it is.
+        let place = match entry["cwd"].as_str() {
+            Some(cwd) => match ctx.place(cwd) {
+                None => return true,
+                place => place,
+            },
+            None => None,
+        };
         let date = entry["timestamp"]
             .as_str()
             .unwrap_or("")
@@ -2730,6 +2944,7 @@ fn scan_claude_file(
                                 command: command.to_owned(),
                                 date: date.to_owned(),
                                 mode: mode.clone(),
+                                place: place.clone(),
                             },
                         );
                     }
@@ -2805,10 +3020,11 @@ fn scan_claude_file(
                             entry.now_bytes += bytes;
                         }
                     }
+                    ctx.sessions.insert(session.to_owned());
                     count(
                         &mut ctx.groups,
-                        &mut ctx.sessions,
-                        session,
+                        &mut ctx.parts,
+                        (session, call.place.as_deref().or(place.as_deref())),
                         (route, &label, bytes),
                     );
                 }
@@ -2821,7 +3037,8 @@ fn scan_claude_file(
 
 struct DiscoverReport {
     claude_dir: Option<PathBuf>,
-    claude_sessions: BTreeMap<String, Groups>,
+    claude_sessions: BTreeSet<String>,
+    claude_parts: BTreeMap<Part, Groups>,
     claude_groups: Groups,
     claude_unrouted: BTreeMap<String, PlanEntry>,
     claude_unreadable_permissions: bool,
@@ -3007,12 +3224,14 @@ impl Window {
 }
 
 /// What `discover` finds for `workspace` in `window`: Claude Code sessions from the
-/// transcript folders `claude_dirs`, and every other client's sessions there.
+/// transcript folders `claude_dirs`, and every other client's sessions there, with
+/// the Cline and Roo Code tasks read once per run through `tasks`.
 fn scan(
     workspace: &Workspace,
     window: &Window,
     plan: bool,
     claude_dirs: Vec<PathBuf>,
+    tasks: &mut Tasks,
 ) -> DiscoverReport {
     let (since, since_ms) = (window.since, window.since_ms);
     let exclusions = Exclusions::of(workspace).unwrap_or_default();
@@ -3022,8 +3241,8 @@ fn scan(
         gemini_coverage(workspace, &exclusions, since, since_ms),
         opencode_coverage(workspace, &exclusions, since, since_ms),
         cursor_coverage(workspace, &exclusions, since, since_ms),
-        cline_coverage(workspace, &exclusions, since, since_ms),
-        roo_coverage(workspace, &exclusions, since, since_ms),
+        cline_coverage(tasks, workspace, &exclusions, since, since_ms),
+        roo_coverage(tasks, workspace, &exclusions, since, since_ms),
     ];
 
     // The post-run hook leaves every result while either fails to load.
@@ -3033,10 +3252,8 @@ fn scan(
             .ok()
             .map(|settings| (settings.context_budget, settings.read_outline_lines)),
     );
-    let root = workspace.root.to_string_lossy().into_owned();
     let mut ctx = ClaudeScanContext {
         workspace,
-        root: &root,
         first_date: &window.first_date,
         plan,
         exclusions: &exclusions,
@@ -3045,7 +3262,9 @@ fn scan(
         session_modes: HashMap::new(),
         groups: BTreeMap::new(),
         unrouted: BTreeMap::new(),
-        sessions: BTreeMap::new(),
+        sessions: BTreeSet::new(),
+        parts: BTreeMap::new(),
+        places: HashMap::new(),
     };
     for dir in &claude_dirs {
         // Sessions keep subagent transcripts under <session>/subagents/, and workflow
@@ -3073,6 +3292,7 @@ fn scan(
     DiscoverReport {
         claude_dir: claude_dirs.into_iter().next(),
         claude_sessions: ctx.sessions,
+        claude_parts: ctx.parts,
         claude_groups: ctx.groups,
         claude_unrouted: ctx.unrouted,
         claude_unreadable_permissions: ctx.rules.as_ref().is_some_and(|r| !r.broken().is_empty()),
@@ -3085,7 +3305,8 @@ fn scan(
 pub fn discover(workspace: &Workspace, days: u64, as_json: bool, plan: bool) -> Result<()> {
     let window = Window::new(days);
     let claude_dir = transcript_dir(&workspace.root);
-    let report = scan(workspace, &window, plan, claude_dir.into_iter().collect());
+    let claude_dirs = claude_dir.into_iter().collect();
+    let report = scan(workspace, &window, plan, claude_dirs, &mut Tasks::default());
     let any_agent_home = report.claude_dir.is_some()
         || report.codex.scan.home.is_some()
         || report.agy.scan.home.is_some()
@@ -3134,9 +3355,9 @@ fn first_recorded(file: &Path, keys: &[&str]) -> Option<String> {
 /// command text: Claude Code's and Cursor's transcript `cwd`, where Codex threads
 /// started, Antigravity CLI's conversation workspaces, Gemini CLI's
 /// `.project_root` and `projects.json`, OpenCode's session `directory`, and the
-/// folder of each Cline and Roo Code task. Reads only, and never through a
-/// symlinked transcript folder or file.
-fn recorded_folders(window: &Window) -> Vec<Recorded> {
+/// folder of each Cline and Roo Code task, read through `tasks`. Reads only, and
+/// never through a symlinked transcript folder or file.
+fn recorded_folders(window: &Window, tasks: &mut Tasks) -> Vec<Recorded> {
     let since = window.since;
     let mut found: Vec<Recorded> = Vec::new();
     let entries = |dir: &Path| {
@@ -3235,8 +3456,8 @@ fn recorded_folders(window: &Window) -> Vec<Recorded> {
         ("CLINE_TASKS_DIR", "saoudrizwan.claude-dev"),
         ("ROO_TASKS_DIR", "rooveterinaryinc.roo-cline"),
     ] {
-        for tasks in vscode_extension_task_dirs(variable, extension) {
-            for task in entries(&tasks) {
+        for dir in vscode_extension_task_dirs(variable, extension) {
+            for task in entries(&dir) {
                 let history = task.join("api_conversation_history.json");
                 if !fs::symlink_metadata(&history)
                     .is_ok_and(|meta| meta.is_file() && meta.modified().is_ok_and(|m| m >= since))
@@ -3251,11 +3472,8 @@ fn recorded_folders(window: &Window) -> Vec<Recorded> {
                             .find_map(|key| meta[*key].as_str().map(str::to_owned))
                     })
                     .or_else(|| {
-                        let raw = read_bounded_utf8(&history, MAX_TRANSCRIPT_BYTES)?;
-                        let Value::Array(messages) = serde_json::from_str(&raw).ok()? else {
-                            return None;
-                        };
-                        cline_folders(&messages).next().map(str::to_owned)
+                        let read = tasks.read(&history, window.since_ms, true)?;
+                        read.folders.as_ref()?.first().cloned()
                     });
                 recorded.into_iter().for_each(&mut add);
             }
@@ -3276,38 +3494,79 @@ fn project_root(recorded: &str) -> Option<PathBuf> {
     Some(crate::workspace::found_root(&folder.canonicalize().ok()?).to_path_buf())
 }
 
-/// The projects to scan, each with the Claude Code transcript folders of the
-/// sessions started in it: the projects agents worked in during `window` and the
-/// registered ones. Also how many projects agents worked in are in temporary
-/// folders and left out.
-fn project_roots(
-    window: &Window,
-    include_temp: bool,
-) -> (BTreeMap<PathBuf, BTreeSet<PathBuf>>, usize) {
+/// Where the commands run in `folder`, which no project scan starts from, lie: a
+/// folder that is gone where it was, or the project a symlinked folder leads to.
+fn unscanned(folder: &Path) -> Option<PathBuf> {
+    match fs::symlink_metadata(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => normalized(folder),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = folder
+                .canonicalize()
+                .ok()
+                .filter(|target| target.is_dir())?;
+            Some(crate::workspace::found_root(&target).to_path_buf())
+        }
+        _ => None,
+    }
+}
+
+/// The projects `discover --all` scans and the folders it leaves out.
+struct Roots {
+    /// Each project to scan, with the Claude Code transcript folders of the
+    /// sessions started in it.
+    scan: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// How many projects agents worked in are in temporary folders and left out.
+    temporary: usize,
+    /// The folders whose commands no project is credited with, though a project
+    /// around them is scanned: the temporary folders and projects left out, and the
+    /// folders agents worked in that are gone or are symlinks.
+    left_out: BTreeSet<PathBuf>,
+}
+
+/// The projects agents worked in during `window` and the registered ones, with
+/// the Cline and Roo Code tasks read through `tasks`.
+fn project_roots(window: &Window, include_temp: bool, tasks: &mut Tasks) -> Roots {
     let mut roots: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
-    for (folder, transcripts) in recorded_folders(window) {
+    let mut left_out = BTreeSet::new();
+    for (folder, transcripts) in recorded_folders(window, tasks) {
         if let Some(root) = project_root(&folder) {
             roots.entry(root).or_default().extend(transcripts);
+            continue;
+        }
+        let folder = folder.trim();
+        let folder = Path::new(folder.strip_prefix("file://").unwrap_or(folder));
+        if folder.is_absolute() {
+            left_out.extend(unscanned(folder));
         }
     }
     let worked = roots.len();
     let temporary = crate::registry::temporary_folders();
     if !include_temp {
-        roots.retain(|root, _| !temporary.iter().any(|folder| root.starts_with(folder)));
+        let held = |root: &PathBuf| temporary.iter().any(|folder| root.starts_with(folder));
+        left_out.extend(roots.keys().filter(|root| held(root)).cloned());
+        left_out.extend(temporary.iter().cloned());
+        roots.retain(|root, _| !held(root));
     }
-    let left_out = worked - roots.len();
+    let temporary_left_out = worked - roots.len();
     for entry in crate::registry::projects() {
         if is_regular_dir(&entry.root)
             && let Ok(root) = entry.root.canonicalize()
             && (include_temp || !temporary.iter().any(|folder| root.starts_with(folder)))
         {
             roots.entry(root).or_default();
+        } else if entry.root.is_absolute() {
+            left_out.extend(unscanned(&entry.root));
         }
     }
     for (root, dirs) in &mut roots {
         dirs.extend(transcript_dir(root).filter(|dir| is_regular_dir(dir)));
     }
-    (roots, left_out)
+    left_out.retain(|folder| !roots.contains_key(folder));
+    Roots {
+        scan: roots,
+        temporary: temporary_left_out,
+        left_out,
+    }
 }
 
 /// Whether Justless reaches a client in a project.
@@ -3332,8 +3591,8 @@ impl Hooks {
         if !agent.has_hooks() {
             let (start, _, _) = crate::agents::instruction_block();
             let file = root.join(agent.instructions_for(root));
-            return match fs::read_to_string(file) {
-                Ok(text) if text.contains(start) => Self::Instructions,
+            return match crate::global::read_project_file(&file) {
+                Some(text) if text.contains(start) => Self::Instructions,
                 _ => Self::None,
             };
         }
@@ -3439,52 +3698,100 @@ impl Share {
 }
 
 impl DiscoverReport {
-    /// Each client's key, name and commands by session.
-    fn by_session(&self) -> Vec<(&'static str, &'static str, &BTreeMap<String, Groups>)> {
+    /// Each client's key, name and commands by the part of each session that ran
+    /// in one folder.
+    fn by_part(&self) -> Vec<(&'static str, &'static str, &BTreeMap<Part, Groups>)> {
         let mut clients = vec![
-            ("claude", "Claude Code", &self.claude_sessions),
-            ("codex", "Codex", &self.codex.by_session),
-            ("agy", "Antigravity CLI", &self.agy.by_session),
+            ("claude", "Claude Code", &self.claude_parts),
+            ("codex", "Codex", &self.codex.parts),
+            ("agy", "Antigravity CLI", &self.agy.parts),
         ];
-        clients.extend(self.agents.iter().map(|a| (a.key, a.name, &a.sessions)));
+        clients.extend(self.agents.iter().map(|a| (a.key, a.name, &a.parts)));
         clients
     }
 }
 
 /// The rows of `discover --all`, largest unrouted output first. A project's scan
-/// also finds the sessions of the projects inside it, so each client's session is
-/// credited to the deepest project whose scan found it, and no command counts
-/// twice. `global` lists the clients with `init --global` hooks.
-fn projects(scanned: &[(Workspace, DiscoverReport)], global: &[Agent]) -> Vec<Project> {
+/// also finds the commands run in the projects inside it, so each command is
+/// credited to the project it ran in: the deepest scanned project around the
+/// folder it ran in, and none when a folder in `left_out` lies closer around it.
+/// A command whose folder its transcript does not record goes to the deepest
+/// project whose scan found it. Either way no command counts twice. `global`
+/// lists the clients with `init --global` hooks.
+fn projects(
+    scanned: &[(Workspace, DiscoverReport)],
+    left_out: &BTreeSet<PathBuf>,
+    global: &[Agent],
+) -> Vec<Project> {
+    let depth = |path: &Path| path.components().count();
     let mut order: Vec<usize> = (0..scanned.len()).collect();
-    order.sort_by_key(|&i| scanned[i].0.root.components().count());
-    let mut owner: HashMap<(&str, &str), usize> = HashMap::new();
+    order.sort_by_key(|&i| depth(&scanned[i].0.root));
+    // The scans that found each part of each client's sessions, deepest last.
+    let mut found: BTreeMap<(&str, &Part), Vec<(usize, &Groups)>> = BTreeMap::new();
     for &i in &order {
-        for (key, _, sessions) in scanned[i].1.by_session() {
-            for session in sessions.keys() {
-                owner.insert((key, session), i);
+        for (key, _, parts) in scanned[i].1.by_part() {
+            for (part, groups) in parts {
+                found.entry((key, part)).or_default().push((i, groups));
             }
         }
+    }
+    // The project credited with the commands run in `place`: the deepest one
+    // holding it, none when a left-out folder lies closer, and, when neither holds
+    // it, as when a session's first folder is no project's, the deepest scan that
+    // found them.
+    let holder = |place: &Path, deepest: usize| {
+        let project = (order.iter().rev()).find(|&&i| place.starts_with(&scanned[i].0.root));
+        let closer = (left_out.iter())
+            .filter(|folder| place.starts_with(folder))
+            .map(|folder| depth(folder))
+            .max();
+        match (project.copied(), closer) {
+            (Some(i), Some(closer)) if depth(&scanned[i].0.root) <= closer => None,
+            (Some(i), _) => Some(i),
+            (None, Some(_)) => None,
+            (None, None) => Some(deepest),
+        }
+    };
+    let size = |groups: &Groups| {
+        (groups.values()).fold((0, 0), |(commands, bytes), group| {
+            (commands + group.commands, bytes + group.output_bytes)
+        })
+    };
+    // Each project's commands and sessions by client.
+    let mut credited: HashMap<(usize, &str), (Groups, BTreeSet<&str>)> = HashMap::new();
+    for ((key, (session, place)), finders) in &found {
+        let Some(&(deepest, _)) = finders.last() else {
+            continue;
+        };
+        let owner = match place {
+            None => deepest,
+            Some(place) => match holder(place, deepest) {
+                Some(owner) => owner,
+                None => continue,
+            },
+        };
+        // The fullest count, from the scan closest to the folder on a tie, so the
+        // project's own settings route the commands where they can: a scan reads
+        // only the Codex threads started in its project, so a scan further out
+        // can find more of a session's commands in the same folder.
+        let Some(&(_, groups)) = finders.iter().max_by_key(|(_, groups)| size(groups)) else {
+            continue;
+        };
+        let (into, sessions) = credited.entry((owner, *key)).or_default();
+        merge(into, groups);
+        sessions.insert(session);
     }
     let mut projects = Vec::new();
     for (i, (workspace, report)) in scanned.iter().enumerate() {
         let served = crate::global::leaves(&workspace.root, workspace).is_none();
         let mut agents = Vec::new();
-        for (key, name, sessions) in report.by_session() {
-            let mut groups = Groups::new();
-            let mut credited = 0;
-            for (session, own) in sessions {
-                if owner.get(&(key, session.as_str())) == Some(&i) {
-                    merge(&mut groups, own);
-                    credited += 1;
-                }
-            }
-            if credited > 0 {
+        for (key, name, _) in report.by_part() {
+            if let Some((groups, sessions)) = credited.remove(&(i, key)) {
                 let hooks = Hooks::of(key, workspace, served, global);
                 agents.push(Used {
                     key,
                     name,
-                    sessions: credited,
+                    sessions: sessions.len(),
                     groups,
                     hooks,
                 });
@@ -3509,6 +3816,41 @@ fn projects(scanned: &[(Workspace, DiscoverReport)], global: &[Agent]) -> Vec<Pr
             .then_with(|| a.root.cmp(&b.root))
     });
     projects
+}
+
+/// `path` quoted for a fix line: as `shell_quote` quotes it, or in ANSI-C `$'…'`
+/// quotes when it holds control characters, which then print as `\xHH` escapes
+/// that the shell turns back into the same bytes, never raw on the terminal.
+fn fix_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if !text.chars().any(char::is_control) {
+        return crate::workspace::shell_quote(path);
+    }
+    let mut quoted = String::from("$'");
+    // A hex digit right after an escape is escaped too, so no shell reads it as
+    // part of the escape.
+    let mut escaped = false;
+    for c in text.chars() {
+        match c {
+            '\\' | '\'' => {
+                quoted.push('\\');
+                quoted.push(c);
+                escaped = false;
+            }
+            c if c.is_control() || (escaped && c.is_ascii_hexdigit()) => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    let _ = write!(quoted, "\\x{byte:02x}");
+                }
+                escaped = true;
+            }
+            c => {
+                quoted.push(c);
+                escaped = false;
+            }
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The setup that would bring Justless to each client that ran without it: one
@@ -3541,7 +3883,7 @@ fn fixes(projects: &mut [Project]) -> Vec<String> {
         if project.outside {
             continue;
         }
-        let root = crate::workspace::shell_quote(&project.root);
+        let root = fix_quote(&project.root);
         for used in &project.agents {
             if used.hooks != Hooks::None || wanting.get(used.key).is_some_and(|w| w.contains(&i)) {
                 continue;
@@ -3771,18 +4113,23 @@ impl AllReport {
 /// registry alone and writes to no project.
 pub fn discover_all(days: u64, as_json: bool, plan: bool, include_temp: bool) -> Result<()> {
     let window = Window::new(days);
-    let (roots, left_out) = project_roots(&window, include_temp);
-    let scanned: Vec<(Workspace, DiscoverReport)> = roots
-        .into_iter()
-        .filter_map(|(root, claude_dirs)| {
-            let workspace = Workspace::discover(Some(&root)).ok()?;
-            let report = scan(
-                &workspace,
-                &window,
-                false,
-                claude_dirs.into_iter().collect(),
-            );
-            Some((workspace, report))
+    // Each Cline and Roo Code task is read once in the run, not once per project.
+    let mut tasks = Tasks::default();
+    let roots = project_roots(&window, include_temp, &mut tasks);
+    let scanned: Vec<(Workspace, DiscoverReport)> = (roots.scan.into_iter())
+        .filter(|(root, _)| root.is_dir())
+        .map(|(root, claude_dirs)| {
+            // From the canonical root alone: a scan needs no current folder, which
+            // may be gone.
+            let workspace = Workspace {
+                cwd: root.clone(),
+                state: root.join(".justless"),
+                origin: PathBuf::new(),
+                root,
+            };
+            let claude_dirs = claude_dirs.into_iter().collect();
+            let report = scan(&workspace, &window, false, claude_dirs, &mut tasks);
+            (workspace, report)
         })
         .collect();
     let global: Vec<Agent> = crate::global::installed()
@@ -3790,13 +4137,13 @@ pub fn discover_all(days: u64, as_json: bool, plan: bool, include_temp: bool) ->
         .filter(|installed| installed.global > 0)
         .map(|installed| installed.agent)
         .collect();
-    let mut projects = projects(&scanned, &global);
+    let mut projects = projects(&scanned, &roots.left_out, &global);
     let fixes = fixes(&mut projects);
     let report = AllReport {
         days,
         include_temp,
         scanned: scanned.len(),
-        left_out,
+        left_out: roots.temporary,
         projects,
         fixes,
     };
@@ -4211,7 +4558,7 @@ fn write_unrouted_plan(out: &mut String, groups: &BTreeMap<Route, Group>, headin
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::Value;
 
@@ -4747,6 +5094,41 @@ mod tests {
     }
 
     #[test]
+    fn opencode_session_ids_never_name_folders_outside_its_storage() {
+        use std::time::{Duration, SystemTime};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
+        let exclusions = crate::rewrite::Exclusions::default();
+        let since = SystemTime::now() - Duration::from_secs(3600);
+        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let storage = temp.path().join("opencode");
+        for dir in ["session/proj", "message", "part/msg-out"] {
+            std::fs::create_dir_all(storage.join(dir)).unwrap();
+        }
+        // A message folder outside the storage, holding one message.
+        let outside = temp.path().join("outside/msgs");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("msg-out.json"), "{}").unwrap();
+        let part = serde_json::json!({"type": "tool", "tool": "bash", "sessionID": "",
+            "state": {"status": "completed", "input": {"command": "cargo test"},
+                "output": "o".repeat(4321),
+                "time": {"start": 4_000_000_000_000u64, "end": 4_000_000_001_000u64}}});
+        std::fs::write(storage.join("part/msg-out/prt-1.json"), part.to_string()).unwrap();
+        // Session ids that are an absolute path or climb out of `message/`.
+        let absolute = outside.to_string_lossy().into_owned();
+        for id in [absolute.as_str(), "../../outside/msgs"] {
+            let session = serde_json::json!({"id": id, "directory": root});
+            let file = storage.join("session/proj/ses-1.json");
+            std::fs::write(&file, session.to_string()).unwrap();
+            let opencode = super::scan_opencode_in(&storage, &ws, &exclusions, since, since_ms);
+            assert_eq!(opencode.commands(), 0, "{id}");
+        }
+    }
+
+    #[test]
     fn cursor_jsonl_transcripts_discover_labels_and_bytes() {
         use std::time::{Duration, SystemTime};
 
@@ -4927,21 +5309,20 @@ mod tests {
 
         let cursor = super::scan_cursor_in(&cursor_home, &ws, &exclusions, since, since_ms);
         let cline = super::scan_cline_like_in(
+            &mut super::Tasks::default(),
             std::slice::from_ref(&cline_tasks),
-            "cline",
-            "Cline",
-            Some("init --agent cline"),
+            ("cline", "Cline", Some("init --agent cline")),
             &ws,
             &exclusions,
-            since,
-            since_ms,
+            (since, since_ms),
         );
         assert_eq!(cursor.commands(), 1);
         assert_eq!(cline.commands(), 1);
 
         let report = super::DiscoverReport {
             claude_dir: Some(temp.path().join("claude_empty")),
-            claude_sessions: BTreeMap::new(),
+            claude_sessions: BTreeSet::new(),
+            claude_parts: BTreeMap::new(),
             claude_groups: BTreeMap::new(),
             claude_unrouted: BTreeMap::new(),
             claude_unreadable_permissions: false,
@@ -5021,7 +5402,6 @@ mod tests {
         let run_claude = |prefilter: bool| {
             let mut ctx = super::ClaudeScanContext {
                 workspace: &ws,
-                root: &root_str,
                 first_date: "2020-01-01",
                 plan: true,
                 exclusions: &exclusions,
@@ -5030,7 +5410,9 @@ mod tests {
                 session_modes: HashMap::new(),
                 groups: BTreeMap::new(),
                 unrouted: BTreeMap::new(),
-                sessions: BTreeMap::new(),
+                sessions: BTreeSet::new(),
+                parts: BTreeMap::new(),
+                places: HashMap::new(),
             };
             let mut parsed = 0usize;
             super::scan_claude_file(
@@ -5263,7 +5645,6 @@ mod tests {
 
         let mut ctx = super::ClaudeScanContext {
             workspace: &ws,
-            root: &root_str,
             first_date: "2020-01-01",
             plan: true,
             exclusions: &none,
@@ -5272,7 +5653,9 @@ mod tests {
             session_modes: HashMap::new(),
             groups: BTreeMap::new(),
             unrouted: BTreeMap::new(),
-            sessions: BTreeMap::new(),
+            sessions: BTreeSet::new(),
+            parts: BTreeMap::new(),
+            places: HashMap::new(),
         };
         super::scan_claude_file(&mut ctx, &claude_file, "s1", true, true, None);
         let total_claude: u64 = ctx.groups.values().map(|g| g.commands).sum();
@@ -5367,6 +5750,7 @@ mod tests {
         let report = super::DiscoverReport {
             claude_dir: Some(temp.path().join("claude_empty")),
             claude_sessions: ctx.sessions,
+            claude_parts: ctx.parts,
             claude_groups: ctx.groups,
             claude_unrouted: ctx.unrouted,
             claude_unreadable_permissions: false,
@@ -5467,6 +5851,72 @@ mod label_secret_tests {
             "sk-check",
         ] {
             assert_eq!(sanitize_discover_label(safe.into()), safe, "{safe}");
+        }
+    }
+
+    #[test]
+    fn credential_shaped_program_words_collapse_but_real_tools_keep_labels() {
+        let lower_digits = concat!("yyshnhx7kptkxjy", "px61ljyy0mrjx2iyh");
+        let lower = concat!("mrienriwnlvmhecfehv", "hapsfijaenrltskewqtuv");
+        let hex_suffix = concat!("abfe228f219e9cb0eb", "53f16947ccf25e-us6");
+        let key_dash = concat!("key-n581u33xtplpft", "75v2seh60kvj50ce9u");
+        let underscored = concat!("tok_9f8e7d6c5b4a39", "28170f1e2d3c4b5a6978");
+        for token in [lower_digits, lower, hex_suffix, key_dash, underscored] {
+            assert_eq!(
+                super::discover_label(&format!("{token} status")),
+                "other",
+                "{token}"
+            );
+            assert_eq!(sanitize_discover_label(token.into()), "other", "{token}");
+            let run = format!("./{token} --flag");
+            assert_eq!(super::discover_label(&run), "other", "{run}");
+        }
+        // A real program run by path keeps its label through hashed folders.
+        let nix = concat!(
+            "/nix/store/0c8n2wv9xk1q4m7rbz",
+            "6f3yj5ld2ha8sp-python3-3.11.9"
+        );
+        let bazel = concat!(
+            "/home/u/.cache/bazel/_bazel_u/3f2a9c4e8b1d7f6a",
+            "5c0e9b8d7a6f5e4d"
+        );
+        let checkout = concat!("./build/9fceb02d0ae598e95dc970", "b74767f19372d61af8");
+        for (command, label) in [
+            (format!("{nix}/bin/python3 x.py"), "python3"),
+            (
+                format!("{bazel}/execroot/_main/bazel-out/k8-fastbuild/bin/tool --flag"),
+                "tool",
+            ),
+            (format!("{checkout}/bin/run"), "run"),
+        ] {
+            assert_eq!(super::discover_label(&command), label, "{command}");
+        }
+        for tool in [
+            "python3",
+            "x86_64-linux-gnu-gcc",
+            "aarch64-linux-gnu-objdump",
+            "x86_64-w64-mingw32-gcc",
+            "x86_64-unknown-linux-gnu-gcc",
+            "arm-none-eabi-objcopy",
+            "i686-w64-mingw32-g++",
+            "node20",
+            "clang-18",
+            "ld.lld",
+            "gpg2",
+            "7z",
+            "k9s",
+            "npx",
+            "pnpm",
+            "kubectl",
+            "terraform",
+            "golangci-lint",
+            "pre-commit",
+            "docker-compose",
+            "update-ca-certificates",
+            "dpkg-reconfigure",
+            "wasm32-unknown-unknown",
+        ] {
+            assert_eq!(sanitize_discover_label(tool.into()), tool, "{tool}");
         }
     }
 

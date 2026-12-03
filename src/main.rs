@@ -41,6 +41,7 @@ mod map;
 mod markdown;
 mod mcp;
 mod merge;
+mod move_file;
 mod observations;
 mod pack;
 mod polyglot;
@@ -324,6 +325,17 @@ fn cli() -> Command<'static> {
                             "all",
                         ]),
                 )
+                .arg(
+                    Arg::new("exclude")
+                        .long("exclude")
+                        .value_name("GLOB")
+                        .takes_value(true)
+                        .multiple_occurrences(true)
+                        .help(
+                            "Leave out definitions, references, callers, tests and dependencies \
+                             in files matching GLOB, as `find --glob '!GLOB'` would (repeatable)",
+                        ),
+                )
                 .arg(budget()),
         )
         .subcommand(find::command())
@@ -476,6 +488,7 @@ fn cli() -> Command<'static> {
                         .help("Print a machine-readable JSON plan or report"),
                 ),
         )
+        .subcommand(move_file::command())
         .subcommands(source::commands())
         .subcommands(observations::commands())
         .subcommands(proxy::commands())
@@ -640,6 +653,18 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         return Ok(0);
     }
     check_root(matches)?;
+    // A Claude Code, Codex or Antigravity hook reads its input first, so a hook
+    // run in a directory that was removed serves the project of the input's `cwd`.
+    if let Some((name, sub)) = matches.subcommand()
+        && let Some(client) = name.strip_prefix("hook-")
+    {
+        let agent = agents::Agent::parse(client)?;
+        let mode = sub.value_of("mode").unwrap();
+        let input = agents::read_input();
+        let workspace = Workspace::for_hook(root, agents::hook_cwd(agent, mode, &input))?;
+        agents::answer_hook(&workspace, agent, mode, &input)?;
+        return Ok(0);
+    }
     // `discover --all` reads every project on the machine, so a root would be ignored.
     if let Some(("discover", sub)) = matches.subcommand()
         && sub.is_present("all")
@@ -676,6 +701,7 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
             source::run(&workspace, name, sub, matches.is_present("root"))?
         }
         ("rename", sub) => run_rename(&workspace, sub, matches.is_present("root"))?,
+        ("move", sub) => move_file::run(&workspace, sub, matches.is_present("root"))?,
         (name @ ("mask" | "recall"), sub) => observations::run(&workspace, name, sub)?,
         ("mcp", sub) => mcp::run(&workspace, sub)?,
         ("doctor", sub) => return doctor::run(&workspace, sub, matches.is_present("root")),
@@ -827,12 +853,15 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
             }
         }
         ("query", sub) => {
+            let globs: Vec<&str> = sub.values_of("exclude").into_iter().flatten().collect();
+            let exclude = context::Exclude::new(&workspace.root, &globs)?;
             let index = Index::open(&workspace)?;
             context::query(
                 &index,
                 sub.value_of("symbol").unwrap(),
                 sub.value_of("view").unwrap(),
                 context_budget(&workspace, sub)?,
+                &exclude,
             )?;
         }
         ("find", sub) => find::run(&workspace, sub, matches.is_present("root"))?,
@@ -926,13 +955,6 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
             } else if hooks && selected.contains(&agents::Agent::Claude) {
                 statusline::hint(&workspace, before);
             }
-        }
-        (name, sub) if name.starts_with("hook-") => {
-            agents::run_hook(
-                &workspace,
-                agents::Agent::parse(&name[5..])?,
-                sub.value_of("mode").unwrap(),
-            )?;
         }
         _ => unreachable!("known subcommand"),
     }

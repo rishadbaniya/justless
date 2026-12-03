@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use crate::workspace::Workspace;
 
 /// Bump whenever a built-in rule changes, so archives scanned clean are scanned again.
-const RULES_VERSION: &str = "3";
+const RULES_VERSION: &str = "4";
 const READ_SIZE: usize = 64 * 1024;
 /// Lines longer than this are redacted in windows instead of being held whole.
 const WINDOW: usize = 1024 * 1024;
@@ -85,6 +85,8 @@ const TRIGGERS: &[&str] = &[
     "eyJ",
     "://",
     "-----BEGIN",
+    // A footer can end key body lines whose header is out of view.
+    "-----END",
     "LS0tLS1CRUdJTi",
 ];
 const KEYWORDS: &[&str] = &[
@@ -528,6 +530,10 @@ static PEM_BODY: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?-u)^(\s*["'`]?)([A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info|Comment|Version|Hash):[^"'`\\]*|)((?:\\[nr])*\\?["'`]?\s*[,+;)]*\s*\\?)\s*$"#,
     )
 });
+/// Base64 ending a line, before any string syntax: what a key body line holds after
+/// the prefix a tool printed, such as `cat -n`'s line number.
+static TAIL_BODY: LazyLock<Regex> =
+    LazyLock::new(|| compile(r#"(?-u)([A-Za-z0-9+/=]+)(?:\\[nr])*\\?["'`]?\s*[,+;)]*\s*\\?\s*$"#));
 /// A line of wrapped base64, such as the output of `base64` or `openssl base64`.
 static ENCODED_LINE: LazyLock<Regex> =
     LazyLock::new(|| compile(r"(?-u)^\s*([A-Za-z0-9+/]+={0,2})\s*$"));
@@ -632,18 +638,16 @@ impl Redactor {
 
     /// Redacts a whole slice, borrowing it when nothing was found.
     pub fn bytes<'a>(&self, input: &'a [u8]) -> Cow<'a, [u8]> {
-        let Some(mut hit) = PREFILTER.find(input) else {
-            return Cow::Borrowed(input);
-        };
-        // Zero-allocation fast path: inspect only trigger-hitting lines in
+        // Zero-allocation fast path: inspect only lines that may hold a secret, in
         // place. Allocate an output buffer and hand off to `Engine` only when a
-        // line actually redacts a secret, opens a PEM block, or exceeds WINDOW.
+        // line actually redacts a secret, opens or closes a PEM block, or exceeds
+        // WINDOW.
         let mut pos = 0;
         let handoff = loop {
-            let line_start = input[pos..hit.start()]
-                .iter()
-                .rposition(|&byte| byte == b'\n')
-                .map_or(pos, |index| pos + index + 1);
+            let Some(offset) = next_candidate(&input[pos..]) else {
+                break None;
+            };
+            let line_start = pos + offset;
             let end = line_start + line_end(&input[line_start..]);
             if end - line_start >= WINDOW {
                 break Some(line_start);
@@ -654,13 +658,13 @@ impl Redactor {
             if has_accepted_hit(self, &stripped) || pem_opens_plain(&stripped).is_some() {
                 break Some(line_start);
             }
+            // A footer can end key body lines printed without their header.
+            if pem_footer(&stripped).is_some() {
+                break Some(tail_start(input, line_start));
+            }
             pos = end;
             if pos >= input.len() {
                 break None;
-            }
-            match PREFILTER.find_at(input, pos) {
-                Some(next) => hit = next,
-                None => break None,
             }
         };
         let Some(start) = handoff else {
@@ -1065,6 +1069,39 @@ fn pem_opens_plain(text: &[u8]) -> Option<Prefix> {
         .then(|| Prefix::new(&text[..begin.start()]))
 }
 
+/// Where a private key footer, such as `-----END RSA PRIVATE KEY-----`, starts.
+fn pem_footer(text: &[u8]) -> Option<usize> {
+    if !contains_bytes(text, b"PRIVATE KEY") || !contains_bytes(text, b"-----END") {
+        return None;
+    }
+    PEM_END.find(text).map(|found| found.start())
+}
+
+/// Whether a line may hold a secret: a trigger in its bytes, or in its text once
+/// terminal colors are removed, since `grep --color` can split a trigger.
+fn prefiltered(line: &[u8]) -> bool {
+    PREFILTER.is_match(line) || (line.contains(&0x1b) && PREFILTER.is_match(&without_colors(line)))
+}
+
+/// Where the first line of `data` that may hold a secret starts.
+fn next_candidate(data: &[u8]) -> Option<usize> {
+    let raw = PREFILTER
+        .find(data)
+        .map(|hit| line_start(data, hit.start()));
+    // A colored line before the first trigger may hold one that colors split.
+    let limit = raw.unwrap_or(data.len());
+    let mut at = 0;
+    while let Some(offset) = data[at..limit].iter().position(|&byte| byte == 0x1b) {
+        let start = line_start(data, at + offset);
+        let end = start + line_end(&data[start..]);
+        if PREFILTER.is_match(&without_colors(&data[start..end])) {
+            return Some(start);
+        }
+        at = end;
+    }
+    raw
+}
+
 fn without_colors(text: &[u8]) -> Cow<'_, [u8]> {
     if text.contains(&0x1b) {
         ANSI.replace_all(text, &b""[..])
@@ -1198,6 +1235,23 @@ impl Pem {
     }
 }
 
+/// Lines that may be the body of a key whose header is out of view, as `tail` or
+/// `grep -A` print one. They are held until a footer shows they were, or another
+/// line shows they were not.
+#[derive(Default)]
+struct Tail {
+    lines: Vec<Vec<u8>>,
+    bytes: usize,
+    /// The last line was short, so it can only have been the body's last.
+    closed: bool,
+}
+
+impl Tail {
+    fn full(&self, line: &[u8]) -> bool {
+        self.lines.len() >= PEM_LINES || self.bytes + line.len() > PEM_BYTES
+    }
+}
+
 /// Push-based redaction state for one stream.
 struct Engine<'r> {
     redactor: &'r Redactor,
@@ -1211,6 +1265,7 @@ struct Engine<'r> {
     partial: bool,
     continuation: Option<Continuation>,
     pem: Option<Pem>,
+    tail: Tail,
     /// Markers the last `redact` call wrote: where in its output, the rule, and the
     /// secret's range in its input.
     spans: Vec<(Range<usize>, usize, Range<usize>)>,
@@ -1230,6 +1285,7 @@ impl<'r> Engine<'r> {
             partial: false,
             continuation: None,
             pem: None,
+            tail: Tail::default(),
             spans: Vec::new(),
             count: 0,
         }
@@ -1262,31 +1318,54 @@ impl<'r> Engine<'r> {
         if !self.line.is_empty() {
             self.end_line(out);
         }
+        self.flush_tail(out);
         self.flush_pem(out);
     }
 
-    /// Complete lines. Bytes before the line holding the first trigger pass untouched.
+    /// Complete lines. Lines before the first that may hold a secret pass untouched.
     fn block(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         while !data.is_empty() {
             if self.pem.is_none() {
-                let Some(hit) = PREFILTER.find(data) else {
-                    out.extend_from_slice(data);
-                    return;
-                };
-                let start = data[..hit.start()]
-                    .iter()
-                    .rposition(|&byte| byte == b'\n')
-                    .map_or(0, |index| index + 1);
-                out.extend_from_slice(&data[..start]);
+                let start = next_candidate(data).unwrap_or(data.len());
+                self.plain_lines(&data[..start], out);
                 data = &data[start..];
-                let end = line_end(data);
-                self.candidate(&data[..end], out);
-                data = &data[end..];
-            } else {
-                let end = line_end(data);
-                self.process_line(&data[..end], out);
-                data = &data[end..];
+                if data.is_empty() {
+                    return;
+                }
             }
+            let end = line_end(data);
+            self.process_line(&data[..end], out);
+            data = &data[end..];
+        }
+    }
+
+    /// Complete lines without a trigger. Each line that cannot be key body ends any
+    /// held lines and passes unchanged, so only the lines after the last such line
+    /// need a look: they may be the body of a key whose footer comes next.
+    fn plain_lines(&mut self, lines: &[u8], out: &mut Vec<u8>) {
+        let mut body = lines.len();
+        while body > 0 {
+            let start = line_start(lines, body - 1);
+            let line = &lines[start..body];
+            if tail_material(&without_colors(&line[..content_len(line)])).is_none() {
+                break;
+            }
+            body = start;
+        }
+        if body > 0 {
+            self.flush_tail(out);
+            if self.pem.is_some() {
+                // A held line opened a key block, which these lines may continue.
+                body = 0;
+            } else {
+                out.extend_from_slice(&lines[..body]);
+            }
+        }
+        let mut rest = &lines[body..];
+        while !rest.is_empty() {
+            let end = line_end(rest);
+            self.process_line(&rest[..end], out);
+            rest = &rest[end..];
         }
     }
 
@@ -1338,6 +1417,7 @@ impl<'r> Engine<'r> {
     /// Redacts a full window of a long line and keeps `hold` bytes for the next one.
     fn window_line(&mut self, out: &mut Vec<u8>) {
         // A line this long is never part of a key block.
+        self.flush_tail(out);
         self.flush_pem(out);
         let mut line = std::mem::take(&mut self.line);
         let (emitted, continuation) = self.redact(&line, self.context, Some(self.hold), out);
@@ -1380,11 +1460,128 @@ impl<'r> Engine<'r> {
         if self.pem.is_some() && self.pem_line(line, out) {
             return;
         }
-        if PREFILTER.is_match(line) {
+        // A line that ended a block, as one past its size limit does, may still
+        // be body before a footer.
+        if self.pem.is_none() && self.tail_line(line, out) {
+            return;
+        }
+        // Held lines it ended may have opened a block this line belongs to.
+        self.dispatch(line, out);
+    }
+
+    /// A line no tail holds: inside a key block, one that may hold a secret, or text.
+    fn dispatch(&mut self, line: &[u8], out: &mut Vec<u8>) {
+        if self.pem.is_some() && self.pem_line(line, out) {
+            return;
+        }
+        self.scan_line(line, out);
+    }
+
+    fn scan_line(&mut self, line: &[u8], out: &mut Vec<u8>) {
+        if prefiltered(line) {
             self.candidate(line, out);
         } else {
             out.extend_from_slice(line);
         }
+    }
+
+    /// Holds a line that may be key body, or ends held lines with the footer that
+    /// shows they were. Returns whether the line was taken.
+    fn tail_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> bool {
+        let body = &line[..content_len(line)];
+        let text = without_colors(body);
+        if !self.tail.lines.is_empty()
+            && let Some(footer) = pem_footer(&text)
+        {
+            self.close_tail(line, &text, footer, out);
+            return true;
+        }
+        let length = tail_material(&text).unwrap_or(0);
+        let continues =
+            length > 0 && !self.tail.lines.is_empty() && !self.tail.closed && !self.tail.full(line);
+        if !continues {
+            self.flush_tail(out);
+            // A short line can end a body but starts none, and a held line may have
+            // opened a key block that this line belongs to.
+            if length < 16 || self.pem.is_some() {
+                return false;
+            }
+        }
+        self.tail.bytes += line.len();
+        self.tail.closed = length < 16;
+        self.tail.lines.push(line.to_vec());
+        true
+    }
+
+    /// Passes held lines on as if they had never been held.
+    fn flush_tail(&mut self, out: &mut Vec<u8>) {
+        if self.tail.lines.is_empty() {
+            return;
+        }
+        for line in std::mem::take(&mut self.tail).lines {
+            self.dispatch(&line, out);
+        }
+    }
+
+    /// A private key footer after held lines. The base64 lines right before it, with
+    /// the footer's prefix, are the end of a key whose header is out of view: they
+    /// get one marker, as a whole block does.
+    fn close_tail(&mut self, line: &[u8], text: &[u8], footer: usize, out: &mut Vec<u8>) {
+        let held = std::mem::take(&mut self.tail).lines;
+        let prefix = Prefix::new(&text[..footer]);
+        let mut body = Vec::new();
+        for (index, held_line) in held.iter().enumerate().rev() {
+            let content = &held_line[..content_len(held_line)];
+            let plain = without_colors(content);
+            let found = prefix
+                .find(&plain)
+                .and_then(|start| {
+                    pem_body(&plain[start..])
+                        .map(|(range, m)| (range.start + start..range.end + start, m))
+                })
+                .or_else(|| pem_body(&plain));
+            // Wrapped base64 is as wide on every line but the last.
+            let Some((range, true)) = found else { break };
+            if index + 1 < held.len() && range.len() < 16 {
+                break;
+            }
+            let plain = matches!(plain, Cow::Owned(_))
+                .then(|| [&plain[..], &held_line[content.len()..]].concat());
+            body.push((index, range, plain));
+        }
+        let first = body.last().map_or(held.len(), |(index, _, _)| *index);
+        let mut held = held.into_iter();
+        for held_line in held.by_ref().take(first) {
+            self.dispatch(&held_line, out);
+        }
+        let mut pem = Pem {
+            prefix,
+            ..Pem::default()
+        };
+        for ((_, range, plain), original) in body.into_iter().rev().zip(held) {
+            pem.push(PemLine {
+                original,
+                plain,
+                range,
+                material: true,
+            });
+        }
+        if self.pem.is_some() || pem.material.is_empty() || !self.redactor.shared(&pem.material) {
+            // Not a key after all: the lines pass as if they had never been held.
+            for held_line in pem.lines {
+                self.dispatch(&held_line.original, out);
+            }
+            self.dispatch(line, out);
+            return;
+        }
+        pem.push(PemLine {
+            original: line.to_vec(),
+            plain: None,
+            range: 0..0,
+            material: false,
+        });
+        self.pem = Some(pem);
+        self.flush_pem(out);
     }
 
     /// A whole line the prefilter hit.
@@ -1462,10 +1659,7 @@ impl<'r> Engine<'r> {
         if pem.encoded.is_some() {
             return self.encoded_line(line, &text, plain, out);
         }
-        if contains_bytes(&text, b"PRIVATE KEY")
-            && contains_bytes(&text, b"-----END")
-            && PEM_END.is_match(&text)
-        {
+        if pem_footer(&text).is_some() {
             let line = PemLine {
                 original: line.to_vec(),
                 plain: None,
@@ -1668,6 +1862,26 @@ impl<'r> Engine<'r> {
     }
 }
 
+/// The length of the base64 that ends `text`, when a key body line could hold it.
+fn tail_material(text: &[u8]) -> Option<usize> {
+    let length = TAIL_BODY.captures(text)?.get(1)?.len();
+    (length <= PEM_LINE_BYTES).then_some(length)
+}
+
+/// Where the lines before a key footer that could be the key's body start, so a
+/// redaction begins where `Engine` would start holding them.
+fn tail_start(input: &[u8], mut start: usize) -> usize {
+    while start > 0 {
+        let previous = line_start(input, start - 1);
+        let line = &input[previous..start];
+        if tail_material(&without_colors(&line[..content_len(line)])).is_none() {
+            break;
+        }
+        start = previous;
+    }
+    start
+}
+
 /// The material or header range of a key body line, and whether it is material.
 fn pem_body(text: &[u8]) -> Option<(Range<usize>, bool)> {
     let captures = PEM_BODY.captures(text)?;
@@ -1696,6 +1910,14 @@ fn ends_key(material: &[u8]) -> bool {
         .rposition(|byte| !byte.is_ascii_whitespace())
         .map_or(0, |index| index + 1);
     decoded[..end].ends_with(b"-----")
+}
+
+/// The start of the line holding `data[at]`.
+fn line_start(data: &[u8], at: usize) -> usize {
+    data[..at]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1)
 }
 
 fn line_end(data: &[u8]) -> usize {
@@ -1943,6 +2165,19 @@ fn note(flag: &AtomicBool, message: impl FnOnce() -> String) {
     if !flag.swap(true, Ordering::Relaxed) {
         eprintln!("justless: {}", message());
     }
+}
+
+/// Whether `text` holds a secret under the built-in rules, as a run would redact
+/// it. Outlines use it to keep secrets out of labels they take from source text.
+pub fn finds_secret(text: &str) -> bool {
+    // Matching never reads the key: only markers use it.
+    static BUILTIN: LazyLock<Redactor> = LazyLock::new(|| {
+        Redactor::build(&[], KeySource::File(PathBuf::new())).expect("no allowlist to compile")
+    });
+    text.lines().any(|line| {
+        let plain = without_colors(line.as_bytes());
+        has_accepted_hit(&BUILTIN, &plain) || pem_opens_plain(&plain).is_some()
+    })
 }
 
 /// The redactor for a new capture. A bad configuration stops the run before the
@@ -2550,7 +2785,9 @@ mod tests {
         let long = private_key_block("long", "", PEM_LINES + 10).join("\n");
         let (output, count) = redact(&redactor, long.as_bytes());
         let output = String::from_utf8(output).unwrap();
-        assert_eq!(count, 1);
+        // The block ends at PEM_LINES lines; the body lines left before the footer
+        // get a marker of their own.
+        assert_eq!(count, 2);
         assert_eq!(output.lines().count(), PEM_LINES + 12);
         assert!(
             output
@@ -2559,6 +2796,9 @@ mod tests {
                 .take(PEM_LINES - 1)
                 .all(str::is_empty)
         );
+        let rest: Vec<&str> = output.lines().skip(PEM_LINES + 1).collect();
+        assert!(rest[0].starts_with("[redacted:private-key:"), "{}", rest[0]);
+        assert!(rest[1..10].iter().all(|line| line.is_empty()), "{rest:?}");
     }
 
     #[test]
@@ -2853,7 +3093,7 @@ mod tests {
         assert_eq!(redact(&allowed, line.as_bytes()).1, 0);
         assert_eq!(redact(&redactor(), line.as_bytes()).1, 1);
         assert_ne!(allowed.fingerprint(), redactor().fingerprint());
-        assert!(redactor().fingerprint().starts_with("r3-"));
+        assert!(redactor().fingerprint().starts_with("r4-"));
 
         let error = Redactor::build(&["[".to_owned()], KeySource::Fixed(None))
             .err()
@@ -3108,5 +3348,136 @@ mod tests {
         // Re-redacting a URL whose credential was already replaced must stay idempotent.
         let already = "git+https://[redacted:github-token:01be]@evil.example/repo.git";
         assert_eq!(redactor.text(already).as_ref(), already);
+    }
+
+    #[test]
+    fn colors_inside_a_trigger_do_not_hide_a_secret() {
+        let redactor = redactor();
+        let github = format!("{}{}", "gh", "p_") + &base62("colored-trigger", 36);
+        let value = base62("colored-keyword", 22) + "7q";
+        // What `grep --color=always ghp` and `rg --color=always ghp` print, and a
+        // keyword that colors split.
+        let lines = [
+            format!("bot \x1b[01;31m\x1b[Kghp\x1b[m\x1b[K{}\n", &github[3..]),
+            format!("bot \x1b[0m\x1b[1m\x1b[31mghp\x1b[0m{}\n", &github[3..]),
+            format!("\x1b[1mpass\x1b[0mword={value}\n"),
+        ];
+        for line in &lines {
+            let (output, count) = redact(&redactor, line.as_bytes());
+            let shown = String::from_utf8(output).unwrap();
+            assert_eq!(count, 1, "{shown:?}");
+            assert!(
+                !shown.contains(&github[4..]) && !shown.contains(&value),
+                "{shown:?}"
+            );
+            assert_eq!(
+                redactor.bytes(line.as_bytes()).as_ref(),
+                shown.as_bytes(),
+                "{line:?}"
+            );
+        }
+        let stream = format!("clean\n{}tail\n", lines.concat());
+        let (output, count) = redact(&redactor, stream.as_bytes());
+        assert_eq!(count, 3);
+        assert_eq!(
+            redactor.bytes(stream.as_bytes()).as_ref(),
+            output.as_slice()
+        );
+        // Colored text with no secret keeps its bytes.
+        let plain = b"\x1b[1mghp\x1b[0m_ is a prefix\n";
+        assert_eq!(redact(&redactor, plain).0, plain);
+        assert!(matches!(redactor.bytes(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_key_body_that_ends_at_its_footer_without_a_header_is_hidden() {
+        let redactor = redactor();
+        let mut lines = pem_body("tail", 20);
+        lines[19].truncate(20);
+        let footer = footer("");
+        let tail = format!("{}\n{footer}\n", lines.join("\n"));
+        // OpenSSH wraps its body at 70 columns.
+        let openssh: Vec<String> = base64(base62("openssh", 900).as_bytes())
+            .as_bytes()
+            .chunks(70)
+            .map(|line| String::from_utf8(line.to_vec()).unwrap())
+            .collect();
+        let numbered: String = format!("{}\n{footer}\n", lines.join("\n"))
+            .lines()
+            .enumerate()
+            .map(|(n, line)| format!("{:>6}\t{line}\n", n + 30))
+            .collect();
+        let inputs = [
+            tail.clone(),
+            tail.replace('\n', "\r\n"),
+            format!("$ tail key.pem\n{tail}$ \n"),
+            numbered,
+            format!(
+                "{}\n{}END OPENSSH PRIVATE KEY-----\n",
+                openssh.join("\n"),
+                "-----"
+            ),
+        ];
+        for input in &inputs {
+            let (output, count) = redact(&redactor, input.as_bytes());
+            let shown = String::from_utf8(output).unwrap();
+            assert_eq!(count, 1, "{shown}");
+            assert!(
+                lines
+                    .iter()
+                    .chain(&openssh)
+                    .all(|line| !shown.contains(&line[..line.len().min(16)])),
+                "{shown}"
+            );
+            assert!(shown.contains("[redacted:private-key:"), "{shown}");
+            assert!(shown.contains("PRIVATE KEY-----"), "{shown}");
+            assert_eq!(shown.lines().count(), input.lines().count(), "{shown}");
+            assert_eq!(redactor.bytes(input.as_bytes()).as_ref(), shown.as_bytes());
+            // Fed a few bytes at a time, as a pipe delivers it.
+            let mut engine = Engine::new(&redactor, WINDOW, HOLD);
+            let mut streamed = Vec::new();
+            for chunk in input.as_bytes().chunks(7) {
+                engine.feed(chunk, &mut streamed);
+            }
+            engine.finish(&mut streamed);
+            assert_eq!(String::from_utf8(streamed).unwrap(), shown);
+        }
+        // Wrapped base64 of a key is held like body until a line ends it, and still
+        // comes out in order when that line belongs to no block.
+        let encoded = wrapped("held", 64);
+        let full: Vec<&str> = encoded.lines().filter(|line| line.len() == 64).collect();
+        let input = format!("{}\n--\nafter\n", full.join("\n"));
+        let (output, count) = redact(&redactor, input.as_bytes());
+        let shown = String::from_utf8(output).unwrap();
+        assert_eq!(count, 1, "{shown}");
+        assert!(shown.starts_with("[redacted:private-key:"), "{shown}");
+        assert!(shown.ends_with("\n--\nafter\n"), "{shown}");
+        assert_eq!(shown.lines().count(), input.lines().count());
+        assert_eq!(redactor.bytes(input.as_bytes()).as_ref(), shown.as_bytes());
+        // Byte by byte, every line ends in `end_line` rather than in a bulk block.
+        for size in [1, 7] {
+            let mut engine = Engine::new(&redactor, WINDOW, HOLD);
+            let mut streamed = Vec::new();
+            for chunk in input.as_bytes().chunks(size) {
+                engine.feed(chunk, &mut streamed);
+            }
+            engine.finish(&mut streamed);
+            assert_eq!(String::from_utf8(streamed).unwrap(), shown, "{size}");
+        }
+        // Lines that do not run up to a private key footer stay.
+        let body = lines.join("\n");
+        for input in [
+            format!("{body}\n{}END CERTIFICATE-----\n", "-----"),
+            format!("{body}\nnot a footer\n"),
+            format!("{body}\n\n{footer}\n"),
+            format!("ok\n{footer}\n"),
+            format!("{body}\n"),
+        ] {
+            assert_eq!(
+                redact(&redactor, input.as_bytes()),
+                (input.clone().into_bytes(), 0)
+            );
+            assert!(matches!(redactor.bytes(input.as_bytes()), Cow::Borrowed(_)));
+        }
     }
 }

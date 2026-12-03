@@ -537,11 +537,218 @@ fn describe(
         Some(r) => (r.text(&old), r.text(&new)),
         None => (Cow::Borrowed(old.as_str()), Cow::Borrowed(new.as_str())),
     };
+    // A summary lists package changes only, so a change elsewhere in the file
+    // shows the raw diff instead.
+    if unmodeled_changed(format, old.as_ref(), new.as_ref()) != Some(false) {
+        return DescribeOutcome::FailedClosed;
+    }
     match compare_format(format, old.as_ref(), new.as_ref()) {
         Some(changes) => {
             DescribeOutcome::Described(section_from_changes(path, first, last, changes))
         }
         None => DescribeOutcome::FailedClosed,
+    }
+}
+
+/// What a lockfile records outside the package model a summary compares:
+/// `fixed` must match between revisions, and `entries` must match for each
+/// entry identity both revisions hold.
+#[derive(Default)]
+struct Unmodeled {
+    fixed: BTreeMap<String, serde_json::Value>,
+    entries: BTreeMap<String, serde_json::Value>,
+}
+
+/// Whether two full revisions of a lockfile differ outside the package model,
+/// or `None` when either does not parse. A lockfile added or deleted whole is
+/// only checked for a Yarn header that names two packages.
+fn unmodeled_changed(format: LockFormat, old: &str, new: &str) -> Option<bool> {
+    if old.is_empty() || new.is_empty() {
+        return match format {
+            LockFormat::Yarn => yarn_ranges(if old.is_empty() { new } else { old }).map(|_| false),
+            _ => Some(false),
+        };
+    }
+    let read = match format {
+        LockFormat::Cargo => cargo_unmodeled,
+        LockFormat::Npm => npm_unmodeled,
+        LockFormat::Yarn => return yarn_unmodeled_changed(old, new),
+        _ => return Some(false),
+    };
+    let (old, new) = (read(old)?, read(new)?);
+    Some(
+        old.fixed != new.fixed
+            || old
+                .entries
+                .iter()
+                .any(|(key, value)| new.entries.get(key).is_some_and(|now| now != value)),
+    )
+}
+
+/// Everything in a `Cargo.lock` but each package's name, version, source,
+/// checksum and dependencies: the format version, `[metadata]`, where version 1
+/// keeps checksums, `[patch]`, and any other package key.
+fn cargo_unmodeled(text: &str) -> Option<Unmodeled> {
+    let document: serde_json::Value = toml_edit::de::from_str(text).ok()?;
+    let mut unmodeled = Unmodeled::default();
+    for (key, value) in document.as_object()? {
+        if key != "package" {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+            continue;
+        }
+        for package in value.as_array()? {
+            let mut rest = package.as_object()?.clone();
+            let identity = ["name", "version", "source"]
+                .map(|field| rest.get(field).map(ToString::to_string).unwrap_or_default())
+                .join(" ");
+            for field in ["name", "version", "source", "checksum", "dependencies"] {
+                rest.remove(field);
+            }
+            if !rest.is_empty() {
+                unmodeled
+                    .fixed
+                    .insert(format!("package {identity}"), rest.into());
+            }
+        }
+    }
+    Some(unmodeled)
+}
+
+/// What a `package-lock.json` records beyond each installed package's name,
+/// version, resolved URL, integrity and dependency names: lockfile-level
+/// fields, workspace links, and every other field of a `node_modules` entry,
+/// such as its dependency ranges, install script, binaries and flags. The
+/// project's own entry and workspace entries mirror their manifests, and the
+/// `dependencies` tree is read only by npm 6, so those are left out.
+fn npm_unmodeled(text: &str) -> Option<Unmodeled> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut unmodeled = Unmodeled::default();
+    for (key, value) in root.as_object()? {
+        if !matches!(
+            key.as_str(),
+            "packages" | "dependencies" | "name" | "version"
+        ) {
+            unmodeled.fixed.insert(key.clone(), value.clone());
+        }
+    }
+    for (path, value) in root.get("packages")?.as_object()? {
+        if value.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
+            unmodeled
+                .fixed
+                .insert(format!("link {path}"), value.clone());
+            continue;
+        }
+        if !path.starts_with("node_modules/") && !path.contains("/node_modules/") {
+            continue;
+        }
+        let mut rest = value.as_object()?.clone();
+        let identity = ["name", "version", "resolved", "integrity"]
+            .map(|field| {
+                rest.remove(field)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            })
+            .join(" ");
+        unmodeled
+            .entries
+            .insert(format!("{path} {identity}"), rest.into());
+    }
+    Some(unmodeled)
+}
+
+/// A `yarn.lock` revision as `__metadata` lines, the package each header range
+/// resolves to, and each package's lines outside the model. `None` when it does
+/// not parse, or when a header lists ranges of different packages, which would
+/// resolve one package's range to another's entry.
+type YarnRanges = (
+    Vec<String>,
+    BTreeMap<String, Key>,
+    BTreeMap<Key, Vec<String>>,
+);
+
+fn yarn_ranges(text: &str) -> Option<YarnRanges> {
+    let mut metadata = Vec::new();
+    let mut ranges = BTreeMap::new();
+    let mut rest: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+    for entry in yarn_entries(text)? {
+        if entry.metadata {
+            metadata.extend(entry.rest);
+            continue;
+        }
+        let targets: BTreeSet<&str> = entry
+            .descriptors
+            .iter()
+            .filter_map(|descriptor| yarn_range_target(descriptor))
+            .collect();
+        let resolved = entry
+            .source
+            .as_deref()
+            .filter(|s| !s.contains("://") && !s.contains(' '))
+            .and_then(split_npm_descriptor)
+            .map(|(name, _)| name);
+        if targets.len() > 1
+            || resolved.is_some_and(|name| !targets.is_empty() && !targets.contains(name))
+        {
+            return None;
+        }
+        let key = (entry.name(), entry.version.clone()?, entry.source.clone());
+        for descriptor in &entry.descriptors {
+            ranges.insert(descriptor.clone(), key.clone());
+        }
+        rest.entry(key).or_default().extend(entry.rest);
+    }
+    Some((metadata, ranges, rest))
+}
+
+/// Whether two `yarn.lock` revisions differ outside the package model:
+/// `__metadata`, a range that now resolves to another version both revisions
+/// lock, or the other lines of a package both revisions lock, such as its
+/// dependency ranges, binaries or link type.
+fn yarn_unmodeled_changed(old: &str, new: &str) -> Option<bool> {
+    let (old_metadata, old_ranges, old_rest) = yarn_ranges(old)?;
+    let (new_metadata, new_ranges, new_rest) = yarn_ranges(new)?;
+    let moved = old_ranges.iter().any(|(range, was)| {
+        new_ranges.get(range).is_some_and(|now| {
+            now != was && new_rest.contains_key(was) && old_rest.contains_key(now)
+        })
+    });
+    let reshaped = old_rest
+        .iter()
+        .any(|(key, lines)| new_rest.get(key).is_some_and(|now| now != lines));
+    Some(old_metadata != new_metadata || moved || reshaped)
+}
+
+/// The package a Yarn header range resolves to: `alias@npm:real@^1` resolves to `real`.
+fn yarn_range_target(descriptor: &str) -> Option<&str> {
+    let (name, range) = split_npm_descriptor(descriptor)?;
+    Some(
+        range
+            .strip_prefix("npm:")
+            .and_then(split_npm_descriptor)
+            .map_or(name, |(target, _)| target),
+    )
+}
+
+/// The ranges a Yarn header lists: Classic separates quoted or bare ranges with
+/// commas, Berry quotes them all in one string.
+fn yarn_descriptors(header: &str) -> Vec<String> {
+    let mut descriptors = Vec::new();
+    let mut rest = header;
+    loop {
+        let (item, tail) = match find_unquoted(rest, |c| c == ',') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        for part in unquote_lock_scalar(item).split(", ") {
+            let part = part.trim();
+            if !part.is_empty() {
+                descriptors.push(part.to_owned());
+            }
+        }
+        match tail {
+            Some(tail) => rest = tail,
+            None => return descriptors,
+        }
     }
 }
 
@@ -939,67 +1146,66 @@ fn yarn_dep_name(line: &str) -> Option<&str> {
     })
 }
 
-/// The locked packages of a Yarn lockfile (Classic v1 or Berry v2+ YAML).
-fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
-    #[derive(Default)]
-    struct Entry {
-        header_name: String,
-        version: Option<String>,
-        source: Option<String>,
-        checksum: Option<String>,
-        deps: BTreeSet<String>,
-        sub: Option<&'static str>,
-        skip: bool,
-    }
-    let flush = |entry: Entry, packages: &mut BTreeMap<Key, Package>| -> Option<()> {
-        if entry.skip {
-            return Some(());
-        }
-        let version = entry.version?;
-        let name = entry
-            .source
+/// One entry of a Yarn lockfile.
+#[derive(Default)]
+struct YarnEntry {
+    /// The ranges its header lists, such as `left-pad@^1.3.0`.
+    descriptors: Vec<String>,
+    header_name: String,
+    version: Option<String>,
+    source: Option<String>,
+    checksum: Option<String>,
+    deps: BTreeSet<String>,
+    /// Its lines the package model leaves out.
+    rest: Vec<String>,
+    sub: Option<&'static str>,
+    /// `__metadata`, which locks no package.
+    metadata: bool,
+}
+
+impl YarnEntry {
+    /// The package name: the resolution's when it names one, else the header's.
+    fn name(&self) -> String {
+        self.source
             .as_deref()
             .filter(|s| !s.contains("://") && !s.contains(' '))
             .and_then(|s| split_npm_descriptor(s).map(|(n, _)| n.to_owned()))
-            .unwrap_or(entry.header_name);
-        insert_merged(
-            packages,
-            name,
-            version,
-            entry.source,
-            entry.checksum,
-            entry.deps,
-        )
-    };
-    let mut packages = BTreeMap::new();
-    let mut current: Option<Entry> = None;
+            .unwrap_or_else(|| self.header_name.clone())
+    }
+}
+
+/// The entries of a Yarn lockfile (Classic v1 or Berry v2+ YAML).
+fn yarn_entries(text: &str) -> Option<Vec<YarnEntry>> {
+    let mut entries = Vec::new();
+    let mut current: Option<YarnEntry> = None;
     for raw in text.lines() {
         let Some((indent, line, trimmed)) = indent_line(raw, true) else {
             continue;
         };
         if indent == 0 {
-            if let Some(entry) = current.take() {
-                flush(entry, &mut packages)?;
-            }
+            entries.extend(current.take());
             let header = line.trim_end().strip_suffix(':')?;
             current = Some(if unquote_lock_scalar(header) == "__metadata" {
-                Entry {
-                    skip: true,
-                    ..Entry::default()
+                YarnEntry {
+                    metadata: true,
+                    ..YarnEntry::default()
                 }
             } else {
                 let (name, _) = split_npm_descriptor(first_unquoted_item(header))?;
-                Entry {
+                YarnEntry {
                     header_name: name.to_owned(),
-                    ..Entry::default()
+                    descriptors: yarn_descriptors(header),
+                    ..YarnEntry::default()
                 }
             });
             continue;
         }
         let entry = current.as_mut()?;
-        if entry.skip {
+        if entry.metadata {
+            entry.rest.push(format!("{indent} {trimmed}"));
             continue;
         }
+        let mut modeled = false;
         if indent == 2 {
             entry.sub = None;
             if matches!(trimmed, "dependencies:" | "optionalDependencies:") {
@@ -1014,13 +1220,17 @@ fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             {
                 let v = unquote_lock_scalar(v);
                 if !v.is_empty() {
-                    match k {
-                        "version" => entry.version = Some(v.to_owned()),
-                        "resolved" => entry.source = Some(v.to_owned()),
-                        "resolution" if colon => entry.source = Some(v.to_owned()),
-                        "integrity" => entry.checksum = Some(v.to_owned()),
-                        "checksum" if colon => entry.checksum = Some(v.to_owned()),
-                        _ => {}
+                    let field = match k {
+                        "version" => Some(&mut entry.version),
+                        "resolved" => Some(&mut entry.source),
+                        "resolution" if colon => Some(&mut entry.source),
+                        "integrity" => Some(&mut entry.checksum),
+                        "checksum" if colon => Some(&mut entry.checksum),
+                        _ => None,
+                    };
+                    if let Some(field) = field {
+                        *field = Some(v.to_owned());
+                        modeled = true;
                     }
                 }
             }
@@ -1030,9 +1240,30 @@ fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         {
             entry.deps.insert(dep.to_owned());
         }
+        if !modeled {
+            entry.rest.push(format!("{indent} {trimmed}"));
+        }
     }
-    if let Some(entry) = current {
-        flush(entry, &mut packages)?;
+    entries.extend(current);
+    Some(entries)
+}
+
+/// The locked packages of a Yarn lockfile (Classic v1 or Berry v2+ YAML).
+fn yarn_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
+    let mut packages = BTreeMap::new();
+    for entry in yarn_entries(text)? {
+        if entry.metadata {
+            continue;
+        }
+        let name = entry.name();
+        insert_merged(
+            &mut packages,
+            name,
+            entry.version?,
+            entry.source,
+            entry.checksum,
+            entry.deps,
+        )?;
     }
     Some(packages)
 }
@@ -7661,5 +7892,145 @@ SPEC CHECKSUMS:
         // 4. `Gemfile.lock` deleting a `CHECKSUMS` entry without touching `GEM` fails closed.
         let gem_cs_del = "diff --git a/Gemfile.lock b/Gemfile.lock\n--- a/Gemfile.lock\n+++ b/Gemfile.lock\n@@ -10,3 +10,2 @@\n CHECKSUMS\n-  foo (1.0.0) sha256=aaaa\n   bar (1.0.0) sha256=bbbb\n";
         assert!(sections(gem_cs_del, Path::new(".")).is_empty());
+    }
+
+    /// Lock sections of `git diff` after replacing `old` with `new` in a fresh repository,
+    /// so both revisions come from local blobs.
+    fn blob_sections(file: &str, old: &str, new: &str) -> Vec<Section> {
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join(file), old).unwrap();
+        git_ok(dir.path(), &["add", file]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.path().join(file), new).unwrap();
+        let patch = git_ok(dir.path(), &["diff"]);
+        sections(&patch, dir.path())
+    }
+
+    #[test]
+    fn q19_local_blob_changes_outside_the_parsed_model_fail_closed() {
+        let registry = "registry+https://github.com/rust-lang/crates.io-index";
+        let cargo_v1 = |sum: &str| {
+            format!(
+                "[[package]]\nname = \"serde\"\nversion = \"1.0.100\"\nsource = \"{registry}\"\n\n\
+                 [metadata]\n\"checksum serde 1.0.100 ({registry})\" = \"{sum}\"\n"
+            )
+        };
+        // Cargo v1 keeps checksums in `[metadata]`, which the package model omits.
+        assert!(
+            blob_sections("Cargo.lock", &cargo_v1("aaaa"), &cargo_v1("bbbb")).is_empty(),
+            "a [metadata] checksum swap must show the raw diff"
+        );
+        let cargo_v3 = |version: &str| {
+            format!(
+                "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"{version}\"\nsource = \"{registry}\"\nchecksum = \"cc{version}\"\n"
+            )
+        };
+        assert_eq!(
+            blob_sections("Cargo.lock", &cargo_v3("1.0.100"), &cargo_v3("1.0.101")).len(),
+            1
+        );
+
+        let npm = |link: &str, pad: &str, extra: &str| {
+            format!(
+                "{{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"packages\": {{\n    \
+                 \"\": {{ \"name\": \"app\", \"workspaces\": [\"packages/*\"] }},\n    \
+                 \"node_modules/util\": {{ \"resolved\": \"{link}\", \"link\": true }},\n    \
+                 \"packages/util\": {{ \"name\": \"util\", \"version\": \"1.0.0\" }},\n    \
+                 \"node_modules/left-pad\": {{\n      \"version\": \"{pad}\",\n      \
+                 \"resolved\": \"https://registry.npmjs.org/left-pad/-/left-pad-{pad}.tgz\",\n      \
+                 \"integrity\": \"sha512-BB{pad}\"{extra}\n    }}\n  }}\n}}\n"
+            )
+        };
+        let base = npm("packages/util", "1.3.0", "");
+        // A workspace link that now points outside the repository.
+        assert!(
+            blob_sections(
+                "package-lock.json",
+                &base,
+                &npm("../../outside/util", "1.3.0", "")
+            )
+            .is_empty(),
+            "a changed npm link target must show the raw diff"
+        );
+        // The same locked version gaining an install script.
+        assert!(
+            blob_sections(
+                "package-lock.json",
+                &base,
+                &npm(
+                    "packages/util",
+                    "1.3.0",
+                    ",\n      \"hasInstallScript\": true"
+                )
+            )
+            .is_empty(),
+            "an unmodeled field change on an unchanged npm entry must show the raw diff"
+        );
+        assert_eq!(
+            blob_sections(
+                "package-lock.json",
+                &base,
+                &npm("packages/util", "1.3.1", "")
+            )
+            .len(),
+            1
+        );
+
+        let yarn_entry = |header: &str, name: &str, version: &str| {
+            format!(
+                "{header}:\n  version \"{version}\"\n  \
+                 resolved \"https://registry.yarnpkg.com/{name}/-/{name}-{version}.tgz#{name}{version}\"\n  \
+                 integrity sha512-{name}{version}\n"
+            )
+        };
+        let yarn = |entries: &[String]| format!("# yarn lockfile v1\n\n\n{}", entries.join("\n"));
+        let old = yarn(&[
+            yarn_entry("evil-pad@^1.0.0", "evil-pad", "1.0.0"),
+            yarn_entry("left-pad@^1.3.0", "left-pad", "1.3.0"),
+        ]);
+        // left-pad's range now resolves to another package's entry.
+        let moved = yarn(&[yarn_entry(
+            "evil-pad@^1.0.0, left-pad@^1.3.0",
+            "evil-pad",
+            "1.0.0",
+        )]);
+        assert!(
+            blob_sections("yarn.lock", &old, &moved).is_empty(),
+            "a yarn header naming another package must show the raw diff"
+        );
+        // A range that moves between two versions both revisions keep.
+        let two = |low: &str, high: &str| {
+            yarn(&[
+                yarn_entry(low, "foo", "1.0.0"),
+                yarn_entry(high, "foo", "1.5.0"),
+            ])
+        };
+        assert!(
+            blob_sections(
+                "yarn.lock",
+                &two("foo@1.0.0", "foo@^1.0.0, foo@^1.5.0"),
+                &two("foo@1.0.0, foo@^1.0.0", "foo@^1.5.0")
+            )
+            .is_empty(),
+            "a yarn range that resolves to another kept version must show the raw diff"
+        );
+        let bumped = yarn(&[
+            yarn_entry("evil-pad@^1.0.0", "evil-pad", "1.0.0"),
+            yarn_entry("left-pad@^1.3.0", "left-pad", "1.3.1"),
+        ]);
+        assert_eq!(blob_sections("yarn.lock", &old, &bumped).len(), 1);
+        // npm aliases share an entry with the package they alias.
+        let alias = |version: &str| {
+            yarn(&[yarn_entry(
+                "\"string-width-cjs@npm:string-width@^4.2.0\", string-width@^4.1.0",
+                "string-width",
+                version,
+            )])
+        };
+        assert_eq!(
+            blob_sections("yarn.lock", &alias("4.2.0"), &alias("4.2.3")).len(),
+            1
+        );
     }
 }

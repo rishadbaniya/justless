@@ -46,7 +46,7 @@ For global hooks (`init --global`), `--dry-run`, Claude Code status line (`init 
 
 - **Command compactors** — Line-referenced reports for test runners, compilers, linters, Docker BuildKit, diffs & 18 lockfiles, Terraform/K8s/cloud CLIs, structured logs, tables, CSV, and bijective JSON.
 - **Local code graph** — Binary index (`.justless/index.bin`) across 26 languages for `query`, `map` (including offline `--html`), `path`, `pack`, `review`, `lookup --graph`, and `test --affected`.
-- **Surgical reads & edits** — Outlines for code, Markdown, Jupyter notebooks, configs, and directories (`read --outline`), exact `expand`, revision-checked `edit`, and workspace-wide AST-safe `rename`.
+- **Surgical reads & edits** — Outlines for code, Markdown, Jupyter notebooks, configs, and directories (`read --outline`), exact `expand`, revision-checked `edit`, workspace-wide AST-safe `rename`, and `move`, which rewrites the imports of a moved file.
 - **Context hygiene & redaction** — `mask`/`recall` history retirement, cache-safe multi-provider `proxy --compact-live` with prefix-drift detection, and built-in secret redaction across previews, logs, and MCP.
 
 ## Measured savings

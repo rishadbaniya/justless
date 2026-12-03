@@ -805,6 +805,26 @@ fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> 
     (outcome.status == 0 && tally.known) || tally.no_tests_matched
 }
 
+/// A passing filtered Jest, Vitest or Bun step that reported running fewer test
+/// files than it was given, as `(ran, selected)`: a selected file did not run,
+/// so the step's pass says nothing about it.
+fn file_runner_missed(
+    runner: &RunnerPlan,
+    step: &Step,
+    outcome: &Outcome,
+) -> Option<(usize, usize)> {
+    if step.kind != StepKind::Filtered
+        || outcome.unavailable.is_some()
+        || outcome.status != 0
+        || !matches!(runner.runner, Kind::Jest | Kind::Vitest | Kind::Bun)
+    {
+        return None;
+    }
+    let selected = step.argv.len().saturating_sub(runner.base.len());
+    let ran = outcome.tally.files?;
+    (ran < selected).then_some((ran, selected))
+}
+
 /// Filters of a passing doctest step that matched no doctest it reported.
 /// rustdoc can name an item otherwise than the index does, as for one a macro
 /// generates; such a step reruns its crates' doctests whole.
@@ -904,12 +924,21 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                 pytest && outcome.status == 4 && selected.iter().any(|id| id.contains("::"));
             let mut collected_none = pytest && outcome.status == 5;
             let file_zero_ran = file_runner_ran_zero(runner, step, &outcome);
+            let file_missed = if file_zero_ran {
+                None
+            } else {
+                file_runner_missed(runner, step, &outcome)
+            };
             let not_found = outcome.tally.not_found.len();
             result.record(
                 outcome,
                 &kind,
                 &step.argv,
-                !(rejected || collected_none || nextest_rejected || file_zero_ran),
+                !(rejected
+                    || collected_none
+                    || nextest_rejected
+                    || file_zero_ran
+                    || file_missed.is_some()),
             );
             if let Some((count, argv)) = widen {
                 result.note(format!(
@@ -931,15 +960,21 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                 )?;
                 result.record(outcome, "widened", &argv, true);
             }
-            if file_zero_ran {
+            if file_zero_ran || file_missed.is_some() {
                 let label = runner.runner.label();
+                let message = match file_missed {
+                    Some((ran, selected)) => {
+                        format!("{label} ran {ran} of {selected} selected test files")
+                    }
+                    None => format!("{label} ran no tests for the selected files"),
+                };
                 result.note(format!(
-                    "runner-mismatch: {label} ran no tests for the selected files; running the full suite"
+                    "runner-mismatch: {message}; running the full suite"
                 ));
                 result.mode = Mode::Full;
                 result.reasons.push(Reason {
                     code: "runner-mismatch",
-                    message: format!("{label} ran no tests for the selected files"),
+                    message,
                 });
                 let argv = runner.base.clone();
                 let outcome = run_step(

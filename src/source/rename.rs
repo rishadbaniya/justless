@@ -222,6 +222,19 @@ pub fn plan_symbol_rename(
 
     let mut ts_parser: Option<tree_sitter::Parser> = None;
     let mut ts_lang: Option<Grammar> = None;
+    let go_method = if def_grammar.map(Grammar::family) == Some(Grammar::Go) && def.kind == "method"
+    {
+        Some(go_method_facts(
+            workspace,
+            index,
+            def,
+            old_name,
+            &mut ts_parser,
+            &mut ts_lang,
+        )?)
+    } else {
+        None
+    };
     let mut files = Vec::new();
     let mut saw_definition_file = false;
 
@@ -264,6 +277,7 @@ pub fn plan_symbol_rename(
                 file,
                 def_file: &def.location.file,
                 def_kind: &def.kind,
+                def_qualified: &def.qualified,
                 old_name,
                 new_name,
                 allowed_sources: &discovery.polyglot_sources,
@@ -272,6 +286,7 @@ pub fn plan_symbol_rename(
                 go_package: discovery.go_package.as_deref(),
                 ts_config: discovery.ts_config.as_ref(),
                 index: Some(index),
+                go_method: go_method.as_ref(),
             };
             find_treesitter_identifier_spans(
                 &mut ts_parser,
@@ -608,7 +623,7 @@ pub fn render_rename_plan(plan: &RenamePlan, dry_run: bool) -> String {
     out
 }
 
-fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut target = File::options()
         .write(true)
         .open(path)
@@ -899,7 +914,7 @@ fn go_package_name(text: &str) -> Option<String> {
     None
 }
 
-fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<String> {
+pub(crate) fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<String> {
     let def_norm = def_file.replace('\\', "/");
     let def_dir = Path::new(&def_norm)
         .parent()
@@ -944,7 +959,7 @@ fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<String
 }
 
 #[derive(Default)]
-struct JsTsConfig {
+pub(crate) struct JsTsConfig {
     base_url: Option<String>,
     /// `(prefix, optional_suffix_after_wildcard, targets)`
     paths: Vec<(String, Option<String>, Vec<String>)>,
@@ -1014,7 +1029,7 @@ fn strip_jsonc(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
+pub(crate) fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
     let text = ["tsconfig.json", "jsconfig.json"]
         .into_iter()
         .find_map(|name| fs::read_to_string(workspace.root.join(name)).ok())?;
@@ -1096,6 +1111,23 @@ struct PolyglotImportEnv<'a> {
     go_import_path: Option<&'a str>,
     ts_config: Option<&'a JsTsConfig>,
     index: Option<&'a Index>,
+}
+
+/// Whether `spec`, a non-relative JavaScript or TypeScript module specifier in
+/// `importer`, names `file` through a `tsconfig.json` or `jsconfig.json` path
+/// alias or `baseUrl`, or an `@/`, `~/` or `#/` alias. `justless move` lists
+/// such imports for review instead of rewriting them.
+pub(crate) fn js_alias_matches(
+    importer: &str,
+    spec: &str,
+    file: &str,
+    config: Option<&JsTsConfig>,
+) -> bool {
+    let env = PolyglotImportEnv {
+        ts_config: config,
+        ..PolyglotImportEnv::default()
+    };
+    import_spec_matches_def_file(importer, Grammar::JavaScript, spec, file, env)
 }
 
 fn import_spec_matches_def_file(
@@ -2633,6 +2665,12 @@ fn discover_rename_files(
                             .map(Grammar::family)
                             == Some(fam)
                     })
+                    // JS/TS, Python and Go reach a class member through its
+                    // object, so it never competes with a bare name.
+                    && !(matches!(
+                        def_family,
+                        Some(Grammar::JavaScript | Grammar::Python | Grammar::Go)
+                    ) && polyglot_class_member(index, d))
             })
             .map(|(_, d)| d.location.file.as_str())
             .collect();
@@ -2676,6 +2714,15 @@ fn discover_rename_files(
                 };
                 if !contains_ident_word(&snap.text, old_name) {
                     continue;
+                }
+                // Any value can carry a method, imported or not: every file that
+                // names it is checked, and refused where its receiver is unclear.
+                if def.kind == "method"
+                    && !file
+                        .split('/')
+                        .any(|part| matches!(part, "vendor" | "testdata"))
+                {
+                    candidates.insert(file.clone());
                 }
                 let file_norm = file.replace('\\', "/");
                 let file_dir = Path::new(&file_norm)
@@ -3815,6 +3862,9 @@ struct RustRenameVisitor<'a> {
     in_matching_owner: bool,
     assoc_owner_matches: bool,
     in_match_pat: bool,
+    /// The fields of the owner struct when this file defines it once, by name
+    /// or tuple index, so a method call on `self.field` knows its receiver.
+    owner_fields: BTreeMap<String, syn::Type>,
     spans: Vec<(Range<usize>, Option<String>)>,
     error: Option<anyhow::Error>,
 }
@@ -4092,6 +4142,15 @@ impl<'a> RustRenameVisitor<'a> {
                 }
                 Some(RustLocalType::Named(name))
             }
+            // Slices, arrays, tuples, pointers and function pointers hold no
+            // inherent method a workspace type defines.
+            syn::Type::Slice(_)
+            | syn::Type::Array(_)
+            | syn::Type::Tuple(_)
+            | syn::Type::Ptr(_)
+            | syn::Type::BareFn(_)
+            | syn::Type::Never(_) => (self.assoc_kind == Some(RustAssocKind::Inherent))
+                .then(|| RustLocalType::Named("<builtin>".to_owned())),
             _ => None,
         }
     }
@@ -4139,6 +4198,60 @@ impl<'a> RustRenameVisitor<'a> {
                 } else {
                     Some(RustLocalType::Named(owner_seg))
                 }
+            }
+            syn::Expr::Lit(lit) => {
+                let name = match &lit.lit {
+                    syn::Lit::Str(_) => "str",
+                    syn::Lit::Bool(_) => "bool",
+                    syn::Lit::Char(_) => "char",
+                    syn::Lit::Int(int) if !int.suffix().is_empty() => int.suffix(),
+                    syn::Lit::Float(float) if !float.suffix().is_empty() => float.suffix(),
+                    _ => return None,
+                };
+                Some(RustLocalType::Named(name.to_owned()))
+            }
+            syn::Expr::Array(_) | syn::Expr::Repeat(_) | syn::Expr::Tuple(_) => (self.assoc_kind
+                == Some(RustAssocKind::Inherent))
+            .then(|| RustLocalType::Named("<builtin>".to_owned())),
+            syn::Expr::Macro(mac) => {
+                let name = mac.mac.path.segments.last()?.ident.to_string();
+                match name.as_str() {
+                    "vec" => Some(RustLocalType::Named("Vec".to_owned())),
+                    "format" => Some(RustLocalType::Named("String".to_owned())),
+                    _ => None,
+                }
+            }
+            // `self.items` in the owner's impl, or `s.items` for a local of the
+            // owner's type: the field's declared type.
+            syn::Expr::Field(field) => {
+                let mut base = field.base.as_ref();
+                while let syn::Expr::Paren(syn::ExprParen { expr, .. })
+                | syn::Expr::Reference(syn::ExprReference { expr, .. }) = base
+                {
+                    base = expr;
+                }
+                let syn::Expr::Path(path) = base else {
+                    return None;
+                };
+                let ident = path.path.get_ident().filter(|_| path.qself.is_none())?;
+                let owned = if ident == "self" {
+                    self.in_matching_owner
+                } else {
+                    let name = Self::clean_ident(ident);
+                    self.locals[self.locals_floor..]
+                        .iter()
+                        .rev()
+                        .find(|(local, _)| *local == name)
+                        .is_some_and(|(_, ty)| matches!(ty, Some(RustLocalType::BoundToOwner)))
+                };
+                if !owned {
+                    return None;
+                }
+                let key = match &field.member {
+                    syn::Member::Named(name) => Self::clean_ident(name),
+                    syn::Member::Unnamed(index) => index.index.to_string(),
+                };
+                self.classify_type(self.owner_fields.get(&key)?)
             }
             _ => None,
         }
@@ -5217,8 +5330,11 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         {
             self.record_ident(ident);
         }
-        if node.ident.is_none() {
-            self.visit_macro(&node.mac);
+        match &node.ident {
+            // A `macro_rules!` body is tokens whose meaning depends on each use.
+            Some(ident) => self
+                .refuse_opaque_tokens(&node.mac.tokens, &format!("the body of macro `{ident}!`")),
+            None => self.visit_macro(&node.mac),
         }
     }
 
@@ -5408,14 +5524,201 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                 ReceiverMatch::ConfirmedMatch => self.record_ident(&node.method),
                 ReceiverMatch::ConfirmedOther => {}
                 ReceiverMatch::Unknown => {
-                    if self.has_competing_method {
+                    // Methods of standard types: `v.len()` may well be `Vec::len`.
+                    const STD_METHODS: &[&str] = &[
+                        "abs",
+                        "add",
+                        "all",
+                        "and_then",
+                        "any",
+                        "append",
+                        "as_bytes",
+                        "as_mut",
+                        "as_path",
+                        "as_ptr",
+                        "as_ref",
+                        "as_slice",
+                        "as_str",
+                        "binary_search",
+                        "borrow",
+                        "borrow_mut",
+                        "by_ref",
+                        "bytes",
+                        "call",
+                        "capacity",
+                        "chain",
+                        "chars",
+                        "checked_add",
+                        "checked_sub",
+                        "chunks",
+                        "clear",
+                        "clone",
+                        "clone_from",
+                        "cloned",
+                        "cmp",
+                        "collect",
+                        "compare_exchange",
+                        "concat",
+                        "contains",
+                        "contains_key",
+                        "copied",
+                        "count",
+                        "dedup",
+                        "default",
+                        "deref",
+                        "deref_mut",
+                        "display",
+                        "div",
+                        "drain",
+                        "drop",
+                        "ends_with",
+                        "entry",
+                        "enumerate",
+                        "eq",
+                        "err",
+                        "exists",
+                        "expect",
+                        "extend",
+                        "extension",
+                        "fetch_add",
+                        "fetch_sub",
+                        "file_name",
+                        "fill",
+                        "filter",
+                        "filter_map",
+                        "find",
+                        "first",
+                        "flat_map",
+                        "flatten",
+                        "flush",
+                        "fmt",
+                        "fold",
+                        "for_each",
+                        "from",
+                        "get",
+                        "get_mut",
+                        "get_or_insert_with",
+                        "hash",
+                        "index",
+                        "index_mut",
+                        "insert",
+                        "inspect",
+                        "into",
+                        "into_iter",
+                        "is_dir",
+                        "is_empty",
+                        "is_err",
+                        "is_file",
+                        "is_none",
+                        "is_ok",
+                        "is_some",
+                        "iter",
+                        "iter_mut",
+                        "join",
+                        "keys",
+                        "last",
+                        "len",
+                        "lines",
+                        "load",
+                        "lock",
+                        "map",
+                        "map_err",
+                        "max",
+                        "max_by_key",
+                        "min",
+                        "min_by_key",
+                        "mul",
+                        "ne",
+                        "neg",
+                        "new",
+                        "next",
+                        "not",
+                        "ok",
+                        "ok_or",
+                        "or_else",
+                        "or_insert",
+                        "or_insert_with",
+                        "parent",
+                        "parse",
+                        "partial_cmp",
+                        "peek",
+                        "poll",
+                        "pop",
+                        "pop_back",
+                        "pop_front",
+                        "position",
+                        "pow",
+                        "product",
+                        "push",
+                        "push_back",
+                        "push_front",
+                        "push_str",
+                        "read",
+                        "recv",
+                        "remove",
+                        "replace",
+                        "reserve",
+                        "resize",
+                        "retain",
+                        "rev",
+                        "reverse",
+                        "saturating_sub",
+                        "send",
+                        "set",
+                        "size_hint",
+                        "skip",
+                        "sort",
+                        "sort_by",
+                        "sort_by_key",
+                        "sort_unstable",
+                        "split",
+                        "split_at",
+                        "split_off",
+                        "splitn",
+                        "starts_with",
+                        "step_by",
+                        "store",
+                        "sub",
+                        "sum",
+                        "swap",
+                        "take",
+                        "to_lowercase",
+                        "to_owned",
+                        "to_path_buf",
+                        "to_str",
+                        "to_string",
+                        "to_uppercase",
+                        "to_vec",
+                        "trim",
+                        "truncate",
+                        "try_from",
+                        "try_into",
+                        "unwrap",
+                        "unwrap_or",
+                        "unwrap_or_default",
+                        "unwrap_or_else",
+                        "values",
+                        "values_mut",
+                        "wait",
+                        "windows",
+                        "wrapping_add",
+                        "write",
+                        "zip",
+                    ];
+                    let std_method = STD_METHODS.contains(&self.old_name);
+                    if self.has_competing_method || std_method {
                         if self.error.is_none() {
                             let raw = node.method.span().byte_range();
                             let line =
                                 syntax_check::line_column(self.text, raw.start + self.offset).0;
                             let owner = self.owner_name.unwrap_or("Type");
+                            let who = if self.has_competing_method {
+                                "multiple types define"
+                            } else {
+                                "standard library types also define"
+                            };
                             self.error = Some(anyhow::anyhow!(
-                                "ambiguous method call `.{}()` in {}:{line}: multiple types define `{}` and receiver type cannot be statically confirmed; annotate the receiver type or use UFCS `{}::{}(...)` before renaming",
+                                "ambiguous method call `.{}()` in {}:{line}: {who} `{}` and receiver type cannot be statically confirmed; annotate the receiver type or use UFCS `{}::{}(...)` before renaming",
                                 self.old_name,
                                 self.file,
                                 self.old_name,
@@ -5661,6 +5964,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             .last()
             .map(|seg| Self::clean_ident(&seg.ident))
             .unwrap_or_default();
+        let opaque = format!("an invocation of macro `{mac_name}!`");
         if mac_name == "matches" {
             if let Ok((expr, pat, guard)) = mac.parse_body_with(
                 |input: syn::parse::ParseStream<'_>| -> syn::Result<(
@@ -5693,66 +5997,315 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                     self.visit_expr(guard);
                 }
                 self.pop_scope();
+            } else {
+                self.refuse_opaque_tokens(&mac.tokens, &opaque);
             }
             return;
         }
-        let standard = matches!(
+        // The argument that holds the format string of a macro that formats.
+        let format_at = match mac_name.as_str() {
+            "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"
+            | "unreachable" | "todo" | "unimplemented" | "anyhow" | "bail" => Some(0),
+            "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Some(1),
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(2),
+            _ => None,
+        };
+        // `log` and `tracing` events: fields, then a format string and its arguments.
+        let logging = matches!(
             mac_name.as_str(),
-            "assert"
-                | "assert_eq"
-                | "assert_ne"
-                | "debug_assert"
-                | "debug_assert_eq"
-                | "debug_assert_ne"
-                | "format"
-                | "format_args"
-                | "write"
-                | "writeln"
-                | "unreachable"
-                | "todo"
-                | "unimplemented"
-                | "print"
-                | "println"
-                | "eprint"
-                | "eprintln"
-                | "panic"
-                | "dbg"
-                | "vec"
-                | "ensure"
-                | "bail"
-                | "anyhow"
+            "trace" | "debug" | "info" | "warn" | "error"
         );
-        if standard {
-            if let Ok(expressions) = mac.parse_body_with(
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
-            ) {
-                for expr in &expressions {
-                    match expr {
-                        syn::Expr::Assign(assign) if matches!(assign.left.as_ref(), syn::Expr::Path(p) if p.path.segments.len() == 1) =>
-                        {
-                            self.visit_expr(&assign.right);
-                        }
-                        _ => self.visit_expr(expr),
+        let standard = format_at.is_some() || logging || matches!(mac_name.as_str(), "dbg" | "vec");
+        if !standard {
+            self.refuse_opaque_tokens(&mac.tokens, &opaque);
+            return;
+        }
+        if let Ok(expressions) = mac.parse_body_with(
+            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+        ) {
+            let mut named = false;
+            for expr in &expressions {
+                match expr {
+                    syn::Expr::Assign(assign) if matches!(assign.left.as_ref(), syn::Expr::Path(p) if p.path.segments.len() == 1) =>
+                    {
+                        named |= matches!(assign.left.as_ref(), syn::Expr::Path(p) if Self::clean_ident(&p.path.segments[0].ident) == self.old_name);
+                        self.visit_expr(&assign.right);
                     }
+                    _ => self.visit_expr(expr),
                 }
-            } else if mac_name == "vec"
-                && let Ok((elem, count)) = mac.parse_body_with(
-                    |input: syn::parse::ParseStream<'_>| -> syn::Result<(syn::Expr, syn::Expr)> {
-                        let elem: syn::Expr = input.parse()?;
-                        let _: syn::Token![;] = input.parse()?;
-                        let count: syn::Expr = input.parse()?;
-                        if !input.is_empty() {
-                            return Err(input.error("unexpected trailing tokens in vec!"));
-                        }
-                        Ok((elem, count))
-                    },
-                )
+            }
+            let format = match format_at {
+                Some(at) => expressions.iter().nth(at),
+                None if logging => expressions.iter().find(|expr| {
+                    matches!(
+                        expr,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(_),
+                            ..
+                        })
+                    )
+                }),
+                None => None,
+            };
+            if let Some(syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(lit),
+                ..
+            })) = format
             {
-                self.visit_expr(&elem);
-                self.visit_expr(&count);
+                // A named argument of the same name is what `{name}` means; a
+                // logging field is not, so the capture is ambiguous there.
+                if !named {
+                    self.visit_format_captures(lit);
+                } else if logging {
+                    self.refuse_opaque_tokens(&mac.tokens, &opaque);
+                }
+            }
+        } else if mac_name == "vec"
+            && let Ok((elem, count)) = mac.parse_body_with(
+                |input: syn::parse::ParseStream<'_>| -> syn::Result<(syn::Expr, syn::Expr)> {
+                    let elem: syn::Expr = input.parse()?;
+                    let _: syn::Token![;] = input.parse()?;
+                    let count: syn::Expr = input.parse()?;
+                    if !input.is_empty() {
+                        return Err(input.error("unexpected trailing tokens in vec!"));
+                    }
+                    Ok((elem, count))
+                },
+            )
+        {
+            self.visit_expr(&elem);
+            self.visit_expr(&count);
+        } else {
+            self.refuse_opaque_tokens(&mac.tokens, &opaque);
+        }
+    }
+}
+
+impl RustRenameVisitor<'_> {
+    /// Records the format string's captures of the target, `{NAME}`, `{NAME:?}`
+    /// and `NAME$` widths, which name it as a bare value would.
+    fn visit_format_captures(&mut self, lit: &syn::LitStr) {
+        if self.require_raw {
+            return;
+        }
+        let raw = lit.span().byte_range();
+        let start = raw.start + self.offset;
+        let Some(token) = self.text.get(start..raw.end + self.offset) else {
+            return;
+        };
+        let Some((from, to, escapes)) = string_literal_content(token) else {
+            return;
+        };
+        let content = &token[from..to];
+        let captures: Vec<Range<usize>> = format_captures(content, escapes)
+            .into_iter()
+            .filter(|range| &content[range.clone()] == self.old_name)
+            .collect();
+        // An escape such as `\u{7b}` can spell a brace the source text hides.
+        let cooked = lit.value();
+        let cooked_captures = format_captures(&cooked, false)
+            .into_iter()
+            .filter(|range| &cooked[range.clone()] == self.old_name)
+            .count();
+        if cooked_captures != captures.len() {
+            self.refuse_at(start, "a format string whose escapes spell braces");
+            return;
+        }
+        let value = matches!(
+            self.def_kind,
+            "function" | "constant" | "static" | "struct" | "type" | "variant"
+        );
+        if captures.is_empty() || !value || self.is_value_shadowed() {
+            return;
+        }
+        let ident = syn::Ident::new(self.old_name, lit.span());
+        if self.def_kind == "variant" || self.bare_target_allowed(&ident) {
+            for range in captures {
+                self.spans
+                    .push((start + from + range.start..start + from + range.end, None));
             }
         }
     }
+
+    /// Fails the rename when `tokens`, which it does not parse, name the target.
+    fn refuse_opaque_tokens(&mut self, tokens: &proc_macro2::TokenStream, what: &str) {
+        if self.error.is_none()
+            && let Some(span) = opaque_mention(tokens, self.old_name, self.require_raw)
+        {
+            self.refuse_at(span.byte_range().start + self.offset, what);
+        }
+    }
+
+    fn refuse_at(&mut self, at: usize, what: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        let line = syntax_check::line_column(self.text, at).0;
+        self.error = Some(anyhow::anyhow!(
+            "`{}` occurs in {what} at {}:{line}, whose tokens rename cannot resolve; edit that use by hand before renaming",
+            self.old_name,
+            self.file,
+        ));
+    }
+}
+
+/// The fields of the one struct named `owner` among `items` and their inline
+/// modules, by name or tuple index, or none when there is not exactly one.
+fn rust_struct_fields(items: &[syn::Item], owner: &str) -> BTreeMap<String, syn::Type> {
+    fn find<'i>(items: &'i [syn::Item], owner: &str, found: &mut Vec<&'i syn::ItemStruct>) {
+        for item in items {
+            match item {
+                syn::Item::Struct(node) if node.ident == owner => found.push(node),
+                syn::Item::Mod(node) => {
+                    if let Some((_, content)) = &node.content {
+                        find(content, owner, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    find(items, owner, &mut found);
+    let [node] = found.as_slice() else {
+        return BTreeMap::new();
+    };
+    // A field of a generic parameter's type can hold anything.
+    let params: Vec<String> = node
+        .generics
+        .type_params()
+        .map(|param| param.ident.to_string())
+        .collect();
+    node.fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            !params
+                .iter()
+                .any(|param| rust_type_mentions_ident(&field.ty, param))
+        })
+        .map(|(at, field)| {
+            let key = field
+                .ident
+                .as_ref()
+                .map_or_else(|| at.to_string(), ToString::to_string);
+            (key, field.ty.clone())
+        })
+        .collect()
+}
+
+/// The content of a string literal token as `(start, end, escapes)`: byte
+/// offsets within `token`, and whether backslash escapes apply.
+fn string_literal_content(token: &str) -> Option<(usize, usize, bool)> {
+    if let Some(rest) = token.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let from = hashes + 2;
+        let to = token.len().checked_sub(hashes + 1)?;
+        (rest.as_bytes().get(hashes) == Some(&b'"') && from <= to).then_some((from, to, false))
+    } else if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
+        Some((1, token.len() - 1, true))
+    } else {
+        None
+    }
+}
+
+/// Byte ranges in a format string of the names it captures from scope: the
+/// argument of `{name}` or `{name:spec}`, and `name$` widths and precisions.
+/// `escapes` skips backslash escapes, as in the source of a non-raw literal.
+fn format_captures(content: &str, escapes: bool) -> Vec<Range<usize>> {
+    let word_char = |c: char| c == '_' || c.is_alphanumeric();
+    let named =
+        |word: &str| word.starts_with(|c: char| c == '_' || c.is_alphabetic()) && word != "_";
+    let word_end = |from: usize| {
+        content[from..]
+            .char_indices()
+            .find(|&(_, c)| !word_char(c))
+            .map_or(content.len(), |(at, _)| from + at)
+    };
+    let mut captures = Vec::new();
+    let mut chars = content.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        match ch {
+            '\\' if escapes => {
+                if let Some((_, 'u')) = chars.next() {
+                    for (_, c) in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+            }
+            '{' | '}' if next == Some(ch) => {
+                chars.next();
+            }
+            '{' => {
+                let end = word_end(at + 1);
+                if named(&content[at + 1..end]) {
+                    captures.push(at + 1..end);
+                }
+                let close = content[end..].find('}').map_or(content.len(), |i| end + i);
+                if content[end..close].starts_with(':') {
+                    let mut i = end + 1;
+                    while i < close {
+                        let stop = word_end(i);
+                        if stop > i {
+                            if content[stop..close].starts_with('$') && named(&content[i..stop]) {
+                                captures.push(i..stop);
+                            }
+                            i = stop;
+                        } else {
+                            i += content[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    }
+                }
+                while chars.peek().is_some_and(|&(pos, _)| pos <= close) {
+                    chars.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    captures
+}
+
+/// The first token in `tokens` that names `old_name`: an identifier other than
+/// a `$name` macro variable, or a string literal that captures it in a format.
+fn opaque_mention(
+    tokens: &proc_macro2::TokenStream,
+    old_name: &str,
+    require_raw: bool,
+) -> Option<proc_macro2::Span> {
+    let mut after_dollar = false;
+    for tree in tokens.clone() {
+        match &tree {
+            proc_macro2::TokenTree::Ident(ident) if !after_dollar => {
+                let text = ident.to_string();
+                let clean = text.strip_prefix("r#").unwrap_or(&text);
+                if clean == old_name && (!require_raw || text.starts_with("r#")) {
+                    return Some(ident.span());
+                }
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                if let Some(span) = opaque_mention(&group.stream(), old_name, require_raw) {
+                    return Some(span);
+                }
+            }
+            proc_macro2::TokenTree::Literal(literal) if !require_raw => {
+                let text = literal.to_string();
+                if let Some((from, to, escapes)) = string_literal_content(&text)
+                    && format_captures(&text[from..to], escapes)
+                        .into_iter()
+                        .any(|range| &text[from..to][range] == old_name)
+                {
+                    return Some(literal.span());
+                }
+            }
+            _ => {}
+        }
+        after_dollar = matches!(&tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == '$');
+    }
+    None
 }
 
 /// Locates every AST-role-verified Rust identifier occurrence of `old_name`
@@ -5812,6 +6365,20 @@ fn find_rust_identifier_spans(
         in_matching_owner: false,
         assoc_owner_matches: false,
         in_match_pat: false,
+        // Only when this file holds the workspace's one struct of that name.
+        owner_fields: owner_name
+            .filter(|owner| {
+                let mut structs = index.definitions.iter().filter(|d| {
+                    d.kind == "struct"
+                        && d.location.file.ends_with(".rs")
+                        && symbol_short_and_scope(&d.qualified).0 == *owner
+                });
+                assoc_kind == Some(RustAssocKind::Inherent)
+                    && structs.next().is_some_and(|d| d.location.file == file_path)
+                    && structs.next().is_none()
+            })
+            .map(|owner| rust_struct_fields(&file.items, owner))
+            .unwrap_or_default(),
         spans: Vec::new(),
         error: None,
     };
@@ -5908,6 +6475,7 @@ struct PolyglotRenameCtx<'a> {
     file: &'a str,
     def_file: &'a str,
     def_kind: &'a str,
+    def_qualified: &'a str,
     old_name: &'a str,
     new_name: &'a str,
     allowed_sources: &'a BTreeSet<String>,
@@ -5916,6 +6484,8 @@ struct PolyglotRenameCtx<'a> {
     go_package: Option<&'a str>,
     ts_config: Option<&'a JsTsConfig>,
     index: Option<&'a Index>,
+    /// For a Go method, the workspace's types the rename checks receivers against.
+    go_method: Option<&'a GoMethodFacts>,
 }
 
 impl PolyglotRenameCtx<'_> {
@@ -6597,12 +7167,20 @@ fn collect_treesitter_shadow_map(
                             push_many(&names, body.byte_range(), &tracked, &mut shadows);
                         }
                         if matches!(kind, "function_definition" | "class_definition")
-                            && let Some(name) =
-                                node.child_by_field_name("name").map(|n| node_text(n, text))
+                            && let Some(name_node) = node.child_by_field_name("name")
+                            && let name = node_text(name_node, text)
                             && tracked.contains(name)
-                            && let Some(enclosing) = py_enclosing_fn_body(node)
                         {
-                            shadows.entry(name.to_owned()).or_default().push(enclosing);
+                            if let Some(enclosing) = py_enclosing_fn_body(node) {
+                                shadows.entry(name.to_owned()).or_default().push(enclosing);
+                            } else if let Some(class_body) = py_enclosing_class_body(node) {
+                                // A method binds a class attribute once defined, which
+                                // the class body sees from then on and its methods do not.
+                                add_shadow(&mut shadows, name, name_node.byte_range());
+                                for range in py_class_scope_ranges(class_body, node.end_byte()) {
+                                    add_shadow(&mut shadows, name, range);
+                                }
+                            }
                         }
                     }
                     "aliased_import" => {
@@ -6675,6 +7253,17 @@ fn collect_treesitter_shadow_map(
                     "assignment" => {
                         if let Some(left) = node.child_by_field_name("left") {
                             let fn_body = py_enclosing_fn_body(node);
+                            // A target in a class body is a class attribute, bound
+                            // once its value is computed.
+                            let class_scope = fn_body
+                                .is_none()
+                                .then(|| py_enclosing_class_body(node))
+                                .flatten()
+                                .map(|body| {
+                                    let mut ranges = vec![left.byte_range()];
+                                    ranges.extend(py_class_scope_ranges(body, node.end_byte()));
+                                    ranges
+                                });
                             names.clear();
                             collect_py_pattern_idents(left, text, &mut names);
                             for &name in &names {
@@ -6683,6 +7272,10 @@ fn collect_treesitter_shadow_map(
                                 }
                                 if let Some(ref body_range) = fn_body {
                                     add_shadow(&mut shadows, name, body_range.clone());
+                                } else if let Some(ranges) = &class_scope {
+                                    for range in ranges {
+                                        add_shadow(&mut shadows, name, range.clone());
+                                    }
                                 } else if name != ctx.old_name {
                                     add_shadow(&mut shadows, name, node.end_byte()..text.len());
                                 }
@@ -6911,6 +7504,11 @@ fn find_treesitter_identifier_spans(
     let is_var_def = matches!(def_kind, "variable" | "local");
     let is_module_def = matches!(def_kind, "module" | "mod");
     let namespaces = collect_treesitter_namespace_imports(&tree, parse_input, parse_grammar, ctx);
+    if family == Grammar::Go
+        && let Some(facts) = ctx.go_method
+    {
+        return go_method_spans(&tree, parse_input, ctx, facts, &namespaces);
+    }
     let (shadow_map, type_shadow_map) =
         collect_treesitter_shadow_map(&tree, parse_input, family, ctx, &namespaces);
     let shadow_ranges = shadow_map.get(old_name).map(Vec::as_slice).unwrap_or(&[]);
@@ -6954,7 +7552,10 @@ fn find_treesitter_identifier_spans(
                 // 1. JS/TS shorthand object literals & destructuring patterns.
                 if family == Grammar::JavaScript && kind == "shorthand_property_identifier_pattern"
                 {
-                    if ctx.allow_bare || is_member_def {
+                    if !is_member_def && js_destructured_value(node).is_some_and(ns_active) {
+                        // `const { load } = ns` keeps its local name: `{ fetch: load }`.
+                        spans.push((range, Some(format!("{new_name}: {old_name}"))));
+                    } else if ctx.allow_bare || is_member_def {
                         let line = syntax_check::line_column(text, range.start).0;
                         bail!(
                             "shorthand destructuring `{{ {old_name} }}` in {file}:{line} would change object property keys; rewrite to explicit `{old_name}: alias` before renaming"
@@ -6972,10 +7573,16 @@ fn find_treesitter_identifier_spans(
                     }
                 } else {
                     let mut include = true;
+                    // The key of `const { load: l } = ns` names the export it unpacks.
+                    let ns_key = family == Grammar::JavaScript
+                        && !is_member_def
+                        && pkind == "pair_pattern"
+                        && parent.and_then(|p| p.child_by_field_name("key")) == Some(node)
+                        && js_destructured_value(node).is_some_and(ns_active);
 
                     // 2. Property / field identifiers across all languages.
                     if matches!(kind, "property_identifier" | "field_identifier") {
-                        include = if is_member_def {
+                        include = if is_member_def || ns_key {
                             true
                         } else if pkind == "member_expression"
                             && parent.and_then(|p| p.child_by_field_name("property")) == Some(node)
@@ -7057,7 +7664,7 @@ fn find_treesitter_identifier_spans(
                             || is_param_binding
                             || (is_shadowed && kind == "identifier")
                             || (is_type_shadowed && kind == "type_identifier")
-                            || (!is_member_def && !is_member_prop && !ctx.allow_bare)
+                            || (!is_member_def && !is_member_prop && !ns_key && !ctx.allow_bare)
                         {
                             include = false;
                         }
@@ -7143,9 +7750,778 @@ fn find_treesitter_identifier_spans(
             }
         }
     }
+    // `__all__` lists a module-level definition by name.
+    if family == Grammar::Python
+        && ctx.allow_bare
+        && !is_member_def
+        && symbol_short_and_scope(ctx.def_qualified).1 == Some(ctx.def_file)
+    {
+        spans.extend(
+            py_all_entries(&tree, parse_input, old_name)
+                .into_iter()
+                .map(|range| (range, None)),
+        );
+    }
     spans.sort_by_key(|(range, _)| (range.start, range.end));
     spans.dedup_by(|a, b| a.0 == b.0);
     Ok(spans)
+}
+
+/// Whether `def` is a member of a class or type: a method, field or property,
+/// or a function defined in a class body.
+fn polyglot_class_member(index: &Index, def: &crate::index::Definition) -> bool {
+    if matches!(def.kind.as_str(), "method" | "field" | "property") {
+        return true;
+    }
+    let Some(owner) = symbol_short_and_scope(&def.qualified).1 else {
+        return false;
+    };
+    index.definitions.iter().any(|other| {
+        other.qualified == owner
+            && other.location.file == def.location.file
+            && matches!(
+                other.kind.as_str(),
+                "class" | "interface" | "struct" | "enum" | "type"
+            )
+    })
+}
+
+/// The value a destructuring declaration unpacks, `ns` in `const { load } = ns`,
+/// for a key of its object pattern.
+fn js_destructured_value(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut pattern = node.parent()?;
+    if matches!(pattern.kind(), "object_assignment_pattern" | "pair_pattern") {
+        pattern = pattern.parent()?;
+    }
+    if pattern.kind() != "object_pattern" {
+        return None;
+    }
+    let declarator = pattern
+        .parent()
+        .filter(|parent| parent.kind() == "variable_declarator")?;
+    if declarator.child_by_field_name("name") != Some(pattern) {
+        return None;
+    }
+    declarator
+        .child_by_field_name("value")
+        .filter(|value| value.kind() == "identifier")
+}
+
+/// The body of the class whose own scope holds `node`, with no function,
+/// lambda or comprehension between them.
+fn py_enclosing_class_body(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        match anc.kind() {
+            "function_definition"
+            | "lambda"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => return None,
+            "class_definition" => return anc.child_by_field_name("body"),
+            _ => cur = anc.parent(),
+        }
+    }
+    None
+}
+
+/// The parts of class body `body`, from byte `from` on, that run in the class
+/// scope. Function and lambda bodies, nested class bodies and comprehensions
+/// past their first iterable cannot see class-level names.
+fn py_class_scope_ranges(body: tree_sitter::Node<'_>, from: usize) -> Vec<Range<usize>> {
+    let mut holes: Vec<Range<usize>> = Vec::new();
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        let children = (0..node.named_child_count()).filter_map(|i| node.named_child(i as u32));
+        match node.kind() {
+            "function_definition" | "lambda" | "class_definition" => {
+                let inner = node.child_by_field_name("body");
+                if let Some(inner) = inner {
+                    holes.push(inner.byte_range());
+                }
+                stack.extend(children.filter(|child| Some(*child) != inner));
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let first = children
+                    .clone()
+                    .find(|child| child.kind() == "for_in_clause")
+                    .and_then(|clause| clause.child_by_field_name("right"));
+                match first {
+                    Some(iterable) => {
+                        holes.push(node.start_byte()..iterable.start_byte());
+                        holes.push(iterable.end_byte()..node.end_byte());
+                        stack.push(iterable);
+                    }
+                    None => holes.push(node.byte_range()),
+                }
+            }
+            _ => stack.extend(children),
+        }
+    }
+    holes.sort_by_key(|hole| hole.start);
+    let mut ranges = Vec::new();
+    let mut at = from.max(body.start_byte());
+    for hole in holes {
+        if hole.end <= at {
+            continue;
+        }
+        if hole.start > at {
+            ranges.push(at..hole.start);
+        }
+        at = hole.end;
+    }
+    if at < body.end_byte() {
+        ranges.push(at..body.end_byte());
+    }
+    ranges
+}
+
+/// Byte ranges of the string entries naming `old_name` in a module's
+/// `__all__`: assigned, extended with `+=`, or passed to its list methods.
+fn py_all_entries(tree: &tree_sitter::Tree, text: &str, old_name: &str) -> Vec<Range<usize>> {
+    let is_all = |node: tree_sitter::Node<'_>| {
+        node.kind() == "identifier" && node_text(node, text) == "__all__"
+    };
+    let mut found = Vec::new();
+    walk_nodes(tree, |node| {
+        let value = match node.kind() {
+            "assignment" | "augmented_assignment" => node
+                .child_by_field_name("left")
+                .filter(|left| is_all(*left))
+                .and_then(|_| node.child_by_field_name("right")),
+            "call" => node
+                .child_by_field_name("function")
+                .filter(|function| {
+                    function.kind() == "attribute"
+                        && function.child_by_field_name("object").is_some_and(is_all)
+                        && function
+                            .child_by_field_name("attribute")
+                            .is_some_and(|name| {
+                                matches!(
+                                    node_text(name, text),
+                                    "append" | "extend" | "insert" | "remove"
+                                )
+                            })
+                })
+                .and_then(|_| node.child_by_field_name("arguments")),
+            _ => None,
+        };
+        match value {
+            Some(value)
+                if py_enclosing_fn_body(node).is_none()
+                    && py_enclosing_class_body(node).is_none() =>
+            {
+                let mut stack = vec![value];
+                while let Some(part) = stack.pop() {
+                    if part.kind() == "string" {
+                        let pieces: Vec<_> = (0..part.named_child_count())
+                            .filter_map(|i| part.named_child(i as u32))
+                            .collect();
+                        let plain = pieces.iter().all(|piece| {
+                            piece.kind() != "string_start"
+                                || node_text(*piece, text)
+                                    .trim_start_matches(['u', 'U', 'r', 'R'])
+                                    .starts_with(['"', '\''])
+                        });
+                        let contents: Vec<_> = pieces
+                            .iter()
+                            .filter(|piece| !matches!(piece.kind(), "string_start" | "string_end"))
+                            .collect();
+                        if plain
+                            && let [content] = contents.as_slice()
+                            && content.kind() == "string_content"
+                            && node_text(**content, text) == old_name
+                        {
+                            found.push(content.byte_range());
+                        }
+                    } else {
+                        stack.extend(
+                            (0..part.named_child_count())
+                                .filter_map(|i| part.named_child(i as u32)),
+                        );
+                    }
+                }
+                false
+            }
+            _ => !node.kind().contains("comment"),
+        }
+    });
+    found
+}
+
+/// What a Go method rename knows about the workspace's types.
+#[derive(Default)]
+struct GoMethodFacts {
+    /// Package directory and name of the renamed method's receiver type.
+    dir: String,
+    receiver: String,
+    /// Package-level types by package directory and name.
+    declared: BTreeSet<(String, String)>,
+    /// Types that can reach other types' methods: aliases, and structs and
+    /// interfaces that embed a type.
+    promoting: BTreeSet<(String, String)>,
+    /// Package-level variables by package directory and name, with the
+    /// package-local type their declaration names, when it names one.
+    vars: BTreeMap<(String, String), Option<String>>,
+}
+
+fn go_dir(file: &str) -> String {
+    file.replace('\\', "/")
+        .rsplit_once('/')
+        .map_or_else(String::new, |(dir, _)| dir.to_owned())
+}
+
+/// The name of the type a Go method's receiver names, `T` in `func (t *T[K])`.
+fn go_receiver_type(method: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    let list = method.child_by_field_name("receiver")?;
+    let param = (0..list.named_child_count())
+        .filter_map(|i| list.named_child(i as u32))
+        .find(|param| param.kind() == "parameter_declaration")?;
+    let mut ty = param.child_by_field_name("type")?;
+    loop {
+        match ty.kind() {
+            "pointer_type" | "parenthesized_type" => ty = ty.named_child(0)?,
+            "generic_type" => ty = ty.child_by_field_name("type")?,
+            "type_identifier" => return Some(node_text(ty, text).to_owned()),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a declared Go type reaches methods of another type: a struct or
+/// interface that embeds one.
+fn go_type_promotes(ty: tree_sitter::Node<'_>) -> bool {
+    match ty.kind() {
+        "struct_type" => ts_named_children(ty)
+            .into_iter()
+            .filter(|list| list.kind() == "field_declaration_list")
+            .flat_map(ts_named_children)
+            .any(|field| {
+                field.kind() == "field_declaration" && field.child_by_field_name("name").is_none()
+            }),
+        "interface_type" => ts_named_children(ty)
+            .iter()
+            .any(|elem| elem.kind() == "type_elem"),
+        _ => false,
+    }
+}
+
+fn ts_named_children(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+    (0..node.named_child_count())
+        .filter_map(|i| node.named_child(i as u32))
+        .collect()
+}
+
+/// The package-local type a Go type expression names, `T` in `*T`.
+fn go_local_type_name(ty: tree_sitter::Node<'_>, text: &str) -> Option<String> {
+    match ty.kind() {
+        "type_identifier" => Some(node_text(ty, text).to_owned()),
+        "pointer_type" | "parenthesized_type" => go_local_type_name(ty.named_child(0)?, text),
+        "generic_type" => go_local_type_name(ty.child_by_field_name("type")?, text),
+        _ => None,
+    }
+}
+
+/// Reads every Go file for what renaming the method `old_name` defined at
+/// `def` must check: its receiver type and the types and package variables a
+/// call could go through. Fails when an interface declares a method of that
+/// name, since renaming one implementation could stop it satisfying it.
+fn go_method_facts(
+    workspace: &Workspace,
+    index: &Index,
+    def: &crate::index::Definition,
+    old_name: &str,
+    parser_slot: &mut Option<tree_sitter::Parser>,
+    cached_lang: &mut Option<Grammar>,
+) -> Result<GoMethodFacts> {
+    let mut facts = GoMethodFacts::default();
+    let mut receivers = Vec::new();
+    for file in index.files.keys() {
+        let Some(grammar) = index.grammar(file).or_else(|| Grammar::for_file(file)) else {
+            continue;
+        };
+        if grammar.family() != Grammar::Go {
+            continue;
+        }
+        let Ok(snap) = Snapshot::open(workspace, file) else {
+            continue;
+        };
+        let text = snap.text.as_str();
+        let Some((_, _, tree)) = parse_polyglot_for_rename(parser_slot, cached_lang, grammar, text)
+        else {
+            continue;
+        };
+        let dir = go_dir(file);
+        let top = |node: tree_sitter::Node<'_>| {
+            std::iter::successors(node.parent(), tree_sitter::Node::parent)
+                .find(|anc| {
+                    !matches!(
+                        anc.kind(),
+                        "type_declaration" | "var_declaration" | "var_spec_list"
+                    )
+                })
+                .is_some_and(|anc| anc.kind() == "source_file")
+        };
+        let mut interface = None;
+        walk_nodes(&tree, |node| {
+            match node.kind() {
+                "method_declaration"
+                    if *file == def.location.file
+                        && node
+                            .child_by_field_name("name")
+                            .is_some_and(|name| node_text(name, text) == old_name)
+                        && (node.start_position().row + 1..=node.end_position().row + 1)
+                            .contains(&def.location.start) =>
+                {
+                    receivers.extend(go_receiver_type(node, text));
+                }
+                "type_spec" | "type_alias" if top(node) => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        let key = (dir.clone(), node_text(name, text).to_owned());
+                        if node.kind() == "type_alias"
+                            || node
+                                .child_by_field_name("type")
+                                .is_some_and(go_type_promotes)
+                        {
+                            facts.promoting.insert(key.clone());
+                        }
+                        facts.declared.insert(key);
+                    }
+                }
+                "method_elem"
+                    if interface.is_none()
+                        && node
+                            .child_by_field_name("name")
+                            .is_some_and(|name| node_text(name, text) == old_name) =>
+                {
+                    interface = Some(node.start_position().row + 1);
+                }
+                "var_spec" if top(node) => {
+                    let mut cursor = node.walk();
+                    let names: Vec<_> = node.children_by_field_name("name", &mut cursor).collect();
+                    let values = node.child_by_field_name("value");
+                    for (at, name) in names.iter().enumerate() {
+                        let ty = match node.child_by_field_name("type") {
+                            Some(ty) => go_local_type_name(ty, text),
+                            None => values
+                                .filter(|values| values.named_child_count() == names.len())
+                                .and_then(|values| values.named_child(at as u32))
+                                .and_then(|value| {
+                                    let value = if value.kind() == "unary_expression" {
+                                        value.child_by_field_name("operand")?
+                                    } else {
+                                        value
+                                    };
+                                    (value.kind() == "composite_literal")
+                                        .then(|| value.child_by_field_name("type"))
+                                        .flatten()
+                                        .and_then(|ty| go_local_type_name(ty, text))
+                                }),
+                        };
+                        facts
+                            .vars
+                            .insert((dir.clone(), node_text(*name, text).to_owned()), ty);
+                    }
+                }
+                _ => {}
+            }
+            !node.kind().contains("comment")
+        });
+        if let Some(line) = interface {
+            bail!(
+                "an interface in {file}:{line} declares `{old_name}`: renaming one type's method could stop it satisfying that interface; rename the interface method and its implementations together by hand"
+            );
+        }
+    }
+    let [receiver] = receivers.as_slice() else {
+        bail!(
+            "could not tell the receiver type of method `{old_name}` at {}",
+            def.location
+        );
+    };
+    facts.dir = go_dir(&def.location.file);
+    facts.receiver = receiver.clone();
+    Ok(facts)
+}
+
+/// What a Go operand is, for a call of the renamed method on it.
+enum GoOperand {
+    /// A value or type of a workspace type, by package directory and name.
+    Type(String, String),
+    /// A value of a type outside the workspace, or one that has no methods.
+    External,
+    /// An imported package.
+    Package,
+    Unknown,
+}
+
+/// Resolves Go operands in one file to the types they hold.
+struct GoOperands<'a> {
+    text: &'a str,
+    dir: String,
+    facts: &'a GoMethodFacts,
+    namespaces: &'a BTreeSet<String>,
+    packages: BTreeSet<String>,
+    root: tree_sitter::Node<'a>,
+}
+
+impl GoOperands<'_> {
+    fn of_type(&self, ty: tree_sitter::Node<'_>) -> GoOperand {
+        match ty.kind() {
+            "type_identifier" => {
+                GoOperand::Type(self.dir.clone(), node_text(ty, self.text).to_owned())
+            }
+            "pointer_type" | "parenthesized_type" => ty
+                .named_child(0)
+                .map_or(GoOperand::Unknown, |inner| self.of_type(inner)),
+            "generic_type" => ty
+                .child_by_field_name("type")
+                .map_or(GoOperand::Unknown, |inner| self.of_type(inner)),
+            "qualified_type" => {
+                let package = ty
+                    .child_by_field_name("package")
+                    .map_or("", |package| node_text(package, self.text));
+                let name = ty
+                    .child_by_field_name("name")
+                    .map_or("", |name| node_text(name, self.text));
+                if self.namespaces.contains(package) {
+                    GoOperand::Type(self.facts.dir.clone(), name.to_owned())
+                } else if self.facts.promoting.iter().any(|(_, other)| other == name) {
+                    GoOperand::Unknown
+                } else {
+                    GoOperand::External
+                }
+            }
+            "slice_type" | "array_type" | "map_type" | "channel_type" | "function_type" => {
+                GoOperand::External
+            }
+            _ => GoOperand::Unknown,
+        }
+    }
+
+    fn of_expr(&self, expr: tree_sitter::Node<'_>) -> GoOperand {
+        match expr.kind() {
+            "composite_literal" | "type_assertion_expression" => expr
+                .child_by_field_name("type")
+                .map_or(GoOperand::Unknown, |ty| self.of_type(ty)),
+            "unary_expression" => {
+                let operator = expr
+                    .child_by_field_name("operator")
+                    .map_or("", |operator| node_text(operator, self.text));
+                match expr.child_by_field_name("operand") {
+                    Some(operand) if matches!(operator, "&" | "*") => self.of_expr(operand),
+                    _ => GoOperand::Unknown,
+                }
+            }
+            "parenthesized_expression" => expr
+                .named_child(0)
+                .map_or(GoOperand::Unknown, |inner| self.of_expr(inner)),
+            "identifier" => self.of_ident(expr),
+            // The type argument of `new(T)`.
+            "type_identifier" | "pointer_type" | "qualified_type" | "generic_type" => {
+                self.of_type(expr)
+            }
+            // `new(T)` and the conversion `T(x)` hold a `T`.
+            "call_expression" => {
+                let Some(function) = expr.child_by_field_name("function") else {
+                    return GoOperand::Unknown;
+                };
+                let name = node_text(function, self.text);
+                if function.kind() == "identifier" && name == "new" {
+                    expr.child_by_field_name("arguments")
+                        .and_then(|args| args.named_child(0))
+                        .map_or(GoOperand::Unknown, |arg| self.of_expr(arg))
+                } else if function.kind() == "identifier"
+                    && self.binding(function).is_none()
+                    && self
+                        .facts
+                        .declared
+                        .contains(&(self.dir.clone(), name.to_owned()))
+                {
+                    GoOperand::Type(self.dir.clone(), name.to_owned())
+                } else {
+                    GoOperand::Unknown
+                }
+            }
+            _ => GoOperand::Unknown,
+        }
+    }
+
+    /// What a declaration statement binds `name` to, if it binds it.
+    fn declared_in(&self, stmt: tree_sitter::Node<'_>, name: &str) -> Option<GoOperand> {
+        let named = ts_named_children;
+        match stmt.kind() {
+            "var_declaration" => {
+                for spec in named(stmt) {
+                    let specs = if spec.kind() == "var_spec_list" {
+                        named(spec)
+                    } else {
+                        vec![spec]
+                    };
+                    for spec in specs.into_iter().filter(|spec| spec.kind() == "var_spec") {
+                        let mut cursor = spec.walk();
+                        let names: Vec<_> =
+                            spec.children_by_field_name("name", &mut cursor).collect();
+                        let Some(at) = names
+                            .iter()
+                            .position(|id| node_text(*id, self.text) == name)
+                        else {
+                            continue;
+                        };
+                        if let Some(ty) = spec.child_by_field_name("type") {
+                            return Some(self.of_type(ty));
+                        }
+                        return Some(
+                            spec.child_by_field_name("value")
+                                .filter(|values| values.named_child_count() == names.len())
+                                .and_then(|values| values.named_child(at as u32))
+                                .map_or(GoOperand::Unknown, |value| self.of_expr(value)),
+                        );
+                    }
+                }
+                None
+            }
+            "short_var_declaration" => {
+                let left = named(stmt.child_by_field_name("left")?);
+                let at = left
+                    .iter()
+                    .position(|id| node_text(*id, self.text) == name)?;
+                Some(
+                    stmt.child_by_field_name("right")
+                        .map(named)
+                        .filter(|right| right.len() == left.len())
+                        .map_or(GoOperand::Unknown, |right| self.of_expr(right[at])),
+                )
+            }
+            "const_declaration" | "type_declaration" | "range_clause" => {
+                let text = node_text(stmt, self.text);
+                contains_ident_word(text, name).then_some(GoOperand::Unknown)
+            }
+            _ => None,
+        }
+    }
+
+    /// What the nearest declaration of the identifier `ident` binds it to.
+    fn binding(&self, ident: tree_sitter::Node<'_>) -> Option<GoOperand> {
+        let name = node_text(ident, self.text);
+        let mut child = ident;
+        let mut cur = ident.parent();
+        while let Some(anc) = cur {
+            match anc.kind() {
+                "statement_list" => {
+                    let mut prev = child.prev_named_sibling();
+                    while let Some(stmt) = prev {
+                        if let Some(found) = self.declared_in(stmt, name) {
+                            return Some(found);
+                        }
+                        prev = stmt.prev_named_sibling();
+                    }
+                }
+                "if_statement"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+                | "for_statement" => {
+                    let inits = [
+                        anc.child_by_field_name("initializer"),
+                        (0..anc.named_child_count())
+                            .filter_map(|i| anc.named_child(i as u32))
+                            .find(|c| matches!(c.kind(), "for_clause" | "range_clause"))
+                            .and_then(|c| {
+                                if c.kind() == "range_clause" {
+                                    Some(c)
+                                } else {
+                                    c.child_by_field_name("initializer")
+                                }
+                            }),
+                        anc.child_by_field_name("alias"),
+                    ];
+                    for init in inits.into_iter().flatten() {
+                        if init == child {
+                            continue;
+                        }
+                        if init.kind() == "expression_list" {
+                            if contains_ident_word(node_text(init, self.text), name) {
+                                return Some(GoOperand::Unknown);
+                            }
+                        } else if let Some(found) = self.declared_in(init, name) {
+                            return Some(found);
+                        }
+                    }
+                }
+                "function_declaration" | "method_declaration" | "func_literal" => {
+                    for field in ["receiver", "parameters", "result"] {
+                        let Some(list) = anc.child_by_field_name(field) else {
+                            continue;
+                        };
+                        for param in
+                            (0..list.named_child_count()).filter_map(|i| list.named_child(i as u32))
+                        {
+                            let mut cursor = param.walk();
+                            let binds = param
+                                .children_by_field_name("name", &mut cursor)
+                                .any(|id| node_text(id, self.text) == name);
+                            if binds {
+                                return Some(match param.kind() {
+                                    "parameter_declaration" => param
+                                        .child_by_field_name("type")
+                                        .map_or(GoOperand::Unknown, |ty| self.of_type(ty)),
+                                    _ => GoOperand::External,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            child = anc;
+            cur = anc.parent();
+        }
+        // Package-level declarations in this file, then elsewhere in the package.
+        for i in 0..self.root.named_child_count() {
+            if let Some(stmt) = self.root.named_child(i as u32)
+                && matches!(stmt.kind(), "var_declaration" | "const_declaration")
+                && let Some(found) = self.declared_in(stmt, name)
+            {
+                return Some(found);
+            }
+        }
+        self.facts
+            .vars
+            .get(&(self.dir.clone(), name.to_owned()))
+            .map(|ty| match ty {
+                Some(ty) => GoOperand::Type(self.dir.clone(), ty.clone()),
+                None => GoOperand::Unknown,
+            })
+    }
+
+    fn of_ident(&self, ident: tree_sitter::Node<'_>) -> GoOperand {
+        if let Some(found) = self.binding(ident) {
+            return found;
+        }
+        let name = node_text(ident, self.text);
+        if self
+            .facts
+            .declared
+            .contains(&(self.dir.clone(), name.to_owned()))
+        {
+            GoOperand::Type(self.dir.clone(), name.to_owned())
+        } else if self.packages.contains(name) || self.namespaces.contains(name) {
+            GoOperand::Package
+        } else {
+            GoOperand::Unknown
+        }
+    }
+}
+
+/// Spans of a Go method rename in one file: the method declarations of the
+/// receiver type, and calls and selectors on operands known to hold that type.
+/// Other types' methods, struct fields and literal keys keep their names, and
+/// an operand whose type rename cannot tell fails the rename.
+fn go_method_spans(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    facts: &GoMethodFacts,
+    namespaces: &BTreeSet<String>,
+) -> Result<Vec<(Range<usize>, Option<String>)>> {
+    let root = tree.root_node();
+    let mut packages = BTreeSet::new();
+    walk_nodes(tree, |node| {
+        if node.kind() == "import_spec" {
+            match node.child_by_field_name("name") {
+                Some(name) => {
+                    packages.insert(node_text(name, text).to_owned());
+                }
+                None => {
+                    let path = node
+                        .child_by_field_name("path")
+                        .map_or("", |path| strip_string_quotes(node_text(path, text)));
+                    let mut parts = path.rsplit('/');
+                    let last = parts.next().unwrap_or("");
+                    let last =
+                        if last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit()) {
+                            parts.next().unwrap_or(last)
+                        } else {
+                            last
+                        };
+                    let base = last.split('.').next().unwrap_or(last);
+                    packages.insert(base.to_owned());
+                    packages.insert(
+                        base.trim_start_matches("go-")
+                            .trim_end_matches("-go")
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        !matches!(node.kind(), "function_declaration" | "method_declaration")
+    });
+    let operands = GoOperands {
+        text,
+        dir: go_dir(ctx.file),
+        facts,
+        namespaces,
+        packages,
+        root,
+    };
+    let mut spans = Vec::new();
+    let mut error = None;
+    walk_nodes(tree, |node| {
+        if error.is_some() || node.kind().contains("comment") {
+            return false;
+        }
+        if node.kind() != "field_identifier" || node_text(node, text) != ctx.old_name {
+            return true;
+        }
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        match parent.kind() {
+            "method_declaration" if parent.child_by_field_name("name") == Some(node) => {
+                if operands.dir == facts.dir
+                    && go_receiver_type(parent, text).is_some_and(|ty| ty == facts.receiver)
+                {
+                    spans.push((node.byte_range(), None));
+                }
+            }
+            "selector_expression" if parent.child_by_field_name("field") == Some(node) => {
+                let operand = parent.child_by_field_name("operand");
+                let held = operand.map_or(GoOperand::Unknown, |operand| operands.of_expr(operand));
+                let sure = match held {
+                    GoOperand::Type(dir, name) => {
+                        if dir == facts.dir && name == facts.receiver {
+                            spans.push((node.byte_range(), None));
+                            true
+                        } else {
+                            let key = (dir, name);
+                            facts.declared.contains(&key) && !facts.promoting.contains(&key)
+                        }
+                    }
+                    GoOperand::External | GoOperand::Package => true,
+                    GoOperand::Unknown => false,
+                };
+                if !sure {
+                    let line = syntax_check::line_column(text, node.start_byte()).0;
+                    let operand = operand.map_or("", |operand| node_text(operand, text));
+                    error = Some(anyhow::anyhow!(
+                        "cannot tell whether `{operand}.{}` at {}:{line} calls the renamed method: the type of `{operand}` is unknown or embeds another type; give it an explicit type or rename that call by hand",
+                        ctx.old_name,
+                        ctx.file,
+                    ));
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    match error {
+        Some(error) => Err(error),
+        None => Ok(spans),
+    }
 }
 
 #[cfg(test)]
@@ -8533,6 +9909,7 @@ mod tests {
             file: "go/main.go",
             def_file: "go/main.go",
             def_kind: "constant",
+            def_qualified: "go/main.go::LIMIT",
             old_name: "LIMIT",
             new_name: "CAP",
             allowed_sources: &go_sources,
@@ -8541,6 +9918,7 @@ mod tests {
             go_package: Some("main"),
             ts_config: None,
             index: None,
+            go_method: None,
         };
         let map_spans = find_treesitter_identifier_spans(
             &mut go_parser,

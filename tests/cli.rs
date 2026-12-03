@@ -308,6 +308,56 @@ fn ambiguous_names_and_invalid_edits_cannot_return_stale_definitions() {
 }
 
 #[test]
+fn query_exclude_narrows_a_name_to_the_files_left_in_and_refuses_bad_globs() {
+    let root = fixture();
+    let path = root.path();
+    fs::write(path.join("src/obsolete.rs"), "pub fn apply_fee() {}\n").unwrap();
+    let narrowed = success(
+        path,
+        &["query", "apply_fee", "--exclude", "src/obsolete.rs"],
+    );
+    assert!(narrowed.contains("src/pricing.rs:5-7"), "{narrowed}");
+    assert!(!narrowed.contains("obsolete"), "{narrowed}");
+    // A glob that matches nothing changes nothing.
+    assert_eq!(
+        success(path, &["query", "pricing::apply_fee"]),
+        success(
+            path,
+            &["query", "pricing::apply_fee", "--exclude", "nothing/**"]
+        )
+    );
+    let everything = cli(
+        path,
+        &[
+            "query",
+            "apply_fee",
+            "--exclude",
+            "src/obsolete.rs",
+            "--exclude",
+            "src/pricing.rs",
+        ],
+    );
+    assert_ne!(everything.status.code(), Some(0));
+    assert!(
+        stderr(&everything).contains("All 2 of its definitions are in excluded files."),
+        "{}",
+        stderr(&everything)
+    );
+
+    // A bad glob is refused before any index is built.
+    let fresh = fixture();
+    for (glob, message) in [
+        ("src/[oops", "invalid --exclude glob src/[oops"),
+        ("!src/lib.rs", "without a leading `!`"),
+    ] {
+        let refused = cli(fresh.path(), &["query", "apply_fee", "--exclude", glob]);
+        assert_ne!(refused.status.code(), Some(0));
+        assert!(stderr(&refused).contains(message), "{}", stderr(&refused));
+    }
+    assert!(!fresh.path().join(".justless/index.bin").exists());
+}
+
+#[test]
 fn mixed_repo_paths_and_exact_text_refresh_after_edits() {
     let repo = mixed_fixture();
     let root = repo.path();

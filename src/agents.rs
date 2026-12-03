@@ -144,30 +144,7 @@ impl Agent {
 }
 
 pub fn init(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Result<()> {
-    // Check every file before creating the state directory, so a setup that fails
-    // leaves the project as it was. The changes are planned again under the lock.
-    planned_changes(workspace, agents, hooks)?;
-    workspace.prepare_state()?;
-    let _guard = lock_state(&workspace.state.join("setup.lock"))?;
-    let (changes, skipped) = planned_changes(workspace, agents, hooks)?;
-    for filename in skipped {
-        eprintln!(
-            "Skipped {filename}, a link to a file outside the project. Replace the link with a file, or add the Justless section to its target yourself."
-        );
-    }
-    for (path, contents) in changes {
-        // Before the directories exist, so the record notes those setup creates.
-        crate::uninstall::remember(workspace, &path, &contents);
-        // Copilot's hook file is two levels deep, in `.github/hooks/`.
-        let parent = path.parent().unwrap();
-        if let Some(outer) = parent.parent().filter(|outer| !outer.exists()) {
-            private_dir(outer)?;
-        }
-        private_dir(parent)?;
-        write_text(&path, &contents)?;
-        println!("Updated {}", path.display());
-    }
-    crate::uninstall::remember_readers(workspace, agents);
+    setup(workspace, agents, hooks, true)?;
     if hooks && agents.contains(&Agent::Codex) {
         println!("Review and trust the project hooks with /hooks in Codex.");
     }
@@ -179,6 +156,60 @@ pub fn init(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Writes the files `init` plans for `agents` and returns them, each recorded
+/// for `init --remove` before it is written. With `print`, it says what it skips
+/// and updates as `init` does.
+pub fn setup(
+    workspace: &Workspace,
+    agents: &[Agent],
+    hooks: bool,
+    print: bool,
+) -> Result<Vec<PathBuf>> {
+    // Check every file before creating the state directory, so a setup that fails
+    // leaves the project as it was. The changes are planned again under the lock.
+    planned_changes(workspace, agents, hooks)?;
+    workspace.prepare_state()?;
+    let _guard = lock_state(&workspace.state.join("setup.lock"))?;
+    let (changes, skipped) = planned_changes(workspace, agents, hooks)?;
+    if print {
+        for filename in skipped {
+            eprintln!(
+                "Skipped {filename}, a link to a file outside the project. Replace the link with a file, or add the Justless section to its target yourself."
+            );
+        }
+    }
+    let mut written = Vec::with_capacity(changes.len());
+    for (path, contents) in changes {
+        // Before the directories exist, so the record notes those setup creates.
+        crate::uninstall::remember(workspace, &path, &contents);
+        // Copilot's hook file is two levels deep, in `.github/hooks/`.
+        let parent = path.parent().unwrap();
+        if let Some(outer) = parent.parent().filter(|outer| !outer.exists()) {
+            private_dir(outer)?;
+        }
+        private_dir(parent)?;
+        write_text(&path, &contents)?;
+        if print {
+            println!("Updated {}", path.display());
+        }
+        written.push(path);
+    }
+    crate::uninstall::remember_readers(workspace, agents);
+    Ok(written)
+}
+
+/// The files `init` would write for `agents`, planned without writing any.
+pub(crate) fn planned_files(
+    workspace: &Workspace,
+    agents: &[Agent],
+    hooks: bool,
+) -> Result<Vec<PathBuf>> {
+    Ok(planned_changes(workspace, agents, hooks)?
+        .0
+        .into_keys()
+        .collect())
 }
 
 /// Other PostToolUse hooks that Claude Code runs on Bash results, from the project
@@ -665,7 +696,8 @@ pub fn run_client_hook(root: Option<&Path>, agent: Agent, mode: &str) {
     let input: Value =
         serde_json::from_reader(io::stdin().take(8 * 1024 * 1024)).unwrap_or(Value::Null);
     let output = std::panic::catch_unwind(|| {
-        let workspace = agent_workspace(&Workspace::discover(root).ok()?, &input);
+        let found = Workspace::for_hook(root, hook_cwd(agent, mode, &input)).ok()?;
+        let workspace = agent_workspace(&found, &input);
         match mode {
             "session-start" => client_start(&workspace, agent, &input),
             "before-command" => client_command(&workspace, agent, &input),
@@ -816,8 +848,15 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
     })
 }
 
-pub fn run_hook(workspace: &Workspace, agent: Agent, mode: &str) -> Result<()> {
-    answer_hook(workspace, agent, mode, &read_input())
+/// The directory a hook's input says the agent works in, as an absolute path
+/// or as given: Antigravity's from its workspace paths and tool call, every other
+/// client's from `cwd`.
+pub(crate) fn hook_cwd<'a>(agent: Agent, mode: &str, input: &'a Value) -> Option<&'a Path> {
+    if agent == Agent::Agy {
+        return agy_input_cwd(mode, input);
+    }
+    let cwd = input["cwd"].as_str()?;
+    Some(Path::new(cwd.strip_prefix("file://").unwrap_or(cwd)))
 }
 
 /// A hook's JSON input from stdin, or `null` when it is not JSON.
@@ -1611,7 +1650,7 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
         .filter_map(|path| path.canonicalize().ok());
     if mode == "session-start" {
         let root = agy_session_root(current, roots, paths, input)?;
-        let workspace = agent_workspace(&Workspace::discover(Some(&root)).ok()?, input);
+        let workspace = agent_workspace(&Workspace::for_hook(Some(&root), None).ok()?, input);
         let message = startup(&workspace)?;
         let mut sys = json!({"systemMessage": message});
         if let Some(banner) = agy_savings_banner(&workspace) {
@@ -1657,7 +1696,9 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
     let root = roots
         .filter(|root| cwd.starts_with(root))
         .max_by_key(|root| root.components().count())?;
-    let workspace = Workspace::discover(Some(&root)).ok()?.working_in(&cwd);
+    let workspace = Workspace::for_hook(Some(&root), None)
+        .ok()?
+        .working_in(&cwd);
     let command = args["CommandLine"].as_str()?;
     let session = input["conversationId"].as_str();
     // Tier 1: every command is safe/approvable -> auto-allow the rewrite.
@@ -1946,7 +1987,9 @@ fn agy_before_read(
     let cwd = base_cwd
         .and_then(|c| c.canonicalize().ok())
         .unwrap_or_else(|| root.clone());
-    let base_ws = Workspace::discover(Some(&root)).ok()?.working_in(&cwd);
+    let base_ws = Workspace::for_hook(Some(&root), None)
+        .ok()?
+        .working_in(&cwd);
     let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
     let settings = ws.settings().ok()?;
     if !settings.agy_read_outline || settings.lossless_only {
@@ -2224,7 +2267,9 @@ fn agy_before_read_outside(
     let cwd = base_cwd
         .and_then(|c| c.canonicalize().ok())
         .unwrap_or_else(|| ws_root.clone());
-    let ws = Workspace::discover(Some(&ws_root)).ok()?.working_in(&cwd);
+    let ws = Workspace::for_hook(Some(&ws_root), None)
+        .ok()?
+        .working_in(&cwd);
     let settings = ws.settings().ok()?;
     if !settings.agy_read_outline || settings.lossless_only {
         return None;
@@ -2364,7 +2409,7 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
     let root = roots
         .filter(|root| resolved.starts_with(root))
         .max_by_key(|root| root.components().count())?;
-    let base_ws = Workspace::discover(Some(&root)).ok()?;
+    let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
     let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
     if !ws.state.is_dir() {
         return None;
@@ -2464,7 +2509,7 @@ fn agy_edit_target(
             .iter()
             .filter(|root| resolved.starts_with(root))
             .max_by_key(|root| root.components().count())?;
-        let base_ws = Workspace::discover(Some(root)).ok()?;
+        let base_ws = Workspace::for_hook(Some(root), None).ok()?;
         let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
         return Some((base_ws, ws, file, true));
     }
@@ -2484,7 +2529,7 @@ fn agy_edit_target(
         .iter()
         .filter(|root| full.starts_with(root))
         .max_by_key(|root| root.components().count())?;
-    let base_ws = Workspace::discover(Some(root)).ok()?;
+    let base_ws = Workspace::for_hook(Some(root), None).ok()?;
     let relative = full.strip_prefix(&base_ws.root).ok()?;
     // Reject any existing symlink component between root and target.
     let mut current = base_ws.root.clone();
@@ -2669,7 +2714,7 @@ fn agy_post_invocation(
         .and_then(explicit_value)
         .and_then(Value::as_str)?;
     let root = agy_session_root(current, roots, paths, input)?;
-    let base_ws = Workspace::discover(Some(&root)).ok()?;
+    let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
     let note_path = base_ws
         .state
         .join("agy-notes")

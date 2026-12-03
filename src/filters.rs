@@ -79,10 +79,11 @@ fn program_name(program: &str) -> &str {
         .unwrap_or(program)
 }
 
-#[inline]
-fn valid_opt_value(inline: Option<&str>, next: Option<&str>) -> bool {
+/// Whether an option has a value that is not another option: the one
+/// attached with `=`, or else the next argument, which only then is consumed.
+fn valid_opt_value<'a>(inline: Option<&str>, rest: &mut impl Iterator<Item = &'a str>) -> bool {
     inline
-        .or(next)
+        .or_else(|| rest.next())
         .is_some_and(|v| !v.is_empty() && !v.starts_with('-'))
 }
 
@@ -1442,7 +1443,7 @@ fn git_list_display(
                     }
                 }
                 "--contains" | "--no-contains" | "--points-at" => {
-                    if !valid_opt_value(inline, iter.next()) {
+                    if !valid_opt_value(inline, &mut iter) {
                         return false;
                     }
                 }
@@ -1662,7 +1663,7 @@ fn scan_format_args(args: &[&str], spec: &FormatSpec, triggered: &mut bool) -> b
             *triggered = true;
         } else if inline.is_none() && spec.bools.contains(&flag) {
         } else if spec.valued.contains(&flag) {
-            if !valid_opt_value(inline, iter.next()) {
+            if !valid_opt_value(inline, &mut iter) {
                 return false;
             }
         } else if spec.shfmt_extras && inline.is_none() {
@@ -2863,6 +2864,34 @@ fn append(out: &mut String, text: &str, budget: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attached_option_value_leaves_the_next_argument_to_be_checked() {
+        for (command, approved) in [
+            // `--opt=value` carries its value, so the argument after it is an
+            // argument of its own: a write flag there is refused ...
+            ("shfmt --indent=2 -w -l .", false),
+            (
+                "prettier --log-level=warn --write --list-different .",
+                false,
+            ),
+            ("black --line-length=100 --code=x --check .", false),
+            ("cargo fmt --color=always --unknown --check", false),
+            ("cargo fmt --check -- --edition=2021 --emit=files", false),
+            ("git branch --contains=HEAD --unset-upstream", false),
+            ("git tag --contains=HEAD --no-sign", false),
+            // ... and a check flag there still counts.
+            ("shfmt --indent=2 -l .", true),
+            ("prettier --log-level=warn --list-different .", true),
+            ("ruff format --color=never --diff .", true),
+            ("deno fmt --indent-width=2 --check", true),
+            ("cargo fmt --color=always --check", true),
+            ("git branch --contains=HEAD", true),
+        ] {
+            let words: Vec<&str> = command.split(' ').collect();
+            assert_eq!(approvable(&words), approved, "{command}");
+        }
+    }
 
     #[test]
     fn approval_reads_each_options_own_syntax() {

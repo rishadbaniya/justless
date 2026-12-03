@@ -117,8 +117,22 @@ fn ranks_symbols_sections_and_config_for_a_question() {
     assert!(!headers[0].starts_with("tests/"), "{output}");
     has(&output, " ranked · matched retries · no match configured\n");
     starts(output.lines().last().unwrap(), "Next: justless expand ");
-    // Lookup is not a read, so it leaves activity alone.
-    assert!(!root.path().join(".justless/activity.json").exists());
+    // Lookup is not a read: it records only its code-graph use.
+    let activity = fs::read(root.path().join(".justless/activity.json")).unwrap();
+    let activity: Value = serde_json::from_slice(&activity).unwrap();
+    assert_eq!(activity["reads"], json!([]), "{activity:#}");
+    assert_eq!(activity["repeat_reads"], 0, "{activity:#}");
+    assert_eq!(activity["graph"]["calls"], 1, "{activity:#}");
+    assert_eq!(
+        activity["graph"]["shown_bytes"],
+        output.len(),
+        "{activity:#}"
+    );
+    assert_eq!(
+        activity["graph"]["by_command"],
+        json!({"lookup": 1}),
+        "{activity:#}"
+    );
 }
 
 #[test]

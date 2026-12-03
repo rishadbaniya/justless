@@ -1,12 +1,13 @@
 //! `justless map`: a budgeted orientation report built from the repository
-//! index. It reads no source files, so its cost is the index refresh plus a
-//! few linear passes over symbols and links.
+//! index. It reads no source files, apart from the Python modules whose imports
+//! from their own package `--cycles` follows to submodules, so its cost is the
+//! index refresh plus a few linear passes over symbols and links.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
@@ -131,8 +132,7 @@ pub(crate) fn run_with_index(
         }
         let shown_bytes = if let Some(out) = matches.value_of_os("out") {
             let path = Path::new(out);
-            std::fs::write(path, &rendered.html)
-                .with_context(|| format!("could not write {}", path.display()))?;
+            write_page(workspace, path, &rendered.html)?;
             let comms = if rendered.communities == 1 {
                 "1 community".to_owned()
             } else {
@@ -191,6 +191,83 @@ pub(crate) fn run_with_index(
     )?;
     let files = collect_section_files(&sections, &shown);
     crate::history::record_graph_files(workspace, "map", shown_bytes, files);
+    Ok(())
+}
+
+/// Writes a `map --html` page to `out`, a path from the current folder, as a
+/// temporary file beside it renamed over it, so the write never follows a
+/// symlink and no reader sees half a page. Refuses a symlink or any other file
+/// that is not a regular file at `out`, a path in `.git/` or `.justless/`, and
+/// a path in the workspace whose folder resolves outside it.
+fn write_page(workspace: &Workspace, out: &Path, html: &str) -> Result<()> {
+    let refuse = |why: &str| anyhow::anyhow!("refusing to write {}: {why}", out.display());
+    let failed = || format!("could not write {}", out.display());
+    let name = out.file_name().ok_or_else(|| refuse("it names no file"))?;
+    let typed = crate::find::lexical(&if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .and_then(|cwd| cwd.canonicalize())
+            .with_context(failed)?
+            .join(out)
+    });
+    // Git's and Justless's folders, below the root for a path in the workspace.
+    let tool_folder = |path: &Path| {
+        let path = path.strip_prefix(&workspace.root).unwrap_or(path);
+        path.components().find_map(|part| match part {
+            Component::Normal(part) => [".git", ".justless"]
+                .into_iter()
+                .find(|tool| part.eq_ignore_ascii_case(tool)),
+            _ => None,
+        })
+    };
+    if let Some(tool) = tool_folder(&typed) {
+        return Err(refuse(&format!("it is inside {tool}/")));
+    }
+    let folder = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .with_context(failed)?;
+    if typed.starts_with(&workspace.root) && !folder.starts_with(&workspace.root) {
+        return Err(refuse("its folder is outside the workspace"));
+    }
+    let target = folder.join(name);
+    if let Some(tool) = tool_folder(&target) {
+        return Err(refuse(&format!("it is inside {tool}/")));
+    }
+    // Renaming over a folder, a FIFO or a device would not write into it.
+    let existing = std::fs::symlink_metadata(&target).ok();
+    match &existing {
+        Some(metadata) if metadata.file_type().is_symlink() => {
+            return Err(refuse("it is a symlink"));
+        }
+        Some(metadata) if !metadata.is_file() => {
+            return Err(refuse("it is not a regular file"));
+        }
+        _ => {}
+    }
+    // Created as `fs::write` creates a file, then given the permissions of the
+    // file it replaces.
+    #[cfg(unix)]
+    let created = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(&folder);
+    #[cfg(not(unix))]
+    let created = tempfile::NamedTempFile::new_in(&folder);
+    let mut temporary = created.with_context(failed)?;
+    if let Some(metadata) = existing {
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .with_context(failed)?;
+    }
+    temporary.write_all(html.as_bytes()).with_context(failed)?;
+    temporary
+        .persist(&target)
+        .map_err(|error| error.error)
+        .with_context(failed)?;
     Ok(())
 }
 
@@ -336,21 +413,9 @@ fn fit(
 }
 
 /// Prints the header, each section's fitted lines and the footer, or the same
-/// selection as JSON merged into `json`.
-pub(crate) fn emit(
-    header: &[String],
-    sections: &[Section],
-    footer: &[String],
-    order: &[usize],
-    fill: Fill,
-    budget: usize,
-    json: Option<Map<String, Value>>,
-) -> Result<()> {
-    emit_measured(header, sections, footer, order, fill, budget, json)?;
-    Ok(())
-}
-
-fn emit_measured(
+/// selection as JSON merged into `json`, and returns the bytes printed and how
+/// many lines of each section were shown.
+pub(crate) fn emit_measured(
     header: &[String],
     sections: &[Section],
     footer: &[String],
@@ -3737,23 +3802,27 @@ const CYCLE_SEARCH_LINKS: usize = 8_000_000;
 
 /// Which files import which, in compressed sparse rows over [`FileIndex`] ids:
 /// file `a` imports file `b` when a certain import in `a` names a definition
-/// in `b`, or a module whose items are in `b`. Each row is sorted by file, so
-/// by path, and keeps the first line of the imports between the two files.
+/// in `b` or a module that `b` holds, including a Python submodule `b` that `a`
+/// imports from a package it is in, as `from . import b` does. Each row is
+/// sorted by file, so by path, and keeps the first line of the imports between
+/// the two files.
 struct Imports {
     offsets: Vec<u32>,
     targets: Vec<(u32, usize)>,
     /// The first line where a file imports its own module. Importing an item
     /// of the same file, as `use super::x` in a nested module does, is no
-    /// self-import.
+    /// self-import, and neither is a Python package's `__init__.py` taking names
+    /// from its own package, which runs nothing again.
     itself: Vec<Option<usize>>,
 }
 
 impl Imports {
-    fn new(index: &Index, files: &FileIndex<'_>) -> Self {
+    fn new(workspace: &Workspace, index: &Index, files: &FileIndex<'_>) -> Self {
         let count = files.files.len();
         // A Rust `mod x;` line declares a module whose items are in another file,
-        // so `use crate::x` imports that file and not the declaring one. Other
-        // modules, such as C# namespaces, hold their items in their own file.
+        // so `use crate::x` imports that file and not the declaring one, even
+        // when the module has no items of its own. Other modules, such as C#
+        // namespaces, hold their items in their own file.
         let mut module_files = HashMap::<&str, usize>::new();
         for (id, definition) in index.definitions.iter().enumerate() {
             if let Some((parent, _)) = definition.qualified.rsplit_once("::") {
@@ -3762,26 +3831,47 @@ impl Imports {
             }
         }
         let mut itself = vec![None::<usize>; count];
+        // Imports of a Python package from a module inside it, its `__init__.py`
+        // included, by module: the package's `__init__.py` and the line. As
+        // `from . import x` they can name submodules rather than the package.
+        let mut packaged = BTreeMap::<usize, Vec<(usize, usize)>>::new();
         let mut links = Vec::new();
         for edge in &index.edges {
             if edge.kind != Kind::Import || edge.inferred {
                 continue;
             }
             let target = &index.definitions[edge.to];
+            let declared = files.def_file[edge.to];
             let to = match target.kind.as_str() {
                 "module" => module_files
                     .get(target.qualified.as_str())
                     .copied()
-                    .unwrap_or(files.def_file[edge.to]),
-                _ => files.def_file[edge.to],
+                    .or_else(|| module_file(files, &target.qualified, declared))
+                    .unwrap_or(declared),
+                _ => declared,
             };
             let from = files.id_of(&edge.location.file);
             let line = edge.location.start;
-            if from != to {
+            if target.kind == "file" && in_package(files, from, to) {
+                packaged.entry(from).or_default().push((to, line));
+            } else if from != to {
                 links.push((from as u32, to as u32, line));
             } else if target.kind == "file" {
                 let first = &mut itself[from];
                 *first = Some(first.map_or(line, |seen| seen.min(line)));
+            }
+        }
+        if !packaged.is_empty() {
+            let defined = package_names(index, files, &packaged);
+            let mut parsers = crate::polyglot::Parsers::default();
+            for (&from, imports) in &packaged {
+                let found = package_links(workspace, files, &defined, &mut parsers, from, imports);
+                links.extend(
+                    found
+                        .into_iter()
+                        .filter(|&(to, _)| to != from)
+                        .map(|(to, line)| (from as u32, to as u32, line)),
+                );
             }
         }
         links.sort_unstable();
@@ -3981,12 +4071,158 @@ impl Imports {
     }
 }
 
+/// The own file of the Rust module `qualified` that has no items, such as one
+/// that only re-exports, from the file `declared` that declares it with `mod
+/// name;`: `name.rs` or `name/mod.rs` beside a crate root or a `mod.rs`, and in
+/// the folder named after any other file.
+fn module_file(files: &FileIndex<'_>, qualified: &str, declared: usize) -> Option<usize> {
+    let (parent, name) = qualified.rsplit_once("::")?;
+    let source = files.files[declared].path.strip_suffix(".rs")?;
+    let (folder, stem) = source.rsplit_once('/').unwrap_or(("", source));
+    // The parent of a module that a crate root declares is the crate's name alone.
+    let base = if parent.contains("::") && stem != "mod" {
+        source
+    } else {
+        folder
+    };
+    let base = if base.is_empty() {
+        String::new()
+    } else {
+        format!("{base}/")
+    };
+    [format!("{base}{name}.rs"), format!("{base}{name}/mod.rs")]
+        .iter()
+        .find_map(|candidate| files.by_path.get(candidate.as_str()).copied())
+}
+
+fn is_package_init(path: &str) -> bool {
+    path.rsplit_once('/').map_or(path, |(_, name)| name) == "__init__.py"
+}
+
+/// The folder of a package's `__init__.py`: empty, or ending in `/`.
+fn package_folder(init: &str) -> &str {
+    init.strip_suffix("__init__.py").unwrap_or(init)
+}
+
+/// Whether `to` is a Python package's `__init__.py` and `from` a Python
+/// module inside that package, the `__init__.py` itself included.
+fn in_package(files: &FileIndex<'_>, from: usize, to: usize) -> bool {
+    let (module, init) = (files.files[from].path, files.files[to].path);
+    is_package_init(init) && module.ends_with(".py") && module.starts_with(package_folder(init))
+}
+
+/// The names that each package `__init__.py` in `packaged` defines at its top
+/// level, as the index records them.
+fn package_names<'a>(
+    index: &'a Index,
+    files: &FileIndex<'_>,
+    packaged: &BTreeMap<usize, Vec<(usize, usize)>>,
+) -> HashMap<usize, HashSet<&'a str>> {
+    let mut names: HashMap<usize, HashSet<&str>> = packaged
+        .values()
+        .flatten()
+        .map(|&(package, _)| (package, HashSet::new()))
+        .collect();
+    for (id, definition) in index.definitions.iter().enumerate() {
+        let file = files.def_file[id];
+        if let Some(defined) = names.get_mut(&file)
+            && let Some(name) = definition
+                .qualified
+                .strip_prefix(files.files[file].path)
+                .and_then(|path| path.strip_prefix("::"))
+                .filter(|path| !path.contains("::"))
+        {
+            defined.insert(name);
+        }
+    }
+    names
+}
+
+/// Where the imports that the Python module `from` makes from the packages it
+/// is in lead, given as each package's `__init__.py` and the line, as `from .
+/// import x` or `from pkg import x` writes them. A name the package's
+/// `__init__.py` defines comes from the package, since Python looks there
+/// first; any other name with a submodule `x.py` or `x/__init__.py` beside the
+/// `__init__.py` imports that file; and anything else, such as `VERSION` or
+/// `*`, comes from the package. An import missing from the module's source
+/// keeps its link to the package.
+fn package_links(
+    workspace: &Workspace,
+    files: &FileIndex<'_>,
+    defined: &HashMap<usize, HashSet<&str>>,
+    parsers: &mut crate::polyglot::Parsers,
+    from: usize,
+    imports: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let module = files.files[from].path;
+    let facts = workspace
+        .source_path(module)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|source| parsers.parse(Grammar::Python, &source).ok());
+    let mut found = Vec::new();
+    for &(package, line) in imports {
+        let folder = package_folder(files.files[package].path);
+        let statements: Vec<_> = facts
+            .iter()
+            .flat_map(|facts| &facts.imports)
+            .filter(|import| import.line == line && names_package(module, &import.path, folder))
+            .collect();
+        if statements.is_empty() {
+            found.push((package, line));
+        }
+        for import in statements {
+            if import.bindings.is_empty() {
+                found.push((package, line));
+            }
+            for name in import.bindings.values() {
+                let submodule = defined
+                    .get(&package)
+                    .is_none_or(|names| !names.contains(name.as_str()))
+                    .then(|| submodule_file(files, folder, name))
+                    .flatten();
+                found.push((submodule.unwrap_or(package), line));
+            }
+        }
+    }
+    found
+}
+
+/// The submodule `name` of the package whose `__init__.py` is in `folder`.
+fn submodule_file(files: &FileIndex<'_>, folder: &str, name: &str) -> Option<usize> {
+    [
+        format!("{folder}{name}.py"),
+        format!("{folder}{name}/__init__.py"),
+    ]
+    .iter()
+    .find_map(|candidate| files.by_path.get(candidate.as_str()).copied())
+}
+
+/// Whether `written`, the module of a `from … import` in the Python file
+/// `module`, names the package whose `__init__.py` is in `folder`: `.` from
+/// `pkg/a.py` or `pkg/__init__.py`, `..` from `pkg/sub/a.py`, or `pkg`.
+fn names_package(module: &str, written: &str, folder: &str) -> bool {
+    let folder = Path::new(folder);
+    let dots = written.bytes().take_while(|&byte| byte == b'.').count();
+    let named = written[dots..].replace('.', "/");
+    if dots == 0 {
+        return !named.is_empty() && folder.ends_with(&named);
+    }
+    Path::new(module)
+        .parent()
+        .and_then(|parent| parent.ancestors().nth(dots - 1))
+        .is_some_and(|base| base.join(&named) == folder)
+}
+
 /// The report of `map --cycles`: its header, a section of the shortest
 /// circular import chains between files, each link with the line that
 /// imports, and the JSON summary.
-fn build_cycles(index: &Index) -> (Vec<String>, Vec<Section>, Map<String, Value>) {
+fn build_cycles(
+    workspace: &Workspace,
+    index: &Index,
+) -> (Vec<String>, Vec<Section>, Map<String, Value>) {
     let files = FileIndex::new(index);
-    let imports = Imports::new(index, &files);
+    let imports = Imports::new(workspace, index, &files);
     let components = imports.components();
     let (cycles, more, stopped) = imports.cycles(&components);
     let in_cycles: usize = components.iter().map(Vec::len).sum();
@@ -4035,7 +4271,7 @@ fn build_cycles(index: &Index) -> (Vec<String>, Vec<Section>, Map<String, Value>
 
 /// `map --cycles`, within `budget`.
 fn cycles(workspace: &Workspace, index: &Index, budget: usize, json: bool) -> Result<()> {
-    let (header, sections, summary) = build_cycles(index);
+    let (header, sections, summary) = build_cycles(workspace, index);
     let footer: Vec<String> = sections
         .iter()
         .map(|_| {
@@ -6165,8 +6401,15 @@ mod tests {
             "map and review must stay silent and not create .justless/ when absent"
         );
     }
-    fn render_cycles(index: &Index, budget: usize) -> String {
-        let (header, sections, _) = build_cycles(index);
+    fn build_cycles_in(
+        dir: &TempDir,
+        index: &Index,
+    ) -> (Vec<String>, Vec<Section>, Map<String, Value>) {
+        build_cycles(&Workspace::discover(Some(dir.path())).unwrap(), index)
+    }
+
+    fn render_cycles(dir: &TempDir, index: &Index, budget: usize) -> String {
+        let (header, sections, _) = build_cycles_in(dir, index);
         let footer: Vec<String> = sections
             .iter()
             .map(|_| "Next: justless expand FILE LN-N shows the import at FILE:N".to_owned())
@@ -6182,7 +6425,7 @@ mod tests {
 
     #[test]
     fn cycles_are_none_for_a_dag_and_for_imports_within_one_file() {
-        let (_dir, index) = write_repo(&[
+        let (dir, index) = write_repo(&[
             (
                 "pkg/a.py",
                 "from pkg.b import fb\n\ndef fa():\n    return fb()\n",
@@ -6193,8 +6436,8 @@ mod tests {
                 "pub fn helper() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    use super::helper;\n\n    #[test]\n    fn helps() {\n        assert_eq!(helper(), 1);\n    }\n}\n",
             ),
         ]);
-        assert_eq!(render_cycles(&index, 4096), "Import cycles: none\n");
-        let (_, sections, summary) = build_cycles(&index);
+        assert_eq!(render_cycles(&dir, &index, 4096), "Import cycles: none\n");
+        let (_, sections, summary) = build_cycles_in(&dir, &index);
         assert!(sections.is_empty());
         assert_eq!(
             Value::Object(summary),
@@ -6204,7 +6447,7 @@ mod tests {
 
     #[test]
     fn cycles_list_each_files_shortest_chain_shortest_first_then_by_path() {
-        let (_dir, index) = write_repo(&[
+        let (dir, index) = write_repo(&[
             (
                 "lib/x.py",
                 "from lib.y import fy\n\ndef fx():\n    return fy()\n",
@@ -6264,7 +6507,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            render_cycles(&index, 4096),
+            render_cycles(&dir, &index, 4096),
             concat!(
                 "Import cycles: 6 cycles across 5 SCCs (12 files)\n",
                 "Cycles · shortest first\n",
@@ -6278,7 +6521,7 @@ mod tests {
             )
         );
 
-        let (_, sections, summary) = build_cycles(&index);
+        let (_, sections, summary) = build_cycles_in(&dir, &index);
         assert_eq!(summary["scc_count"], 5);
         assert_eq!(summary["affected_files"], 12);
         assert_eq!(summary["capped"], false);
@@ -6293,11 +6536,11 @@ mod tests {
             values[5]["edges"][1],
             json!({"from": "ring/m2.py", "to": "ring/m3.py", "line": 2})
         );
-        let again = build_cycles(&index).1;
+        let again = build_cycles_in(&dir, &index).1;
         assert_eq!(again[0].lines, sections[0].lines, "deterministic");
 
         // A tight budget keeps the shortest chains and counts the rest.
-        let tight = render_cycles(&index, 260);
+        let tight = render_cycles(&dir, &index, 260);
         assert!(tight.starts_with("Import cycles: 6 cycles"), "{tight}");
         assert!(tight.contains("  web/self.ts:1 → web/self.ts\n"), "{tight}");
         assert!(!tight.contains("ring/m3.py"), "{tight}");
