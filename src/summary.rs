@@ -416,6 +416,10 @@ pub struct Parser {
     pending: Option<Item>,
     failures: BTreeMap<String, Item>,
     current_test: String,
+    /// Inside the `---- NAME stdout ----` block of `current_test`, whose lines are
+    /// the failure's evidence until a panic names it, as for a doctest that does not
+    /// compile.
+    in_failure_block: bool,
     /// Message lines still expected after `panicked at path:line:col:`.
     panic_lines: usize,
     /// `go test` package and per-test diagnostic state.
@@ -563,6 +567,7 @@ impl Parser {
             pending: None,
             failures: BTreeMap::new(),
             current_test: String::new(),
+            in_failure_block: false,
             panic_lines: 0,
             go_tests: family == "go test" && profile.is_none(),
             go_ok: 0,
@@ -1378,15 +1383,34 @@ impl Parser {
         if let Some(name) = line
             .strip_prefix("---- ")
             .and_then(|s| s.strip_suffix(" stdout ----"))
-            .or_else(|| {
-                line.strip_prefix("--- STDOUT:")
-                    .or_else(|| line.strip_prefix("--- STDERR:"))
-                    .and_then(|s| s.strip_suffix(" ---"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
         {
             self.current_test = short(name, 240);
+            self.in_failure_block = true;
+            // Until a panic names the reason, the block is the failure's evidence.
+            if let Some(item) = self.failures.get_mut(&self.current_test)
+                && item.detail.is_empty()
+            {
+                item.first = n;
+                item.last = n;
+            }
+        } else if let Some(name) = line
+            .strip_prefix("--- STDOUT:")
+            .or_else(|| line.strip_prefix("--- STDERR:"))
+            .and_then(|s| s.strip_suffix(" ---"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.current_test = short(name, 240);
+            self.in_failure_block = false;
+        } else if self.in_failure_block {
+            if line.starts_with("failures:") || line.starts_with("test result:") {
+                self.in_failure_block = false;
+            } else if !line.trim().is_empty()
+                && let Some(item) = self.failures.get_mut(&self.current_test)
+                && item.detail.is_empty()
+            {
+                item.last = n;
+            }
         }
         // Since Rust 1.73 the panic message follows the location on its own lines,
         // and it is what tells failures at the same location apart.
@@ -5179,6 +5203,58 @@ mode 100644,100644..100755
             let summary = parser.finish();
             assert_eq!(summary.items.last().unwrap().detail, last, "{text}");
         }
+    }
+
+    #[test]
+    fn doctest_compile_failure_points_at_its_failure_block() {
+        // A doctest that does not compile has no panic, so its reason is the
+        // compiler error in its block under `failures:`, not its `... FAILED` line.
+        let output = "\nrunning 1 test\n\
+            test src/lib.rs - f (line 3) ... FAILED\n\
+            \n\
+            failures:\n\
+            \n\
+            ---- src/lib.rs - f (line 3) stdout ----\n\
+            error[E0425]: cannot find value `y` in this scope\n \
+            --> src/lib.rs:4:1\n  \
+            |\n\
+            4 | y\n  \
+            | ^ not found in this scope\n\
+            \n\
+            error: aborting due to 1 previous error\n\
+            \n\
+            Couldn't compile the test.\n\
+            \n\
+            failures:\n    \
+            src/lib.rs - f (line 3)\n\
+            \n\
+            test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n";
+        let rendered = parse("cargo test", output).render(None, 100).unwrap();
+        assert!(
+            rendered.contains("src/lib.rs - f (line 3)  [stdout:7-16]"),
+            "{rendered}"
+        );
+        // A panicking test keeps its reference to the panic and its message.
+        let panicked = "\nrunning 1 test\n\
+            test tests::b ... FAILED\n\
+            \n\
+            failures:\n\
+            \n\
+            ---- tests::b stdout ----\n\
+            \n\
+            thread 'tests::b' panicked at src/lib.rs:9:9:\n\
+            assertion `left == right` failed\n  \
+            left: 1\n \
+            right: 2\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\
+            \n\
+            \n\
+            failures:\n    \
+            tests::b\n\
+            \n\
+            test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n";
+        let rendered = parse("cargo test", panicked).render(None, 100).unwrap();
+        assert!(rendered.contains("[stdout:9-12]"), "{rendered}");
     }
 
     #[test]

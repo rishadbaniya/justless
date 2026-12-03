@@ -135,3 +135,4 @@ Details: [Run history and stats](docs/reference.md#task-packs-and-run-history) Â
 - `review` keeps changed files whose names Git quotes in a diff header (a tab, newline, double quote or backslash) or that hold ` b/`, unquotes renames, and no longer adds a dropped file's lines to the file before it; it reads the diff whatever `diff.noprefix`, `diff.mnemonicPrefix`, `color.diff` or `diff.submodule` say, which before showed no changes or no changed submodule.
 - `move`'s text report quotes paths, import specifiers and notes that hold control characters, so a newline in a name no longer splits a line.
 - `git status` views show a file whose name holds ` -> ` by its whole name; only a rename or copy splits at the arrow, so `notes -> old.txt` no longer shows as `old.txt`.
+- A failing `cargo test` doctest that does not compile now points its summary line at its block under `failures:`, which holds the compiler error, instead of at its `... FAILED` line.
