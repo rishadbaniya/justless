@@ -148,8 +148,9 @@ impl Skipped {
 }
 
 /// The user's own client configuration folders, which `doctor --fix` never
-/// writes in: `~/.claude`, `~/.codex` and `~/.gemini`, and the folders
-/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_CLI_HOME` name instead.
+/// writes in: `~/.claude`, `~/.codex` and `~/.gemini`, the folders
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_CLI_HOME` name instead, and the
+/// folder of each client `init --global` sets up, such as `~/.cursor`.
 fn user_config_dirs() -> Vec<PathBuf> {
     let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     let mut dirs = Vec::new();
@@ -3067,17 +3068,25 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
     let installed = crate::global::installed();
     if installed.is_empty() {
         return vec![Check::info(
-            "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex and Antigravity CLI that work in every project.",
+            "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI that work in every project.",
         )];
     }
     let mut checks = Vec::new();
     for hooks in &installed {
         let file = hooks.file.display();
-        let name = match hooks.agent {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-            _ => "agy",
-        };
+        let name = crate::global::name(hooks.agent);
+        // Setup stops on a file it cannot read or update, so the fix starts by hand.
+        if let Some(problem) = &hooks.broken {
+            checks.push(
+                Check::warn(format!(
+                    "Global hooks for {}: setup cannot read or update {file}: {problem}",
+                    hooks.label
+                ))
+                .manual_fix(format!(
+                    "Fix what stops setup in {file}, which it reads as a regular file of plain JSON without comments or trailing commas, then run `justless init --global --agent {name}`"
+                )),
+            );
+        }
         if hooks.global > 0 {
             checks.push(Check::ok(format!(
                 "Global hooks for {}: {} in {file}",

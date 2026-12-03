@@ -410,7 +410,7 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
     }
     let path = dir.join(file);
     if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
-        return prepare_client_hooks(&dir, &path, agent);
+        return prepare_client_hooks(&dir, &path, agent, "");
     }
     if agent == Agent::OpenCode {
         let plugin = include_str!("../integrations/opencode.js");
@@ -428,8 +428,13 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
 /// The hook file at `path` with every Justless hook for `agent` that it lacks,
 /// each running `justless hook-AGENT MODE` followed by `suffix`, or `None` when it
 /// has them all. Other keys and hooks stay. Claude Code, Codex and Antigravity CLI
-/// share this layout; `init --global` passes ` --global` for user-level files.
+/// share this layout, and Cursor, Gemini CLI and Copilot files take the schemas of
+/// [`prepare_client_hooks`]; `init --global` passes ` --global` for user-level files.
 pub(crate) fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<String>> {
+    if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
+        let dir = path.parent().unwrap_or(path);
+        return Ok(prepare_client_hooks(dir, path, agent, suffix)?.map(|(_, contents)| contents));
+    }
     let original = read_regular(path)?;
     let mut config: Value = if original.is_empty() {
         json!({})
@@ -579,10 +584,14 @@ pub(crate) fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Opt
 ///   the cloud agent loads these files without Justless installed, so the command
 ///   ends in `|| true`. Empty output keeps the default behavior.
 ///   <https://docs.github.com/en/copilot/reference/hooks-reference#hook-configuration-format>
+///
+/// Each command is `justless hook-AGENT MODE` followed by `suffix`, which
+/// `init --global` sets to ` --global` for the user-level Cursor and Gemini CLI files.
 fn prepare_client_hooks(
     dir: &Path,
     path: &Path,
     agent: Agent,
+    suffix: &str,
 ) -> Result<Option<(PathBuf, String)>> {
     let parent = path.parent().unwrap();
     if parent != dir {
@@ -631,7 +640,7 @@ fn prepare_client_hooks(
             .or_insert(json!([]))
             .as_array_mut()
             .with_context(|| format!("{event} must contain an array"))?;
-        let command = agent.command(mode);
+        let command = format!("{}{suffix}", agent.command(mode));
         let runs = |value: &Value| {
             value
                 .as_str()
@@ -696,18 +705,23 @@ pub fn run_client_hook(root: Option<&Path>, agent: Agent, mode: &str) {
     let input: Value =
         serde_json::from_reader(io::stdin().take(8 * 1024 * 1024)).unwrap_or(Value::Null);
     let output = std::panic::catch_unwind(|| {
-        let found = Workspace::for_hook(root, hook_cwd(agent, mode, &input)).ok()?;
-        let workspace = agent_workspace(&found, &input);
-        match mode {
-            "session-start" => client_start(&workspace, agent, &input),
-            "before-command" => client_command(&workspace, agent, &input),
-            _ => None,
-        }
+        let found = Workspace::for_hook(root, hook_cwd(agent, mode, &input).as_deref()).ok()?;
+        client_answer(&agent_workspace(&found, &input), agent, mode, &input)
     })
     .ok()
     .flatten()
     .unwrap_or_else(|| json!({}));
     let _ = io::Write::write_all(&mut io::stdout().lock(), format!("{output}\n").as_bytes());
+}
+
+/// What a Cursor, Gemini CLI or Copilot hook answers in `mode`, or `None` for the
+/// client's no-op, for a project hook and, through [`answer_hook`], a global one.
+fn client_answer(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> Option<Value> {
+    match mode {
+        "session-start" => client_start(workspace, agent, input),
+        "before-command" => client_command(workspace, agent, input),
+        _ => None,
+    }
 }
 
 /// Session context for a new client session.
@@ -849,14 +863,41 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
 }
 
 /// The directory a hook's input says the agent works in, as an absolute path
-/// or as given: Antigravity's from its workspace paths and tool call, every other
+/// or as given: Antigravity's from its workspace paths and tool call, Cursor's
+/// from the shell call's `tool_input.working_directory`, else `cwd`, else the
+/// first of `workspace_roots`, which is all its `sessionStart` input names,
+/// Gemini CLI's from `cwd` joined with a shell call's `dir_path`, and every other
 /// client's from `cwd`.
-pub(crate) fn hook_cwd<'a>(agent: Agent, mode: &str, input: &'a Value) -> Option<&'a Path> {
+pub(crate) fn hook_cwd<'a>(
+    agent: Agent,
+    mode: &str,
+    input: &'a Value,
+) -> Option<std::borrow::Cow<'a, Path>> {
+    use std::borrow::Cow;
     if agent == Agent::Agy {
-        return agy_input_cwd(mode, input);
+        return agy_input_cwd(mode, input).map(Cow::Borrowed);
     }
-    let cwd = input["cwd"].as_str()?;
-    Some(Path::new(cwd.strip_prefix("file://").unwrap_or(cwd)))
+    let path = |text: &'a str| Path::new(text.strip_prefix("file://").unwrap_or(text));
+    if agent == Agent::Cursor {
+        return [
+            &input["tool_input"]["working_directory"],
+            &input["cwd"],
+            &input["workspace_roots"][0],
+        ]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
+        .map(|directory| Cow::Borrowed(path(directory)));
+    }
+    let cwd = path(input["cwd"].as_str()?);
+    // `dir_path` is absolute or relative to `cwd`, as `client_command` reads it.
+    if agent == Agent::Gemini
+        && mode == "before-command"
+        && input["tool_name"] == "run_shell_command"
+        && let Some(directory) = input["tool_input"]["dir_path"].as_str()
+    {
+        return Some(Cow::Owned(cwd.join(directory)));
+    }
+    Some(Cow::Borrowed(cwd))
 }
 
 /// A hook's JSON input from stdin, or `null` when it is not JSON.
@@ -864,7 +905,8 @@ pub(crate) fn read_input() -> Value {
     serde_json::from_reader(io::stdin().take(8 * 1024 * 1024)).unwrap_or(Value::Null)
 }
 
-/// Print the answer of a Claude Code, Codex or Antigravity CLI hook to `input`.
+/// Print the answer of a hook to `input`: a Claude Code, Codex or Antigravity CLI
+/// hook, or a global Cursor or Gemini CLI one, which answers as `run_client_hook`.
 pub(crate) fn answer_hook(
     workspace: &Workspace,
     agent: Agent,
@@ -880,6 +922,8 @@ pub(crate) fn answer_hook(
                 json!({})
             }
         })
+    } else if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
+        client_answer(workspace, agent, mode, input).unwrap_or_else(|| json!({}))
     } else if agent == Agent::Claude && mode == "after-read" {
         let outline = claude_read(workspace, input);
         saw_claude_read(workspace, input, outline.is_some());

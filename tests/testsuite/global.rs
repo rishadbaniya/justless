@@ -93,6 +93,10 @@ impl Lab {
             .env("CODEX_HOME", self.home.join(".codex"))
             .env_remove("JUSTLESS_TEST_AGY_CONFIG_DIR")
             .env_remove("JUSTLESS_TEST_AGY_HOME")
+            .env_remove("JUSTLESS_TEST_CURSOR_CONFIG_DIR")
+            .env_remove("JUSTLESS_TEST_GEMINI_CONFIG_DIR")
+            .env_remove("GEMINI_CONFIG_DIR")
+            .env_remove("GEMINI_CLI_HOME")
             .env(
                 "JUSTLESS_TEST_CLAUDE_MANAGED_DIR",
                 self.base.join("managed"),
@@ -541,7 +545,7 @@ fn global_hooks_serve_each_project_once_and_remove_cleanly() {
     has(&again, "already has the global");
     lab.run(&lab.base, &words("init --global --agent codex"));
     assert!(codex.is_file());
-    let refused = words("init --global --agent cursor");
+    let refused = words("init --global --agent copilot");
     assert!(!lab.output(&lab.base, &refused, None, &[]).status.success());
 
     // Each call finds its project from `cwd`, wherever the hook runs.
@@ -1178,6 +1182,7 @@ fn doctor_fix_runs_only_project_init_fixes_and_never_touches_user_settings() {
         (".claude/settings.json", "{\"model\": \"opus\"}\n"),
         (".codex/config.toml", "model = \"o3\"\n"),
         (".gemini/settings.json", "{}\n"),
+        (".cursor/hooks.json", "{\"version\": 1, \"hooks\": {}}\n"),
     ] {
         let path = lab.home.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1253,16 +1258,662 @@ fn doctor_fix_runs_only_project_init_fixes_and_never_touches_user_settings() {
     has(&json["skipped"].to_string(), "in your own client settings");
     assert_eq!(tree(&config), own);
     assert!(!inside.join("CLAUDE.md").exists());
+    // The same holds for Cursor's folder, with a Cursor CLI on PATH.
+    let cursor_bin = lab.base.join("cursor-bin");
+    fs::create_dir_all(&cursor_bin).unwrap();
+    executable(&cursor_bin.join("cursor"), "#!/bin/sh\necho 1.0.0\n");
+    let path_cursor = format!("{path_with}:{}", cursor_bin.display());
+    let editor = lab.project("editor", "");
+    git(&editor, &["init", "-q"]);
+    let config = editor.join(".cursor");
+    fs::create_dir_all(&config).unwrap();
+    let hooks = "{\"version\": 1, \"hooks\": {}}\n";
+    fs::write(config.join("hooks.json"), hooks).unwrap();
+    let own = tree(&config);
+    let env = [
+        ("PATH", path_cursor.as_str()),
+        ("JUSTLESS_TEST_CURSOR_CONFIG_DIR", config.to_str().unwrap()),
+    ];
+    let refused = lab.output(&editor, &["doctor", "--fix", "--json"], None, &env);
+    let json: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let skipped = json["skipped"].to_string();
+    has(&skipped, "--agent cursor");
+    has(&skipped, "/.cursor/");
+    has(&skipped, "in your own client settings");
+    assert_eq!(tree(&config), own);
 
     // No fix changed the user's own settings.
     let after: Vec<_> = tree(&lab.home)
         .into_iter()
         .filter(|(path, _)| {
-            [".claude", ".codex", ".gemini"]
+            [".claude", ".codex", ".gemini", ".cursor"]
                 .iter()
                 .any(|dir| path.starts_with(lab.home.join(dir)))
         })
         .collect();
     let before: Vec<_> = user.into_iter().collect();
     assert_eq!(after, before);
+}
+
+/// A Cursor shell call, as its `preToolUse` hook sends it, from `cwd`, run in
+/// `directory` when one is given.
+fn cursor_shell(cwd: &Path, directory: Option<&Path>, command: &str) -> Value {
+    let mut input = json!({"hook_event_name": "preToolUse", "tool_name": "Shell",
+        "cwd": cwd, "tool_input": {"command": command}});
+    if let Some(directory) = directory {
+        input["tool_input"]["working_directory"] = json!(directory);
+    }
+    input
+}
+
+/// A Gemini CLI shell call, as its `BeforeTool` hook sends it, from `cwd` with
+/// the tool's arguments.
+fn gemini_shell(cwd: &Path, args: Value) -> Value {
+    json!({"hook_event_name": "BeforeTool", "tool_name": "run_shell_command",
+        "cwd": cwd, "tool_input": args})
+}
+
+/// The command a Cursor or Gemini CLI hook runs instead, or `None` when it
+/// leaves the call as written.
+fn rewritten(answer: &str) -> Option<String> {
+    let answer: Value = serde_json::from_str(answer).unwrap();
+    [
+        &answer["updated_input"]["command"],
+        &answer["hookSpecificOutput"]["tool_input"]["command"],
+    ]
+    .into_iter()
+    .find_map(|command| command.as_str().map(str::to_owned))
+}
+
+/// A folder with a project file inside a client's config folder, which the global
+/// hooks leave alone however it looks.
+fn project_in(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    dir.to_path_buf()
+}
+
+#[test]
+fn global_cursor_hooks_serve_each_project_once_and_remove_cleanly() {
+    let lab = Lab::new();
+    let cursor = lab.home.join(".cursor/hooks.json");
+    fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    let original = concat!(
+        "{\n  \"version\": 1,\n  \"hooks\": {\n",
+        "    \"afterFileEdit\": [{\"command\": \"fmt\"}],\n",
+        "    \"preToolUse\": [{\"command\": \"audit\", \"matcher\": \"Read\"}]\n  }\n}\n",
+    );
+    fs::write(&cursor, original).unwrap();
+    let plain = lab.project("plain", "");
+    let opted = lab.project("opted", "global_hooks = false\n");
+    let broken = lab.project("broken", "[[[broken\n");
+    let own = lab.project("own", "");
+    lab.run(&own, &words("init --hooks --agent cursor"));
+    let loose = lab.base.join("loose");
+    fs::create_dir_all(&loose).unwrap();
+    let inside = project_in(&lab.home.join(".cursor/projects/p"));
+
+    // Setup merges Cursor's schema into the user's file and keeps the rest.
+    let setup = lab.run(&lab.base, &words("init --global --agent cursor"));
+    has(&setup, &format!("Updated {}", cursor.display()));
+    let installed = fs::read_to_string(&cursor).unwrap();
+    let hooks: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(hooks["version"], 1);
+    assert_eq!(hooks["hooks"]["afterFileEdit"], json!([{"command": "fmt"}]));
+    assert_eq!(
+        hooks["hooks"]["preToolUse"],
+        json!([
+            {"command": "audit", "matcher": "Read"},
+            {"command": "justless hook-cursor before-command --global", "matcher": "Shell",
+                "timeout": 5},
+        ])
+    );
+    assert_eq!(
+        hooks["hooks"]["sessionStart"],
+        json!([{"command": "justless hook-cursor session-start --global", "timeout": 60}])
+    );
+    let again = lab.run(&lab.base, &words("init --global --agent cursor"));
+    has(&again, "already has the global Cursor hooks");
+    assert_eq!(fs::read_to_string(&cursor).unwrap(), installed);
+
+    // Each call is served in the project of the shell's folder, else of `cwd`.
+    let ask = |mode: &str, input: &Value, env: &[(&str, &str)]| {
+        lab.hook(&lab.base, &["hook-cursor", mode, "--global"], input, env)
+    };
+    let before = |cwd: &Path, directory: Option<&Path>, command: &str| {
+        rewritten(&ask(
+            "before-command",
+            &cursor_shell(cwd, directory, command),
+            &[],
+        ))
+    };
+    let wrapped = Some("justless run --hook -- cargo test".to_owned());
+    let src = plain.join("src");
+    let answer = ask(
+        "before-command",
+        &cursor_shell(&plain, Some(&src), "cargo test"),
+        &[],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"permission": "allow", "updated_input": {
+            "command": "justless run --hook -- cargo test", "working_directory": src}})
+    );
+    assert_eq!(before(&plain, None, "cargo test"), wrapped);
+    assert_eq!(before(&lab.home, Some(&src), "cargo test"), wrapped);
+    assert_eq!(before(&loose, Some(&plain), "cargo test"), wrapped);
+    assert_eq!(before(&plain, Some(&opted), "cargo test"), None);
+    // Cursor runs a rewrite without asking, so a list with a command the hook does
+    // not route stays as written, and a list of routed commands is wrapped.
+    assert_eq!(before(&plain, None, "cargo test && git push"), None);
+    assert_eq!(
+        before(&plain, None, "git status && git diff").as_deref(),
+        Some("justless run --hook -- git status && justless run --hook -- git diff")
+    );
+    // Every reason to leave the same call alone: opted out, unreadable settings,
+    // the project's own Cursor hooks, the home folder, no project, Cursor's folder.
+    for cwd in [&opted, &broken, &own, &lab.home, &loose, &inside] {
+        let input = cursor_shell(cwd, None, "cargo test");
+        let answer = ask("before-command", &input, &[]);
+        assert_eq!(answer.trim(), "{}", "{}", cwd.display());
+    }
+    let off = [("JUSTLESS_DISABLE", "1")];
+    let input = cursor_shell(&plain, None, "cargo test");
+    assert_eq!(ask("before-command", &input, &off).trim(), "{}");
+    assert_eq!(ask("unknown-mode", &input, &[]).trim(), "{}");
+
+    // `sessionStart` names only the workspace roots.
+    let start = |root: &Path| -> Value {
+        let input = json!({"hook_event_name": "sessionStart", "session_id": "s",
+            "workspace_roots": [root]});
+        serde_json::from_str(&ask("session-start", &input, &[])).unwrap()
+    };
+    assert_eq!(start(&opted), json!({}));
+    assert_eq!(start(&opted.join("gone")), json!({}));
+    assert!(!opted.join(".justless").exists());
+    assert_eq!(start(&own), json!({}));
+    assert_eq!(start(&plain), json!({}));
+    assert!(plain.join(".justless/index.json").is_file());
+    run_id(&lab, &plain, "true");
+    let context = start(&plain);
+    let text = context["additional_context"].as_str().unwrap_or_default();
+    assert!(
+        text.ends_with(" resume` lists earlier runs and reads."),
+        "{context}"
+    );
+    assert_eq!(context.as_object().unwrap().len(), 1, "{context}");
+
+    // A folder the agent removed is served from the nearest folder above it, but a
+    // command that would run in it stays as written.
+    let fresh = lab.project("fresh", "");
+    assert_eq!(start(&fresh.join("build/gone")), json!({}));
+    assert!(fresh.join(".justless/index.json").is_file());
+    assert_eq!(
+        before(&plain.join("gone"), Some(&src), "cargo test"),
+        wrapped
+    );
+    assert_eq!(before(&plain.join("gone"), None, "cargo test"), None);
+    assert_eq!(
+        before(&plain, Some(&plain.join("gone")), "cargo test"),
+        None
+    );
+
+    // Doctor reads the user file as setup does, and changes nothing.
+    let user = tree(&lab.home.join(".cursor"));
+    let doctor =
+        |cwd: &Path| String::from_utf8(lab.output(cwd, &["doctor"], None, &[]).stdout).unwrap();
+    let report = doctor(&plain);
+    has(&report, "Global hooks for Cursor: 2 handlers in ");
+    has(&report, "The global Cursor hooks serve this project");
+    has(&report, "✓ Hooks: the global Cursor hooks in ");
+    has(&doctor(&own), "own Cursor hooks take precedence");
+    has(&doctor(&opted), "sets global_hooks = false");
+    assert_eq!(tree(&lab.home.join(".cursor")), user);
+
+    // A file nobody edited since is restored byte for byte.
+    let dry = lab.run(&lab.base, &words("init --remove --global --dry-run"));
+    has(&dry, "hooks.json: remove 2 hooks");
+    assert_eq!(fs::read_to_string(&cursor).unwrap(), installed);
+    lab.run(&lab.base, &words("init --remove --global"));
+    assert_eq!(fs::read_to_string(&cursor).unwrap(), original);
+
+    // A file that lacks a hook this version writes is stale, one setup cannot read
+    // is broken, and a handler without --global runs in every project.
+    lab.run(&lab.base, &words("init --global --agent cursor"));
+    let mut edited: Value = serde_json::from_str(&fs::read_to_string(&cursor).unwrap()).unwrap();
+    edited["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sessionStart");
+    fs::write(&cursor, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    let report = doctor(&plain);
+    has(&report, "lacks global Cursor hooks this version adds");
+    has(&report, "justless init --global --agent cursor");
+    let valid = fs::read_to_string(&cursor).unwrap();
+    fs::write(&cursor, valid.replace("\"Shell\"", "\"Shell\",")).unwrap();
+    let report = doctor(&plain);
+    has(
+        &report,
+        "Global hooks for Cursor: setup cannot read or update ",
+    );
+    has(&report, "not valid JSON");
+    lacks(&report, "The global Cursor hooks serve this project");
+    fs::write(&cursor, &valid).unwrap();
+    lab.run(&lab.base, &words("init --global --agent cursor"));
+    lacks(&doctor(&plain), "lacks global Cursor hooks");
+
+    // In an edited file only the handlers with --global go.
+    let mut edited: Value = serde_json::from_str(&fs::read_to_string(&cursor).unwrap()).unwrap();
+    let hooks = edited["hooks"].as_object_mut().unwrap();
+    let mine = json!({"command": "justless hook-cursor before-command", "matcher": "Shell"});
+    hooks["preToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(mine.clone());
+    hooks.insert("stop".into(), json!([{"command": "notify"}]));
+    fs::write(&cursor, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    has(
+        &doctor(&plain),
+        "runs 1 Justless hook without --global as well as the global ones",
+    );
+    lab.run(&lab.base, &words("init --remove --global --agent cursor"));
+    let left: Value = serde_json::from_str(&fs::read_to_string(&cursor).unwrap()).unwrap();
+    assert_eq!(
+        left,
+        json!({"version": 1, "hooks": {
+            "afterFileEdit": [{"command": "fmt"}],
+            "preToolUse": [{"command": "audit", "matcher": "Read"}, mine],
+            "stop": [{"command": "notify"}],
+        }})
+    );
+
+    // A file setup created goes whole, with the folder it created for it.
+    fs::remove_dir_all(lab.home.join(".cursor")).unwrap();
+    lab.run(&lab.base, &words("init --global --agent cursor"));
+    let created: Value = serde_json::from_str(&fs::read_to_string(&cursor).unwrap()).unwrap();
+    assert_eq!(created["version"], 1);
+    let mut edited = created.clone();
+    edited["hooks"]["preToolUse"][0]["timeout"] = json!(9);
+    fs::write(&cursor, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    let removed = lab.run(&lab.base, &words("init --remove --global"));
+    has(&removed, "and deleted the file, which held nothing else");
+    assert!(!lab.home.join(".cursor").exists());
+}
+
+#[test]
+fn global_gemini_hooks_serve_each_project_once_and_remove_cleanly() {
+    let lab = Lab::new();
+    let gemini = lab.home.join(".gemini/settings.json");
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    let original = concat!(
+        "{\n  \"theme\": \"Dracula\",\n",
+        "  \"mcpServers\": {\"other\": {\"command\": \"other\"}},\n",
+        "  \"hooks\": {\n    \"BeforeTool\": [{\"matcher\": \"write_file\", ",
+        "\"hooks\": [{\"type\": \"command\", \"command\": \"audit\"}]}]\n  }\n}\n",
+    );
+    fs::write(&gemini, original).unwrap();
+    let plain = lab.project("plain", "");
+    let opted = lab.project("opted", "global_hooks = false\n");
+    let broken = lab.project("broken", "[[[broken\n");
+    let own = lab.project("own", "");
+    lab.run(&own, &words("init --hooks --agent gemini"));
+    let loose = lab.base.join("loose");
+    fs::create_dir_all(&loose).unwrap();
+    // Gemini CLI's per-project folders and Antigravity CLI's config live in ~/.gemini.
+    let chats = project_in(&lab.home.join(".gemini/tmp/p"));
+    let agy = project_in(&lab.home.join(".gemini/config/p"));
+
+    // Setup merges Gemini CLI's schema into the user's settings and keeps the rest.
+    let setup = lab.run(&lab.base, &words("init --global --agent gemini"));
+    has(&setup, &format!("Updated {}", gemini.display()));
+    let installed = fs::read_to_string(&gemini).unwrap();
+    let settings: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(settings["theme"], "Dracula");
+    assert_eq!(settings["mcpServers"]["other"]["command"], "other");
+    assert!(settings.get("version").is_none());
+    assert_eq!(
+        settings["hooks"]["BeforeTool"],
+        json!([
+            {"matcher": "write_file", "hooks": [{"type": "command", "command": "audit"}]},
+            {"matcher": "^run_shell_command$", "hooks": [{"type": "command",
+                "name": "justless-before-command",
+                "command": "justless hook-gemini before-command --global", "timeout": 5000}]},
+        ])
+    );
+    assert_eq!(
+        settings["hooks"]["SessionStart"],
+        json!([{"hooks": [{"type": "command", "name": "justless-session-start",
+            "command": "justless hook-gemini session-start --global", "timeout": 60000}]}])
+    );
+    let again = lab.run(&lab.base, &words("init --global --agent gemini"));
+    has(&again, "already has the global Gemini CLI hooks");
+    assert_eq!(fs::read_to_string(&gemini).unwrap(), installed);
+
+    // Each call is served in the project of `cwd` joined with the call's `dir_path`.
+    let ask = |mode: &str, input: &Value, env: &[(&str, &str)]| {
+        lab.hook(&lab.base, &["hook-gemini", mode, "--global"], input, env)
+    };
+    let before =
+        |cwd: &Path, args: Value| rewritten(&ask("before-command", &gemini_shell(cwd, args), &[]));
+    let command = |command: &str| json!({"command": command});
+    let wrapped = Some("justless run --hook -- cargo test".to_owned());
+    let src = plain.join("src");
+    let answer = ask(
+        "before-command",
+        &gemini_shell(
+            &plain,
+            json!({"command": "cargo test", "description": "test"}),
+        ),
+        &[],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"hookSpecificOutput": {"hookEventName": "BeforeTool", "tool_input": {
+            "command": "justless run --hook -- cargo test", "description": "test"}}})
+    );
+    assert_eq!(
+        before(&plain, json!({"command": "cargo test", "dir_path": "src"})),
+        wrapped
+    );
+    assert_eq!(
+        before(
+            &loose,
+            json!({"command": "cargo test", "dir_path": "../plain/src"})
+        ),
+        None
+    );
+    assert_eq!(
+        before(
+            &lab.base,
+            json!({"command": "cargo test", "dir_path": "plain/src"})
+        ),
+        wrapped
+    );
+    assert_eq!(
+        before(&opted, json!({"command": "cargo test", "dir_path": src})),
+        wrapped
+    );
+    assert_eq!(
+        before(&plain, json!({"command": "cargo test", "dir_path": opted})),
+        None
+    );
+    // Gemini CLI checks its policy against the rewrite, so a list is wrapped in place.
+    assert_eq!(
+        before(&plain, command("cargo test && git push")).as_deref(),
+        Some("justless run --hook -- cargo test && git push")
+    );
+    let background = json!({"command": "cargo test", "is_background": true});
+    assert_eq!(before(&plain, background), None);
+    // Every reason to leave the same call alone: opted out, unreadable settings,
+    // the project's own Gemini CLI hooks, the home folder, no project, and the
+    // folders of Gemini CLI and Antigravity CLI.
+    for cwd in [&opted, &broken, &own, &lab.home, &loose, &chats, &agy] {
+        let input = gemini_shell(cwd, command("cargo test"));
+        let answer = ask("before-command", &input, &[]);
+        assert_eq!(answer.trim(), "{}", "{}", cwd.display());
+    }
+    let off = [("JUSTLESS_DISABLE", "1")];
+    let input = gemini_shell(&plain, command("cargo test"));
+    assert_eq!(ask("before-command", &input, &off).trim(), "{}");
+
+    let start = |cwd: &Path| -> Value {
+        let input = json!({"hook_event_name": "SessionStart", "source": "startup", "cwd": cwd});
+        serde_json::from_str(&ask("session-start", &input, &[])).unwrap()
+    };
+    assert_eq!(start(&opted), json!({}));
+    assert_eq!(start(&opted.join("gone")), json!({}));
+    assert!(!opted.join(".justless").exists());
+    assert_eq!(start(&own), json!({}));
+    assert_eq!(start(&plain), json!({}));
+    assert!(plain.join(".justless/index.json").is_file());
+    run_id(&lab, &plain, "true");
+    let context = start(&plain);
+    assert_eq!(
+        context["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let text = context["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.ends_with(" resume` lists earlier runs and reads."),
+        "{context}"
+    );
+    let other = json!({"hook_event_name": "BeforeTool", "cwd": plain});
+    let answer = ask("session-start", &other, &[]);
+    assert_eq!(answer.trim(), "{}");
+
+    // A folder the agent removed is served from the nearest folder above it, but a
+    // command that would run in it stays as written.
+    let fresh = lab.project("fresh", "");
+    assert_eq!(start(&fresh.join("build/gone")), json!({}));
+    assert!(fresh.join(".justless/index.json").is_file());
+    let gone = plain.join("gone");
+    assert_eq!(
+        before(&gone, json!({"command": "cargo test", "dir_path": src})),
+        wrapped
+    );
+    assert_eq!(before(&gone, command("cargo test")), None);
+
+    // Doctor reads the user file as setup does, and changes nothing.
+    let user = tree(&lab.home.join(".gemini"));
+    let doctor =
+        |cwd: &Path| String::from_utf8(lab.output(cwd, &["doctor"], None, &[]).stdout).unwrap();
+    let report = doctor(&plain);
+    has(&report, "Global hooks for Gemini CLI: 2 handlers in ");
+    has(&report, "The global Gemini CLI hooks serve this project");
+    has(&report, "✓ Hooks: the global Gemini CLI hooks in ");
+    has(&doctor(&own), "own Gemini CLI hooks take precedence");
+    has(&doctor(&opted), "sets global_hooks = false");
+    assert_eq!(tree(&lab.home.join(".gemini")), user);
+
+    // A file nobody edited since is restored byte for byte.
+    let dry = lab.run(&lab.base, &words("init --remove --global --dry-run"));
+    has(&dry, "settings.json: remove 2 hooks");
+    assert_eq!(fs::read_to_string(&gemini).unwrap(), installed);
+    lab.run(&lab.base, &words("init --remove --global"));
+    assert_eq!(fs::read_to_string(&gemini).unwrap(), original);
+
+    // A file that lacks a hook this version writes is stale, and one setup cannot
+    // read is broken.
+    lab.run(&lab.base, &words("init --global --agent gemini"));
+    let valid = fs::read_to_string(&gemini).unwrap();
+    let mut stale: Value = serde_json::from_str(&valid).unwrap();
+    stale["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("SessionStart");
+    fs::write(&gemini, serde_json::to_string_pretty(&stale).unwrap()).unwrap();
+    let report = doctor(&plain);
+    has(&report, "lacks global Gemini CLI hooks this version adds");
+    has(&report, "justless init --global --agent gemini");
+    fs::write(&gemini, valid.replace("\"Dracula\"", "\"Dracula\",,")).unwrap();
+    let report = doctor(&plain);
+    has(
+        &report,
+        "Global hooks for Gemini CLI: setup cannot read or update ",
+    );
+    has(&report, "not valid JSON");
+    lacks(&report, "The global Gemini CLI hooks serve this project");
+    fs::write(&gemini, &valid).unwrap();
+    lacks(&doctor(&plain), "lacks global Gemini CLI hooks");
+
+    // Gemini CLI rewrites its settings, so in an edited file only the handlers with
+    // --global go, and another Justless handler there is reported.
+    lab.run(&lab.base, &words("init --global --agent gemini"));
+    let mut edited: Value = serde_json::from_str(&fs::read_to_string(&gemini).unwrap()).unwrap();
+    edited["theme"] = json!("Light");
+    let mine = json!({"matcher": "^run_shell_command$", "hooks": [
+        {"type": "command", "command": "justless hook-gemini before-command"},
+        {"type": "command", "command": "my-guard"},
+    ]});
+    edited["hooks"]["BeforeTool"]
+        .as_array_mut()
+        .unwrap()
+        .push(mine.clone());
+    fs::write(&gemini, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    has(
+        &doctor(&plain),
+        "runs 1 Justless hook without --global as well as the global ones",
+    );
+    lab.run(&lab.base, &words("init --remove --global --agent gemini"));
+    let left: Value = serde_json::from_str(&fs::read_to_string(&gemini).unwrap()).unwrap();
+    assert_eq!(
+        left,
+        json!({"theme": "Light", "mcpServers": {"other": {"command": "other"}}, "hooks": {
+            "BeforeTool": [
+                {"matcher": "write_file", "hooks": [{"type": "command", "command": "audit"}]},
+                mine,
+            ],
+        }})
+    );
+}
+
+#[test]
+fn global_setup_finds_gemini_cli_apart_from_antigravity_cli_in_the_gemini_folder() {
+    let lab = Lab::new();
+    // Antigravity CLI keeps its hooks in ~/.gemini/config, inside Gemini CLI's folder.
+    let agy = lab.home.join(".gemini/config/hooks.json");
+    let gemini = lab.home.join(".gemini/settings.json");
+    fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    fs::create_dir_all(lab.home.join(".gemini/antigravity-cli")).unwrap();
+    let dry = lab.run(&lab.base, &words("init --global --dry-run"));
+    has(&dry, &format!("[create] {}\n", agy.display()));
+    lacks(&dry, "settings.json");
+    let setup = lab.run(&lab.base, &["init", "--global"]);
+    has(&setup, &format!("Updated {}", agy.display()));
+    lacks(&setup, "settings.json");
+    assert!(agy.is_file() && !gemini.exists());
+    // Named, Gemini CLI is always set up, and its file created.
+    let setup = lab.run(&lab.base, &words("init --global --agent gemini"));
+    has(&setup, &format!("Updated {}", gemini.display()));
+    let created: Value = serde_json::from_str(&fs::read_to_string(&gemini).unwrap()).unwrap();
+    assert_eq!(
+        created["hooks"]["BeforeTool"][0]["hooks"][0]["command"],
+        "justless hook-gemini before-command --global"
+    );
+    // Removal deletes both files setup created and keeps the folders it found.
+    let dry = lab.run(&lab.base, &words("init --remove --global --dry-run"));
+    has(
+        &dry,
+        "settings.json: remove 2 hooks and delete the file, which held nothing else",
+    );
+    has(&dry, "hooks.json: remove 7 hooks and delete the file");
+    lab.run(&lab.base, &words("init --remove --global"));
+    assert!(!agy.exists() && !gemini.exists());
+    assert!(agy.parent().unwrap().is_dir());
+
+    // Gemini CLI's settings file shows Gemini CLI is there too.
+    fs::write(&gemini, "{\"theme\": \"Dracula\"}\n").unwrap();
+    let dry = lab.run(&lab.base, &words("init --global --dry-run"));
+    has(&dry, &format!("[create] {}\n", agy.display()));
+    has(&dry, &format!("[update] {}\n", gemini.display()));
+    lab.run(&lab.base, &["init", "--global"]);
+    let settings: Value = serde_json::from_str(&fs::read_to_string(&gemini).unwrap()).unwrap();
+    assert_eq!(settings["theme"], "Dracula");
+    has(
+        &settings.to_string(),
+        "justless hook-gemini session-start --global",
+    );
+
+    // So does its folder of per-project chats, and a Cursor folder shows Cursor.
+    let other = Lab::new();
+    fs::create_dir_all(other.home.join(".gemini/tmp/project")).unwrap();
+    fs::create_dir_all(other.home.join(".cursor")).unwrap();
+    let dry = other.run(&other.base, &words("init --global --dry-run"));
+    let gemini = other.home.join(".gemini/settings.json");
+    has(&dry, &format!("[create] {}\n", gemini.display()));
+    let cursor = other.home.join(".cursor/hooks.json");
+    has(&dry, &format!("[create] {}\n", cursor.display()));
+    lacks(&dry, "config/hooks.json");
+    // Without any client folder, setup names the clients it can set up.
+    let empty = Lab::new();
+    let output = empty.output(&empty.base, &["init", "--global"], None, &[]);
+    assert!(!output.status.success());
+    has(&text(&output.stderr), "--agent cursor or --agent gemini");
+    // Named there, both clients get ~/.gemini from setup, and removal takes the
+    // files and the folders it created back.
+    let both = words("init --global --agent agy --agent gemini");
+    empty.run(&empty.base, &both);
+    assert!(empty.home.join(".gemini/config/hooks.json").is_file());
+    assert!(empty.home.join(".gemini/settings.json").is_file());
+    let removed = empty.run(&empty.base, &words("init --remove --global"));
+    has(&removed, ".gemini/config/: removed the empty directory");
+    has(&removed, ".gemini/: removed the empty directory");
+    assert!(!empty.home.join(".gemini").exists());
+}
+
+#[test]
+fn cursor_and_gemini_hooks_started_in_a_removed_folder_still_answer() {
+    let lab = Lab::new();
+    let plain = lab.project("plain", "");
+    let opted = lab.project("opted", "global_hooks = false\n");
+    let local = lab.project("local", "");
+    lab.run(&local, &words("init --hooks --agent cursor --agent gemini"));
+    lab.run(
+        &lab.base,
+        &words("init --global --agent cursor --agent gemini"),
+    );
+    let wrapped = Some("justless run --hook -- cargo test".to_owned());
+    // Each hook starts in a folder that is removed before it runs, as when an
+    // agent deletes the folder its shell is in.
+    let ask = |removed: &Path, args: &[&str], input: &Value| {
+        let hook = lab.output_in_removed(removed, args, Some(input));
+        assert!(hook.status.success(), "{args:?}: {}", text(&hook.stderr));
+        text(&hook.stdout)
+    };
+    let removed = plain.join("build/tmp");
+    let src = plain.join("src");
+    let shell = |cwd: &Path, directory: Option<&Path>| {
+        [
+            ("hook-cursor", cursor_shell(cwd, directory, "cargo test")),
+            ("hook-gemini", {
+                let mut args = json!({"command": "cargo test"});
+                if let Some(directory) = directory {
+                    args["dir_path"] = json!(directory);
+                }
+                gemini_shell(cwd, args)
+            }),
+        ]
+    };
+
+    // The global hooks find the project from the call's folder.
+    for (client, input) in shell(&plain, Some(&src)) {
+        let answer = ask(&removed, &[client, "before-command", "--global"], &input);
+        assert_eq!(rewritten(&answer), wrapped, "{client}: {answer}");
+    }
+    for (client, input) in shell(&opted, None).into_iter().chain(shell(&removed, None)) {
+        let answer = ask(&removed, &[client, "before-command", "--global"], &input);
+        assert_eq!(answer.trim(), "{}", "{client}: {input}");
+    }
+    let fresh = lab.project("fresh", "");
+    let start = json!({"hook_event_name": "sessionStart", "workspace_roots": [fresh]});
+    let answer = ask(
+        &removed,
+        &["hook-cursor", "session-start", "--global"],
+        &start,
+    );
+    assert_eq!(answer.trim(), "{}");
+    assert!(fresh.join(".justless/index.json").is_file());
+    let other = lab.project("other", "");
+    let start = json!({"hook_event_name": "SessionStart", "source": "startup", "cwd": other});
+    let answer = ask(
+        &removed,
+        &["hook-gemini", "session-start", "--global"],
+        &start,
+    );
+    assert_eq!(answer.trim(), "{}");
+    assert!(other.join(".justless/index.json").is_file());
+
+    // A project hook started there finds the project from the call's folder too,
+    // and leaves a command that would run in the removed folder as written.
+    let removed = local.join("build/tmp");
+    for (client, input) in shell(&local, Some(&local.join("src"))) {
+        let answer = ask(&removed, &[client, "before-command"], &input);
+        assert_eq!(rewritten(&answer), wrapped, "{client}: {answer}");
+    }
+    for (client, input) in shell(&removed, None) {
+        let answer = ask(&removed, &[client, "before-command"], &input);
+        assert_eq!(answer.trim(), "{}", "{client}: {input}");
+    }
 }

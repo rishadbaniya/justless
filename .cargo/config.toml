@@ -6,3 +6,5 @@ CLAUDE_CONFIG_DIR = { value = "target/test-home/claude", relative = true, force 
 CODEX_HOME = { value = "target/test-home/codex", relative = true, force = true }
 JUSTLESS_TEST_AGY_CONFIG_DIR = { value = "target/test-home/agy", relative = true, force = true }
 JUSTLESS_TEST_AGY_HOME = { value = "target/test-home/agy-cli", relative = true, force = true }
+JUSTLESS_TEST_CURSOR_CONFIG_DIR = { value = "target/test-home/cursor", relative = true, force = true }
+JUSTLESS_TEST_GEMINI_CONFIG_DIR = { value = "target/test-home/gemini", relative = true, force = true }

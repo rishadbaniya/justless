@@ -442,7 +442,7 @@ fn cli() -> Command<'static> {
                     Arg::new("global")
                         .long("global")
                         .conflicts_with_all(&["hooks", "mcp", "statusline", "purge"])
-                        .help("Install user-level Claude Code, Codex and Antigravity CLI hooks that work in every project; with --remove, remove them"),
+                        .help("Install user-level Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI hooks that work in every project; with --remove, remove them"),
                 ),
         )
         .subcommand(exec::command())
@@ -536,8 +536,17 @@ fn cli() -> Command<'static> {
                 .arg(Arg::new("mode").required(true).possible_values(modes))
         }))
         // No value list here: an unknown mode must still reach the no-op handler.
+        // Copilot has no user-level hook file for `init --global` to write.
         .subcommands(["hook-cursor", "hook-gemini", "hook-copilot"].map(|name| {
-            Command::new(name).hide(true).arg(Arg::new("mode"))
+            let command = Command::new(name).hide(true).arg(Arg::new("mode"));
+            if name == "hook-copilot" {
+                return command;
+            }
+            command.arg(
+                Arg::new("global")
+                    .long("global")
+                    .help("Installed by init --global: find the project from the input's folder"),
+            )
         }))
 }
 
@@ -629,7 +638,10 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         return Ok(0);
     }
     // A user-level hook finds its project from the input, not from where it runs.
-    if let Some((name @ ("hook-claude" | "hook-codex" | "hook-agy"), sub)) = matches.subcommand()
+    if let Some((
+        name @ ("hook-claude" | "hook-codex" | "hook-agy" | "hook-cursor" | "hook-gemini"),
+        sub,
+    )) = matches.subcommand()
         && sub.is_present("global")
     {
         global::run_hook(
@@ -665,7 +677,8 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         // a hook that finds no project, as from a removed folder whose input names
         // no folder that still exists, answers with the no-op. An explicit root that
         // does not exist still fails.
-        let workspace = match Workspace::for_hook(root, agents::hook_cwd(agent, mode, &input)) {
+        let cwd = agents::hook_cwd(agent, mode, &input);
+        let workspace = match Workspace::for_hook(root, cwd.as_deref()) {
             Ok(workspace) => workspace,
             Err(_) if root.is_none() => {
                 if let Some(answer) = rewrite::noop(agent, mode) {
@@ -1227,32 +1240,8 @@ fn init_dry_run(workspace: &Workspace, sub: &ArgMatches) -> Result<()> {
 
 fn init_global_dry_run(sub: &ArgMatches) -> Result<()> {
     use anyhow::Context;
-    let chosen = if sub.occurrences_of("agent") > 0 {
-        let mut selected = Vec::new();
-        for value in sub.values_of("agent").into_iter().flatten() {
-            let agent = agents::Agent::parse(value)?;
-            ensure!(
-                global::CLIENTS.contains(&agent),
-                "--global sets up Claude Code, Codex and Antigravity CLI only, not {value}"
-            );
-            if !selected.contains(&agent) {
-                selected.push(agent);
-            }
-        }
-        selected
-    } else {
-        let found: Vec<agents::Agent> = global::CLIENTS
-            .into_iter()
-            .filter(|&agent| global::config_dir(agent).is_some_and(|dir| dir.is_dir()))
-            .collect();
-        ensure!(
-            !found.is_empty(),
-            "found no Claude Code, Codex or Antigravity CLI config directory; name the client with --agent claude, --agent codex or --agent agy"
-        );
-        found
-    };
     let mut entries = std::collections::BTreeMap::new();
-    for agent in chosen {
+    for agent in global::chosen(sub, true)? {
         let path =
             global::hook_file(agent).context("no home directory to find the user settings in")?;
         let action = match agents::merge_hooks(&path, agent, " --global")? {

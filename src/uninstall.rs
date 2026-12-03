@@ -1250,6 +1250,9 @@ pub(crate) fn strip_global(
     let rules = JsonRules {
         hooks: agent != Agent::Agy,
         group: agent == Agent::Agy,
+        // Setup creates `~/.cursor/hooks.json` with `"version": 1`. A file that was
+        // there before setup, as its record holds it, is never deleted for that.
+        versioned: agent == Agent::Cursor && before.is_none(),
         global: true,
         ..JsonRules::default()
     };

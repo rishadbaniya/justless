@@ -1,14 +1,17 @@
-//! `justless init --global`: opt-in user-level hooks for Claude Code, Codex and Antigravity CLI.
+//! `justless init --global`: opt-in user-level hooks for Claude Code, Codex,
+//! Antigravity CLI, Cursor and Gemini CLI.
 //!
 //! Setup merges the same hooks `init --hooks` writes into the user's own hook file,
 //! `settings.json` in `CLAUDE_CONFIG_DIR` or `~/.claude`, `hooks.json` in
-//! `CODEX_HOME` or `~/.codex`, and `hooks.json` in `~/.gemini/config`, with every
+//! `CODEX_HOME` or `~/.codex`, `hooks.json` in `~/.gemini/config`, `hooks.json` in
+//! `~/.cursor`, and `settings.json` in `GEMINI_CONFIG_DIR` or `~/.gemini`, with every
 //! other key kept. Each handler runs `justless hook-CLIENT MODE --global`, which
-//! finds the project per call from the hook input's `cwd` and answers with the
-//! client's no-op when there is none to serve: outside a marked project, in the
-//! home directory, in a project whose `.justless.toml` sets `global_hooks = false`
-//! or fails to load, and in a project whose own settings already run Justless's
-//! hook for that event, which takes precedence so no command is handled twice.
+//! finds the project per call from the folder the hook input names (see
+//! `agents::hook_cwd`) and answers with the client's no-op when there is none to
+//! serve: outside a marked project, in the home directory or a client's config
+//! directory, in a project whose `.justless.toml` sets `global_hooks = false` or
+//! fails to load, and in a project whose own settings already run Justless's hook
+//! for that event, which takes precedence so no command is handled twice.
 //!
 //! Setup records each file it writes, with its digest and the file as it was, in
 //! the private `global-setup.json` beside the project registry. `init --remove
@@ -30,7 +33,13 @@ use crate::agents::{self, Agent};
 use crate::workspace::{Workspace, private_dir, write_json, write_text};
 
 /// The clients with user-level hooks.
-pub const CLIENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Agy];
+pub const CLIENTS: [Agent; 5] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Agy,
+    Agent::Cursor,
+    Agent::Gemini,
+];
 /// What each global handler passes after its mode.
 const SUFFIX: &str = " --global";
 const RECORD: &str = "global-setup.json";
@@ -45,10 +54,13 @@ fn home() -> Option<PathBuf> {
     variable(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
-fn name(agent: Agent) -> &'static str {
+/// The `--agent` name of a client with user-level hooks.
+pub(crate) fn name(agent: Agent) -> &'static str {
     match agent {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
+        Agent::Cursor => "cursor",
+        Agent::Gemini => "gemini",
         _ => "agy",
     }
 }
@@ -57,27 +69,38 @@ fn label(agent: Agent) -> &'static str {
     match agent {
         Agent::Claude => "Claude Code",
         Agent::Codex => "Codex",
+        Agent::Cursor => "Cursor",
+        Agent::Gemini => "Gemini CLI",
         _ => "Antigravity CLI",
     }
 }
 
 /// A client's user-level config directory: `CLAUDE_CONFIG_DIR` or `~/.claude`,
-/// `CODEX_HOME` or `~/.codex`, and `~/.gemini/config` for Antigravity CLI
-/// (overridden in tests by `JUSTLESS_TEST_AGY_CONFIG_DIR`).
+/// `CODEX_HOME` or `~/.codex`, `~/.gemini/config` for Antigravity CLI, `~/.cursor`
+/// for Cursor, and `GEMINI_CONFIG_DIR` or `~/.gemini` for Gemini CLI. Tests
+/// override the last three with `JUSTLESS_TEST_AGY_CONFIG_DIR`,
+/// `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
 pub fn config_dir(agent: Agent) -> Option<PathBuf> {
-    let (key, folder) = match agent {
-        Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-        Agent::Codex => ("CODEX_HOME", ".codex"),
-        Agent::Agy => ("JUSTLESS_TEST_AGY_CONFIG_DIR", ".gemini/config"),
+    let (keys, folder): (&[&str], &str) = match agent {
+        Agent::Claude => (&["CLAUDE_CONFIG_DIR"], ".claude"),
+        Agent::Codex => (&["CODEX_HOME"], ".codex"),
+        Agent::Agy => (&["JUSTLESS_TEST_AGY_CONFIG_DIR"], ".gemini/config"),
+        Agent::Cursor => (&["JUSTLESS_TEST_CURSOR_CONFIG_DIR"], ".cursor"),
+        Agent::Gemini => (
+            &["JUSTLESS_TEST_GEMINI_CONFIG_DIR", "GEMINI_CONFIG_DIR"],
+            ".gemini",
+        ),
         _ => return None,
     };
-    variable(key).or_else(|| home().map(|home| home.join(folder)))
+    keys.iter()
+        .find_map(|key| variable(key))
+        .or_else(|| home().map(|home| home.join(folder)))
 }
 
 /// The user-level file `init --global` writes for a client.
 pub fn hook_file(agent: Agent) -> Option<PathBuf> {
     let file = match agent {
-        Agent::Claude => "settings.json",
+        Agent::Claude | Agent::Gemini => "settings.json",
         _ => "hooks.json",
     };
     config_dir(agent).map(|directory| directory.join(file))
@@ -169,15 +192,15 @@ fn remember(agent: Agent, path: &Path, contents: &str) {
 }
 
 /// The clients `--agent` names, which must have user-level hooks. Without it,
-/// setup takes those whose config directory exists and removal takes all of them.
-fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
+/// setup takes those [`detected`] here and removal takes all of them.
+pub(crate) fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
     if matches.occurrences_of("agent") > 0 {
         let mut agents = Vec::new();
         for value in matches.values_of("agent").into_iter().flatten() {
             let agent = Agent::parse(value)?;
             ensure!(
                 CLIENTS.contains(&agent),
-                "--global sets up Claude Code, Codex and Antigravity CLI only, not {value}"
+                "--global sets up Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI only, not {value}"
             );
             if !agents.contains(&agent) {
                 agents.push(agent);
@@ -190,13 +213,27 @@ fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
     }
     let found: Vec<Agent> = CLIENTS
         .into_iter()
-        .filter(|&agent| config_dir(agent).is_some_and(|directory| directory.is_dir()))
+        .filter(|&agent| detected(agent))
         .collect();
     ensure!(
         !found.is_empty(),
-        "found no Claude Code, Codex or Antigravity CLI config directory; name the client with --agent claude, --agent codex or --agent agy"
+        "found no Claude Code, Codex, Antigravity CLI, Cursor or Gemini CLI config directory; name the client with --agent claude, --agent codex, --agent agy, --agent cursor or --agent gemini"
     );
     Ok(found)
+}
+
+/// Whether setup without `--agent` takes `agent`: its config directory exists.
+/// Antigravity CLI keeps its own files in `~/.gemini` too, `config/` and
+/// `antigravity-cli/`, so that folder alone does not show Gemini CLI: it counts
+/// only when the folder also holds Gemini CLI's `settings.json`, or its `tmp/`
+/// folder of per-project chats and logs, the one `discover` reads.
+fn detected(agent: Agent) -> bool {
+    let Some(directory) = config_dir(agent).filter(|directory| directory.is_dir()) else {
+        return false;
+    };
+    agent != Agent::Gemini
+        || directory.join("settings.json").is_file()
+        || directory.join("tmp").is_dir()
 }
 
 /// `justless init --global`.
@@ -379,7 +416,7 @@ fn project(agent: Agent, mode: &str, input: &Value) -> Option<Workspace> {
         return None;
     }
     // A `cwd` the agent removed is served from the nearest directory above it.
-    let cwd = crate::workspace::existing_dir(cwd)?;
+    let cwd = crate::workspace::existing_dir(&cwd)?;
     let root = crate::workspace::marked_root(&cwd)?;
     let workspace = Workspace::for_hook(Some(root), None).ok()?;
     skip(agent, Some(mode), &cwd, &workspace)
@@ -500,9 +537,9 @@ pub(crate) fn read_regular_file(path: &Path) -> std::io::Result<String> {
 
 /// Whether a project's own settings run Justless's hook for `agent`, for `mode`
 /// or any mode: Claude Code's project settings in `$CLAUDE_PROJECT_DIR`, where it
-/// loads them, or else in `cwd` and its parents up to `root`, and the Codex and
-/// Antigravity CLI hook files in `cwd` and its parents up to `root`. The
-/// user-level file never counts.
+/// loads them, or else in `cwd` and its parents up to `root`, and the Codex,
+/// Antigravity CLI, Cursor and Gemini CLI hook files in `cwd` and its parents up
+/// to `root`. The user-level file never counts.
 pub fn project_hooks(agent: Agent, mode: Option<&str>, cwd: &Path, root: &Path) -> bool {
     let mut directories: Vec<PathBuf> = cwd
         .ancestors()
@@ -524,6 +561,8 @@ fn hooks_in(agent: Agent, mode: Option<&str>, directories: &[PathBuf]) -> bool {
     let files: &[&str] = match agent {
         Agent::Claude => &[".claude/settings.json", ".claude/settings.local.json"],
         Agent::Codex => &[".codex/hooks.json"],
+        Agent::Cursor => &[".cursor/hooks.json"],
+        Agent::Gemini => &[".gemini/settings.json"],
         _ => &[
             ".agents/hooks.json",
             ".agent/hooks.json",
@@ -615,36 +654,49 @@ pub struct Installed {
     pub plain: usize,
     /// Setup would add hooks this version writes.
     pub incomplete: bool,
+    /// Why setup cannot read or update the file, such as JSON that does not
+    /// parse in a file that names this client's Justless hook.
+    pub broken: Option<String>,
 }
 
-/// Each client whose user-level file has Justless hooks. Reads only.
+/// Each client whose user-level file has Justless hooks, or names one in a file
+/// setup cannot read. Reads only.
 pub fn installed() -> Vec<Installed> {
     let mut found = Vec::new();
     for agent in CLIENTS {
         let Some(file) = hook_file(agent) else {
             continue;
         };
-        let Some(config) = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        else {
+        let Ok(text) = fs::read_to_string(&file) else {
             continue;
+        };
+        let entry = |global, plain, incomplete, broken| Installed {
+            agent,
+            label: label(agent),
+            file: file.clone(),
+            global,
+            plain,
+            incomplete,
+            broken,
+        };
+        let config = match serde_json::from_str::<Value>(&text) {
+            Ok(config) => config,
+            Err(error) if text.contains(&format!("justless hook-{}", name(agent))) => {
+                let broken = format!("not valid JSON ({error})");
+                found.push(entry(0, 0, false, Some(broken)));
+                continue;
+            }
+            Err(_) => continue,
         };
         let global = handlers(&config, agent, None, true);
         let plain = handlers(&config, agent, None, false);
         if global + plain == 0 {
             continue;
         }
-        let incomplete = global > 0
-            && agents::merge_hooks(&file, agent, SUFFIX).is_ok_and(|merged| merged.is_some());
-        found.push(Installed {
-            agent,
-            label: label(agent),
-            file,
-            global,
-            plain,
-            incomplete,
-        });
+        let merged = agents::merge_hooks(&file, agent, SUFFIX);
+        let incomplete = global > 0 && merged.as_ref().is_ok_and(Option::is_some);
+        let broken = merged.err().map(|error| format!("{error:#}"));
+        found.push(entry(global, plain, incomplete, broken));
     }
     found
 }
