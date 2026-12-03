@@ -15,7 +15,7 @@ justless_reports.workspace = true
 justless_shell.workspace = true
 justless_source.workspace = true
 justless_state.workspace = true
-justless_syntax = { workspace = true, default-features = false }
+justless_syntax.workspace = true
 justless_views.workspace = true
 regex.workspace = true
 serde.workspace = true

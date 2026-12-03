@@ -68,7 +68,7 @@ tree-sitter-zig = "1.1"
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
 
 justless_affected = { path = "crates/justless_affected" }
-justless_analytics = { path = "crates/justless_analytics" }
+justless_analytics = { path = "crates/justless_analytics", default-features = false }
 justless_core = { path = "crates/justless_core" }
 justless_graph = { path = "crates/justless_graph" }
 justless_hooks = { path = "crates/justless_hooks" }
@@ -77,7 +77,7 @@ justless_reports = { path = "crates/justless_reports" }
 justless_shell = { path = "crates/justless_shell" }
 justless_source = { path = "crates/justless_source" }
 justless_state = { path = "crates/justless_state" }
-justless_syntax = { path = "crates/justless_syntax" }
+justless_syntax = { path = "crates/justless_syntax", default-features = false }
 justless_views = { path = "crates/justless_views" }
 
 [package]
@@ -107,7 +107,7 @@ lang-infra = ["justless_syntax/lang-infra"]
 anyhow.workspace = true
 clap.workspace = true
 justless_affected.workspace = true
-justless_analytics = { workspace = true, default-features = false }
+justless_analytics.workspace = true
 justless_core.workspace = true
 justless_graph.workspace = true
 justless_hooks.workspace = true
@@ -116,7 +116,7 @@ justless_reports.workspace = true
 justless_shell.workspace = true
 justless_source.workspace = true
 justless_state.workspace = true
-justless_syntax = { workspace = true, default-features = false }
+justless_syntax.workspace = true
 justless_views.workspace = true
 regex.workspace = true
 serde.workspace = true
