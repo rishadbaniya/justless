@@ -52,10 +52,10 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
         || lower_name.starts_with("makefile.")
         || ext.as_deref() == Some("mk")
     {
-        return makefile_sections(text, line_starts);
+        return hide_sensitive_signatures(text, makefile_sections(text, line_starts));
     }
     if matches!(lower_name.as_str(), "justfile" | ".justfile") || ext.as_deref() == Some("just") {
-        return justfile_sections(text, line_starts);
+        return hide_sensitive_signatures(text, justfile_sections(text, line_starts));
     }
     if matches!(lower_name.as_str(), "dockerfile" | "containerfile")
         || lower_name.starts_with("dockerfile.")
@@ -117,9 +117,11 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
         Some("graphql" | "gql") => idl_sections(text, line_starts, IdlKind::GraphQl),
         Some("prisma") => idl_sections(text, line_starts, IdlKind::Prisma),
         Some("xml" | "csproj" | "fsproj" | "props" | "targets") => {
-            xml_sections(text, line_starts, false)
+            hide_sensitive_signatures(text, xml_sections(text, line_starts, false))
         }
-        Some("html" | "htm") => xml_sections(text, line_starts, true),
+        Some("html" | "htm") => {
+            hide_sensitive_signatures(text, xml_sections(text, line_starts, true))
+        }
         _ => Vec::new(),
     }
 }
@@ -886,6 +888,26 @@ fn yaml_value_is_sensitive(value: &str) -> bool {
     }
     let lower = value.to_ascii_lowercase();
     yaml_text_names_credential(&lower) || yaml_env_assignment_is_sensitive(value)
+}
+
+/// Whether the signature `sig` of an assignment to `key` in JSON, HCL or Nix could
+/// show a credential, by the rules that hide YAML mapping values.
+fn assignment_is_sensitive(key: &str, sig: &str) -> bool {
+    yaml_key_names_credential(key) || yaml_value_is_sensitive(sig)
+}
+
+/// Drop the signatures, such as a Makefile variable line or an XML start tag with
+/// its attributes, that could show a credential. Names and byte ranges stay.
+fn hide_sensitive_signatures(text: &str, mut sections: Vec<Section>) -> Vec<Section> {
+    for section in &mut sections {
+        let sig = text
+            .get(section.signature_start..section.header_end)
+            .unwrap_or_default();
+        if yaml_value_is_sensitive(sig) {
+            section.header_end = section.signature_start;
+        }
+    }
+    sections
 }
 
 /// Extract a single-line non-flow, non-block, non-sensitive YAML scalar value safe to
@@ -3377,10 +3399,19 @@ fn json_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
     let Some(root) = parser.parse_root() else {
         return Vec::new();
     };
-    match root {
+    let mut sections = match root {
         JsonRoot::Object(members) => json_object_sections(text, line_starts, &members),
         JsonRoot::Array(elements) => json_array_sections(text, line_starts, &elements),
+    };
+    for section in &mut sections {
+        let sig = text
+            .get(section.signature_start..section.header_end)
+            .unwrap_or_default();
+        if assignment_is_sensitive(&section.name, sig) {
+            section.header_end = section.signature_start;
+        }
     }
+    sections
 }
 
 fn json_object_sections(text: &str, line_starts: &[usize], members: &[JsonMember]) -> Vec<Section> {
@@ -6364,7 +6395,12 @@ fn emit_nix_binding(
     let redundant_open = first_text == format!("{} = {{", b.name)
         || first_text == format!("{} = rec {{", b.name)
         || first_text == format!("{} =", b.name);
-    let header_end = if redundant_open { b.start } else { line_end };
+    let header_end = if redundant_open || assignment_is_sensitive(&b.name, &text[b.start..line_end])
+    {
+        b.start
+    } else {
+        line_end
+    };
     out.push(Section {
         name: clip_label(&name, 96),
         kind,
@@ -7597,6 +7633,11 @@ fn emit_hcl_attr(
         (attr.val_start, attr.val_end)
     } else {
         (attr.start, attr.start)
+    };
+    let header_end = if assignment_is_sensitive(attr.name, &text[sig_start..header_end]) {
+        sig_start
+    } else {
+        header_end
     };
     out.push(Section {
         name: clip_label(&name, 96),
@@ -10203,6 +10244,54 @@ mod tests {
         let mut snap = crate::source::Snapshot::from_text(file, text.to_owned());
         snap.index(file).unwrap();
         snap.page("", None, 400, 1 << 20).unwrap().display()
+    }
+
+    #[test]
+    fn assignment_outlines_hide_credential_values_like_yaml() {
+        let pass = concat!("Zq9xK2", "mW7pL4");
+        let token = concat!("gh", "p_", "mYbMOCjhPQfIpGuLh", "bJrKCdAVItnFFNRPFVw");
+        let tfvars =
+            format!("db_password = \"{pass}\"\nrelease = \"{token}\"\nregion = \"us-east-1\"\n");
+        let tf = format!(
+            "locals {{\n  db_password = \"{pass}\"\n  bucket = \"logs\"\n}}\n\nresource \"a\" \"b\" {{}}\n"
+        );
+        let json = format!(
+            "{{\n  \"password\": \"{pass}\",\n  \"release\": \"{token}\",\n  \"region\": \"us-east-1\"\n}}\n"
+        );
+        let nix = format!(
+            "{{\n  password = \"{pass}\";\n  release = \"{token}\";\n  region = \"us-east-1\";\n}}\n"
+        );
+        for (file, text, kept) in [
+            ("prod.tfvars", &tfvars, "us-east-1"),
+            ("terragrunt.hcl", &tf, "\"logs\""),
+            ("settings.json", &json, "us-east-1"),
+            ("default.nix", &nix, "us-east-1"),
+        ] {
+            let page = outline_page(file, text);
+            assert!(!page.contains(pass), "{file} shows a password:\n{page}");
+            assert!(!page.contains(token), "{file} shows a token:\n{page}");
+            assert!(page.contains(kept), "{file} hides a plain value:\n{page}");
+        }
+    }
+
+    #[test]
+    fn make_just_and_xml_outlines_hide_credential_values() {
+        let pass = concat!("Zq9xK2", "mW7pL4");
+        let make = format!("DB_PASSWORD := {pass}\n\nbuild:\n\techo hi\n\ntest:\n\techo t\n");
+        let just =
+            format!("db_password := \"{pass}\"\n\nbuild:\n    echo hi\n\ntest:\n    echo t\n");
+        let xml = format!(
+            "<config>\n  <db password=\"{pass}\" host=\"h\"/>\n  <cache size=\"64\"/>\n</config>\n"
+        );
+        for (file, text, kept) in [
+            ("Makefile", &make, "build"),
+            ("justfile", &just, "build"),
+            ("app.xml", &xml, "size=\"64\""),
+        ] {
+            let page = outline_page(file, text);
+            assert!(!page.contains(pass), "{file} shows a password:\n{page}");
+            assert!(page.contains(kept), "{file} hides a plain value:\n{page}");
+        }
     }
 
     #[test]
