@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 672" width="1000" height="672" role="img" aria-label="Polyglot affected test selection and baseline failure triage: justless test --affected selects only the 7 of 21 tests reachable from a change in ledger/src/tax.rs with call-graph evidence, while justless test --compare HEAD separates new regressions from pre-existing baseline failures in a temporary Git worktree.">
+<title>justless test --affected &amp; --compare: blast-radius test selection and triage</title>
+<style>.s{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif;font-size:13.5px}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace;font-size:12px;white-space:pre}</style>
+<g xml:space="preserve">
+<rect x="4" y="4" width="484" height="660" rx="12" fill="#f6f8fa" stroke="#7c4dff" stroke-width="1.5"/>
+<circle cx="24" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="40" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="56" cy="24" r="5.5" fill="#d0d7de"/>
+<text x="80" y="29" class="s"><tspan font-weight="600" fill="#7c4dff">Affected test subset</tspan><tspan fill="#59636e"> · 18 runners</tspan></text>
+<line x1="4" y1="44" x2="488" y2="44" stroke="#d0d7de"/>
+<text x="20" y="70" class="m"><tspan fill="#7c4dff" font-weight="700">$ </tspan><tspan fill="#1f2328" font-weight="600">justless test --affected --dry-run</tspan></text>
+<text x="20.0" y="92.0" class="m" fill="#1f2328">Affected tests · working tree vs HEAD c59682b · 1 changed </text>
+<text x="34.4" y="108.0" class="m" fill="#1f2328">file · 1 starting symbol</text>
+<text x="20.0" y="124.0" class="m" fill="#1f2328">Changed ledger/src/tax.rs · modified</text>
+<rect x="12" y="128.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="20.0" y="140.0" class="m" font-weight="600" fill="#1f2328">Start tax::vat [function] ledger/src/tax.rs:1-8 · changed </text>
+<rect x="12" y="144.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="34.4" y="156.0" class="m" font-weight="600" fill="#1f2328">ledger/src/tax.rs:7-7</text>
+<rect x="12" y="160.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="20.0" y="172.0" class="m" font-weight="600" fill="#1f2328">cargo · subset · 7 of 21 indexed tests in 4 of 7 test </text>
+<rect x="12" y="176.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="34.4" y="188.0" class="m" font-weight="600" fill="#1f2328">targets</text>
+<text x="20.0" y="204.0" class="m" fill="#1f2328">  Run (selected tests): cargo test -p api -p ledger-core </text>
+<text x="48.8" y="220.0" class="m" fill="#1f2328">--lib -- money::tests::adds_vat </text>
+<text x="48.8" y="236.0" class="m" fill="#1f2328">tax::tests::vat_is_a_fifth tax::tests::vat_rounds_down </text>
+<text x="48.8" y="252.0" class="m" fill="#1f2328">tests::invoice_total_adds_vat --exact</text>
+<text x="20.0" y="268.0" class="m" fill="#1f2328">  Run (whole targets): cargo test -p api -p ledger-core </text>
+<text x="48.8" y="284.0" class="m" fill="#1f2328">--test cli --test totals</text>
+<text x="20.0" y="300.0" class="m" fill="#1f2328">  Run (doctests): cargo test -p ledger-core --doc -- </text>
+<text x="48.8" y="316.0" class="m" fill="#1f2328">tax::vat</text>
+<text x="20.0" y="332.0" class="m" fill="#1f2328">  tax::vat (doctest) · --doc · exact · documentation example </text>
+<text x="48.8" y="348.0" class="m" fill="#1f2328">on a reached item</text>
+<text x="20.0" y="364.0" class="m" fill="#1f2328">  tests::invoice_total_adds_vat · api --lib · possible · </text>
+<text x="48.8" y="380.0" class="m" fill="#1f2328">call at api/src/lib.rs:18 → invoice_total · possible </text>
+<text x="48.8" y="396.0" class="m" fill="#1f2328">call at api/src/lib.rs:5 → money::Money::with_vat · call </text>
+<text x="48.8" y="412.0" class="m" fill="#1f2328">at ledger/src/money.rs:7 → tax::vat</text>
+<text x="20.0" y="428.0" class="m" fill="#1f2328">  api/tests/cli.rs (whole target) · api --test cli · scope · </text>
+<text x="48.8" y="444.0" class="m" fill="#1f2328">api/tests/cli.rs runs the api binary, which the change </text>
+<text x="48.8" y="460.0" class="m" fill="#1f2328">reaches</text>
+<rect x="16" y="614.0" width="460" height="34" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+<text x="26" y="635.5" class="s" style="font-size:11.2px" fill="#59636e">✓  Always labeled as a subset · widens or falls back with a reason</text>
+<rect x="512" y="4" width="484" height="660" rx="12" fill="#f6f8fa" stroke="#7c4dff" stroke-width="1.5"/>
+<circle cx="532" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="548" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="564" cy="24" r="5.5" fill="#d0d7de"/>
+<text x="588" y="29" class="s"><tspan font-weight="600" fill="#7c4dff">Baseline failure triage</tspan><tspan fill="#59636e"> · temporary worktree</tspan></text>
+<line x1="512" y1="44" x2="996" y2="44" stroke="#d0d7de"/>
+<text x="528" y="70" class="m"><tspan fill="#7c4dff" font-weight="700">$ </tspan><tspan fill="#1f2328" font-weight="600">justless test --compare HEAD</tspan></text>
+<text x="528.0" y="92.0" class="m" fill="#1f2328">Tests · full suite · failures compared with HEAD (merge-base </text>
+<text x="542.4" y="108.0" class="m" fill="#1f2328">c59682b)</text>
+<text x="528.0" y="124.0" class="m" fill="#1f2328">1 test(s): tests::invoice_total_adds_vat </text>
+<text x="542.4" y="140.0" class="m" fill="#1f2328">api/src/lib.rs:18:9: assertion `left == right` failed </text>
+<text x="542.4" y="156.0" class="m" fill="#1f2328">left: &quot;11.98&quot; right: &quot;12.00&quot; [stdout:10-13]</text>
+<text x="528.0" y="172.0" class="m" fill="#1f2328">1 test(s): prints_the_total api/tests/cli.rs:9:5: assertion </text>
+<text x="542.4" y="188.0" class="m" fill="#1f2328">`left == right` failed left: &quot;11.98&quot; right: &quot;12.00&quot; </text>
+<text x="542.4" y="204.0" class="m" fill="#1f2328">[stdout:35-38]</text>
+<text x="528.0" y="220.0" class="m" fill="#1f2328">1 test(s): money::tests::adds_vat ledger/src/money.rs:28:9: </text>
+<text x="542.4" y="236.0" class="m" fill="#1f2328">assertion `left == right` failed left: 1198 right: 1200 </text>
+<text x="542.4" y="252.0" class="m" fill="#1f2328">[stdout:59-62]</text>
+<text x="528.0" y="268.0" class="m" fill="#1f2328">1 test(s): tax::tests::vat_is_a_fifth </text>
+<text x="542.4" y="284.0" class="m" fill="#1f2328">ledger/src/tax.rs:23:9: assertion `left == right` failed </text>
+<text x="542.4" y="300.0" class="m" fill="#1f2328">left: 99 right: 100 [stdout:67-70]</text>
+<text x="528.0" y="316.0" class="m" fill="#1f2328">1 test(s): ledger/src/tax.rs - tax::vat (line 3) </text>
+<text x="542.4" y="332.0" class="m" fill="#1f2328">ledger/src/tax.rs:5:1: assertion `left == right` failed </text>
+<text x="542.4" y="348.0" class="m" fill="#1f2328">left: 198 right: 200 [stdout:156-159]</text>
+<text x="528.0" y="364.0" class="m" fill="#1f2328">[justless run-AmsD8Mm8ATQl] exit 101 · 3299 of 6089 output </text>
+<text x="542.4" y="380.0" class="m" fill="#1f2328">bytes · justless log run-AmsD8Mm8ATQl</text>
+<text x="528.0" y="396.0" class="m" fill="#1f2328">Full suite (cargo): exit 101, 22 tests ran, 7 failed (0.5 </text>
+<text x="542.4" y="412.0" class="m" fill="#1f2328">s).</text>
+<rect x="520" y="416.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="528.0" y="428.0" class="m" font-weight="600" fill="#1f2328">Compare with HEAD (merge-base c59682b): reran 6 tests </text>
+<rect x="520" y="432.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="542.4" y="444.0" class="m" font-weight="600" fill="#1f2328">failing here by exact name at the base, in a temporary </text>
+<rect x="520" y="448.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="542.4" y="460.0" class="m" font-weight="600" fill="#1f2328">worktree; exit 101 (0.4 s).</text>
+<rect x="520" y="464.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="528.0" y="476.0" class="m" font-weight="600" fill="#1f2328">  New failures, passing at the base (5): </text>
+<rect x="520" y="480.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="556.8" y="492.0" class="m" font-weight="600" fill="#1f2328">invoice_includes_vat, money::tests::adds_vat, </text>
+<rect x="520" y="496.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="556.8" y="508.0" class="m" font-weight="600" fill="#1f2328">prints_the_total, tax::tests::vat_is_a_fifth, </text>
+<rect x="520" y="512.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="556.8" y="524.0" class="m" font-weight="600" fill="#1f2328">tests::invoice_total_adds_vat</text>
+<rect x="520" y="528.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="528.0" y="540.0" class="m" font-weight="600" fill="#1f2328">  Already failing at the base, same message (1): </text>
+<rect x="520" y="544.5" width="468" height="16.0" rx="3" fill="#ede7ff"/>
+<text x="556.8" y="556.0" class="m" font-weight="600" fill="#1f2328">preexisting_baseline_bug</text>
+<rect x="524" y="614.0" width="460" height="34" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+<text x="534" y="635.5" class="s" style="font-size:11.2px" fill="#59636e">✓  Reruns only failures at merge-base · separates new vs baseline</text>
+</g>
+</svg>

@@ -32,13 +32,13 @@
 <line x1="358" y1="194" x2="888" y2="194" stroke="#d0d7de"/>
 <rect x="362" y="218" width="96" height="28" rx="14" fill="#ede7ff"/>
 <text x="410" y="237" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#7c4dff" text-anchor="middle">Code</text>
-<text x="474" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#1f2328" text-anchor="start">26 graph langs · 48+ outline formats · AST rename</text>
-<text x="474" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#59636e" text-anchor="start">map --html/--explain · lookup --graph · query · expand</text>
+<text x="474" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#1f2328" text-anchor="start">26 graph langs · 48+ outline formats · AST rename &amp; move</text>
+<text x="474" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#59636e" text-anchor="start">map --html/--cycles · review · test --affected · query</text>
 <line x1="358" y1="284" x2="888" y2="284" stroke="#d0d7de"/>
 <rect x="362" y="308" width="96" height="28" rx="14" fill="#ede7ff"/>
 <text x="410" y="327" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#7c4dff" text-anchor="middle">History</text>
-<text x="474" y="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#1f2328" text-anchor="start">duplicates · semantic cues · multi-provider proxy</text>
-<text x="474" y="342" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#59636e" text-anchor="start">cache-safe --compact-live · prefix-drift · recall by ID</text>
+<text x="474" y="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#1f2328" text-anchor="start">wrap claude|codex|gemini · --compact-live · redaction</text>
+<text x="474" y="342" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#59636e" text-anchor="start">cache-safe retirement · prefix-drift · exact recall by ID</text>
 <rect x="1004" y="40" width="176" height="340" rx="14" fill="#f6f8fa" stroke="#d0d7de"/>
 <text x="1024" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328" text-anchor="start">Context window</text>
 <rect x="1020" y="124" width="144" height="50" rx="8" fill="#ffffff" stroke="#d0d7de"/>

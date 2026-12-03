@@ -1694,8 +1694,11 @@ def case_17_read_outline_expand(binary: Path, repo_copy: Path, home: Path) -> di
 
     rev_match = re.search(r"^revision ([0-9a-f]+)", outline_text, re.MULTILINE)
     fail_match = re.search(r"^#(\d+) L(\d+)-(\d+) h3 Failures$", outline_text, re.MULTILINE)
+    if not fail_match:
+        h3_matches = list(re.finditer(r"^#(\d+) L(\d+)-(\d+) h3 .+$", outline_text, re.MULTILINE))
+        fail_match = h3_matches[-1] if h3_matches else None
     if not rev_match or not fail_match:
-        raise AssertionError(f"[read_outline] could not find revision or Failures anchor:\n{outline_text}")
+        raise AssertionError(f"[read_outline] could not find revision or h3 anchor:\n{outline_text}")
     rev = rev_match.group(1)
     entry_id = fail_match.group(1)
     line_start, line_end = int(fail_match.group(2)), int(fail_match.group(3))

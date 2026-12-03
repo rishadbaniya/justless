@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 364" width="1000" height="364" role="img" aria-label="Deterministic AST-safe refactoring with justless rename and justless move: workspace-wide rename across TypeScript files with path-bound revisions and zero LSP daemon, alongside atomic file move with parser-verified import rewriting and full rollback.">
+<title>justless rename &amp; justless move: deterministic AST-safe refactoring</title>
+<style>.s{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif;font-size:13.5px}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace;font-size:12px;white-space:pre}</style>
+<g xml:space="preserve">
+<rect x="4" y="4" width="484" height="352" rx="12" fill="#f6f8fa" stroke="#7c4dff" stroke-width="1.5"/>
+<circle cx="24" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="40" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="56" cy="24" r="5.5" fill="#d0d7de"/>
+<text x="80" y="29" class="s"><tspan font-weight="600" fill="#7c4dff">AST-safe rename</tspan><tspan fill="#59636e"> · zero LSP daemon</tspan></text>
+<line x1="4" y1="44" x2="488" y2="44" stroke="#d0d7de"/>
+<text x="20" y="70.0" class="m"><tspan fill="#7c4dff" font-weight="700">$ </tspan><tspan fill="#1f2328" font-weight="600">justless rename formatOrder renderOrder --dry-run</tspan></text>
+<rect x="12" y="80.5" width="468" height="37.0" rx="4" fill="#ede7ff"/>
+<text x="20.0" y="92.5" class="m" font-weight="600" fill="#1f2328">[rename dry-run] frontend/format.ts::formatOrder -&gt; </text>
+<text x="34.4" y="109.0" class="m" font-weight="600" fill="#1f2328">renderOrder (function · 2 files, 3 occurrences)</text>
+<text x="20.0" y="125.5" class="m" fill="#1f2328">frontend/format.ts · rev 122b95c514d85b902358a6d6 · 1 </text>
+<text x="34.4" y="142.0" class="m" fill="#1f2328">occurrence</text>
+<text x="20.0" y="158.5" class="m" fill="#1f2328">  L1: export function formatOrder(value: string): string {</text>
+<text x="20.0" y="175.0" class="m" fill="#1f2328">frontend/orders.ts · rev 6e439807cdbae8a2cc8647e3 · 2 </text>
+<text x="34.4" y="191.5" class="m" fill="#1f2328">occurrences</text>
+<text x="20.0" y="208.0" class="m" fill="#1f2328">  L1: import { formatOrder } from './format.js';</text>
+<text x="20.0" y="224.5" class="m" fill="#1f2328">  L6:   return orders.map(formatOrder);</text>
+<rect x="16" y="286.0" width="460" height="54" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+<text x="26" y="307.0" class="s" style="font-size:11.2px" fill="#59636e">✓  Rust syn + 25 Tree-sitter langs · comments &amp; strings untouched</text>
+<text x="26" y="327.0" class="s" style="font-size:11.2px" fill="#59636e">✓  Path-bound revisions · syntax gate · full rollback on error</text>
+<rect x="512" y="4" width="484" height="352" rx="12" fill="#f6f8fa" stroke="#7c4dff" stroke-width="1.5"/>
+<circle cx="532" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="548" cy="24" r="5.5" fill="#d0d7de"/>
+<circle cx="564" cy="24" r="5.5" fill="#d0d7de"/>
+<text x="588" y="29" class="s"><tspan font-weight="600" fill="#7c4dff">Atomic file move</tspan><tspan fill="#59636e"> · parser-verified imports</tspan></text>
+<line x1="512" y1="44" x2="996" y2="44" stroke="#d0d7de"/>
+<text x="528" y="70.0" class="m"><tspan fill="#7c4dff" font-weight="700">$ </tspan><tspan fill="#1f2328" font-weight="600">justless move frontend/format.ts frontend/render/format.ts </tspan></text>
+<text x="556.8" y="86.5" class="m" fill="#1f2328" font-weight="600">--dry-run</text>
+<rect x="520" y="97.0" width="468" height="53.5" rx="4" fill="#ede7ff"/>
+<text x="528.0" y="109.0" class="m" font-weight="600" fill="#1f2328">[move dry-run] frontend/format.ts -&gt; </text>
+<text x="542.4" y="125.5" class="m" font-weight="600" fill="#1f2328">frontend/render/format.ts (TypeScript · 1 file, 1 edit </text>
+<text x="542.4" y="142.0" class="m" font-weight="600" fill="#1f2328">planned)</text>
+<text x="528.0" y="158.5" class="m" fill="#1f2328">creates frontend/render/</text>
+<text x="528.0" y="175.0" class="m" fill="#1f2328">frontend/orders.ts</text>
+<text x="528.0" y="191.5" class="m" fill="#1f2328">  L1: ./format.js → ./render/format.js</text>
+<rect x="524" y="286.0" width="460" height="54" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+<text x="534" y="307.0" class="s" style="font-size:11.2px" fill="#59636e">✓  Rewrites parser-verified import specifiers &amp; module paths</text>
+<text x="534" y="327.0" class="s" style="font-size:11.2px" fill="#59636e">✓  Unverified paths go to needs_manual_review · full rollback</text>
+</g>
+</svg>

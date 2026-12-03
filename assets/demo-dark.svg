@@ -11,9 +11,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored · 2 test binaries
 stderr: 3 cargo status line(s) [stderr:1-3]
 stderr: 1 other line(s) [stderr:4-4]
   error: test failed, to rerun pass `--test checkout`
-[justless run-pHKV4nNjVk9q · 451 B of 17.6 KB shown · exit 101]
-$ justless log run-pHKV4nNjVk9q --stream stdout --from 365 --to 368
-thread 'total_includes_fee' (3760864) panicked at tests/checkout.rs:11:5:
+[justless run-Ex5RcfxPh7yH · 451 B of 17.7 KB shown · exit 101]
+$ justless log run-Ex5RcfxPh7yH --stream stdout --from 365 --to 368
+thread 'total_includes_fee' (3589794) panicked at tests/checkout.rs:11:5:
 assertion `left == right` failed
   left: 106
  right: 105
@@ -101,9 +101,9 @@ text{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Libe
 <g class="a_out6"><text x="22.0" y="184.0" fill="#e6edf3" textLength="335.4" lengthAdjust="spacing">stderr: 3 cargo status line(s) [stderr:1-3]</text></g>
 <g class="a_out7"><text x="22.0" y="202.0" fill="#e6edf3" textLength="280.8" lengthAdjust="spacing">stderr: 1 other line(s) [stderr:4-4]</text></g>
 <g class="a_out8"><text x="37.6" y="220.0" fill="#e6edf3" textLength="397.8" lengthAdjust="spacing">error: test failed, to rerun pass `--test checkout`</text></g>
-<g class="a_out9"><text x="22.0" y="238.0" fill="#9198a1" textLength="491.4" lengthAdjust="spacing">[justless run-pHKV4nNjVk9q · 451 B of 17.6 KB shown · exit 101]</text></g>
-<g class="a_cmd2"><text x="22.0" y="265.0" fill="#9b7bff" font-weight="700" textLength="7.8" lengthAdjust="spacing">$</text><text x="37.6" y="265.0" fill="#e6edf3" font-weight="600" textLength="507.0" lengthAdjust="spacing">justless log run-pHKV4nNjVk9q --stream stdout --from 365 --to 368</text></g>
-<g class="a_rep0"><text x="22.0" y="286.0" fill="#e6edf3" textLength="569.4" lengthAdjust="spacing">thread 'total_includes_fee' (3760864) panicked at tests/checkout.rs:11:5:</text></g>
+<g class="a_out9"><text x="22.0" y="238.0" fill="#9198a1" textLength="491.4" lengthAdjust="spacing">[justless run-Ex5RcfxPh7yH · 451 B of 17.7 KB shown · exit 101]</text></g>
+<g class="a_cmd2"><text x="22.0" y="265.0" fill="#9b7bff" font-weight="700" textLength="7.8" lengthAdjust="spacing">$</text><text x="37.6" y="265.0" fill="#e6edf3" font-weight="600" textLength="507.0" lengthAdjust="spacing">justless log run-Ex5RcfxPh7yH --stream stdout --from 365 --to 368</text></g>
+<g class="a_rep0"><text x="22.0" y="286.0" fill="#e6edf3" textLength="569.4" lengthAdjust="spacing">thread 'total_includes_fee' (3589794) panicked at tests/checkout.rs:11:5:</text></g>
 <g class="a_rep1"><text x="22.0" y="304.5" fill="#e6edf3" textLength="249.6" lengthAdjust="spacing">assertion `left == right` failed</text></g>
 <g class="a_rep2"><text x="37.6" y="323.0" fill="#e6edf3" textLength="70.2" lengthAdjust="spacing">left: 106</text></g>
 <g class="a_rep3"><text x="29.8" y="341.5" fill="#e6edf3" textLength="78.0" lengthAdjust="spacing">right: 105</text></g>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate all 8 Justless dark/light SVG pairs and looping demo-dark.gif.
+"""Generate all 12 Justless dark/light SVG pairs and looping demo-dark.gif.
 
 All terminal outputs, byte counts, ratios, and replays are captured live from
 the target `justless` binary in an isolated temporary workspace (never touching
@@ -296,7 +296,7 @@ def capture_all(binary: Path) -> dict[str, Any]:
         }
 
         # 2. Isolated copy of repo source + docs/reference.md
-        repo_copy = work / "repo_copy"
+        repo_copy = work / "justless"
         repo_copy.mkdir()
         (repo_copy / ".justless.toml").write_text("", encoding="utf-8")
         shutil.copy2(REPO_ROOT / "Cargo.toml", repo_copy / "Cargo.toml")
@@ -313,11 +313,21 @@ def capture_all(binary: Path) -> dict[str, Any]:
             raise RuntimeError(f"read --outline failed: {out_proc.stderr.decode('utf-8', 'replace')}")
         outline_text = out_proc.stdout.decode("utf-8")
         rev_m = re.search(r"^revision ([0-9a-f]+)", outline_text, re.MULTILINE)
-        fail_m = re.search(r"^#(\d+) L(\d+)-(\d+) h3 Failures$", outline_text, re.MULTILINE)
+        fail_m = re.search(r"^#(\d+) L(\d+)-(\d+) h3 (Failures)$", outline_text, re.MULTILINE)
+        if not fail_m:
+            h3_matches = list(re.finditer(r"^#(\d+) L(\d+)-(\d+) h3 (.+)$", outline_text, re.MULTILINE))
+            # Pick a compact h3 section (<= 14 lines, preferring `Move a file` or `Turn the hooks off`)
+            # so the outline + exact expand comparison stays tight and readable.
+            compact_h3 = [m for m in h3_matches if 4 <= (int(m.group(3)) - int(m.group(2)) + 1) <= 14]
+            fail_m = (
+                next((m for m in compact_h3 if m.group(4).strip() == "Move a file"), None)
+                or (compact_h3[-1] if compact_h3 else (h3_matches[-1] if h3_matches else None))
+            )
         if not rev_m or not fail_m:
-            raise RuntimeError(f"could not locate Failures anchor in outline:\n{outline_text}")
+            raise RuntimeError(f"could not locate h3 anchor in outline:\n{outline_text}")
         anchor = f"{rev_m.group(1)}#{fail_m.group(1)}"
         fail_start, fail_end = int(fail_m.group(2)), int(fail_m.group(3))
+        section_name = fail_m.group(4).strip()
         exp_proc = run_cmd([str(binary), "expand", "docs/reference.md", anchor], repo_copy, env)
         if exp_proc.returncode != 0:
             raise RuntimeError(f"expand failed: {exp_proc.stderr.decode('utf-8', 'replace')}")
@@ -328,6 +338,7 @@ def capture_all(binary: Path) -> dict[str, Any]:
             "outline_bytes": len(out_proc.stdout),
             "outline_lines": outline_text.splitlines(),
             "anchor": anchor,
+            "section_name": section_name,
             "fail_entry_idx": next(
                 i for i, l in enumerate(outline_text.splitlines()) if l.startswith(f"#{fail_m.group(1)} ")
             ),
@@ -337,8 +348,8 @@ def capture_all(binary: Path) -> dict[str, Any]:
             "expand_lines": exp_proc.stdout.decode("utf-8").splitlines(),
         }
 
-        # 2b. Live rg -n "fn " src (single run so raw log & grouped report share exact line numbers!)
-        rg_jl = run_cmd([str(binary), "run", "--fresh", "--", "rg", "-n", "fn ", "src"], repo_copy, env)
+        # 2b. Live rg -n "fn " src crates (single run so raw log & grouped report share exact line numbers!)
+        rg_jl = run_cmd([str(binary), "run", "--fresh", "--", "rg", "-n", "fn ", "src", "crates"], repo_copy, env)
         rg_rid_m = RUN_ID_RE.search(rg_jl.stderr.decode("utf-8", "replace"))
         if not rg_rid_m:
             raise RuntimeError(f"missing run ID from rg:\n{rg_jl.stderr.decode('utf-8', 'replace')}")
@@ -401,11 +412,113 @@ def capture_all(binary: Path) -> dict[str, Any]:
             "def_end": def_end,
         }
 
+        # 2d. Live `justless map --html` JSON payload (from isolated repo_copy)
+        map_html_proc = run_cmd([str(binary), "map", "--html"], repo_copy, env)
+        if map_html_proc.returncode != 0:
+            raise RuntimeError(f"map --html failed: {map_html_proc.stderr.decode('utf-8', 'replace')}")
+        map_html_str = map_html_proc.stdout.decode("utf-8", "replace")
+        graph_m = re.search(
+            r'<script id="justless-graph" type="application/json">(.*?)</script>',
+            map_html_str,
+            re.S,
+        )
+        if not graph_m:
+            raise RuntimeError("could not extract embedded JSON from `justless map --html`")
+        map_html_cap = {
+            "html_bytes": len(map_html_proc.stdout),
+            "data": json.loads(graph_m.group(1)),
+        }
+
+        # 3. Live `justless review --base HEAD~2` vs raw `git diff HEAD~2` in an isolated clone
+        review_dir = work / "review_repo"
+        clone_proc = run_cmd(
+            ["git", "clone", "--quiet", "--no-hardlinks", "--depth", "4", f"file://{REPO_ROOT}", str(review_dir)],
+            work,
+            env,
+        )
+        if clone_proc.returncode != 0:
+            raise RuntimeError(f"git clone failed: {clone_proc.stderr.decode('utf-8', 'replace')}")
+        raw_diff_proc = run_cmd(["git", "diff", "HEAD~2"], review_dir, env)
+        review_proc = run_cmd([str(binary), "review", "--base", "HEAD~2"], review_dir, env)
+        if review_proc.returncode != 0:
+            raise RuntimeError(f"review failed: {review_proc.stderr.decode('utf-8', 'replace')}")
+        review_raw_text = raw_diff_proc.stdout.decode("utf-8", "replace")
+        review_jl_text = review_proc.stdout.decode("utf-8", "replace")
+        review_cap = {
+            "raw_bytes": len(raw_diff_proc.stdout),
+            "raw_lines": review_raw_text.splitlines(),
+            "jl_bytes": len(review_proc.stdout),
+            "jl_lines": review_jl_text.splitlines(),
+        }
+
+        # 4. Live `justless rename --dry-run` & `justless move --dry-run` on disposable fixtures/mixed
+        mixed_dir = work / "mixed"
+        shutil.copytree(REPO_ROOT / "fixtures/mixed", mixed_dir)
+        (mixed_dir / ".justless.toml").write_text("", encoding="utf-8")
+        ren_proc = run_cmd(
+            [str(binary), "rename", "formatOrder", "renderOrder", "--dry-run"],
+            mixed_dir,
+            env,
+        )
+        if ren_proc.returncode != 0:
+            raise RuntimeError(f"rename dry-run failed: {ren_proc.stderr.decode('utf-8', 'replace')}")
+        mv_proc = run_cmd(
+            [str(binary), "move", "frontend/format.ts", "frontend/render/format.ts", "--dry-run"],
+            mixed_dir,
+            env,
+        )
+        if mv_proc.returncode != 0:
+            raise RuntimeError(f"move dry-run failed: {mv_proc.stderr.decode('utf-8', 'replace')}")
+        refactor_cap = {
+            "rename_lines": ren_proc.stdout.decode("utf-8", "replace").splitlines(),
+            "move_lines": mv_proc.stdout.decode("utf-8", "replace").splitlines(),
+        }
+
+        # 5. Live `justless test --affected --dry-run` & `justless test --compare HEAD` on fixtures/affected
+        aff_dir = work / "affected"
+        shutil.copytree(REPO_ROOT / "fixtures/affected", aff_dir)
+        sum_test = aff_dir / "reports/tests/summary.rs"
+        sum_test.write_text(
+            sum_test.read_text(encoding="utf-8")
+            + "\n#[test]\nfn preexisting_baseline_bug() {\n    assert_eq!(1, 2);\n}\n",
+            encoding="utf-8",
+        )
+        for gcmd in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "dev@example.com"],
+            ["git", "config", "user.name", "Dev"],
+            ["git", "add", "."],
+            ["git", "commit", "-q", "-m", "base"],
+        ):
+            run_cmd(gcmd, aff_dir, env)
+        tax_rs = aff_dir / "ledger/src/tax.rs"
+        tax_rs.write_text(
+            tax_rs.read_text(encoding="utf-8").replace("cents * RATE / 100", "cents * RATE / 101"),
+            encoding="utf-8",
+        )
+        aff_dry = run_cmd([str(binary), "test", "--affected", "--dry-run"], aff_dir, env)
+        if aff_dry.returncode != 0:
+            raise RuntimeError(f"test --affected --dry-run failed: {aff_dry.stderr.decode('utf-8', 'replace')}")
+        cmp_proc = run_cmd(
+            [str(binary), "test", "--compare", "HEAD", "--", "cargo", "test", "--no-fail-fast"],
+            aff_dir,
+            env,
+        )
+        affected_cap = {
+            "dry_lines": aff_dry.stdout.decode("utf-8", "replace").splitlines(),
+            "compare_stdout": cmp_proc.stdout.decode("utf-8", "replace").splitlines(),
+            "compare_stderr": cmp_proc.stderr.decode("utf-8", "replace").splitlines(),
+        }
+
     return {
         "failing": failing_cap,
         "outline": outline_cap,
         "search": search_cap,
         "query": query_cap,
+        "map_html": map_html_cap,
+        "review": review_cap,
+        "refactor": refactor_cap,
+        "affected": affected_cap,
     }
 
 
@@ -1347,7 +1460,7 @@ def render_outline_svg(cap: dict[str, Any], theme_name: str) -> str:
         f"Reading a big file. Without justless, cat docs/reference.md prints all {len(raw_lines):,} lines "
         f"({cap['raw_bytes']:,} bytes). With justless, justless read docs/reference.md --outline returns "
         f"{len(out_lines)} lines ({cap['outline_bytes']:,} bytes) using compact h1, h2, h3, table and code anchors. "
-        f"justless expand docs/reference.md '{cap['anchor']}' then returns the Failures section, "
+        f"justless expand docs/reference.md '{cap['anchor']}' then returns the {cap.get('section_name', 'Failures')} section, "
         f"lines {cap['fail_start']} to {cap['fail_end']}, byte for byte ({cap['expand_bytes']:,} bytes). "
         f"The outline is {ratio_s} smaller than the file."
     )
@@ -1551,7 +1664,7 @@ def render_search_svg(cap: dict[str, Any], theme_name: str) -> str:
     jl_total_lines = len(jl_lines) + 2
     ratio_s = fmt_ratio(cap["raw_bytes"], cap["jl_bytes"])
     aria = (
-        f"A search with lots of output. Without justless, rg -n \"fn \" src prints {len(raw_lines):,} lines "
+        f"A search with lots of output. Without justless, rg -n \"fn \" src crates prints {len(raw_lines):,} lines "
         f"({cap['raw_bytes']:,} bytes). With justless run, the agent receives {jl_total_lines} lines "
         f"({cap['jl_bytes']:,} bytes): grouped by file with match counts, sample lines and archived line ranges. "
         f"justless log {cap['run_id']} --stream stdout --from {cap['replay_from']} --to {cap['replay_to']} "
@@ -1578,7 +1691,7 @@ def render_search_svg(cap: dict[str, Any], theme_name: str) -> str:
         )
     )
     parts.append(
-        f'<text x="20" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">rg -n &quot;fn &quot; src</tspan></text>'
+        f'<text x="20" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">rg -n &quot;fn &quot; src crates</tspan></text>'
     )
     ly = 90.0
     for indent, seg in head_segs:
@@ -1617,7 +1730,7 @@ def render_search_svg(cap: dict[str, Any], theme_name: str) -> str:
         )
     )
     parts.append(
-        f'<text x="512" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">justless run -- rg -n &quot;fn &quot; src</tspan></text>'
+        f'<text x="512" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">justless run -- rg -n &quot;fn &quot; src crates</tspan></text>'
     )
     ry = 90.0
     hl_top: float | None = None
@@ -1738,10 +1851,10 @@ def render_query_svg(cap: dict[str, Any], theme_name: str) -> str:
     ratio_s = fmt_ratio(cap["raw_bytes"], cap["jl_bytes"])
     aria = (
         f"Where is would_route defined and what calls it? Without justless, the agent runs "
-        f"rg -n -w would_route src and reads src/agents.rs: {cap['raw_line_count']:,} lines and "
+        f"rg -n -w would_route src crates and reads crates/justless_hooks/src/agents.rs: {cap['raw_line_count']:,} lines and "
         f"{cap['raw_bytes']:,} bytes in all. With justless, justless query would_route prints "
         f"{len(cap['jl_lines'])} lines ({cap['jl_bytes']:,} bytes): definition at "
-        f"src/agents.rs:{cap['def_start']}-{cap['def_end']}, grouped callers, deduplicated "
+        f"crates/justless_hooks/src/agents.rs:{cap['def_start']}-{cap['def_end']}, grouped callers, deduplicated "
         f"outgoing dependencies with (from :LINE), and related tests. {ratio_s} fewer bytes."
     )
 
@@ -1765,7 +1878,7 @@ def render_query_svg(cap: dict[str, Any], theme_name: str) -> str:
         )
     )
     parts.append(
-        f'<text x="20" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">rg -n -w would_route src</tspan></text>'
+        f'<text x="20" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">rg -n -w would_route src crates</tspan></text>'
     )
     ly = 90.0
     for indent, seg in rg_segs:
@@ -1777,7 +1890,7 @@ def render_query_svg(cap: dict[str, Any], theme_name: str) -> str:
 
     ly += 10.0
     parts.append(
-        f'<text x="20" y="{ly:.1f}" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">cat src/agents.rs</tspan></text>'
+        f'<text x="20" y="{ly:.1f}" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">cat crates/justless_hooks/src/agents.rs</tspan></text>'
     )
     ly += 20.0
     for indent, seg in cat_head_segs:
@@ -1833,7 +1946,7 @@ def render_query_svg(cap: dict[str, Any], theme_name: str) -> str:
         f'<text x="512" y="{notes_y}" class="s" style="font-size:15px" font-weight="600" fill="{t["fg"]}">In this example: {cap["raw_line_count"]:,} → {len(cap["jl_lines"])} lines, {cap["raw_bytes"]:,} → {cap["jl_bytes"]:,} bytes ({ratio_s})</text>',
         f'<text x="512" y="{notes_y + 22}" class="s" style="font-size:13px" fill="{t["muted"]}">Definition, grouped callers, deduplicated (from :LINE) edges and tests</text>',
         f'<line x1="512" y1="{notes_y + 36}" x2="980" y2="{notes_y + 36}" stroke="{t["border"]}"/>',
-        f'<text x="512" y="{notes_y + 58}" class="s" style="font-size:13px" fill="{t["muted"]}">Left: rg -n -w would_route src, then reading src/agents.rs in full.</text>',
+        f'<text x="512" y="{notes_y + 58}" class="s" style="font-size:13px" fill="{t["muted"]}">Left: rg -n -w would_route src crates, then reading agents.rs in full.</text>',
         f'<text x="512" y="{notes_y + 78}" class="s" style="font-size:13px" fill="{t["muted"]}">Right: answered from the local code graph in .justless/ (zero reads).</text>',
         f'<text x="512" y="{notes_y + 98}" class="s" style="font-size:13px" fill="{t["muted"]}">Long lines wrap for display.</text>',
     ])
@@ -1944,14 +2057,14 @@ def render_how_it_works_svg(theme_name: str) -> str:
         # Code row
         f'<rect x="362" y="218" width="96" height="28" rx="14" fill="{t["pill_bg"]}"/>',
         f'<text x="410" y="237" font-family="{SANS_FONT}" font-size="13" font-weight="600" fill="{t["accent"]}" text-anchor="middle">Code</text>',
-        f'<text x="474" y="230" font-family="{SANS_FONT}" font-size="13.5" font-weight="500" fill="{t["fg"]}" text-anchor="start">26 graph langs · 48+ outline formats · AST rename</text>',
-        f'<text x="474" y="252" font-family="{SANS_FONT}" font-size="12.5" fill="{t["muted"]}" text-anchor="start">map --html/--explain · lookup --graph · query · expand</text>',
+        f'<text x="474" y="230" font-family="{SANS_FONT}" font-size="13.5" font-weight="500" fill="{t["fg"]}" text-anchor="start">26 graph langs · 48+ outline formats · AST rename &amp; move</text>',
+        f'<text x="474" y="252" font-family="{SANS_FONT}" font-size="12.5" fill="{t["muted"]}" text-anchor="start">map --html/--cycles · review · test --affected · query</text>',
         f'<line x1="358" y1="284" x2="888" y2="284" stroke="{t["border"]}"/>',
         # History row
         f'<rect x="362" y="308" width="96" height="28" rx="14" fill="{t["pill_bg"]}"/>',
         f'<text x="410" y="327" font-family="{SANS_FONT}" font-size="13" font-weight="600" fill="{t["accent"]}" text-anchor="middle">History</text>',
-        f'<text x="474" y="320" font-family="{SANS_FONT}" font-size="13.5" font-weight="500" fill="{t["fg"]}" text-anchor="start">duplicates · semantic cues · multi-provider proxy</text>',
-        f'<text x="474" y="342" font-family="{SANS_FONT}" font-size="12.5" fill="{t["muted"]}" text-anchor="start">cache-safe --compact-live · prefix-drift · recall by ID</text>',
+        f'<text x="474" y="320" font-family="{SANS_FONT}" font-size="13.5" font-weight="500" fill="{t["fg"]}" text-anchor="start">wrap claude|codex|gemini · --compact-live · redaction</text>',
+        f'<text x="474" y="342" font-family="{SANS_FONT}" font-size="12.5" fill="{t["muted"]}" text-anchor="start">cache-safe retirement · prefix-drift · exact recall by ID</text>',
         # Right card: Context window
         f'<rect x="1004" y="40" width="176" height="340" rx="14" fill="{t["card_bg"]}" stroke="{t["border"]}"/>',
         f'<text x="1024" y="78" font-family="{SANS_FONT}" font-size="16" font-weight="600" fill="{t["fg"]}" text-anchor="start">Context window</text>',
@@ -1985,6 +2098,815 @@ def render_how_it_works_svg(theme_name: str) -> str:
         f'<text x="932" y="495" font-family="{MONO_FONT}" font-size="12" fill="{t["muted"]}" text-anchor="start">log · expand · recall</text>',
         "</svg>\n",
     ])
+
+
+# ---------------------------------------------------------------------------
+# 9. map-html-dark.svg & map-html-light.svg (1040x600)
+# ---------------------------------------------------------------------------
+MAP_PALETTE = [
+    "#5b8def",
+    "#38bdf8",
+    "#34d399",
+    "#a78bfa",
+    "#f472b6",
+    "#fbbf24",
+    "#fb7185",
+    "#2dd4bf",
+    "#818cf8",
+    "#a3e635",
+    "#f97316",
+    "#e879f9",
+]
+
+
+def _short_comm_name(raw: str, max_len: int = 18) -> str:
+    # Turn `crates/justless_analytics/src/discover.rs +21 files` into `discover.rs +21`
+    parts = raw.split(" ")
+    head = parts[0].rsplit("/", 1)[-1]
+    suffix = ""
+    if len(parts) >= 2 and parts[1].startswith("+"):
+        suffix = f" {parts[1]}"
+    out = f"{head}{suffix}"
+    return out if len(out) <= max_len else out[: max_len - 1] + "…"
+
+
+def render_map_html_svg(cap: dict[str, Any], theme_name: str) -> str:
+    data = cap["data"]
+    summ = data["summary"]
+    nodes = data["nodes"]
+    edges = data["edges"]
+    comms = data["communities"]
+    bridges = data["bridges"]
+
+    if theme_name == "dark":
+        ui = {
+            "bg": "#0b0f17",
+            "panel": "#111827",
+            "panel2": "#182133",
+            "border": "#243044",
+            "text": "#e5edf7",
+            "muted": "#8a99b2",
+            "accent": "#9b7bff",
+            "bridge": "#f59e0b",
+            "pill": "#162033",
+            "grid": "#192234",
+            "dot": "#3d444d",
+            "edge": "#3b4c6b",
+            "label_bg": "#0b0f17",
+        }
+    else:
+        ui = {
+            "bg": "#f6f8fb",
+            "panel": "#ffffff",
+            "panel2": "#eef2f7",
+            "border": "#d4dce8",
+            "text": "#0f172a",
+            "muted": "#526077",
+            "accent": "#7c4dff",
+            "bridge": "#d97706",
+            "pill": "#edf2fa",
+            "grid": "#e2e8f0",
+            "dot": "#cbd5e1",
+            "edge": "#94a3b8",
+            "label_bg": "#ffffff",
+        }
+
+    # Select top nodes (highest PageRank + key bridge endpoints) for an airy, readable graph
+    by_id = {n["id"]: n for n in nodes}
+    selected_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for n in sorted(nodes, key=lambda item: (-item.get("pr", 0.0), item["id"]))[:46]:
+        selected_ids.append(n["id"])
+        seen_ids.add(n["id"])
+    for b in bridges[:10]:
+        for end_id in (b["from"], b["to"]):
+            if end_id in by_id and end_id not in seen_ids and len(selected_ids) < 62:
+                selected_ids.append(end_id)
+                seen_ids.add(end_id)
+
+    # Group selected nodes by community and assign deterministic cluster positions in stage (14..714, 94..584)
+    stage_x, stage_y, stage_w, stage_h = 4.0, 84.0, 720.0, 512.0
+    cx, cy = stage_x + stage_w * 0.50, stage_y + stage_h * 0.49
+    comm_groups: dict[int, list[dict[str, Any]]] = {}
+    for nid in selected_ids:
+        n = by_id[nid]
+        cid = n.get("comm") if n.get("comm") is not None else -1
+        comm_groups.setdefault(cid, []).append(n)
+    ordered_comms = sorted(
+        comm_groups.keys(),
+        key=lambda cid: (-sum(n.get("pr", 0.0) for n in comm_groups[cid]), cid),
+    )
+
+    pos: dict[int, tuple[float, float]] = {}
+    for idx_c, cid in enumerate(ordered_comms):
+        members = sorted(comm_groups[cid], key=lambda n: (-n.get("pr", 0.0), n["id"]))
+        if idx_c == 0:
+            # Anchor primary hub community near center
+            ccx, ccy = cx - 22.0, cy - 6.0
+            spread_x, spread_y = 92.0, 74.0
+        else:
+            ring = 1 if idx_c <= 7 else 2
+            slot = (idx_c - 1) if ring == 1 else (idx_c - 8)
+            count_in_ring = min(7, max(1, len(ordered_comms) - 1)) if ring == 1 else max(1, len(ordered_comms) - 8)
+            angle = -math.pi * 0.62 + (2.0 * math.pi * slot / count_in_ring) + (0.28 if ring == 2 else 0.0)
+            rx = 212.0 if ring == 1 else 284.0
+            ry = 152.0 if ring == 1 else 196.0
+            ccx = cx + math.cos(angle) * rx
+            ccy = cy + math.sin(angle) * ry
+            spread_x, spread_y = 48.0, 38.0
+        for idx_m, m in enumerate(members):
+            if idx_m == 0:
+                px, py = ccx, ccy
+            else:
+                ma = idx_m * 2.399963229728653  # golden angle
+                frac = math.sqrt(idx_m / max(1, len(members)))
+                px = ccx + math.cos(ma) * spread_x * frac
+                py = ccy + math.sin(ma) * spread_y * frac
+            px = max(stage_x + 36.0, min(stage_x + stage_w - 36.0, px))
+            py = max(stage_y + 34.0, min(stage_y + stage_h - 46.0, py))
+            pos[m["id"]] = (px, py)
+
+    # Light deterministic repulsion so circles never stack on top of each other
+    ids_list = list(pos.keys())
+    for _ in range(18):
+        for i, a in enumerate(ids_list):
+            ax, ay = pos[a]
+            for b in ids_list[i + 1 :]:
+                bx, by = pos[b]
+                dx, dy = ax - bx, ay - by
+                dist = math.hypot(dx, dy) or 0.1
+                min_d = 30.0
+                if dist < min_d:
+                    push = (min_d - dist) * 0.35
+                    ux, uy = dx / dist, dy / dist
+                    ax = max(stage_x + 34.0, min(stage_x + stage_w - 34.0, ax + ux * push))
+                    ay = max(stage_y + 32.0, min(stage_y + stage_h - 46.0, ay + uy * push))
+                    bx = max(stage_x + 34.0, min(stage_x + stage_w - 34.0, bx - ux * push))
+                    by = max(stage_y + 32.0, min(stage_y + stage_h - 46.0, by - uy * push))
+                    pos[a] = (ax, ay)
+                    pos[b] = (bx, by)
+
+    vis_edges = [e for e in edges if e["from"] in pos and e["to"] in pos]
+    bridge_node_ids: set[int] = set()
+    for e in vis_edges:
+        if e.get("bridge"):
+            bridge_node_ids.add(e["from"])
+            bridge_node_ids.add(e["to"])
+
+    focus = sorted(nodes, key=lambda item: (-item.get("pr", 0.0), item["id"]))[0]
+    max_pr = max((by_id[nid].get("pr", 1.0) for nid in pos), default=1.0)
+    html_kb = fmt_kb(cap["html_bytes"])
+
+    aria = (
+        f"Offline interactive HTML5 Canvas code-graph explorer produced by justless map --html "
+        f"({html_kb}, zero CDN): {summ['files']:,} files, {summ['symbols']:,} symbols, "
+        f"{summ['links']:,} links, {summ['communities']:,} communities and {summ['bridges']:,} bridges, "
+        f"inspecting top hub {focus['name']}."
+    )
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 600" width="1040" height="600" role="img" aria-label="{esc(aria)}">',
+        "<title>justless map --html: offline interactive code-graph explorer</title>",
+        f"<style>.s{{font-family:{SANS_FONT};font-size:12.5px}}.m{{font-family:{MONO_FONT};font-size:11px;white-space:pre}}</style>",
+        "<defs>",
+        f'  <clipPath id="stageClip"><rect x="{stage_x}" y="{stage_y}" width="{stage_w}" height="{stage_h}"/></clipPath>',
+        "</defs>",
+        '<g xml:space="preserve">',
+        # Outer window frame
+        f'<rect x="4" y="4" width="1032" height="592" rx="12" fill="{ui["bg"]}" stroke="{ui["border"]}" stroke-width="1"/>',
+        # Header bar
+        f'<path d="M16 4 H1024 Q1036 4 1036 16 V48 H4 V16 Q4 4 16 4 Z" fill="{ui["panel"]}"/>',
+        f'<line x1="4" y1="48" x2="1036" y2="48" stroke="{ui["border"]}"/>',
+        f'<circle cx="22" cy="26" r="5" fill="{ui["dot"]}"/>',
+        f'<circle cx="38" cy="26" r="5" fill="{ui["dot"]}"/>',
+        f'<circle cx="54" cy="26" r="5" fill="{ui["dot"]}"/>',
+        f'<text x="72" y="30" class="s" font-weight="700" fill="{ui["text"]}">Justless · {esc(summ["title"])}</text>',
+        f'<text x="208" y="30" class="s" style="font-size:11.5px" fill="{ui["muted"]}">{summ["files"]:,} files · {summ["symbols"]:,} symbols · {summ["links"]:,} links · offline ({html_kb})</text>',
+        # Search input + Bridges button + Reset button
+        f'<rect x="646" y="13" width="196" height="25" rx="6" fill="{ui["panel2"]}" stroke="{ui["border"]}"/>',
+        f'<text x="656" y="29" class="s" style="font-size:11.5px" fill="{ui["muted"]}">Search symbol, file (/)…</text>',
+        f'<rect x="850" y="13" width="104" height="25" rx="6" fill="{ui["bridge"]}"/>',
+        f'<text x="902" y="29" class="s" style="font-size:11.5px" font-weight="700" fill="#111827" text-anchor="middle">Bridges ({summ["bridges"]})</text>',
+        f'<rect x="962" y="13" width="60" height="25" rx="6" fill="{ui["panel2"]}" stroke="{ui["border"]}"/>',
+        f'<text x="992" y="29" class="s" style="font-size:11.5px" fill="{ui["text"]}" text-anchor="middle">Reset</text>',
+        # Community pill bar
+        f'<rect x="4" y="49" width="1032" height="35" fill="{ui["panel"]}"/>',
+        f'<line x1="4" y1="84" x2="1036" y2="84" stroke="{ui["border"]}"/>',
+    ]
+
+    # Top community pills
+    px_pill = 16.0
+    pill_items: list[tuple[str, str, bool]] = [(f"All ({summ['communities']})", ui["accent"], True)]
+    for c in comms[:5]:
+        col = MAP_PALETTE[c["id"] % len(MAP_PALETTE)]
+        pill_items.append((_short_comm_name(c["name"]), col, False))
+    for label, col, active in pill_items:
+        pw = len(label) * 6.9 + 28.0
+        if px_pill + pw > 1020.0:
+            break
+        stroke = ui["accent"] if active else ui["border"]
+        parts.append(
+            f'<rect x="{px_pill:.1f}" y="56" width="{pw:.1f}" height="21" rx="10.5" fill="{ui["pill"]}" stroke="{stroke}"/>'
+        )
+        parts.append(f'<circle cx="{px_pill + 11.0:.1f}" cy="66.5" r="3.8" fill="{col}"/>')
+        parts.append(
+            f'<text x="{px_pill + 20.0:.1f}" y="70.5" class="s" style="font-size:11px" fill="{ui["text"]}">{esc(label)}</text>'
+        )
+        px_pill += pw + 7.0
+
+    # Canvas stage subtle grid
+    parts.append('<g clip-path="url(#stageClip)">')
+    for gx in range(36, 720, 36):
+        parts.append(
+            f'<line x1="{gx}" y1="{stage_y}" x2="{gx}" y2="{stage_y + stage_h}" stroke="{ui["grid"]}" stroke-width="0.7"/>'
+        )
+    for gy in range(116, 596, 36):
+        parts.append(
+            f'<line x1="{stage_x}" y1="{gy}" x2="{stage_x + stage_w}" y2="{gy}" stroke="{ui["grid"]}" stroke-width="0.7"/>'
+        )
+
+    # Edges (normal first, then bridge edges on top)
+    for is_bridge_pass in (False, True):
+        for e in vis_edges:
+            is_b = bool(e.get("bridge"))
+            if is_b != is_bridge_pass:
+                continue
+            x1, y1 = pos[e["from"]]
+            x2, y2 = pos[e["to"]]
+            mx, my = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+            dx, dy = x2 - x1, y2 - y1
+            curve = 0.14 if is_b else 0.08
+            qx, qy = mx - dy * curve, my + dx * curve
+            if is_b:
+                stroke = ui["bridge"]
+                opacity = "0.68"
+                sw = "1.5"
+            else:
+                stroke = ui["edge"]
+                opacity = "0.42"
+                sw = "1.0"
+            dash = ' stroke-dasharray="4 3"' if e.get("possible") else ""
+            parts.append(
+                f'<path d="M{x1:.1f} {y1:.1f} Q{qx:.1f} {qy:.1f} {x2:.1f} {y2:.1f}" fill="none" stroke="{stroke}" stroke-width="{sw}" opacity="{opacity}"{dash}/>'
+            )
+
+    # Nodes
+    for nid in ids_list:
+        n = by_id[nid]
+        nx, ny = pos[nid]
+        cid = n.get("comm")
+        col = MAP_PALETTE[cid % len(MAP_PALETTE)] if cid is not None else ui["muted"]
+        r = 4.6 + 11.4 * math.sqrt(max(0.0, n.get("pr", 0.0)) / max(0.001, max_pr))
+        if nid == focus["id"]:
+            parts.append(
+                f'<circle cx="{nx:.1f}" cy="{ny:.1f}" r="{r + 5.5:.1f}" fill="none" stroke="{ui["accent"]}" stroke-width="2" opacity="0.85"/>'
+            )
+        elif nid in bridge_node_ids:
+            parts.append(
+                f'<circle cx="{nx:.1f}" cy="{ny:.1f}" r="{r + 2.8:.1f}" fill="none" stroke="{ui["bridge"]}" stroke-width="1.3" opacity="0.85"/>'
+            )
+        parts.append(
+            f'<circle cx="{nx:.1f}" cy="{ny:.1f}" r="{r:.1f}" fill="{col}" stroke="{ui["bg"]}" stroke-width="1.2"/>'
+        )
+
+    # Non-overlapping pill labels for top hubs & bridges
+    label_candidates = sorted(
+        ids_list,
+        key=lambda nid: (
+            0 if nid == focus["id"] else 1,
+            -by_id[nid].get("pr", 0.0),
+            0 if nid in bridge_node_ids else 1,
+        ),
+    )
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    fx, fy = pos[focus["id"]]
+    fr = 4.6 + 11.4 * math.sqrt(max(0.0, focus.get("pr", 0.0)) / max(0.001, max_pr)) + 6.0
+    focus_circle_box = (fx - fr, fy - fr, fx + fr, fy + fr)
+    labels_drawn = 0
+    for nid in label_candidates:
+        if labels_drawn >= 11:
+            break
+        n = by_id[nid]
+        nx, ny = pos[nid]
+        r = 4.6 + 11.4 * math.sqrt(max(0.0, n.get("pr", 0.0)) / max(0.001, max_pr))
+        lbl = n["name"]
+        if len(lbl) > 22:
+            lbl = lbl.rsplit("::", 1)[-1][:21]
+        lw = len(lbl) * 6.4 + 12.0
+        lh = 17.0
+        lx = max(stage_x + 10.0, min(stage_x + stage_w - lw - 10.0, nx - lw * 0.5))
+        ly = ny - r - lh - 5.0
+        if ly < stage_y + 8.0:
+            ly = ny + r + 5.0
+        box = (lx - 4.0, ly - 3.0, lx + lw + 4.0, ly + lh + 3.0)
+        check_boxes = placed_boxes if nid == focus["id"] else [*placed_boxes, focus_circle_box]
+        if any(not (box[2] < b[0] or box[0] > b[2] or box[3] < b[1] or box[1] > b[3]) for b in check_boxes):
+            continue
+        placed_boxes.append(box)
+        labels_drawn += 1
+        b_stroke = ui["accent"] if nid == focus["id"] else (ui["bridge"] if nid in bridge_node_ids else ui["border"])
+        parts.append(
+            f'<rect x="{lx:.1f}" y="{ly:.1f}" width="{lw:.1f}" height="{lh:.1f}" rx="5" fill="{ui["label_bg"]}" fill-opacity="0.92" stroke="{b_stroke}" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{lx + lw * 0.5:.1f}" y="{ly + 12.2:.1f}" class="m" style="font-size:10.5px" font-weight="600" fill="{ui["text"]}" text-anchor="middle">{esc(lbl)}</text>'
+        )
+
+    # Canvas bottom hint pill
+    parts.append(
+        f'<rect x="16" y="562" width="444" height="22" rx="6" fill="{ui["panel"]}" fill-opacity="0.92" stroke="{ui["border"]}"/>'
+    )
+    parts.append(
+        f'<text x="26" y="576.5" class="s" style="font-size:10.8px" fill="{ui["muted"]}">Drag to pan · Scroll to zoom · Drag nodes · / Search · R Reset · Esc Clear</text>'
+    )
+    parts.append("</g>")
+
+    # Right Inspector Sidebar (x=724..1036)
+    sx = 724.0
+    parts.append(f'<rect x="{sx}" y="85" width="312" height="511" fill="{ui["panel"]}"/>')
+    parts.append(f'<line x1="{sx}" y1="84" x2="{sx}" y2="596" stroke="{ui["border"]}"/>')
+
+    # Selected hub header
+    parts.append(
+        f'<text x="{sx + 14}" y="108" class="s" style="font-size:10.5px" font-weight="700" fill="{ui["muted"]}">SELECTED HUB</text>'
+    )
+    parts.append(
+        f'<text x="{sx + 14}" y="129" class="s" style="font-size:14.5px" font-weight="700" fill="{ui["text"]}">{esc(focus["name"])}</text>'
+    )
+    loc_str = f"{focus['file']}:{focus['start']}-{focus['end']}"
+    if len(loc_str) > 41:
+        loc_str = "…" + loc_str[-40:]
+    parts.append(f'<text x="{sx + 14}" y="146" class="m" style="font-size:10.2px" fill="{ui["muted"]}">{esc(loc_str)}</text>')
+
+    # Badges
+    bx = sx + 14.0
+    for badge_text, b_color in [
+        (focus["kind"], ui["text"]),
+        (focus["lang"], ui["text"]),
+        ("Hub #1", ui["accent"]),
+        ("Bridge", ui["bridge"]),
+    ]:
+        bw = len(badge_text) * 6.5 + 16.0
+        parts.append(
+            f'<rect x="{bx:.1f}" y="156" width="{bw:.1f}" height="20" rx="10" fill="{ui["panel2"]}" stroke="{ui["border"]}"/>'
+        )
+        parts.append(
+            f'<text x="{bx + bw * 0.5:.1f}" y="169.5" class="s" style="font-size:10.5px" font-weight="600" fill="{b_color}" text-anchor="middle">{esc(badge_text)}</text>'
+        )
+        bx += bw + 6.0
+
+    # 2x2 KV metric cards
+    kv_cards = [
+        ("Centrality", f"{focus.get('pr', 0.0):.2f}"),
+        ("Callers (in)", f"{focus.get('in_deg', 0):,}"),
+        ("Caller files", f"{focus.get('caller_files', 0):,}"),
+        ("Caller areas", f"{focus.get('caller_areas', 0):,}"),
+    ]
+    for idx_k, (k_lbl, k_val) in enumerate(kv_cards):
+        col_i, row_i = idx_k % 2, idx_k // 2
+        kx = sx + 14.0 + col_i * 144.0
+        ky = 188.0 + row_i * 52.0
+        parts.append(
+            f'<rect x="{kx:.1f}" y="{ky:.1f}" width="136" height="44" rx="7" fill="{ui["panel2"]}" stroke="{ui["border"]}"/>'
+        )
+        parts.append(
+            f'<text x="{kx + 10:.1f}" y="{ky + 16:.1f}" class="s" style="font-size:10.5px" fill="{ui["muted"]}">{k_lbl}</text>'
+        )
+        parts.append(
+            f'<text x="{kx + 10:.1f}" y="{ky + 34:.1f}" class="s" style="font-size:13.5px" font-weight="700" fill="{ui["text"]}">{k_val}</text>'
+        )
+
+    # CLI commands box
+    parts.append(
+        f'<text x="{sx + 14}" y="312" class="s" style="font-size:10.5px" font-weight="700" fill="{ui["muted"]}">NEXT COMMANDS</text>'
+    )
+    cli_cmds = [
+        f"justless query {focus['name']}",
+        f"justless map --explain {focus['name']}",
+        "justless map --html --changed",
+    ]
+    for idx_cmd, ctext in enumerate(cli_cmds):
+        cy_cmd = 320.0 + idx_cmd * 31.0
+        if len(ctext) > 37:
+            ctext = ctext[:36] + "…"
+        parts.append(
+            f'<rect x="{sx + 14}" y="{cy_cmd:.1f}" width="284" height="25" rx="6" fill="{ui["panel2"]}" stroke="{ui["border"]}"/>'
+        )
+        parts.append(
+            f'<text x="{sx + 22}" y="{cy_cmd + 16.5:.1f}" class="m" style="font-size:10.5px" fill="{ui["text"]}">{esc(ctext)}</text>'
+        )
+
+    # Top cross-community bridges list (deduplicated by displayed pair)
+    parts.append(
+        f'<text x="{sx + 14}" y="434" class="s" style="font-size:10.5px" font-weight="700" fill="{ui["muted"]}">TOP CROSS-COMMUNITY BRIDGES</text>'
+    )
+    shown_bridges: list[tuple[str, float]] = []
+    seen_pairs: set[str] = set()
+    for b in bridges:
+        fn_a = by_id.get(b["from"], {}).get("name", "?")
+        fn_b = by_id.get(b["to"], {}).get("name", "?")
+        short_a = fn_a.rsplit("::", 1)[-1]
+        short_b = fn_b.rsplit("::", 1)[-1]
+        pair_txt = f"{short_a} → {short_b}"
+        if pair_txt in seen_pairs:
+            pair_txt = f"{fn_a.split('::')[-2] if '::' in fn_a else short_a}::{short_a} → {short_b}"
+        if pair_txt in seen_pairs:
+            continue
+        seen_pairs.add(pair_txt)
+        shown_bridges.append((pair_txt, b.get("score", 0.0)))
+        if len(shown_bridges) >= 4:
+            break
+    for idx_b, (pair_txt, score_val) in enumerate(shown_bridges):
+        by_row = 442.0 + idx_b * 34.0
+        if len(pair_txt) > 30:
+            pair_txt = pair_txt[:29] + "…"
+        score_txt = f"{score_val:.1f}"
+        parts.append(
+            f'<rect x="{sx + 14}" y="{by_row:.1f}" width="284" height="28" rx="6" fill="{ui["panel2"]}" stroke="{ui["border"]}"/>'
+        )
+        parts.append(
+            f'<text x="{sx + 22}" y="{by_row + 18.0:.1f}" class="m" style="font-size:10.5px" fill="{ui["text"]}">{esc(pair_txt)}</text>'
+        )
+        parts.append(
+            f'<text x="{sx + 290}" y="{by_row + 18.0:.1f}" class="s" style="font-size:10.5px" font-weight="700" fill="{ui["bridge"]}" text-anchor="end">{score_txt}</text>'
+        )
+
+    parts.extend(["</g>", "</svg>\n"])
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 10. review-dark.svg & review-light.svg (1000xH)
+# ---------------------------------------------------------------------------
+def render_review_svg(cap: dict[str, Any], theme_name: str) -> str:
+    t = THEMES[theme_name]
+    cw = 7.2
+    lh = 16.0
+    left_cols = 58
+    right_cols = 62
+
+    # Pick high-signal lines from `justless review --base HEAD~2` so the full structure fits cleanly
+    jl_lines = cap["jl_lines"]
+    shown_right: list[tuple[str, bool]] = []
+    in_run = False
+    for ln in jl_lines:
+        if ln.startswith("Run ·"):
+            shown_right.append((ln, True))
+            in_run = True
+            continue
+        if in_run:
+            if ln.startswith("  ") and not ln.startswith("  …"):
+                if not any(s.startswith("  cargo test") for s, _ in shown_right):
+                    shown_right.append((ln[:94] + ("…" if len(ln) > 94 else ""), False))
+                continue
+            in_run = False
+        if ln.startswith("Diff summary"):
+            shown_right.append((ln, True))
+            continue
+        is_hdr = ln.startswith((
+            "Review [",
+            "Changed symbols",
+            "Blast radius",
+            "Coverage gaps",
+            "Tests ·",
+            "Next:",
+        ))
+        shown_right.append((ln, is_hdr))
+        if len(shown_right) >= 25:
+            break
+
+    r_segs: list[tuple[int, str, bool]] = []
+    for ln, is_hdr in shown_right:
+        for indent, seg in wrap_mono(ln, right_cols):
+            r_segs.append((indent, seg, is_hdr))
+
+    right_h = int(90 + len(r_segs) * lh + 18)
+
+    # Left side: raw `git diff HEAD~2` sample + elision + what's missing
+    raw_lines = cap["raw_lines"]
+    head_raw = raw_lines[:12]
+    mid_start = min(len(raw_lines) // 2, max(12, len(raw_lines) - 18))
+    mid_raw = raw_lines[mid_start : mid_start + 8]
+    left_head_segs: list[tuple[int, str]] = []
+    for ln in head_raw:
+        left_head_segs.extend(wrap_mono(ln, left_cols))
+    left_mid_segs: list[tuple[int, str]] = []
+    for ln in mid_raw:
+        left_mid_segs.extend(wrap_mono(ln, left_cols))
+
+    elide_1 = max(0, mid_start - len(head_raw))
+    elide_2 = max(0, len(raw_lines) - (mid_start + len(mid_raw)))
+
+    notes_y = 4 + right_h + 36
+    left_min_h = int(
+        90 + len(left_head_segs) * lh + 30 + len(left_mid_segs) * lh + 32 + 72
+    )
+    total_h = max(left_min_h + 16, notes_y + 92)
+    left_h = total_h - 12
+
+    ratio_s = fmt_ratio(cap["raw_bytes"], cap["jl_bytes"])
+    aria = (
+        f"Before and after justless review: raw git diff HEAD~2 is {len(raw_lines):,} lines "
+        f"({cap['raw_bytes']:,} bytes) of flat hunks with no blast radius or coverage gaps. "
+        f"justless review --base HEAD~2 delivers one {len(jl_lines)}-line ({cap['jl_bytes']:,} bytes, "
+        f"{ratio_s}) PR blast-radius dossier with hub/bridge risk, dependents, coverage gaps, and test commands."
+    )
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 {total_h}" width="1000" height="{total_h}" role="img" aria-label="{esc(aria)}">',
+        "<title>Before and after justless: PR blast-radius review</title>",
+        f"<style>.s{{font-family:{SANS_FONT};font-size:13.5px}}.m{{font-family:{MONO_FONT};font-size:12px;white-space:pre}}</style>",
+        '<g xml:space="preserve">',
+    ]
+
+    # Left card
+    parts.extend(
+        card_chrome(
+            4,
+            4,
+            472,
+            left_h,
+            "Without justless",
+            f" · {len(raw_lines):,} lines · {fmt_kb(cap['raw_bytes'])}",
+            t,
+        )
+    )
+    parts.append(
+        f'<text x="20" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">git diff HEAD~2</tspan></text>'
+    )
+    ly = 90.0
+    for indent, seg in left_head_segs:
+        parts.append(f'<text x="{20 + indent * cw:.1f}" y="{ly:.1f}" class="m" fill="{t["fg"]}">{esc(seg)}</text>')
+        ly += lh
+    ly += 4.0
+    parts.extend(elision_divider(20, 460, ly, f"… {elide_1:,} more diff lines", t))
+    ly += 26.0
+    for indent, seg in left_mid_segs:
+        parts.append(f'<text x="{20 + indent * cw:.1f}" y="{ly:.1f}" class="m" fill="{t["fg"]}">{esc(seg)}</text>')
+        ly += lh
+    ly += 4.0
+    parts.extend(elision_divider(20, 460, ly, f"… {elide_2:,} more diff lines", t))
+    ly += 30.0
+    parts.append(
+        f'<rect x="16" y="{ly - 14:.1f}" width="448" height="58" rx="8" fill="{t["recessed_bg"]}" stroke="{t["border"]}" stroke-dasharray="4 3"/>'
+    )
+    parts.append(
+        f'<text x="28" y="{ly + 4:.1f}" class="s" style="font-size:12.5px" font-weight="600" fill="{t["muted"]}">Flat patch only — agent still has to grep manually:</text>'
+    )
+    parts.append(
+        f'<text x="28" y="{ly + 24:.1f}" class="s" style="font-size:12px" fill="{t["muted"]}">no hub/bridge risk · no reverse blast radius · no test gaps</text>'
+    )
+
+    # Right card
+    parts.extend(
+        card_chrome(
+            496,
+            4,
+            500,
+            right_h,
+            "With justless",
+            f" · {len(jl_lines)} lines · {fmt_kb_header(cap['jl_bytes'])}",
+            t,
+            accent_border=True,
+        )
+    )
+    parts.append(
+        f'<text x="512" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">justless review --base HEAD~2</tspan></text>'
+    )
+    # Highlight the first headline block (`Review [...] · risk: ...`)
+    headline_rows = 0
+    for _, _, is_hdr in r_segs:
+        if headline_rows == 0 or (headline_rows < 3 and is_hdr):
+            headline_rows += 1
+        else:
+            break
+    parts.append(
+        f'<rect x="504" y="79" width="484" height="{headline_rows * lh + 4:.1f}" rx="4" fill="{t["pill_bg"]}"/>'
+    )
+    ry = 90.0
+    for indent, seg, is_hdr in r_segs:
+        fill = t["accent"] if (is_hdr and indent == 0 and ry > 90.0 + headline_rows * lh) else t["fg"]
+        weight = ' font-weight="600"' if is_hdr else ""
+        parts.append(
+            f'<text x="{512 + indent * cw:.1f}" y="{ry:.1f}" class="m"{weight} fill="{fill}">{esc(seg)}</text>'
+        )
+        ry += lh
+
+    parts.extend([
+        f'<text x="512" y="{notes_y}" class="s" style="font-size:15px" font-weight="600" fill="{t["fg"]}">One budgeted PR dossier: {fmt_kb(cap["raw_bytes"])} → {fmt_kb(cap["jl_bytes"])} ({ratio_s})</text>',
+        f'<text x="512" y="{notes_y + 22}" class="s" style="font-size:13px" fill="{t["muted"]}">Semantic diff + 18 lockfiles, hub/bridge risk, reverse dependents,</text>',
+        f'<text x="512" y="{notes_y + 42}" class="s" style="font-size:13px" fill="{t["muted"]}">untested changed symbols, and ready-to-run affected test commands.</text>',
+    ])
+
+    parts.extend(["</g>", "</svg>\n"])
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 11. refactor-dark.svg & refactor-light.svg (1000xH)
+# ---------------------------------------------------------------------------
+def render_refactor_svg(cap: dict[str, Any], theme_name: str) -> str:
+    t = THEMES[theme_name]
+    cw = 7.2
+    lh = 16.5
+    cols = 60
+
+    ren_segs: list[tuple[int, str, bool]] = []
+    for idx, ln in enumerate(cap["rename_lines"]):
+        for indent, seg in wrap_mono(ln, cols):
+            ren_segs.append((indent, seg, idx == 0))
+
+    mv_segs: list[tuple[int, str, bool]] = []
+    for idx, ln in enumerate(cap["move_lines"]):
+        for indent, seg in wrap_mono(ln, cols):
+            mv_segs.append((indent, seg, idx == 0))
+
+    body_rows = max(len(ren_segs), len(mv_segs))
+    card_h = int(106 + body_rows * lh + 98)
+    total_h = card_h + 12
+
+    aria = (
+        "Deterministic AST-safe refactoring with justless rename and justless move: "
+        "workspace-wide rename across TypeScript files with path-bound revisions and zero LSP daemon, "
+        "alongside atomic file move with parser-verified import rewriting and full rollback."
+    )
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 {total_h}" width="1000" height="{total_h}" role="img" aria-label="{esc(aria)}">',
+        "<title>justless rename &amp; justless move: deterministic AST-safe refactoring</title>",
+        f"<style>.s{{font-family:{SANS_FONT};font-size:13.5px}}.m{{font-family:{MONO_FONT};font-size:12px;white-space:pre}}</style>",
+        '<g xml:space="preserve">',
+    ]
+
+    cards = [
+        (
+            4,
+            484,
+            "AST-safe rename",
+            " · zero LSP daemon",
+            "justless rename formatOrder renderOrder --dry-run",
+            ren_segs,
+            [
+                "Rust syn + 25 Tree-sitter langs · comments & strings untouched",
+                "Path-bound revisions · syntax gate · full rollback on error",
+            ],
+        ),
+        (
+            512,
+            484,
+            "Atomic file move",
+            " · parser-verified imports",
+            "justless move frontend/format.ts frontend/render/format.ts --dry-run",
+            mv_segs,
+            [
+                "Rewrites parser-verified import specifiers & module paths",
+                "Unverified paths go to needs_manual_review · full rollback",
+            ],
+        ),
+    ]
+
+    for x0, w, title_b, title_m, cmd, segs, bullets in cards:
+        parts.extend(card_chrome(x0, 4, w, card_h, title_b, title_m, t, accent_border=True))
+        cmd_segs = wrap_mono(cmd, cols - 2)
+        cy = 70.0
+        for idx_c, (indent, seg) in enumerate(cmd_segs):
+            if idx_c == 0:
+                parts.append(
+                    f'<text x="{x0 + 16}" y="{cy:.1f}" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">{esc(seg)}</tspan></text>'
+                )
+            else:
+                parts.append(
+                    f'<text x="{x0 + 16 + (indent + 2) * cw:.1f}" y="{cy:.1f}" class="m" fill="{t["fg"]}" font-weight="600">{esc(seg)}</text>'
+                )
+            cy += lh
+        cy += 6.0
+        # Highlight first output line (`[rename dry-run]` / `[move dry-run]`)
+        hl_rows = sum(1 for _, _, is_hl in segs if is_hl)
+        if hl_rows > 0:
+            parts.append(
+                f'<rect x="{x0 + 8}" y="{cy - 12:.1f}" width="{w - 16}" height="{hl_rows * lh + 4:.1f}" rx="4" fill="{t["pill_bg"]}"/>'
+            )
+        for indent, seg, is_hl in segs:
+            weight = ' font-weight="600"' if is_hl else ""
+            parts.append(
+                f'<text x="{x0 + 16 + indent * cw:.1f}" y="{cy:.1f}" class="m"{weight} fill="{t["fg"]}">{esc(seg)}</text>'
+            )
+            cy += lh
+        # Guarantee box pinned cleanly to bottom of card
+        box_y = card_h - 66.0
+        parts.append(
+            f'<rect x="{x0 + 12}" y="{box_y:.1f}" width="{w - 24}" height="54" rx="8" fill="{t["recessed_bg"]}" stroke="{t["border"]}"/>'
+        )
+        for idx_b, btxt in enumerate(bullets):
+            parts.append(
+                f'<text x="{x0 + 22}" y="{box_y + 21 + idx_b * 20:.1f}" class="s" style="font-size:11.2px" fill="{t["muted"]}">✓  {esc(btxt)}</text>'
+            )
+
+    parts.extend(["</g>", "</svg>\n"])
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 12. affected-dark.svg & affected-light.svg (1000xH)
+# ---------------------------------------------------------------------------
+def render_affected_svg(cap: dict[str, Any], theme_name: str) -> str:
+    t = THEMES[theme_name]
+    cw = 7.2
+    lh = 16.0
+    cols = 60
+
+    # Left: `justless test --affected --dry-run` (top 11 lines capture selection + evidence)
+    dry_lines = cap["dry_lines"][:10]
+    left_segs: list[tuple[int, str, bool]] = []
+    for ln in dry_lines:
+        is_hl = ln.startswith(("cargo · subset", "Start "))
+        for indent, seg in wrap_mono(ln, cols):
+            left_segs.append((indent, seg, is_hl))
+
+    # Right: `justless test --compare HEAD` combining key failure lines + base triage summary
+    cmp_out = [ln for ln in cap["compare_stdout"] if ln.strip()]
+    cmp_err = [ln for ln in cap["compare_stderr"] if ln.strip()]
+    right_lines: list[tuple[str, bool]] = []
+    for ln in cmp_out:
+        if ln.startswith(("Tests ·", "1 test(s):", "2 test(s):", "3 test(s):", "4 test(s):", "5 test(s):", "test result:", "  tests::", "  tax::", "  preexisting")):
+            right_lines.append((ln, False))
+        if len(right_lines) >= 6:
+            break
+    for ln in cmp_err:
+        if ln.startswith(("[justless run-", "Full suite", "Compare with", "  New failure", "  Changed", "  Already failing")):
+            is_hl = ln.startswith(("Compare with", "  New failure", "  Already failing"))
+            right_lines.append((ln, is_hl))
+
+    right_segs: list[tuple[int, str, bool]] = []
+    for ln, is_hl in right_lines:
+        for indent, seg in wrap_mono(ln, cols):
+            right_segs.append((indent, seg, is_hl))
+
+    body_rows = max(len(left_segs), len(right_segs))
+    card_h = int(106 + body_rows * lh + 74)
+    total_h = card_h + 12
+
+    aria = (
+        "Polyglot affected test selection and baseline failure triage: "
+        "justless test --affected selects only the 7 of 21 tests reachable from a change in ledger/src/tax.rs "
+        "with call-graph evidence, while justless test --compare HEAD separates new regressions from "
+        "pre-existing baseline failures in a temporary Git worktree."
+    )
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 {total_h}" width="1000" height="{total_h}" role="img" aria-label="{esc(aria)}">',
+        "<title>justless test --affected &amp; --compare: blast-radius test selection and triage</title>",
+        f"<style>.s{{font-family:{SANS_FONT};font-size:13.5px}}.m{{font-family:{MONO_FONT};font-size:12px;white-space:pre}}</style>",
+        '<g xml:space="preserve">',
+    ]
+
+    panels = [
+        (
+            4,
+            484,
+            "Affected test subset",
+            " · 18 runners",
+            "justless test --affected --dry-run",
+            left_segs,
+            "Always labeled as a subset · widens or falls back with a reason",
+        ),
+        (
+            512,
+            484,
+            "Baseline failure triage",
+            " · temporary worktree",
+            "justless test --compare HEAD",
+            right_segs,
+            "Reruns only failures at merge-base · separates new vs baseline",
+        ),
+    ]
+
+    for x0, w, title_b, title_m, cmd, segs, footer_note in panels:
+        parts.extend(card_chrome(x0, 4, w, card_h, title_b, title_m, t, accent_border=True))
+        parts.append(
+            f'<text x="{x0 + 16}" y="70" class="m"><tspan fill="{t["accent"]}" font-weight="700">$ </tspan><tspan fill="{t["fg"]}" font-weight="600">{esc(cmd)}</tspan></text>'
+        )
+        cy = 92.0
+        for indent, seg, is_hl in segs:
+            if is_hl:
+                parts.append(
+                    f'<rect x="{x0 + 8}" y="{cy - 11.5:.1f}" width="{w - 16}" height="{lh:.1f}" rx="3" fill="{t["pill_bg"]}"/>'
+                )
+            weight = ' font-weight="600"' if is_hl else ""
+            parts.append(
+                f'<text x="{x0 + 16 + indent * cw:.1f}" y="{cy:.1f}" class="m"{weight} fill="{t["fg"]}">{esc(seg)}</text>'
+            )
+            cy += lh
+        box_y = card_h - 46.0
+        parts.append(
+            f'<rect x="{x0 + 12}" y="{box_y:.1f}" width="{w - 24}" height="34" rx="8" fill="{t["recessed_bg"]}" stroke="{t["border"]}"/>'
+        )
+        parts.append(
+            f'<text x="{x0 + 22}" y="{box_y + 21.5:.1f}" class="s" style="font-size:11.2px" fill="{t["muted"]}">✓  {esc(footer_note)}</text>'
+        )
+
+    parts.extend(["</g>", "</svg>\n"])
+    return "\n".join(parts)
 
 
 def rasterize_qa(svg_paths: list[Path], qa_dir: Path) -> None:
@@ -2031,6 +2953,10 @@ def generate_assets(
             f"query-{theme}.svg": render_query_svg(caps["query"], theme),
             f"statusline-{theme}.svg": render_statusline_svg(theme),
             f"how-it-works-{theme}.svg": render_how_it_works_svg(theme),
+            f"map-html-{theme}.svg": render_map_html_svg(caps["map_html"], theme),
+            f"review-{theme}.svg": render_review_svg(caps["review"], theme),
+            f"refactor-{theme}.svg": render_refactor_svg(caps["refactor"], theme),
+            f"affected-{theme}.svg": render_affected_svg(caps["affected"], theme),
         }
         for name, svg_text in outputs.items():
             path = out_dir / name

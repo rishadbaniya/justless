@@ -57,12 +57,28 @@ justless review --base main                    # semantic diff, lockfiles, hubs,
 justless pack "What breaks if I rename purchase_orders?"
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/map-html-dark.svg">
+  <img src="assets/map-html-light.svg" alt="Offline interactive HTML5 Canvas code-graph explorer produced by justless map --html: community clusters, PageRank hubs, cross-community bridges, search bar, and symbol inspector sidebar." width="100%">
+</picture>
+
+<sub>Offline interactive graph from <code>justless map --html</code> (zero CDN, single self-contained HTML file). Add <code>--changed</code> to highlight the blast radius of your Git diff.</sub>
+
 <details>
-<summary><strong>See before &amp; after:</strong> <code>justless query would_route</code> — 202.9 KB → 1.5 KB (<strong>133× smaller</strong>)</summary>
+<summary><strong>See before &amp; after:</strong> <code>justless review --base HEAD~2</code> — 58.5 KB flat diff → 3.9 KB PR blast-radius dossier (<strong>15× smaller</strong>)</summary>
+<br>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/review-dark.svg">
+  <img src="assets/review-light.svg" alt="Before and after justless review: 58.5 KB flat git diff vs 3.9 KB PR blast-radius dossier with hub/bridge risk, reverse dependents, untested symbols, and affected test commands." width="100%">
+</picture>
+</details>
+
+<details>
+<summary><strong>See before &amp; after:</strong> <code>justless query would_route</code> — 254.8 KB → 2.2 KB (<strong>115× smaller</strong>)</summary>
 <br>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/query-dark.svg">
-  <img src="assets/query-light.svg" alt="Before and after justless query: 5,232 lines (202.9 KB) from rg and cat vs 15 lines (1,560 bytes) from justless query would_route (133x fewer bytes)." width="100%">
+  <img src="assets/query-light.svg" alt="Before and after justless query: 6,530 lines (254.8 KB) from rg and cat vs 18 lines (2,277 bytes) from justless query would_route (115x fewer bytes)." width="100%">
 </picture>
 </details>
 
@@ -78,12 +94,17 @@ justless rename old_fn compute_score --dry-run # workspace-wide AST-safe rename 
 justless move src/old.ts src/new.ts --dry-run  # atomic file move + parser-verified import rewrites & rollback
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/refactor-dark.svg">
+  <img src="assets/refactor-light.svg" alt="Side-by-side justless rename and justless move dry-run output showing workspace-wide AST-safe TypeScript rename with path-bound revisions and atomic file move with parser-verified import rewriting." width="100%">
+</picture>
+
 <details>
-<summary><strong>See before &amp; after:</strong> <code>justless read --outline</code> + <code>expand</code> — 267.2 KB → 1.6 KB (<strong>171× smaller</strong>)</summary>
+<summary><strong>See before &amp; after:</strong> <code>justless read --outline</code> + <code>expand</code> — 327.5 KB → 1.7 KB (<strong>194× smaller</strong>)</summary>
 <br>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/outline-dark.svg">
-  <img src="assets/outline-light.svg" alt="Before and after justless read --outline: 1,142 lines (267.2 KB) vs 43-line outline (1.6 KB, 171x smaller), followed by exact byte-for-byte expand." width="100%">
+  <img src="assets/outline-light.svg" alt="Before and after justless read --outline: 1,319 lines (327.5 KB) vs 43-line outline (1.7 KB, 194x smaller), followed by exact byte-for-byte expand." width="100%">
 </picture>
 </details>
 
@@ -106,6 +127,11 @@ justless test --affected                       # run minimal reachable subset (l
 justless test --compare main                   # classify failures as new, changed, or already failing on main
 justless test --why run-ID                     # explain why a recorded run selected each test
 ```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/affected-dark.svg">
+  <img src="assets/affected-light.svg" alt="Side-by-side justless test --affected dry-run selecting 7 of 21 reachable tests with call-graph evidence and justless test --compare HEAD separating new regressions from pre-existing baseline failures." width="100%">
+</picture>
 
 ### 5. Request-boundary context proxy & lossless tool-result recall
 Cut live-turn bloat and retire stale/duplicate tool outputs without busting prompt caches, across Anthropic, OpenAI (`/v1/chat/completions` & `/v1/responses`), and Gemini — with SHA-256 prefix-drift tracking and exact recall:
@@ -158,6 +184,15 @@ Offline measurements with the release binary ([full 26-workload suite & methodol
 | Three-turn repair task (provider input tokens) | 22.4–22.8k | ~2.85k | **8×** |
 
 Originals remain recoverable and exit statuses match on every run. Warm `query` runs in `17.7 ms` and warm `map` in `34.3 ms`. On small tasks where models already keep tool output under ~9 KB, controlled runs show no net difference — Justless pays off on noisy commands, large files, and long sessions. [Benchmarks](docs/benchmarks.md) · [How it compares](docs/comparison.md)
+
+<details>
+<summary><strong>See workload chart:</strong> raw vs. justless bytes across reproducible benchmark workloads</summary>
+<br>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/savings-dark.svg">
+  <img src="assets/savings-light.svg" alt="Paired bar chart of raw bytes vs justless bytes across reproducible benchmark workloads." width="100%">
+</picture>
+</details>
 
 ## How it works
 

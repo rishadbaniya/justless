@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1168" width="1000" height="1168" role="img" aria-label="Before and after justless review: raw git diff HEAD~2 is 959 lines (59,952 bytes) of flat hunks with no blast radius or coverage gaps. justless review --base HEAD~2 delivers one 33-line (4,037 bytes, 15×) PR blast-radius dossier with hub/bridge risk, dependents, coverage gaps, and test commands.">
+<title>Before and after justless: PR blast-radius review</title>
+<style>.s{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif;font-size:13.5px}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace;font-size:12px;white-space:pre}</style>
+<g xml:space="preserve">
+<rect x="4" y="4" width="472" height="1156" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<circle cx="24" cy="24" r="5.5" fill="#3d444d"/>
+<circle cx="40" cy="24" r="5.5" fill="#3d444d"/>
+<circle cx="56" cy="24" r="5.5" fill="#3d444d"/>
+<text x="80" y="29" class="s"><tspan font-weight="600" fill="#e6edf3">Without justless</tspan><tspan fill="#9198a1"> · 959 lines · 58.5 KB</tspan></text>
+<line x1="4" y1="44" x2="476" y2="44" stroke="#30363d"/>
+<text x="20" y="70" class="m"><tspan fill="#9b7bff" font-weight="700">$ </tspan><tspan fill="#e6edf3" font-weight="600">git diff HEAD~2</tspan></text>
+<text x="20.0" y="90.0" class="m" fill="#e6edf3">diff --git a/README.md b/README.md</text>
+<text x="20.0" y="106.0" class="m" fill="#e6edf3">index bcc351f..68ecc01 100644</text>
+<text x="20.0" y="122.0" class="m" fill="#e6edf3">--- a/README.md</text>
+<text x="20.0" y="138.0" class="m" fill="#e6edf3">+++ b/README.md</text>
+<text x="20.0" y="154.0" class="m" fill="#e6edf3">@@ -5,49 +5,143 @@</text>
+<text x="20.0" y="170.0" class="m" fill="#e6edf3"> &lt;h1 align=&quot;center&quot;&gt;justless&lt;/h1&gt;</text>
+<text x="20.0" y="186.0" class="m" fill="#e6edf3"> </text>
+<text x="20.0" y="202.0" class="m" fill="#e6edf3"> &lt;p align=&quot;center&quot;&gt;</text>
+<text x="20.0" y="218.0" class="m" fill="#e6edf3">-  &lt;strong&gt;Less context for your coding agent. Exact </text>
+<text x="34.4" y="234.0" class="m" fill="#e6edf3">originals on demand.&lt;/strong&gt;&lt;br&gt;</text>
+<text x="20.0" y="250.0" class="m" fill="#e6edf3">-  A local, offline Rust CLI that compacts command output, </text>
+<text x="34.4" y="266.0" class="m" fill="#e6edf3">answers codebase questions from a local code graph, </text>
+<text x="34.4" y="282.0" class="m" fill="#e6edf3">outlines large files, and retires stale tool results.</text>
+<text x="20.0" y="298.0" class="m" fill="#e6edf3">+  &lt;strong&gt;One local Rust binary for your coding agent's </text>
+<text x="34.4" y="314.0" class="m" fill="#e6edf3">entire context layer. Exact originals on </text>
+<text x="34.4" y="330.0" class="m" fill="#e6edf3">demand.&lt;/strong&gt;&lt;br&gt;</text>
+<text x="20.0" y="346.0" class="m" fill="#e6edf3">+  Command compaction · 26-language code graph &amp;amp; HTML </text>
+<text x="34.4" y="362.0" class="m" fill="#e6edf3">map · PR blast-radius review · affected tests · </text>
+<text x="34.4" y="378.0" class="m" fill="#e6edf3">progressive outlines &amp;amp; AST-safe rename/move · </text>
+<text x="34.4" y="394.0" class="m" fill="#e6edf3">cache-safe API proxy · built-in secret redaction · </text>
+<text x="34.4" y="410.0" class="m" fill="#e6edf3">analytics &amp;amp; self-learning.</text>
+<line x1="20.0" y1="430.0" x2="151.4" y2="430.0" stroke="#30363d" stroke-dasharray="4 4"/>
+<line x1="328.6" y1="430.0" x2="460.0" y2="430.0" stroke="#30363d" stroke-dasharray="4 4"/>
+<rect x="151.4" y="419.0" width="177.2" height="22" rx="11" fill="#2a2150"/>
+<text x="240.0" y="434.5" class="m" text-anchor="middle" fill="#e6edf3" font-weight="600">… 467 more diff lines</text>
+<text x="20.0" y="456.0" class="m" fill="#e6edf3">+            &quot;toolCall&quot;: {&quot;name&quot;: &quot;run_command&quot;, &quot;args&quot;: </text>
+<text x="34.4" y="472.0" class="m" fill="#e6edf3">{&quot;CommandLine&quot;: &quot;python3 secret.py&quot;}}</text>
+<text x="20.0" y="488.0" class="m" fill="#e6edf3">+        });</text>
+<text x="20.0" y="504.0" class="m" fill="#e6edf3">+        assert!(super::preview_command(&amp;ws, Agent::Agy, </text>
+<text x="34.4" y="520.0" class="m" fill="#e6edf3">&amp;excluded_input).is_none());</text>
+<text x="20.0" y="536.0" class="m" fill="#e6edf3">+</text>
+<text x="20.0" y="552.0" class="m" fill="#e6edf3">+        // Wildcard `route_commands = [&quot;^&quot;]` refuses </text>
+<text x="34.4" y="568.0" class="m" fill="#e6edf3">`justless` itself and shell builtins.</text>
+<text x="20.0" y="584.0" class="m" fill="#e6edf3">+        fs::write(root.join(&quot;.justless.toml&quot;), </text>
+<text x="34.4" y="600.0" class="m" fill="#e6edf3">&quot;route_commands = [\&quot;^\&quot;]\n&quot;).unwrap();</text>
+<text x="20.0" y="616.0" class="m" fill="#e6edf3">+        let routes = crate::rewrite::Routes::of(&amp;ws).unwr</text>
+<text x="34.4" y="632.0" class="m" fill="#e6edf3">ap();</text>
+<text x="20.0" y="648.0" class="m" fill="#e6edf3">+        for forbidden in [</text>
+<line x1="20.0" y1="668.0" x2="151.4" y2="668.0" stroke="#30363d" stroke-dasharray="4 4"/>
+<line x1="328.6" y1="668.0" x2="460.0" y2="668.0" stroke="#30363d" stroke-dasharray="4 4"/>
+<rect x="151.4" y="657.0" width="177.2" height="22" rx="11" fill="#2a2150"/>
+<text x="240.0" y="672.5" class="m" text-anchor="middle" fill="#e6edf3" font-weight="600">… 472 more diff lines</text>
+<rect x="16" y="684.0" width="448" height="58" rx="8" fill="#0d1117" stroke="#30363d" stroke-dasharray="4 3"/>
+<text x="28" y="702.0" class="s" style="font-size:12.5px" font-weight="600" fill="#9198a1">Flat patch only — agent still has to grep manually:</text>
+<text x="28" y="722.0" class="s" style="font-size:12px" fill="#9198a1">no hub/bridge risk · no reverse blast radius · no test gaps</text>
+<rect x="496" y="4" width="500" height="1036" rx="12" fill="#161b22" stroke="#9b7bff" stroke-width="1.5"/>
+<circle cx="516" cy="24" r="5.5" fill="#3d444d"/>
+<circle cx="532" cy="24" r="5.5" fill="#3d444d"/>
+<circle cx="548" cy="24" r="5.5" fill="#3d444d"/>
+<text x="572" y="29" class="s"><tspan font-weight="600" fill="#9b7bff">With justless</tspan><tspan fill="#9198a1"> · 33 lines · 4,037 B</tspan></text>
+<line x1="496" y1="44" x2="996" y2="44" stroke="#30363d"/>
+<text x="512" y="70" class="m"><tspan fill="#9b7bff" font-weight="700">$ </tspan><tspan fill="#e6edf3" font-weight="600">justless review --base HEAD~2</tspan></text>
+<rect x="504" y="79" width="484" height="52.0" rx="4" fill="#2a2150"/>
+<text x="512.0" y="90.0" class="m" font-weight="600" fill="#e6edf3">Review [base HEAD~2 @ 65f00fe] · risk: high (5 hubs, 12 </text>
+<text x="526.4" y="106.0" class="m" font-weight="600" fill="#e6edf3">bridges, 6 untested, 84 external dependents) · 10 files (6 </text>
+<text x="526.4" y="122.0" class="m" font-weight="600" fill="#e6edf3">source, 4 other) · +573 -45</text>
+<text x="512.0" y="138.0" class="m" font-weight="600" fill="#e6edf3">Changed symbols · 30</text>
+<text x="512.0" y="154.0" class="m" fill="#e6edf3">  workspace::Settings [struct] crates/justless_core/src/worksp</text>
+<text x="540.8" y="170.0" class="m" fill="#e6edf3">ace.rs:167-220 (+4 -0) [hub, bridge:4 communities]</text>
+<text x="512.0" y="186.0" class="m" fill="#e6edf3">  workspace::Settings::default [method] </text>
+<text x="540.8" y="202.0" class="m" fill="#e6edf3">crates/justless_core/src/workspace.rs:227-251 (+2 -1) </text>
+<text x="540.8" y="218.0" class="m" fill="#e6edf3">[hub, bridge:3 communities]</text>
+<text x="512.0" y="234.0" class="m" fill="#e6edf3">  workspace::Workspace::settings [method] </text>
+<text x="540.8" y="250.0" class="m" fill="#e6edf3">crates/justless_core/src/workspace.rs:732-775 (+3 -0) </text>
+<text x="540.8" y="266.0" class="m" fill="#e6edf3">[hub, bridge:19 communities]</text>
+<text x="512.0" y="282.0" class="m" fill="#e6edf3">  … +27 more</text>
+<text x="512.0" y="298.0" class="m" font-weight="600" fill="#9b7bff">Blast radius (≤2 hops) · 84 external dependents (40 at 1-hop, </text>
+<text x="526.4" y="314.0" class="m" font-weight="600" fill="#e6edf3">44 at 2-hop) · 5 hubs, 12 bridges</text>
+<text x="512.0" y="330.0" class="m" fill="#e6edf3">  [1-hop] testrun::run [function] </text>
+<text x="540.8" y="346.0" class="m" fill="#e6edf3">crates/justless_affected/src/testrun.rs:107-192 · call at </text>
+<text x="540.8" y="362.0" class="m" fill="#e6edf3">crates/justless_affected/src/testrun.rs:134 → </text>
+<text x="540.8" y="378.0" class="m" fill="#e6edf3">workspace::Workspace::settings [hub, bridge]</text>
+<text x="512.0" y="394.0" class="m" fill="#e6edf3">  [1-hop] agy_sessions::tally [function] </text>
+<text x="540.8" y="410.0" class="m" fill="#e6edf3">crates/justless_analytics/src/agy_sessions.rs:555-599 · </text>
+<text x="540.8" y="426.0" class="m" fill="#e6edf3">call at crates/justless_analytics/src/agy_sessions.rs:571 </text>
+<text x="540.8" y="442.0" class="m" fill="#e6edf3">→ agents::agy_would_route [hub, bridge]</text>
+<text x="512.0" y="458.0" class="m" fill="#e6edf3">  [1-hop] agy_sessions::stats_all [function] </text>
+<text x="540.8" y="474.0" class="m" fill="#e6edf3">crates/justless_analytics/src/agy_sessions.rs:601-659 · </text>
+<text x="540.8" y="490.0" class="m" fill="#e6edf3">call at crates/justless_analytics/src/agy_sessions.rs:630 </text>
+<text x="540.8" y="506.0" class="m" fill="#e6edf3">→ agents::agy_would_route [hub, bridge]</text>
+<text x="512.0" y="522.0" class="m" fill="#e6edf3">  … +81 more</text>
+<text x="512.0" y="538.0" class="m" font-weight="600" fill="#9b7bff">Coverage gaps · 6 untested changed symbols with 0 reachable </text>
+<text x="526.4" y="554.0" class="m" font-weight="600" fill="#e6edf3">tests</text>
+<text x="512.0" y="570.0" class="m" fill="#e6edf3">  ! cargo_tests::Scan::finish [method] </text>
+<text x="540.8" y="586.0" class="m" fill="#e6edf3">crates/justless_reports/src/cargo_tests.rs:1074-1124 (+2 </text>
+<text x="540.8" y="602.0" class="m" fill="#e6edf3">-1) [bridge] · 0 reachable tests</text>
+<text x="512.0" y="618.0" class="m" fill="#e6edf3">  ! cargo_tests::Scan::push_stream_notes [method] </text>
+<text x="540.8" y="634.0" class="m" fill="#e6edf3">crates/justless_reports/src/cargo_tests.rs:1000-1040 (+13 </text>
+<text x="540.8" y="650.0" class="m" fill="#e6edf3">-2) · 0 reachable tests</text>
+<text x="512.0" y="666.0" class="m" fill="#e6edf3">  ! agents::is_false [function] </text>
+<text x="540.8" y="682.0" class="m" fill="#e6edf3">crates/justless_hooks/src/agents.rs:1868-1870 (+3 -0) · 0 </text>
+<text x="540.8" y="698.0" class="m" fill="#e6edf3">reachable tests</text>
+<text x="512.0" y="714.0" class="m" fill="#e6edf3">  ! rewrite::Routes::is_empty [method] </text>
+<text x="540.8" y="730.0" class="m" fill="#e6edf3">crates/justless_hooks/src/rewrite.rs:140-142 (+3 -0) · 0 </text>
+<text x="540.8" y="746.0" class="m" fill="#e6edf3">reachable tests</text>
+<text x="512.0" y="762.0" class="m" fill="#e6edf3">  … +2 more</text>
+<text x="512.0" y="778.0" class="m" font-weight="600" fill="#9b7bff">Tests · 161 reachable</text>
+<text x="512.0" y="794.0" class="m" fill="#e6edf3">  agents::tests::route_commands_routes_in_non_approving_hooks_</text>
+<text x="540.8" y="810.0" class="m" fill="#e6edf3">and_respects_guards [test] crates/justless_hooks/src/agent</text>
+<text x="540.8" y="826.0" class="m" fill="#e6edf3">s.rs:6362-6448 · modified test</text>
+<text x="512.0" y="842.0" class="m" fill="#e6edf3">  agents::tests::agy_grep_queues_one_time_code_graph_tip_per_c</text>
+<text x="540.8" y="858.0" class="m" fill="#e6edf3">onversation [test] crates/justless_hooks/src/agents.rs:645</text>
+<text x="540.8" y="874.0" class="m" fill="#e6edf3">0-6517 · modified test</text>
+<text x="512.0" y="890.0" class="m" fill="#e6edf3">  cargo_tests::tests::passing_cargo_test_collapses_bulky_unmer</text>
+<text x="540.8" y="906.0" class="m" fill="#e6edf3">ged_stdout_noise [test] crates/justless_reports/src/cargo_</text>
+<text x="540.8" y="922.0" class="m" fill="#e6edf3">tests.rs:2351-2372 · modified test</text>
+<text x="512.0" y="938.0" class="m" fill="#e6edf3">  … +158 more</text>
+<text x="512.0" y="954.0" class="m" font-weight="600" fill="#9b7bff">Run · first 8 tests per command, 100 more not included</text>
+<text x="512.0" y="970.0" class="m" fill="#e6edf3">  cargo test -- doctor::tests::retention_follows_the_archive_s</text>
+<text x="540.8" y="986.0" class="m" fill="#e6edf3">ettings doctor::tests::state_che…</text>
+<text x="512.0" y="1002.0" class="m" fill="#e6edf3">  … +7 more</text>
+<text x="512" y="1076" class="s" style="font-size:15px" font-weight="600" fill="#e6edf3">One budgeted PR dossier: 58.5 KB → 3.9 KB (15×)</text>
+<text x="512" y="1098" class="s" style="font-size:13px" fill="#9198a1">Semantic diff + 18 lockfiles, hub/bridge risk, reverse dependents,</text>
+<text x="512" y="1118" class="s" style="font-size:13px" fill="#9198a1">untested changed symbols, and ready-to-run affected test commands.</text>
+</g>
+</svg>
