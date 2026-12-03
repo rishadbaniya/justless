@@ -39,3 +39,4 @@ mod source_upgrades;
 mod stacktrace;
 mod wave2_wiring;
 mod worktree_stats;
+mod wrap_clients;

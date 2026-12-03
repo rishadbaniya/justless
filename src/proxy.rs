@@ -6,7 +6,9 @@
 //! the exact `system`, `tools` and `messages` before them, so the proxy only adds a
 //! `context_management` edit and its beta, which that check ignores. Tool results
 //! are archived by tool_use ID for `justless recall --tool-use`. Any parse failure
-//! forwards the original request unchanged.
+//! forwards the original request unchanged. `justless wrap codex` and `justless wrap
+//! gemini` run Codex and Gemini CLI through the same proxy, where the OpenAI and
+//! Gemini APIs get live-zone compaction only.
 
 mod compact;
 mod http;
@@ -78,7 +80,12 @@ fn clearing_args() -> Vec<Arg<'static>> {
             .help("Do not archive tool results"),
         Arg::new("compact-live")
             .long("compact-live")
-            .help("Compact oversized newest tool results in the uncached live zone (Anthropic /v1/messages, OpenAI /chat/completions & /responses, Gemini :generateContent; or set JUSTLESS_PROXY_COMPACT_LIVE=1)"),
+            .overrides_with("no-compact-live")
+            .help("Compact oversized newest tool results in the uncached live zone (Anthropic /v1/messages, OpenAI /chat/completions & /responses, Gemini :generateContent; on by default for wrap codex and wrap gemini; or set JUSTLESS_PROXY_COMPACT_LIVE=1)"),
+        Arg::new("no-compact-live")
+            .long("no-compact-live")
+            .overrides_with("compact-live")
+            .help("Never compact newest tool results (or set JUSTLESS_PROXY_COMPACT_LIVE=0); the later of the two flags wins"),
         crate::number(
             "compact-live-min-bytes",
             "8192",
@@ -110,12 +117,22 @@ pub fn commands() -> Vec<Command<'static>> {
                     .help("Print one line per request to stderr, never bodies or header values"),
             )
             .args(clearing_args()),
-        // `claude` is taken as an external subcommand so that every argument after
-        // it, `--` and `--root` included, reaches Claude Code unparsed.
+        // The client is taken as an external subcommand so that every argument
+        // after its name, `--` and `--root` included, reaches the client unparsed.
         Command::new("wrap")
-            .about("Run Claude Code through a local proxy that clears old tool results")
-            .override_usage("justless wrap [OPTIONS] claude [CLAUDE_ARGS]...")
-            .after_help("Every argument after `claude` is passed to Claude Code unchanged.")
+            .about("Run Claude Code, Codex or Gemini CLI through a local proxy that manages tool-result context")
+            .override_usage(wrap::USAGE)
+            .after_help(
+                "Every argument after the client's name is passed to the client unchanged.\n\
+                 claude: the API clears old tool results (--keep, --floor and the other clearing options).\n\
+                 codex, gemini: live-zone compaction is on unless --no-compact-live or --no-archive is given.",
+            )
+            .arg(
+                Arg::new("upstream")
+                    .long("upstream")
+                    .value_name("URL")
+                    .help("API base URL (default: the client's own base URL variable, else its provider's API)"),
+            )
             .args(clearing_args())
             .subcommand_required(true)
             .allow_external_subcommands(true)
@@ -128,14 +145,24 @@ struct Settings {
     archive: bool,
 }
 
-fn env_truthy(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        let value = value.trim().to_ascii_lowercase();
-        !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no" | "off")
-    })
+/// `--compact-live` or `--no-compact-live`, whichever came last, else a non-empty
+/// `JUSTLESS_PROXY_COMPACT_LIVE` (`0`, `false`, `no` and `off` turn it off). `None`
+/// leaves the choice to the caller's default.
+fn compact_live_choice(args: &ArgMatches) -> Option<bool> {
+    if args.is_present("no-compact-live") {
+        return Some(false);
+    }
+    if args.is_present("compact-live") {
+        return Some(true);
+    }
+    let value = std::env::var("JUSTLESS_PROXY_COMPACT_LIVE").ok()?;
+    let value = value.trim().to_ascii_lowercase();
+    (!value.is_empty()).then_some(!matches!(value.as_str(), "0" | "false" | "no" | "off"))
 }
 
-fn settings(args: &ArgMatches) -> Result<Settings> {
+/// The options shared by `proxy` and `wrap`. `live_by_default` turns live-zone
+/// compaction on when nothing chose otherwise and the archive it needs is on.
+fn settings(args: &ArgMatches, live_by_default: bool) -> Result<Settings> {
     let cold_after = args
         .value_of("cold-after")
         .map(|value| {
@@ -144,7 +171,8 @@ fn settings(args: &ArgMatches) -> Result<Settings> {
                 .context("--cold-after expects a number of seconds")
         })
         .transpose()?;
-    let compact_live = args.is_present("compact-live") || env_truthy("JUSTLESS_PROXY_COMPACT_LIVE");
+    let archive = !args.is_present("no-archive");
+    let compact_live = compact_live_choice(args).unwrap_or(live_by_default && archive);
     let compact_live_min_bytes = crate::read_num(args, "compact-live-min-bytes", 1)?;
     Ok(Settings {
         options: plan::Options {
@@ -158,22 +186,27 @@ fn settings(args: &ArgMatches) -> Result<Settings> {
             compact_live_min_bytes,
             compact_live_budget: plan::DEFAULT_COMPACT_LIVE_BUDGET,
         },
-        archive: !args.is_present("no-archive"),
+        archive,
     })
 }
 
-fn default_upstream() -> String {
-    std::env::var("ANTHROPIC_BASE_URL")
+/// `$NAME` when it is set and not blank, else `default`.
+fn base_url_from(name: &str, default: &str) -> String {
+    std::env::var(name)
         .ok()
         .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_UPSTREAM.to_owned())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn default_upstream() -> String {
+    base_url_from("ANTHROPIC_BASE_URL", DEFAULT_UPSTREAM)
 }
 
 pub fn run(ws: &Workspace, name: &str, args: &ArgMatches) -> Result<i32> {
-    let settings = settings(args)?;
     if name == "wrap" {
-        return wrap::run(ws, args, settings);
+        return wrap::run(ws, args);
     }
+    let settings = settings(args, false)?;
     let port: u16 = args
         .value_of("port")
         .unwrap_or("0")

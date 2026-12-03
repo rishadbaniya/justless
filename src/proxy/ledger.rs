@@ -87,12 +87,21 @@ pub struct Record {
     pub ms: u64,
 }
 
+impl Record {
+    /// Whether the request went to Anthropic's Messages API, whose results the
+    /// proxy archives by tool_use ID. `path` holds the endpoint's name.
+    fn is_messages_api(&self) -> bool {
+        matches!(self.path.as_str(), "messages" | "count_tokens")
+    }
+}
+
 /// Running totals for the summary `wrap` prints at exit.
 #[derive(Clone, Debug, Default)]
 pub struct Totals {
     /// Every request, probes included. None means the client bypassed the proxy.
     pub seen: u64,
-    /// Messages and token-count requests.
+    /// Requests to an endpoint the proxy plans: Messages, token counts, Chat
+    /// Completions, Responses and Gemini `generateContent`.
     pub requests: u64,
     pub moves: u64,
     pub cold_moves: u64,
@@ -101,9 +110,13 @@ pub struct Totals {
     pub tokens_not_sent: u64,
     /// Requests where the API cleared a different number of calls than planned.
     pub mismatches: u64,
+    /// Results newly archived by tool_use ID from accepted Messages requests, and
+    /// on the OpenAI and Gemini endpoints the originals live-zone compaction
+    /// archived for accepted requests.
     pub archived: u64,
     pub client_managed: u64,
     /// Newest `tool_result` text blocks compacted in the live zone and bytes saved.
+    /// On the OpenAI and Gemini endpoints only accepted requests count.
     pub live_compacted: u64,
     pub live_saved_bytes: u64,
 }
@@ -283,8 +296,19 @@ impl Worker {
         totals.archived += record.archived;
         totals.client_managed += u64::from(record.client_managed_new);
         if let Some(live) = &record.live_compacted {
-            totals.live_compacted += live.results;
-            totals.live_saved_bytes += live.saved_bytes;
+            // A Messages request counts what was sent, as it always has. The
+            // OpenAI and Gemini endpoints have no tool_use index: the originals
+            // compaction archived before sending are their archive, and only a
+            // request the API accepted counts, so a retry is not counted twice.
+            let messages = record.is_messages_api();
+            let accepted = (200..300).contains(&record.status);
+            if messages || accepted {
+                totals.live_compacted += live.results;
+                totals.live_saved_bytes += live.saved_bytes;
+            }
+            if !messages && accepted {
+                totals.archived += live.results;
+            }
         }
     }
 }
@@ -696,6 +720,51 @@ mod tests {
         fs::write(proxy.join("requests-2026-11.jsonl"), line(november)).unwrap();
         assert_eq!(report(&ws, november - 1, 0).unwrap().unwrap().requests, 1);
         assert_eq!(report(&ws, january - 1, 0).unwrap().unwrap().requests, 2);
+    }
+
+    #[test]
+    fn totals_count_openai_and_gemini_compaction_only_when_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace {
+            root: dir.path().to_owned(),
+            cwd: dir.path().to_owned(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_owned(),
+        };
+        let totals = Arc::new(Mutex::new(Totals::default()));
+        let log = Log::open(dir.path().join("proxy.log"));
+        let worker = Worker::new(ws, true, log, totals.clone());
+        let live = LiveCompacted {
+            results: 2,
+            bytes_before: 90_000,
+            bytes_after: 6_000,
+            saved_bytes: 84_000,
+            est_tokens: 21_000,
+        };
+        let record = |path: &str, status: u16, archived: u64| Record {
+            path: path.into(),
+            status,
+            archived,
+            live_compacted: Some(live.clone()),
+            ..Default::default()
+        };
+        // An accepted request counts its compacted originals as archived; a
+        // rejected one, such as a rate-limited try that the client repeats,
+        // counts nothing. Messages requests count as they always have.
+        for (path, status, archived) in [
+            ("responses", 200, 0),
+            ("chat_completions", 429, 0),
+            ("gemini", 200, 0),
+            ("messages", 500, 0),
+            ("messages", 200, 5),
+        ] {
+            worker.count(&record(path, status, archived));
+        }
+        let totals = totals.lock().unwrap();
+        assert_eq!((totals.seen, totals.requests), (5, 5));
+        assert_eq!(totals.live_compacted, 8);
+        assert_eq!(totals.live_saved_bytes, 4 * 84_000);
+        assert_eq!(totals.archived, 2 + 2 + 5);
     }
 
     #[test]

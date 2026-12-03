@@ -1621,7 +1621,7 @@ fn wrap_passes_every_later_argument_and_exempts_loopback_from_proxies() {
     let hosts = "corp.example,.internal,localhost,127.0.0.1";
     contains(&proxied, &format!("NO_PROXY={hosts}\n"));
     contains(&proxied, &format!("no_proxy={hosts}\n"));
-    let other = wrap_command(root, &bin, &["codex"]).output().unwrap();
+    let other = wrap_command(root, &bin, &["aider"]).output().unwrap();
     assert_eq!(other.status.code(), Some(2));
     contains(&text(&other.stderr), "wrap launches Claude Code");
 }

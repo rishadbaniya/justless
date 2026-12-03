@@ -87,6 +87,14 @@ impl Upstream {
         ))
     }
 
+    /// The URL a request target is forwarded to: the base, its path prefix
+    /// included, followed by the target exactly as the client sent it, query and
+    /// all. Nothing is added or removed, so a client whose base URL is the proxy's
+    /// address plus some path reaches the same path here.
+    pub fn url(&self, target: &str) -> String {
+        format!("{}{target}", self.base)
+    }
+
     pub fn send(
         &self,
         method: &str,
@@ -96,7 +104,7 @@ impl Upstream {
     ) -> Result<http::Response<Body>, SendError> {
         let mut builder = http::Request::builder()
             .method(method)
-            .uri(format!("{}{target}", self.base));
+            .uri(self.url(target));
         for (name, value) in headers {
             if super::http::hop_by_hop(name)
                 || ["host", "content-length", "expect"]
@@ -136,6 +144,89 @@ impl Upstream {
             Err(error) => Err(SendError::Request(error.to_string())),
             Ok(Err(error)) => Err(SendError::Upstream(error.to_string())),
             Ok(Ok(response)) => Ok(response),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_the_base_and_the_target_without_adding_or_dropping_a_segment() {
+        let cases = [
+            (
+                "https://api.openai.com/v1",
+                "/responses",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "https://api.openai.com/v1/",
+                "/responses",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "https://api.openai.com",
+                "/v1/responses",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "https://gateway.example/openai/v1",
+                "/chat/completions",
+                "https://gateway.example/openai/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/gateway//",
+                "/responses",
+                "https://gateway.example/gateway/responses",
+            ),
+            (
+                "http://127.0.0.1:8080",
+                "/v1/models?client_version=1",
+                "http://127.0.0.1:8080/v1/models?client_version=1",
+            ),
+            (
+                "https://generativelanguage.googleapis.com",
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            ),
+            (
+                "https://gateway.example/gemini/",
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                "https://gateway.example/gemini/v1beta/models/gemini-2.5-flash:generateContent",
+            ),
+            (
+                "https://api.anthropic.com",
+                "/v1/messages?beta=true",
+                "https://api.anthropic.com/v1/messages?beta=true",
+            ),
+        ];
+        for (base, target, expected) in cases {
+            let upstream = Upstream::new(base).unwrap();
+            assert_eq!(upstream.url(target), expected, "{base} + {target}");
+        }
+    }
+
+    #[test]
+    fn refuses_credentials_queries_and_other_schemes() {
+        let credentials = concat!("https://user:", "hunter2", "@gateway.example/v1");
+        for (base, error) in [
+            (credentials, "cannot contain credentials"),
+            (
+                "https://api.openai.com/v1?api-version=1",
+                "cannot have a query",
+            ),
+            (
+                "ftp://api.openai.com/v1",
+                "must start with http:// or https://",
+            ),
+        ] {
+            let Err(message) = Upstream::new(base).map(|_| ()) else {
+                panic!("{base} was accepted");
+            };
+            let message = message.to_string();
+            assert!(message.contains(error), "{base}: {message}");
+            assert!(!message.contains("hunter2"), "{message}");
         }
     }
 }

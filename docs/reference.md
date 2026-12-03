@@ -36,6 +36,7 @@
 | `justless move OLD NEW [--dry-run] [--json]` | Moves one workspace file and rewrites the imports that name it, verified with each language's parser, with digest checks, a syntax gate and full rollback; lists what it cannot verify under `needs_manual_review` (CLI only; not exposed over MCP). [Details](#move-a-file) |
 | `justless mask` / `justless recall ID` | Retire older, duplicate, or superseded same-file/same-command tool outputs from an outbound JSON request or retrieve the original result |
 | `justless wrap claude [ARGS…]` | Claude Code through a local proxy that asks the API to clear old tool results in rare, large steps, archives tool results, tracks prompt-cache prefix drift, and optionally compacts oversized newest results in the uncached final turn (`--compact-live`) |
+| `justless wrap codex [ARGS…]` / `justless wrap gemini [ARGS…]` | Codex or Gemini CLI through the same proxy, which compacts oversized newest tool results in the uncached final turn and archives the originals for `recall` (`--no-compact-live` turns it off). [Details](#codex) |
 | `justless proxy --port N [--compact-live]` | Local request-boundary proxy with Anthropic server-side clearing plus multi-provider `--compact-live` compaction and read-only SHA-256 prefix-cache drift detection across Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` & `/v1/responses`, and Google Gemini `:generateContent` / `:streamGenerateContent` |
 | `justless recall ID` / `justless recall --list TEXT` | The exact original of an archived tool result by its recall or tool_use ID, or archived results whose tool or call matches TEXT. `--from N --to N` and `--grep TEXT` print part of one. |
 | `justless pack "What breaks if I rename purchase_orders?"` | A budgeted selection of definitions, graph links, source lines, working-tree changes, and relevant recorded failures |
@@ -791,10 +792,16 @@ The lookup index is kept in `.justless/lookup/`. It uses the same files, ignore 
 ```sh
 justless wrap claude                      # Claude Code through a proxy on a free port
 justless wrap --keep 20 claude --resume   # proxy options before `claude`, Claude Code's after it
+justless wrap codex                       # Codex, with live-zone compaction
+justless wrap gemini -m gemini-2.5-pro    # Gemini CLI, with live-zone compaction
 justless proxy --port 8787                # standalone, for any Anthropic Messages client
 ```
 
-`wrap` starts the proxy, launches `claude` from `PATH` with `ANTHROPIC_BASE_URL` pointing at it, and prints one line before the session and one after. Every argument after `claude` reaches Claude Code unchanged, `--` and `--root` included. `justless proxy` prints its address and an `export` line for Claude Code that also sets the two variables `wrap` sets (see [Claude Code](#claude-code)), and stops on Ctrl-C. Both forward to `$ANTHROPIC_BASE_URL` when it is set, else to `https://api.anthropic.com`. `--upstream URL` overrides that for `proxy`, and a path prefix such as `https://gateway.example/anthropic` is kept. The archive and logs go to the project's `.justless/`, so run `recall` from another directory with `--root`.
+`wrap` starts the proxy, launches `claude`, `codex` or `gemini` from `PATH` with the client's base URL variable pointing at it, and prints one line before the session and one after. Every argument after the client's name reaches the client unchanged, `--` and `--root` included. The client also gets `JUSTLESS_PROXY=1`, and when `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set, `127.0.0.1` and `localhost` are added to `NO_PROXY` and `no_proxy` so its requests reach the local proxy directly. `wrap` refuses to start when the client is missing from `PATH`, inside a session that already runs through the proxy, and on Windows, where `justless proxy` with the client's base URL variable works instead.
+
+`justless proxy` prints its address and an `export` line for Claude Code that also sets the two variables `wrap claude` sets (see [Claude Code](#claude-code)), and stops on Ctrl-C. It and `wrap claude` forward to `$ANTHROPIC_BASE_URL` when it is set, else to `https://api.anthropic.com`; [Codex](#codex) and [Gemini CLI](#gemini-cli) have their own defaults. `--upstream URL` overrides the default for `proxy` and `wrap`, and a path prefix such as `https://gateway.example/anthropic` is kept. The archive and logs go to the project's `.justless/`, so run `recall` from another directory with `--root`.
+
+Ctrl-C reaches the client, and `wrap` keeps the proxy running until the client exits, then exits with its status. Stopping only the `wrap` process, for example with `kill`, leaves the client without its proxy.
 
 ### What a request carries
 
@@ -847,9 +854,11 @@ With an API key, Claude Code's conversation cache lasts 5 minutes, so clears fol
 | `--payback N` | 12 | A move on a warm cache must repay its cache write within N requests. 0 turns warm moves off. |
 | `--cold-after SECONDS` | Cache TTL + 15 | Idle time after which the cache counts as expired. 0 turns these moves off. |
 | `--no-clear` | | Archive and record only. |
-| `--no-archive` | | Do not archive tool results. |
-| `--compact-live` | off | Compact oversized newest tool results in the uncached live zone across Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` & `/v1/responses`, and Google Gemini `:generateContent` / `:streamGenerateContent` (or set `JUSTLESS_PROXY_COMPACT_LIVE=1`). |
+| `--no-archive` | | Do not archive tool results. Live-zone compaction needs the archive, so this also turns it off. |
+| `--compact-live` | off; on for `wrap codex` and `wrap gemini` | Compact oversized newest tool results in the uncached live zone across Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` & `/v1/responses`, and Google Gemini `:generateContent` / `:streamGenerateContent` (or set `JUSTLESS_PROXY_COMPACT_LIVE=1`). |
+| `--no-compact-live` | | Never compact newest tool results (or set `JUSTLESS_PROXY_COMPACT_LIVE=0`). Of this and `--compact-live`, the later one wins, and either beats the variable. |
 | `--compact-live-min-bytes N` | 8192 | Smallest newest tool-result text block (in bytes) eligible for `--compact-live`. |
+| `--upstream URL` | The client's base URL variable, else its provider's API | Where requests go. It cannot carry credentials or a query. |
 
 With `--compact-live` (or `JUSTLESS_PROXY_COMPACT_LIVE=1`), the proxy performs live-zone-only compaction on oversized text tool results (`>= --compact-live-min-bytes`, default 8,192 bytes) strictly inside the uncached tail turn — after a prior assistant/call turn and strictly after any `cache_control` breakpoint — across four provider wire schemas:
 
@@ -878,7 +887,7 @@ $ justless recall --tool-use toolu_01HxV9mTq3K8c2YdL5aZ7wPe
 
 ### Failures
 
-A body the proxy cannot parse or plan is forwarded unchanged, and so is a body over 64 MiB, streamed with its declared length. A body that ends before its `Content-Length`, or a malformed chunked body, is answered with a 400 and never forwarded. `--upstream` and `ANTHROPIC_BASE_URL` cannot carry credentials in the URL, because the proxy prints and logs it. When the API rejects the clearing edit itself with a 400 or 422 that names it, the proxy sends the original request once more, relays that response, and leaves the edit off for that model until it restarts. Every other response, errors included, is relayed unchanged and never retried. An unreachable upstream returns a 502 with an error in the API's format. Compressed responses are relayed but not counted in `stats`.
+A body the proxy cannot parse or plan is forwarded unchanged, and so is a body over 64 MiB, streamed with its declared length. A body that ends before its `Content-Length`, or a malformed chunked body, is answered with a 400 and never forwarded. `--upstream`, `ANTHROPIC_BASE_URL`, and the `OPENAI_BASE_URL` or `GOOGLE_GEMINI_BASE_URL` that `wrap codex` or `wrap gemini` reads cannot carry credentials in the URL, because the proxy prints and logs it. When the API rejects the clearing edit itself with a 400 or 422 that names it, the proxy sends the original request once more, relays that response, and leaves the edit off for that model until it restarts. Every other response, errors included, is relayed unchanged and never retried. An unreachable upstream returns a 502 with an error in the API's format. Compressed responses are relayed but not counted in `stats`.
 
 ### Credentials and local files
 
@@ -886,15 +895,31 @@ Header values are forwarded byte for byte and never stored. `.justless/proxy/` h
 
 ### Claude Code
 
-`wrap` works with an API key, an auth token or a claude.ai login, and the account's usual limits apply. It sets `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1` and `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` unless they are already set, because Claude Code turns both off behind a custom base URL. With them on, a session sends the same Messages requests with or without the proxy, so it can be resumed either way. Remote Control is not available behind a custom base URL, and neither is the cache keepalive Claude Code 2.1.327 sends for some subscribers while a session is idle, so a 1-hour cache can expire sooner under `wrap`. When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set, `wrap` adds `127.0.0.1` and `localhost` to `NO_PROXY` for Claude Code, so its requests reach the local proxy directly.
+`wrap` works with an API key, an auth token or a claude.ai login, and the account's usual limits apply. It sets `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1` and `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` unless they are already set, because Claude Code turns both off behind a custom base URL. With them on, a session sends the same Messages requests with or without the proxy, so it can be resumed either way. Remote Control is not available behind a custom base URL, and neither is the cache keepalive Claude Code 2.1.327 sends for some subscribers while a session is idle, so a 1-hour cache can expire sooner under `wrap`.
 
-`wrap` refuses to start when `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_MANTLE` or `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` is set, inside a session that already runs through the proxy, and on Windows, where `justless proxy` with `ANTHROPIC_BASE_URL` works instead. It warns when `~/.claude/settings.json`, `.claude/settings.json` or `.claude/settings.local.json` sets `ANTHROPIC_BASE_URL` or a `CLAUDE_CODE_USE_*` variable, because Claude Code then bypasses the proxy. If no request reaches the proxy, the closing line says so. With `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` set, `wrap` archives and records without clearing. When Claude Code clears tool results in a conversation itself, the proxy leaves that conversation alone and the closing line counts it.
+`wrap claude` refuses to start when `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_MANTLE` or `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` is set. It warns when `~/.claude/settings.json`, `.claude/settings.json` or `.claude/settings.local.json` sets `ANTHROPIC_BASE_URL` or a `CLAUDE_CODE_USE_*` variable, because Claude Code then bypasses the proxy. If no request reaches the proxy, the closing line says so. With `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` set, `wrap` archives and records without clearing. When Claude Code clears tool results in a conversation itself, the proxy leaves that conversation alone and the closing line counts it.
 
-Ctrl-C reaches Claude Code, and `wrap` keeps the proxy running until Claude Code exits, then exits with its status. Stopping only the `wrap` process, for example with `kill`, leaves Claude Code without its proxy.
+### Codex and Gemini CLI
 
-### OpenAI, Gemini and Codex
+Server-side `context_management` clearing edits apply to Anthropic `/v1/messages` only, so `wrap codex` and `wrap gemini` never clear: the clearing options have no effect there. What they do is compact oversized newest tool results in the uncached live zone, as described under [Options](#options), and archive each original before it is replaced. The compacted text ends in `[justless recall ID · compacted N of M bytes]`, and `justless recall ID` prints the original byte for byte. These archives are found by that ID only, not by `recall --list` or `--tool-use`. Compaction is on unless `--no-compact-live`, `JUSTLESS_PROXY_COMPACT_LIVE=0` or `--no-archive` is given; then requests are relayed unchanged. Either way the proxy records each request in the ledger and tracks prefix drift.
 
-Server-side `context_management` clearing edits apply to Anthropic `/v1/messages` only. For HTTP JSON clients speaking OpenAI `/v1/chat/completions`, OpenAI `/v1/responses` or Google Gemini `:generateContent` / `:streamGenerateContent`, `justless proxy --upstream URL --compact-live` relays requests with live-zone newest-result compaction and read-only SHA-256 prefix-cache drift detection while never adding Anthropic clearing edits. Codex's WebSocket transport is not proxied.
+The closing line counts the requests that reached a model endpoint, the newest tool results compacted with the bytes saved, and the originals archived. Results count only from requests the upstream accepted, while `justless stats` counts every compaction. When no request reached a model endpoint, the closing line says so and names the likely cause.
+
+#### Codex
+
+`wrap codex` sets `OPENAI_BASE_URL` to the proxy's address followed by the upstream's path, such as `http://127.0.0.1:PORT/v1`, and the proxy relays each request line unchanged to the upstream's host. A request for `/v1/responses` reaches `https://api.openai.com/v1/responses`, and with `OPENAI_BASE_URL=https://gateway.example/openai/v1` it reaches `https://gateway.example/openai/v1/responses`, so no path segment is added or dropped. The upstream is `--upstream URL`, else `$OPENAI_BASE_URL` when it is set and not blank, else `https://api.openai.com/v1`.
+
+Codex uses `OPENAI_BASE_URL` for its built-in OpenAI provider. `wrap codex` warns, naming keys but never their values, when `config.toml` in `$CODEX_HOME` (or `~/.codex`) or the project's `.codex/config.toml` sets `model_provider`, or a profile's `model_provider`, to a provider other than `openai`, or gives a `model_providers` entry a `base_url`, because Codex may then send its requests elsewhere. A ChatGPT sign-in normally talks to ChatGPT's Codex backend rather than the API, so pass that as the upstream: `justless wrap --upstream https://chatgpt.com/backend-api/codex codex`. Codex's WebSocket transport is not proxied.
+
+#### Gemini CLI
+
+`wrap gemini` sets `GOOGLE_GEMINI_BASE_URL` to the proxy's address. Gemini CLI adds the API version and model itself, as in `/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse`, and the proxy puts the upstream's path in front, so `--upstream https://gateway.example/gemini` receives `/gemini/v1beta/models/…`. The upstream is `--upstream URL`, else `$GOOGLE_GEMINI_BASE_URL` when it is set and not blank, else `https://generativelanguage.googleapis.com`.
+
+Only a Gemini API key sends Gemini CLI's requests to that base URL: a Google sign-in goes to Code Assist and Vertex AI to its own endpoint. `wrap gemini` refuses to start when `GOOGLE_GENAI_USE_VERTEXAI` or `GOOGLE_GENAI_USE_GCA` is set to a value other than empty, `0`, `false`, `no` or `off`. It warns when `settings.json` in `$GEMINI_CLI_HOME/.gemini` (or `~/.gemini`) or the project's `.gemini/settings.json` selects another sign-in through `security.auth.selectedType` or `selectedAuthType`.
+
+#### Other OpenAI and Gemini clients
+
+For other HTTP JSON clients speaking OpenAI `/v1/chat/completions`, OpenAI `/v1/responses` or Google Gemini `:generateContent` / `:streamGenerateContent`, `justless proxy --upstream URL --compact-live` relays requests with the same live-zone compaction and prefix-drift detection. The proxy puts the upstream's path in front of each request's path, so with `--upstream https://api.openai.com/v1` the client's base URL is the proxy's address alone, and with `--upstream https://api.openai.com` it is the proxy's address plus `/v1`.
 
 ### Thinking and history edits
 
