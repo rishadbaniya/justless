@@ -139,7 +139,7 @@ fn strip_offset(line: &str, shared: usize) -> usize {
 /// shared leading indentation (while preserving relative indentation up to
 /// [`MAX_RELATIVE_INDENT`]), and removing trailing whitespace.
 #[cfg(test)]
-pub(crate) fn trim_excerpt_lines(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
+pub fn trim_excerpt_lines(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
     let non_blank = lines
         .iter()
         .copied()
@@ -234,7 +234,7 @@ fn best<'a, 'b, S: PartialOrd>(
 /// preserving relative indentation across multi-line excerpts, and blank
 /// padding lines are skipped.
 #[cfg(test)]
-pub(crate) fn lines(
+pub fn lines(
     candidates: &[(usize, &str)],
     question: &Question,
     idf: &[f64],
@@ -253,7 +253,7 @@ pub(crate) fn lines(
 /// Like [`lines`], while skipping line numbers already shown in `excluded_numbers`
 /// (from an earlier hit in the same file) and preferring lines whose trimmed text
 /// is not already in `excluded_texts`.
-pub(crate) fn lines_excluding(
+pub fn lines_excluding(
     candidates: &[(usize, &str)],
     question: &Question,
     idf: &[f64],
@@ -333,7 +333,7 @@ pub(crate) fn lines_excluding(
 }
 
 /// A line shown without a question term in it, clipped from its start.
-pub(crate) fn plain(line: &str) -> String {
+pub fn plain(line: &str) -> String {
     clip(line, leading_indent(line).len(), &[], &[], 0).0
 }
 

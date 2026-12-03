@@ -23,7 +23,7 @@ use super::chunks::{Chunk, Class, FIELDS, PATH};
 use super::tokens::{self, Tokenizer};
 
 /// Bump on any tokenizer, chunker or format change.
-pub(crate) const LOOKUP_VERSION: u32 = 4;
+pub const LOOKUP_VERSION: u32 = 4;
 
 const MAGIC: &[u8; 4] = b"JLS1";
 const HEADER: usize = 108;
@@ -34,7 +34,7 @@ const MAX_KIND: usize = 64;
 
 /// A store file that does not decode. The store recovers by rebuilding.
 #[derive(Debug)]
-pub(crate) struct Corrupt(String);
+pub struct Corrupt(String);
 
 impl std::fmt::Display for Corrupt {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -44,16 +44,16 @@ impl std::fmt::Display for Corrupt {
 
 impl std::error::Error for Corrupt {}
 
-pub(crate) fn corrupt(what: &str) -> anyhow::Error {
+pub fn corrupt(what: &str) -> anyhow::Error {
     anyhow::Error::new(Corrupt(what.to_owned()))
 }
 
-pub(crate) fn is_corrupt(error: &anyhow::Error) -> bool {
+pub fn is_corrupt(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Corrupt>())
 }
 
 /// Fails with [`Corrupt`] unless `condition` holds.
-pub(crate) fn check(condition: bool, what: &str) -> Result<()> {
+pub fn check(condition: bool, what: &str) -> Result<()> {
     if condition {
         Ok(())
     } else {
@@ -61,7 +61,7 @@ pub(crate) fn check(condition: bool, what: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push((value as u8) | 0x80);
         value >>= 7;
@@ -69,7 +69,7 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-pub(crate) fn get_varint(bytes: &[u8], position: &mut usize) -> Result<u64> {
+pub fn get_varint(bytes: &[u8], position: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     for shift in (0..64).step_by(7) {
         let byte = *bytes
@@ -104,23 +104,23 @@ fn index(value: u64) -> Result<usize> {
 
 /// One chunk's row. Line numbers are 1-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) file: u32,
-    pub(crate) start: u32,
-    pub(crate) end: u32,
-    pub(crate) declaration: u32,
+pub struct Row {
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+    pub declaration: u32,
     name: (u32, u16),
     kind: (u32, u8),
     flags: u8,
-    pub(crate) lengths: [u16; FIELDS],
+    pub lengths: [u16; FIELDS],
 }
 
 impl Row {
-    pub(crate) fn test(&self) -> bool {
+    pub fn test(&self) -> bool {
         self.flags & 1 != 0
     }
 
-    pub(crate) fn class(&self) -> Class {
+    pub fn class(&self) -> Class {
         Class::from_bits((self.flags >> 1) & 7).unwrap_or(Class::Text)
     }
 
@@ -143,7 +143,7 @@ impl Row {
 }
 
 /// A chunk on its way into a segment.
-pub(crate) struct Draft {
+pub struct Draft {
     file: u32,
     start: u32,
     end: u32,
@@ -156,9 +156,9 @@ pub(crate) struct Draft {
 
 /// One posting: a chunk and its term frequency in each field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Posting {
-    pub(crate) chunk: u32,
-    pub(crate) frequency: [u32; FIELDS],
+pub struct Posting {
+    pub chunk: u32,
+    pub frequency: [u32; FIELDS],
 }
 
 fn encode_posting(out: &mut Vec<u8>, previous: &mut Option<u32>, posting: &Posting) {
@@ -248,9 +248,9 @@ fn decode_postings(bytes: &[u8], chunks: u32, out: &mut Vec<Posting>) -> Result<
 
 /// A dictionary row.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Entry {
+pub struct Entry {
     text: (u32, u16),
-    pub(crate) df: u32,
+    pub df: u32,
     offset: u64,
     length: u32,
 }
@@ -264,7 +264,7 @@ enum Postings {
 
 /// A decoded, validated segment. Rows and strings are read on demand from
 /// the bytes before the postings, which are read per term.
-pub(crate) struct Segment {
+pub struct Segment {
     data: Vec<u8>,
     files: Vec<String>,
     ranges: Vec<Range<u32>>,
@@ -275,13 +275,13 @@ pub(crate) struct Segment {
     strings: Range<usize>,
     postings: Postings,
     postings_length: u64,
-    pub(crate) sums: [u64; FIELDS],
+    pub sums: [u64; FIELDS],
 }
 
 impl Segment {
     /// Opens a segment file. Anything but a regular file, such as a link a
     /// repository committed into the store, is corrupt.
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         check(
             fs::symlink_metadata(path)?.is_file(),
             "segment is not a regular file",
@@ -302,7 +302,7 @@ impl Segment {
         Self::decode(data, length, Some(file))
     }
 
-    pub(crate) fn from_bytes(data: Vec<u8>) -> Result<Self> {
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
         let length = data.len() as u64;
         Self::decode(data, length, None)
     }
@@ -435,39 +435,39 @@ impl Segment {
 
     /// The whole encoded segment, for a segment held in memory.
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         &self.data
     }
 
-    pub(crate) fn files(&self) -> &[String] {
+    pub fn files(&self) -> &[String] {
         &self.files
     }
 
     /// The chunk IDs of each file, indexed like [`Self::files`].
-    pub(crate) fn ranges(&self) -> &[Range<u32>] {
+    pub fn ranges(&self) -> &[Range<u32>] {
         &self.ranges
     }
 
-    pub(crate) fn chunk_count(&self) -> u32 {
+    pub fn chunk_count(&self) -> u32 {
         self.chunks
     }
 
-    pub(crate) fn row(&self, id: u32) -> Row {
+    pub fn row(&self, id: u32) -> Row {
         let at = self.chunks_at + id as usize * ROW;
         Row::decode(&self.data[at..at + ROW])
     }
 
     /// Reads only the file index of chunk `id` without decoding the full row.
-    pub(crate) fn row_file(&self, id: u32) -> u32 {
+    pub fn row_file(&self, id: u32) -> u32 {
         u32_at(&self.data, self.chunks_at + id as usize * ROW)
     }
 
-    pub(crate) fn name(&self, row: &Row) -> &str {
+    pub fn name(&self, row: &Row) -> &str {
         self.string((row.name.0, row.name.1.into()))
             .unwrap_or_default()
     }
 
-    pub(crate) fn kind(&self, row: &Row) -> &str {
+    pub fn kind(&self, row: &Row) -> &str {
         self.string((row.kind.0, row.kind.1.into()))
             .unwrap_or_default()
     }
@@ -489,7 +489,7 @@ impl Segment {
         &self.data[start..start + usize::from(entry.text.1)]
     }
 
-    pub(crate) fn find(&self, term: &str) -> Option<Entry> {
+    pub fn find(&self, term: &str) -> Option<Entry> {
         let (mut low, mut high) = (0, self.terms);
         while low < high {
             let middle = low + (high - low) / 2;
@@ -505,7 +505,7 @@ impl Segment {
 
     /// Reads and decodes one term's postings, reusing `raw` for file-backed
     /// segments and borrowing zero-copy for in-memory segments.
-    pub(crate) fn postings_into(
+    pub fn postings_into(
         &self,
         entry: &Entry,
         raw: &mut Vec<u8>,
@@ -542,7 +542,7 @@ impl Segment {
 
     /// Reads and decodes one term's postings.
     #[cfg(test)]
-    pub(crate) fn postings(&self, entry: &Entry, out: &mut Vec<Posting>) -> Result<()> {
+    pub fn postings(&self, entry: &Entry, out: &mut Vec<Posting>) -> Result<()> {
         let mut raw = Vec::new();
         self.postings_into(entry, &mut raw, out)
     }
@@ -705,7 +705,7 @@ struct List {
 
 /// Builds a segment in memory from chunked files, which arrive in path order.
 #[derive(Default)]
-pub(crate) struct Builder {
+pub struct Builder {
     files: Vec<String>,
     chunks: Vec<Draft>,
     terms: HashMap<Box<str>, u32, BuildHasherDefault<Fx>>,
@@ -730,7 +730,7 @@ fn intern(
 
 impl Builder {
     /// Adds one file's chunks. `path` adds the file path's words to every chunk.
-    pub(crate) fn add(&mut self, file: &str, chunks: &[Chunk], path: bool) {
+    pub fn add(&mut self, file: &str, chunks: &[Chunk], path: bool) {
         if chunks.is_empty() {
             return;
         }
@@ -805,12 +805,12 @@ impl Builder {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
 
     /// Encodes the segment in memory.
-    pub(crate) fn finish(self) -> Result<Segment> {
+    pub fn finish(self) -> Result<Segment> {
         let mut order = self
             .terms
             .iter()
@@ -839,14 +839,14 @@ impl Builder {
 // Merging
 
 /// A merge input and which of its files survive.
-pub(crate) struct Input<'a> {
-    pub(crate) segment: &'a Segment,
+pub struct Input<'a> {
+    pub segment: &'a Segment,
     /// Indexed like [`Segment::files`].
-    pub(crate) live: Vec<bool>,
+    pub live: Vec<bool>,
 }
 
 impl<'a> Input<'a> {
-    pub(crate) fn all(segment: &'a Segment) -> Self {
+    pub fn all(segment: &'a Segment) -> Self {
         Self {
             segment,
             live: vec![true; segment.files.len()],
@@ -856,7 +856,7 @@ impl<'a> Input<'a> {
 
 /// Where a merged segment goes.
 #[derive(Clone, Copy)]
-pub(crate) enum Target<'a> {
+pub enum Target<'a> {
     Memory,
     /// Written beside its final path through new temporary files, then renamed
     /// over it. Temporary files get random names and are created exclusively,
@@ -879,7 +879,7 @@ fn partial(path: &Path) -> Result<NamedTempFile> {
 /// Merges the live files of every input into one path-ordered segment. Inputs
 /// must not share a live file. Postings are streamed one term at a time, so
 /// memory grows with chunks and terms, not with postings.
-pub(crate) fn merge(inputs: &[Input], target: Target) -> Result<Segment> {
+pub fn merge(inputs: &[Input], target: Target) -> Result<Segment> {
     let mut files = Vec::<(&str, usize, usize)>::new();
     for (input, source) in inputs.iter().enumerate() {
         for (file, name) in source.segment.files.iter().enumerate() {

@@ -9,12 +9,12 @@ use crate::context::{
     Report, SourceCache, format_line_spans_with_base, format_location_with_base,
     format_same_file_spans, hoistable_dir_prefix, relationship,
 };
-use crate::history;
 use crate::index::{Definition, Edge, Fingerprint, Index, is_call, nul_paths};
-use crate::rust_syntax::Kind;
-use crate::seen::Memory;
-use crate::summary::short;
-use crate::workspace::{Location, Workspace, display_path};
+use justless_core::workspace::{Location, Workspace, display_path};
+use justless_reports::summary::short;
+use justless_state::history;
+use justless_state::seen::Memory;
+use justless_syntax::rust_syntax::Kind;
 
 fn is_stopword(lower: &str) -> bool {
     lower.len() < 2
@@ -228,7 +228,7 @@ fn excerpt(
     memory: Option<&mut Memory>,
 ) {
     shown_files.insert(file.to_owned());
-    if crate::text::secret_path(Path::new(file)) {
+    if justless_core::text::secret_path(Path::new(file)) {
         return;
     }
     let Some(source) = cache.get_or_try_read(workspace, file) else {
@@ -241,7 +241,7 @@ fn excerpt(
         // The excerpt stops before a line the redactor would hide.
         let Some(line) = source
             .line(line_no)
-            .filter(|line| !crate::redact::finds_secret(line))
+            .filter(|line| !justless_core::redact::finds_secret(line))
         else {
             break;
         };
@@ -615,7 +615,7 @@ fn passages(
     let mut covered: Vec<usize> = Vec::with_capacity(needles.len());
     for (_, _, file) in files.into_iter().take(96) {
         // A pack can run without approval, so credentials never reach it.
-        if crate::text::secret_path(Path::new(file)) {
+        if justless_core::text::secret_path(Path::new(file)) {
             continue;
         }
         let Some(cached) = cache.get_or_try_read(workspace, file) else {
@@ -645,7 +645,7 @@ fn passages(
                     counts[n] += 1;
                 }
             }
-            if !covered.is_empty() && !crate::redact::finds_secret(line) {
+            if !covered.is_empty() && !justless_core::redact::finds_secret(line) {
                 lines.push((i + 1, covered.clone(), line.trim().to_owned()));
             }
         }
@@ -797,7 +797,7 @@ fn show_text(
     let revision = cache
         .get_or_try_read(workspace, &hit.location.file)
         .map(|source| source.revision(&hit.location.file).to_owned())
-        .unwrap_or_else(|| crate::text::revision_for(&hit.location.file, &[]));
+        .unwrap_or_else(|| justless_core::text::revision_for(&hit.location.file, &[]));
     let first = hit.lines.first().map_or(primary, |(line, _)| *line);
     let last = hit.lines.last().map_or(primary, |(line, _)| *line);
     let line_list = hit
@@ -815,7 +815,7 @@ fn show_text(
     let note = format!(
         "Text {file}:{line_list} · unchanged since you read it · {} expand {} {selector}",
         workspace.invocation().files,
-        crate::workspace::shell_path(&hit.location.file),
+        justless_core::workspace::shell_path(&hit.location.file),
     );
     let bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
     if !lines.is_empty()
@@ -1128,9 +1128,10 @@ fn pack_report_with_cache(
                 d.location,
                 if stale { " [source changed]" } else { "" }
             ));
-            if let Ok(lines) =
-                crate::capture::diagnostic_excerpt(&workspace.state.join("runs").join(&run.id), d)
-            {
+            if let Ok(lines) = justless_state::capture::diagnostic_excerpt(
+                &workspace.state.join("runs").join(&run.id),
+                d,
+            ) {
                 for line in lines.into_iter().skip(2).take(3) {
                     report.line(line);
                 }

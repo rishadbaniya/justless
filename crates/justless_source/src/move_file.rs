@@ -37,9 +37,9 @@ use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::polyglot::Grammar;
-use crate::syntax_check::{self, Change, Verdict};
-use crate::workspace::{Workspace, display_path, lock_state};
+use justless_core::workspace::{Workspace, display_path, lock_state};
+use justless_syntax::polyglot::Grammar;
+use justless_syntax::syntax_check::{self, Change, Verdict};
 
 pub fn command() -> Command<'static> {
     Command::new("move")
@@ -80,7 +80,7 @@ pub fn run(workspace: &Workspace, sub: &ArgMatches, root_given: bool) -> Result<
     } else {
         let revisions = apply_move(workspace, &plan)?;
         // Refresh the index so `query` finds the moved file's symbols at NEW.
-        let _ = crate::index::Index::open(workspace);
+        let _ = justless_graph::index::Index::open(workspace);
         Some(revisions)
     };
     if sub.is_present("json") {
@@ -244,7 +244,7 @@ pub fn plan_move(
     );
 
     let mut skipped = BTreeMap::new();
-    let listed = crate::index::inputs(workspace, &mut skipped)?;
+    let listed = justless_graph::index::inputs(workspace, &mut skipped)?;
     let mut present = BTreeSet::new();
     let mut editable = BTreeSet::new();
     for file in listed {
@@ -981,7 +981,8 @@ fn string_spec(node: tree_sitter::Node<'_>, text: &str) -> Option<ScriptSpec> {
 fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
     let (language, parsed): (Grammar, Cow<'_, str>) = match grammar {
         Grammar::Vue | Grammar::Svelte | Grammar::Astro => {
-            let (blanked, jsx) = crate::components::scripts(text, grammar == Grammar::Astro);
+            let (blanked, jsx) =
+                justless_core::components::scripts(text, grammar == Grammar::Astro);
             let language = if jsx {
                 Grammar::Tsx
             } else {
@@ -2707,7 +2708,7 @@ impl<'ast> syn::visit::Visit<'ast> for IncludeCounter {
 
 fn rust_dependents(text: &str) -> RustDependents {
     let mut found = RustDependents::default();
-    let Ok(file) = crate::rust_syntax::parse_file(text) else {
+    let Ok(file) = justless_syntax::rust_syntax::parse_file(text) else {
         return found;
     };
     let offset = rust_offset(text, &file);
@@ -3766,7 +3767,7 @@ impl Planner<'_> {
                 let Some(source) = self.read(&file) else {
                     continue;
                 };
-                let Ok(ast) = crate::rust_syntax::parse_file(&source.text) else {
+                let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
                     continue;
                 };
                 let offset = rust_offset(&source.text, &ast);
@@ -3987,7 +3988,7 @@ impl Planner<'_> {
         let parent = self
             .read(&decl.parent)
             .with_context(|| format!("read {}", decl.parent))?;
-        let parent_ast = crate::rust_syntax::parse_file(&parent.text)
+        let parent_ast = justless_syntax::rust_syntax::parse_file(&parent.text)
             .map_err(|error| anyhow::anyhow!("parse {}: {error}", decl.parent))?;
         let siblings = items_at(&parent_ast.items, &decl.inline).unwrap_or_default();
         let refs: Vec<&syn::Item> = siblings.iter().collect();
@@ -4060,7 +4061,7 @@ impl Planner<'_> {
             if !source.text.contains(decl.name.as_str()) {
                 continue;
             }
-            let Ok(ast) = crate::rust_syntax::parse_file(&source.text) else {
+            let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
                 if unit.is_some() {
                     self.flag(
                         &file,
@@ -4156,7 +4157,7 @@ impl Planner<'_> {
             if !source.text.contains(name.as_str()) {
                 continue;
             }
-            let Ok(ast) = crate::rust_syntax::parse_file(&source.text) else {
+            let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
                 continue;
             };
             let mut visitor = LiteralPaths {

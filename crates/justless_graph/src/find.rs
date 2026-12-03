@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::index::{Fingerprint, Index};
-use crate::workspace::{Workspace, display_path, shell_quote, shell_text};
+use justless_core::workspace::{Workspace, display_path, shell_quote, shell_text};
 
 pub fn command() -> Command<'static> {
     Command::new("find")
@@ -46,7 +46,7 @@ pub fn command() -> Command<'static> {
                 .multiple_occurrences(true)
                 .help("Include paths matching a gitignore-style glob, or exclude them with a leading ! (repeatable, as rg -g)"),
         )
-        .arg(crate::number("limit", "20", "Maximum matching lines"))
+        .arg(justless_core::cli_args::number("limit", "20", "Maximum matching lines"))
         .arg(
             Arg::new("after")
                 .long("after")
@@ -54,7 +54,7 @@ pub fn command() -> Command<'static> {
                 .help("Continue after the page that printed this cursor"),
         )
         .arg(Arg::new("json").long("json").help("Print a JSON report"))
-        .arg(crate::budget())
+        .arg(justless_core::cli_args::budget())
 }
 
 /// A `--path` resolved to a workspace-relative file or directory. The root is
@@ -186,7 +186,7 @@ impl Scope {
 /// Whether `test` holds for the match of `file` or of any directory above it,
 /// the way a directory walk meets them: an excluded directory takes its files
 /// with it.
-pub(crate) fn touches(
+pub fn touches(
     matcher: &Override,
     file: &str,
     test: impl Fn(&ignore::Match<ignore::overrides::Glob<'_>>) -> bool,
@@ -301,7 +301,7 @@ fn resolve(workspace: &Workspace, given: &str, root_given: bool) -> Result<Targe
 }
 
 /// `path` with `.` and `..` applied without touching the file system.
-pub(crate) fn lexical(path: &Path) -> PathBuf {
+pub fn lexical(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {
@@ -733,8 +733,8 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
     let insensitive = matches.is_present("ignore-case");
     let paths: Vec<&str> = matches.values_of("path").into_iter().flatten().collect();
     let globs: Vec<&str> = matches.values_of("glob").into_iter().flatten().collect();
-    let limit = crate::read_num(matches, "limit", 1)?;
-    let budget = crate::context_budget(workspace, matches)?;
+    let limit = justless_core::cli_args::read_num(matches, "limit", 1)?;
+    let budget = justless_core::cli_args::context_budget(workspace, matches)?;
     let index = Index::open(workspace)?;
     let scope = Scope::new(workspace, &index, &paths, &globs, root_given)?;
     let folded = if insensitive {
@@ -760,7 +760,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
     let in_scope: Vec<&String> = index
         .files
         .keys()
-        .filter(|file| scope.contains(file) && !crate::text::secret_path(Path::new(file)))
+        .filter(|file| scope.contains(file) && !justless_core::text::secret_path(Path::new(file)))
         .collect();
     let after = match matches.value_of("after") {
         None => None,
@@ -867,7 +867,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
         page.text(header)
     };
     io::stdout().lock().write_all(output.as_bytes())?;
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "find",
         output.len() as u64,

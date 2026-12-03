@@ -17,11 +17,11 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::{RunnerResult, plural, quote};
-use crate::capture;
-use crate::context::Since;
 use crate::runners::{self, Failure, Kind, Tally};
 use crate::selection::{self, RunnerPlan};
-use crate::workspace::{Workspace, write_json};
+use justless_core::workspace::{Workspace, write_json};
+use justless_graph::context::Since;
+use justless_state::capture;
 
 /// Test names listed per group.
 const NAMES: usize = 8;

@@ -398,25 +398,46 @@ dependencies = [
  "anyhow",
  "clap",
  "ignore",
+ "justless_affected",
  "justless_core",
+ "justless_graph",
  "justless_proxy",
  "justless_reports",
  "justless_shell",
+ "justless_source",
  "justless_state",
  "justless_syntax",
  "justless_views",
  "libc",
- "proc-macro2",
  "regex",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "shlex",
- "syn 2.0.119",
  "tempfile",
  "toml_edit",
- "tree-sitter",
+]
+
+[[package]]
+name = "justless_affected"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ignore",
+ "justless_core",
+ "justless_graph",
+ "justless_reports",
+ "justless_shell",
+ "justless_state",
+ "justless_syntax",
+ "regex",
+ "serde",
+ "serde_json",
+ "shlex",
+ "tempfile",
+ "toml_edit",
 ]
 
 [[package]]
@@ -426,6 +447,27 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "toml_edit",
+]
+
+[[package]]
+name = "justless_graph"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ignore",
+ "justless_core",
+ "justless_reports",
+ "justless_state",
+ "justless_syntax",
+ "proc-macro2",
  "regex",
  "serde",
  "serde_json",
@@ -480,6 +522,28 @@ dependencies = [
  "justless_core",
  "regex",
  "shlex",
+]
+
+[[package]]
+name = "justless_source"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ignore",
+ "justless_core",
+ "justless_graph",
+ "justless_state",
+ "justless_syntax",
+ "proc-macro2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syn 2.0.119",
+ "tempfile",
+ "toml_edit",
+ "tree-sitter",
 ]
 
 [[package]]

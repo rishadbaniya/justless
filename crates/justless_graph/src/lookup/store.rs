@@ -25,8 +25,8 @@ use super::segment::{
     put_varint,
 };
 use crate::index::{self, FileStamp};
-use crate::polyglot::Parsers;
-use crate::workspace::{Workspace, lock_state, private_dir};
+use justless_core::workspace::{Workspace, lock_state, private_dir};
+use justless_syntax::polyglot::Parsers;
 
 const MANIFEST: &str = "manifest.bin";
 const MAGIC: &[u8; 4] = b"JLM1";
@@ -204,9 +204,9 @@ impl<'a> Reader<'a> {
 }
 
 /// Segments ready for ranking, each with the files whose chunks are live.
-pub(crate) struct Loaded {
-    pub(crate) source: Vec<(Segment, Vec<bool>)>,
-    pub(crate) logs: Option<(Segment, Vec<bool>)>,
+pub struct Loaded {
+    pub source: Vec<(Segment, Vec<bool>)>,
+    pub logs: Option<(Segment, Vec<bool>)>,
     files: BTreeMap<String, Record>,
     /// Held until ranking ends, because a refresh elsewhere may delete old segments.
     _lock: Option<File>,
@@ -214,20 +214,20 @@ pub(crate) struct Loaded {
 
 impl Loaded {
     /// The SHA-256 of a source file's contents when it was indexed.
-    pub(crate) fn digest(&self, file: &str) -> Option<&[u8; 32]> {
+    pub fn digest(&self, file: &str) -> Option<&[u8; 32]> {
         self.files.get(file).map(|record| &record.digest)
     }
 }
 
 /// Refreshes the store and returns its segments. Errors only for problems
 /// outside the store, such as a broken `.justlessignore` or Git failure.
-pub(crate) fn load(workspace: &Workspace, logs: bool) -> Result<Loaded> {
+pub fn load(workspace: &Workspace, logs: bool) -> Result<Loaded> {
     open(workspace, logs, false)
 }
 
 /// Discards the store and builds it again, for damage found only while
 /// ranking, such as unreadable postings.
-pub(crate) fn rebuild(workspace: &Workspace, logs: bool) -> Result<Loaded> {
+pub fn rebuild(workspace: &Workspace, logs: bool) -> Result<Loaded> {
     open(workspace, logs, true)
 }
 
@@ -859,7 +859,7 @@ impl Store<'_> {
 }
 
 #[cfg(test)]
-pub(crate) fn cold_bytes(workspace: &Workspace, workers: usize) -> Vec<u8> {
+pub fn cold_bytes(workspace: &Workspace, workers: usize) -> Vec<u8> {
     let store = Store {
         workspace,
         directory: workspace.state.join("lookup"),

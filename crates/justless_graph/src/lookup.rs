@@ -24,9 +24,9 @@ use anyhow::{Result, anyhow};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
 
-use crate::capture::{self, Stream};
-use crate::workspace::{Invocation, Location, Workspace};
 use chunks::Class;
+use justless_core::workspace::{Invocation, Location, Workspace};
+use justless_state::capture::{self, Stream};
 use score::{Part, Picked, Scores};
 use tokens::Question;
 
@@ -45,7 +45,11 @@ pub fn command() -> Command<'static> {
                 .multiple_values(true)
                 .value_name("QUESTION"),
         )
-        .arg(crate::number("limit", "8", "Maximum results"))
+        .arg(justless_core::cli_args::number(
+            "limit",
+            "8",
+            "Maximum results",
+        ))
         .arg(
             Arg::new("json")
                 .long("json")
@@ -61,12 +65,12 @@ pub fn command() -> Command<'static> {
                 .long("graph")
                 .help("Trace shortest code-graph paths connecting ranked symbols"),
         )
-        .arg(crate::budget())
+        .arg(justless_core::cli_args::budget())
 }
 
 /// Where a result came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
+pub enum Source {
     Code,
     Doc,
     Text,
@@ -96,14 +100,14 @@ impl Source {
     }
 }
 
-pub(crate) struct Options {
+pub struct Options {
     pub limit: usize,
     pub logs: bool,
 }
 
 /// One ranked place. For a log result, `location.file` is the run ID and
 /// `run` names the run and stream.
-pub(crate) struct Hit {
+pub struct Hit {
     pub source: Source,
     pub location: Location,
     pub run: Option<(String, Stream)>,
@@ -120,7 +124,7 @@ pub(crate) struct Hit {
     pub same: Vec<String>,
 }
 
-pub(crate) struct Ranking {
+pub struct Ranking {
     pub hits: Vec<Hit>,
     /// Live chunks with a score above zero.
     pub total: usize,
@@ -147,7 +151,7 @@ struct Candidate {
 }
 
 /// Ranks chunks for `question`, refreshing the lookup store first.
-pub(crate) fn rank(workspace: &Workspace, question: &str, options: &Options) -> Result<Ranking> {
+pub fn rank(workspace: &Workspace, question: &str, options: &Options) -> Result<Ranking> {
     let question =
         Question::parse(question).ok_or_else(|| anyhow!("enter a question or keywords"))?;
     let loaded = store::load(workspace, options.logs)?;
@@ -573,7 +577,7 @@ fn hit<'s>(
 }
 
 fn quoted(file: &str) -> String {
-    crate::workspace::shell_path(file)
+    justless_core::workspace::shell_path(file)
 }
 
 /// The command that opens the top result: its exact bytes when the whole
@@ -1043,8 +1047,8 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         .unwrap_or_default()
         .collect::<Vec<_>>()
         .join(" ");
-    let limit = crate::read_num(matches, "limit", 1)?;
-    let budget = crate::context_budget(workspace, matches)?;
+    let limit = justless_core::cli_args::read_num(matches, "limit", 1)?;
+    let budget = justless_core::cli_args::context_budget(workspace, matches)?;
     let options = Options {
         limit,
         logs: matches.is_present("logs"),
@@ -1065,7 +1069,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
     io::stdout().lock().write_all(output.as_bytes())?;
     note_log_windows(workspace, &ranking, &output, json);
     // The source files of the results shown; log windows count as retrievals.
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "lookup",
         output.len() as u64,
@@ -1114,7 +1118,7 @@ fn note_log_windows(workspace: &Workspace, ranking: &Ranking, output: &str, json
             }
         }
     }
-    crate::history::excerpts(workspace, &printed);
+    justless_state::history::excerpts(workspace, &printed);
 }
 
 #[cfg(test)]

@@ -11,39 +11,39 @@ use regex::Regex;
 
 use super::chunks::{BODY, Chunk, Class, NAME, SIG};
 use super::segment::Builder;
-use crate::capture::{self, Run, Stream};
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_state::capture::{self, Run, Stream};
 
 /// The same terminal escape pattern `capture` strips from previews.
 static ANSI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("ANSI pattern"));
 
 /// Only the newest runs are ranked.
-pub(crate) const MAX_RUNS: usize = 200;
+pub const MAX_RUNS: usize = 200;
 const WINDOW: usize = 40;
 const MAX_LINES: usize = 80_000;
 const MAX_TOKENIZED: usize = 4 * 1024;
 const MAX_LINE: usize = 1024 * 1024;
 
 /// The newest completed runs, newest first.
-pub(crate) fn recent(workspace: &Workspace) -> Vec<Run> {
-    crate::history::records(workspace, false)
+pub fn recent(workspace: &Workspace) -> Vec<Run> {
+    justless_state::history::records(workspace, false)
         .map(|records| records.filter_map(Result::ok).take(MAX_RUNS).collect())
         .unwrap_or_default()
 }
 
 /// The segment file name for one stream of a run.
-pub(crate) fn key(run: &str, stream: Stream) -> String {
+pub fn key(run: &str, stream: Stream) -> String {
     format!("{run}\0{}", stream.name())
 }
 
 /// The run ID in a segment file name.
-pub(crate) fn run_of(key: &str) -> &str {
+pub fn run_of(key: &str) -> &str {
     key.split('\0').next().unwrap_or(key)
 }
 
 /// The run ID and stream in a segment file name.
-pub(crate) fn parse_key(key: &str) -> Option<(&str, Stream)> {
+pub fn parse_key(key: &str) -> Option<(&str, Stream)> {
     let (run, stream) = key.split_once('\0')?;
     let stream = match stream {
         "stdout" => Stream::Stdout,
@@ -55,12 +55,12 @@ pub(crate) fn parse_key(key: &str) -> Option<(&str, Stream)> {
 
 /// Up to `limit` lines of a captured stream as text without terminal escapes, with
 /// secrets replaced as in `log`.
-pub(crate) fn read_lines(path: &Path, limit: usize) -> Vec<String> {
+pub fn read_lines(path: &Path, limit: usize) -> Vec<String> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
-    let redactor = path.parent().and_then(crate::redact::for_archive);
-    let mut reader = crate::redact::Reader::new(file, redactor);
+    let redactor = path.parent().and_then(justless_core::redact::for_archive);
+    let mut reader = justless_core::redact::Reader::new(file, redactor);
     let mut lines = Vec::new();
     let mut raw = Vec::new();
     while lines.len() < limit {
@@ -85,7 +85,7 @@ pub(crate) fn read_lines(path: &Path, limit: usize) -> Vec<String> {
 }
 
 /// Adds both streams of a run to `builder`, stderr first to keep path order.
-pub(crate) fn add(workspace: &Workspace, run: &Run, builder: &mut Builder) {
+pub fn add(workspace: &Workspace, run: &Run, builder: &mut Builder) {
     let Ok((directory, _)) = capture::load(workspace, &run.id) else {
         return;
     };

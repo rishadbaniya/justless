@@ -4,16 +4,16 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use crate::polyglot::{Grammar, Parsers};
-use crate::rust_syntax;
+use justless_syntax::polyglot::{Grammar, Parsers};
+use justless_syntax::rust_syntax;
 
 /// Field order inside a posting: name, signature, doc comments, body, path.
-pub(crate) const NAME: usize = 0;
-pub(crate) const SIG: usize = 1;
-pub(crate) const DOC: usize = 2;
-pub(crate) const BODY: usize = 3;
-pub(crate) const PATH: usize = 4;
-pub(crate) const FIELDS: usize = 5;
+pub const NAME: usize = 0;
+pub const SIG: usize = 1;
+pub const DOC: usize = 2;
+pub const BODY: usize = 3;
+pub const PATH: usize = 4;
+pub const FIELDS: usize = 5;
 
 const MAX_NAME: usize = 100;
 const MAX_CHUNKS: usize = 2_000;
@@ -22,7 +22,7 @@ const TEXT_WINDOW: usize = 60;
 const DOC_BLOCK: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Class {
+pub enum Class {
     Code,
     Doc,
     Text,
@@ -31,7 +31,7 @@ pub(crate) enum Class {
 }
 
 impl Class {
-    pub(crate) fn bits(self) -> u8 {
+    pub fn bits(self) -> u8 {
         match self {
             Self::Code => 0,
             Self::Doc => 1,
@@ -41,7 +41,7 @@ impl Class {
         }
     }
 
-    pub(crate) fn from_bits(bits: u8) -> Option<Self> {
+    pub fn from_bits(bits: u8) -> Option<Self> {
         Some(match bits {
             0 => Self::Code,
             1 => Self::Doc,
@@ -53,7 +53,7 @@ impl Class {
     }
 
     /// The `source` value lookup reports for results of this class.
-    pub(crate) fn source(self) -> &'static str {
+    pub fn source(self) -> &'static str {
         match self {
             Self::Code => "code",
             Self::Doc => "doc",
@@ -64,7 +64,7 @@ impl Class {
     }
 
     /// How strongly results of this class compete: data files and logs rank low.
-    pub(crate) fn prior(self) -> f64 {
+    pub fn prior(self) -> f64 {
         match self {
             Self::Code | Self::Doc => 1.0,
             Self::Text => 0.8,
@@ -75,17 +75,17 @@ impl Class {
 }
 
 /// One ranked place. Lines are 1-based and `start..=end` is the displayed range.
-pub(crate) struct Chunk<'a> {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) declaration: usize,
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    pub(crate) test: bool,
-    pub(crate) class: Class,
+pub struct Chunk<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub declaration: usize,
+    pub name: String,
+    pub kind: String,
+    pub test: bool,
+    pub class: Class,
     /// Text of the name, signature, doc and body fields. The path field is
     /// shared by every chunk of a file and added when the chunk is indexed.
-    pub(crate) fields: [Vec<Cow<'a, str>>; 4],
+    pub fields: [Vec<Cow<'a, str>>; 4],
 }
 
 impl<'a> Chunk<'a> {
@@ -108,7 +108,7 @@ impl<'a> Chunk<'a> {
 }
 
 /// Clips `text` to at most `limit` bytes on a character boundary, marking the cut.
-pub(crate) fn clip(text: &str, limit: usize) -> String {
+pub fn clip(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
@@ -154,7 +154,7 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &[u8]) -> bool {
 }
 
 /// How a file is chunked and how its results rank.
-pub(crate) fn classify(file: &str, text: &str, lines: usize) -> Class {
+pub fn classify(file: &str, text: &str, lines: usize) -> Class {
     let name = file_name(file);
     let extension = extension(file);
     if DATA_EXTENSIONS.contains(&extension.as_str())
@@ -175,7 +175,7 @@ pub(crate) fn classify(file: &str, text: &str, lines: usize) -> Class {
 }
 
 /// Whether a path names test code.
-pub(crate) fn test_path(file: &str) -> bool {
+pub fn test_path(file: &str) -> bool {
     let (dir, name) = file.rsplit_once('/').map_or(("", file), |(d, n)| (d, n));
     (!dir.is_empty()
         && dir
@@ -189,7 +189,7 @@ pub(crate) fn test_path(file: &str) -> bool {
 }
 
 /// A comment line: `//`, `#` (not `#[`), `/*`, `*`, `--`, `;` or a triple quote.
-pub(crate) fn is_comment(line: &str) -> bool {
+pub fn is_comment(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with("//")
         || (line.starts_with('#') && !line[1..].starts_with('['))
@@ -206,7 +206,7 @@ fn is_blank(line: &str) -> bool {
 }
 
 /// The chunks of one file, in line order. `parsers` is reused across files.
-pub(crate) fn chunk<'a>(file: &str, text: &'a str, parsers: &mut Parsers) -> Vec<Chunk<'a>> {
+pub fn chunk<'a>(file: &str, text: &'a str, parsers: &mut Parsers) -> Vec<Chunk<'a>> {
     let lines = text.lines().collect::<Vec<_>>();
     if lines.is_empty() {
         return Vec::new();
@@ -230,7 +230,7 @@ pub(crate) fn chunk<'a>(file: &str, text: &'a str, parsers: &mut Parsers) -> Vec
 }
 
 /// The chunks of a file split like plain text, for a file whose parser failed.
-pub(crate) fn plain_text<'a>(file: &str, text: &'a str) -> Vec<Chunk<'a>> {
+pub fn plain_text<'a>(file: &str, text: &'a str) -> Vec<Chunk<'a>> {
     let lines = text.lines().collect::<Vec<_>>();
     if lines.is_empty() {
         return Vec::new();
@@ -518,7 +518,7 @@ fn code<'a>(
 /// One chunk per heading, as `read` outlines Markdown, running to the next
 /// heading of any level. Lines before the first heading form a preamble.
 fn markdown<'a>(file: &str, lines: &[&'a str]) -> Vec<Chunk<'a>> {
-    let headings = crate::markdown::headings(lines);
+    let headings = justless_core::markdown::headings(lines);
     let name = file_name(file);
     let stem = file_stem(file);
     let mut chunks = Vec::new();
@@ -635,7 +635,7 @@ fn plain<'a>(file: &str, lines: &[&'a str], class: Class) -> Vec<Chunk<'a>> {
 
 /// Line numbers of a chunk whose text was indexed, given the ranges of the
 /// other chunks in its file. Used to pick snippet lines without parsing again.
-pub(crate) fn indexed_lines(
+pub fn indexed_lines(
     class: Class,
     range: (usize, usize),
     others: impl Iterator<Item = (usize, usize)>,

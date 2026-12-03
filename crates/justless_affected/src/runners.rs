@@ -11,12 +11,12 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::index::Index;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_graph::index::Index;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Kind {
+pub enum Kind {
     Cargo,
     Nextest,
     Pytest,
@@ -121,7 +121,7 @@ impl Kind {
 }
 
 /// One runner and the directory it starts in.
-pub(crate) struct Runner {
+pub struct Runner {
     pub kind: Kind,
     /// Workspace-relative directory, empty for the workspace root.
     pub root: String,
@@ -147,7 +147,7 @@ pub(crate) struct Runner {
 /// What a runner's project files say about where its full suite finds tests,
 /// and what Justless does not follow there.
 #[derive(Debug, Default)]
-pub(crate) struct Discovery {
+pub struct Discovery {
     /// Directories that hold the suite: .NET test projects, PHPUnit test
     /// suite directories. Empty for the runner's own conventions.
     pub dirs: Vec<String>,
@@ -260,12 +260,12 @@ fn rel_to<'a>(file: &'a str, dir: &str) -> &'a str {
     }
 }
 
-pub(crate) use crate::impact::{
+pub use justless_graph::impact::{
     is_dart_test_path, is_deno_test_file, is_flutter_pubspec, js_test_stem, under,
 };
 
 /// A shell-style pattern with `*` and `?`, as pytest's `python_files` uses.
-pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
+pub fn wildcard(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
@@ -436,7 +436,7 @@ fn parent(file: &str) -> &str {
 }
 
 /// The facts `cargo metadata --no-deps` reports, plus what only the manifests say.
-pub(crate) struct Cargo {
+pub struct Cargo {
     pub packages: Vec<Package>,
     /// Packages the base command tests, by name.
     pub scope: BTreeSet<String>,
@@ -446,7 +446,7 @@ pub(crate) struct Cargo {
     pub root_manifest: String,
 }
 
-pub(crate) struct Package {
+pub struct Package {
     /// The name as written in the manifest, which `-p` expects.
     pub name: String,
     pub dir: String,
@@ -457,7 +457,7 @@ pub(crate) struct Package {
     pub features: BTreeMap<String, Vec<String>>,
 }
 
-pub(crate) struct Target {
+pub struct Target {
     pub kind: String,
     pub name: String,
     pub src: String,
@@ -533,9 +533,9 @@ impl Target {
 
 /// The Cargo option slice from a `cargo test` or `cargo nextest run` command,
 /// before any `--`.
-pub(crate) fn cargo_user_args(base: &[String]) -> Vec<String> {
+pub fn cargo_user_args(base: &[String]) -> Vec<String> {
     let words: Vec<&str> = base.iter().map(String::as_str).collect();
-    let unwrapped = crate::filters::unwrap_tool(&words);
+    let unwrapped = justless_shell::filters::unwrap_tool(&words);
     let tail = match unwrapped {
         [prog, "nextest", "run" | "r", rest @ ..]
             if Path::new(prog).file_name().and_then(|n| n.to_str()) == Some("cargo") =>
@@ -627,7 +627,7 @@ impl Cargo {
 }
 
 /// Features the user's cargo arguments enable for `package`.
-pub(crate) fn enabled_features(package: &Package, args: &[String]) -> Option<BTreeSet<String>> {
+pub fn enabled_features(package: &Package, args: &[String]) -> Option<BTreeSet<String>> {
     let mut all = false;
     let mut defaults = true;
     let mut requested = BTreeSet::new();
@@ -960,7 +960,7 @@ fn attach_cargo_facts(
 }
 
 /// The runners for a base command, or for the project's markers without one.
-pub(crate) fn detect(
+pub fn detect(
     workspace: &Workspace,
     index: &Index,
     command: Option<&[String]>,
@@ -1254,7 +1254,7 @@ fn top_dirs(index: &Index, named: impl Fn(&str) -> bool) -> Vec<String> {
 
 /// The definitions the index records in `file`, outermost first.
 fn file_definitions(index: &Index, file: &str) -> Vec<usize> {
-    let mut ids = index.at(&crate::workspace::Location {
+    let mut ids = index.at(&justless_core::workspace::Location {
         file: file.to_owned(),
         start: 0,
         end: usize::MAX,
@@ -1284,7 +1284,7 @@ fn executable(_: &fs::Metadata) -> bool {
 
 /// Whether `file` is Java or Kotlin under `src/test/java` or `src/test/kotlin`
 /// of the project at `root`, where Maven and Gradle compile tests by default.
-pub(crate) fn jvm_test_source(root: &str, file: &str) -> bool {
+pub fn jvm_test_source(root: &str, file: &str) -> bool {
     (file.ends_with(".java") || file.ends_with(".kt")) && under(file, root) && {
         let relative = rel_to(file, root);
         relative.starts_with("src/test/java/") || relative.starts_with("src/test/kotlin/")
@@ -1292,7 +1292,7 @@ pub(crate) fn jvm_test_source(root: &str, file: &str) -> bool {
 }
 
 /// Surefire's default includes: `Test*`, `*Test`, `*Tests` and `*TestCase`.
-pub(crate) fn surefire_class(name: &str) -> bool {
+pub fn surefire_class(name: &str) -> bool {
     name.starts_with("Test")
         || name.ends_with("Test")
         || name.ends_with("Tests")
@@ -1312,7 +1312,7 @@ fn type_kind(kind: &str) -> bool {
 /// names Surefire includes), or, without indexed tests, whose names follow a
 /// test convention. `Err` names a test the runner cannot select by class,
 /// such as a Swift `@Test` function outside any type.
-pub(crate) fn test_classes(
+pub fn test_classes(
     index: &Index,
     runner: &Runner,
     file: &str,
@@ -1345,7 +1345,7 @@ pub(crate) fn test_classes(
 
 /// The outermost types in `file` with tests in types nested in them, such
 /// as JUnit 5 `@Nested` classes.
-pub(crate) fn nested_test_holders(index: &Index, file: &str) -> BTreeSet<String> {
+pub fn nested_test_holders(index: &Index, file: &str) -> BTreeSet<String> {
     file_types(index, file)
         .0
         .into_iter()
@@ -1355,7 +1355,7 @@ pub(crate) fn nested_test_holders(index: &Index, file: &str) -> BTreeSet<String>
 }
 
 /// Whether the index records a test in a type of `file`.
-pub(crate) fn holds_indexed_test(index: &Index, file: &str) -> bool {
+pub fn holds_indexed_test(index: &Index, file: &str) -> bool {
     file_types(index, file).0.values().any(|facts| facts.tested)
 }
 
@@ -1377,7 +1377,7 @@ fn file_types(index: &Index, file: &str) -> (BTreeMap<String, TypeFacts>, Option
         .iter()
         .map(|&id| &definitions[id])
         .filter(|definition| definition.kind == "module")
-        .map(crate::map::name)
+        .map(justless_graph::map::name)
         .collect();
     // A name below the namespaces the index records: C# `Acme::Calc::Add` is
     // `Calc::Add`.
@@ -1403,7 +1403,7 @@ fn file_types(index: &Index, file: &str) -> (BTreeMap<String, TypeFacts>, Option
         ) {
             continue;
         }
-        let name = local(crate::map::name(definition));
+        let name = local(justless_graph::map::name(definition));
         let depth = name.matches("::").count();
         let outer = name.split("::").next().unwrap_or_default().to_owned();
         if depth == 0 && type_kind(&definition.kind) {
@@ -1425,7 +1425,7 @@ fn file_types(index: &Index, file: &str) -> (BTreeMap<String, TypeFacts>, Option
 
 /// Whether the runner's full suite runs tests in `file`, for the C#, Java,
 /// Kotlin, PHP, Elixir and Swift runners.
-pub(crate) fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> bool {
+pub fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> bool {
     if !runner.contains(file) {
         return false;
     }
@@ -1457,7 +1457,7 @@ pub(crate) fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> b
 /// Whether `file` lies where the runner keeps its tests and their support
 /// code: `src/test` for Maven and Gradle, the .NET test projects, PHPUnit's
 /// suite directories, ExUnit's `test` and SwiftPM's `Tests` directory.
-pub(crate) fn in_test_tree(runner: &Runner, file: &str) -> bool {
+pub fn in_test_tree(runner: &Runner, file: &str) -> bool {
     if !runner.contains(file) {
         return false;
     }
@@ -3012,7 +3012,7 @@ fn swift_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&s
 }
 
 /// Whether `file` matches Bun's default test file discovery conventions.
-pub(crate) fn is_bun_test_file(file: &str) -> bool {
+pub fn is_bun_test_file(file: &str) -> bool {
     js_test_stem(file).is_some_and(|stem| {
         stem.ends_with(".test")
             || stem.ends_with(".spec")
@@ -3022,7 +3022,7 @@ pub(crate) fn is_bun_test_file(file: &str) -> bool {
 }
 
 /// Whether `file` matches Node's `node --test` default discovery conventions.
-pub(crate) fn is_node_test_file(file: &str) -> bool {
+pub fn is_node_test_file(file: &str) -> bool {
     let Some(stem) = js_test_stem(file) else {
         return false;
     };
@@ -3040,19 +3040,19 @@ pub(crate) fn is_node_test_file(file: &str) -> bool {
 }
 
 /// Whether `file` matches Playwright's / Vitest's default `*.test.*` or `*.spec.*` pattern.
-pub(crate) fn is_dot_test_or_spec_file(file: &str) -> bool {
+pub fn is_dot_test_or_spec_file(file: &str) -> bool {
     js_test_stem(file).is_some_and(|stem| stem.ends_with(".test") || stem.ends_with(".spec"))
 }
 
 /// Whether `file` is a Dart/Flutter test file under `<root>/test/` (`*_test.dart`).
-pub(crate) fn is_dart_test_file(root: &str, file: &str) -> bool {
+pub fn is_dart_test_file(root: &str, file: &str) -> bool {
     under(file, root) && file.ends_with("_test.dart") && rel_to(file, root).starts_with("test/")
 }
 
 /// The runner behind a command the user gave after `--`.
 fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String]) -> Runner {
     let all: Vec<&str> = command.iter().map(String::as_str).collect();
-    let unwrapped = crate::filters::unwrap_tool(&all);
+    let unwrapped = justless_shell::filters::unwrap_tool(&all);
     let offset = all.len() - unwrapped.len();
     let program = unwrapped
         .first()
@@ -3190,7 +3190,7 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
         ("npm" | "pnpm" | "yarn", ["test"] | ["run", "test"] | ["t"])
         | ("bun", ["run", "test"] | ["t"]) => script_runner(workspace, cwd, program, base),
         _ => {
-            let reason = crate::history::label(&all)
+            let reason = justless_state::history::label(&all)
                 .split(' ')
                 .take(2)
                 .collect::<Vec<_>>()
@@ -3268,7 +3268,7 @@ fn resolve_script(
         return Ok(None);
     };
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-    let unwrapped = crate::filters::unwrap_tool(&refs);
+    let unwrapped = justless_shell::filters::unwrap_tool(&refs);
     match unwrapped {
         ["jest", tail @ ..] if allow_jest_vitest => {
             if has_flag(
@@ -3988,7 +3988,7 @@ fn rspec_selects(tail: &[&str]) -> Option<String> {
 
 /// What the runner's archived output says ran.
 #[derive(Default, Debug)]
-pub(crate) struct Tally {
+pub struct Tally {
     /// Tests that reported a result.
     pub ran: usize,
     pub failed: Vec<String>,
@@ -4021,7 +4021,7 @@ pub(crate) struct Tally {
 
 /// A failing test and the runner's message about it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Failure {
+pub struct Failure {
     /// The target key, as in [`Tally::names`]; empty for pytest.
     pub target: String,
     pub name: String,
@@ -4069,7 +4069,7 @@ impl Tally {
 }
 
 /// Reads a finished step's archived streams.
-pub(crate) fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
+pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
     let combined = || format!("{stdout}\n{stderr}");
     match kind {
         Kind::Cargo => cargo_tally(stdout, stderr),
@@ -5075,7 +5075,7 @@ fn dotnet_tally(text: &str) -> Tally {
     // Result lines that named their class.
     let mut classified = 0;
     for raw in text.lines() {
-        let line = crate::view_util::strip_ansi_cow(raw);
+        let line = justless_core::view_util::strip_ansi_cow(raw);
         let trimmed = line.trim();
         if (trimmed.starts_with("Passed!")
             || trimmed.starts_with("Failed!")
@@ -5167,7 +5167,7 @@ fn maven_tally(text: &str) -> Tally {
     let mut classes = (0, 0, 0, false);
     let mut summary = (0, 0, 0, false);
     for raw in text.lines() {
-        let line = crate::view_util::strip_ansi_cow(raw);
+        let line = justless_core::view_util::strip_ansi_cow(raw);
         let mut body = line.trim();
         for level in ["[INFO]", "[ERROR]", "[WARNING]", "[WARN]", "[DEBUG]"] {
             if let Some(rest) = body.strip_prefix(level) {
@@ -5243,7 +5243,7 @@ fn gradle_tally(text: &str) -> Tally {
     let mut summary = None;
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
     for raw in text.lines() {
-        let line = crate::view_util::strip_ansi_cow(raw);
+        let line = justless_core::view_util::strip_ansi_cow(raw);
         let trimmed = line.trim();
         if trimmed.contains("No tests found for given includes") {
             tally.known = true;
@@ -5298,7 +5298,7 @@ fn phpunit_tally(text: &str) -> Tally {
     let mut tally = Tally::default();
     let mut listing = false;
     for raw in text.lines() {
-        let line = crate::view_util::strip_ansi_cow(raw);
+        let line = justless_core::view_util::strip_ansi_cow(raw);
         let trimmed = line.trim();
         if trimmed.starts_with("There was ") || trimmed.starts_with("There were ") {
             listing = trimmed.contains("failure") || trimmed.contains("error");
@@ -5349,7 +5349,7 @@ fn mix_tally(text: &str) -> Tally {
     let mut tally = Tally::default();
     let mut failed_line = 0;
     for raw in text.lines() {
-        let line = crate::view_util::strip_ansi_cow(raw);
+        let line = justless_core::view_util::strip_ansi_cow(raw);
         let trimmed = line.trim();
         let summary = trimmed.starts_with(|c: char| c.is_ascii_digit())
             && trimmed.contains(" failure")
@@ -5426,7 +5426,7 @@ fn swift_tally(text: &str) -> Tally {
     let mut xctest = None;
     let mut testing: Option<(usize, usize)> = None;
     for raw in text.lines() {
-        let line = crate::view_util::strip_ansi_cow(raw);
+        let line = justless_core::view_util::strip_ansi_cow(raw);
         let trimmed = line.trim();
         // Nested suites print their own line; the last one is the whole run.
         if let Some(rest) = trimmed.strip_prefix("Executed ")
@@ -5494,7 +5494,7 @@ fn swift_tally(text: &str) -> Tally {
 }
 
 /// Where Maven and Gradle write JUnit XML reports, below the project.
-pub(crate) fn report_dir(kind: Kind) -> Option<&'static str> {
+pub fn report_dir(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Maven => Some("target/surefire-reports"),
         Kind::Gradle => Some("build/test-results/test"),
@@ -5503,9 +5503,7 @@ pub(crate) fn report_dir(kind: Kind) -> Option<&'static str> {
 }
 
 /// The JUnit XML reports in a directory, with their modification times.
-pub(crate) fn report_stamps(
-    directory: &Path,
-) -> BTreeMap<std::path::PathBuf, std::time::SystemTime> {
+pub fn report_stamps(directory: &Path) -> BTreeMap<std::path::PathBuf, std::time::SystemTime> {
     let mut stamps = BTreeMap::new();
     let Ok(entries) = fs::read_dir(directory) else {
         return stamps;
@@ -5528,7 +5526,7 @@ pub(crate) fn report_stamps(
 /// even when the console printed nothing, as Gradle does when tests pass and
 /// Maven under `-q`. Reports that were there before the step and did not
 /// change are left out.
-pub(crate) fn merge_reports(
+pub fn merge_reports(
     tally: &mut Tally,
     directory: &Path,
     before: &BTreeMap<std::path::PathBuf, std::time::SystemTime>,

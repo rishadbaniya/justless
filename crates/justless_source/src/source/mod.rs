@@ -9,16 +9,16 @@ use clap::{Arg, ArgMatches, Command as Cli};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
-pub use crate::snapshot::Snapshot;
+use justless_core::workspace::{Workspace, lock_state};
+pub use justless_syntax::snapshot::Snapshot;
 #[cfg(test)]
-use crate::snapshot::entry_range;
-pub(crate) use crate::snapshot::revision_for;
-use crate::snapshot::{
+use justless_syntax::snapshot::entry_range;
+pub use justless_syntax::snapshot::revision_for;
+use justless_syntax::snapshot::{
     CoalescedSpan, Row, clipped, has_windows_drive_prefix, needs_outline, split_expand_selectors,
     split_selector,
 };
-use crate::syntax_check::{self, Change, Verdict};
-use crate::workspace::{Workspace, lock_state};
+use justless_syntax::syntax_check::{self, Change, Verdict};
 
 mod rename;
 
@@ -107,8 +107,12 @@ pub fn commands() -> Vec<Cli<'static>> {
             )
             .arg(session_arg())
             .arg(fresh_arg())
-            .arg(crate::number("limit", "40", "Maximum entries per page"))
-            .arg(crate::budget().alias("max-bytes")),
+            .arg(justless_core::cli_args::number(
+                "limit",
+                "40",
+                "Maximum entries per page",
+            ))
+            .arg(justless_core::cli_args::budget().alias("max-bytes")),
         Cli::new("expand")
             .about("Print the exact source bytes for a symbol, outline reference or line range")
             .arg(
@@ -290,7 +294,7 @@ fn reject_symlinks_in_path(ws_root: &Path, candidate: &Path, raw: &str) -> Resul
     Ok(())
 }
 
-pub(crate) fn reject_workspace_symlinks(
+pub fn reject_workspace_symlinks(
     ws_root: &Path,
     joined: &Path,
     lexical: &Path,
@@ -308,7 +312,7 @@ pub(crate) fn reject_workspace_symlinks(
 /// `--root`, as hooks pass it, a bare path is root-relative first. Paths that
 /// start with `./` or `../`, and absolute paths, always resolve from the
 /// current directory.
-pub(crate) fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<String> {
+pub fn workspace_file(ws: &Workspace, file: &str, root_given: bool) -> Result<String> {
     let path = Path::new(file);
     let bare = path
         .components()
@@ -402,7 +406,7 @@ fn hoistable_read_prefix(paths: &[String]) -> Option<String> {
     }
     if paths
         .iter()
-        .any(|path| crate::workspace::display_path(path) != *path)
+        .any(|path| justless_core::workspace::display_path(path) != *path)
     {
         return None;
     }
@@ -429,15 +433,15 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
         args.value_of("after").is_none(),
         "--after applies to a single file"
     );
-    let total_budget = crate::context_budget(ws, args)?;
+    let total_budget = justless_core::cli_args::context_budget(ws, args)?;
     let outline_forced = ["outline", "json", "match", "limit"]
         .iter()
         .any(|id| args.occurrences_of(id) > 0);
     let filter = args.value_of("match").unwrap_or("");
-    let limit = crate::read_num(args, "limit", 1)?;
+    let limit = justless_core::cli_args::read_num(args, "limit", 1)?;
     let json_mode = args.is_present("json");
     let fresh = args.is_present("fresh");
-    let mut memory = crate::seen::Memory::open(ws, args.value_of("session"), fresh);
+    let mut memory = justless_state::seen::Memory::open(ws, args.value_of("session"), fresh);
     let can_dedup_outline = !json_mode
         && filter.is_empty()
         && args.occurrences_of("limit") == 0
@@ -466,13 +470,13 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
             .and_then(|base| file.strip_prefix(base))
             .unwrap_or(file.as_str());
         let mut source = Snapshot::open(ws, file)?;
-        let digest = crate::capture::source_digest(source.text.as_bytes());
+        let digest = justless_state::capture::source_digest(source.text.as_bytes());
         if !json_mode && !outline_forced && source.text.len() <= share {
             let header = format!("=== {header_name} ===\n");
             let full_hint = format!(
                 "full: {} read {} --fresh",
                 ws.invocation().files,
-                crate::workspace::shell_text(file)
+                justless_core::workspace::shell_text(file)
             );
             let deduped = if let Some(mem) = memory.as_mut()
                 && !source.text.is_empty()
@@ -501,7 +505,7 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
                 }
                 let lines = source.text.lines().count();
                 if lines > 0 {
-                    crate::history::saw_expand(
+                    justless_state::history::saw_expand(
                         ws,
                         file,
                         1,
@@ -522,7 +526,7 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
                 obj.insert("file".into(), serde_json::Value::String(file.clone()));
             }
             let shown_bytes = serde_json::to_vec(&value)?.len() as u64;
-            crate::history::saw_outline_measured(
+            justless_state::history::saw_outline_measured(
                 ws,
                 file,
                 digest,
@@ -537,7 +541,7 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
             let full_hint = format!(
                 "full outline: {} read {} --outline --fresh",
                 ws.invocation().files,
-                crate::workspace::shell_text(file)
+                justless_core::workspace::shell_text(file)
             );
             let deduped = if can_dedup_outline && let Some(mem) = memory.as_mut() {
                 mem.saw_outline(file, &source.revision, &rendered, fresh, &full_hint)
@@ -551,7 +555,7 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
             } else {
                 let used = header.len() + rendered.len();
                 text_out.push_str(&rendered);
-                crate::history::saw_outline_measured(
+                justless_state::history::saw_outline_measured(
                     ws,
                     file,
                     digest,
@@ -596,7 +600,7 @@ const SKELETON_MIN_PER_FILE: usize = 220;
 /// large tree; remaining files are still counted in totals and summarized.
 const SKELETON_MAX_EAGER_PARSE: usize = 512;
 
-pub(crate) fn lexical_path(path: &Path) -> PathBuf {
+pub fn lexical_path(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {
@@ -1074,7 +1078,7 @@ fn skeleton_header_line(
     total_bytes: u64,
     filter: &str,
 ) -> String {
-    let raw = crate::history::human_bytes(total_bytes);
+    let raw = justless_state::history::human_bytes(total_bytes);
     if filter.is_empty() {
         format!(
             "skeleton {target_label} · {shown}/{total_files} files · {total_lines} lines ({raw} raw)\n"
@@ -1122,17 +1126,17 @@ fn format_omitted_footer(
     let top_file = &omitted[ranked[0]].file;
     let next_candidate = format!(
         "Next: {inv_files} read {} --outline\n",
-        crate::workspace::shell_text(top_file)
+        justless_core::workspace::shell_text(top_file)
     );
     let base_summary = if rem_lines > 0 {
         format!(
             "… +{count} more {noun} ({rem_lines} lines, {} raw)",
-            crate::history::human_bytes(rem_bytes)
+            justless_state::history::human_bytes(rem_bytes)
         )
     } else {
         format!(
             "… +{count} more {noun} ({} raw)",
-            crate::history::human_bytes(rem_bytes)
+            justless_state::history::human_bytes(rem_bytes)
         )
     };
     let next_line =
@@ -1458,7 +1462,7 @@ fn allocate_skeleton(
             .map(|&idx| {
                 format!(
                     "Next: {inv_files} read {} --outline\n",
-                    crate::workspace::shell_text(&candidates[idx].file)
+                    justless_core::workspace::shell_text(&candidates[idx].file)
                 )
                 .len()
             })
@@ -1600,7 +1604,7 @@ fn allocate_skeleton(
     {
         let hint = format!(
             "Next: {inv_files} read {} --outline\n",
-            crate::workspace::shell_text(most_truncated.1)
+            justless_core::workspace::shell_text(most_truncated.1)
         );
         if header.len() + base_line.len() + total_used + hint.len() <= budget {
             next_line = Some(hint);
@@ -1658,7 +1662,7 @@ fn build_skeleton_output(
     ws: &Workspace,
     targets: &[ReadTarget],
     opts: &SkeletonOptions<'_>,
-    mut memory: Option<&mut crate::seen::Memory>,
+    mut memory: Option<&mut justless_state::seen::Memory>,
 ) -> Result<SkeletonOutput> {
     // Collect explicit files (which must open cleanly) and discovered dir files (skip unreadable/binary).
     let mut explicit_files = BTreeSet::new();
@@ -1754,7 +1758,7 @@ fn build_skeleton_output(
         };
         let raw_bytes = source.text.len();
         let lines = source.line_count();
-        let digest = crate::capture::source_digest(source.text.as_bytes());
+        let digest = justless_state::capture::source_digest(source.text.as_bytes());
         total_files += 1;
         total_lines += lines;
         total_bytes += raw_bytes as u64;
@@ -1840,7 +1844,7 @@ fn build_skeleton_output(
             obj.insert("next".into(), serde_json::to_value(next)?);
             let value = serde_json::Value::Object(obj);
             let shown_bytes = serde_json::to_vec(&value)?.len() as u64;
-            crate::history::saw_outline_measured(
+            justless_state::history::saw_outline_measured(
                 ws,
                 &c.file,
                 c.digest.clone(),
@@ -1943,7 +1947,7 @@ fn build_skeleton_output(
         {
             let full_hint = format!(
                 "full outline: {inv_files} read {} --outline --fresh",
-                crate::workspace::shell_text(&c.file)
+                justless_core::workspace::shell_text(&c.file)
             );
             mem.saw_outline(&c.file, &c.revision, &section, opts.fresh, &full_hint)
         } else {
@@ -1952,7 +1956,7 @@ fn build_skeleton_output(
         let emitted = match deduped {
             Some(notice) if notice.len() <= section.len() => notice,
             _ => {
-                crate::history::saw_outline_measured(
+                justless_state::history::saw_outline_measured(
                     ws,
                     &c.file,
                     c.digest.clone(),
@@ -1992,25 +1996,25 @@ fn read_skeleton(ws: &Workspace, targets: &[ReadTarget], args: &ArgMatches) -> R
         "--after applies to a single file"
     );
     let budget = if args.is_present("budget") {
-        crate::context_budget(ws, args)?
+        justless_core::cli_args::context_budget(ws, args)?
     } else {
         let settings = ws.settings()?;
         settings.max_output_bytes.max(settings.context_budget)
     };
     let filter = args.value_of("match").unwrap_or("");
     let limit = if args.occurrences_of("limit") > 0 {
-        Some(crate::read_num(args, "limit", 1)?)
+        Some(justless_core::cli_args::read_num(args, "limit", 1)?)
     } else {
         None
     };
     let max_depth = if args.is_present("depth") {
-        Some(crate::read_num(args, "depth", 1)?)
+        Some(justless_core::cli_args::read_num(args, "depth", 1)?)
     } else {
         None
     };
     let json_mode = args.is_present("json");
     let fresh = args.is_present("fresh");
-    let mut memory = crate::seen::Memory::open(ws, args.value_of("session"), fresh);
+    let mut memory = justless_state::seen::Memory::open(ws, args.value_of("session"), fresh);
     let can_dedup = !json_mode
         && filter.is_empty()
         && args.occurrences_of("limit") == 0
@@ -2044,7 +2048,12 @@ struct PreparedExpand {
 impl PreparedExpand {
     /// Records every span as seen, in the session and in history, charging the
     /// `shown` bytes to the first.
-    fn record(&self, ws: &Workspace, memory: &mut Option<crate::seen::Memory>, shown: u64) {
+    fn record(
+        &self,
+        ws: &Workspace,
+        memory: &mut Option<justless_state::seen::Memory>,
+        shown: u64,
+    ) {
         for (index, span) in self.spans.iter().enumerate() {
             if let Some(mem) = memory.as_mut()
                 && self.source.is_full_lines(&span.span)
@@ -2058,7 +2067,7 @@ impl PreparedExpand {
                 );
             }
             let charged = if index == 0 { shown } else { 0 };
-            crate::history::saw_expand(
+            justless_state::history::saw_expand(
                 ws,
                 &self.file,
                 span.first,
@@ -2074,7 +2083,7 @@ impl PreparedExpand {
     fn seen(
         &self,
         ws: &Workspace,
-        mem: &mut crate::seen::Memory,
+        mem: &mut justless_state::seen::Memory,
         span: &CoalescedSpan,
         selector: &str,
         fresh: bool,
@@ -2082,8 +2091,8 @@ impl PreparedExpand {
         let full_hint = format!(
             "full: {} expand {} {} --fresh",
             ws.invocation().files,
-            crate::workspace::shell_text(&self.file),
-            crate::workspace::shell_text(selector)
+            justless_core::workspace::shell_text(&self.file),
+            justless_core::workspace::shell_text(selector)
         );
         mem.show_range(
             &self.file,
@@ -2111,7 +2120,7 @@ fn prepare_expand(
         source.index(&file)?;
     }
     let parts = split_expand_selectors(&source, selector);
-    let digest = crate::capture::source_digest(source.text.as_bytes());
+    let digest = justless_state::capture::source_digest(source.text.as_bytes());
     let multi = parts.len() > 1;
     let spans = if !multi {
         let resolved = source.resolve_span(parts[0], explicit_revision, 0)?;
@@ -2201,7 +2210,7 @@ fn run_expand(ws: &Workspace, raw: &[&str], args: &ArgMatches, root_given: bool)
     }
     let json_mode = args.is_present("json");
     let fresh = args.is_present("fresh");
-    let mut memory = crate::seen::Memory::open(ws, args.value_of("session"), fresh);
+    let mut memory = justless_state::seen::Memory::open(ws, args.value_of("session"), fresh);
 
     if json_mode {
         if is_batch {
@@ -2241,7 +2250,7 @@ fn run_expand(ws: &Workspace, raw: &[&str], args: &ArgMatches, root_given: bool)
             return Ok(());
         }
         io::stdout().lock().write_all(content.as_bytes())?;
-        crate::history::saw_expand(
+        justless_state::history::saw_expand(
             ws,
             &item.file,
             span.first,
@@ -2302,7 +2311,7 @@ fn run_expand(ws: &Workspace, raw: &[&str], args: &ArgMatches, root_given: bool)
     }
     io::stdout().lock().write_all(out.as_bytes())?;
     for (file, first, last, digest, charged) in history_records {
-        crate::history::saw_expand(ws, &file, first, last, digest, charged);
+        justless_state::history::saw_expand(ws, &file, first, last, digest, charged);
     }
     if let Some(mem) = memory {
         mem.save(ws);
@@ -2342,13 +2351,13 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
     let file = resolved_single_file.as_str();
     let mut source = Snapshot::open(ws, file)?;
     if name == "read" {
-        let budget = crate::context_budget(ws, args)?;
+        let budget = justless_core::cli_args::context_budget(ws, args)?;
         let outline = ["outline", "json", "match", "after", "limit"]
             .iter()
             .any(|id| args.occurrences_of(id) > 0);
-        let digest = crate::capture::source_digest(source.text.as_bytes());
+        let digest = justless_state::capture::source_digest(source.text.as_bytes());
         let fresh = args.is_present("fresh");
-        let mut memory = crate::seen::Memory::open(ws, args.value_of("session"), fresh);
+        let mut memory = justless_state::seen::Memory::open(ws, args.value_of("session"), fresh);
         if !outline && source.text.len() <= budget {
             if let Some(mem) = memory.as_mut()
                 && !source.text.is_empty()
@@ -2356,7 +2365,7 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
                 let full_hint = format!(
                     "full: {} read {} --fresh",
                     ws.invocation().files,
-                    crate::workspace::shell_text(file)
+                    justless_core::workspace::shell_text(file)
                 );
                 if let Some(short) = mem.show_range(
                     file,
@@ -2379,7 +2388,14 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
             // The whole file, recorded as `expand FILE L1-N` would record it.
             let lines = source.text.lines().count();
             if lines > 0 {
-                crate::history::saw_expand(ws, file, 1, lines, digest, source.text.len() as u64);
+                justless_state::history::saw_expand(
+                    ws,
+                    file,
+                    1,
+                    lines,
+                    digest,
+                    source.text.len() as u64,
+                );
             }
             if let Some(mem) = memory {
                 mem.save(ws);
@@ -2390,7 +2406,7 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
         let page = source.page(
             args.value_of("match").unwrap_or(""),
             args.value_of("after"),
-            crate::read_num(args, "limit", 1)?,
+            justless_core::cli_args::read_num(args, "limit", 1)?,
             budget,
         )?;
         let can_dedup_outline = !args.is_present("json")
@@ -2401,7 +2417,7 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
         if args.is_present("json") {
             let encoded = serde_json::to_vec(&page)?;
             io::stdout().lock().write_all(&encoded)?;
-            crate::history::saw_outline_measured(
+            justless_state::history::saw_outline_measured(
                 ws,
                 file,
                 digest,
@@ -2414,7 +2430,7 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
                 let full_hint = format!(
                     "full outline: {} read {} --outline --fresh",
                     ws.invocation().files,
-                    crate::workspace::shell_text(file)
+                    justless_core::workspace::shell_text(file)
                 );
                 if let Some(notice) =
                     mem.saw_outline(file, &source.revision, &rendered, fresh, &full_hint)
@@ -2427,7 +2443,7 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
                 }
             }
             print!("{rendered}");
-            crate::history::saw_outline_measured(
+            justless_state::history::saw_outline_measured(
                 ws,
                 file,
                 digest,
@@ -2731,7 +2747,7 @@ fn format_rejection(
             "The edit wrote line{plural} {lines}. The file parsed before it{unbalanced_note}. Fix the replacement, or pass --allow-parse-errors to write it anyway."
         ));
     }
-    match crate::redact::for_workspace(ws) {
+    match justless_core::redact::for_workspace(ws) {
         Some(redactor) => redactor.text(&out).into_owned(),
         None => out,
     }
@@ -3008,14 +3024,14 @@ mod tests {
 
     #[test]
     fn markdown_outline_eliminates_heading_duplication_on_docs_reference() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/reference.md");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference.md");
         let text = fs::read_to_string(&path).unwrap();
         let mut snap = Snapshot::from_text("docs/reference.md", text.clone());
         snap.index("docs/reference.md").unwrap();
 
         // Compute the legacy redundant heading-only outline bytes for apples-to-apples comparison.
         let lines: Vec<&str> = text.lines().collect();
-        let legacy_sections = crate::markdown::sections(&lines);
+        let legacy_sections = justless_core::markdown::sections(&lines);
         let mut legacy_heading_bytes = 0usize;
         let mut legacy_page1_rows = 0usize;
         let mut legacy_page1_bytes =
@@ -4254,7 +4270,7 @@ mod tests {
             can_dedup: true,
             ..default_skeleton_opts(4096)
         };
-        let mut mem1 = crate::seen::Memory::open(&ws, Some("skel-sess"), false);
+        let mut mem1 = justless_state::seen::Memory::open(&ws, Some("skel-sess"), false);
         let first = String::from_utf8(
             build_skeleton_output(
                 &ws,
@@ -4271,7 +4287,7 @@ mod tests {
         }
         assert!(first.contains("struct Pool"), "{first}");
 
-        let mut mem2 = crate::seen::Memory::open(&ws, Some("skel-sess"), false);
+        let mut mem2 = justless_state::seen::Memory::open(&ws, Some("skel-sess"), false);
         let second = String::from_utf8(
             build_skeleton_output(
                 &ws,
@@ -4296,7 +4312,7 @@ mod tests {
             fresh: true,
             ..session_opts
         };
-        let mut mem3 = crate::seen::Memory::open(&ws, Some("skel-sess"), true);
+        let mut mem3 = justless_state::seen::Memory::open(&ws, Some("skel-sess"), true);
         let third = String::from_utf8(
             build_skeleton_output(&ws, &[pkg_dir], &fresh_opts, mem3.as_mut())
                 .unwrap()
@@ -4631,7 +4647,10 @@ mod tests {
         let tf = "resource \"aws_s3_bucket\" \"logs\" {\n  bucket = \"my-logs\"\n}\n";
         let mut tf_snap = Snapshot::from_text("main.tf", tf.to_owned());
         tf_snap.index("main.tf").unwrap();
-        assert_eq!(tf_snap.grammar, Some(crate::polyglot::Grammar::Hcl));
+        assert_eq!(
+            tf_snap.grammar,
+            Some(justless_syntax::polyglot::Grammar::Hcl)
+        );
         assert!(
             tf_snap
                 .entries

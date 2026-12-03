@@ -9,11 +9,11 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 
-use crate::capture;
 use crate::index::{Definition, Edge, Index, Removed, is_call, nul_paths};
-use crate::rust_syntax::Kind;
-use crate::seen::{Memory, Symbol};
-use crate::workspace::{Location, Workspace, display_path};
+use justless_core::workspace::{Location, Workspace, display_path};
+use justless_state::capture;
+use justless_state::seen::{Memory, Symbol};
+use justless_syntax::rust_syntax::Kind;
 
 static HUNK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("Git hunk pattern")
@@ -22,8 +22,8 @@ static HUNK: LazyLock<Regex> = LazyLock::new(|| {
 /// Cached file text, O(1) 1-based line lookup, and lazily-computed digests for
 /// a single `context` / `pack` invocation so multi-hit files are never read or
 /// hashed from disk more than once.
-pub(crate) struct CachedSource {
-    pub(crate) text: String,
+pub struct CachedSource {
+    pub text: String,
     line_starts: Vec<usize>,
     digest: Option<String>,
     revision: Option<String>,
@@ -40,12 +40,12 @@ impl CachedSource {
         }
     }
 
-    pub(crate) fn line_count(&self) -> usize {
+    pub fn line_count(&self) -> usize {
         self.line_starts.len()
     }
 
     /// 1-based line slice matching `str::lines()` semantics (strips `\n` and `\r\n`).
-    pub(crate) fn line(&self, line_no: usize) -> Option<&str> {
+    pub fn line(&self, line_no: usize) -> Option<&str> {
         let idx = line_no.checked_sub(1)?;
         let start = *self.line_starts.get(idx)?;
         let end = self
@@ -60,17 +60,17 @@ impl CachedSource {
         })
     }
 
-    pub(crate) fn digest(&mut self) -> &str {
+    pub fn digest(&mut self) -> &str {
         let text = &self.text;
         self.digest
             .get_or_insert_with(|| capture::source_digest(text.as_bytes()))
             .as_str()
     }
 
-    pub(crate) fn revision(&mut self, file: &str) -> &str {
+    pub fn revision(&mut self, file: &str) -> &str {
         let text = &self.text;
         self.revision
-            .get_or_insert_with(|| crate::text::revision_for(file, text.as_bytes()))
+            .get_or_insert_with(|| justless_core::text::revision_for(file, text.as_bytes()))
             .as_str()
     }
 }
@@ -91,17 +91,13 @@ fn build_line_starts(text: &str) -> Vec<usize> {
 }
 
 #[derive(Default)]
-pub(crate) struct SourceCache {
+pub struct SourceCache {
     entries: HashMap<String, Option<CachedSource>>,
     reads: usize,
 }
 
 impl SourceCache {
-    pub(crate) fn get_or_read(
-        &mut self,
-        workspace: &Workspace,
-        file: &str,
-    ) -> Result<&mut CachedSource> {
+    pub fn get_or_read(&mut self, workspace: &Workspace, file: &str) -> Result<&mut CachedSource> {
         if !matches!(self.entries.get(file), Some(Some(_))) {
             let path = workspace.source_path(file)?;
             self.reads += 1;
@@ -116,7 +112,7 @@ impl SourceCache {
             .expect("cached source just inserted"))
     }
 
-    pub(crate) fn get_or_try_read(
+    pub fn get_or_try_read(
         &mut self,
         workspace: &Workspace,
         file: &str,
@@ -132,15 +128,15 @@ impl SourceCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn reads(&self) -> usize {
+    pub fn reads(&self) -> usize {
         self.reads
     }
 }
 
-pub(crate) use crate::text::Report;
+pub use justless_core::text::Report;
 
 /// Longest common directory prefix (ending in `/`) shared by all `paths`.
-pub(crate) fn common_dir_prefix(paths: &[&str]) -> String {
+pub fn common_dir_prefix(paths: &[&str]) -> String {
     fn dir_of(path: &str) -> &str {
         path.rfind('/').map_or("", |i| &path[..=i])
     }
@@ -170,7 +166,7 @@ pub(crate) fn common_dir_prefix(paths: &[&str]) -> String {
 /// deep directory prefix (`>= 3` segments, or `>= 2` segments across at least
 /// 3 path occurrences), no path needs control-char quoting, and emitting
 /// `{line_prefix}{prefix}\n` saves at least 8 bytes over repeating `prefix`.
-pub(crate) fn hoistable_dir_prefix(paths: &[&str], line_prefix: &str) -> Option<String> {
+pub fn hoistable_dir_prefix(paths: &[&str], line_prefix: &str) -> Option<String> {
     if paths.len() < 2 {
         return None;
     }
@@ -190,10 +186,7 @@ pub(crate) fn hoistable_dir_prefix(paths: &[&str], line_prefix: &str) -> Option<
     (repeated_bytes >= base_line_bytes + 8).then_some(common)
 }
 
-pub(crate) fn display_with_base<'a>(
-    file: &'a str,
-    base: Option<&str>,
-) -> std::borrow::Cow<'a, str> {
+pub fn display_with_base<'a>(file: &'a str, base: Option<&str>) -> std::borrow::Cow<'a, str> {
     if let Some(prefix) = base
         && let Some(rel) = file.strip_prefix(prefix)
     {
@@ -202,7 +195,7 @@ pub(crate) fn display_with_base<'a>(
     display_path(file)
 }
 
-pub(crate) fn format_location_with_base(location: &Location, base: Option<&str>) -> String {
+pub fn format_location_with_base(location: &Location, base: Option<&str>) -> String {
     let file = display_with_base(&location.file, base);
     if location.start == location.end {
         format!("{file}:{}", location.start)
@@ -244,7 +237,7 @@ fn format_span_list(spans: &BTreeSet<(usize, usize)>) -> String {
     out
 }
 
-pub(crate) fn format_line_spans_with_base(
+pub fn format_line_spans_with_base(
     file: &str,
     spans: &BTreeSet<(usize, usize)>,
     base: Option<&str>,
@@ -256,7 +249,7 @@ pub(crate) fn format_line_spans_with_base(
     )
 }
 
-pub(crate) fn format_same_file_spans(spans: &BTreeSet<(usize, usize)>) -> String {
+pub fn format_same_file_spans(spans: &BTreeSet<(usize, usize)>) -> String {
     format!(":{}", format_span_list(spans))
 }
 
@@ -493,7 +486,7 @@ pub fn query(index: &Index, name: &str, view: &str, cap: usize, exclude: &Exclud
     let text = report.into_string();
     io::stdout().lock().write_all(text.as_bytes())?;
     if let Some(workspace) = workspace_for_index(index) {
-        crate::history::record_graph_files(
+        justless_state::history::record_graph_files(
             &workspace,
             "query",
             text.len() as u64,
@@ -765,7 +758,7 @@ fn query_report_with_files(
     Ok((report, files))
 }
 
-pub(crate) fn relationship(kind: Kind) -> &'static str {
+pub fn relationship(kind: Kind) -> &'static str {
     match kind {
         Kind::Call | Kind::Method => "call",
         Kind::Reference => "reference",
@@ -780,7 +773,7 @@ pub fn path(index: &Index, from: &str, to: &str, cap: usize) -> Result<()> {
     let text = report.into_string();
     io::stdout().lock().write_all(text.as_bytes())?;
     if let Some(workspace) = workspace_for_index(index) {
-        crate::history::record_graph_files(
+        justless_state::history::record_graph_files(
             &workspace,
             "path",
             text.len() as u64,
@@ -1047,7 +1040,14 @@ fn snippets_trimmed_cached(
         }
         if let Some(last) = last {
             let printed = before.saturating_sub(report.left()) as u64;
-            crate::history::saw_expand(workspace, file, from, last, digest.clone(), printed);
+            justless_state::history::saw_expand(
+                workspace,
+                file,
+                from,
+                last,
+                digest.clone(),
+                printed,
+            );
         }
     }
     Ok(())
@@ -1073,7 +1073,7 @@ pub fn at(
     )?
     .into_string();
     io::stdout().lock().write_all(text.as_bytes())?;
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "context",
         text.len() as u64,
@@ -1191,7 +1191,7 @@ pub fn symbol(
     };
     let text = report.into_string();
     io::stdout().lock().write_all(text.as_bytes())?;
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "context",
         text.len() as u64,
@@ -1232,7 +1232,7 @@ fn seen_name(index: &Index, id: usize) -> String {
 
 /// The names a session remembers the definitions of `file` by that share any
 /// of lines `from..=to`, such as a method and the block around it.
-pub(crate) fn seen_names(index: &Index, file: &str, from: usize, to: usize) -> Vec<String> {
+pub fn seen_names(index: &Index, file: &str, from: usize, to: usize) -> Vec<String> {
     let all_in_file = index.at(&Location {
         file: file.to_owned(),
         start: 1,
@@ -1386,7 +1386,7 @@ fn emit_diagnostics(
         report.line(format!(
             "  +{} more log line(s) at this location. {justless} search {id} {}",
             diagnostics.len() - shown,
-            crate::workspace::shell_text(&location.file)
+            justless_core::workspace::shell_text(&location.file)
         ));
     }
     Ok(())
@@ -1397,12 +1397,12 @@ pub fn from_run(workspace: &Workspace, index: &Index, id: &str, cap: usize) -> R
     io::stdout().lock().write_all(text.as_bytes())?;
     // The log lines and notes retrieve the run's output again. The source shown
     // beside them does not.
-    crate::history::recall(
+    justless_state::history::recall(
         &directory,
-        crate::history::Retrieval::Context,
+        justless_state::history::Retrieval::Context,
         Some(text.len().saturating_sub(source) as u64),
     );
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "context",
         text.len() as u64,
@@ -1988,7 +1988,7 @@ fn detail_multi_cached(
 
 /// What `--changes` compares the working tree with.
 #[derive(Clone, Debug)]
-pub(crate) enum Since {
+pub enum Since {
     /// `HEAD`, untracked files included.
     Head,
     /// The index against `HEAD`.
@@ -2005,11 +2005,7 @@ pub(crate) enum Since {
 impl Since {
     /// Resolves `--staged` or `--base REF`. A ref that names no commit, or
     /// shares no history with `HEAD`, is an error rather than an empty diff.
-    pub(crate) fn resolve(
-        workspace: &Workspace,
-        staged: bool,
-        base: Option<&str>,
-    ) -> Result<Since> {
+    pub fn resolve(workspace: &Workspace, staged: bool, base: Option<&str>) -> Result<Since> {
         let Some(name) = base else {
             return Ok(if staged { Since::Staged } else { Since::Head });
         };
@@ -2062,7 +2058,7 @@ impl Since {
     }
 
     /// The commit whose files are the version before the change.
-    pub(crate) fn rev(&self) -> &str {
+    pub fn rev(&self) -> &str {
         match self {
             Since::Base { commit, .. } => commit,
             _ => "HEAD",
@@ -2070,7 +2066,7 @@ impl Since {
     }
 
     /// What a clean comparison says, with how to review a branch's commits.
-    pub(crate) fn nothing_changed(&self, workspace: &Workspace) -> String {
+    pub fn nothing_changed(&self, workspace: &Workspace) -> String {
         match self {
             Since::Head => format!("No changed files. {}", base_hint(workspace, "review")),
             Since::Staged => "No changed files.".into(),
@@ -2083,7 +2079,7 @@ impl Since {
 
 /// How to `verb` a branch's commits when nothing changed against `HEAD`,
 /// naming a ref to pass when one fits: never one that names no commit here.
-pub(crate) fn base_hint(workspace: &Workspace, verb: &str) -> String {
+pub fn base_hint(workspace: &Workspace, verb: &str) -> String {
     match suggested_base(workspace) {
         Some(name) => {
             format!("To {verb} a branch's commits, add --base REF, such as --base {name}.")
@@ -2125,7 +2121,7 @@ fn suggested_base(workspace: &Workspace) -> Option<String> {
         .find(|name| commit(name).is_some_and(|at| at != head))
 }
 
-pub(crate) enum Change {
+pub enum Change {
     Unindexed,
     StagedDiffers,
     Empty,
@@ -2142,7 +2138,7 @@ pub(crate) enum Change {
 }
 
 /// Lines a change removed from a file without adding any in their place.
-pub(crate) struct Deletion {
+pub struct Deletion {
     /// The current line the removed lines followed (0 for the top of the file).
     pub after: usize,
     /// The removed lines in the committed version, inclusive.
@@ -2169,7 +2165,7 @@ fn deleted_symbols(workspace: &Workspace, file: &str, rev: &str, deletions: &mut
     let Ok(text) = String::from_utf8(output.stdout) else {
         return;
     };
-    let mut snapshot = crate::snapshot::Snapshot::from_text(file, text);
+    let mut snapshot = justless_syntax::snapshot::Snapshot::from_text(file, text);
     if snapshot.index(file).is_err() {
         return;
     }
@@ -2194,7 +2190,7 @@ fn deleted_symbols(workspace: &Workspace, file: &str, rev: &str, deletions: &mut
     // The same definitions as the index parses them, to restore while resolving
     // the references that remain.
     let removed: Vec<(usize, usize, Removed)> = if file.ends_with(".rs") {
-        crate::rust_syntax::parse(&snapshot.text)
+        justless_syntax::rust_syntax::parse(&snapshot.text)
             .map(|syntax| {
                 syntax
                     .symbols
@@ -2203,8 +2199,8 @@ fn deleted_symbols(workspace: &Workspace, file: &str, rev: &str, deletions: &mut
                     .collect()
             })
             .unwrap_or_default()
-    } else if let Some(grammar) = crate::polyglot::Grammar::detect(file, &snapshot.text) {
-        crate::polyglot::Parsers::default()
+    } else if let Some(grammar) = justless_syntax::polyglot::Grammar::detect(file, &snapshot.text) {
+        justless_syntax::polyglot::Parsers::default()
             .parse(grammar, &snapshot.text)
             .map(|facts| {
                 facts
@@ -2248,7 +2244,7 @@ pub fn changed(workspace: &Workspace, index: &Index, since: &Since, cap: usize) 
     )?
     .into_string();
     io::stdout().lock().write_all(text.as_bytes())?;
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "context",
         text.len() as u64,
@@ -2669,7 +2665,7 @@ fn first_line(bytes: &[u8]) -> String {
 /// reported apart, as deletions. Every path Git lists is kept: a change no
 /// line range shows, such as a mode, a binary body, a symlink or a
 /// submodule, is a [`Change::FileLevel`].
-pub(crate) fn changes(
+pub fn changes(
     workspace: &Workspace,
     index: &Index,
     since: &Since,
@@ -3845,7 +3841,7 @@ mod tests {
         let index = Index::open(&workspace).unwrap();
 
         query(&index, "core_fn", "references", 4096, &Exclude::default()).unwrap();
-        let after_query = crate::history::graph_usage(&workspace);
+        let after_query = justless_state::history::graph_usage(&workspace);
         assert_eq!(after_query.calls, 1, "{after_query:?}");
         assert_eq!(after_query.by_command.get("query"), Some(&1));
         assert_eq!(
@@ -3856,7 +3852,7 @@ mod tests {
         assert!(after_query.shown_bytes > 0);
 
         path(&index, "entry_fn", "core_fn", 4096).unwrap();
-        let after_path = crate::history::graph_usage(&workspace);
+        let after_path = justless_state::history::graph_usage(&workspace);
         assert_eq!(after_path.calls, 2, "{after_path:?}");
         assert_eq!(after_path.by_command.get("path"), Some(&1));
         assert_eq!(
@@ -3870,7 +3866,7 @@ mod tests {
         changed(&workspace, &index, &Since::Head, 4096).unwrap();
         crate::pack::pack(&workspace, &index, "core_fn", 4096, None).unwrap();
 
-        let total = crate::history::graph_usage(&workspace);
+        let total = justless_state::history::graph_usage(&workspace);
         assert_eq!(total.calls, 6, "{total:?}");
         assert_eq!(total.by_command.get("query"), Some(&1));
         assert_eq!(total.by_command.get("path"), Some(&1));

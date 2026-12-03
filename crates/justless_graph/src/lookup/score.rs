@@ -14,40 +14,40 @@ use super::tokens::{
 };
 
 /// Field weights: name, signature, doc comments or parent headings, body, path.
-pub(crate) const WEIGHTS: [f64; FIELDS] = [4.0, 3.5, 3.0, 1.0, 0.5];
+pub const WEIGHTS: [f64; FIELDS] = [4.0, 3.5, 3.0, 1.0, 0.5];
 /// Length normalization per field.
-pub(crate) const NORMALIZE: [f64; FIELDS] = [0.3, 0.5, 0.6, 0.75, 0.3];
+pub const NORMALIZE: [f64; FIELDS] = [0.3, 0.5, 0.6, 0.75, 0.3];
 const SATURATION: f64 = 1.2;
 const TEST_PRIOR: f64 = 0.6;
 
 /// A segment and which of its files are live.
-pub(crate) struct Part<'a> {
-    pub(crate) segment: &'a Segment,
-    pub(crate) live: &'a [bool],
+pub struct Part<'a> {
+    pub segment: &'a Segment,
+    pub live: &'a [bool],
 }
 
 /// A scored chunk, by its part and chunk ID.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Scored {
-    pub(crate) part: usize,
-    pub(crate) chunk: u32,
-    pub(crate) score: f64,
+pub struct Scored {
+    pub part: usize,
+    pub chunk: u32,
+    pub score: f64,
 }
 
 /// Collection statistics.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Stats {
-    pub(crate) chunks: u64,
-    pub(crate) average: [f64; FIELDS],
+pub struct Stats {
+    pub chunks: u64,
+    pub average: [f64; FIELDS],
 }
 
 /// One question scored against a collection of parts.
-pub(crate) struct Scores {
-    pub(crate) scored: Vec<Scored>,
+pub struct Scores {
+    pub scored: Vec<Scored>,
     /// Live document frequency of each query term.
-    pub(crate) df: Vec<u64>,
+    pub df: Vec<u64>,
     /// Inverse document frequency of each query term (0 when absent).
-    pub(crate) idf: Vec<f64>,
+    pub idf: Vec<f64>,
 }
 
 fn live_file(part: &Part, file: u32) -> bool {
@@ -55,7 +55,7 @@ fn live_file(part: &Part, file: u32) -> bool {
 }
 
 /// Live chunk count and average field lengths across `parts`.
-pub(crate) fn stats(parts: &[Part]) -> Stats {
+pub fn stats(parts: &[Part]) -> Stats {
     let mut chunks = 0u64;
     let mut sums = [0u64; FIELDS];
     for part in parts {
@@ -85,13 +85,13 @@ pub(crate) fn stats(parts: &[Part]) -> Stats {
     Stats { chunks, average }
 }
 
-pub(crate) fn idf(chunks: u64, df: u64) -> f64 {
+pub fn idf(chunks: u64, df: u64) -> f64 {
     let (chunks, df) = (chunks as f64, df as f64);
     (1.0 + (chunks - df + 0.5) / (df + 0.5)).ln()
 }
 
 /// The field-weighted, length-normalized term frequency of one posting.
-pub(crate) fn weighted_frequency(posting: &Posting, row: &Row, stats: &Stats) -> f64 {
+pub fn weighted_frequency(posting: &Posting, row: &Row, stats: &Stats) -> f64 {
     (0..FIELDS)
         .filter(|&field| posting.frequency[field] > 0)
         .map(|field| {
@@ -103,12 +103,12 @@ pub(crate) fn weighted_frequency(posting: &Posting, row: &Row, stats: &Stats) ->
 }
 
 /// Rewards chunks that match more of the question's terms.
-pub(crate) fn coordination(matched: usize, terms: usize) -> f64 {
+pub fn coordination(matched: usize, terms: usize) -> f64 {
     (1.0 + matched as f64) / (1.0 + terms as f64)
 }
 
 /// The prior of a chunk: data files and logs rank low, tests lower unless asked for.
-pub(crate) fn prior(class: Class, test: bool, tests_wanted: bool) -> f64 {
+pub fn prior(class: Class, test: bool, tests_wanted: bool) -> f64 {
     let prior = class.prior();
     if test && !tests_wanted {
         prior * TEST_PRIOR
@@ -120,10 +120,10 @@ pub(crate) fn prior(class: Class, test: bool, tests_wanted: bool) -> f64 {
 /// One chosen result together with identical copies in other files and
 /// overlapping or adjacent same-file chunks absorbed into it.
 #[derive(Clone, Debug)]
-pub(crate) struct Picked<T> {
-    pub(crate) item: T,
-    pub(crate) copies: Vec<T>,
-    pub(crate) merged: Vec<T>,
+pub struct Picked<T> {
+    pub item: T,
+    pub copies: Vec<T>,
+    pub merged: Vec<T>,
 }
 
 fn strip_extension(path: &str) -> &str {
@@ -287,7 +287,7 @@ impl<'a> BoostQuery<'a> {
 }
 
 /// Scores every live chunk that matches at least one query term.
-pub(crate) fn score(parts: &[Part], question: &Question) -> Result<Scores> {
+pub fn score(parts: &[Part], question: &Question) -> Result<Scores> {
     let stats = stats(parts);
     let terms = question.terms.len();
     let tests_wanted = question.mentions_tests();
@@ -432,7 +432,7 @@ impl Slots {
 /// taking a place. A lower-ranked item from the same file that satisfies
 /// `overlaps` with an already-chosen item is absorbed into `merged` instead
 /// of taking another slot.
-pub(crate) fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
+pub fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
     mut items: Vec<T>,
     limit: usize,
     compare: impl Fn(&T, &T) -> Ordering,

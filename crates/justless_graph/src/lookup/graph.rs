@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::context::relationship;
 use crate::index::{Definition, Edge, Index};
 use crate::map;
-use crate::rust_syntax::Kind;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_syntax::rust_syntax::Kind;
 
 use super::tokens::{self, Question};
 use super::{Hit, Source};
@@ -86,7 +86,7 @@ const RELATIONAL_NOISE: &[&str] = &[
 ];
 
 #[derive(Clone, Debug)]
-pub(crate) struct NodeInfo {
+pub struct NodeInfo {
     pub name: String,
     pub qualified: String,
     pub kind: String,
@@ -151,7 +151,7 @@ impl NodeInfo {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct StepInfo {
+pub struct StepInfo {
     pub reverse: bool,
     pub kind: &'static str,
     pub possible: bool,
@@ -161,7 +161,7 @@ pub(crate) struct StepInfo {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GraphPath {
+pub struct GraphPath {
     pub start: NodeInfo,
     pub end: NodeInfo,
     pub hops: usize,
@@ -205,7 +205,7 @@ const RELATIONAL_TRIGGERS: &[&[u8]] =
 /// Whether a natural-language question asks how two concepts connect in the
 /// code graph. Carefully scoped so ordinary factual questions like "where are
 /// retries configured?" or "connection reset" do not trigger graph loading.
-pub(crate) fn is_relational_question(question: &str) -> bool {
+pub fn is_relational_question(question: &str) -> bool {
     let trimmed = question.trim();
     if trimmed.is_empty() {
         return false;
@@ -270,7 +270,7 @@ fn split_relational_clauses(question: &str) -> Option<(String, String)> {
 /// Opens the workspace index and traces shortest connecting paths for ranked
 /// code symbols. Callers must invoke this only when `--graph` is set or
 /// [`is_relational_question`] returns true.
-pub(crate) fn trace(workspace: &Workspace, question: &str, hits: &[Hit]) -> Result<Vec<GraphPath>> {
+pub fn trace(workspace: &Workspace, question: &str, hits: &[Hit]) -> Result<Vec<GraphPath>> {
     let index = Index::open(workspace)?;
     Ok(trace_in(&index, question, hits))
 }
@@ -759,7 +759,7 @@ fn is_contiguous_subsequence(needle: &[usize], haystack: &[usize]) -> bool {
             .any(|window| window == needle)
 }
 
-pub(crate) fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
+pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
     let mut hit_ranks = BTreeMap::<usize, (usize, f64)>::new();
     for (rank, hit) in hits.iter().enumerate() {
         if let Some(id) = hit_definition(index, hit) {
@@ -923,7 +923,7 @@ pub(crate) fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<Graph
     found
 }
 
-pub(crate) fn render_path(path: &GraphPath) -> String {
+pub fn render_path(path: &GraphPath) -> String {
     let mut out = String::with_capacity(64 + path.steps.len() * 96);
     let show_lang = path.cross_language;
     let mode = if path.directed { "" } else { " · via reverse" };
@@ -949,7 +949,7 @@ pub(crate) fn render_path(path: &GraphPath) -> String {
 
 /// Minimum byte size needed to render the `Graph paths` header and its first
 /// path (plus any `+N more` note when additional paths exist).
-pub(crate) fn first_path_bytes(paths: &[GraphPath], explicit: bool) -> usize {
+pub fn first_path_bytes(paths: &[GraphPath], explicit: bool) -> usize {
     if paths.is_empty() {
         return if explicit {
             "Graph paths · none within 5 hops\n".len()
@@ -968,7 +968,7 @@ pub(crate) fn first_path_bytes(paths: &[GraphPath], explicit: bool) -> usize {
 }
 
 /// Renders the `Graph paths` section fitting whole paths within `max_bytes`.
-pub(crate) fn render_section(paths: &[GraphPath], explicit: bool, max_bytes: usize) -> String {
+pub fn render_section(paths: &[GraphPath], explicit: bool, max_bytes: usize) -> String {
     if paths.is_empty() {
         if !explicit {
             return String::new();
@@ -1013,7 +1013,7 @@ pub(crate) fn render_section(paths: &[GraphPath], explicit: bool, max_bytes: usi
     out
 }
 
-pub(crate) fn path_json(path: &GraphPath) -> Value {
+pub fn path_json(path: &GraphPath) -> Value {
     let steps: Vec<Value> = path
         .steps
         .iter()

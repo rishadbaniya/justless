@@ -2,41 +2,32 @@ mod agents;
 mod agy_sessions;
 mod batch;
 mod claude_permissions;
-mod context;
 mod discover;
 mod doctor;
-mod find;
 mod global;
-mod impact;
-mod index;
 mod learn;
-mod lookup;
-mod map;
 mod mcp;
-mod move_file;
-mod pack;
 mod postroute;
-mod review;
 mod rewrite;
 mod rollouts;
-mod runners;
-mod selection;
 mod shellread;
-mod source;
 mod stats;
-mod testrun;
 mod tokens;
 mod uninstall;
 
+use justless_affected::testrun;
 use justless_core::{
-    cli_args, components, json_edit, markdown, privacy, redact, registry, text, tokens_core,
-    view_util, workspace,
+    cli_args, components, json_edit, privacy, redact, registry, text, tokens_core, workspace,
 };
+use justless_graph::{context, find, impact, index, lookup, map, pack, review};
 use justless_proxy::proxy;
-use justless_reports::{inventory, lint, lockdiff, polyglot_tests, search, summary};
+use justless_reports::{inventory, lint, polyglot_tests, search, summary};
 use justless_shell::{filters, known, merge, shell_form, wrappers};
+use justless_source::{move_file, source};
 use justless_state::{adaptive, capture, exec, history, observations, seen, statusline};
-use justless_syntax::{doctests, polyglot, rust_syntax, snapshot, syntax_check};
+#[cfg(test)]
+use justless_syntax::snapshot;
+use justless_syntax::{polyglot, syntax_check};
 use justless_views::{
     buildkit, cli_views, cloud_views, deptree, floor, logview, stacktrace, tableview,
 };

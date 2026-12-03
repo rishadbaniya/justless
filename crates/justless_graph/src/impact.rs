@@ -13,15 +13,15 @@ use serde_json::{Map, json};
 use crate::context::{Change, Deletion, Since, changes, relationship};
 use crate::index::{Definition, Edge, Index};
 use crate::map::{Fill, Section, emit_measured, is_test_file, label, name, node, plural};
-use crate::polyglot::Grammar;
-use crate::rust_syntax::Kind;
-use crate::workspace::{Location, Workspace};
+use justless_core::workspace::{Location, Workspace};
+use justless_syntax::polyglot::Grammar;
+use justless_syntax::rust_syntax::Kind;
 
 /// New dependents followed from any one symbol. Certain links sort first.
 const FAN_OUT: usize = 256;
 
 /// Whether `file` is `directory` or lies below it. The empty directory holds everything.
-pub(crate) fn under(file: &str, directory: &str) -> bool {
+pub fn under(file: &str, directory: &str) -> bool {
     directory.is_empty()
         || file == directory
         || file
@@ -29,7 +29,7 @@ pub(crate) fn under(file: &str, directory: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(crate) fn js_test_stem(file: &str) -> Option<&str> {
+pub fn js_test_stem(file: &str) -> Option<&str> {
     const EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
     let name = file.rsplit('/').next().unwrap_or(file);
     EXTS.iter().find_map(|ext| name.strip_suffix(ext))
@@ -37,18 +37,18 @@ pub(crate) fn js_test_stem(file: &str) -> Option<&str> {
 
 /// Whether `file` matches Deno's default `deno test` discovery conventions
 /// (`*_test.<ext>`, `*.test.<ext>`, or `test.<ext>`).
-pub(crate) fn is_deno_test_file(file: &str) -> bool {
+pub fn is_deno_test_file(file: &str) -> bool {
     js_test_stem(file)
         .is_some_and(|stem| stem == "test" || stem.ends_with("_test") || stem.ends_with(".test"))
 }
 
 /// Whether `file` looks like a Dart/Flutter test file (`test/.../*_test.dart`).
-pub(crate) fn is_dart_test_path(file: &str) -> bool {
+pub fn is_dart_test_path(file: &str) -> bool {
     file.ends_with("_test.dart") && (file.starts_with("test/") || file.contains("/test/"))
 }
 
 /// Whether a `pubspec.yaml` declares a Flutter SDK dependency (`sdk: flutter`).
-pub(crate) fn is_flutter_pubspec(workspace: &Workspace, pubspec: &str) -> bool {
+pub fn is_flutter_pubspec(workspace: &Workspace, pubspec: &str) -> bool {
     let Ok(text) = fs::read_to_string(workspace.root.join(pubspec)) else {
         return false;
     };
@@ -83,7 +83,7 @@ pub fn command() -> Command<'static> {
                 .help("Use staged changes"),
         )
         .arg(
-            crate::base_arg()
+            justless_core::cli_args::base_arg()
                 .requires("changes")
                 .conflicts_with("staged"),
         )
@@ -92,8 +92,8 @@ pub fn command() -> Command<'static> {
                 .required(true)
                 .args(&["target", "changes"]),
         )
-        .arg(crate::number("depth", "3", "Dependency hops to follow"))
-        .arg(crate::budget())
+        .arg(justless_core::cli_args::number("depth", "3", "Dependency hops to follow"))
+        .arg(justless_core::cli_args::budget())
         .arg(
             Arg::new("json")
                 .long("json")
@@ -102,8 +102,8 @@ pub fn command() -> Command<'static> {
 }
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
-    let budget = crate::context_budget(workspace, matches)?;
-    let depth = crate::read_num(matches, "depth", 1)?;
+    let budget = justless_core::cli_args::context_budget(workspace, matches)?;
+    let depth = justless_core::cli_args::read_num(matches, "depth", 1)?;
     let index = Index::open(workspace)?;
     let definitions = &index.definitions;
     let mut summary = Map::new();
@@ -148,7 +148,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
                     since.nothing_changed(workspace)
                 } + "\n";
                 std::io::stdout().lock().write_all(out.as_bytes())?;
-                crate::history::record_graph_files(
+                justless_state::history::record_graph_files(
                     workspace,
                     "affected",
                     out.len() as u64,
@@ -221,7 +221,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
             .map(|&(id, ..)| definitions[id].location.file.as_str()),
     );
     referenced.extend(files.keys().map(String::as_str));
-    crate::history::record_graph_files(workspace, "affected", shown_bytes, referenced);
+    justless_state::history::record_graph_files(workspace, "affected", shown_bytes, referenced);
     Ok(())
 }
 
@@ -977,7 +977,7 @@ fn binding(before: &str, name: &str, after: &str) -> bool {
 }
 
 #[inline]
-pub(crate) fn defs_at_line(index: &Index, file: &str, line: usize) -> Vec<usize> {
+pub fn defs_at_line(index: &Index, file: &str, line: usize) -> Vec<usize> {
     index.at(&Location {
         file: file.to_owned(),
         start: line,
@@ -987,12 +987,12 @@ pub(crate) fn defs_at_line(index: &Index, file: &str, line: usize) -> Vec<usize>
 
 /// Whether `c` is an identifier character (`alphanumeric` or `_`).
 #[inline]
-pub(crate) fn is_ident(c: char) -> bool {
+pub fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// Byte offsets where `name` appears in `line` as a whole identifier.
-pub(crate) fn whole_words<'a>(line: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub fn whole_words<'a>(line: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     line.match_indices(name)
         .map(|(at, _)| at)
         .filter(move |&at| {
@@ -1003,22 +1003,22 @@ pub(crate) fn whole_words<'a>(line: &'a str, name: &'a str) -> impl Iterator<Ite
 
 /// Whether `word` appears in `line` as a whole identifier.
 #[inline]
-pub(crate) fn has_word(line: &str, word: &str) -> bool {
+pub fn has_word(line: &str, word: &str) -> bool {
     whole_words(line, word).next().is_some()
 }
 
 #[inline]
-pub(crate) fn file_name(file: &str) -> &str {
+pub fn file_name(file: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
 }
 
 #[inline]
-pub(crate) fn file_dir(file: &str) -> &str {
+pub fn file_dir(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
 #[inline]
-pub(crate) fn join_rel(dir: &str, name: &str) -> String {
+pub fn join_rel(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
     } else {
@@ -1027,7 +1027,7 @@ pub(crate) fn join_rel(dir: &str, name: &str) -> String {
 }
 
 #[inline]
-pub(crate) fn strip_root<'a>(root: &str, file: &'a str) -> Option<&'a str> {
+pub fn strip_root<'a>(root: &str, file: &'a str) -> Option<&'a str> {
     if root.is_empty() {
         Some(file)
     } else {
@@ -1037,7 +1037,7 @@ pub(crate) fn strip_root<'a>(root: &str, file: &'a str) -> Option<&'a str> {
 
 /// Whether `file` starts with `dir_slash` or contains `/{dir_slash}`.
 #[inline]
-pub(crate) fn has_dir_segment(file: &str, dir_slash: &str) -> bool {
+pub fn has_dir_segment(file: &str, dir_slash: &str) -> bool {
     file.starts_with(dir_slash)
         || file
             .match_indices(dir_slash)
@@ -1105,7 +1105,7 @@ fn changed(workspace: &Workspace, index: &Index, since: &Since) -> Result<(Seeds
 }
 
 /// [`changed`] over a change set the caller already collected.
-pub(crate) fn changed_in(
+pub fn changed_in(
     workspace: &Workspace,
     index: &Index,
     changes: &[(String, Change)],
@@ -1203,13 +1203,13 @@ fn seeded(workspace: &Workspace, index: &Index, changes: &[(String, Change)]) ->
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Dependent<'a> {
+pub enum Dependent<'a> {
     Symbol(usize),
     /// A file-scope reference, such as a Rust `use` outside any item.
     Scope(&'a str),
 }
 
-pub(crate) struct Reach<'a> {
+pub struct Reach<'a> {
     pub dependent: Dependent<'a>,
     pub edge: &'a Edge,
     /// The symbol this dependent links to, one hop nearer the target.
@@ -1218,7 +1218,7 @@ pub(crate) struct Reach<'a> {
     pub possible: bool,
 }
 
-pub(crate) struct Walk<'a> {
+pub struct Walk<'a> {
     pub levels: Vec<Vec<Reach<'a>>>,
     /// Distinct dependents one hop past the depth limit.
     pub beyond: usize,
@@ -1240,7 +1240,7 @@ fn links_into(index: &Index, id: usize) -> impl Iterator<Item = &Edge> {
 
 /// Breadth-first over incoming links. Each dependent appears once, at its
 /// shortest distance, through its most certain link, so cycles terminate.
-pub(crate) fn walk<'a>(index: &'a Index, seeds: &[usize], depth: usize) -> Walk<'a> {
+pub fn walk<'a>(index: &'a Index, seeds: &[usize], depth: usize) -> Walk<'a> {
     walk_from(index, seeds, &BTreeSet::new(), depth)
 }
 
@@ -1389,13 +1389,13 @@ struct TestFileHit {
 type TestFiles = BTreeMap<String, TestFileHit>;
 
 /// Whether a file belongs to the JavaScript/TypeScript/component family.
-pub(crate) fn is_js_file(file: &str) -> bool {
+pub fn is_js_file(file: &str) -> bool {
     Grammar::for_file(file).is_some_and(|grammar| grammar.family() == Grammar::JavaScript)
 }
 
 /// Whether `file` is a test file by either general or Deno naming conventions.
 #[inline]
-pub(crate) fn is_any_test_file(file: &str) -> bool {
+pub fn is_any_test_file(file: &str) -> bool {
     is_test_file(file) || is_deno_test_file(file)
 }
 
@@ -1893,7 +1893,7 @@ const JS_CONFIG_PREFIXES: &[&str] = &[
 ];
 
 /// Whether a JS/TS file is a shared test setup or runner configuration file.
-pub(crate) fn is_shared_js_config_or_setup(file: &str) -> bool {
+pub fn is_shared_js_config_or_setup(file: &str) -> bool {
     let base = file_name(file);
     let stem = [
         ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".json", ".toml",
@@ -1921,7 +1921,7 @@ pub(crate) fn is_shared_js_config_or_setup(file: &str) -> bool {
 }
 
 /// Whether a Dart/Flutter file is a shared test harness, helper, or config file.
-pub(crate) fn is_shared_dart_helper(file: &str) -> bool {
+pub fn is_shared_dart_helper(file: &str) -> bool {
     let base = file_name(file);
     matches!(
         base,
@@ -1941,7 +1941,7 @@ pub(crate) fn is_shared_dart_helper(file: &str) -> bool {
 }
 
 /// Whether a Ruby file is a shared RSpec/test helper or configuration file.
-pub(crate) fn is_shared_ruby_helper(file: &str) -> bool {
+pub fn is_shared_ruby_helper(file: &str) -> bool {
     matches!(
         file_name(file),
         "spec_helper.rb"
@@ -1955,14 +1955,14 @@ pub(crate) fn is_shared_ruby_helper(file: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ModuleEdge {
+pub struct ModuleEdge {
     pub from: String,
     pub line: usize,
     pub kind: &'static str,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ComputedImport {
+pub struct ComputedImport {
     pub file: String,
     pub line: usize,
     pub prefix: Option<String>,
@@ -1970,7 +1970,7 @@ pub(crate) struct ComputedImport {
 }
 
 impl ComputedImport {
-    pub(crate) fn matches(&self, changed_file: &str, runner_root: &str) -> bool {
+    pub fn matches(&self, changed_file: &str, runner_root: &str) -> bool {
         if !under(&self.file, runner_root) || !under(changed_file, runner_root) {
             return false;
         }
@@ -1985,7 +1985,7 @@ impl ComputedImport {
 /// (`export ... from`), CommonJS `require(...)`, dynamic `import(...)`, test
 /// mocks (`vi.mock`/`jest.mock`), and non-relative alias imports.
 #[derive(Default)]
-pub(crate) struct JsGraph {
+pub struct JsGraph {
     /// Files that re-export symbols from another file (barrel files).
     pub barrels: BTreeSet<String>,
     /// `target_file -> [re-exporting barrel edges]`.
@@ -2004,7 +2004,7 @@ pub(crate) struct JsGraph {
 }
 
 #[derive(Default)]
-pub(crate) struct JsReach {
+pub struct JsReach {
     /// `test_file -> (line, why, widen_whole_file)`.
     pub test_files: BTreeMap<String, (usize, String, bool)>,
     /// All non-test files reached via barrels or dynamic imports.
@@ -2022,7 +2022,7 @@ pub(crate) struct JsReach {
 }
 
 impl JsGraph {
-    pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
+    pub fn build(workspace: &Workspace, index: &Index) -> Self {
         let mut graph = Self {
             file_nodes: index
                 .definitions
@@ -2210,10 +2210,7 @@ impl JsGraph {
 
     /// Checks whether any non-relative alias import (such as `@/billing`) could
     /// target `barrel_file`.
-    pub(crate) fn barrel_alias_importer(
-        &self,
-        barrel_file: &str,
-    ) -> Option<(String, usize, String)> {
+    pub fn barrel_alias_importer(&self, barrel_file: &str) -> Option<(String, usize, String)> {
         let dir = file_dir(barrel_file);
         let base = file_name(barrel_file);
         let stem = base.split('.').next().unwrap_or(base);
@@ -2271,7 +2268,7 @@ impl JsGraph {
 
     /// Transitively follows barrel re-exports, static `require`/`import()`/mock
     /// edges, and static `index` file imports starting from `starts`.
-    pub(crate) fn reach_from<'a>(&'a self, index: &'a Index, starts: &'a [String]) -> JsReach {
+    pub fn reach_from<'a>(&'a self, index: &'a Index, starts: &'a [String]) -> JsReach {
         let mut reach = JsReach::default();
         // Queue entries: (file, via_barrel_or_dynamic, why_chain).
         let mut visited = HashSet::<&'a str>::with_capacity(starts.len().max(8));
@@ -2347,7 +2344,7 @@ impl JsGraph {
     /// Follows direct & transitive static `import` / re-export / dynamic-import
     /// edges to discover Deno test files (`*_test.ts`, `*.test.ts`, `test.ts`),
     /// including namespace (`import * as mod`) and side-effect imports.
-    pub(crate) fn reach_deno_tests<'a>(
+    pub fn reach_deno_tests<'a>(
         &'a self,
         index: &'a Index,
         starts: &'a [String],
@@ -2503,7 +2500,7 @@ fn template_static_prefix(from_file: &str, arg: &str) -> Option<String> {
     })
 }
 
-pub(crate) fn resolve_relative_path(from: &str, literal: &str) -> Option<String> {
+pub fn resolve_relative_path(from: &str, literal: &str) -> Option<String> {
     if literal.is_empty() || literal.starts_with('/') || literal.contains("://") {
         return None;
     }
@@ -2564,7 +2561,7 @@ fn resolve_js_specifier(index: &Index, from: &str, spec: &str) -> Option<String>
 /// `vite.config.*`, `playwright.config.*`, `bunfig.toml`, or `deno.json`/`deno.jsonc`
 /// preload/importMap entries) under `runner_root` references `changed_file` (e.g.
 /// via `setupFiles`, `setupFilesAfterEnv`, `preload`, `importMap`, or `globalSetup`).
-pub(crate) fn config_reference(
+pub fn config_reference(
     workspace: &Workspace,
     index: &Index,
     runner_root: &str,
@@ -2639,7 +2636,7 @@ pub(crate) fn config_reference(
 
 /// Shared transitive reach result for file-level module graphs (Dart and Ruby).
 #[derive(Default)]
-pub(crate) struct ModuleReach {
+pub struct ModuleReach {
     /// `test_file -> (line, why)`.
     pub test_files: BTreeMap<String, (usize, String)>,
     /// Non-test files reached transitively.
@@ -2681,7 +2678,7 @@ fn walk_module_edges(
 
 /// Dart / Flutter `import`, `export`, and `part` dependency graph.
 #[derive(Default)]
-pub(crate) struct DartGraph {
+pub struct DartGraph {
     /// `target_dart_file -> [importing / exporting / part edges]`.
     pub imports: BTreeMap<String, Vec<ModuleEdge>>,
     /// Files importing `dart:mirrors` (runtime reflection).
@@ -2689,7 +2686,7 @@ pub(crate) struct DartGraph {
 }
 
 impl DartGraph {
-    pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
+    pub fn build(workspace: &Workspace, index: &Index) -> Self {
         let mut graph = Self::default();
         // Discover local Dart package names from `pubspec.yaml` -> `<dir>/lib`.
         let mut packages = HashMap::<String, String>::new();
@@ -2821,7 +2818,7 @@ impl DartGraph {
         }
     }
 
-    pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
+    pub fn reach_from(&self, starts: &[String]) -> ModuleReach {
         walk_module_edges(&self.imports, starts, is_dart_test_path)
     }
 }
@@ -2890,7 +2887,7 @@ fn resolve_dart_uri(
 
 /// Maps a changed Dart source file (`lib/<path>.dart` or `lib/src/<path>.dart`)
 /// to any existing matching convention test files (`test/<path>_test.dart`).
-pub(crate) fn dart_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
+pub fn dart_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
     let Some(relative) = strip_root(root, file) else {
         return Vec::new();
     };
@@ -2913,7 +2910,7 @@ pub(crate) fn dart_convention_tests(index: &Index, root: &str, file: &str) -> Ve
 /// Maps a changed JS/TS source file (`<path>.ts`/`.tsx`/`.js`/...) to any
 /// existing matching Deno convention test files (`<path>_test.<ext>`,
 /// `<path>.test.<ext>`, plus mirrored `tests/` and `test/` locations).
-pub(crate) fn deno_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
+pub fn deno_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
     if is_deno_test_file(file) {
         return Vec::new();
     }
@@ -2951,7 +2948,7 @@ pub(crate) fn deno_convention_tests(index: &Index, root: &str, file: &str) -> Ve
 
 /// Ruby `require_relative`/`require` graph and dynamic-loader detector.
 #[derive(Default)]
-pub(crate) struct RubyGraph {
+pub struct RubyGraph {
     /// `target_rb_file -> [requiring rb edges]`.
     pub requires: BTreeMap<String, Vec<ModuleEdge>>,
     /// Dynamic Ruby loaders (`Dir.glob` + `require`, `Zeitwerk`, `autoload`, `require(expr)`).
@@ -2959,7 +2956,7 @@ pub(crate) struct RubyGraph {
 }
 
 impl RubyGraph {
-    pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
+    pub fn build(workspace: &Workspace, index: &Index) -> Self {
         let mut graph = Self::default();
         let rb_files: Vec<String> = index
             .files
@@ -3023,7 +3020,7 @@ impl RubyGraph {
         graph
     }
 
-    pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
+    pub fn reach_from(&self, starts: &[String]) -> ModuleReach {
         walk_module_edges(&self.requires, starts, |file| {
             file.ends_with("_spec.rb") || is_test_file(file)
         })
@@ -3083,7 +3080,7 @@ fn resolve_ruby_require(index: &Index, rb_files: &[String], lit: &str) -> Option
 /// against `RSpec.describe MyApp::OrderService` and nested `describe '#total'`
 /// blocks even when examples call `described_class` without repeating the class
 /// name.
-pub(crate) fn rspec_subject_tests(index: &Index, ids: &[usize]) -> Vec<(usize, usize, bool)> {
+pub fn rspec_subject_tests(index: &Index, ids: &[usize]) -> Vec<(usize, usize, bool)> {
     // Collect target (full_subject, short_subject, optional_method_name) from Ruby definitions.
     let mut subjects = HashSet::<&str>::new();
     let mut short_subjects = HashSet::<&str>::new();
@@ -3205,7 +3202,7 @@ fn split_rspec_segments(path: &str) -> Vec<String> {
 /// names one file declares and another can see: Java and Kotlin, C#, PHP,
 /// Elixir and Swift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Family {
+pub enum Family {
     Jvm,
     Dotnet,
     Php,
@@ -3216,7 +3213,7 @@ pub(crate) enum Family {
 impl Family {
     /// The family of a source file. A Swift package manifest is build
     /// configuration, and so are Gradle's Kotlin scripts (`.kts`).
-    pub(crate) fn of(file: &str) -> Option<Self> {
+    pub fn of(file: &str) -> Option<Self> {
         let name = file_name(file);
         if name == "Package.swift" || name.starts_with("Package@swift") {
             return None;
@@ -3235,7 +3232,7 @@ impl Family {
 /// Whether `file` holds tests or their support code by its language's
 /// conventions: a test file name, a `test`/`tests` directory, Maven and Gradle
 /// `src/test`, a .NET test project such as `App.Tests`, or SwiftPM `Tests`.
-pub(crate) fn is_polyglot_test_file(file: &str) -> bool {
+pub fn is_polyglot_test_file(file: &str) -> bool {
     let Some(family) = Family::of(file) else {
         return false;
     };
@@ -3666,7 +3663,7 @@ fn source_facts(file: &str, family: Family, text: &str) -> SourceFacts {
 /// declares and can see it, through its package, namespace, module or an
 /// import, or writes the name qualified.
 #[derive(Default)]
-pub(crate) struct TypeGraph {
+pub struct TypeGraph {
     /// `declaring file -> [files that name what it declares]`.
     pub refs: BTreeMap<String, Vec<ModuleEdge>>,
     /// Files a framework loads by reflection or convention, with the marker.
@@ -3674,7 +3671,7 @@ pub(crate) struct TypeGraph {
 }
 
 impl TypeGraph {
-    pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
+    pub fn build(workspace: &Workspace, index: &Index) -> Self {
         let mut graph = Self::default();
         let files: Vec<(&String, Family)> = index
             .files
@@ -3924,7 +3921,7 @@ impl TypeGraph {
     /// Test files reached from `starts` through names, and the other files on
     /// the way. Unlike imports, a test file's names can be used by another
     /// test file, such as a base class, so the walk continues through them.
-    pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
+    pub fn reach_from(&self, starts: &[String]) -> ModuleReach {
         let mut reach = ModuleReach::default();
         let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
         let mut queue = VecDeque::<(&str, String)>::new();

@@ -12,11 +12,11 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
 
-use crate::capture;
-use crate::index::Index;
 use crate::runners::{self, Kind, Tally};
 use crate::selection::{self, Mode, Plan, Reason, RunnerPlan, Step, StepKind};
-use crate::workspace::{Workspace, write_json};
+use justless_core::workspace::{Workspace, write_json};
+use justless_graph::index::Index;
+use justless_state::capture;
 
 mod compare;
 
@@ -55,7 +55,7 @@ pub fn command() -> Command<'static> {
                 .requires("affected")
                 .help("Keep the subset when confidence is low instead of running the full suite"),
         )
-        .arg(crate::base_arg().requires("affected"))
+        .arg(justless_core::cli_args::base_arg().requires("affected"))
         .arg(
             Arg::new("compare")
                 .long("compare")
@@ -93,7 +93,7 @@ pub fn command() -> Command<'static> {
                 .value_name("N")
                 .help("Maximum preview bytes per stream (default 4096)"),
         )
-        .arg(crate::budget())
+        .arg(justless_core::cli_args::budget())
         .arg(
             Arg::new("command")
                 .multiple_values(true)
@@ -105,7 +105,7 @@ pub fn command() -> Command<'static> {
 }
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
-    let budget = crate::context_budget(workspace, matches)?;
+    let budget = justless_core::cli_args::context_budget(workspace, matches)?;
     if let Some(id) = matches.value_of("why") {
         why(workspace, id, matches.value_of("test"), budget)?;
         return Ok(0);
@@ -162,7 +162,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
         return Ok(0);
     }
     let max_bytes = if matches.is_present("max-bytes") {
-        crate::read_num(matches, "max-bytes", 512)?
+        justless_core::cli_args::read_num(matches, "max-bytes", 512)?
     } else {
         settings.max_output_bytes
     };
@@ -205,7 +205,7 @@ struct Options {
 }
 
 fn plural(count: usize, noun: &str) -> String {
-    crate::map::plural(count, noun)
+    justless_graph::map::plural(count, noun)
 }
 
 /// The noun alone, plural unless the count is one.

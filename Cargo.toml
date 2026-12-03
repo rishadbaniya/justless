@@ -9,6 +9,9 @@ default-members = [
     "crates/justless_reports",
     "crates/justless_state",
     "crates/justless_proxy",
+    "crates/justless_graph",
+    "crates/justless_source",
+    "crates/justless_affected",
 ]
 
 [workspace.package]
@@ -62,10 +65,13 @@ tree-sitter-typescript = "0.23"
 tree-sitter-zig = "1.1"
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
 
+justless_affected = { path = "crates/justless_affected" }
 justless_core = { path = "crates/justless_core" }
+justless_graph = { path = "crates/justless_graph" }
 justless_proxy = { path = "crates/justless_proxy" }
 justless_reports = { path = "crates/justless_reports" }
 justless_shell = { path = "crates/justless_shell" }
+justless_source = { path = "crates/justless_source" }
 justless_state = { path = "crates/justless_state" }
 justless_syntax = { path = "crates/justless_syntax" }
 justless_views = { path = "crates/justless_views" }
@@ -85,23 +91,23 @@ repository.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ignore.workspace = true
+justless_affected.workspace = true
 justless_core.workspace = true
+justless_graph.workspace = true
 justless_proxy.workspace = true
 justless_reports.workspace = true
 justless_shell.workspace = true
+justless_source.workspace = true
 justless_state.workspace = true
 justless_syntax.workspace = true
 justless_views.workspace = true
-proc-macro2.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shlex.workspace = true
-syn.workspace = true
 tempfile.workspace = true
 toml_edit.workspace = true
-tree-sitter.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix.workspace = true

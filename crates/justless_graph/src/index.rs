@@ -9,12 +9,12 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::polyglot::{self, Grammar, Parsers};
-use crate::rust_syntax::{self, Import, Kind, Reference, Syntax};
-use crate::text::source_digest;
-use crate::workspace::{Location, Workspace, display_path, lock_state};
+use justless_core::text::source_digest;
+use justless_core::workspace::{Location, Workspace, display_path, lock_state};
+use justless_syntax::polyglot::{self, Grammar, Parsers};
+use justless_syntax::rust_syntax::{self, Import, Kind, Reference, Syntax};
 
-pub(crate) const VERSION: u32 = 13;
+pub const VERSION: u32 = 13;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {
@@ -42,16 +42,16 @@ impl Parsed {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct FileStamp {
-    pub(crate) device: u64,
-    pub(crate) inode: u64,
-    pub(crate) bytes: u64,
-    pub(crate) modified: (i64, i64),
-    pub(crate) changed: (i64, i64),
+pub struct FileStamp {
+    pub device: u64,
+    pub inode: u64,
+    pub bytes: u64,
+    pub modified: (i64, i64),
+    pub changed: (i64, i64),
 }
 
 #[cfg(unix)]
-pub(crate) fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
+pub fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
     // Coarse file times can miss same-second edits. Hash those files as well.
     (metadata.ctime_nsec() != 0).then(|| FileStamp {
@@ -64,7 +64,7 @@ pub(crate) fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn file_stamp(_: &fs::Metadata) -> Option<FileStamp> {
+pub fn file_stamp(_: &fs::Metadata) -> Option<FileStamp> {
     None
 }
 
@@ -174,7 +174,7 @@ impl Source {
 
 /// A definition that a change removed, as the committed version of its file
 /// declared it.
-pub(crate) enum Removed {
+pub enum Removed {
     Rust(rust_syntax::Symbol),
     Foreign(polyglot::Definition),
 }
@@ -401,7 +401,7 @@ impl Index {
     /// could not be restored). Lines of surviving code keep their numbers.
     /// The Rust files in `wider`, given with their current text, also yield the
     /// references inside every macro call that parses as expressions.
-    pub(crate) fn with_removed(
+    pub fn with_removed(
         &self,
         removed: &[(&str, &Removed)],
         wider: &[(&str, &str)],
@@ -465,7 +465,7 @@ impl Index {
 
     /// The paths the Rust parser recorded on `line` of `file`, with their
     /// kind, or `None` when this index did not parse `file` itself.
-    pub(crate) fn rust_paths_at(&self, file: &str, line: usize) -> Option<Vec<(Kind, &[String])>> {
+    pub fn rust_paths_at(&self, file: &str, line: usize) -> Option<Vec<(Kind, &[String])>> {
         let (cache, _) = self.source.as_ref()?.load()?;
         let parsed = cache.files.get(file)?;
         Some(
@@ -1480,7 +1480,7 @@ fn import_target<'a>(
     }
 }
 
-pub(crate) fn inputs(
+pub fn inputs(
     workspace: &Workspace,
     skipped: &mut BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>> {
@@ -2777,9 +2777,9 @@ mod binary {
     use anyhow::{Result, bail, ensure};
 
     use super::{Cache, Definition, Edge, FileStamp, Fingerprint, Index, Parsed, is_rust};
-    use crate::polyglot::{self, Grammar};
-    use crate::rust_syntax::{Import, Kind, ModuleFile, Reference, Symbol, Syntax};
-    use crate::workspace::Location;
+    use justless_core::workspace::Location;
+    use justless_syntax::polyglot::{self, Grammar};
+    use justless_syntax::rust_syntax::{Import, Kind, ModuleFile, Reference, Symbol, Syntax};
 
     const MAGIC: &[u8; 4] = b"JLIX";
     const FORMAT_VERSION: u32 = 2;

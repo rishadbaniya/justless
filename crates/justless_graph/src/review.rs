@@ -22,13 +22,15 @@ use crate::impact::{
     is_shared_js_config_or_setup, is_shared_ruby_helper, rspec_subject_tests, walk,
 };
 use crate::index::{Definition, Edge, Index, Removed, nul_paths};
-use crate::lockdiff::{SVG_FOLD_CHANGED_LINES, is_generated_path, is_lockfile_path, is_svg_path};
 use crate::map::{
     FileIndex, Section, is_test_file, label, language, lpa_communities, name, node, plural,
 };
-use crate::polyglot::{Grammar, Parsers};
-use crate::summary::short;
-use crate::workspace::{Location, Settings, Workspace, display_path};
+use justless_core::workspace::{Location, Settings, Workspace, display_path};
+use justless_reports::lockdiff::{
+    SVG_FOLD_CHANGED_LINES, is_generated_path, is_lockfile_path, is_svg_path,
+};
+use justless_reports::summary::short;
+use justless_syntax::polyglot::{Grammar, Parsers};
 
 /// Default blast-radius hop limit.
 const DEFAULT_DEPTH: &str = "2";
@@ -46,20 +48,20 @@ const TEST_WALK: usize = 4;
 pub fn command() -> Command<'static> {
     Command::new("review")
         .about("Build a budget-bounded blast-radius review pack for Git changes or a branch")
-        .arg(crate::base_arg())
+        .arg(justless_core::cli_args::base_arg())
         .arg(
             Arg::new("staged")
                 .long("staged")
                 .conflicts_with("base")
                 .help("Review staged changes against HEAD"),
         )
-        .arg(crate::number(
+        .arg(justless_core::cli_args::number(
             "depth",
             DEFAULT_DEPTH,
             "Blast-radius dependency hops to follow (1..=5)",
         ))
         .arg(
-            crate::budget()
+            justless_core::cli_args::budget()
                 .alias("max-bytes")
                 .help("Maximum review pack UTF-8 bytes (default 4096)"),
         )
@@ -72,7 +74,7 @@ pub fn command() -> Command<'static> {
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
     let budget = review_budget(workspace, matches)?;
-    let depth = crate::read_num(matches, "depth", 1)?;
+    let depth = justless_core::cli_args::read_num(matches, "depth", 1)?;
     ensure!(
         depth <= MAX_DEPTH,
         "--depth must be between 1 and {MAX_DEPTH}"
@@ -93,7 +95,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
     )
 }
 
-pub(crate) fn run_with_index(
+pub fn run_with_index(
     workspace: &Workspace,
     index: &Index,
     since: &Since,
@@ -104,7 +106,7 @@ pub(crate) fn run_with_index(
     let (output, files) =
         render_review_with_files(workspace, index, since, depth, budget, as_json)?;
     io::stdout().lock().write_all(output.as_bytes())?;
-    crate::history::record_graph_files(
+    justless_state::history::record_graph_files(
         workspace,
         "review",
         output.len() as u64,
@@ -115,7 +117,7 @@ pub(crate) fn run_with_index(
 
 fn review_budget(workspace: &Workspace, matches: &ArgMatches) -> Result<usize> {
     if matches.is_present("budget") {
-        crate::read_num(matches, "budget", 128)
+        justless_core::cli_args::read_num(matches, "budget", 128)
     } else {
         let settings = workspace.settings()?;
         let default = Settings::default();
@@ -1009,7 +1011,7 @@ type SymbolTests = (Vec<TestHit>, BTreeMap<String, TestFileHit>);
 /// The tests `review` lists for the changed symbol `id` at its default depth,
 /// which walks [`TEST_WALK`] hops: each test symbol, its hops and whether a
 /// link on the way is inferred.
-pub(crate) fn changed_symbol_tests(index: &Index, id: usize) -> Vec<(usize, usize, bool)> {
+pub fn changed_symbol_tests(index: &Index, id: usize) -> Vec<(usize, usize, bool)> {
     tests_for_symbol(index, id, TEST_WALK).0
 }
 
@@ -1351,7 +1353,7 @@ struct BlastItem<'a> {
     via_bridge: bool,
 }
 
-pub(crate) fn scope_label(since: &Since) -> String {
+pub fn scope_label(since: &Since) -> String {
     match since {
         Since::Head => "HEAD".to_owned(),
         Since::Staged => "staged".to_owned(),
@@ -1812,7 +1814,7 @@ fn detect_deleted_symbols(
         let mut old_syms = Vec::<(String, String, usize, usize)>::new();
         let mut parsed_removed = Vec::<(usize, usize, Removed)>::new();
         if is_rust {
-            let Ok(syntax) = crate::rust_syntax::parse(&text) else {
+            let Ok(syntax) = justless_syntax::rust_syntax::parse(&text) else {
                 continue;
             };
             for sym in syntax.symbols {
@@ -1937,7 +1939,7 @@ fn detect_deleted_symbols(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn render_review(
+pub fn render_review(
     workspace: &Workspace,
     index: &Index,
     since: &Since,

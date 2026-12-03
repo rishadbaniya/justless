@@ -15,10 +15,10 @@ use serde_json::{Map, Value, json};
 
 use crate::context::{Report, Since, relationship};
 use crate::index::{Definition, Edge, Index};
-use crate::polyglot::Grammar;
-use crate::rust_syntax::Kind;
-use crate::summary::short;
-use crate::workspace::{Location, Workspace, display_path, shell_path};
+use justless_core::workspace::{Location, Workspace, display_path, shell_path};
+use justless_reports::summary::short;
+use justless_syntax::polyglot::Grammar;
+use justless_syntax::rust_syntax::Kind;
 
 const NAME_BYTES: usize = 80;
 const RANKED: usize = 48;
@@ -41,7 +41,7 @@ const EXPLAIN_ORDER: [usize; 4] = [0, 1, 2, 3];
 pub fn command() -> Command<'static> {
     Command::new("map")
         .about("Orient in the repository: areas, hubs, communities, bridges, cross-area links, entry points and tests")
-        .arg(crate::budget().alias("max-bytes"))
+        .arg(justless_core::cli_args::budget().alias("max-bytes"))
         .arg(
             Arg::new("explain")
                 .long("explain")
@@ -90,16 +90,16 @@ pub fn command() -> Command<'static> {
                 .conflicts_with("base")
                 .help("With --changed, use staged changes"),
         )
-        .arg(crate::base_arg().requires("changed").conflicts_with("staged"))
+        .arg(justless_core::cli_args::base_arg().requires("changed").conflicts_with("staged"))
 }
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
-    let budget = crate::context_budget(workspace, matches)?;
+    let budget = justless_core::cli_args::context_budget(workspace, matches)?;
     let index = Index::open(workspace)?;
     run_with_index(workspace, &index, matches, budget)
 }
 
-pub(crate) fn run_with_index(
+pub fn run_with_index(
     workspace: &Workspace,
     index: &Index,
     matches: &ArgMatches,
@@ -159,7 +159,7 @@ pub(crate) fn run_with_index(
             stdout.flush()?;
             rendered.html.len() as u64
         };
-        crate::history::record_graph_files(
+        justless_state::history::record_graph_files(
             workspace,
             "map",
             shown_bytes,
@@ -190,7 +190,7 @@ pub(crate) fn run_with_index(
         json.then_some(summary),
     )?;
     let files = collect_section_files(&sections, &shown);
-    crate::history::record_graph_files(workspace, "map", shown_bytes, files);
+    justless_state::history::record_graph_files(workspace, "map", shown_bytes, files);
     Ok(())
 }
 
@@ -275,7 +275,7 @@ fn write_page(workspace: &Workspace, out: &Path, html: &str) -> Result<()> {
 // Budgeted sections, shared with `affected`
 
 /// A titled group of ranked report lines and their JSON equivalents.
-pub(crate) struct Section {
+pub struct Section {
     pub key: &'static str,
     pub title: String,
     pub lines: Vec<String>,
@@ -310,7 +310,7 @@ impl Section {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Fill {
+pub enum Fill {
     /// After the floors, sections keep taking turns.
     RoundRobin,
     /// After the floors, each section fills completely in priority order.
@@ -415,7 +415,7 @@ fn fit(
 /// Prints the header, each section's fitted lines and the footer, or the same
 /// selection as JSON merged into `json`, and returns the bytes printed and how
 /// many lines of each section were shown.
-pub(crate) fn emit_measured(
+pub fn emit_measured(
     header: &[String],
     sections: &[Section],
     footer: &[String],
@@ -492,7 +492,7 @@ fn collect_section_files<'a>(sections: &'a [Section], shown: &[usize]) -> BTreeS
 // ---------------------------------------------------------------------------
 // Naming helpers, shared with `affected`
 
-pub(crate) fn language(file: &str) -> Option<&'static str> {
+pub fn language(file: &str) -> Option<&'static str> {
     if Path::new(file)
         .extension()
         .is_some_and(|extension| extension == "rs")
@@ -516,7 +516,7 @@ fn indexed_language(index: &Index, file: &str) -> Option<&'static str> {
 
 /// The name an agent passes to `expand FILE NAME` or `query`: the path within
 /// the file for Tree-sitter languages, and the module path within the crate for Rust.
-pub(crate) fn name(definition: &Definition) -> &str {
+pub fn name(definition: &Definition) -> &str {
     let qualified = definition.qualified.as_str();
     if definition.kind == "file" {
         return qualified;
@@ -541,7 +541,7 @@ fn kind(definition: &Definition) -> &str {
 }
 
 /// `name [kind] file:start-end`, or `file:start-end [file]` for a file.
-pub(crate) fn label(definition: &Definition) -> String {
+pub fn label(definition: &Definition) -> String {
     if definition.kind == "file" {
         return format!("{} [file]", definition.location);
     }
@@ -647,7 +647,7 @@ fn format_count(n: usize) -> String {
     out
 }
 
-pub(crate) fn node(definition: &Definition) -> Value {
+pub fn node(definition: &Definition) -> Value {
     json!({
         "name": name(definition),
         "qualified": definition.qualified,
@@ -659,7 +659,7 @@ pub(crate) fn node(definition: &Definition) -> Value {
 }
 
 /// Source files that live where test runners look by convention.
-pub(crate) fn is_test_file(file: &str) -> bool {
+pub fn is_test_file(file: &str) -> bool {
     if language(file).is_none() {
         return false;
     }
@@ -695,7 +695,7 @@ pub(crate) fn is_test_file(file: &str) -> bool {
 /// Files that belong to tests, fixtures, scripts, examples or benchmarks rather
 /// than the project's primary source. Used to keep production code ahead of
 /// support code when ranking hubs, communities, links, entry points and packs.
-pub(crate) fn is_support_file(file: &str) -> bool {
+pub fn is_support_file(file: &str) -> bool {
     is_support_path(file, is_test_file(file))
 }
 
@@ -760,7 +760,7 @@ fn is_fixture_test_dir(dir: &str) -> bool {
     })
 }
 
-pub(crate) fn plural(count: usize, noun: &str) -> String {
+pub fn plural(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("1 {noun}")
     } else {
@@ -779,29 +779,29 @@ fn central(definition: &Definition) -> bool {
 
 /// Precomputed per-file metadata indexed by dense `file_id` (sorted
 /// lexicographically by file path, so `file_id` order matches `&str` order).
-pub(crate) struct FileMeta<'a> {
-    pub(crate) path: &'a str,
-    pub(crate) dir: String,
-    pub(crate) dir_id: usize,
-    pub(crate) is_test: bool,
-    pub(crate) is_support: bool,
-    pub(crate) lang: Option<&'static str>,
-    pub(crate) indexed_lang: Option<&'static str>,
-    pub(crate) in_index_files: bool,
+pub struct FileMeta<'a> {
+    pub path: &'a str,
+    pub dir: String,
+    pub dir_id: usize,
+    pub is_test: bool,
+    pub is_support: bool,
+    pub lang: Option<&'static str>,
+    pub indexed_lang: Option<&'static str>,
+    pub in_index_files: bool,
 }
 
 /// Dense per-file table shared across graph passes (`map`, `map --explain`,
 /// `review`) so hot edge/symbol loops use `usize` indexing instead of repeated
 /// path parsing, string allocations, or map lookups.
-pub(crate) struct FileIndex<'a> {
-    pub(crate) files: Vec<FileMeta<'a>>,
+pub struct FileIndex<'a> {
+    pub files: Vec<FileMeta<'a>>,
     by_path: HashMap<&'a str, usize>,
-    pub(crate) def_file: Vec<usize>,
-    pub(crate) file_def: Vec<Option<usize>>,
+    pub def_file: Vec<usize>,
+    pub file_def: Vec<Option<usize>>,
 }
 
 impl<'a> FileIndex<'a> {
-    pub(crate) fn new(index: &'a Index) -> Self {
+    pub fn new(index: &'a Index) -> Self {
         let mut paths: Vec<&'a str> = index.files.keys().map(String::as_str).collect();
         let mut extras = Vec::<&'a str>::new();
         let mut last_seen = "";
@@ -886,7 +886,7 @@ impl<'a> FileIndex<'a> {
     }
 
     #[inline]
-    pub(crate) fn id_of(&self, path: &str) -> usize {
+    pub fn id_of(&self, path: &str) -> usize {
         self.by_path[path]
     }
 }
@@ -1787,7 +1787,7 @@ fn run_lpa(index: &Index, files: &FileIndex<'_>, max_iters: usize) -> Vec<usize>
 
 /// Lightweight community membership for `justless review`: runs dense LPA and
 /// keeps architectural clusters (`>= 2` files or `>= 5` symbols).
-pub(crate) fn lpa_communities(
+pub fn lpa_communities(
     index: &Index,
     files: &FileIndex<'_>,
     max_iters: usize,
@@ -3787,7 +3787,7 @@ fn explain(
     )?;
     let mut files = collect_section_files(&sections, &shown);
     files.insert(def.location.file.as_str());
-    crate::history::record_graph_files(workspace, "map", shown_bytes, files);
+    justless_state::history::record_graph_files(workspace, "map", shown_bytes, files);
     Ok(())
 }
 
@@ -3863,7 +3863,7 @@ impl Imports {
         }
         if !packaged.is_empty() {
             let defined = package_names(index, files, &packaged);
-            let mut parsers = crate::polyglot::Parsers::default();
+            let mut parsers = justless_syntax::polyglot::Parsers::default();
             for (&from, imports) in &packaged {
                 let found = package_links(workspace, files, &defined, &mut parsers, from, imports);
                 links.extend(
@@ -4150,7 +4150,7 @@ fn package_links(
     workspace: &Workspace,
     files: &FileIndex<'_>,
     defined: &HashMap<usize, HashSet<&str>>,
-    parsers: &mut crate::polyglot::Parsers,
+    parsers: &mut justless_syntax::polyglot::Parsers,
     from: usize,
     imports: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
@@ -4297,7 +4297,7 @@ fn cycles(workspace: &Workspace, index: &Index, budget: usize, json: bool) -> Re
         .flat_map(|cycle| cycle["files"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .collect();
-    crate::history::record_graph_files(workspace, "map", shown_bytes, files);
+    justless_state::history::record_graph_files(workspace, "map", shown_bytes, files);
     Ok(())
 }
 
@@ -4403,12 +4403,7 @@ fn escape_script_json(raw: &str) -> String {
 
 /// Renders a self-contained, zero-CDN, XSS-safe interactive HTML graph explorer.
 #[cfg(test)]
-pub(crate) fn render_html(
-    index: &Index,
-    title: &str,
-    invocation: &str,
-    focus: Option<usize>,
-) -> String {
+pub fn render_html(index: &Index, title: &str, invocation: &str, focus: Option<usize>) -> String {
     build_html(index, title, invocation, focus, None).html
 }
 
@@ -6377,7 +6372,7 @@ mod tests {
         crate::review::run(&ws, &review_plain).unwrap();
         crate::review::run(&ws, &review_json).unwrap();
 
-        let usage = crate::history::graph_usage(&ws);
+        let usage = justless_state::history::graph_usage(&ws);
         assert_eq!(usage.calls, 6, "{usage:?}");
         assert_eq!(usage.by_command.get("map"), Some(&4), "{usage:?}");
         assert_eq!(usage.by_command.get("review"), Some(&2), "{usage:?}");

@@ -12,25 +12,27 @@ use std::rc::Rc;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::context::{Change, Since, changes, relationship};
-use crate::doctests::{Docs, Group, doc_like, markdown_examples, may_hold_examples, spans_lines};
-use crate::impact::{
-    DartGraph, Dependent, Family, JsGraph, ModuleReach, RubyGraph, TypeGraph, Walk,
-    config_reference, dart_convention_tests, defs_at_line, deno_convention_tests, file_dir,
-    file_name, has_dir_segment, has_word, is_any_test_file, is_ident, is_js_file,
-    is_polyglot_test_file, is_shared_dart_helper, is_shared_js_config_or_setup,
-    is_shared_ruby_helper, join_rel, resolve_relative_path, rspec_subject_tests, walk,
-};
-use crate::index::{Definition, Fingerprint, Index};
-use crate::map::{is_test_file, name};
-use crate::polyglot::Grammar;
 use crate::runners::{
     Cargo, Kind, Package, Runner, Target, cargo_user_args, enabled_features, holds_indexed_test,
     in_test_tree, is_bun_test_file, is_dart_test_file, is_dart_test_path, is_deno_test_file,
     is_dot_test_or_spec_file, is_node_test_file, nested_test_holders, polyglot_collects,
     test_classes, under,
 };
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_graph::context::{Change, Since, changes, relationship};
+use justless_graph::impact::{
+    DartGraph, Dependent, Family, JsGraph, ModuleReach, RubyGraph, TypeGraph, Walk,
+    config_reference, dart_convention_tests, defs_at_line, deno_convention_tests, file_dir,
+    file_name, has_dir_segment, has_word, is_any_test_file, is_ident, is_js_file,
+    is_polyglot_test_file, is_shared_dart_helper, is_shared_js_config_or_setup,
+    is_shared_ruby_helper, join_rel, resolve_relative_path, rspec_subject_tests, walk,
+};
+use justless_graph::index::{Definition, Fingerprint, Index};
+use justless_graph::map::{is_test_file, name};
+use justless_syntax::doctests::{
+    Docs, Group, doc_like, markdown_examples, may_hold_examples, spans_lines,
+};
+use justless_syntax::polyglot::Grammar;
 
 /// Hops followed from each changed symbol. Deep enough to be complete in
 /// practice; a walk that stops at a cap falls back instead of truncating.
@@ -137,10 +139,10 @@ const LOCKFILES: &[&str] = &[
     "gradle.lockfile",
 ];
 
-pub use crate::workspace::TestSettings;
+pub use justless_core::workspace::TestSettings;
 
 #[derive(Clone, Serialize)]
-pub(crate) struct Reason {
+pub struct Reason {
     pub code: &'static str,
     pub message: String,
 }
@@ -155,7 +157,7 @@ impl Reason {
 }
 
 #[derive(Clone, Serialize)]
-pub(crate) struct Note {
+pub struct Note {
     pub subject: String,
     pub detail: String,
 }
@@ -171,7 +173,7 @@ impl Note {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Mode {
+pub enum Mode {
     /// Tests reachable from the changes, labeled as a subset.
     Subset,
     /// A subset kept although a fallback reason applied (`--no-fallback`).
@@ -188,7 +190,7 @@ pub(crate) enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum StepKind {
+pub enum StepKind {
     /// Whole packages.
     Package,
     /// Named tests in chosen targets.
@@ -204,7 +206,7 @@ pub(crate) enum StepKind {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Step {
+pub struct Step {
     pub kind: StepKind,
     pub argv: Vec<String>,
     /// Selected test names per target key, checked against what ran.
@@ -235,7 +237,7 @@ impl Step {
 }
 
 #[derive(Clone, Serialize)]
-pub(crate) struct Selected {
+pub struct Selected {
     pub id: String,
     pub target: String,
     pub confidence: &'static str,
@@ -243,7 +245,7 @@ pub(crate) struct Selected {
 }
 
 #[derive(Serialize)]
-pub(crate) struct RunnerPlan {
+pub struct RunnerPlan {
     pub runner: Kind,
     pub root: String,
     /// Workspace-relative directory the steps run in.
@@ -263,7 +265,7 @@ pub(crate) struct RunnerPlan {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Plan {
+pub struct Plan {
     pub version: u32,
     /// `HEAD 3f2c1ab`, `main (merge-base 3f2c1ab)` with `--base`, or why
     /// there is no base.
@@ -650,7 +652,7 @@ fn enclosing_test(index: &Index, file: &str, line: usize) -> Option<usize> {
 /// in its text: MATLAB and Octave use `.m` too. A `.m` file the index does not
 /// hold, such as a deleted one, has no language and counts as data.
 fn language(index: &Index, file: &str) -> Option<&'static str> {
-    match crate::map::language(file)? {
+    match justless_graph::map::language(file)? {
         "Objective-C" if index.grammar(file) != Some(Grammar::ObjectiveC) => None,
         other => Some(other),
     }
@@ -685,7 +687,7 @@ fn git_text(workspace: &Workspace, args: &[&str]) -> Option<String> {
 
 /// Definition names and kinds in a file's text, by the same parser `read` uses.
 fn symbols(file: &str, text: String) -> Option<BTreeSet<(String, String)>> {
-    let mut snapshot = crate::snapshot::Snapshot::from_text(file, text);
+    let mut snapshot = justless_syntax::snapshot::Snapshot::from_text(file, text);
     snapshot.index(file).ok()?;
     Some(
         snapshot
@@ -1515,7 +1517,7 @@ impl Analysis {
 
 /// Builds the plan for every runner from the current Git changes, against
 /// `HEAD` or, with `base`, the merge base of that ref and `HEAD`.
-pub(crate) fn plan(
+pub fn plan(
     workspace: &Workspace,
     index: &Index,
     runners: Vec<Runner>,
@@ -1553,7 +1555,7 @@ pub(crate) fn plan(
     let note = (changes.is_empty() && head.is_some() && matches!(since, Since::Head)).then(|| {
         format!(
             "No changes against HEAD. {}",
-            crate::context::base_hint(workspace, "test")
+            justless_graph::context::base_hint(workspace, "test")
         )
     });
     // `cargo test -- --ignored` runs examples marked `ignore` too.
@@ -1658,7 +1660,7 @@ fn analyze(
 ) -> Result<Analysis> {
     let definitions = &index.definitions;
     let mut texts = Texts::new(workspace);
-    let (changed_ids, section) = crate::impact::changed_in(workspace, index, changes);
+    let (changed_ids, section) = justless_graph::impact::changed_in(workspace, index, changes);
     let mut analysis = Analysis {
         run_ignored,
         ..Analysis::default()
@@ -2544,7 +2546,7 @@ fn analyze(
     for seed in &analysis.seeds {
         let definition = &definitions[seed.id];
         analysis.seed_notes.push(Note::new(
-            crate::map::label(definition),
+            justless_graph::map::label(definition),
             if seed.new {
                 format!("{} (new)", seed.origin)
             } else {
@@ -2917,7 +2919,7 @@ fn plan_runner(
                     "parse-error",
                     format!(
                         "{file} has a parse error: {}",
-                        crate::summary::short(error, 120)
+                        justless_reports::summary::short(error, 120)
                     ),
                 ));
                 continue;
@@ -3591,7 +3593,7 @@ fn confidence(hit: &Hit) -> &'static str {
 /// Appends Justless's own flags before any `--` in the base command and test
 /// arguments after it. The base command's own options, such as fail-fast
 /// behavior, are kept as they are.
-pub(crate) fn cargo_argv(base: &[String], flags: &[String], test_args: &[String]) -> Vec<String> {
+pub fn cargo_argv(base: &[String], flags: &[String], test_args: &[String]) -> Vec<String> {
     let split = base.iter().position(|word| word == "--");
     let (head, tail) = match split {
         Some(at) => (&base[..at], &base[at + 1..]),
@@ -4334,7 +4336,7 @@ fn pytest_node(definition: &Definition) -> Option<String> {
 /// A JavaScript or TypeScript test file. Components hold no tests of their own.
 fn collectable_js(file: &str) -> bool {
     matches!(
-        crate::map::language(file),
+        justless_graph::map::language(file),
         Some("JavaScript" | "TypeScript" | "TSX")
     ) && is_test_file(file)
 }
@@ -4645,7 +4647,7 @@ fn file_plan(
 }
 
 /// The plural of a unit of selection: `test files`, `test classes`.
-pub(crate) fn plural_noun(noun: &str) -> String {
+pub fn plural_noun(noun: &str) -> String {
     if noun.ends_with('s') {
         format!("{noun}es")
     } else {
@@ -4721,7 +4723,7 @@ fn class_plan(
             let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
             if let Some(class) = holders.iter().find(|class| {
                 text.lines()
-                    .any(|line| crate::impact::has_word(line, class))
+                    .any(|line| justless_graph::impact::has_word(line, class))
             }) {
                 return Err(Reason::new(
                     "ambiguous-filter",
@@ -4927,7 +4929,7 @@ fn go_test_like(definition: &Definition) -> bool {
 
 /// Go's command for some packages: the base command with `./...` replaced,
 /// and `-v` so the tests that ran are named and can be checked.
-pub(crate) fn go_argv(base: &[String], packages: &[String]) -> Vec<String> {
+pub fn go_argv(base: &[String], packages: &[String]) -> Vec<String> {
     let mut argv: Vec<String> = base
         .iter()
         .filter(|word| *word != "./...")
@@ -5060,7 +5062,7 @@ fn go_plan(
 }
 
 /// Every runner's full suite, for plain `justless test`.
-pub(crate) fn full_suite(runners: &[Runner]) -> Plan {
+pub fn full_suite(runners: &[Runner]) -> Plan {
     Plan {
         version: 1,
         base: "full suite".into(),
@@ -5086,7 +5088,7 @@ pub(crate) fn full_suite(runners: &[Runner]) -> Plan {
 }
 
 /// A runner's directory on disk.
-pub(crate) fn runner_dir(workspace: &Workspace, relative: &str) -> std::path::PathBuf {
+pub fn runner_dir(workspace: &Workspace, relative: &str) -> std::path::PathBuf {
     if relative.is_empty() {
         workspace.root.clone()
     } else {
@@ -5097,7 +5099,7 @@ pub(crate) fn runner_dir(workspace: &Workspace, relative: &str) -> std::path::Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::Location;
+    use justless_core::workspace::Location;
 
     #[test]
     fn cargo_argv_keeps_user_test_arguments_after_its_own_flags() {

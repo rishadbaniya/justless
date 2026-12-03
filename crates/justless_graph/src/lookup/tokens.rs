@@ -5,7 +5,7 @@ use std::ops::Range;
 
 /// Question words that never name anything in a repository. Code verbs such as
 /// get, find, use and handle stay searchable because they are common identifiers.
-pub(crate) const STOPWORDS: [&str; 61] = [
+pub const STOPWORDS: [&str; 61] = [
     "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "did", "do", "does", "for",
     "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my",
     "of", "on", "or", "our", "so", "that", "the", "their", "them", "then", "there", "these",
@@ -14,7 +14,7 @@ pub(crate) const STOPWORDS: [&str; 61] = [
 ];
 
 /// Query terms beyond this many are ignored.
-pub(crate) const MAX_TERMS: usize = 64;
+pub const MAX_TERMS: usize = 64;
 
 const MAX_WORD: usize = 256;
 const MAX_WHOLE: usize = 64;
@@ -22,7 +22,7 @@ const MAX_WHOLE: usize = 64;
 /// Calls `emit` with every token of `text` and the byte offset of the word it
 /// came from. Words are runs of Unicode letters, digits and `_`.
 #[cfg(test)]
-pub(crate) fn tokens(text: &str, mut emit: impl FnMut(&str, usize)) {
+pub fn tokens(text: &str, mut emit: impl FnMut(&str, usize)) {
     let mut tokenizer = Tokenizer::default();
     words(text, |offset, word| {
         tokenizer.word(word, |token| emit(token, offset))
@@ -31,7 +31,7 @@ pub(crate) fn tokens(text: &str, mut emit: impl FnMut(&str, usize)) {
 }
 
 /// Calls `visit` with the byte offset and text of each word.
-pub(crate) fn words(text: &str, mut visit: impl FnMut(usize, &str)) {
+pub fn words(text: &str, mut visit: impl FnMut(usize, &str)) {
     if text.is_ascii() {
         let bytes = text.as_bytes();
         let mut start = None;
@@ -63,7 +63,7 @@ pub(crate) fn words(text: &str, mut visit: impl FnMut(usize, &str)) {
 /// Calls `emit` with each adjacent `A::B` qualified identifier pair as a
 /// compact lowercased `a::b` token, together with its `[start, end)` byte
 /// span in `text`.
-pub(crate) fn qualified(text: &str, mut emit: impl FnMut(usize, usize, &str)) {
+pub fn qualified(text: &str, mut emit: impl FnMut(usize, usize, &str)) {
     if !text.contains("::") {
         return;
     }
@@ -118,14 +118,14 @@ fn push_compact_ident(text: &str, out: &mut String) {
 
 /// Writes the lowercased alphanumeric form of `text` (ignoring `_` and `-`)
 /// into `out`, reusing its allocation.
-pub(crate) fn compact_ident_into(text: &str, out: &mut String) {
+pub fn compact_ident_into(text: &str, out: &mut String) {
     out.clear();
     push_compact_ident(text, out);
 }
 
 /// Lowercased alphanumeric form of an identifier, ignoring `_` and `-`, so
 /// `parseHttpHeader`, `parse_http_header`, and `parse-http-header` match.
-pub(crate) fn compact_ident(text: &str) -> String {
+pub fn compact_ident(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     push_compact_ident(text, &mut out);
     out
@@ -133,7 +133,7 @@ pub(crate) fn compact_ident(text: &str) -> String {
 
 /// Writes the normalized qualified symbol path (`Foo::bar_baz` or `Foo.barBaz`
 /// -> `foo::barbaz`) into `out`, reusing its allocation.
-pub(crate) fn normalize_qualified_into(text: &str, out: &mut String) {
+pub fn normalize_qualified_into(text: &str, out: &mut String) {
     out.clear();
     for segment in text.split("::").flat_map(|part| part.split('.')) {
         let before = out.len();
@@ -150,7 +150,7 @@ pub(crate) fn normalize_qualified_into(text: &str, out: &mut String) {
 
 /// Normalizes a qualified symbol path (`Foo::bar_baz` or `Foo.barBaz`) to
 /// `foo::barbaz` for exact/normalized symbol matching.
-pub(crate) fn normalize_qualified(text: &str) -> String {
+pub fn normalize_qualified(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     normalize_qualified_into(text, &mut out);
     out
@@ -185,7 +185,7 @@ fn class(character: char) -> Class {
 
 /// Reusable buffers for splitting words.
 #[derive(Default)]
-pub(crate) struct Tokenizer {
+pub struct Tokenizer {
     /// (piece, byte range in the word) of each camel-case part.
     parts: Vec<(usize, Range<usize>)>,
     characters: Vec<(usize, char)>,
@@ -196,7 +196,7 @@ pub(crate) struct Tokenizer {
 impl Tokenizer {
     /// Emits the tokens of one word: the whole identifier without separators,
     /// each multi-part `_` piece, then each stemmed part.
-    pub(crate) fn word(&mut self, word: &str, mut emit: impl FnMut(&str)) {
+    pub fn word(&mut self, word: &str, mut emit: impl FnMut(&str)) {
         if word.len() > MAX_WORD {
             return;
         }
@@ -453,7 +453,7 @@ fn stem_ascii_slice(stem: &mut [u8]) -> usize {
 
 /// A light, deterministic suffix stemmer for ASCII words of four or more
 /// letters, so that "retries", "retrying" and "retried" all become "retri".
-pub(crate) fn stem(word: &str) -> std::borrow::Cow<'_, str> {
+pub fn stem(word: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let bytes = word.as_bytes();
     if bytes.len() <= 3 || !bytes.iter().all(u8::is_ascii_lowercase) {
@@ -562,30 +562,30 @@ fn strip_line_suffix(token: &str) -> &str {
 }
 
 /// A question split into searchable words and the deduplicated terms they yield.
-pub(crate) struct Question {
+pub struct Question {
     /// Trimmed raw question without trailing punctuation, for exact symbol/heading match.
-    pub(crate) raw: String,
+    pub raw: String,
     /// Identifier-shaped tokens in the question (`Foo::bar`, `snake_case`, `camelCase`).
-    pub(crate) identifiers: Vec<String>,
+    pub identifiers: Vec<String>,
     /// File path or filename hints in the question (`src/net/retry.rs`, `app.toml`).
-    pub(crate) path_hints: Vec<String>,
+    pub path_hints: Vec<String>,
     /// Searchable words as typed, lowercased, in question order and without repeats.
-    pub(crate) words: Vec<Word>,
+    pub words: Vec<Word>,
     /// Query terms in sorted order, at most [`MAX_TERMS`].
-    pub(crate) terms: Vec<String>,
+    pub terms: Vec<String>,
     /// The question had more than [`MAX_TERMS`] distinct terms.
-    pub(crate) truncated: bool,
+    pub truncated: bool,
 }
 
-pub(crate) struct Word {
-    pub(crate) text: String,
+pub struct Word {
+    pub text: String,
     /// Indexes into [`Question::terms`].
-    pub(crate) terms: Vec<usize>,
+    pub terms: Vec<usize>,
 }
 
 impl Question {
     /// Returns `None` when no searchable word remains.
-    pub(crate) fn parse(question: &str) -> Option<Self> {
+    pub fn parse(question: &str) -> Option<Self> {
         let mut tokenizer = Tokenizer::default();
         let mut candidates = Vec::<(String, Vec<String>)>::new();
         words(question, |_, word| {
@@ -680,7 +680,7 @@ impl Question {
     }
 
     /// Whether the question asks about tests, which lifts the test prior.
-    pub(crate) fn mentions_tests(&self) -> bool {
+    pub fn mentions_tests(&self) -> bool {
         self.terms
             .iter()
             .any(|term| term == "test" || term == "spec")

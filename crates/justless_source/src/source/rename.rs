@@ -9,11 +9,11 @@ use anyhow::{Context, Result, bail, ensure};
 use syn::visit::{self, Visit};
 use tempfile::NamedTempFile;
 
-use crate::index::Index;
-use crate::polyglot::Grammar;
-use crate::rust_syntax::Kind as RefKind;
-use crate::syntax_check::{self, Change, Verdict};
-use crate::workspace::{Workspace, lock_state};
+use justless_core::workspace::{Workspace, lock_state};
+use justless_graph::index::Index;
+use justless_syntax::polyglot::Grammar;
+use justless_syntax::rust_syntax::Kind as RefKind;
+use justless_syntax::syntax_check::{self, Change, Verdict};
 
 use super::{
     Snapshot, clipped, format_rejection, replaceable, revision_for, workspace_file, write_in_place,
@@ -623,7 +623,7 @@ pub fn render_rename_plan(plan: &RenamePlan, dry_run: bool) -> String {
     out
 }
 
-pub(crate) fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut target = File::options()
         .write(true)
         .open(path)
@@ -914,7 +914,7 @@ fn go_package_name(text: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<String> {
+pub fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<String> {
     let def_norm = def_file.replace('\\', "/");
     let def_dir = Path::new(&def_norm)
         .parent()
@@ -959,7 +959,7 @@ pub(crate) fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Op
 }
 
 #[derive(Default)]
-pub(crate) struct JsTsConfig {
+pub struct JsTsConfig {
     base_url: Option<String>,
     /// `(prefix, optional_suffix_after_wildcard, targets)`
     paths: Vec<(String, Option<String>, Vec<String>)>,
@@ -1029,7 +1029,7 @@ fn strip_jsonc(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-pub(crate) fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
+pub fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
     let text = ["tsconfig.json", "jsconfig.json"]
         .into_iter()
         .find_map(|name| fs::read_to_string(workspace.root.join(name)).ok())?;
@@ -1117,7 +1117,7 @@ struct PolyglotImportEnv<'a> {
 /// `importer`, names `file` through a `tsconfig.json` or `jsconfig.json` path
 /// alias or `baseUrl`, or an `@/`, `~/` or `#/` alias. `justless move` lists
 /// such imports for review instead of rewriting them.
-pub(crate) fn js_alias_matches(
+pub fn js_alias_matches(
     importer: &str,
     spec: &str,
     file: &str,
@@ -1389,7 +1389,8 @@ fn parse_polyglot_for_rename(
 ) -> Option<(Grammar, Option<String>, tree_sitter::Tree)> {
     let (parse_grammar, masked) = match grammar {
         Grammar::Vue | Grammar::Svelte | Grammar::Astro => {
-            let (script_text, jsx) = crate::components::scripts(text, grammar == Grammar::Astro);
+            let (script_text, jsx) =
+                justless_core::components::scripts(text, grammar == Grammar::Astro);
             let lang = if jsx {
                 Grammar::Tsx
             } else {
@@ -2290,7 +2291,7 @@ fn discover_rust_reexport_files(
                 if !snap.text.contains("use ") && !snap.text.contains(old_name) {
                     return None;
                 }
-                let ast = crate::rust_syntax::parse_file(&snap.text).ok()?;
+                let ast = justless_syntax::rust_syntax::parse_file(&snap.text).ok()?;
                 let base_mod = rust_file_mod_in_crate(path, crate_name);
                 let mut fmod = base_mod.clone();
                 let mut uses = Vec::new();
@@ -3190,13 +3191,13 @@ enum RustAssocKind {
 
 fn classify_rust_assoc_def(
     workspace: &Workspace,
-    def: &crate::index::Definition,
+    def: &justless_graph::index::Definition,
     old_name: &str,
 ) -> Result<Option<RustAssocKind>> {
     let Ok(snap) = Snapshot::open(workspace, &def.location.file) else {
         return Ok(None);
     };
-    let Ok(ast) = crate::rust_syntax::parse_file(&snap.text) else {
+    let Ok(ast) = justless_syntax::rust_syntax::parse_file(&snap.text) else {
         return Ok(None);
     };
     fn hit(id: Option<&syn::Ident>, old_name: &str, def_line: usize) -> bool {
@@ -3433,7 +3434,7 @@ fn collect_workspace_rust_trait_impl_types(
         {
             continue;
         }
-        let Ok(ast) = crate::rust_syntax::parse_file(&snap.text) else {
+        let Ok(ast) = justless_syntax::rust_syntax::parse_file(&snap.text) else {
             continue;
         };
         let mut cur_mod = rust_file_mod_in_crate(file, crate_name);
@@ -3647,7 +3648,7 @@ fn build_rust_assoc_scope(
     let mut owner_def_id = find_owner_def(&owner_mod);
     if owner_def_id.is_none()
         && let Ok(snap) = Snapshot::open(workspace, &def.location.file)
-        && let Ok(ast) = crate::rust_syntax::parse_file(&snap.text)
+        && let Ok(ast) = justless_syntax::rust_syntax::parse_file(&snap.text)
     {
         let mut fmod = rust_file_mod_in_crate(&def.location.file, &crate_name);
         let mut uses = Vec::new();
@@ -6329,7 +6330,7 @@ fn find_rust_identifier_spans(
     assoc_scope: Option<&RustTargetScope>,
     trait_impl_types: &BTreeSet<String>,
 ) -> Result<Vec<(Range<usize>, Option<String>)>> {
-    let file = crate::rust_syntax::parse_file(text)
+    let file = justless_syntax::rust_syntax::parse_file(text)
         .map_err(|err| anyhow::anyhow!("failed to parse Rust AST in {file_path}: {err}"))?;
     let offset = usize::from(text.starts_with('\u{feff}')) * '\u{feff}'.len_utf8()
         + file.shebang.as_ref().map_or(0, String::len);
@@ -7769,7 +7770,7 @@ fn find_treesitter_identifier_spans(
 
 /// Whether `def` is a member of a class or type: a method, field or property,
 /// or a function defined in a class body.
-fn polyglot_class_member(index: &Index, def: &crate::index::Definition) -> bool {
+fn polyglot_class_member(index: &Index, def: &justless_graph::index::Definition) -> bool {
     if matches!(def.kind.as_str(), "method" | "field" | "property") {
         return true;
     }
@@ -8033,7 +8034,7 @@ fn go_local_type_name(ty: tree_sitter::Node<'_>, text: &str) -> Option<String> {
 fn go_method_facts(
     workspace: &Workspace,
     index: &Index,
-    def: &crate::index::Definition,
+    def: &justless_graph::index::Definition,
     old_name: &str,
     parser_slot: &mut Option<tree_sitter::Parser>,
     cached_lang: &mut Option<Grammar>,
