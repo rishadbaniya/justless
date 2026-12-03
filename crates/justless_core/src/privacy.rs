@@ -799,10 +799,10 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
             if user_val.is_some_and(|value| {
                 value.split_once(':').is_some_and(|(user, pass)| {
                     let pass = pass.trim();
-                    !pass.is_empty()
-                        && !(!user.is_empty()
-                            && user.bytes().all(|b| b.is_ascii_digit())
-                            && pass.bytes().all(|b| b.is_ascii_digit()))
+                    let numeric_pair = !user.is_empty()
+                        && user.bytes().all(|b| b.is_ascii_digit())
+                        && pass.bytes().all(|b| b.is_ascii_digit());
+                    !pass.is_empty() && !numeric_pair
                 })
             }) {
                 return true;

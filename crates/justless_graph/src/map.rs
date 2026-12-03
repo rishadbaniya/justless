@@ -6,8 +6,12 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
@@ -59,7 +63,7 @@ pub fn command() -> Command<'static> {
             Arg::new("html")
                 .long("html")
                 .conflicts_with("json")
-                .help("Render a self-contained offline interactive HTML graph explorer"),
+                .help("Open a self-contained offline interactive HTML graph explorer on localhost (or print HTML when piped / with --out -)"),
         )
         .arg(
             Arg::new("out")
@@ -68,7 +72,31 @@ pub fn command() -> Command<'static> {
                 .allow_invalid_utf8(true)
                 .value_name("PATH")
                 .requires("html")
-                .help("With --html, write the HTML explorer to PATH instead of stdout"),
+                .conflicts_with_all(&["serve", "port", "no-open"])
+                .help("With --html, write the HTML explorer to PATH (use - for stdout)"),
+        )
+        .arg(
+            Arg::new("serve")
+                .long("serve")
+                .requires("html")
+                .conflicts_with("out")
+                .help("With --html, serve on localhost and open in a browser even when stdout is not a terminal"),
+        )
+        .arg(
+            Arg::new("port")
+                .long("port")
+                .takes_value(true)
+                .value_name("PORT")
+                .requires("html")
+                .conflicts_with("out")
+                .help("With --html, TCP port on 127.0.0.1 for the local server (default: auto)"),
+        )
+        .arg(
+            Arg::new("no-open")
+                .long("no-open")
+                .requires("html")
+                .conflicts_with("out")
+                .help("With --html, serve on localhost without opening a browser"),
         )
         .arg(
             Arg::new("cycles")
@@ -130,26 +158,51 @@ pub fn run_with_index(
         if let Some(note) = changed.as_ref().and_then(|view| view.note.as_deref()) {
             eprintln!("justless: {note}");
         }
-        let shown_bytes = if let Some(out) = matches.value_of_os("out") {
+        let out = matches.value_of_os("out");
+        let out_is_stdout = out.is_some_and(|p| p == "-");
+        let port = match matches.value_of("port") {
+            Some(raw) => raw
+                .parse::<u16>()
+                .with_context(|| format!("invalid --port value: {raw}"))?,
+            None => 0,
+        };
+        let serve = matches.is_present("serve")
+            || matches.is_present("port")
+            || matches.is_present("no-open")
+            || (out.is_none() && std::io::stdout().is_terminal());
+        let summary_suffix = html_summary_suffix(&rendered);
+        if serve {
+            let listener = TcpListener::bind(("127.0.0.1", port))
+                .with_context(|| format!("bind local map server on 127.0.0.1:{port}"))?;
+            let addr = listener.local_addr()?;
+            let url = format!("http://{addr}/");
+            let status = format!(
+                "Serving map at {url} · {summary_suffix}\nPress Ctrl-C to stop. (Use --out FILE to save HTML, or --out - for stdout.)\n"
+            );
+            justless_state::history::record_graph_files(
+                workspace,
+                "map",
+                status.len() as u64,
+                rendered.referenced_files.iter().map(String::as_str),
+            );
+            {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(status.as_bytes())?;
+                stdout.flush()?;
+            }
+            if !matches.is_present("no-open") {
+                open_browser(&url);
+            }
+            serve_html_listener(listener, Arc::new(rendered.html), None)?;
+            return Ok(());
+        }
+        let shown_bytes = if let Some(out) = out.filter(|_| !out_is_stdout) {
             let path = Path::new(out);
             write_page(workspace, path, &rendered.html)?;
-            let comms = if rendered.communities == 1 {
-                "1 community".to_owned()
-            } else {
-                format!("{} communities", rendered.communities)
-            };
-            let roles = match rendered.roles {
-                Some([changed, impacted, context]) => {
-                    format!(" · {changed} changed, {impacted} impacted, {context} context")
-                }
-                None => String::new(),
-            };
             let status = format!(
-                "Wrote {} · {} bytes · {} · {} · {comms}{roles}\n",
+                "Wrote {} · {} bytes · {summary_suffix}\n",
                 path.display(),
                 rendered.html.len(),
-                plural(rendered.nodes, "node"),
-                plural(rendered.edges, "edge"),
             );
             std::io::stdout().lock().write_all(status.as_bytes())?;
             status.len() as u64
@@ -192,6 +245,116 @@ pub fn run_with_index(
     let files = collect_section_files(&sections, &shown);
     justless_state::history::record_graph_files(workspace, "map", shown_bytes, files);
     Ok(())
+}
+
+fn html_summary_suffix(rendered: &HtmlOutput) -> String {
+    let comms = if rendered.communities == 1 {
+        "1 community".to_owned()
+    } else {
+        format!("{} communities", rendered.communities)
+    };
+    let roles = match rendered.roles {
+        Some([changed, impacted, context]) => {
+            format!(" · {changed} changed, {impacted} impacted, {context} context")
+        }
+        None => String::new(),
+    };
+    format!(
+        "{} · {} · {comms}{roles}",
+        plural(rendered.nodes, "node"),
+        plural(rendered.edges, "edge"),
+    )
+}
+
+/// Best-effort launch of the system default browser for `url`, ignoring errors
+/// on headless or remote environments where no browser is available.
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn serve_html_listener(
+    listener: TcpListener,
+    html: Arc<String>,
+    max_requests: Option<usize>,
+) -> Result<()> {
+    let mut handled = 0usize;
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            continue;
+        };
+        let page = Arc::clone(&html);
+        if max_requests.is_some() {
+            handle_html_connection(stream, &page);
+            handled += 1;
+            if max_requests.is_some_and(|limit| handled >= limit) {
+                break;
+            }
+        } else {
+            std::thread::spawn(move || handle_html_connection(stream, &page));
+        }
+    }
+    Ok(())
+}
+
+fn handle_html_connection(mut stream: TcpStream, html: &str) {
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let mut buf = [0u8; 8192];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    let path = target.split('?').next().unwrap_or(target);
+    let (status, content_type, body): (&str, &str, &[u8]) = match (method, path) {
+        ("GET" | "HEAD", "/" | "/index.html") => {
+            ("200 OK", "text/html; charset=utf-8", html.as_bytes())
+        }
+        ("GET" | "HEAD", "/favicon.ico") => ("204 No Content", "image/x-icon", b""),
+        ("GET" | "HEAD", _) => ("404 Not Found", "text/plain; charset=utf-8", b"Not Found\n"),
+        _ => (
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"Method Not Allowed\n",
+        ),
+    };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if method != "HEAD" && !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
 }
 
 /// Writes a `map --html` page to `out`, a path from the current folder, as a
@@ -6714,5 +6877,67 @@ mod tests {
             "--base",
             "main"
         ]));
+        assert!(parses(&["map", "--html", "--serve"]));
+        assert!(parses(&["map", "--html", "--port", "8080", "--no-open"]));
+        assert!(parses(&["map", "--html", "--out", "-"]));
+        assert!(!parses(&["map", "--serve"]));
+        assert!(!parses(&["map", "--port", "8080"]));
+        assert!(!parses(&["map", "--no-open"]));
+        assert!(!parses(&["map", "--html", "--serve", "--out", "p.html"]));
+        assert!(!parses(&[
+            "map", "--html", "--port", "8080", "--out", "p.html"
+        ]));
+        assert!(!parses(&["map", "--html", "--no-open", "--out", "p.html"]));
+    }
+
+    #[test]
+    fn map_html_local_server_serves_page_favicon_and_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let body = Arc::new("<!DOCTYPE html><html><body>ok</body></html>".to_owned());
+        let server_body = Arc::clone(&body);
+        let server = std::thread::spawn(move || {
+            serve_html_listener(listener, server_body, Some(5)).expect("serve 5 requests");
+        });
+
+        let roundtrip = |req: &str| -> String {
+            let mut stream = TcpStream::connect(addr).expect("connect local server");
+            stream.write_all(req.as_bytes()).expect("write request");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read response");
+            resp
+        };
+
+        let get_root = roundtrip("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(get_root.starts_with("HTTP/1.1 200 OK\r\n"), "{get_root}");
+        assert!(get_root.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        assert!(get_root.ends_with(body.as_str()), "{get_root}");
+
+        let head_index = roundtrip("HEAD /index.html?v=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            head_index.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{head_index}"
+        );
+        assert!(head_index.ends_with("\r\n\r\n"), "{head_index}");
+
+        let favicon = roundtrip("GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            favicon.starts_with("HTTP/1.1 204 No Content\r\n"),
+            "{favicon}"
+        );
+
+        let missing = roundtrip("GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{missing}"
+        );
+
+        let method = roundtrip("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            method.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{method}"
+        );
+
+        server.join().expect("server thread finished");
     }
 }

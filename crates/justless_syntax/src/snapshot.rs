@@ -1341,10 +1341,10 @@ fn slim_polyglot_signature(grammar: Grammar, kind: &str, short: &str, signature:
             let Some(after_name) = after_kw.strip_prefix(short) else {
                 continue;
             };
-            if !after_name
+            if after_name
                 .chars()
                 .next()
-                .is_none_or(|c| !is_signature_ident_char(c))
+                .is_some_and(is_signature_ident_char)
             {
                 continue;
             }

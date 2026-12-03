@@ -166,6 +166,16 @@ status=0
 ) > "$work/features/out" 2>&1 || status=$?
 check features '[ "$status" -eq 0 ] && cargo_ran features "install --locked --root ROOT --no-default-features --features lang-core,lang-jvm --git https://github.com/rishadbaniya/justless.git justless"'
 
+# An older rustc (< 1.91) fails upfront with a clear update hint before calling Cargo.
+mkdir -p "$work/old-rust-bin"
+ln -s "$work/stub/cargo" "$work/old-rust-bin/cargo"
+printf '#!/bin/sh\necho "rustc 1.82.0 (f6e511eec 2024-10-15)"\n' > "$work/old-rust-bin/rustc"
+chmod 755 "$work/old-rust-bin/rustc"
+run_path="$work/old-rust-bin:$PATH"
+run old-rust "" --cli-only
+unset run_path
+check old-rust '[ "$status" -eq 1 ] && grep -qF "Justless requires Rust 1.91 or newer (found 1.82.0)" "$work/old-rust/out" && [ ! -e "$work/old-rust/cargo.log" ]'
+
 run usage "" --unknown
 check usage '[ "$status" -eq 2 ] && grep -q "Usage:" "$work/usage/out" && [ ! -e "$work/usage/cargo.log" ]'
 

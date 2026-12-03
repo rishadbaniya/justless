@@ -12,15 +12,36 @@ usage() {
     echo "  JUSTLESS_FEATURES=PACKS  Custom Cargo feature list (implies --no-default-features)"
 }
 
+check_rustc_version() {
+    if ! command -v rustc >/dev/null 2>&1; then
+        return 0
+    fi
+    rustc_line=$(rustc --version 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    set -- $rustc_line
+    rustc_ver=${2-}
+    rustc_major=${rustc_ver%%.*}
+    rustc_rest=${rustc_ver#*.}
+    rustc_minor=${rustc_rest%%.*}
+    case "$rustc_major:$rustc_minor" in
+        *[!0-9:]*|:*|*:) return 0 ;;
+    esac
+    if [ "$rustc_major" -lt 1 ] || { [ "$rustc_major" -eq 1 ] && [ "$rustc_minor" -lt 91 ]; }; then
+        echo "Justless requires Rust 1.91 or newer (found $rustc_ver). Update with: rustup update stable" >&2
+        exit 1
+    fi
+}
+
 install_from_source() {
     if ! command -v cargo >/dev/null 2>&1; then
         echo "Install Rust 1.91 or newer (https://rustup.rs) and a C compiler, then rerun this installer." >&2
         exit 1
     fi
+    check_rustc_version
     echo "Building Justless from source with Cargo. The first build takes a few minutes."
     # Cargo's built-in Git follows url.insteadOf rewrites (https to ssh, for example)
     # but cannot use the SSH agent or keys the git command can, so fetch with git.
-    if [ -z "$source_dir" ] && [ -z "${CARGO_NET_GIT_FETCH_WITH_CLI-}" ] && command -v git >/dev/null 2>&1; then
+    if [ -z "$source_dir" ] && [ -z "${CARGO_NET_GIT_FETCH_WITH_CLI-}" ] && command -v git >/dev/null 2>&1 && git --version >/dev/null 2>&1; then
         CARGO_NET_GIT_FETCH_WITH_CLI=true
         export CARGO_NET_GIT_FETCH_WITH_CLI
     fi

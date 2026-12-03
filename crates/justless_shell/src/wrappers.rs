@@ -685,7 +685,7 @@ fn unwrap_hook_slice<'a, 'b>(
             "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => {
                 // Only `mise exec -- <cmd>` / `mise x -- <cmd>` without tool@version
                 // installs or directory-changing flags before `--`.
-                if refs.get(2) != Some(&"--") || !refs.get(3).is_some_and(|w| !w.starts_with('-')) {
+                if refs.get(2) != Some(&"--") || refs.get(3).is_none_or(|w| w.starts_with('-')) {
                     return None;
                 }
                 runner_unapprovable = true;
@@ -699,7 +699,7 @@ fn unwrap_hook_slice<'a, 'b>(
                 if !refs
                     .get(2)
                     .is_some_and(|dir| crate::filters::is_local_dir(dir))
-                    || !refs.get(3).is_some_and(|cmd| !cmd.starts_with('-'))
+                    || refs.get(3).is_none_or(|cmd| cmd.starts_with('-'))
                 {
                     return None;
                 }
@@ -900,7 +900,7 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
             }
             "uv" if refs.get(1) == Some(&"run") => uv_run_rest(&refs[2..])?,
             "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => {
-                if refs.get(2) != Some(&"--") || !refs.get(3).is_some_and(|w| !w.starts_with('-')) {
+                if refs.get(2) != Some(&"--") || refs.get(3).is_none_or(|w| w.starts_with('-')) {
                     return None;
                 }
                 slice_tail(refs, 3)?
@@ -912,7 +912,7 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
                 if !refs
                     .get(2)
                     .is_some_and(|dir| crate::filters::is_local_dir(dir))
-                    || !refs.get(3).is_some_and(|cmd| !cmd.starts_with('-'))
+                    || refs.get(3).is_none_or(|cmd| cmd.starts_with('-'))
                 {
                     return None;
                 }

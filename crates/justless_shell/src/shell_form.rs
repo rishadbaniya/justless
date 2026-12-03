@@ -282,11 +282,7 @@ pub fn is_subshell(stage: &str) -> bool {
                 }
             }
             b'{' => stack.push(Frame::Brace),
-            b'}' => {
-                if !matches!(stack.pop(), Some(Frame::Param | Frame::Brace)) {
-                    return false;
-                }
-            }
+            b'}' if !matches!(stack.pop(), Some(Frame::Param | Frame::Brace)) => return false,
             _ => {}
         }
         i += 1;

@@ -59,7 +59,7 @@ Instead of gluing together separate shell wrappers, repo-map tools, AST servers,
   <img src="assets/map-html-light.svg" alt="Offline interactive HTML5 Canvas code-graph explorer produced by justless map --html with community clusters, PageRank hubs, cross-community bridges, search bar, and symbol inspector sidebar." width="100%">
 </picture>
 
-<sub>Offline interactive graph from <code>justless map --html</code> (single self-contained HTML file, zero CDN). Add <code>--changed</code> to highlight your Git diff's blast radius.</sub>
+<sub>Offline interactive graph from <code>justless map --html</code> (opens on localhost in your browser; pass <code>--out FILE</code> to save a single self-contained HTML file, zero CDN). Add <code>--changed</code> to highlight your Git diff's blast radius.</sub>
 
 <details>
 <summary><strong>PR blast-radius review:</strong> <code>justless review --base HEAD~2</code> — 58.5 KB flat diff -> 3.9 KB dossier (<strong>15x</strong>)</summary>
