@@ -266,6 +266,8 @@ enum ActiveKind<'a> {
         blobs: Option<String>,
         new_file: bool,
         deleted_file: bool,
+        /// A rename, copy or mode change, which a package summary would leave out.
+        moved: bool,
         hunk_lines: Vec<&'a str>,
     },
     Generated {
@@ -322,8 +324,12 @@ pub fn sections_with_redactor(
                 blobs,
                 new_file,
                 deleted_file,
+                moved,
                 hunk_lines,
             } => {
+                if moved {
+                    return;
+                }
                 let described = match blobs.as_deref().map(|ids| {
                     describe(
                         &section.path,
@@ -385,6 +391,12 @@ pub fn sections_with_redactor(
     };
     for (index, line) in patch.lines().enumerate() {
         let number = index + 1;
+        if line.starts_with("diff --") && diff_section_path(line).is_none() {
+            // A file this module cannot name, such as a quoted path, still ends
+            // the section before it.
+            finish(current.take(), &mut found);
+            continue;
+        }
         if let Some(path) = diff_section_path(line) {
             finish(current.take(), &mut found);
             current = if let Some(format) = LockFormat::of_path(path) {
@@ -398,6 +410,7 @@ pub fn sections_with_redactor(
                         blobs: None,
                         new_file: false,
                         deleted_file: false,
+                        moved: false,
                         hunk_lines: Vec::new(),
                     },
                 })
@@ -432,10 +445,16 @@ pub fn sections_with_redactor(
                 blobs,
                 new_file,
                 deleted_file,
+                moved,
                 ..
             } = &mut active.kind
             {
-                if let Some(ids) = line.strip_prefix("index ") {
+                if ["rename from ", "copy from ", "old mode "]
+                    .iter()
+                    .any(|p| line.starts_with(p))
+                {
+                    *moved = true;
+                } else if let Some(ids) = line.strip_prefix("index ") {
                     *blobs = Some(ids.split(' ').next().unwrap_or_default().to_owned());
                 } else if line == "--- /dev/null" {
                     *new_file = true;
@@ -543,6 +562,8 @@ fn describe(
         return DescribeOutcome::FailedClosed;
     }
     match compare_format(format, old.as_ref(), new.as_ref()) {
+        // Revisions that differ with no package change to name changed elsewhere.
+        Some(changes) if changes.is_empty() && old != new => DescribeOutcome::FailedClosed,
         Some(changes) => {
             DescribeOutcome::Described(section_from_changes(path, first, last, changes))
         }
@@ -572,6 +593,7 @@ fn unmodeled_changed(format: LockFormat, old: &str, new: &str) -> Option<bool> {
     let read = match format {
         LockFormat::Cargo => cargo_unmodeled,
         LockFormat::Npm => npm_unmodeled,
+        LockFormat::Pnpm => pnpm_unmodeled,
         LockFormat::Yarn => return yarn_unmodeled_changed(old, new),
         _ => return Some(false),
     };
@@ -652,6 +674,69 @@ fn npm_unmodeled(text: &str) -> Option<Unmodeled> {
         unmodeled
             .entries
             .insert(format!("{path} {identity}"), rest.into());
+    }
+    Some(unmodeled)
+}
+
+/// What a `pnpm-lock.yaml` records beyond each package's name, version,
+/// resolution and dependency names: top-level fields such as `settings`,
+/// `overrides` and `patchedDependencies`, and every other field of a
+/// `packages` entry, such as its build flag, binaries or peer ranges. The
+/// importers, catalogs and root dependencies mirror the manifests, and
+/// `snapshots` the packages, so those are left out.
+fn pnpm_unmodeled(text: &str) -> Option<Unmodeled> {
+    fn push(map: &mut BTreeMap<String, serde_json::Value>, key: String, line: &str) {
+        if let serde_json::Value::String(text) = map
+            .entry(key)
+            .or_insert_with(|| serde_json::Value::String(String::new()))
+        {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    let mut unmodeled = Unmodeled::default();
+    let mut top = String::new();
+    let mut entry = String::new();
+    let mut modeled = true;
+    for raw in text.lines() {
+        let Some((indent, line, trimmed)) = indent_line(raw, true) else {
+            continue;
+        };
+        if indent == 0 {
+            top = trimmed.split(':').next().unwrap_or_default().to_owned();
+            entry.clear();
+            modeled = true;
+        }
+        match top.as_str() {
+            "importers"
+            | "catalogs"
+            | "dependencies"
+            | "devDependencies"
+            | "optionalDependencies"
+            | "specifiers"
+            | "snapshots" => {}
+            "packages" if indent > 0 => {
+                if indent == 2 {
+                    // Every entry is compared, also one with no unmodeled field yet.
+                    entry = trimmed.to_owned();
+                    unmodeled
+                        .entries
+                        .entry(entry.clone())
+                        .or_insert_with(|| serde_json::Value::String(String::new()));
+                    modeled = true;
+                    continue;
+                }
+                if indent == 4 {
+                    modeled = trimmed.starts_with("resolution:")
+                        || matches!(trimmed, "dependencies:" | "optionalDependencies:");
+                }
+                if !modeled && !entry.is_empty() {
+                    push(&mut unmodeled.entries, entry.clone(), line);
+                }
+            }
+            "packages" => {}
+            _ => push(&mut unmodeled.fixed, top.clone(), line),
+        }
     }
     Some(unmodeled)
 }
@@ -4686,6 +4771,15 @@ fn entry(versions: &BTreeMap<(&str, &str), usize>, package: &Package) -> String 
 }
 
 impl Changes {
+    /// Whether no package, link, source or checksum changed.
+    fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.updated.is_empty()
+            && self.links.is_empty()
+            && self.flags.is_empty()
+    }
+
     /// A version present in both revisions: flag a source or checksum that changed,
     /// and note its dependency changes.
     fn kept(&mut self, was: &Package, now: &Package) {
@@ -7892,6 +7986,183 @@ SPEC CHECKSUMS:
         // 4. `Gemfile.lock` deleting a `CHECKSUMS` entry without touching `GEM` fails closed.
         let gem_cs_del = "diff --git a/Gemfile.lock b/Gemfile.lock\n--- a/Gemfile.lock\n+++ b/Gemfile.lock\n@@ -10,3 +10,2 @@\n CHECKSUMS\n-  foo (1.0.0) sha256=aaaa\n   bar (1.0.0) sha256=bbbb\n";
         assert!(sections(gem_cs_del, Path::new(".")).is_empty());
+    }
+
+    #[test]
+    fn review_pnpm_and_other_formats_fail_closed_on_changes_outside_packages() {
+        let pnpm = |auto: &str, over: &str, spec: &str, pad: &str, extra: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: {auto}\n\n\
+                 overrides:\n  lodash: {over}\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                 left-pad:\n        specifier: {spec}\n        version: {pad}\n\npackages:\n\n  \
+                 left-pad@{pad}:\n    resolution: {{integrity: sha512-aa{pad}}}\n{extra}\n\
+                 snapshots:\n\n  left-pad@{pad}: {{}}\n"
+            )
+        };
+        let base = pnpm("true", "4.17.20", "^1.3.0", "1.3.0", "");
+        // Settings and overrides changed, no locked package did.
+        assert!(
+            blob_sections(
+                "pnpm-lock.yaml",
+                &base,
+                &pnpm("false", "4.17.99", "^1.3.0", "1.3.0", "")
+            )
+            .is_empty(),
+            "a pnpm settings or overrides change must show the raw diff"
+        );
+        // An override changed beside a package update.
+        assert!(
+            blob_sections(
+                "pnpm-lock.yaml",
+                &base,
+                &pnpm("true", "4.17.99", "^1.3.0", "1.3.1", "")
+            )
+            .is_empty(),
+            "a pnpm override change beside a package update must show the raw diff"
+        );
+        // The same locked version gaining a build script.
+        assert!(
+            blob_sections(
+                "pnpm-lock.yaml",
+                &base,
+                &pnpm(
+                    "true",
+                    "4.17.20",
+                    "^1.3.0",
+                    "1.3.0",
+                    "    requiresBuild: true\n"
+                )
+            )
+            .is_empty(),
+            "an unmodeled field change on a kept pnpm package must show the raw diff"
+        );
+        // Only an importer's range changed: no package change to describe.
+        assert!(
+            blob_sections(
+                "pnpm-lock.yaml",
+                &base,
+                &pnpm("true", "4.17.20", "^1.0.0", "1.3.0", "")
+            )
+            .is_empty(),
+            "a lockfile change with no package change must show the raw diff"
+        );
+        assert_eq!(
+            blob_sections(
+                "pnpm-lock.yaml",
+                &base,
+                &pnpm("true", "4.17.20", "^1.3.0", "1.3.1", "")
+            )
+            .len(),
+            1
+        );
+        let poetry = |python: &str, version: &str| {
+            format!(
+                "[[package]]\nname = \"httpx\"\nversion = \"{version}\"\n\
+                 files = [{{file = \"httpx.whl\", hash = \"sha256:1{version}\"}}]\n\n\
+                 [metadata]\nlock-version = \"2.0\"\npython-versions = \"{python}\"\n"
+            )
+        };
+        assert!(
+            blob_sections(
+                "poetry.lock",
+                &poetry("^3.8", "0.27.0"),
+                &poetry("^3.9", "0.27.0")
+            )
+            .is_empty(),
+            "a poetry.lock change with no package change must show the raw diff"
+        );
+        assert_eq!(
+            blob_sections(
+                "poetry.lock",
+                &poetry("^3.8", "0.27.0"),
+                &poetry("^3.8", "0.28.0")
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn review_pnpm_kept_package_gaining_a_field_beside_an_update_fails_closed() {
+        let pnpm = |pad: &str, extra: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                 left-pad:\n        specifier: ^1.3.0\n        version: 1.3.0\n\npackages:\n\n  \
+                 left-pad@1.3.0:\n    resolution: {{integrity: sha512-aa}}\n{extra}\n  \
+                 right-pad@{pad}:\n    resolution: {{integrity: sha512-bb{pad}}}\n\n\
+                 snapshots:\n\n  left-pad@1.3.0: {{}}\n\n  right-pad@{pad}: {{}}\n"
+            )
+        };
+        assert_eq!(
+            blob_sections("pnpm-lock.yaml", &pnpm("1.0.0", ""), &pnpm("1.0.1", "")).len(),
+            1
+        );
+        assert!(
+            blob_sections(
+                "pnpm-lock.yaml",
+                &pnpm("1.0.0", ""),
+                &pnpm("1.0.1", "    requiresBuild: true\n")
+            )
+            .is_empty(),
+            "a kept pnpm package gaining a build flag beside an update must show the raw diff"
+        );
+    }
+
+    #[test]
+    fn review_pnpm_catalog_versions_mirror_the_packages_they_lock() {
+        let pnpm = |pad: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\ncatalogs:\n  default:\n    left-pad:\n      \
+                 specifier: ^1.3.0\n      version: {pad}\n\npackages:\n\n  \
+                 left-pad@{pad}:\n    resolution: {{integrity: sha512-aa{pad}}}\n\n\
+                 snapshots:\n\n  left-pad@{pad}: {{}}\n"
+            )
+        };
+        assert_eq!(
+            blob_sections("pnpm-lock.yaml", &pnpm("1.3.0"), &pnpm("1.3.1")).len(),
+            1,
+            "a catalog version that follows a package update is not a change outside the packages"
+        );
+    }
+
+    #[test]
+    fn review_quoted_path_section_is_not_folded_into_the_one_before() {
+        let mut patch = String::from(
+            "diff --git a/old.min.js b/new.min.js\nsimilarity index 100%\n\
+             rename from old.min.js\nrename to new.min.js\n\
+             diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n\
+             index 1111111..2222222 100644\n--- \"a/caf\\303\\251.rs\"\n\
+             +++ \"b/caf\\303\\251.rs\"\n@@ -1,30 +1,30 @@\n",
+        );
+        for n in 0..30 {
+            patch.push_str(&format!("-let a{n} = 1;\n+let a{n} = 2;\n"));
+        }
+        let found = sections(&patch, Path::new("."));
+        let text: String = found.iter().map(Section::text).collect();
+        assert!(found.is_empty(), "{text}");
+    }
+
+    #[test]
+    fn review_renamed_or_mode_changed_lockfiles_keep_the_raw_diff() {
+        let patch = |header: &str| {
+            format!(
+                "diff --git a/Cargo.lock b/sub/Cargo.lock\n{header}index 1111111..2222222 100644\n\
+                 --- a/Cargo.lock\n+++ b/sub/Cargo.lock\n@@ -1,4 +1,4 @@\n [[package]]\n \
+                 name = \"aaa\"\n-version = \"1.0.0\"\n+version = \"1.0.1\"\n \
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        };
+        assert_eq!(sections(&patch(""), Path::new(".")).len(), 1);
+        for header in [
+            "similarity index 91%\nrename from Cargo.lock\nrename to sub/Cargo.lock\n",
+            "similarity index 91%\ncopy from Cargo.lock\ncopy to sub/Cargo.lock\n",
+            "old mode 100644\nnew mode 100755\n",
+        ] {
+            assert!(
+                sections(&patch(header), Path::new(".")).is_empty(),
+                "a lockfile section that also changes its path or mode must show the raw diff: {header}"
+            );
+        }
     }
 
     /// Lock sections of `git diff` after replacing `old` with `new` in a fresh repository,
