@@ -1949,8 +1949,13 @@ pub fn approvable(words: &[&str]) -> bool {
     if json_output(tool) {
         return true;
     }
+    // `git diff --no-index` reads any two files on disk, and like every other
+    // argument, a Git path or revision path stays inside the working tree.
     if program == "git" {
-        return git_display_match(git_display_subcommand(args));
+        return args
+            .iter()
+            .all(|arg| *arg != "--no-index" && local_argument(arg))
+            && git_display_match(git_display_subcommand(args));
     }
     // A command routed for its preview alone installs, builds or reaches a
     // service, so it runs only when the client asks — except read-only
@@ -1959,7 +1964,10 @@ pub fn approvable(words: &[&str]) -> bool {
     if crate::known::listed(tool) {
         return format_check_only(tool);
     }
-    if !args.iter().all(|arg| local_argument(arg)) || runs_code(program, args) {
+    if !args.iter().all(|arg| local_argument(arg))
+        || runs_code(program, args)
+        || rewrites_sources(program, args)
+    {
         return false;
     }
     const TARGETS: &[&str] = &["all", "build", "test", "check", "clean"];
@@ -2172,7 +2180,7 @@ pub fn approvable(words: &[&str]) -> bool {
         "biome" => !args.iter().any(|arg| {
             matches!(
                 flag_name(arg),
-                "--write" | "--unsafe" | "--fix" | "--config-path"
+                "--write" | "--unsafe" | "--fix" | "--apply" | "--apply-unsafe" | "--config-path"
             )
         }),
         "oxlint" => !args.iter().any(|arg| flag_name(arg).starts_with("--fix")),
@@ -2190,7 +2198,7 @@ pub fn approvable(words: &[&str]) -> bool {
 /// - pytest `-p NAME` other than `-p no:NAME`, `--pdbcls` and an `addopts`
 ///   override that could add them;
 /// - pylint `--init-hook` and `--load-plugins`, mypy `--python-executable`,
-///   pyright `--pythonpath` and RuboCop `-r`/`--require`;
+///   pyright `--pythonpath` and RuboCop `-r`/`--require` and `--plugin`;
 /// - npm, pnpm, Yarn and Bun `--script-shell`, `--node-options`, `--userconfig`
 ///   and `--globalconfig`, which choose the shell or Node options scripts run with;
 /// - `node --test` with `-e`/`--eval`, `-p`/`--print`, `-r`/`--require`,
@@ -2238,7 +2246,7 @@ fn runs_code(program: &str, args: &[&str]) -> bool {
         "mypy" | "dmypy" => &["--python-executable"],
         "pyright" | "basedpyright" => &["--pythonpath"],
         "ty" => &["--python", "--venv"],
-        "rubocop" => &["-r", "--require"],
+        "rubocop" => &["-r", "--require", "--plugin"],
         "npm" | "pnpm" | "yarn" | "bun" => &[
             "--script-shell",
             "--node-options",
@@ -2270,6 +2278,38 @@ fn runs_code(program: &str, args: &[&str]) -> bool {
         _ => return false,
     };
     named(blocked)
+}
+
+/// Whether a linter's options rewrite the sources it checks, as `biome --write`
+/// and `oxlint --fix` do: `eslint --fix`, `ruff check --fix`, `--fix-only` and
+/// `--add-noqa`, RuboCop's autocorrect options and `--auto-gen-config`,
+/// `cargo clippy --fix`, `golangci-lint run --fix` and `swiftlint --fix`.
+fn rewrites_sources(program: &str, args: &[&str]) -> bool {
+    let options = || args.iter().take_while(|arg| **arg != "--");
+    let flagged = |names: &[&str]| options().any(|arg| names.contains(&flag_name(arg)));
+    match program_name(program) {
+        "eslint" | "golangci-lint" | "swiftlint" => flagged(&["--fix", "--autocorrect"]),
+        "ruff" => flagged(&["--fix", "--fix-only", "--add-noqa"]),
+        "cargo" => cargo_args(args).first() == Some(&"clippy") && flagged(&["--fix"]),
+        "rubocop" => options().any(|arg| {
+            [
+                "-a",
+                "-A",
+                "-x",
+                "--autocorrect",
+                "--autocorrect-all",
+                "--auto-correct",
+                "--auto-correct-all",
+                "--safe-auto-correct",
+                "--fix-layout",
+                "--auto-gen-config",
+                "--regenerate-todo",
+            ]
+            .iter()
+            .any(|name| names_option(arg, name))
+        }),
+        _ => false,
+    }
 }
 
 /// Options of Jest, Vitest and Bun's test runner that load a module they name or
@@ -3697,5 +3737,74 @@ mod tests {
         assert_eq!(log_dedup_key("Nov 26 12:00:01 worker ok"), "worker ok");
         assert_eq!(log_dedup_key("INFO plain log line"), "INFO plain log line");
         assert_eq!(log_dedup_key("short"), "short");
+    }
+
+    #[test]
+    fn git_display_approval_keeps_paths_in_the_working_tree() {
+        // `--no-index` reads any two files on disk, secrets included.
+        for command in [
+            "git diff --no-index /dev/null ../outside.txt",
+            "git diff --no-index /dev/null .env",
+            "git diff --no-index a.txt b.txt",
+            "git diff /etc/passwd /dev/null",
+            "git log -p -- ../outside",
+            "git show HEAD:../x",
+        ] {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert!(!approvable(&words), "auto-approved: {command}");
+        }
+        for command in [
+            "git diff",
+            "git diff HEAD~1 -- src/main.rs",
+            "git show HEAD:src/main.rs",
+            "git log --oneline -5",
+            "git status",
+        ] {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert!(approvable(&words), "not approved: {command}");
+        }
+    }
+
+    #[test]
+    fn linters_auto_approve_only_when_they_leave_the_sources_alone() {
+        // Like `biome check --write` and `oxlint --fix`, a linter mode that rewrites
+        // the sources, and a RuboCop plugin it loads by name, run only when asked.
+        for command in [
+            "eslint --fix src",
+            "ruff check --fix .",
+            "ruff check --fix-only .",
+            "ruff check --add-noqa .",
+            "rubocop -a",
+            "rubocop -A app",
+            "rubocop --autocorrect",
+            "rubocop --autocorrect-all",
+            "rubocop -x",
+            "rubocop --auto-gen-config",
+            "rubocop --plugin rubocop-performance",
+            "rubocop --plugin=./evil.rb",
+            "cargo clippy --fix --allow-dirty",
+            "golangci-lint run --fix",
+            "swiftlint --fix",
+            "biome check --apply .",
+        ] {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert_eq!(profile(&words), Some(Profile::Lint), "{command}");
+            assert!(!approvable(&words), "auto-approved: {command}");
+        }
+        // Their read-only forms still auto-approve.
+        for command in [
+            "eslint src",
+            "eslint --fix-dry-run src",
+            "ruff check --no-fix .",
+            "rubocop app",
+            "rubocop -D app",
+            "cargo clippy -- -D warnings",
+            "golangci-lint run",
+            "swiftlint",
+            "biome check .",
+        ] {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert!(approvable(&words), "not approved: {command}");
+        }
     }
 }

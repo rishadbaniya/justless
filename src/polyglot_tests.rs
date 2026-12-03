@@ -1239,6 +1239,7 @@ enum PytestSection {
     Warnings,
     ShortSummary,
     Durations,
+    Passes,
 }
 
 struct PytestOpen {
@@ -1307,6 +1308,12 @@ impl PytestScan {
                 self.section = PytestSection::Warnings;
                 return;
             }
+            // `-rA` and `-rx` show the output of passing and xfail tests.
+            if matches!(banner, "PASSES" | "XPASSES" | "XFAILURES") {
+                self.saw_marker = true;
+                self.section = PytestSection::Passes;
+                return;
+            }
             if banner == "short test summary info" {
                 self.saw_marker = true;
                 self.section = PytestSection::ShortSummary;
@@ -1342,6 +1349,7 @@ impl PytestScan {
             }
             PytestSection::ShortSummary => self.observe_short_summary(trimmed, n, stream),
             PytestSection::Warnings | PytestSection::Durations => {}
+            PytestSection::Passes => self.other[stream as usize].observe(line, n),
         }
     }
 
@@ -1996,6 +2004,25 @@ impl GoTestScan {
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
+            // `panic: X [recovered]` goes on with an indented `panic: X`, and a test
+            // whose `--- FAIL:` line came first panics in that same failure.
+            match self.open {
+                Some(GoBlock::Panic { index, .. }) => {
+                    self.failures[index].end = n;
+                    return;
+                }
+                Some(GoBlock::TestFail { index, .. })
+                    if self.failures[index].error.is_empty()
+                        && self.current_test.as_ref() == Some(&self.failures[index].test) =>
+                {
+                    let f = &mut self.failures[index];
+                    f.error = short(trimmed, 220);
+                    f.end = n;
+                    self.open = Some(GoBlock::Panic { index, stream });
+                    return;
+                }
+                _ => {}
+            }
             let test_name = self.current_test.clone().unwrap_or_else(|| "panic".into());
             let mut f = RawFailure::new(test_name, stream, n);
             f.error = short(trimmed, 220);
@@ -2010,7 +2037,13 @@ impl GoTestScan {
             && !rest.is_empty()
             && !rest.contains(':')
         {
-            let pkg = rest.split_whitespace().next().unwrap_or(rest).to_owned();
+            // An external test package, `# pkg_test [pkg.test]`, names the test
+            // binary of the package that `FAIL\tpkg [build failed]` reports.
+            let pkg = rest
+                .split_once(" [")
+                .and_then(|(_, binary)| binary.strip_suffix(".test]"))
+                .unwrap_or_else(|| rest.split_whitespace().next().unwrap_or(rest))
+                .to_owned();
             self.current_build_pkg = Some(pkg);
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
@@ -5962,5 +5995,83 @@ mod tests {
             assert_eq!(actual, reference, "fast-path drift for {input}");
             assert_eq!(actual, expected, "unexpected normalization for {input}");
         }
+    }
+
+    #[test]
+    fn pytest_passes_section_of_report_all_is_not_a_failure() {
+        // `pytest -rA` shows the captured output of passing tests under `PASSES`.
+        let out = "\
+============================= test session starts ==============================
+collected 3 items
+
+tests/test_a.py F..                                                      [100%]
+
+=================================== FAILURES ===================================
+___________________________________ test_one ___________________________________
+
+    def test_one():
+>       assert 1 == 2
+E       assert 1 == 2
+
+tests/test_a.py:5: AssertionError
+==================================== PASSES ====================================
+___________________________________ test_two ___________________________________
+----------------------------- Captured stdout call -----------------------------
+connecting to db
+___________________________________ test_three _________________________________
+----------------------------- Captured stdout call -----------------------------
+loaded 3 rows
+=========================== short test summary info ============================
+PASSED tests/test_a.py::test_two
+PASSED tests/test_a.py::test_three
+FAILED tests/test_a.py::test_one - assert 1 == 2
+========================= 1 failed, 2 passed in 0.02s ==========================
+";
+        let report = format(Runner::Pytest, out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(report.items.len(), 1, "{:#?}", report.items);
+        assert_valid_pointers(&report, out, "");
+        assert!(
+            report.items[0].test.contains("test_one"),
+            "{:#?}",
+            report.items
+        );
+    }
+
+    #[test]
+    fn go_test_panic_counts_once_for_its_failing_test() {
+        // Go 1.24 and earlier print `panic: X [recovered]` and an indented
+        // `panic: X` under the test's `--- FAIL:` line: one failing test.
+        let out = "=== RUN   TestPanics\n--- FAIL: TestPanics (0.00s)\npanic: boom [recovered]\n\tpanic: boom\n\ngoroutine 18 [running]:\ntesting.tRunner.func1.2({0x4f6b40, 0x55c0e0})\n\t/usr/lib/go/src/testing/testing.go:1545 +0x238\nexample.com/pkg.TestPanics(0xc000007ba0)\n\t/home/u/pkg/a_test.go:7 +0x27\nFAIL\texample.com/pkg\t0.003s\n=== RUN   TestOther\n--- FAIL: TestOther (0.00s)\n    b_test.go:5: bad value\nFAIL\texample.com/other\t0.002s\nFAIL\n";
+        let report = format(Runner::GoTest, out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(report.items.len(), 2, "{:#?}", report.items);
+        assert_valid_pointers(&report, out, "");
+        let panic = &report.items[0];
+        assert_eq!((panic.start, panic.end), (2, 10), "{panic:#?}");
+        assert!(panic.cause.contains("panic: boom"), "{panic:#?}");
+    }
+
+    #[test]
+    fn go_external_test_package_build_errors_stay_with_their_package() {
+        // `package parser_test` fails to compile under its own header, which names
+        // the test binary of the package that `FAIL ... [build failed]` reports.
+        let out = "FAIL\texample.com/app/parser [build failed]\nok  \texample.com/app/lexer\t0.004s\nFAIL\n";
+        let err = "\
+# example.com/app/parser_test [example.com/app/parser.test]
+parser/parser_test.go:14:9: undefined: parser.ParseAll
+parser/parser_test.go:20:2: too many arguments in call to parser.New
+";
+        let report = format(Runner::GoTest, out, err, Some(1), DEFAULT_BUDGET).unwrap();
+        assert_eq!(report.items.len(), 1, "{:#?}", report.items);
+        assert_valid_pointers(&report, out, err);
+        let item = &report.items[0];
+        assert_eq!(
+            (item.stream, item.start, item.end),
+            ("stderr", 2, 3),
+            "{item:#?}"
+        );
+        assert!(
+            item.cause.contains("undefined: parser.ParseAll"),
+            "{item:#?}"
+        );
     }
 }

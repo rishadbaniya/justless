@@ -473,6 +473,10 @@ struct Nextest {
     failures: Vec<NextestFailure>,
     in_output: bool,
     current: Option<(usize, Stream)>,
+    /// Tests with a `PASS` line, whose output `--success-output` may show.
+    passed: HashSet<String>,
+    /// Whether the open output section is a passing test's.
+    passing_output: bool,
 }
 
 #[derive(Default)]
@@ -848,27 +852,31 @@ impl Scan {
             .filter(|s| !s.is_empty())
         {
             self.diag[index].close();
-            let pos = self
-                .nextest
-                .failures
-                .iter()
-                .position(|f| f.name == name)
-                .unwrap_or_else(|| {
-                    self.nextest.failures.push(NextestFailure {
-                        kind: "FAIL",
-                        name: short(name, 200),
-                        stream,
-                        first: n,
-                        last: n,
-                        excerpt: Vec::new(),
-                        panic_loc: None,
-                        has_workspace_loc: false,
-                        in_backtrace: false,
-                        saw_panic: false,
-                        stopped: false,
-                    });
-                    self.nextest.failures.len() - 1
+            let failed = self.nextest.failures.iter().position(|f| f.name == name);
+            // `--success-output` shows a passing test's output under the same headers.
+            self.nextest.passing_output = failed.is_none() && self.nextest.passed.contains(name);
+            if self.nextest.passing_output {
+                self.nextest.in_output = true;
+                self.nextest.current = None;
+                self.nextest.progress[index].add(n);
+                return;
+            }
+            let pos = failed.unwrap_or_else(|| {
+                self.nextest.failures.push(NextestFailure {
+                    kind: "FAIL",
+                    name: short(name, 200),
+                    stream,
+                    first: n,
+                    last: n,
+                    excerpt: Vec::new(),
+                    panic_loc: None,
+                    has_workspace_loc: false,
+                    in_backtrace: false,
+                    saw_panic: false,
+                    stopped: false,
                 });
+                self.nextest.failures.len() - 1
+            });
             // A `note:` inside STDOUT must never block capturing the actual panic in STDERR.
             if !self.nextest.failures[pos].saw_panic {
                 self.nextest.failures[pos].stopped = false;
@@ -911,6 +919,17 @@ impl Scan {
             self.diag[index].close();
             self.nextest.in_output = false;
             self.nextest.current = None;
+            self.nextest.progress[index].add(n);
+            if let Some(name) = trimmed
+                .strip_prefix("PASS [")
+                .and_then(|rest| rest.split_once("] "))
+                .map(|(_, name)| name.trim())
+            {
+                self.nextest.passed.insert(name.to_owned());
+            }
+            return;
+        }
+        if self.nextest.in_output && self.nextest.passing_output {
             self.nextest.progress[index].add(n);
             return;
         }
@@ -2278,5 +2297,41 @@ test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; 
             !grouped.contains("RUST_BACKTRACE=1"),
             "backtrace hint must still be excluded:\n{grouped}"
         );
+    }
+
+    #[test]
+    fn nextest_output_of_a_passing_test_is_not_a_failure() {
+        // `--success-output immediate` prints a passing test's output after its
+        // `PASS` line, under the same headers as a failure's.
+        let err = "\
+    Starting 2 tests across 1 binary
+        PASS [   0.003s] demo tests::ok
+--- STDOUT:              demo tests::ok ---
+
+running 1 test
+test tests::ok ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+--- STDERR:              demo tests::ok ---
+connecting to fixture db
+        FAIL [   0.004s] demo tests::always
+--- STDOUT:              demo tests::always ---
+
+running 1 test
+test tests::always ... FAILED
+
+--- STDERR:              demo tests::always ---
+thread 'tests::always' panicked at src/lib.rs:12:9:
+always broken
+------------
+     Summary [   0.012s] 2 tests run: 1 passed, 1 failed, 0 skipped
+        FAIL [   0.004s] demo tests::always
+error: test run failed
+";
+        let rendered = nextest_totals(&[(err, Stream::Stderr)]).unwrap().render();
+        assert!(!rendered.contains("tests::ok"), "{rendered}");
+        assert!(rendered.contains("tests::always"), "{rendered}");
+        assert!(rendered.contains("always broken"), "{rendered}");
     }
 }

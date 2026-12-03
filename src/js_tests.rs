@@ -824,8 +824,21 @@ impl JestScan {
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
+            // Console output in Jest 25 and earlier, and jest-validate's warnings,
+            // come in blocks of the same shape that are not failing tests.
+            if matches!(
+                test_name,
+                "Console" | "Validation Warning:" | "Deprecation Warning:"
+            ) {
+                self.skip_duplicate_block = false;
+                self.other[idx].observe(line, n);
+                return;
+            }
+            // Only the closing summary repeats a block. Before it, a second block
+            // with the same name, as from `test.each` with a fixed title, is a
+            // failure of its own.
             let key = (self.current_fail_file.clone(), test_name.to_owned());
-            if !self.seen_keys.insert(key) {
+            if !self.seen_keys.insert(key) && self.in_summary_repeat {
                 self.skip_duplicate_block = true;
                 self.status[idx].add(n);
                 return;
@@ -3025,5 +3038,92 @@ Ran 2 tests across 1 file. [14.2ms]
             bun_rendered.contains("+   \"total\": 110,"),
             "{bun_rendered}"
         );
+    }
+
+    #[test]
+    fn jest_keeps_a_second_failure_with_the_same_name_before_the_summary() {
+        // `test.each` with a fixed title fails twice under one name. Only the
+        // closing summary repeats a block, so both failures before it count.
+        let err = "\
+FAIL src/a.test.js
+  math
+    ✕ works (3 ms)
+    ✕ works (1 ms)
+
+  ● math › works
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 3
+
+      at Object.<anonymous> (src/a.test.js:4:17)
+
+  ● math › works
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 4
+
+      at Object.<anonymous> (src/a.test.js:4:17)
+
+Summary of all failing tests
+FAIL src/a.test.js
+  ● math › works
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 3
+
+      at Object.<anonymous> (src/a.test.js:4:17)
+
+Test Suites: 1 failed, 1 total
+Tests:       2 failed, 2 total
+Snapshots:   0 total
+Time:        0.5 s
+Ran all test suites.
+";
+        let report = scan(&[(err, Stream::Stderr)]).unwrap();
+        assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+        let rendered = report.render();
+        assert!(
+            rendered.contains("2 reported failing test(s)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[stderr:6-13]"), "{rendered}");
+        assert!(rendered.contains("[stderr:15-22]"), "{rendered}");
+        assert!(rendered.contains("Received: 4"), "{rendered}");
+        // The summary's repeat of the first block (stderr 26-33) is not a third.
+        assert!(!rendered.contains("[stderr:26-"), "{rendered}");
+    }
+
+    #[test]
+    fn jest_console_and_validation_blocks_are_not_failures() {
+        // Older Jest heads console output with `● Console`, and jest-validate heads
+        // its warnings with `● Validation Warning:`; neither is a failing test.
+        let err = "\
+● Validation Warning:
+
+  Unknown option \"foo\" with value true was found.
+
+PASS src/a.test.js
+  ● Console
+
+    console.log src/a.test.js:3
+      hello
+
+PASS src/b.test.js
+Test Suites: 2 passed, 2 total
+Tests:       4 passed, 4 total
+Snapshots:   0 total
+Time:        0.5 s
+Ran all test suites.
+";
+        let report = scan(&[(err, Stream::Stderr)]).unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        let rendered = report.render();
+        assert!(!rendered.contains("failing test"), "{rendered}");
     }
 }
