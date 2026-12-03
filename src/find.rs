@@ -756,10 +756,11 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
         }
         short_hash(&parts, 4)
     };
+    // A search can run without approval, so credentials files never reach it.
     let in_scope: Vec<&String> = index
         .files
         .keys()
-        .filter(|file| scope.contains(file))
+        .filter(|file| scope.contains(file) && !crate::shellread::secret_path(Path::new(file)))
         .collect();
     let after = match matches.value_of("after") {
         None => None,

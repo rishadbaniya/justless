@@ -1146,6 +1146,11 @@ impl Parsers {
             routes: Vec::new(),
         };
         let mut def_spans = Vec::with_capacity(definitions.len() + sql_routines.len());
+        // The owner is the latest earlier definition that ends no sooner and
+        // spans other bytes. One that ends sooner, or spans the same bytes,
+        // never owns a later definition that this one does not own first, so a
+        // stack of the open ones finds each owner without rescanning them all.
+        let mut open: Vec<usize> = Vec::new();
         for (id, definition) in definitions.iter().enumerate() {
             let RawDef {
                 node,
@@ -1154,10 +1159,16 @@ impl Parsers {
                 kind: raw_kind,
             } = definition;
             // Declarators that share one statement are siblings, not owners.
-            let parent = (0..id).rev().find(|&parent| {
-                let owner = definitions[parent].node;
-                owner.end_byte() >= node.end_byte() && owner.byte_range() != node.byte_range()
-            });
+            while let Some(&top) = open.last() {
+                let owner = definitions[top].node;
+                if owner.end_byte() < node.end_byte() || owner.byte_range() == node.byte_range() {
+                    open.pop();
+                } else {
+                    break;
+                }
+            }
+            let parent = open.last().copied();
+            open.push(id);
             let (name, kind) = match (grammar, *raw_kind) {
                 (Grammar::Sql, kind) => (sql_name(name), kind),
                 (Grammar::Hcl, "block") => (hcl_block_name(*node, name, source), *name),
@@ -4740,6 +4751,47 @@ fn parse_helm_template(chart_root: String, source: &str) -> HelmFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owners_of_many_top_level_definitions_are_found_in_linear_time() {
+        // Each definition used to look for its owner through every earlier
+        // definition, so a generated file of thousands of top-level functions
+        // took tens of seconds to index.
+        let mut source =
+            String::from("class Head {\n  run() { return 1; }\n  stop() { return 2; }\n}\n");
+        for i in 0..16_000 {
+            source.push_str(&format!("export function f{i}(a) {{ return a + {i}; }}\n"));
+        }
+        source.push_str("class Tail {\n  last() { return 3; }\n}\n");
+        let started = std::time::Instant::now();
+        let facts = Parsers::default()
+            .parse(Grammar::JavaScript, &source)
+            .unwrap();
+        let elapsed = started.elapsed();
+        let paths: Vec<&str> = facts
+            .definitions
+            .iter()
+            .map(|definition| definition.path.as_str())
+            .collect();
+        for path in [
+            "Head::run",
+            "Head::stop",
+            "f0",
+            "f15999",
+            "Tail",
+            "Tail::last",
+        ] {
+            assert!(
+                paths.contains(&path),
+                "{path} missing from {:?}",
+                &paths[..8]
+            );
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "parsing took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn grammars_come_from_names_shebangs_and_objective_c_markers() {

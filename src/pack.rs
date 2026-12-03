@@ -228,6 +228,9 @@ fn excerpt(
     memory: Option<&mut Memory>,
 ) {
     shown_files.insert(file.to_owned());
+    if crate::shellread::secret_path(Path::new(file)) {
+        return;
+    }
     let Some(source) = cache.get_or_try_read(workspace, file) else {
         return;
     };
@@ -235,7 +238,11 @@ fn excerpt(
     let max_end = to.max(first).min(first.saturating_add(2));
     let mut lines: Vec<String> = Vec::with_capacity(3);
     for line_no in first..=max_end {
-        let Some(line) = source.line(line_no) else {
+        // The excerpt stops before a line the redactor would hide.
+        let Some(line) = source
+            .line(line_no)
+            .filter(|line| !crate::redact::finds_secret(line))
+        else {
             break;
         };
         lines.push(format!("    {line_no} | {}", short(line.trim(), 150)));
@@ -607,6 +614,10 @@ fn passages(
     let mut folded = String::with_capacity(256);
     let mut covered: Vec<usize> = Vec::with_capacity(needles.len());
     for (_, _, file) in files.into_iter().take(96) {
+        // A pack can run without approval, so credentials never reach it.
+        if crate::shellread::secret_path(Path::new(file)) {
+            continue;
+        }
         let Some(cached) = cache.get_or_try_read(workspace, file) else {
             continue;
         };
@@ -634,7 +645,7 @@ fn passages(
                     counts[n] += 1;
                 }
             }
-            if !covered.is_empty() {
+            if !covered.is_empty() && !crate::redact::finds_secret(line) {
                 lines.push((i + 1, covered.clone(), line.trim().to_owned()));
             }
         }
