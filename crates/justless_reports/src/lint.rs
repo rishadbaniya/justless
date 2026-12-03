@@ -51,7 +51,6 @@ use justless_core::view_util::{
 ///
 /// [`Lint::new`] auto-detects every recognized shape without a hint; callers that
 /// already know the invoked tool may pass a [`Tool`] via [`Lint::for_tool`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
     Phpstan,
@@ -69,7 +68,6 @@ pub enum Tool {
     DartAnalyze,
 }
 
-#[allow(dead_code)]
 impl Tool {
     pub const ALL: &[Self] = &[
         Self::Phpstan,
@@ -817,7 +815,6 @@ impl Lint {
         }
     }
 
-    #[allow(dead_code)]
     pub fn for_tool(root: &Path, tool: Tool) -> Self {
         let mut lint = Self::new(root);
         lint.tool = Some(tool);
@@ -1044,25 +1041,29 @@ impl Lint {
                 return Classify::Matched;
             }
         }
+        let is_continuation = |line: &str| {
+            let trimmed = line.trim();
+            (line.starts_with(char::is_whitespace) || SNIPPET.is_match(line))
+                && !trimmed.is_empty()
+                && !ESLINT_ROW.is_match(line)
+                && !STYLELINT_ROW.is_match(line)
+                && !YAMLLINT_ROW.is_match(line)
+                && !PYRIGHT.is_match(line)
+                && !SHELLCHECK_ROW.is_match(line)
+                && !OXLINT_HEADER.is_match(line)
+                && !MSBUILD.is_match(line)
+                && !CREDO_HEADER.is_match(line)
+                && !CREDO_ONELINE.is_match(line)
+                && !PHPSTAN_HEADER.is_match(line)
+                && !PHPSTAN_BORDER.is_match(line)
+                && !DART_ANALYZE_START.is_match(line)
+                && !is_build_outcome(trimmed)
+                && !TOTAL.is_match(trimmed)
+                && build_status(line).is_none()
+        };
         if let Some(index) = self.note_open.take()
             && self.findings[index].stream == stream
-            && (line.starts_with(char::is_whitespace) || SNIPPET.is_match(line))
-            && !line.trim().is_empty()
-            && !ESLINT_ROW.is_match(line)
-            && !STYLELINT_ROW.is_match(line)
-            && !YAMLLINT_ROW.is_match(line)
-            && !PYRIGHT.is_match(line)
-            && !SHELLCHECK_ROW.is_match(line)
-            && !OXLINT_HEADER.is_match(line)
-            && !MSBUILD.is_match(line)
-            && !CREDO_HEADER.is_match(line)
-            && !CREDO_ONELINE.is_match(line)
-            && !PHPSTAN_HEADER.is_match(line)
-            && !PHPSTAN_BORDER.is_match(line)
-            && !DART_ANALYZE_START.is_match(line)
-            && !is_build_outcome(line.trim())
-            && !TOTAL.is_match(line.trim())
-            && build_status(line).is_none()
+            && is_continuation(line)
         {
             self.findings[index].last = n;
             self.note_open = Some(index);
@@ -1070,24 +1071,8 @@ impl Lint {
         }
         if let Some(index) = self.open.take()
             && self.findings[index].stream == stream
-            && (line.starts_with(char::is_whitespace) || SNIPPET.is_match(line))
-            && !line.trim().is_empty()
-            && !ESLINT_ROW.is_match(line)
-            && !STYLELINT_ROW.is_match(line)
-            && !YAMLLINT_ROW.is_match(line)
-            && !PYRIGHT.is_match(line)
-            && !SHELLCHECK_ROW.is_match(line)
-            && !OXLINT_HEADER.is_match(line)
-            && !MSBUILD.is_match(line)
-            && !CREDO_HEADER.is_match(line)
-            && !CREDO_ONELINE.is_match(line)
-            && !PHPSTAN_HEADER.is_match(line)
-            && !PHPSTAN_BORDER.is_match(line)
-            && !DART_ANALYZE_START.is_match(line)
+            && is_continuation(line)
             && !(self.phpstan_file.is_some() && PHPSTAN_ROW.is_match(line))
-            && !is_build_outcome(line.trim())
-            && !TOTAL.is_match(line.trim())
-            && build_status(line).is_none()
         {
             let finding = &mut self.findings[index];
             finding.last = n;

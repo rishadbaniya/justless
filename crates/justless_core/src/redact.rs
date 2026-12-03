@@ -327,27 +327,7 @@ fn contains_any_bytes(hay: &[u8], needles: &[&[u8]]) -> bool {
     needles.iter().any(|needle| contains_bytes(hay, needle))
 }
 
-#[inline]
-fn find_ascii_icase(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    let (&first, rest) = needle_lower.split_first()?;
-    if hay.len() < needle_lower.len() {
-        return None;
-    }
-    let first_upper = first.to_ascii_uppercase();
-    let last = hay.len() - needle_lower.len();
-    let mut i = 0;
-    while i <= last {
-        let off = hay[i..=last]
-            .iter()
-            .position(|&b| b == first || b == first_upper)?;
-        let pos = i + off;
-        if hay[pos + 1..pos + needle_lower.len()].eq_ignore_ascii_case(rest) {
-            return Some(pos);
-        }
-        i = pos + 1;
-    }
-    None
-}
+use crate::view_util::find_ascii_ci_bytes as find_ascii_icase;
 
 #[inline]
 fn contains_any_ascii_icase(hay: &[u8], needles_lower: &[&[u8]]) -> bool {

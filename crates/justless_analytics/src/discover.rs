@@ -777,12 +777,7 @@ fn collect_files_with_ext(
     }
 }
 
-fn user_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
+use justless_core::workspace::user_home;
 
 fn env_non_empty(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
@@ -2376,15 +2371,13 @@ fn scan_cursor_in(
                             &entry["message"]["content"]
                         };
                         let output = extract_output_text(content).unwrap_or_default();
-                        let bytes = output.len() as u64;
-                        let content_val = Value::String(output);
-                        cov.record(
-                            (&session, place.as_deref()),
+                        record_cursor_output(
+                            &mut cov,
+                            &session,
+                            place.as_deref(),
                             &command,
-                            &content_val,
-                            bytes,
+                            output,
                             exclusions,
-                            justless_hooks::agents::codex_would_route,
                         );
                     }
                 }
@@ -2414,15 +2407,13 @@ fn scan_cursor_in(
                                     .as_ref()
                                     .filter(|_| !line_ts.is_some_and(|t| t < since_ms))
                                 {
-                                    let bytes = output.len() as u64;
-                                    let content_val = Value::String(output);
-                                    cov.record(
-                                        (&session, place.as_deref()),
+                                    record_cursor_output(
+                                        &mut cov,
+                                        &session,
+                                        place.as_deref(),
                                         &command,
-                                        &content_val,
-                                        bytes,
+                                        output,
                                         exclusions,
-                                        justless_hooks::agents::codex_would_route,
                                     );
                                 }
                             } else if let Some(id) =
@@ -2451,15 +2442,13 @@ fn scan_cursor_in(
                                 .or_else(|| extract_output_text(&entry["result"]))
                                 .or_else(|| extract_output_text(&entry["content"]))
                                 .unwrap_or_default();
-                            let bytes = output.len() as u64;
-                            let content_val = Value::String(output);
-                            cov.record(
-                                (&session, place.as_deref()),
+                            record_cursor_output(
+                                &mut cov,
+                                &session,
+                                place.as_deref(),
                                 &command,
-                                &content_val,
-                                bytes,
+                                output,
                                 exclusions,
-                                justless_hooks::agents::codex_would_route,
                             );
                         }
                     }
@@ -2482,15 +2471,13 @@ fn scan_cursor_in(
                     && !line_ts.is_some_and(|t| t < since_ms)
                     && let Some(output) = extract_output_text(&tfd["result"])
                 {
-                    let bytes = output.len() as u64;
-                    let content_val = Value::String(output);
-                    cov.record(
-                        (&session, place.as_deref()),
+                    record_cursor_output(
+                        &mut cov,
+                        &session,
+                        place.as_deref(),
                         &command,
-                        &content_val,
-                        bytes,
+                        output,
                         exclusions,
-                        justless_hooks::agents::codex_would_route,
                     );
                 }
             }
@@ -2498,6 +2485,26 @@ fn scan_cursor_in(
         });
     }
     cov
+}
+
+fn record_cursor_output(
+    cov: &mut AgentCoverage,
+    session: &str,
+    place: Option<&Path>,
+    command: &str,
+    output: String,
+    exclusions: &Exclusions,
+) {
+    let bytes = output.len() as u64;
+    let content_val = Value::String(output);
+    cov.record(
+        (session, place),
+        command,
+        &content_val,
+        bytes,
+        exclusions,
+        justless_hooks::agents::codex_would_route,
+    );
 }
 
 fn vscode_extension_task_dirs(env_override: &str, extension_id: &str) -> Vec<PathBuf> {

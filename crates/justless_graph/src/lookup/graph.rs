@@ -173,29 +173,7 @@ pub struct GraphPath {
     pair_score: f64,
 }
 
-fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some(&first) = needle.first() else {
-        return true;
-    };
-    let len = needle.len();
-    if haystack.len() < len {
-        return false;
-    }
-    let first_lower = first.to_ascii_lowercase();
-    let first_upper = first.to_ascii_uppercase();
-    let limit = haystack.len() - len;
-    let mut i = 0;
-    while i <= limit {
-        let byte = haystack[i];
-        if (byte == first_lower || byte == first_upper)
-            && haystack[i..i + len].eq_ignore_ascii_case(needle)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
+use justless_core::view_util::contains_ascii_ci as contains_ascii_case_insensitive;
 
 /// Every pattern in `RELATIONAL_PATTERNS` requires at least one of these ASCII
 /// substrings, so ordinary queries reject in nanoseconds without compiling any regex.

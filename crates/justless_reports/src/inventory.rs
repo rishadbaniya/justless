@@ -1,7 +1,8 @@
 //! Recognize human-readable Docker, Podman, Helm and Kubernetes tables.
 use crate::summary::{Item, Summary};
 use justless_core::view_util::{
-    any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str, fit_smaller,
+    KUBECTL_VALUE_FLAGS, any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str,
+    fit_smaller, has_blocked_flag, program_name, skip_global_flags,
     starts_with_ascii_ci as starts_with_ascii_icase, stdout_tag, strip_ansi_cow,
 };
 use justless_shell::filters::Profile;
@@ -10,6 +11,140 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
+
+/// Display-table DevOps inventory commands handled outside `Profile::inventory`
+/// (`kubectl`/`oc get events|svc|ing|pvc|cj`, `helm list|ls`, `docker`/`podman images`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraInventory<'a> {
+    Events,
+    HelmList,
+    Images,
+    Resource(&'a str),
+}
+
+impl ExtraInventory<'_> {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::HelmList => "helm_list",
+            Self::Images => "images",
+            Self::Resource(resource) => match resource.split('.').next().unwrap_or("") {
+                "svc" | "service" | "services" => "services",
+                "ing" | "ingress" | "ingresses" => "ingresses",
+                "pvc" | "pvcs" | "persistentvolumeclaim" | "persistentvolumeclaims" => "pvcs",
+                "cj" | "cronjob" | "cronjobs" => "cronjobs",
+                _ => "resource",
+            },
+        }
+    }
+}
+
+/// Recognize display-oriented DevOps inventory commands handled by
+/// [`format_extra_inventory`].
+pub fn extra_inventory_kind<'a>(words: &'a [&'a str]) -> Option<ExtraInventory<'a>> {
+    let tool = justless_shell::filters::unwrap_tool(words);
+    let (&program, args) = tool.split_first()?;
+    match program_name(program) {
+        "kubectl" | "oc" => {
+            let args =
+                skip_global_flags(args, KUBECTL_VALUE_FLAGS, &["--insecure-skip-tls-verify"]);
+            let ["get", resource, tail @ ..] = args else {
+                return None;
+            };
+            if has_blocked_flag(
+                tail,
+                &[
+                    "-o",
+                    "--output",
+                    "-w",
+                    "--watch",
+                    "--watch-only",
+                    "--no-headers",
+                    "--raw",
+                    "-h",
+                    "--help",
+                ],
+                true,
+            ) {
+                return None;
+            }
+            let base = resource.split('.').next().unwrap_or("");
+            match base {
+                "ev" | "event" | "events" => Some(ExtraInventory::Events),
+                "svc"
+                | "service"
+                | "services"
+                | "ing"
+                | "ingress"
+                | "ingresses"
+                | "pvc"
+                | "pvcs"
+                | "persistentvolumeclaim"
+                | "persistentvolumeclaims"
+                | "cj"
+                | "cronjob"
+                | "cronjobs" => Some(ExtraInventory::Resource(resource)),
+                _ => None,
+            }
+        }
+        "helm" => {
+            let args = skip_global_flags(
+                args,
+                &[
+                    "-n",
+                    "--namespace",
+                    "--kube-context",
+                    "--kubeconfig",
+                    "--kube-apiserver",
+                    "--registry-config",
+                    "--repository-config",
+                    "--repository-cache",
+                ],
+                &["--debug"],
+            );
+            let ["list" | "ls", tail @ ..] = args else {
+                return None;
+            };
+            if has_blocked_flag(
+                tail,
+                &["-o", "--output", "-q", "--short", "-h", "--help"],
+                true,
+            ) {
+                return None;
+            }
+            Some(ExtraInventory::HelmList)
+        }
+        "docker" | "podman" => {
+            let args = skip_global_flags(
+                args,
+                &["-H", "--host", "--context", "-c", "--config"],
+                &["-D", "--debug"],
+            );
+            let tail = match args {
+                ["images", tail @ ..] | ["image", "ls" | "list", tail @ ..] => tail,
+                _ => return None,
+            };
+            if has_blocked_flag(tail, &["--format", "-q", "--quiet", "-h", "--help"], false) {
+                return None;
+            }
+            Some(ExtraInventory::Images)
+        }
+        _ => None,
+    }
+}
+
+pub fn format_extra_inventory(
+    kind: ExtraInventory<'_>,
+    text: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    match kind {
+        ExtraInventory::Events => events(text, max_bytes),
+        ExtraInventory::HelmList => helm_list(text, max_bytes),
+        ExtraInventory::Images => images(text, max_bytes),
+        ExtraInventory::Resource(resource) => resources(resource, text, max_bytes),
+    }
+}
 
 static COLUMN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S(?:[^\t ]| [^\t ])*").unwrap());
 

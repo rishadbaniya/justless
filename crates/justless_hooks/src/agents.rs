@@ -2080,24 +2080,7 @@ fn agy_before_read(
     let start_arg = parse_agy_bound(args, "StartLine").ok()?;
     let end_arg = parse_agy_bound(args, "EndLine").ok()?;
     let ranged = start_arg.is_some() || end_arg.is_some();
-    let raw = strip_file_uri(agy_read_path(args)?);
-    let base_cwd = agy_cwd(args, input, paths);
-    let mut path = PathBuf::from(raw);
-    if !path.is_absolute() {
-        let base = base_cwd?;
-        if !base.is_absolute() {
-            return None;
-        }
-        path = base.join(path);
-    }
-    let resolved = path
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .zip(path.file_name())
-        .map(|(parent, name)| parent.join(name))?;
-    if !resolved.is_file() {
-        return None;
-    }
+    let (path, resolved, base_cwd) = resolve_agy_read_path(args, input, paths)?;
     let roots_vec: Vec<PathBuf> = roots.collect();
     let conv_id = input
         .get("conversationId")
@@ -2250,19 +2233,9 @@ fn agy_before_read(
         {
             return finish_allow(state, state_dirty);
         }
-        // Never risk exposing a redacted secret in an outline header.
-        let Ok(redactor) = justless_core::redact::for_run(&ws) else {
+        let Some(source) = prepare_agy_outline(&ws, &file, &text) else {
             return finish_allow(state, state_dirty);
         };
-        if let Some(redactor) = redactor
-            && matches!(redactor.text(&text), std::borrow::Cow::Owned(_))
-        {
-            return finish_allow(state, state_dirty);
-        }
-        let mut source = justless_source::source::Snapshot::from_text(&file, text.clone());
-        if source.index(&file).is_err() {
-            return finish_allow(state, state_dirty);
-        }
         let Some(outline) = source.window(first, last) else {
             return finish_allow(state, state_dirty);
         };
@@ -2312,19 +2285,9 @@ fn agy_before_read(
     if text.len() <= settings.context_budget || total_lines as u64 <= settings.read_outline_lines {
         return finish_allow(state, state_dirty);
     }
-    // Never risk exposing a redacted secret in an outline header.
-    let Ok(redactor) = justless_core::redact::for_run(&ws) else {
+    let Some(source) = prepare_agy_outline(&ws, &file, &text) else {
         return finish_allow(state, state_dirty);
     };
-    if let Some(redactor) = redactor
-        && matches!(redactor.text(&text), std::borrow::Cow::Owned(_))
-    {
-        return finish_allow(state, state_dirty);
-    }
-    let mut source = justless_source::source::Snapshot::from_text(&file, text.clone());
-    if source.index(&file).is_err() {
-        return finish_allow(state, state_dirty);
-    }
     let symbols = source.symbols();
     if symbols.is_empty() || symbols.iter().any(|(_, kind, ..)| kind == "text") {
         return finish_allow(state, state_dirty);
@@ -2507,6 +2470,46 @@ fn agy_before_read_outside(
     Some(json!({"decision": "deny", "reason": reason}))
 }
 
+fn resolve_agy_read_path<'a>(
+    args: &'a Value,
+    input: &'a Value,
+    paths: &'a [Value],
+) -> Option<(PathBuf, PathBuf, Option<&'a Path>)> {
+    let raw = strip_file_uri(agy_read_path(args)?);
+    let base_cwd = agy_cwd(args, input, paths);
+    let mut path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        let base = base_cwd?;
+        if !base.is_absolute() {
+            return None;
+        }
+        path = base.join(path);
+    }
+    let resolved = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name))?;
+    resolved.is_file().then_some((path, resolved, base_cwd))
+}
+
+/// Never risk exposing a redacted secret in an outline header; index `text` if clean.
+fn prepare_agy_outline(
+    ws: &Workspace,
+    file: &str,
+    text: &str,
+) -> Option<justless_source::source::Snapshot> {
+    let redactor = justless_core::redact::for_run(ws).ok()?;
+    if let Some(redactor) = redactor
+        && matches!(redactor.text(text), std::borrow::Cow::Owned(_))
+    {
+        return None;
+    }
+    let mut source = justless_source::source::Snapshot::from_text(file, text.to_owned());
+    source.index(file).ok()?;
+    Some(source)
+}
+
 /// Records a workspace text file range that Antigravity's `read_file` or
 /// `view_file` showed, for `resume`, `[source changed]` and repeated-read
 /// counts in `stats`. Antigravity's `PostToolUse` hook cannot modify tool
@@ -2520,23 +2523,7 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
         return None;
     }
     let args = &call["args"];
-    let raw = strip_file_uri(agy_read_path(args)?);
-    let mut path = PathBuf::from(raw);
-    if !path.is_absolute() {
-        let base = agy_cwd(args, input, paths)?;
-        if !base.is_absolute() {
-            return None;
-        }
-        path = base.join(path);
-    }
-    let resolved = path
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .zip(path.file_name())
-        .map(|(parent, name)| parent.join(name))?;
-    if !resolved.is_file() {
-        return None;
-    }
+    let (path, resolved, _) = resolve_agy_read_path(args, input, paths)?;
     let root = roots
         .filter(|root| resolved.starts_with(root))
         .max_by_key(|root| root.components().count())?;

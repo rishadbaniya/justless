@@ -19,7 +19,6 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item};
 
 use crate::agents::{self, Agent, END, START};
@@ -319,7 +318,7 @@ fn save(workspace: &Workspace, record: &Record) -> Result<()> {
 }
 
 fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    justless_core::text::source_digest(text.as_bytes())
 }
 
 /// Note that setup is about to replace `path` with `contents`, and the directories
@@ -1175,17 +1174,7 @@ fn is_justless(program: &str) -> bool {
     name == "justless" || name.eq_ignore_ascii_case("justless.exe")
 }
 
-/// A shell `NAME=value` assignment, as in `JUSTLESS_LOCK_TIMEOUT=1 justless …`.
-fn assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        name.chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && name
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '_')
-    })
-}
+use justless_shell::wrappers::assignment;
 
 /// The words after the program of a shell command whose program is `justless`,
 /// after any leading assignments or `env`, or `None`. Words are split as the shell

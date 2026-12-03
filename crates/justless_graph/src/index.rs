@@ -684,20 +684,7 @@ impl Index {
             let Some(facts) = &overlay.parsed(cache, file).foreign else {
                 continue;
             };
-            let module = self.add_definition(
-                file,
-                Definition {
-                    qualified: display_path(file).into_owned(),
-                    kind: "file".into(),
-                    location: Location {
-                        file: file.clone(),
-                        start: 1,
-                        end: facts.lines,
-                    },
-                    declaration: 1,
-                    test: false,
-                },
-            );
+            let module = self.add_file_definition(file, facts.lines);
             let origin = self.definitions.len();
             let family = facts.grammar.family();
             let hcl_dir = (family == Grammar::Hcl).then(|| parent_dir_key(file));
@@ -717,20 +704,7 @@ impl Index {
                 if let Some(entry) = overlay.restores(file, position) {
                     restored.push((entry, self.definitions.len()));
                 }
-                let id = self.add_definition(
-                    &tag.name,
-                    Definition {
-                        qualified: display_path(&format!("{file}::{}", tag.path)).into_owned(),
-                        kind: tag.kind.clone(),
-                        location: Location {
-                            file: file.clone(),
-                            start: tag.start,
-                            end: tag.end,
-                        },
-                        declaration: tag.declaration,
-                        test: tag.test,
-                    },
-                );
+                let id = self.add_polyglot_definition(file, tag);
                 families.entry((family, &tag.name)).or_default().push(id);
                 by_path
                     .entry((file.as_str(), tag.path.as_str()))
@@ -787,19 +761,16 @@ impl Index {
                 }
             }
             let mut attach = |from, to, kind, line, inferred| {
-                if seen.insert((from, to, kind as u8, line)) {
-                    self.edges.push(Edge {
-                        from: Some(from),
-                        to,
-                        kind,
-                        inferred,
-                        location: Location {
-                            file: file.to_owned(),
-                            start: line,
-                            end: line,
-                        },
-                    });
-                }
+                Self::push_unique_edge(
+                    &mut self.edges,
+                    &mut seen,
+                    file,
+                    from,
+                    to,
+                    kind,
+                    line,
+                    inferred,
+                );
             };
             for import in &facts.imports {
                 let Some(target) =
@@ -903,6 +874,66 @@ impl Index {
         }
     }
 
+    fn add_file_definition(&mut self, file: &str, lines: usize) -> usize {
+        self.add_definition(
+            file,
+            Definition {
+                qualified: display_path(file).into_owned(),
+                kind: "file".into(),
+                location: Location {
+                    file: file.to_owned(),
+                    start: 1,
+                    end: lines,
+                },
+                declaration: 1,
+                test: false,
+            },
+        )
+    }
+
+    fn add_polyglot_definition(&mut self, file: &str, tag: &polyglot::Definition) -> usize {
+        self.add_definition(
+            &tag.name,
+            Definition {
+                qualified: display_path(&format!("{file}::{}", tag.path)).into_owned(),
+                kind: tag.kind.clone(),
+                location: Location {
+                    file: file.to_owned(),
+                    start: tag.start,
+                    end: tag.end,
+                },
+                declaration: tag.declaration,
+                test: tag.test,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_unique_edge(
+        edges: &mut Vec<Edge>,
+        seen: &mut HashSet<(usize, usize, u8, usize)>,
+        file: &str,
+        from: usize,
+        to: usize,
+        kind: Kind,
+        line: usize,
+        inferred: bool,
+    ) {
+        if seen.insert((from, to, kind as u8, line)) {
+            edges.push(Edge {
+                from: Some(from),
+                to,
+                kind,
+                inferred,
+                location: Location {
+                    file: file.to_owned(),
+                    start: line,
+                    end: line,
+                },
+            });
+        }
+    }
+
     fn add_helm(&mut self, cache: &Cache, overlay: &Overlay, restored: &mut Vec<(usize, usize)>) {
         let mut units = BTreeMap::new();
         let mut chart_values = BTreeMap::<(&str, &str), Vec<usize>>::new();
@@ -912,40 +943,14 @@ impl Index {
             let Some(facts) = &overlay.parsed(cache, file).helm else {
                 continue;
             };
-            let module = self.add_definition(
-                file,
-                Definition {
-                    qualified: display_path(file).into_owned(),
-                    kind: "file".into(),
-                    location: Location {
-                        file: file.clone(),
-                        start: 1,
-                        end: facts.lines,
-                    },
-                    declaration: 1,
-                    test: false,
-                },
-            );
+            let module = self.add_file_definition(file, facts.lines);
             let origin = self.definitions.len();
             units.insert(file.as_str(), (module, origin, facts));
             for (position, tag) in facts.definitions.iter().enumerate() {
                 if let Some(entry) = overlay.restores(file, position) {
                     restored.push((entry, self.definitions.len()));
                 }
-                let id = self.add_definition(
-                    &tag.name,
-                    Definition {
-                        qualified: display_path(&format!("{file}::{}", tag.path)).into_owned(),
-                        kind: tag.kind.clone(),
-                        location: Location {
-                            file: file.clone(),
-                            start: tag.start,
-                            end: tag.end,
-                        },
-                        declaration: tag.declaration,
-                        test: tag.test,
-                    },
-                );
+                let id = self.add_polyglot_definition(file, tag);
                 match tag.kind.as_str() {
                     "value" => {
                         chart_values
@@ -968,19 +973,16 @@ impl Index {
         for (&file, &(module, origin, facts)) in &units {
             let chart = facts.chart_root.as_str();
             let mut attach = |from, to, kind, line, inferred| {
-                if seen.insert((from, to, kind as u8, line)) {
-                    self.edges.push(Edge {
-                        from: Some(from),
-                        to,
-                        kind,
-                        inferred,
-                        location: Location {
-                            file: file.to_owned(),
-                            start: line,
-                            end: line,
-                        },
-                    });
-                }
+                Self::push_unique_edge(
+                    &mut self.edges,
+                    &mut seen,
+                    file,
+                    from,
+                    to,
+                    kind,
+                    line,
+                    inferred,
+                );
             };
             for reference in &facts.references {
                 let from = match reference.from {
@@ -3657,16 +3659,13 @@ mod binary {
         })
     }
 
-    fn encode_foreign<'a>(
+    fn encode_polyglot_defs<'a>(
         out: &mut Vec<u8>,
         interner: &mut Interner<'a>,
-        facts: &'a polyglot::Facts,
+        definitions: &'a [polyglot::Definition],
     ) {
-        out.push(encode_grammar(facts.grammar));
-        write_varint(out, facts.lines as u64);
-
-        write_varint(out, facts.definitions.len() as u64);
-        for def in &facts.definitions {
+        write_varint(out, definitions.len() as u64);
+        for def in definitions {
             write_varint(out, u64::from(interner.intern(&def.name)));
             write_varint(out, u64::from(interner.intern(&def.kind)));
             write_varint(out, u64::from(interner.intern(&def.path)));
@@ -3675,42 +3674,12 @@ mod binary {
             write_varint(out, def.declaration as u64);
             out.push(u8::from(def.test));
         }
-
-        write_varint(out, facts.references.len() as u64);
-        let mut prev_line: u64 = 0;
-        for reference in &facts.references {
-            out.push(encode_kind(reference.kind));
-            write_varint(out, u64::from(interner.intern(&reference.name)));
-            write_opt_usize(out, reference.from);
-            let line = reference.line as u64;
-            write_zigzag(out, line.wrapping_sub(prev_line) as i64);
-            prev_line = line;
-            write_opt_interned(out, interner, reference.qualifier.as_deref());
-            write_opt_usize(out, reference.target);
-        }
-
-        write_varint(out, facts.imports.len() as u64);
-        for import in &facts.imports {
-            write_varint(out, u64::from(interner.intern(&import.path)));
-            write_varint(out, import.line as u64);
-            write_varint(out, import.bindings.len() as u64);
-            for (alias, name) in &import.bindings {
-                write_varint(out, u64::from(interner.intern(alias)));
-                write_varint(out, u64::from(interner.intern(name)));
-            }
-        }
-
-        write_varint(out, facts.routes.len() as u64);
-        for (route, handler) in &facts.routes {
-            write_varint(out, u64::from(interner.intern(route)));
-            write_varint(out, *handler as u64);
-        }
     }
 
-    fn decode_foreign(reader: &mut Reader<'_>, strings: &[String]) -> Result<polyglot::Facts> {
-        let grammar = decode_grammar(reader.read_u8()?)?;
-        let lines = reader.read_usize()?;
-
+    fn decode_polyglot_defs(
+        reader: &mut Reader<'_>,
+        strings: &[String],
+    ) -> Result<Vec<polyglot::Definition>> {
         let def_count = reader.read_usize()?;
         let mut definitions = Vec::with_capacity(def_count.min(reader.remaining() / 7));
         for _ in 0..def_count {
@@ -3738,7 +3707,38 @@ mod binary {
                 test,
             });
         }
+        Ok(definitions)
+    }
 
+    fn encode_polyglot_refs<'a>(
+        out: &mut Vec<u8>,
+        interner: &mut Interner<'a>,
+        references: &'a [polyglot::Reference],
+        with_qual_target: bool,
+    ) {
+        write_varint(out, references.len() as u64);
+        let mut prev_line: u64 = 0;
+        for reference in references {
+            out.push(encode_kind(reference.kind));
+            write_varint(out, u64::from(interner.intern(&reference.name)));
+            write_opt_usize(out, reference.from);
+            let line = reference.line as u64;
+            write_zigzag(out, line.wrapping_sub(prev_line) as i64);
+            prev_line = line;
+            if with_qual_target {
+                write_opt_interned(out, interner, reference.qualifier.as_deref());
+                write_opt_usize(out, reference.target);
+            }
+        }
+    }
+
+    fn decode_polyglot_refs(
+        reader: &mut Reader<'_>,
+        strings: &[String],
+        def_count: usize,
+        with_qual_target: bool,
+        label: &str,
+    ) -> Result<Vec<polyglot::Reference>> {
         let ref_count = reader.read_usize()?;
         let mut references = Vec::with_capacity(ref_count.min(reader.remaining() / 4));
         let mut prev_line: u64 = 0;
@@ -3747,23 +3747,22 @@ mod binary {
             let name = reader.read_interned(strings)?;
             let from = reader.read_opt_usize()?;
             if let Some(id) = from {
-                ensure!(
-                    id < definitions.len(),
-                    "invalid foreign reference owner {id}"
-                );
+                ensure!(id < def_count, "invalid {label} reference owner {id}");
             }
             let delta = reader.read_zigzag()?;
             let line_u64 = prev_line.wrapping_add(delta as u64);
             prev_line = line_u64;
             let line = usize::try_from(line_u64)?;
-            let qualifier = reader.read_opt_interned(strings)?;
-            let target = reader.read_opt_usize()?;
-            if let Some(id) = target {
-                ensure!(
-                    id < definitions.len(),
-                    "invalid foreign reference target {id}"
-                );
-            }
+            let (qualifier, target) = if with_qual_target {
+                let qualifier = reader.read_opt_interned(strings)?;
+                let target = reader.read_opt_usize()?;
+                if let Some(id) = target {
+                    ensure!(id < def_count, "invalid {label} reference target {id}");
+                }
+                (qualifier, target)
+            } else {
+                (None, None)
+            };
             references.push(polyglot::Reference {
                 qualifier,
                 target,
@@ -3773,6 +3772,42 @@ mod binary {
                 kind,
             });
         }
+        Ok(references)
+    }
+
+    fn encode_foreign<'a>(
+        out: &mut Vec<u8>,
+        interner: &mut Interner<'a>,
+        facts: &'a polyglot::Facts,
+    ) {
+        out.push(encode_grammar(facts.grammar));
+        write_varint(out, facts.lines as u64);
+        encode_polyglot_defs(out, interner, &facts.definitions);
+        encode_polyglot_refs(out, interner, &facts.references, true);
+
+        write_varint(out, facts.imports.len() as u64);
+        for import in &facts.imports {
+            write_varint(out, u64::from(interner.intern(&import.path)));
+            write_varint(out, import.line as u64);
+            write_varint(out, import.bindings.len() as u64);
+            for (alias, name) in &import.bindings {
+                write_varint(out, u64::from(interner.intern(alias)));
+                write_varint(out, u64::from(interner.intern(name)));
+            }
+        }
+
+        write_varint(out, facts.routes.len() as u64);
+        for (route, handler) in &facts.routes {
+            write_varint(out, u64::from(interner.intern(route)));
+            write_varint(out, *handler as u64);
+        }
+    }
+
+    fn decode_foreign(reader: &mut Reader<'_>, strings: &[String]) -> Result<polyglot::Facts> {
+        let grammar = decode_grammar(reader.read_u8()?)?;
+        let lines = reader.read_usize()?;
+        let definitions = decode_polyglot_defs(reader, strings)?;
+        let references = decode_polyglot_refs(reader, strings, definitions.len(), true, "foreign")?;
 
         let import_count = reader.read_usize()?;
         let mut imports = Vec::with_capacity(import_count.min(reader.remaining() / 3));
@@ -3823,86 +3858,15 @@ mod binary {
     ) {
         write_varint(out, u64::from(interner.intern(&facts.chart_root)));
         write_varint(out, facts.lines as u64);
-
-        write_varint(out, facts.definitions.len() as u64);
-        for def in &facts.definitions {
-            write_varint(out, u64::from(interner.intern(&def.name)));
-            write_varint(out, u64::from(interner.intern(&def.kind)));
-            write_varint(out, u64::from(interner.intern(&def.path)));
-            write_varint(out, def.start as u64);
-            write_varint(out, def.end as u64);
-            write_varint(out, def.declaration as u64);
-            out.push(u8::from(def.test));
-        }
-
-        write_varint(out, facts.references.len() as u64);
-        let mut prev_line: u64 = 0;
-        for reference in &facts.references {
-            out.push(encode_kind(reference.kind));
-            write_varint(out, u64::from(interner.intern(&reference.name)));
-            write_opt_usize(out, reference.from);
-            let line = reference.line as u64;
-            write_zigzag(out, line.wrapping_sub(prev_line) as i64);
-            prev_line = line;
-        }
+        encode_polyglot_defs(out, interner, &facts.definitions);
+        encode_polyglot_refs(out, interner, &facts.references, false);
     }
 
     fn decode_helm(reader: &mut Reader<'_>, strings: &[String]) -> Result<polyglot::HelmFacts> {
         let chart_root = reader.read_interned(strings)?;
         let lines = reader.read_usize()?;
-
-        let def_count = reader.read_usize()?;
-        let mut definitions = Vec::with_capacity(def_count.min(reader.remaining() / 7));
-        for _ in 0..def_count {
-            let name = reader.read_interned(strings)?;
-            let kind = reader.read_interned(strings)?;
-            let path = reader.read_interned(strings)?;
-            let start = reader.read_usize()?;
-            let end = reader.read_usize()?;
-            let declaration = reader.read_usize()?;
-            let test = match reader.read_u8()? {
-                0 => false,
-                1 => true,
-                other => bail!("invalid bool byte {other}"),
-            };
-            definitions.push(polyglot::Definition {
-                bytes: 0..0,
-                signature_start: 0,
-                header_end: 0,
-                name,
-                kind,
-                path,
-                start,
-                end,
-                declaration,
-                test,
-            });
-        }
-
-        let ref_count = reader.read_usize()?;
-        let mut references = Vec::with_capacity(ref_count.min(reader.remaining() / 4));
-        let mut prev_line: u64 = 0;
-        for _ in 0..ref_count {
-            let kind = decode_kind(reader.read_u8()?)?;
-            let name = reader.read_interned(strings)?;
-            let from = reader.read_opt_usize()?;
-            if let Some(id) = from {
-                ensure!(id < definitions.len(), "invalid helm reference owner {id}");
-            }
-            let delta = reader.read_zigzag()?;
-            let line_u64 = prev_line.wrapping_add(delta as u64);
-            prev_line = line_u64;
-            let line = usize::try_from(line_u64)?;
-            references.push(polyglot::Reference {
-                qualifier: None,
-                target: None,
-                name,
-                from,
-                line,
-                kind,
-            });
-        }
-
+        let definitions = decode_polyglot_defs(reader, strings)?;
+        let references = decode_polyglot_refs(reader, strings, definitions.len(), false, "helm")?;
         Ok(polyglot::HelmFacts {
             chart_root,
             lines,

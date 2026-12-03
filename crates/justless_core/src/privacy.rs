@@ -185,14 +185,9 @@ pub fn is_secret_name(name: &str) -> bool {
     keyword(name)
 }
 
+#[inline]
 fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
-    let bytes = haystack.as_bytes();
-    if needle.is_empty() {
-        return true;
-    }
-    bytes
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    crate::view_util::contains_ascii_ci(haystack.as_bytes(), needle)
 }
 
 /// Shell words that may precede a command name in the same piece.

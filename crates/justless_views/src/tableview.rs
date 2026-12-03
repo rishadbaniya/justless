@@ -31,7 +31,6 @@ use justless_core::view_util::{
 };
 
 /// Largest stdout payload inspected by this module (matches `jsonview::LIMIT`).
-#[allow(dead_code)]
 pub const LIMIT: usize = 8 * 1024 * 1024;
 /// Reject inputs with single lines wider than this (matches `logview::MAX_LINE_BYTES`).
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -88,7 +87,6 @@ struct CompiledTable {
 /// single table, Tier 1 verifies a 100% bijective round-trip, the chosen tier
 /// fits within `budget`, and the result saves at least 15% or 120 bytes vs raw
 /// `stdout`.
-#[allow(dead_code)]
 pub fn format(stdout: &str, budget: usize) -> Option<String> {
     if budget == 0 || stdout.is_empty() || stdout.len() > LIMIT {
         return None;

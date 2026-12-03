@@ -99,6 +99,71 @@ fn is_plain_single_stage(bytes: &[u8]) -> bool {
     })
 }
 
+/// Advance past a shell single/double quote interior or an unquoted escape,
+/// quote opener, or `$(` / `${` opener. Returns `Ok(true)` when handled,
+/// `Ok(false)` when the caller should inspect `bytes[*i]`, or `Err(())` on a
+/// trailing lone backslash.
+fn step_shell_atom(
+    text: &str,
+    stack: &mut Vec<Frame>,
+    i: &mut usize,
+    allow_cmd_subst: bool,
+) -> Result<bool, ()> {
+    let bytes = text.as_bytes();
+    let c = bytes[*i];
+    match stack.last().copied() {
+        Some(Frame::SingleQuote) => {
+            if c == b'\'' {
+                stack.pop();
+            }
+            *i += 1;
+            return Ok(true);
+        }
+        Some(Frame::DoubleQuote) => {
+            if c == b'\\' {
+                let next = text[*i + 1..].chars().next().ok_or(())?;
+                *i += 1 + next.len_utf8();
+            } else if allow_cmd_subst && c == b'$' && bytes.get(*i + 1) == Some(&b'(') {
+                stack.push(Frame::CmdSubst);
+                *i += 2;
+            } else if c == b'$' && bytes.get(*i + 1) == Some(&b'{') {
+                stack.push(Frame::Param);
+                *i += 2;
+            } else {
+                if c == b'"' {
+                    stack.pop();
+                }
+                *i += 1;
+            }
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if c == b'\\' {
+        let next = text[*i + 1..].chars().next().ok_or(())?;
+        *i += 1 + next.len_utf8();
+        Ok(true)
+    } else if c == b'\'' {
+        stack.push(Frame::SingleQuote);
+        *i += 1;
+        Ok(true)
+    } else if c == b'"' {
+        stack.push(Frame::DoubleQuote);
+        *i += 1;
+        Ok(true)
+    } else if allow_cmd_subst && c == b'$' && bytes.get(*i + 1) == Some(&b'(') {
+        stack.push(Frame::CmdSubst);
+        *i += 2;
+        Ok(true)
+    } else if c == b'$' && bytes.get(*i + 1) == Some(&b'{') {
+        stack.push(Frame::Param);
+        *i += 2;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Split a shell command segment on top-level unquoted `|` and `|&` (never `||`),
 /// tracking single/double quotes, backslash escapes outside single quotes, and
 /// `$(...)`, `${...}`, `(...)`, `{...}`, `[[...]]` nesting. Returns `None` on
@@ -122,115 +187,62 @@ pub fn pipe_stages(segment: &str) -> Option<Vec<Range<usize>>> {
         (!trimmed.is_empty()).then(|| stages.push(from + lead..from + lead + trimmed.len()))
     };
     while i < bytes.len() {
+        if step_shell_atom(segment, &mut stack, &mut i, true).ok()? {
+            continue;
+        }
         let c = bytes[i];
-        match stack.last().copied() {
-            Some(Frame::SingleQuote) => {
-                if c == b'\'' {
-                    stack.pop();
-                }
+        let top = stack.last().copied();
+        if top == Some(Frame::DoubleBracket) {
+            if c == b']'
+                && bytes.get(i + 1) == Some(&b']')
+                && bytes
+                    .get(i + 2)
+                    .is_none_or(|b| matches!(b, b' ' | b'\t' | b';' | b'&' | b'|' | b')'))
+            {
+                stack.pop();
+                i += 2;
+            } else {
                 i += 1;
             }
-            Some(Frame::DoubleQuote) => {
-                if c == b'\\' {
-                    let next = segment[i + 1..].chars().next()?;
-                    i += 1 + next.len_utf8();
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else {
-                    if c == b'"' {
-                        stack.pop();
-                    }
-                    i += 1;
-                }
+            continue;
+        }
+        if c == b'(' {
+            stack.push(Frame::Paren);
+            i += 1;
+        } else if c == b')' {
+            if !matches!(stack.pop(), Some(Frame::CmdSubst | Frame::Paren)) {
+                return None;
             }
-            Some(Frame::DoubleBracket) => {
-                if c == b'\\' {
-                    let next = segment[i + 1..].chars().next()?;
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b']'
-                    && bytes.get(i + 1) == Some(&b']')
-                    && bytes
-                        .get(i + 2)
-                        .is_none_or(|b| matches!(b, b' ' | b'\t' | b';' | b'&' | b'|' | b')'))
-                {
-                    stack.pop();
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+            i += 1;
+        } else if c == b'{' {
+            stack.push(Frame::Brace);
+            i += 1;
+        } else if c == b'}' {
+            if !matches!(stack.pop(), Some(Frame::Param | Frame::Brace)) {
+                return None;
             }
-            top => {
-                let at_top = top.is_none();
-                if c == b'\\' {
-                    let next = segment[i + 1..].chars().next()?;
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b'(' {
-                    stack.push(Frame::Paren);
-                    i += 1;
-                } else if c == b')' {
-                    if !matches!(stack.pop(), Some(Frame::CmdSubst | Frame::Paren)) {
-                        return None;
-                    }
-                    i += 1;
-                } else if c == b'{' {
-                    stack.push(Frame::Brace);
-                    i += 1;
-                } else if c == b'}' {
-                    if !matches!(stack.pop(), Some(Frame::Param | Frame::Brace)) {
-                        return None;
-                    }
-                    i += 1;
-                } else if c == b'['
-                    && bytes.get(i + 1) == Some(&b'[')
-                    && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b';' | b'&' | b'|' | b'('))
-                    && bytes.get(i + 2).is_some_and(|b| matches!(b, b' ' | b'\t'))
-                {
-                    stack.push(Frame::DoubleBracket);
-                    i += 2;
-                } else if at_top && c == b'|' {
-                    if bytes.get(i + 1) == Some(&b'|') {
-                        i += 2;
-                    } else {
-                        push(start, i)?;
-                        i += if bytes.get(i + 1) == Some(&b'&') {
-                            2
-                        } else {
-                            1
-                        };
-                        start = i;
-                    }
+            i += 1;
+        } else if c == b'['
+            && bytes.get(i + 1) == Some(&b'[')
+            && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b';' | b'&' | b'|' | b'('))
+            && bytes.get(i + 2).is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            stack.push(Frame::DoubleBracket);
+            i += 2;
+        } else if top.is_none() && c == b'|' {
+            if bytes.get(i + 1) == Some(&b'|') {
+                i += 2;
+            } else {
+                push(start, i)?;
+                i += if bytes.get(i + 1) == Some(&b'&') {
+                    2
                 } else {
-                    i += 1;
-                }
+                    1
+                };
+                start = i;
             }
+        } else {
+            i += 1;
         }
     }
     if !stack.is_empty() {
@@ -253,76 +265,31 @@ pub fn is_subshell(stage: &str) -> bool {
     let mut i = 1usize;
     let mut close = None;
     while i < bytes.len() {
-        let c = bytes[i];
-        match stack.last().copied() {
-            Some(Frame::SingleQuote) => {
-                if c == b'\'' {
-                    stack.pop();
-                }
-                i += 1;
-            }
-            Some(Frame::DoubleQuote) => {
-                if c == b'\\' {
-                    let Some(next) = trimmed[i + 1..].chars().next() else {
-                        return false;
-                    };
-                    i += 1 + next.len_utf8();
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else {
-                    if c == b'"' {
-                        stack.pop();
-                    }
-                    i += 1;
-                }
-            }
-            _ => {
-                if c == b'\\' {
-                    let Some(next) = trimmed[i + 1..].chars().next() else {
-                        return false;
-                    };
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b'(' {
-                    stack.push(Frame::Paren);
-                    i += 1;
-                } else if c == b')' {
-                    if !matches!(stack.pop(), Some(Frame::CmdSubst | Frame::Paren)) {
-                        return false;
-                    }
-                    if stack.is_empty() {
-                        close = Some(i);
-                        break;
-                    }
-                    i += 1;
-                } else if c == b'{' {
-                    stack.push(Frame::Brace);
-                    i += 1;
-                } else if c == b'}' {
-                    if !matches!(stack.pop(), Some(Frame::Param | Frame::Brace)) {
-                        return false;
-                    }
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
+        match step_shell_atom(trimmed, &mut stack, &mut i, true) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(()) => return false,
         }
+        match bytes[i] {
+            b'(' => stack.push(Frame::Paren),
+            b')' => {
+                if !matches!(stack.pop(), Some(Frame::CmdSubst | Frame::Paren)) {
+                    return false;
+                }
+                if stack.is_empty() {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b'{' => stack.push(Frame::Brace),
+            b'}' => {
+                if !matches!(stack.pop(), Some(Frame::Param | Frame::Brace)) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
     let Some(close) = close else {
         return false;
@@ -349,93 +316,38 @@ pub fn mutates_via_expansion(stage: &str) -> bool {
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
-        match stack.last().copied() {
-            Some(Frame::SingleQuote) => {
-                if c == b'\'' {
-                    stack.pop();
-                }
-                i += 1;
-            }
-            Some(Frame::DoubleQuote) => {
-                if c == b'\\' {
-                    let Some(next) = stage[i + 1..].chars().next() else {
-                        return true;
-                    };
-                    i += 1 + next.len_utf8();
-                } else if c == b'$' && bytes.get(i + 1..i + 3) == Some(b"((") {
-                    return true;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else {
-                    if c == b'"' {
-                        stack.pop();
-                    }
-                    i += 1;
-                }
-            }
-            Some(Frame::Param) => {
-                if c == b'=' {
-                    return true;
-                } else if c == b'\\' {
-                    let Some(next) = stage[i + 1..].chars().next() else {
-                        return true;
-                    };
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if c == b'$' && bytes.get(i + 1..i + 3) == Some(b"((") {
-                    return true;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b'}' {
-                    stack.pop();
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                if c == b'\\' {
-                    let Some(next) = stage[i + 1..].chars().next() else {
-                        return true;
-                    };
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if (c == b'$' && bytes.get(i + 1..i + 3) == Some(b"(("))
-                    || (c == b'(' && bytes.get(i + 1) == Some(&b'('))
-                {
-                    return true;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b'(' {
-                    stack.push(Frame::Paren);
-                    i += 1;
-                } else if c == b')' {
-                    let _ = stack.pop();
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
+        let top = stack.last().copied();
+        if top != Some(Frame::SingleQuote) && c == b'$' && bytes.get(i + 1..i + 3) == Some(b"((") {
+            return true;
         }
+        if top == Some(Frame::Param) && c == b'=' {
+            return true;
+        }
+        if !matches!(
+            top,
+            Some(Frame::SingleQuote | Frame::DoubleQuote | Frame::Param)
+        ) && c == b'('
+            && bytes.get(i + 1) == Some(&b'(')
+        {
+            return true;
+        }
+        match step_shell_atom(stage, &mut stack, &mut i, top != Some(Frame::Param)) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(()) => return true,
+        }
+        match (top, c) {
+            (Some(Frame::Param), b'}') => {
+                stack.pop();
+            }
+            (Some(Frame::Param), _) => {}
+            (_, b'(') => stack.push(Frame::Paren),
+            (_, b')') => {
+                let _ = stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
     }
     false
 }
@@ -450,92 +362,19 @@ fn first_unquoted_redirect(raw: &str) -> Option<usize> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        let c = bytes[i];
-        match stack.last().copied() {
-            Some(Frame::SingleQuote) => {
-                if c == b'\'' {
-                    stack.pop();
-                }
-                i += 1;
-            }
-            Some(Frame::DoubleQuote) => {
-                if c == b'\\' {
-                    let next = raw[i + 1..].chars().next()?;
-                    i += 1 + next.len_utf8();
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else {
-                    if c == b'"' {
-                        stack.pop();
-                    }
-                    i += 1;
-                }
-            }
-            None => {
-                if c == b'\\' {
-                    let next = raw[i + 1..].chars().next()?;
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b'(' {
-                    stack.push(Frame::Paren);
-                    i += 1;
-                } else if c == b'{' {
-                    stack.push(Frame::Brace);
-                    i += 1;
-                } else if matches!(c, b'<' | b'>') {
-                    return Some(i);
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                if c == b'\\' {
-                    let next = raw[i + 1..].chars().next()?;
-                    i += 1 + next.len_utf8();
-                } else if c == b'\'' {
-                    stack.push(Frame::SingleQuote);
-                    i += 1;
-                } else if c == b'"' {
-                    stack.push(Frame::DoubleQuote);
-                    i += 1;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(Frame::CmdSubst);
-                    i += 2;
-                } else if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    stack.push(Frame::Param);
-                    i += 2;
-                } else if c == b'(' {
-                    stack.push(Frame::Paren);
-                    i += 1;
-                } else if c == b')' {
-                    let _ = stack.pop();
-                    i += 1;
-                } else if c == b'{' {
-                    stack.push(Frame::Brace);
-                    i += 1;
-                } else if c == b'}' {
-                    let _ = stack.pop();
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
+        if step_shell_atom(raw, &mut stack, &mut i, true).ok()? {
+            continue;
         }
+        match (stack.is_empty(), bytes[i]) {
+            (true, b'<' | b'>') => return Some(i),
+            (_, b'(') => stack.push(Frame::Paren),
+            (_, b'{') => stack.push(Frame::Brace),
+            (false, b')' | b'}') => {
+                let _ = stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
     }
     None
 }

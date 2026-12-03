@@ -14,14 +14,15 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use justless_core::view_util::{
-    any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str, short_slice as clip, stdout_tag,
-    strip_ansi_cow,
+    KUBECTL_VALUE_FLAGS, any_contains_ascii_ci, any_eq_ascii_ci,
+    collapse_spaces as collapse_single_spaces, contains_ascii_ci_str, has_flag, has_flag_value,
+    program_name as basename, short_slice as clip, skip_global_flags as skip_flags,
+    split_clean_lines, stdout_tag,
 };
 
 /// Refuse inputs with pathologically long single lines (matches `capture::SCAN_LINE_LIMIT`).
@@ -72,23 +73,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
         return None;
     }
     let kind = classify_words(words)?;
-    let has_ansi = text.contains('\x1b');
-    let mut lines: Vec<Cow<'_, str>> = Vec::with_capacity((text.len() / 48).clamp(16, 16_384));
-    for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let clean = if has_ansi {
-            strip_ansi_cow(line)
-        } else {
-            Cow::Borrowed(line)
-        };
-        if clean.len() >= MAX_LINE_BYTES {
-            return None;
-        }
-        lines.push(clean);
-    }
-    if lines.is_empty() {
-        return None;
-    }
+    let lines = split_clean_lines(text, MAX_LINE_BYTES)?;
     let rendered = match kind {
         ViewKind::KubectlDescribe => format_kubectl_describe(&lines, max_bytes),
         ViewKind::GhPrChecks => format_gh_pr_checks(&lines, max_bytes),
@@ -108,54 +93,6 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     (rendered.len() <= max_bytes && rendered.len() < text.len()).then_some(rendered)
 }
 
-fn basename(program: &str) -> &str {
-    Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(program)
-}
-
-fn skip_flags<'a>(mut args: &'a [&'a str], valued: &[&str], boolean: &[&str]) -> &'a [&'a str] {
-    while let Some((&arg, rest)) = args.split_first() {
-        if valued.contains(&arg) && rest.first().is_some_and(|v| !v.starts_with('-')) {
-            args = &rest[1..];
-        } else if let Some((flag, _)) = arg.split_once('=')
-            && valued.contains(&flag)
-        {
-            args = rest;
-        } else if boolean.contains(&arg) {
-            args = rest;
-        } else {
-            break;
-        }
-    }
-    args
-}
-
-fn has_flag(args: &[&str], blocked: &[&str]) -> bool {
-    args.iter().any(|&arg| {
-        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-        blocked.contains(&flag)
-    })
-}
-
-fn has_flag_value(args: &[&str], flags: &[&str], bad_values: &[&str]) -> bool {
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if let Some((flag, val)) = arg.split_once('=') {
-            if flags.contains(&flag) && bad_values.iter().any(|bad| val.eq_ignore_ascii_case(bad)) {
-                return true;
-            }
-        } else if flags.contains(&arg)
-            && let Some(val) = iter.next()
-            && bad_values.iter().any(|bad| val.eq_ignore_ascii_case(bad))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn classify_words(words: &[&str]) -> Option<ViewKind> {
     let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
@@ -169,23 +106,7 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
     }
     match basename(program) {
         "kubectl" | "oc" => {
-            let args = skip_flags(
-                args,
-                &[
-                    "-n",
-                    "--namespace",
-                    "--context",
-                    "--kubeconfig",
-                    "--cluster",
-                    "--user",
-                    "--as",
-                    "--as-group",
-                    "--request-timeout",
-                    "-v",
-                    "--v",
-                ],
-                &["--insecure-skip-tls-verify"],
-            );
+            let args = skip_flags(args, KUBECTL_VALUE_FLAGS, &["--insecure-skip-tls-verify"]);
             let ["describe", tail @ ..] = args else {
                 return None;
             };
@@ -436,25 +357,6 @@ fn tighten_spaces(s: &str) -> Cow<'_, str> {
             space_run = 0;
             out.push(ch);
         }
-    }
-    Cow::Owned(out)
-}
-
-fn collapse_single_spaces(s: &str) -> Cow<'_, str> {
-    let trimmed = s.trim();
-    if !trimmed.contains("  ")
-        && !trimmed.contains('\t')
-        && !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-    {
-        return Cow::Borrowed(trimmed);
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    for (idx, part) in trimmed.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        out.push_str(part);
     }
     Cow::Owned(out)
 }
@@ -3545,51 +3447,48 @@ fn is_box_border(line: &str) -> bool {
             || (trimmed.starts_with('+') && trimmed.ends_with('+') && trimmed.contains("---")))
 }
 
-fn parse_box_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
-    let mut advisories = Vec::new();
-    let mut tail = Vec::new();
+#[derive(Default)]
+struct AuditBox {
+    in_box: bool,
+    first_line: usize,
+    last_line: usize,
+    severity: Option<Severity>,
+    title: String,
+    package: String,
+    patched: String,
+    id: String,
+    last_field: &'static str,
+}
 
-    let mut in_box = false;
-    let mut first_line = 0usize;
-    let mut last_line = 0usize;
-    let mut severity: Option<Severity> = None;
-    let mut title = String::new();
-    let mut package = String::new();
-    let mut patched = String::new();
-    let mut id = String::new();
-    let mut last_field = "";
-
-    let flush = |advisories: &mut Vec<Advisory>,
-                 in_box: &mut bool,
-                 first: usize,
-                 last: usize,
-                 sev: &mut Option<Severity>,
-                 title: &mut String,
-                 pkg: &mut String,
-                 patched: &mut String,
-                 id: &mut String,
-                 last_field: &mut &str| {
-        if let Some(s) = sev.take()
-            && !pkg.is_empty()
+impl AuditBox {
+    fn flush(&mut self, advisories: &mut Vec<Advisory>, end_line: usize) {
+        if let Some(s) = self.severity.take()
+            && !self.package.is_empty()
         {
             advisories.push(Advisory {
                 severity: s,
                 severity_tag: s.label().to_owned(),
-                package: std::mem::take(pkg),
-                id: std::mem::take(id),
-                title: std::mem::take(title),
-                patched: std::mem::take(patched),
-                first_line: first,
-                last_line: last,
+                package: std::mem::take(&mut self.package),
+                id: std::mem::take(&mut self.id),
+                title: std::mem::take(&mut self.title),
+                patched: std::mem::take(&mut self.patched),
+                first_line: self.first_line,
+                last_line: end_line,
             });
         }
-        *in_box = false;
-        title.clear();
-        pkg.clear();
-        patched.clear();
-        id.clear();
-        *last_field = "";
-    };
+        self.in_box = false;
+        self.title.clear();
+        self.package.clear();
+        self.patched.clear();
+        self.id.clear();
+        self.last_field = "";
+    }
+}
+
+fn parse_box_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
+    let mut advisories = Vec::new();
+    let mut tail = Vec::new();
+    let mut b = AuditBox::default();
 
     for (idx, cow) in lines.iter().enumerate() {
         let line_no = idx + 1;
@@ -3598,141 +3497,97 @@ fn parse_box_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
             continue;
         }
         if trimmed.starts_with('┌')
-            || (!in_box
+            || (!b.in_box
                 && trimmed.starts_with('+')
                 && trimmed.ends_with('+')
                 && trimmed.contains("---"))
         {
-            if in_box {
-                flush(
-                    &mut advisories,
-                    &mut in_box,
-                    first_line,
-                    last_line,
-                    &mut severity,
-                    &mut title,
-                    &mut package,
-                    &mut patched,
-                    &mut id,
-                    &mut last_field,
-                );
+            if b.in_box {
+                b.flush(&mut advisories, b.last_line);
             }
-            in_box = true;
-            first_line = line_no;
-            last_line = line_no;
+            b.in_box = true;
+            b.first_line = line_no;
+            b.last_line = line_no;
             continue;
         }
-        if in_box && (trimmed.starts_with('└')) {
-            last_line = line_no;
-            flush(
-                &mut advisories,
-                &mut in_box,
-                first_line,
-                last_line,
-                &mut severity,
-                &mut title,
-                &mut package,
-                &mut patched,
-                &mut id,
-                &mut last_field,
-            );
+        if b.in_box && trimmed.starts_with('└') {
+            b.last_line = line_no;
+            b.flush(&mut advisories, line_no);
             continue;
         }
-        if in_box && is_box_border(trimmed) {
-            last_line = line_no;
+        if b.in_box && is_box_border(trimmed) {
+            b.last_line = line_no;
             continue;
         }
         if let Some((left, right)) = parse_box_row(trimmed) {
             // Back-to-back ASCII `+---+` boxes share the same border character for
             // top/middle/bottom; start a new box when a fresh severity row arrives
             // after `Package` was already seen.
-            if in_box
-                && severity.is_some()
-                && !package.is_empty()
+            if b.in_box
+                && b.severity.is_some()
+                && !b.package.is_empty()
                 && Severity::parse_exact(left).is_some()
             {
-                let prev_end = line_no.saturating_sub(2).max(first_line);
-                flush(
-                    &mut advisories,
-                    &mut in_box,
-                    first_line,
-                    prev_end,
-                    &mut severity,
-                    &mut title,
-                    &mut package,
-                    &mut patched,
-                    &mut id,
-                    &mut last_field,
-                );
-                in_box = true;
-                first_line = line_no.saturating_sub(1).max(1);
+                let prev_end = line_no.saturating_sub(2).max(b.first_line);
+                b.flush(&mut advisories, prev_end);
+                b.in_box = true;
+                b.first_line = line_no.saturating_sub(1).max(1);
             }
-            if !in_box {
-                in_box = true;
-                first_line = line_no;
+            if !b.in_box {
+                b.in_box = true;
+                b.first_line = line_no;
             }
-            last_line = line_no;
-            if severity.is_none()
+            b.last_line = line_no;
+            if b.severity.is_none()
                 && let Some(sev) = Severity::parse_exact(left)
             {
-                severity = Some(sev);
-                title = right.to_owned();
-                last_field = "title";
+                b.severity = Some(sev);
+                b.title = right.to_owned();
+                b.last_field = "title";
                 if let Some(found) = extract_advisory_id(right) {
-                    id = found.to_owned();
+                    b.id = found.to_owned();
                 }
                 continue;
             }
             match left {
                 "Package" => {
-                    package = right.to_owned();
-                    last_field = "package";
+                    b.package = right.to_owned();
+                    b.last_field = "package";
                 }
                 "Patched in" | "Patched versions" => {
-                    patched = right.to_owned();
-                    last_field = "patched";
+                    b.patched = right.to_owned();
+                    b.last_field = "patched";
                 }
                 "More info" => {
                     if let Some(found) = extract_advisory_id(right) {
-                        id = found.to_owned();
-                    } else if id.is_empty() && !right.is_empty() {
-                        id = right.to_owned();
+                        b.id = found.to_owned();
+                    } else if b.id.is_empty() && !right.is_empty() {
+                        b.id = right.to_owned();
                     }
-                    last_field = "more_info";
+                    b.last_field = "more_info";
                 }
-                "" => match last_field {
+                "" => match b.last_field {
                     "title" if !right.is_empty() => {
-                        title.push(' ');
-                        title.push_str(right);
+                        b.title.push(' ');
+                        b.title.push_str(right);
                     }
                     "patched" if !right.is_empty() => {
-                        patched.push(' ');
-                        patched.push_str(right);
+                        b.patched.push(' ');
+                        b.patched.push_str(right);
                     }
-                    "more_info" if id.is_empty() => {
+                    "more_info" if b.id.is_empty() => {
                         if let Some(found) = extract_advisory_id(right) {
-                            id = found.to_owned();
+                            b.id = found.to_owned();
                         }
                     }
                     _ => {}
                 },
-                _ => last_field = "",
+                _ => b.last_field = "",
             }
             continue;
         }
-        if in_box {
-            flush(
-                &mut advisories,
-                &mut in_box,
-                first_line,
-                last_line,
-                &mut severity,
-                &mut title,
-                &mut package,
-                &mut patched,
-                &mut id,
-                &mut last_field,
-            );
+        if b.in_box {
+            b.flush(&mut advisories, b.last_line);
         }
         if trimmed.contains("vulnerabilities found")
             || trimmed.contains("vulnerability found")
@@ -3741,19 +3596,8 @@ fn parse_box_audit(lines: &[Cow<'_, str>]) -> (Vec<Advisory>, Vec<String>) {
             tail.push(trimmed.to_owned());
         }
     }
-    if in_box {
-        flush(
-            &mut advisories,
-            &mut in_box,
-            first_line,
-            last_line,
-            &mut severity,
-            &mut title,
-            &mut package,
-            &mut patched,
-            &mut id,
-            &mut last_field,
-        );
+    if b.in_box {
+        b.flush(&mut advisories, b.last_line);
     }
     (advisories, tail)
 }

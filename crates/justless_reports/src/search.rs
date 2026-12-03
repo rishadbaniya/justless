@@ -62,43 +62,7 @@ struct LineMode {
     only_matching: bool,
 }
 
-/// Strip ANSI CSI escape sequences (`\x1b\[[0-?]*[ -/]*[@-~]`) with a
-/// zero-allocation fast path when no ESC byte is present.
-fn strip_ansi_fast(text: &str) -> Cow<'_, str> {
-    let bytes = text.as_bytes();
-    let Some(first_esc) = bytes.iter().position(|&b| b == 0x1b) else {
-        return Cow::Borrowed(text);
-    };
-    let mut out = String::new();
-    let mut copy_start = 0usize;
-    let mut i = first_esc;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            let mut j = i + 2;
-            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
-                j += 1;
-            }
-            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
-                j += 1;
-            }
-            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
-                if out.is_empty() {
-                    out.reserve(text.len());
-                }
-                out.push_str(&text[copy_start..i]);
-                i = j + 1;
-                copy_start = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if copy_start == 0 {
-        return Cow::Borrowed(text);
-    }
-    out.push_str(&text[copy_start..]);
-    Cow::Owned(out)
-}
+use justless_core::view_util::strip_ansi_cow as strip_ansi_fast;
 
 /// Collapse runs of unquoted ASCII horizontal whitespace (`' '` / `'\t'`) into a single
 /// space, keeping string literals verbatim and borrowing with zero allocation on the

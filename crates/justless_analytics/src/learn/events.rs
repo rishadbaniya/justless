@@ -418,6 +418,57 @@ fn accept(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_shell_transcript_event(
+    workspace: &Workspace,
+    normalizer: &mut Normalizer,
+    stats: &mut TranscriptStats,
+    result: &mut Transcripts,
+    status: Option<i32>,
+    cwd: &str,
+    file: &Path,
+    line: usize,
+    command: String,
+    time_ms: u64,
+    session: &str,
+    output: &str,
+) {
+    // A call a hook or sandbox refused, or that returned no exit status, never finished.
+    let Some(code) = status else {
+        stats.not_run += 1;
+        return;
+    };
+    let rel_cwd = Path::new(cwd)
+        .strip_prefix(&workspace.root)
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file_str = file.to_string_lossy().into_owned();
+    let call = Pending {
+        command,
+        cwd: rel_cwd,
+        time_ms,
+        session: session_key(session),
+    };
+    let ev = event(
+        workspace,
+        normalizer,
+        output,
+        Status::Code(code),
+        call,
+        &file_str,
+        stats,
+        &mut result.linked,
+    );
+    result.events.push(Event {
+        codex: true,
+        pointer: Pointer::Transcript {
+            file: file_str,
+            line,
+        },
+        ..ev
+    });
+}
+
 /// Shell commands from Codex rollouts of threads that started in this workspace,
 /// read like transcript results. A rule they support goes to AGENTS.md, which
 /// Codex reads.
@@ -429,40 +480,20 @@ pub fn rollouts(
 ) {
     let mut normalizer = Normalizer::new(&workspace.root);
     let scan = crate::rollouts::scan(&workspace.root, since_ms, |shell| {
-        // A call a hook or the sandbox refused never ran.
-        let Some(code) = shell.status else {
-            stats.not_run += 1;
-            return;
-        };
-        let cwd = Path::new(&shell.cwd)
-            .strip_prefix(&workspace.root)
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let file = shell.file.to_string_lossy().into_owned();
-        let call = Pending {
-            command: shell.command,
-            cwd,
-            time_ms: shell.time_ms,
-            session: session_key(&shell.session),
-        };
-        let event = event(
+        push_shell_transcript_event(
             workspace,
             &mut normalizer,
-            &shell.output,
-            Status::Code(code),
-            call,
-            &file,
             stats,
-            &mut result.linked,
+            result,
+            shell.status,
+            &shell.cwd,
+            &shell.file,
+            shell.line,
+            shell.command,
+            shell.time_ms,
+            &shell.session,
+            &shell.output,
         );
-        result.events.push(Event {
-            codex: true,
-            pointer: Pointer::Transcript {
-                file,
-                line: shell.line,
-            },
-            ..event
-        });
     });
     stats.directory = scan.home.map(|home| home.join("sessions"));
     stats.available = stats.directory.as_ref().is_some_and(|dir| dir.is_dir());
@@ -480,40 +511,20 @@ pub fn agy_sessions(
 ) {
     let mut normalizer = Normalizer::new(&workspace.root);
     let scan = crate::agy_sessions::scan(&workspace.root, since_ms, |shell| {
-        // A call a hook or sandbox refused, or that returned no exit status, never finished.
-        let Some(code) = shell.status else {
-            stats.not_run += 1;
-            return;
-        };
-        let cwd = Path::new(&shell.cwd)
-            .strip_prefix(&workspace.root)
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let file = shell.file.to_string_lossy().into_owned();
-        let call = Pending {
-            command: shell.command,
-            cwd,
-            time_ms: shell.time_ms,
-            session: session_key(&shell.session),
-        };
-        let event = event(
+        push_shell_transcript_event(
             workspace,
             &mut normalizer,
-            &shell.output,
-            Status::Code(code),
-            call,
-            &file,
             stats,
-            &mut result.linked,
+            result,
+            shell.status,
+            &shell.cwd,
+            &shell.file,
+            shell.line,
+            shell.command,
+            shell.time_ms,
+            &shell.session,
+            &shell.output,
         );
-        result.events.push(Event {
-            codex: true,
-            pointer: Pointer::Transcript {
-                file,
-                line: shell.line,
-            },
-            ..event
-        });
     });
     stats.directory = scan.home.map(|home| home.join("brain"));
     stats.available = stats.directory.as_ref().is_some_and(|dir| dir.is_dir());
@@ -1226,12 +1237,7 @@ fn strip_run_flags(mut words: &[String]) -> Option<&[String]> {
     }
 }
 
-fn assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
+use justless_shell::wrappers::assignment;
 
 fn filter(words: &[String]) -> bool {
     FILTERS.contains(&basename(&words[0]))

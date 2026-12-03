@@ -204,9 +204,7 @@ struct Options {
     compare: Option<compare::Base>,
 }
 
-fn plural(count: usize, noun: &str) -> String {
-    justless_graph::map::plural(count, noun)
-}
+use justless_core::text::plural_s as plural;
 
 /// The noun alone, plural unless the count is one.
 fn units(count: usize, noun: &str) -> String {
@@ -481,6 +479,21 @@ fn step_workspace(workspace: &Workspace, cwd: &str) -> Workspace {
 
 /// Runs one step through capture and reads back what it recorded. `mode` is
 /// what the step runs as, which a fallback after the plan can change.
+#[allow(clippy::too_many_arguments)]
+fn run_and_record(
+    result: &mut RunnerResult,
+    workspace: &Workspace,
+    plan: &RunnerPlan,
+    mode: Mode,
+    argv: &[String],
+    label: &str,
+    options: &Options,
+) -> Result<()> {
+    let outcome = run_step(workspace, plan, mode, argv, &echoed(argv), options)?;
+    result.record(outcome, label, argv, true);
+    Ok(())
+}
+
 fn run_step(
     workspace: &Workspace,
     plan: &RunnerPlan,
@@ -1034,16 +1047,15 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                 result.known = false;
                 result.failed.clear();
                 result.failures.clear();
-                let argv = runner.base.clone();
-                let outcome = run_step(
+                run_and_record(
+                    &mut result,
                     workspace,
                     runner,
                     Mode::Full,
-                    &argv,
-                    &echoed(&argv),
+                    &runner.base,
+                    "full",
                     options,
                 )?;
-                result.record(outcome, "full", &argv, true);
                 break;
             }
             if let Some((count, argv)) = widen {
@@ -1056,15 +1068,16 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                         "targets"
                     }
                 ));
-                let outcome = run_step(
+                let mode = result.mode;
+                run_and_record(
+                    &mut result,
                     workspace,
                     runner,
-                    result.mode,
+                    mode,
                     &argv,
-                    &echoed(&argv),
+                    "widened",
                     options,
                 )?;
-                result.record(outcome, "widened", &argv, true);
             }
             if file_zero_ran || file_missed.is_some() {
                 let label = runner.runner.label();
@@ -1082,16 +1095,15 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     code: "runner-mismatch",
                     message,
                 });
-                let argv = runner.base.clone();
-                let outcome = run_step(
+                run_and_record(
+                    &mut result,
                     workspace,
                     runner,
                     Mode::Full,
-                    &argv,
-                    &echoed(&argv),
+                    &runner.base,
+                    "full",
                     options,
                 )?;
-                result.record(outcome, "full", &argv, true);
             }
             if !missed.is_empty()
                 && let Some(flags) = step.widen.get("--doc")
@@ -1102,15 +1114,16 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     "widened: no doctest matched {}; running the crates' doctests in full",
                     filters.join(", ")
                 ));
-                let outcome = run_step(
+                let mode = result.mode;
+                run_and_record(
+                    &mut result,
                     workspace,
                     runner,
-                    result.mode,
+                    mode,
                     &argv,
-                    &echoed(&argv),
+                    "widened",
                     options,
                 )?;
-                result.record(outcome, "widened", &argv, true);
             }
             if rejected {
                 let mut argv = runner.base.clone();
@@ -1149,16 +1162,15 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     code: "runner-mismatch",
                     message: "pytest collected none of the selected tests".into(),
                 });
-                let argv = runner.base.clone();
-                let outcome = run_step(
+                run_and_record(
+                    &mut result,
                     workspace,
                     runner,
                     Mode::Full,
-                    &argv,
-                    &echoed(&argv),
+                    &runner.base,
+                    "full",
                     options,
                 )?;
-                result.record(outcome, "full", &argv, true);
             }
         }
         if status == 0 && result.status != 0 {

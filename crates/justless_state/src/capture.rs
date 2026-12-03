@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 
 use crate::history;
-use justless_core::view_util::{StreamRangeTag, any_eq_ascii_ci, short_slice, strip_ansi_cow};
+use justless_core::view_util::{StreamRangeTag, short_slice, strip_ansi_cow};
 use justless_core::workspace::{Location, Workspace, lock_state, private_dir, write_json};
 use justless_reports::summary::{Parser, Summary};
 
@@ -2500,107 +2500,15 @@ fn extra_inventory_view(
 ) -> Option<String> {
     let unwrapped = justless_shell::wrappers::hook_effective(words)?;
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
-    let tool = justless_shell::filters::unwrap_tool(&refs);
-    let (&program, mut args) = tool.split_first()?;
-    let program = Path::new(program).file_name()?.to_str()?;
-    let has_machine_flag = |tail: &[&str], blocked: &[&str]| {
-        tail.iter()
-            .any(|arg| blocked.contains(&arg.split_once('=').map_or(*arg, |(f, _)| f)))
-    };
-    enum Kind<'a> {
-        Events,
-        HelmList,
-        Images,
-        Resource(&'a str),
-    }
-    let kind = match program {
-        "kubectl" | "oc" => {
-            while let Some((&arg, rest)) = args.split_first() {
-                if ["--namespace", "-n", "--context"].contains(&arg)
-                    && rest.first().is_some_and(|v| !v.starts_with('-'))
-                {
-                    args = &rest[1..];
-                } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
-                    args = rest;
-                } else {
-                    break;
-                }
-            }
-            let ["get", resource, tail @ ..] = args else {
-                return None;
-            };
-            if has_machine_flag(tail, &["-o", "--output", "-w", "--watch", "--no-headers"]) {
-                return None;
-            }
-            let base = resource.split('.').next().unwrap_or("");
-            match base {
-                "ev" | "event" | "events" => Kind::Events,
-                "svc"
-                | "service"
-                | "services"
-                | "ing"
-                | "ingress"
-                | "ingresses"
-                | "pvc"
-                | "pvcs"
-                | "persistentvolumeclaim"
-                | "persistentvolumeclaims"
-                | "cj"
-                | "cronjob"
-                | "cronjobs" => Kind::Resource(resource),
-                _ => return None,
-            }
-        }
-        "helm" => {
-            let ["list" | "ls", tail @ ..] = args else {
-                return None;
-            };
-            if has_machine_flag(tail, &["-o", "--output", "-q", "--short"]) {
-                return None;
-            }
-            Kind::HelmList
-        }
-        "docker" | "podman" => {
-            let tail = match args {
-                ["images", tail @ ..] | ["image", "ls" | "list", tail @ ..] => tail,
-                _ => return None,
-            };
-            if has_machine_flag(tail, &["--format", "-q", "--quiet"]) {
-                return None;
-            }
-            Kind::Images
-        }
-        _ => return None,
-    };
+    let kind = justless_reports::inventory::extra_inventory_kind(&refs)?;
     let text = read_stdout(VIEW_LIMIT)?;
-    match kind {
-        Kind::Events => justless_reports::inventory::events(&text, max_bytes),
-        Kind::HelmList => justless_reports::inventory::helm_list(&text, max_bytes),
-        Kind::Images => justless_reports::inventory::images(&text, max_bytes),
-        Kind::Resource(resource) => {
-            justless_reports::inventory::resources(resource, &text, max_bytes)
-        }
-    }
+    justless_reports::inventory::format_extra_inventory(kind, &text, max_bytes)
 }
 
 /// Match the 12 Wave-6 ecosystem linters routed via `known::ROUTED` (so they
 /// keep non-approvable hook behavior while still receiving grouped rule reports
 /// and clean summaries in `capture`).
 fn known_lint_tool(words: &[&str]) -> Option<justless_reports::lint::Tool> {
-    const MACHINE_FORMATS: &[&str] = &[
-        "json",
-        "jsonl",
-        "ndjson",
-        "sarif",
-        "xml",
-        "checkstyle",
-        "junit",
-        "github",
-        "gitlab",
-        "rdjson",
-        "yaml",
-        "machine",
-    ];
     let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
@@ -2608,30 +2516,9 @@ fn known_lint_tool(words: &[&str]) -> Option<justless_reports::lint::Tool> {
     };
     let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
-    let base = Path::new(program)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(program);
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "-h" | "--help" | "-V" | "--version" | "--json" | "--xml" | "--sarif"
-            | "--checkstyle" | "--watch" | "-w" => return None,
-            "-f" | "--format" | "-format" | "--error-format" | "--formatter" | "--reporter"
-            | "--output-format" => {
-                let val = inline.or_else(|| iter.next()).unwrap_or("");
-                if any_eq_ascii_ci(val, MACHINE_FORMATS) {
-                    return None;
-                }
-            }
-            _ => {}
-        }
+    let base = justless_core::view_util::program_name(program);
+    if justless_core::view_util::has_non_human_lint_flag(args, false) {
+        return None;
     }
     match (base, args) {
         ("phpstan", ["analyse" | "analyze", ..]) => Some(justless_reports::lint::Tool::Phpstan),

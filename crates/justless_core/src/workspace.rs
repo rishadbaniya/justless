@@ -210,6 +210,25 @@ struct GlobalFiltersFile {
     filters: Vec<Rule>,
 }
 
+/// Current user's home directory from `HOME` / `USERPROFILE` (`USERPROFILE`
+/// first on Windows, `HOME` first elsewhere).
+pub fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 /// Optional user-level custom filters file:
 /// `$XDG_CONFIG_HOME/justless/filters.toml`, or `~/.config/justless/filters.toml`
 /// (`%APPDATA%\justless\filters.toml` on Windows).
@@ -223,14 +242,7 @@ pub fn user_filters_path() -> Option<PathBuf> {
             return Some(PathBuf::from(dir).join("justless").join("filters.toml"));
         }
     }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("justless")
-                .join("filters.toml")
-        })
+    user_home().map(|home| home.join(".config").join("justless").join("filters.toml"))
 }
 
 fn load_user_filters() -> Result<Vec<Rule>> {
@@ -699,7 +711,6 @@ impl Workspace {
 
     /// Whether this workspace is a linked Git worktree (`.git` regular file
     /// with a `<gitdir>/commondir` pointing to a shared repository directory).
-    #[allow(dead_code)]
     pub fn is_linked_worktree(&self) -> bool {
         linked_worktree_common_dir(&self.root).is_some()
     }

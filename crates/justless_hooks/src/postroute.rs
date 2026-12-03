@@ -218,27 +218,7 @@ fn parse_interpretation_code(text: &str) -> Option<i32> {
     None
 }
 
-#[inline]
-fn find_ascii_icase(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    let (&first, rest) = needle_lower.split_first()?;
-    if hay.len() < needle_lower.len() {
-        return None;
-    }
-    let first_upper = first.to_ascii_uppercase();
-    let last = hay.len() - needle_lower.len();
-    let mut i = 0;
-    while i <= last {
-        let off = hay[i..=last]
-            .iter()
-            .position(|&b| b == first || b == first_upper)?;
-        let pos = i + off;
-        if hay[pos + 1..pos + needle_lower.len()].eq_ignore_ascii_case(rest) {
-            return Some(pos);
-        }
-        i = pos + 1;
-    }
-    None
-}
+use justless_core::view_util::find_ascii_ci_bytes as find_ascii_icase;
 
 #[inline]
 fn has_run_marker(text: &str) -> bool {
@@ -950,43 +930,54 @@ fn unwrap_for_exclusion(words: &[String]) -> &[String] {
                 }
                 rest.get(i..).unwrap_or(&[])
             }
-            "time" | "nohup" => &rest[1..],
-            "command" => {
-                let mut i = 1;
-                while let Some(arg) = rest.get(i) {
-                    if arg == "--" {
-                        i += 1;
-                        break;
-                    } else if arg.starts_with('-') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                rest.get(i..).unwrap_or(&[])
-            }
-            "nice" => match rest.get(1).map(String::as_str) {
-                Some("-n") => rest.get(3..).unwrap_or(&[]),
-                Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
-                _ => &rest[1..],
-            },
-            "timeout" => {
-                let mut i = 1;
-                while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
-                    if option == "--" {
-                        i += 1;
-                        break;
-                    }
-                    i += if matches!(option.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                rest.get(i + 1..).unwrap_or(&[])
+            "time" | "nohup" | "command" | "nice" | "timeout" => {
+                strip_common_shell_wrapper(basename(first.as_str()), rest).unwrap_or(&[])
             }
             _ => return rest,
         };
+    }
+}
+
+fn strip_leading_flags(rest: &[String], start: usize) -> &[String] {
+    let mut i = start;
+    while let Some(arg) = rest.get(i) {
+        if arg == "--" {
+            i += 1;
+            break;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    rest.get(i..).unwrap_or(&[])
+}
+
+fn strip_common_shell_wrapper<'a>(prog: &str, rest: &'a [String]) -> Option<&'a [String]> {
+    match prog {
+        "time" | "nohup" => Some(&rest[1..]),
+        "command" => Some(strip_leading_flags(rest, 1)),
+        "nice" => Some(match rest.get(1).map(String::as_str) {
+            Some("-n") => rest.get(3..).unwrap_or(&[]),
+            Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
+            _ => &rest[1..],
+        }),
+        "timeout" => {
+            let mut i = 1;
+            while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
+                if option == "--" {
+                    i += 1;
+                    break;
+                }
+                i += if matches!(option.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
+                    2
+                } else {
+                    1
+                };
+            }
+            Some(rest.get(i + 1..).unwrap_or(&[]))
+        }
+        _ => None,
     }
 }
 
@@ -1780,280 +1771,54 @@ fn runs(command: &str) -> Option<(Commands, bool)> {
     (!commands.is_empty()).then_some((commands, alone))
 }
 
-fn basename(program: &str) -> &str {
-    Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(program)
-}
+use justless_core::view_util::{program_name as basename, skip_global_flags, strip_ansi_cow};
+use justless_reports::inventory::{ExtraInventory, extra_inventory_kind, format_extra_inventory};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtraInventory<'a> {
-    Events,
-    HelmList,
-    Images,
-    Resource(&'a str),
-}
-
-impl ExtraInventory<'_> {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Events => "events",
-            Self::HelmList => "helm_list",
-            Self::Images => "images",
-            Self::Resource(resource) => match resource.split('.').next().unwrap_or("") {
-                "svc" | "service" | "services" => "services",
-                "ing" | "ingress" | "ingresses" => "ingresses",
-                "pvc" | "pvcs" | "persistentvolumeclaim" | "persistentvolumeclaims" => "pvcs",
-                "cj" | "cronjob" | "cronjobs" => "cronjobs",
-                _ => "resource",
-            },
-        }
-    }
-}
-
-/// Skip leading global CLI options (`-f val`, `--flag=val`, boolean flags)
-/// before a subcommand.
-fn skip_global_flags<'a>(
-    mut args: &'a [&'a str],
-    valued: &[&str],
-    boolean: &[&str],
-) -> &'a [&'a str] {
-    while let Some((&arg, rest)) = args.split_first() {
-        if valued.contains(&arg) && rest.first().is_some_and(|v| !v.starts_with('-')) {
-            args = &rest[1..];
-        } else if let Some((flag, _)) = arg.split_once('=')
-            && valued.contains(&flag)
-        {
-            args = rest;
-        } else if boolean.contains(&arg) {
-            args = rest;
-        } else {
-            break;
-        }
-    }
-    args
-}
-
-/// Whether `tail` carries any machine-output, watch, quiet, or help option that
-/// disqualifies table formatting.
-fn has_blocked_flag(tail: &[&str], blocked: &[&str], reject_attached_o: bool) -> bool {
-    tail.iter().any(|&arg| {
-        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-        blocked.contains(&flag)
-            || (reject_attached_o
-                && arg.starts_with("-o")
-                && arg.len() > 2
-                && !arg.starts_with("--"))
-    })
-}
-
-/// Recognize DevOps inventory commands formatted by
-/// `justless_reports::inventory::{events, helm_list, images, resources}`:
-/// `kubectl`/`oc get events|svc|ing|pvc|cj`, `helm list|ls`, and
-/// `docker`/`podman images|image ls|image list`.
-fn extra_inventory_kind<'a>(words: &'a [&'a str]) -> Option<ExtraInventory<'a>> {
-    let tool = justless_shell::filters::unwrap_tool(words);
-    let (&program, args) = tool.split_first()?;
-    let program = basename(program);
-    match program {
-        "kubectl" | "oc" => {
-            let args = skip_global_flags(
-                args,
-                &[
-                    "-n",
-                    "--namespace",
-                    "--context",
-                    "--kubeconfig",
-                    "--cluster",
-                    "--user",
-                    "--as",
-                    "--as-group",
-                    "--request-timeout",
-                    "-v",
-                    "--v",
-                ],
-                &["--insecure-skip-tls-verify"],
-            );
-            let ["get", resource, tail @ ..] = args else {
-                return None;
-            };
-            if has_blocked_flag(
-                tail,
-                &[
-                    "-o",
-                    "--output",
-                    "-w",
-                    "--watch",
-                    "--watch-only",
-                    "--no-headers",
-                    "--raw",
-                    "-h",
-                    "--help",
-                ],
-                true,
-            ) {
-                return None;
-            }
-            let base = resource.split('.').next().unwrap_or("");
-            match base {
-                "ev" | "event" | "events" => Some(ExtraInventory::Events),
-                "svc"
-                | "service"
-                | "services"
-                | "ing"
-                | "ingress"
-                | "ingresses"
-                | "pvc"
-                | "pvcs"
-                | "persistentvolumeclaim"
-                | "persistentvolumeclaims"
-                | "cj"
-                | "cronjob"
-                | "cronjobs" => Some(ExtraInventory::Resource(resource)),
-                _ => None,
-            }
-        }
-        "helm" => {
-            let args = skip_global_flags(
-                args,
-                &[
-                    "-n",
-                    "--namespace",
-                    "--kube-context",
-                    "--kubeconfig",
-                    "--kube-apiserver",
-                    "--registry-config",
-                    "--repository-config",
-                    "--repository-cache",
-                ],
-                &["--debug"],
-            );
-            let ["list" | "ls", tail @ ..] = args else {
-                return None;
-            };
-            if has_blocked_flag(
-                tail,
-                &["-o", "--output", "-q", "--short", "-h", "--help"],
-                true,
-            ) {
-                return None;
-            }
-            Some(ExtraInventory::HelmList)
-        }
-        "docker" | "podman" => {
-            let args = skip_global_flags(
-                args,
-                &["-H", "--host", "--context", "-c", "--config"],
-                &["-D", "--debug"],
-            );
-            let tail = match args {
-                ["images", tail @ ..] | ["image", "ls" | "list", tail @ ..] => tail,
-                _ => return None,
-            };
-            if has_blocked_flag(tail, &["--format", "-q", "--quiet", "-h", "--help"], false) {
-                return None;
-            }
-            Some(ExtraInventory::Images)
-        }
-        _ => None,
-    }
-}
-
-fn format_extra_inventory(
-    kind: ExtraInventory<'_>,
-    text: &str,
-    max_bytes: usize,
-) -> Option<String> {
-    match kind {
-        ExtraInventory::Events => justless_reports::inventory::events(text, max_bytes),
-        ExtraInventory::HelmList => justless_reports::inventory::helm_list(text, max_bytes),
-        ExtraInventory::Images => justless_reports::inventory::images(text, max_bytes),
-        ExtraInventory::Resource(resource) => {
-            justless_reports::inventory::resources(resource, text, max_bytes)
-        }
-    }
-}
-
-/// Skip safe leading `dart` / `flutter` display flags before a subcommand.
-fn dart_flutter_subcommand<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
-    let tool = justless_shell::filters::unwrap_tool(words);
-    let (&program, mut args) = tool.split_first()?;
-    let base = basename(program);
-    if !matches!(base, "dart" | "flutter") {
-        return None;
-    }
-    while let Some((&arg, rest)) = args.split_first() {
-        if matches!(
-            arg,
-            "--no-color"
-                | "--color"
-                | "--suppress-analytics"
-                | "--disable-analytics"
-                | "--no-version-check"
-                | "-v"
-                | "--verbose"
-        ) || arg.starts_with("--directory=")
-        {
-            args = rest;
-        } else if matches!(arg, "-C" | "--directory")
-            && rest.first().is_some_and(|v| !v.starts_with('-'))
-        {
-            args = &rest[1..];
-        } else {
-            break;
-        }
-    }
-    Some((base, args))
-}
-
-/// Whether `words` runs display-oriented `dart analyze` or `flutter analyze`
-/// (matching `capture::known_lint_tool`, plus safe leading display flags).
-fn is_dart_analyze(words: &[&str]) -> bool {
+/// Normalize a command through shell wrappers and safe leading `dart`/`flutter`
+/// display flags, returning `[base, subcommand, ...]` if it invokes `dart` or
+/// `flutter`.
+fn normalized_dart_flutter(words: &[&str]) -> Option<Vec<String>> {
     let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let Some((_, ["analyze", tail @ ..])) = dart_flutter_subcommand(&refs) else {
+    let tool = justless_shell::filters::unwrap_tool(&refs);
+    let (&program, mut args) = tool.split_first()?;
+    let base = basename(program);
+    if !matches!(base, "dart" | "flutter") {
+        return None;
+    }
+    args = skip_global_flags(
+        args,
+        &["-C", "--directory"],
+        &[
+            "--no-color",
+            "--color",
+            "--suppress-analytics",
+            "--disable-analytics",
+            "--no-version-check",
+            "-v",
+            "--verbose",
+        ],
+    );
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(base.to_owned());
+    out.extend(args.iter().map(|s| (*s).to_owned()));
+    Some(out)
+}
+
+/// Whether `words` runs display-oriented `dart analyze` or `flutter analyze`
+/// (matching `capture::known_lint_tool`, plus safe leading display flags).
+fn is_dart_analyze(words: &[&str]) -> bool {
+    let Some(norm) = normalized_dart_flutter(words) else {
         return false;
     };
-    let mut iter = tail.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(f, v)| (f, Some(v)));
-        match flag {
-            "-h" | "--help" | "-V" | "--version" | "--json" | "--xml" | "--sarif"
-            | "--checkstyle" | "--watch" | "-w" | "--write" | "--machine" => return false,
-            "-f" | "--format" | "-format" | "--error-format" | "--formatter" | "--reporter"
-            | "--output-format" => {
-                let val = inline.or_else(|| iter.next()).unwrap_or("");
-                if matches!(
-                    val.to_ascii_lowercase().as_str(),
-                    "json"
-                        | "jsonl"
-                        | "ndjson"
-                        | "sarif"
-                        | "xml"
-                        | "checkstyle"
-                        | "junit"
-                        | "github"
-                        | "gitlab"
-                        | "rdjson"
-                        | "yaml"
-                        | "machine"
-                ) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    true
+    let refs: Vec<&str> = norm.iter().map(String::as_str).collect();
+    let [_, "analyze", tail @ ..] = refs.as_slice() else {
+        return false;
+    };
+    !justless_core::view_util::has_non_human_lint_flag(tail, true)
 }
 
 /// Polyglot test runner recognition for `postroute`, also unwrapping safe
@@ -2062,32 +1827,17 @@ fn polyglot_test_runner(words: &[&str]) -> Option<justless_reports::polyglot_tes
     if let Some(runner) = justless_reports::polyglot_tests::runner_for_words(words) {
         return Some(runner);
     }
-    let owned = justless_shell::wrappers::effective(words);
-    let refs: Vec<&str> = match &owned {
-        Some(w) => w.iter().map(String::as_str).collect(),
-        None => words.to_vec(),
-    };
-    let (base, args) = dart_flutter_subcommand(&refs)?;
-    if args.first() != Some(&"test") {
-        return None;
-    }
-    let mut normalized = Vec::with_capacity(args.len() + 1);
-    normalized.push(base);
-    normalized.extend_from_slice(args);
-    justless_reports::polyglot_tests::runner_for_words(&normalized)
+    let norm = normalized_dart_flutter(words)?;
+    let refs: Vec<&str> = norm.iter().map(String::as_str).collect();
+    (refs.get(1) == Some(&"test"))
+        .then(|| justless_reports::polyglot_tests::runner_for_words(&refs))
+        .flatten()
 }
 
 fn format_deptree(words: &[&str], text: &str, budget: usize) -> Option<String> {
-    let owned = justless_shell::wrappers::effective(words);
-    let refs: Vec<&str> = match &owned {
-        Some(w) => w.iter().map(String::as_str).collect(),
-        None => words.to_vec(),
-    };
-    if let Some((base, args)) = dart_flutter_subcommand(&refs) {
-        let mut normalized = Vec::with_capacity(args.len() + 1);
-        normalized.push(base);
-        normalized.extend_from_slice(args);
-        return justless_views::deptree::format_words(&normalized, text, budget);
+    if let Some(norm) = normalized_dart_flutter(words) {
+        let refs: Vec<&str> = norm.iter().map(String::as_str).collect();
+        return justless_views::deptree::format_words(&refs, text, budget);
     }
     justless_views::deptree::format_words(words, text, budget)
 }
@@ -2101,20 +1851,9 @@ fn dart_flutter_kind(words: &[&str]) -> Option<&'static str> {
     if polyglot_test_runner(words) == Some(justless_reports::polyglot_tests::Runner::DartTest) {
         return Some("dart-test");
     }
-    let owned = justless_shell::wrappers::effective(words);
-    let refs: Vec<&str> = match &owned {
-        Some(w) => w.iter().map(String::as_str).collect(),
-        None => words.to_vec(),
-    };
-    if let Some((base, args)) = dart_flutter_subcommand(&refs) {
-        let mut normalized = Vec::with_capacity(args.len() + 1);
-        normalized.push(base);
-        normalized.extend_from_slice(args);
-        if justless_views::deptree::is_supported(&normalized) {
-            return Some("pub-deps");
-        }
-    }
-    None
+    let norm = normalized_dart_flutter(words)?;
+    let refs: Vec<&str> = norm.iter().map(String::as_str).collect();
+    justless_views::deptree::is_supported(&refs).then_some("pub-deps")
 }
 
 fn format_dart_analyze(
@@ -2124,21 +1863,12 @@ fn format_dart_analyze(
     status: i32,
     budget: usize,
 ) -> Option<(String, Option<justless_reports::summary::Summary>)> {
-    let owned = justless_shell::wrappers::effective(words);
-    let refs: Vec<&str> = match &owned {
-        Some(w) => w.iter().map(String::as_str).collect(),
-        None => words.to_vec(),
-    };
-    let (base, _) = dart_flutter_subcommand(&refs)?;
-    let label = format!("{base} analyze");
+    let norm = normalized_dart_flutter(words)?;
+    let label = format!("{} analyze", norm[0]);
     let mut lint =
         justless_reports::lint::Lint::for_tool(root, justless_reports::lint::Tool::DartAnalyze);
     for (index, raw) in text.lines().enumerate() {
-        let cleaned = if raw.contains('\x1b') {
-            justless_state::capture::ANSI.replace_all(raw, "")
-        } else {
-            Cow::Borrowed(raw)
-        };
+        let cleaned = strip_ansi_cow(raw);
         lint.observe(&cleaned, index + 1, justless_state::capture::Stream::Stdout);
     }
     if status == 0
@@ -2197,17 +1927,7 @@ fn is_log_command(words: &[&str]) -> bool {
         "kubectl" | "oc" => {
             let args = skip_global_flags(
                 args,
-                &[
-                    "-n",
-                    "--namespace",
-                    "--context",
-                    "--kubeconfig",
-                    "--cluster",
-                    "--user",
-                    "--request-timeout",
-                    "-v",
-                    "--v",
-                ],
+                justless_core::view_util::KUBECTL_VALUE_FLAGS,
                 &["--insecure-skip-tls-verify"],
             );
             matches!(args, ["logs", ..])
@@ -2450,58 +2170,16 @@ fn stage_disables_justless(words: &[String]) -> bool {
                 rest.get(i..).unwrap_or(&[])
             }
             "export" | "declare" | "typeset" => {
-                let mut i = 1;
-                while let Some(arg) = rest.get(i) {
-                    if arg == "--" {
-                        i += 1;
-                        break;
-                    } else if arg.starts_with('-') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                return rest[i..]
+                return strip_leading_flags(rest, 1)
                     .iter()
                     .any(|arg| disables_justless_assignment(arg));
             }
-            "time" | "nohup" => &rest[1..],
-            "command" => {
-                let mut i = 1;
-                while let Some(arg) = rest.get(i) {
-                    if arg == "--" {
-                        i += 1;
-                        break;
-                    } else if arg.starts_with('-') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                rest.get(i..).unwrap_or(&[])
+            prog => {
+                let Some(next) = strip_common_shell_wrapper(prog, rest) else {
+                    return false;
+                };
+                next
             }
-            "nice" => match rest.get(1).map(String::as_str) {
-                Some("-n") => rest.get(3..).unwrap_or(&[]),
-                Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
-                _ => &rest[1..],
-            },
-            "timeout" => {
-                let mut i = 1;
-                while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
-                    if option == "--" {
-                        i += 1;
-                        break;
-                    }
-                    i += if matches!(option.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                // Skip the duration argument.
-                rest.get(i + 1..).unwrap_or(&[])
-            }
-            _ => return false,
         };
     }
 }
@@ -2568,12 +2246,7 @@ fn strip(words: &[String]) -> Option<&[String]> {
     }
 }
 
-fn assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
+use justless_shell::wrappers::assignment;
 
 /// Redirections that leave the command's output in Claude Code's capture: input,
 /// any stderr redirection, and stdout sent to stderr.

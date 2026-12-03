@@ -1398,11 +1398,7 @@ pub enum Client {
     Kilo,
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
+use justless_core::workspace::user_home as home_dir;
 
 fn kiro_mcp_path(kiro_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
     kiro_home

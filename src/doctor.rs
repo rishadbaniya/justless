@@ -3002,9 +3002,7 @@ fn ago(ms: u64) -> String {
     }
 }
 
-fn plural(count: usize, noun: &str) -> String {
-    format!("{count} {}", plural_word(count, noun))
-}
+use justless_core::text::plural_s as plural;
 
 fn plural_word(count: usize, noun: &str) -> String {
     if count == 1 {

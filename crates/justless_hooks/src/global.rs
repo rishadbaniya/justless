@@ -27,7 +27,6 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::agents::{self, Agent};
 use justless_core::workspace::{Workspace, private_dir, write_json, write_text};
@@ -50,9 +49,7 @@ fn variable(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn home() -> Option<PathBuf> {
-    variable(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-}
+use justless_core::workspace::user_home as home;
 
 /// The `--agent` name of a client with user-level hooks.
 pub fn name(agent: Agent) -> &'static str {
@@ -130,7 +127,7 @@ struct Written {
 }
 
 fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    justless_core::text::source_digest(text.as_bytes())
 }
 
 fn load() -> Record {

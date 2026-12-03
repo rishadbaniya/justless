@@ -514,7 +514,11 @@ impl Log {
             return None;
         }
         let compact_headers = shape == Shape::Headers && compactable_pretty && !more;
-        Some(Self {
+        Some(Self::with_shape(reverse, shape, compact_headers, budget))
+    }
+
+    fn with_shape(reverse: bool, shape: Shape, compact_headers: bool, budget: usize) -> Self {
+        Self {
             reverse,
             shape,
             compact_headers,
@@ -532,7 +536,7 @@ impl Log {
             kept_compact: VecDeque::new(),
             kept_compact_bytes: 0,
             compact_full: false,
-        })
+        }
     }
 
     fn reflog(args: &[&str], budget: usize) -> Option<Self> {
@@ -554,25 +558,7 @@ impl Log {
                 }
             }
         }
-        Some(Self {
-            reverse: false,
-            shape: Shape::Ids,
-            compact_headers: false,
-            can_compact: false,
-            budget,
-            bytes: 0,
-            lines: 0,
-            commits: 0,
-            unknown: false,
-            current_raw: None,
-            current_parsed: None,
-            kept_raw: VecDeque::new(),
-            kept_raw_bytes: 0,
-            raw_full: false,
-            kept_compact: VecDeque::new(),
-            kept_compact_bytes: 0,
-            compact_full: false,
-        })
+        Some(Self::with_shape(false, Shape::Ids, false, budget))
     }
 
     fn observe(&mut self, text: &str, n: usize) {
@@ -1693,33 +1679,9 @@ fn branch_display(args: &[&str]) -> Option<bool> {
                         return None;
                     }
                 }
-                "--merged" | "--no-merged" => {
-                    if inline.is_some_and(str::is_empty) {
-                        return None;
-                    }
-                    if inline.is_none() && iter.peek().is_some_and(|next| !next.starts_with('-')) {
-                        iter.next();
-                    }
+                _ => {
+                    consume_common_list_flag(flag, inline, &mut iter)?;
                 }
-                "--contains" | "--no-contains" | "--points-at" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                        return None;
-                    }
-                }
-                "--sort" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with("--")) {
-                        return None;
-                    }
-                }
-                _ => return None,
             }
             continue;
         }
@@ -1728,6 +1690,40 @@ fn branch_display(args: &[&str]) -> Option<bool> {
         }
     }
     Some(remotes_only && !all)
+}
+
+/// Consume `--merged`/`--no-merged`/`--contains`/`--no-contains`/`--points-at`/`--sort`
+/// flags shared by `git branch` and `git tag` display modes. Returns `Some(true)` if
+/// `--sort` requests a descending order (value starting with `-`).
+fn consume_common_list_flag<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> Option<bool> {
+    match flag {
+        "--merged" | "--no-merged" => {
+            if inline.is_some_and(str::is_empty) {
+                return None;
+            }
+            if inline.is_none() && iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                iter.next();
+            }
+            Some(false)
+        }
+        "--contains" | "--no-contains" | "--points-at" => {
+            let value = inline.or_else(|| iter.next());
+            if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
+                return None;
+            }
+            Some(false)
+        }
+        "--sort" => {
+            let value = inline.or_else(|| iter.next());
+            let val = value.filter(|v| !v.is_empty() && !v.starts_with("--"))?;
+            Some(val.starts_with('-'))
+        }
+        _ => None,
+    }
 }
 
 fn parse_branch_name(rest: &str) -> (&str, &str) {
@@ -2193,34 +2189,9 @@ fn tag_display(args: &[&str]) -> Option<bool> {
                         return None;
                     }
                 }
-                "--merged" | "--no-merged" => {
-                    if inline.is_some_and(str::is_empty) {
-                        return None;
-                    }
-                    if inline.is_none() && iter.peek().is_some_and(|next| !next.starts_with('-')) {
-                        iter.next();
-                    }
+                _ => {
+                    descending |= consume_common_list_flag(flag, inline, &mut iter)?;
                 }
-                "--contains" | "--no-contains" | "--points-at" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
-                        return None;
-                    }
-                }
-                "--sort" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None => iter.next(),
-                    };
-                    let val = value.filter(|v| !v.is_empty() && !v.starts_with("--"))?;
-                    if val.starts_with('-') {
-                        descending = true;
-                    }
-                }
-                _ => return None,
             }
             continue;
         }

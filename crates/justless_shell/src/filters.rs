@@ -1,6 +1,6 @@
 //! Command selection and line filters shared by explicit runs and agent hooks.
 use crate::wrappers::{EffectiveWords, effective_words};
-use justless_core::view_util::any_eq_ascii_ci;
+use justless_core::view_util::{any_eq_ascii_ci, program_name};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
@@ -68,14 +68,6 @@ fn flag_name(arg: &str) -> &str {
 #[inline]
 fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[inline]
-fn program_name(program: &str) -> &str {
-    Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(program)
 }
 
 /// Whether an option has a value that is not another option: the one

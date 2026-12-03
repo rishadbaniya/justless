@@ -296,22 +296,31 @@ impl Classifier {
         if let Some(pkg) = node_modules_pkg(&norm) {
             return (false, pkg);
         }
-        if has_dep_segment(&norm) {
-            return (false, external_dir_pkg(&norm));
+        self.classify_norm_path(&norm, |_| false, external_dir_pkg)
+    }
+
+    /// Classify a normalized filesystem path against dependency segments,
+    /// workspace roots, and system/runtime prefixes.
+    fn classify_norm_path(
+        &self,
+        norm: &str,
+        extra_external: impl Fn(&str) -> bool,
+        pkg_for: impl Fn(&str) -> String,
+    ) -> (bool, String) {
+        if has_dep_segment(norm) || extra_external(norm) {
+            return (false, pkg_for(norm));
         }
-        if is_absolute_path(&norm) {
-            if let Some(rel) = self.strip_workspace_root(&norm) {
-                if has_dep_segment(rel) {
-                    return (false, external_dir_pkg(rel));
+        if is_absolute_path(norm) {
+            if let Some(rel) = self.strip_workspace_root(norm) {
+                if has_dep_segment(rel) || extra_external(rel) {
+                    return (false, pkg_for(rel));
                 }
                 return (true, String::new());
             }
-            if is_system_or_runtime_path(&norm) || !self.roots.is_empty() {
-                return (false, external_dir_pkg(&norm));
+            if is_system_or_runtime_path(norm) || !self.roots.is_empty() {
+                return (false, pkg_for(norm));
             }
-            return (true, String::new());
         }
-        // Relative path not inside dependency dirs -> workspace frame.
         (true, String::new())
     }
 
@@ -329,22 +338,7 @@ impl Classifier {
         if let Some(pkg) = python_site_pkg(&norm) {
             return (false, pkg);
         }
-        if has_dep_segment(&norm) || is_python_runtime_path(&norm) {
-            return (false, python_stdlib_pkg(&norm));
-        }
-        if is_absolute_path(&norm) {
-            if let Some(rel) = self.strip_workspace_root(&norm) {
-                if has_dep_segment(rel) || is_python_runtime_path(rel) {
-                    return (false, python_stdlib_pkg(rel));
-                }
-                return (true, String::new());
-            }
-            if is_system_or_runtime_path(&norm) || !self.roots.is_empty() {
-                return (false, python_stdlib_pkg(&norm));
-            }
-            return (true, String::new());
-        }
-        (true, String::new())
+        self.classify_norm_path(&norm, is_python_runtime_path, python_stdlib_pkg)
     }
 
     fn classify_java(&self, symbol: &str, source: &str) -> (bool, String) {
@@ -368,28 +362,17 @@ impl Classifier {
             return (false, go_pkg_label(func));
         }
         let norm = normalize_path(trimmed);
-        if norm.contains("/pkg/mod/") || has_dep_segment(&norm) {
-            return (false, go_pkg_label(func));
+        let (ws, pkg) = self.classify_norm_path(
+            &norm,
+            |p| p.contains("/pkg/mod/") || is_go_stdlib_path(p),
+            |_| go_pkg_label(func),
+        );
+        if !ws {
+            return (false, pkg);
         }
-        if is_go_stdlib_path(&norm) {
-            return (false, go_pkg_label(func));
-        }
-        if is_absolute_path(&norm) {
-            if let Some(rel) = self.strip_workspace_root(&norm) {
-                if has_dep_segment(rel) {
-                    return (false, go_pkg_label(func));
-                }
-                return (true, String::new());
-            }
-            if is_system_or_runtime_path(&norm) || !self.roots.is_empty() {
-                return (false, go_pkg_label(func));
-            }
-            if is_go_stdlib_symbol(func) {
-                return (false, go_pkg_label(func));
-            }
-            return (true, String::new());
-        }
-        if is_go_stdlib_symbol(func) {
+        if (!is_absolute_path(&norm) || self.strip_workspace_root(&norm).is_none())
+            && is_go_stdlib_symbol(func)
+        {
             return (false, go_pkg_label(func));
         }
         (true, String::new())
@@ -401,22 +384,15 @@ impl Classifier {
             if let Some(pkg) = rust_path_pkg(&norm) {
                 return (false, pkg);
             }
-            if has_dep_segment(&norm) || is_rust_external_path(&norm) {
-                return (false, rust_symbol_pkg(symbol));
+            let (ws, pkg) = self.classify_norm_path(
+                &norm,
+                |p| p == norm && is_rust_external_path(p),
+                |_| rust_symbol_pkg(symbol),
+            );
+            if !ws {
+                return (false, pkg);
             }
-            if is_absolute_path(&norm) {
-                if let Some(rel) = self.strip_workspace_root(&norm) {
-                    if has_dep_segment(rel) {
-                        return (false, rust_symbol_pkg(symbol));
-                    }
-                    return (true, String::new());
-                }
-                if is_system_or_runtime_path(&norm) || !self.roots.is_empty() {
-                    return (false, rust_symbol_pkg(symbol));
-                }
-                return (true, String::new());
-            }
-            if is_rust_runtime_shim(symbol) {
+            if !is_absolute_path(&norm) && is_rust_runtime_shim(symbol) {
                 return (false, rust_symbol_pkg(symbol));
             }
             return (true, String::new());
@@ -451,22 +427,7 @@ impl Classifier {
         if let Some(pkg) = dart_file_pkg(&norm) {
             return (false, pkg);
         }
-        if has_dep_segment(&norm) {
-            return (false, external_dir_pkg(&norm));
-        }
-        if is_absolute_path(&norm) {
-            if let Some(rel) = self.strip_workspace_root(&norm) {
-                if has_dep_segment(rel) {
-                    return (false, external_dir_pkg(rel));
-                }
-                return (true, String::new());
-            }
-            if is_system_or_runtime_path(&norm) || !self.roots.is_empty() {
-                return (false, external_dir_pkg(&norm));
-            }
-            return (true, String::new());
-        }
-        (true, String::new())
+        self.classify_norm_path(&norm, |_| false, external_dir_pkg)
     }
 }
 
@@ -607,28 +568,24 @@ impl StreamCollapser {
                     if saw_source && lines.len() == 2 && is_python_caret_line(plain, indent) {
                         has_redacted |= plain.contains("[redacted:");
                         lines.push((line_no, raw.to_owned(), marked));
-                        self.push_frame(
+                        self.emit_frame(
                             Runtime::Python,
-                            Frame {
-                                lines,
-                                is_workspace,
-                                has_redacted,
-                                pkg,
-                                indent: indent_str,
-                            },
-                            out,
-                        );
-                        return;
-                    }
-                    self.push_frame(
-                        Runtime::Python,
-                        Frame {
                             lines,
                             is_workspace,
                             has_redacted,
                             pkg,
-                            indent: indent_str,
-                        },
+                            indent_str,
+                            out,
+                        );
+                        return;
+                    }
+                    self.emit_frame(
+                        Runtime::Python,
+                        lines,
+                        is_workspace,
+                        has_redacted,
+                        pkg,
+                        indent_str,
                         out,
                     );
                 }
@@ -648,52 +605,36 @@ impl StreamCollapser {
                         let (is_workspace, pkg) =
                             self.classifier.classify_rust(&symbol, Some(path));
                         self.last_rust_index = Some(index);
-                        self.push_frame(
+                        self.emit_frame(
                             Runtime::Rust,
-                            Frame {
-                                lines: vec![
-                                    (p_line_no, p_raw, p_marked),
-                                    (line_no, raw.to_owned(), marked),
-                                ],
-                                is_workspace,
-                                has_redacted,
-                                pkg,
-                                indent: indent_str,
-                            },
+                            vec![
+                                (p_line_no, p_raw, p_marked),
+                                (line_no, raw.to_owned(), marked),
+                            ],
+                            is_workspace,
+                            has_redacted,
+                            pkg,
+                            indent_str,
                             out,
                         );
                         return;
                     }
-                    let in_rust_ctx = self.saw_rust_header
-                        || (self.run_runtime == Some(Runtime::Rust)
-                            && self
-                                .last_rust_index
-                                .is_some_and(|prev| index == prev.saturating_add(1)));
-                    if (in_rust_ctx && (had_leading_space || index >= 1000))
-                        || (had_leading_space && looks_like_rust_symbol(&symbol))
-                    {
+                    if self.is_rust_frame_candidate(index, had_leading_space, &symbol) {
                         let (is_workspace, pkg) = self.classifier.classify_rust(&symbol, None);
                         self.last_rust_index = Some(index);
-                        self.push_frame(
+                        self.emit_frame(
                             Runtime::Rust,
-                            Frame {
-                                lines: vec![(p_line_no, p_raw, p_marked)],
-                                is_workspace,
-                                has_redacted,
-                                pkg,
-                                indent: indent_str,
-                            },
+                            vec![(p_line_no, p_raw, p_marked)],
+                            is_workspace,
+                            has_redacted,
+                            pkg,
+                            indent_str,
                             out,
                         );
                     } else {
                         self.flush_run(out, true);
                         self.in_hunk = crate::floor::in_hunk(self.in_hunk, &p_plain);
-                        out.push(OutputLine {
-                            text: p_raw,
-                            range: (p_line_no, p_line_no),
-                            summary: false,
-                            marked: p_marked,
-                        });
+                        push_raw_line(out, p_raw, p_line_no, p_marked);
                     }
                 }
                 Pending::Go {
@@ -708,30 +649,23 @@ impl StreamCollapser {
                     if let Some(path) = parse_go_location(plain) {
                         has_redacted |= plain.contains("[redacted:");
                         let (is_workspace, pkg) = self.classifier.classify_go(&func, path);
-                        self.push_frame(
+                        self.emit_frame(
                             Runtime::Go,
-                            Frame {
-                                lines: vec![
-                                    (p_line_no, p_raw, p_marked),
-                                    (line_no, raw.to_owned(), marked),
-                                ],
-                                is_workspace,
-                                has_redacted,
-                                pkg,
-                                indent: indent_str,
-                            },
+                            vec![
+                                (p_line_no, p_raw, p_marked),
+                                (line_no, raw.to_owned(), marked),
+                            ],
+                            is_workspace,
+                            has_redacted,
+                            pkg,
+                            indent_str,
                             out,
                         );
                         return;
                     }
                     self.flush_run(out, true);
                     self.in_hunk = crate::floor::in_hunk(self.in_hunk, &p_plain);
-                    out.push(OutputLine {
-                        text: p_raw,
-                        range: (p_line_no, p_line_no),
-                        summary: false,
-                        marked: p_marked,
-                    });
+                    push_raw_line(out, p_raw, p_line_no, p_marked);
                 }
             }
         }
@@ -742,12 +676,7 @@ impl StreamCollapser {
             self.flush_run(out, true);
             self.saw_rust_header = false;
             self.last_rust_index = None;
-            out.push(OutputLine {
-                text: raw.to_owned(),
-                range: (line_no, line_no),
-                summary: false,
-                marked,
-            });
+            push_raw_line(out, raw.to_owned(), line_no, marked);
             return;
         }
 
@@ -760,12 +689,7 @@ impl StreamCollapser {
             self.flush_run(out, true);
             self.saw_rust_header = true;
             self.last_rust_index = None;
-            out.push(OutputLine {
-                text: raw.to_owned(),
-                range: (line_no, line_no),
-                summary: false,
-                marked,
-            });
+            push_raw_line(out, raw.to_owned(), line_no, marked);
             return;
         }
 
@@ -860,12 +784,7 @@ impl StreamCollapser {
         self.flush_run(out, true);
         self.saw_rust_header = false;
         self.last_rust_index = None;
-        out.push(OutputLine {
-            text: raw.to_owned(),
-            range: (line_no, line_no),
-            summary: false,
-            marked,
-        });
+        push_raw_line(out, raw.to_owned(), line_no, marked);
     }
 
     /// Flush all buffered frames and lookahead lines at end-of-stream or boundary.
@@ -880,15 +799,13 @@ impl StreamCollapser {
                     has_redacted,
                     ..
                 } => {
-                    self.push_frame(
+                    self.emit_frame(
                         Runtime::Python,
-                        Frame {
-                            lines,
-                            is_workspace,
-                            has_redacted,
-                            pkg,
-                            indent: indent_str,
-                        },
+                        lines,
+                        is_workspace,
+                        has_redacted,
+                        pkg,
+                        indent_str,
                         out,
                     );
                 }
@@ -903,34 +820,20 @@ impl StreamCollapser {
                     had_leading_space,
                     ..
                 } => {
-                    let in_rust_ctx = self.saw_rust_header
-                        || (self.run_runtime == Some(Runtime::Rust)
-                            && self
-                                .last_rust_index
-                                .is_some_and(|prev| index == prev.saturating_add(1)));
-                    if (in_rust_ctx && (had_leading_space || index >= 1000))
-                        || (had_leading_space && looks_like_rust_symbol(&symbol))
-                    {
+                    if self.is_rust_frame_candidate(index, had_leading_space, &symbol) {
                         let (is_workspace, pkg) = self.classifier.classify_rust(&symbol, None);
-                        self.push_frame(
+                        self.emit_frame(
                             Runtime::Rust,
-                            Frame {
-                                lines: vec![(line_no, raw, marked)],
-                                is_workspace,
-                                has_redacted,
-                                pkg,
-                                indent: indent_str,
-                            },
+                            vec![(line_no, raw, marked)],
+                            is_workspace,
+                            has_redacted,
+                            pkg,
+                            indent_str,
                             out,
                         );
                     } else {
                         self.flush_run(out, true);
-                        out.push(OutputLine {
-                            text: raw,
-                            range: (line_no, line_no),
-                            summary: false,
-                            marked,
-                        });
+                        push_raw_line(out, raw, line_no, marked);
                     }
                 }
                 Pending::Go {
@@ -940,18 +843,47 @@ impl StreamCollapser {
                     ..
                 } => {
                     self.flush_run(out, true);
-                    out.push(OutputLine {
-                        text: raw,
-                        range: (line_no, line_no),
-                        summary: false,
-                        marked,
-                    });
+                    push_raw_line(out, raw, line_no, marked);
                 }
             }
         }
         self.flush_run(out, true);
         self.saw_rust_header = false;
         self.last_rust_index = None;
+    }
+
+    fn is_rust_frame_candidate(&self, index: usize, had_leading_space: bool, symbol: &str) -> bool {
+        let in_rust_ctx = self.saw_rust_header
+            || (self.run_runtime == Some(Runtime::Rust)
+                && self
+                    .last_rust_index
+                    .is_some_and(|prev| index == prev.saturating_add(1)));
+        (in_rust_ctx && (had_leading_space || index >= 1000))
+            || (had_leading_space && looks_like_rust_symbol(symbol))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_frame(
+        &mut self,
+        runtime: Runtime,
+        lines: Vec<(usize, String, bool)>,
+        is_workspace: bool,
+        has_redacted: bool,
+        pkg: String,
+        indent: String,
+        out: &mut Vec<OutputLine>,
+    ) {
+        self.push_frame(
+            runtime,
+            Frame {
+                lines,
+                is_workspace,
+                has_redacted,
+                pkg,
+                indent,
+            },
+            out,
+        );
     }
 
     fn push_frame(&mut self, runtime: Runtime, frame: Frame, out: &mut Vec<OutputLine>) {
@@ -1039,14 +971,18 @@ impl StreamCollapser {
     }
 }
 
+fn push_raw_line(out: &mut Vec<OutputLine>, text: String, line_no: usize, marked: bool) {
+    out.push(OutputLine {
+        text,
+        range: (line_no, line_no),
+        summary: false,
+        marked,
+    });
+}
+
 fn emit_frame_owned(lines: Vec<(usize, String, bool)>, out: &mut Vec<OutputLine>) {
     for (line_no, text, marked) in lines {
-        out.push(OutputLine {
-            text,
-            range: (line_no, line_no),
-            summary: false,
-            marked,
-        });
+        push_raw_line(out, text, line_no, marked);
     }
 }
 

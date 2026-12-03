@@ -6625,18 +6625,7 @@ fn parse_nginx_blocks(text: &str) -> Option<Vec<BraceBlock>> {
                 i += 1;
             }
             b'}' => {
-                let (start, open_brace, children) = stack.pop()?;
-                let block = BraceBlock {
-                    start,
-                    open_brace,
-                    end: i + 1,
-                    children,
-                };
-                if let Some(parent) = stack.last_mut() {
-                    parent.2.push(block);
-                } else {
-                    roots.push(block);
-                }
+                close_brace_block(&mut stack, &mut roots, i + 1)?;
                 stmt_start = None;
                 i += 1;
             }
@@ -6943,18 +6932,7 @@ fn parse_caddy_blocks(text: &str) -> Option<Vec<BraceBlock>> {
             continue;
         }
         if b == b'}' && is_caddy_block_brace(bytes, i) {
-            let (start, open_brace, children) = stack.pop()?;
-            let block = BraceBlock {
-                start,
-                open_brace,
-                end: i + 1,
-                children,
-            };
-            if let Some(parent) = stack.last_mut() {
-                parent.2.push(block);
-            } else {
-                roots.push(block);
-            }
+            close_brace_block(&mut stack, &mut roots, i + 1)?;
             stmt_start = None;
             i += 1;
             continue;
@@ -6967,6 +6945,26 @@ fn parse_caddy_blocks(text: &str) -> Option<Vec<BraceBlock>> {
         return None;
     }
     Some(roots)
+}
+
+fn close_brace_block(
+    stack: &mut Vec<(usize, usize, Vec<BraceBlock>)>,
+    roots: &mut Vec<BraceBlock>,
+    end: usize,
+) -> Option<()> {
+    let (start, open_brace, children) = stack.pop()?;
+    let block = BraceBlock {
+        start,
+        open_brace,
+        end,
+        children,
+    };
+    if let Some(parent) = stack.last_mut() {
+        parent.2.push(block);
+    } else {
+        roots.push(block);
+    }
+    Some(())
 }
 
 fn caddy_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {

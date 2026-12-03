@@ -105,6 +105,14 @@ pub fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+pub fn plural_s(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 /// The interpreter named by a leading `#!` line, plus any options or environment
 /// variables an `env` form sets.
 #[derive(Debug, Default, PartialEq, Eq)]

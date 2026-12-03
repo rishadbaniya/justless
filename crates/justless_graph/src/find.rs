@@ -720,9 +720,7 @@ impl Found {
     }
 }
 
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
+use justless_core::text::plural;
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Result<()> {
     let term = matches.value_of("text").unwrap();

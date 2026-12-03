@@ -23,7 +23,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use justless_core::view_util::{StreamRangeTag, strip_ansi_cow, truncate_utf8_cow};
+use justless_core::view_util::{
+    StreamRangeTag, skip_global_flags, strip_ansi_cow, truncate_utf8_cow,
+};
 
 /// Maximum single line length accepted (matches `logview::MAX_LINE_BYTES`).
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -137,7 +139,6 @@ const DOCKERFILE_INSTRUCTIONS: &[&str] = &[
 /// Whether `words` invoke a supported container image build command in a
 /// display-oriented mode (excluding `-q`/`--quiet`, `--progress=rawjson`,
 /// `--progress=quiet`, `--help`, and `buildx bake --print`).
-#[allow(dead_code)]
 pub fn is_build_command(words: &[&str]) -> bool {
     matches!(classify_command(words), CommandMatch::Build)
 }
@@ -148,7 +149,6 @@ pub fn is_build_command(words: &[&str]) -> bool {
 /// Fails closed (`false`) if `command` requests machine-formatted/quiet output
 /// or if `stdout`/`stderr` do not clearly contain BuildKit or classic Docker
 /// build output.
-#[allow(dead_code)]
 pub fn matches(command: &[String], stdout: &str, stderr: &str) -> bool {
     let refs: Vec<&str> = command.iter().map(String::as_str).collect();
     matches_words(&refs, stdout, stderr)
@@ -156,7 +156,6 @@ pub fn matches(command: &[String], stdout: &str, stderr: &str) -> bool {
 
 /// Slice-of-`&str` variant of [`matches`] for callers such as `capture.rs` and
 /// `postroute.rs`.
-#[allow(dead_code)]
 pub fn matches_words(words: &[&str], stdout: &str, stderr: &str) -> bool {
     let cmd_match = classify_command(words);
     if cmd_match == CommandMatch::Disallowed {
@@ -175,7 +174,6 @@ pub fn matches_words(words: &[&str], stdout: &str, stderr: &str) -> bool {
 /// - the streams do not clearly match BuildKit or classic Docker build output,
 /// - the rendered report cannot fit within `budget`, or
 /// - the rendered report is not strictly smaller than `stdout.len() + stderr.len()`.
-#[allow(dead_code)]
 pub fn format(stdout: &str, stderr: &str, exit_code: Option<i32>, budget: usize) -> Option<String> {
     format_inner(stdout, stderr, exit_code, budget, false, None)
 }
@@ -183,7 +181,6 @@ pub fn format(stdout: &str, stderr: &str, exit_code: Option<i32>, budget: usize)
 /// Command-aware compaction entrypoint: rejects machine/quiet build flags, uses
 /// command context to tune detection and header labeling (e.g. `podman build`),
 /// and fails closed on non-build output.
-#[allow(dead_code)]
 pub fn format_for_command(
     words: &[&str],
     stdout: &str,
@@ -354,7 +351,7 @@ fn command_tool_label(words: &[&str]) -> Option<&'static str> {
     }
 }
 
-fn skip_container_global_opts<'a>(mut args: &'a [&'a str]) -> &'a [&'a str] {
+fn skip_container_global_opts<'a>(args: &'a [&'a str]) -> &'a [&'a str] {
     const VALUED: &[&str] = &[
         "-H",
         "--host",
@@ -384,38 +381,11 @@ fn skip_container_global_opts<'a>(mut args: &'a [&'a str]) -> &'a [&'a str] {
         "--remote",
         "--rootless-cni",
     ];
-    while let Some((&arg, rest)) = args.split_first() {
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v)));
-        if VALUED.contains(&key) {
-            if inline.is_some() {
-                args = rest;
-            } else if rest.first().is_some_and(|v| !v.starts_with('-')) {
-                args = &rest[1..];
-            } else {
-                break;
-            }
-        } else if FLAGS.contains(&arg) {
-            args = rest;
-        } else {
-            break;
-        }
-    }
-    args
+    skip_global_flags(args, VALUED, FLAGS)
 }
 
-fn skip_buildx_global_opts<'a>(mut args: &'a [&'a str]) -> &'a [&'a str] {
-    while let Some((&arg, rest)) = args.split_first() {
-        if arg == "--builder" && rest.first().is_some_and(|v| !v.starts_with('-')) {
-            args = &rest[1..];
-        } else if arg.starts_with("--builder=") || arg == "--debug" || arg == "-D" {
-            args = rest;
-        } else {
-            break;
-        }
-    }
-    args
+fn skip_buildx_global_opts<'a>(args: &'a [&'a str]) -> &'a [&'a str] {
+    skip_global_flags(args, &["--builder"], &["--debug", "-D"])
 }
 
 fn classify_compose_subcommand(mut args: &[&str]) -> CommandMatch {

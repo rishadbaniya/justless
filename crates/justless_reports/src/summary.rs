@@ -768,41 +768,27 @@ impl Parser {
             );
         if ws_only {
             file.whitespace_hunk_firsts.push(hunk.first);
-            let Some(hunks) = file.hunks.as_mut() else {
+            if file.hunks.is_none() {
                 return;
-            };
+            }
             let folded_header = format!(
                 "{} (whitespace/indent only, -{} +{} lines) [stdout:{}-{}]",
                 hunk.header, hunk.ws_deleted, hunk.ws_added, hunk.first, hunk.last
             );
-            let added_bytes = folded_header.len() + 1;
-            if file.is_lockfile {
-                if file.buffered_bytes + added_bytes > LOCKFILE_BUFFER_CAP {
-                    file.hunks = None;
-                    return;
-                }
-                file.buffered_bytes += added_bytes;
-            } else if file.is_svg {
-                if *compact_bytes + added_bytes > COMPACT_BUFFER_CAP {
-                    file.svg_overflowed = true;
-                    file.hunks = None;
-                    return;
-                }
-                *compact_bytes += added_bytes;
-                file.buffered_bytes += added_bytes;
-            } else {
-                if *compact_bytes + added_bytes > COMPACT_BUFFER_CAP {
-                    *compact_overflowed = true;
-                    file.hunks = None;
-                    return;
-                }
-                *compact_bytes += added_bytes;
-                file.buffered_bytes += added_bytes;
+            if !Self::reserve_compact_bytes(
+                file,
+                folded_header.len() + 1,
+                compact_bytes,
+                compact_overflowed,
+            ) {
+                return;
             }
-            hunks.push(CompactHunk {
-                header: folded_header,
-                lines: Vec::new(),
-            });
+            if let Some(hunks) = file.hunks.as_mut() {
+                hunks.push(CompactHunk {
+                    header: folded_header,
+                    lines: Vec::new(),
+                });
+            }
             return;
         }
         if hunk.raw_overflowed {
@@ -814,41 +800,51 @@ impl Parser {
             }
             return;
         }
-        let Some(hunks) = file.hunks.as_mut() else {
+        if file.hunks.is_none() {
             return;
-        };
+        }
         hunk.ws_block_rem.clear();
         hunk.ws_block_add.clear();
         let trimmed = trim_hunk_context(&hunk.raw_lines, hunk.combined_parents);
         let added_bytes: usize =
             hunk.header.len() + 1 + trimmed.iter().map(|l| l.len() + 1).sum::<usize>();
+        if !Self::reserve_compact_bytes(file, added_bytes, compact_bytes, compact_overflowed) {
+            return;
+        }
+        if let Some(hunks) = file.hunks.as_mut() {
+            hunks.push(CompactHunk {
+                header: hunk.header,
+                lines: trimmed,
+            });
+        }
+    }
+
+    fn reserve_compact_bytes(
+        file: &mut ActiveDiffFile,
+        added_bytes: usize,
+        compact_bytes: &mut usize,
+        compact_overflowed: &mut bool,
+    ) -> bool {
         if file.is_lockfile {
             if file.buffered_bytes + added_bytes > LOCKFILE_BUFFER_CAP {
                 file.hunks = None;
-                return;
+                return false;
             }
             file.buffered_bytes += added_bytes;
-        } else if file.is_svg {
-            if *compact_bytes + added_bytes > COMPACT_BUFFER_CAP {
-                file.svg_overflowed = true;
-                file.hunks = None;
-                return;
-            }
-            *compact_bytes += added_bytes;
-            file.buffered_bytes += added_bytes;
-        } else {
-            if *compact_bytes + added_bytes > COMPACT_BUFFER_CAP {
-                *compact_overflowed = true;
-                file.hunks = None;
-                return;
-            }
-            *compact_bytes += added_bytes;
-            file.buffered_bytes += added_bytes;
+            return true;
         }
-        hunks.push(CompactHunk {
-            header: hunk.header,
-            lines: trimmed,
-        });
+        if *compact_bytes + added_bytes > COMPACT_BUFFER_CAP {
+            if file.is_svg {
+                file.svg_overflowed = true;
+            } else {
+                *compact_overflowed = true;
+            }
+            file.hunks = None;
+            return false;
+        }
+        *compact_bytes += added_bytes;
+        file.buffered_bytes += added_bytes;
+        true
     }
 
     fn finish_diff_file(&mut self) {
@@ -3807,115 +3803,7 @@ fn parse_pulumi_diff_field(trimmed: &str) -> Option<&str> {
     (!key.is_empty() && !key.contains(' ')).then_some(key)
 }
 
-// ---------------------------------------------------------------------------
-// Semantic whitespace / reindent diff helpers
-// ---------------------------------------------------------------------------
-
-/// Files where leading indentation is semantically significant: only trailing
-/// whitespace differences may be folded, NEVER leading indentation changes.
-fn is_indent_significant_path(path: &str) -> bool {
-    let Some(name) = std::path::Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-    else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("makefile")
-        || name.eq_ignore_ascii_case("gnumakefile")
-        || starts_with_ignore_ascii_case(name, "makefile.")
-        || [
-            ".py", ".pyi", ".yml", ".yaml", ".mk", ".haml", ".pug", ".nim", ".hs", ".lhs",
-        ]
-        .iter()
-        .any(|ext| {
-            name.len() >= ext.len()
-                && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
-        })
-}
-
-fn is_ws_only_block(rem: &[String], add: &[String], indent_significant: bool) -> bool {
-    if rem.is_empty() && add.is_empty() {
-        return true;
-    }
-    if indent_significant {
-        return rem.len() == add.len()
-            && rem.iter().zip(add.iter()).all(|(r, a)| {
-                r.trim_end_matches([' ', '\t', '\r']) == a.trim_end_matches([' ', '\t', '\r'])
-            });
-    }
-    let mut r_iter = rem
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.trim_matches([' ', '\t', '\r']).is_empty());
-    let mut a_iter = add
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.trim_matches([' ', '\t', '\r']).is_empty());
-    loop {
-        match (r_iter.next(), a_iter.next()) {
-            (Some(r), Some(a)) => {
-                if !ws_only_line_eq(r, a) {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
-
-fn ws_only_line_eq(r: &str, a: &str) -> bool {
-    let rt = r.trim_matches([' ', '\t', '\r']);
-    let at = a.trim_matches([' ', '\t', '\r']);
-    if rt == at {
-        return true;
-    }
-    normalize_ws_outside_quotes(rt) == normalize_ws_outside_quotes(at)
-}
-
-/// Collapse runs of horizontal whitespace (`' '`, `'\t'`) outside quoted literals
-/// into a single space while preserving exact characters inside `"..."`, `'...'`
-/// and `` `...` `` so string-literal whitespace edits are never folded.
-fn normalize_ws_outside_quotes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut pending_space = false;
-    let mut prev: Option<char> = None;
-    for (idx, c) in s.char_indices() {
-        if let Some(q) = quote {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' && q != '`' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
-            }
-        } else if matches!(c, ' ' | '\t' | '\r') {
-            pending_space = true;
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(c);
-            if matches!(c, '"' | '`') {
-                quote = Some(c);
-            } else if c == '\'' {
-                let rest = &s[idx + 1..];
-                if let Some(next_sq) = rest.find('\'') {
-                    let inside = &rest[..next_sq];
-                    if !(matches!(prev, Some('&' | '<')) && inside.contains(['>', '&', '('])) {
-                        quote = Some('\'');
-                    }
-                }
-            }
-        }
-        prev = Some(c);
-    }
-    out
-}
+use justless_core::view_util::{is_indent_significant_path, is_ws_only_block};
 
 /// Verbose pytest failure line (`tests/test_a.py::test_x FAILED [ 50%]`) when
 /// `--no-summary` / `-rN` omits the short test summary block.

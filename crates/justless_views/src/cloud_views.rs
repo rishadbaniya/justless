@@ -24,6 +24,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use justless_core::view_util::{
+    collapse_spaces, contains_ascii_ci_str as contains_ascii_icase, has_flag, has_flag_value,
+    program_name as basename, short_slice as clip, skip_global_flags as skip_flags,
+    split_clean_lines, stdout_tag as range_tag,
+};
 use regex::Regex;
 
 /// Refuse inputs with pathologically long single lines (matches `capture::SCAN_LINE_LIMIT`).
@@ -93,23 +98,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
         return None;
     }
     let kind = classify_words(words)?;
-    let has_ansi = text.contains('\x1b');
-    let mut lines: Vec<Cow<'_, str>> = Vec::with_capacity((text.len() / 48).clamp(16, 16_384));
-    for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let clean = if has_ansi && line.contains('\x1b') {
-            justless_core::text::ANSI.replace_all(line, "")
-        } else {
-            Cow::Borrowed(line)
-        };
-        if clean.len() >= MAX_LINE_BYTES {
-            return None;
-        }
-        lines.push(clean);
-    }
-    if lines.is_empty() {
-        return None;
-    }
+    let lines = split_clean_lines(text, MAX_LINE_BYTES)?;
     let rendered = match kind {
         ViewKind::KubeDiff(label) => format_kube_diff(&lines, label, max_bytes),
         ViewKind::HelmManifest(label) => format_helm_manifest(&lines, label, max_bytes),
@@ -119,37 +108,6 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
         }
     }?;
     (rendered.len() <= max_bytes && rendered.len() < text.len()).then_some(rendered)
-}
-
-fn basename(program: &str) -> &str {
-    Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(program)
-}
-
-fn skip_flags<'a>(mut args: &'a [&'a str], valued: &[&str], boolean: &[&str]) -> &'a [&'a str] {
-    while let Some((&arg, rest)) = args.split_first() {
-        if valued.contains(&arg) && rest.first().is_some_and(|v| !v.starts_with('-')) {
-            args = &rest[1..];
-        } else if let Some((flag, _)) = arg.split_once('=')
-            && valued.contains(&flag)
-        {
-            args = rest;
-        } else if boolean.contains(&arg) {
-            args = rest;
-        } else {
-            break;
-        }
-    }
-    args
-}
-
-fn has_flag(args: &[&str], blocked: &[&str]) -> bool {
-    args.iter().any(|&arg| {
-        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-        blocked.contains(&flag)
-    })
 }
 
 fn flag_value<'a>(args: &'a [&'a str], flags: &[&str]) -> Option<&'a str> {
@@ -164,23 +122,6 @@ fn flag_value<'a>(args: &'a [&'a str], flags: &[&str]) -> Option<&'a str> {
         }
     }
     None
-}
-
-fn has_flag_value(args: &[&str], flags: &[&str], values: &[&str]) -> bool {
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if let Some((flag, val)) = arg.split_once('=') {
-            if flags.contains(&flag) && values.iter().any(|v| val.eq_ignore_ascii_case(v)) {
-                return true;
-            }
-        } else if flags.contains(&arg)
-            && let Some(val) = iter.next()
-            && values.iter().any(|v| val.eq_ignore_ascii_case(v))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn classify_words(words: &[&str]) -> Option<ViewKind> {
@@ -380,24 +321,6 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RangeTag(usize, usize);
-
-impl std::fmt::Display for RangeTag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0 == self.1 {
-            write!(f, "[stdout:{}]", self.0)
-        } else {
-            write!(f, "[stdout:{}-{}]", self.0, self.1)
-        }
-    }
-}
-
-#[inline]
-fn range_tag(first: usize, last: usize) -> RangeTag {
-    RangeTag(first, last)
-}
-
 #[inline]
 fn indent_of(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
@@ -470,62 +393,11 @@ fn unquote_yaml(raw: &str) -> &str {
     plain
 }
 
-fn collapse_spaces(s: &str) -> Cow<'_, str> {
-    let trimmed = s.trim();
-    if !trimmed.contains("  ")
-        && !trimmed.contains('\t')
-        && !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-    {
-        return Cow::Borrowed(trimmed);
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    for (idx, part) in trimmed.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        out.push_str(part);
-    }
-    Cow::Owned(out)
-}
-
-#[inline]
-fn contains_ascii_icase(haystack: &str, needle_upper: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_upper.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if h.len() < n.len() {
-        return false;
-    }
-    let first_hi = n[0];
-    let first_lo = first_hi.to_ascii_lowercase();
-    let limit = h.len() - n.len();
-    let mut i = 0;
-    while i <= limit {
-        let b = h[i];
-        if (b == first_hi || b == first_lo) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 #[inline]
 fn ends_with_ascii_icase(haystack: &str, suffix: &str) -> bool {
     haystack.len() >= suffix.len()
         && haystack.as_bytes()[haystack.len() - suffix.len()..]
             .eq_ignore_ascii_case(suffix.as_bytes())
-}
-
-fn clip(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..s.floor_char_boundary(max)]
-    }
 }
 
 fn human_bytes_bin(bytes: u64) -> String {
@@ -4012,6 +3884,38 @@ fn is_cfn_status_token(s: &str) -> bool {
             || t.ends_with("_SKIPPED"))
 }
 
+fn parse_span_table_rows<'a>(
+    lines: &'a [Cow<'a, str>],
+    start_idx: usize,
+    headers: Vec<Cow<'a, str>>,
+    spans: &[(usize, Option<usize>)],
+    mut warnings: Vec<(usize, &'a str)>,
+    skip_listed_footer: bool,
+) -> Option<ParsedCloudTable<'a>> {
+    let mut rows = Vec::with_capacity(lines.len().saturating_sub(start_idx));
+    for (offset, line) in lines[start_idx..].iter().enumerate() {
+        let line_no = start_idx + 1 + offset;
+        let raw = line.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || (skip_listed_footer && trimmed.starts_with("Listed ")) {
+            continue;
+        }
+        if is_warning_or_error(raw) {
+            warnings.push((line_no, trimmed));
+            continue;
+        }
+        let cells = slice_by_char_spans(raw, spans);
+        if cells.iter().any(|c| !c.is_empty()) {
+            rows.push(CloudRow { line_no, cells });
+        }
+    }
+    (!rows.is_empty()).then_some(ParsedCloudTable {
+        headers,
+        rows,
+        warnings,
+    })
+}
+
 /// Parse `az ... -o table` output with dashed column underline on row 2.
 fn parse_az_dashed_table<'a>(lines: &'a [Cow<'a, str>]) -> Option<ParsedCloudTable<'a>> {
     let mut warnings = Vec::new();
@@ -4034,37 +3938,12 @@ fn parse_az_dashed_table<'a>(lines: &'a [Cow<'a, str>]) -> Option<ParsedCloudTab
         return None;
     }
     let h_idx = header_idx?;
-    let dash_line = lines[h_idx + 1].as_ref();
-    let spans = dash_char_spans(dash_line);
+    let spans = dash_char_spans(lines[h_idx + 1].as_ref());
     if spans.len() < 2 {
         return None;
     }
     let headers = slice_by_char_spans(lines[h_idx].as_ref(), &spans);
-    let mut rows = Vec::with_capacity(lines.len().saturating_sub(h_idx + 2));
-    for (offset, line) in lines[h_idx + 2..].iter().enumerate() {
-        let line_no = h_idx + 3 + offset;
-        let raw = line.as_ref();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if is_warning_or_error(raw) {
-            warnings.push((line_no, trimmed));
-            continue;
-        }
-        let cells = slice_by_char_spans(raw, &spans);
-        if cells.iter().any(|c| !c.is_empty()) {
-            rows.push(CloudRow { line_no, cells });
-        }
-    }
-    if rows.is_empty() {
-        return None;
-    }
-    Some(ParsedCloudTable {
-        headers,
-        rows,
-        warnings,
-    })
+    parse_span_table_rows(lines, h_idx + 2, headers, &spans, warnings, false)
 }
 
 fn is_az_dash_line(line: &str) -> bool {
@@ -4086,12 +3965,11 @@ fn dash_char_spans(dash_line: &str) -> Vec<(usize, Option<usize>)> {
             in_dash = false;
         }
     }
-    let mut spans = Vec::with_capacity(starts.len());
-    for i in 0..starts.len() {
-        let end = starts.get(i + 1).copied();
-        spans.push((starts[i], end));
-    }
-    spans
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, starts.get(i + 1).copied()))
+        .collect()
 }
 
 /// Parse whitespace-aligned display tables (`gcloud ... list`, etc.) using char
@@ -4138,37 +4016,12 @@ fn parse_columnar_table<'a>(lines: &'a [Cow<'a, str>]) -> Option<ParsedCloudTabl
         headers.insert(0, Cow::Borrowed("READY"));
         starts.insert(0, 0);
     }
-
-    let mut spans = Vec::with_capacity(starts.len());
-    for i in 0..starts.len() {
-        spans.push((starts[i], starts.get(i + 1).copied()));
-    }
-
-    let mut rows = Vec::with_capacity(lines.len().saturating_sub(h_idx + 1));
-    for (offset, line) in lines[h_idx + 1..].iter().enumerate() {
-        let line_no = h_idx + 2 + offset;
-        let raw = line.as_ref();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Listed ") {
-            continue;
-        }
-        if is_warning_or_error(raw) {
-            warnings.push((line_no, trimmed));
-            continue;
-        }
-        let cells = slice_by_char_spans(raw, &spans);
-        if cells.iter().any(|c| !c.is_empty()) {
-            rows.push(CloudRow { line_no, cells });
-        }
-    }
-    if rows.is_empty() {
-        return None;
-    }
-    Some(ParsedCloudTable {
-        headers,
-        rows,
-        warnings,
-    })
+    let spans: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, starts.get(i + 1).copied()))
+        .collect();
+    parse_span_table_rows(lines, h_idx + 1, headers, &spans, warnings, true)
 }
 
 fn looks_like_table_header(line: &str) -> bool {

@@ -253,6 +253,282 @@ pub fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+/// Global value-bearing flags shared by `kubectl` and `oc` command classifiers.
+pub const KUBECTL_VALUE_FLAGS: &[&str] = &[
+    "-n",
+    "--namespace",
+    "--context",
+    "--kubeconfig",
+    "--cluster",
+    "--user",
+    "--as",
+    "--as-group",
+    "--request-timeout",
+    "-v",
+    "--v",
+];
+
+/// File-name basename of a CLI program invocation (falling back to `program`).
+#[inline]
+pub fn program_name(program: &str) -> &str {
+    std::path::Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+}
+
+/// Skip leading global CLI options (`-f val`, `--flag=val`, or boolean flags)
+/// before a subcommand.
+pub fn skip_global_flags<'a>(
+    mut args: &'a [&'a str],
+    valued: &[&str],
+    boolean: &[&str],
+) -> &'a [&'a str] {
+    while let Some((&arg, rest)) = args.split_first() {
+        if valued.contains(&arg) && rest.first().is_some_and(|v| !v.starts_with('-')) {
+            args = &rest[1..];
+        } else if let Some((flag, _)) = arg.split_once('=')
+            && valued.contains(&flag)
+        {
+            args = rest;
+        } else if boolean.contains(&arg) {
+            args = rest;
+        } else {
+            break;
+        }
+    }
+    args
+}
+
+/// Whether `args` contains any flag in `blocked` (matching `--flag=val` by name).
+#[inline]
+pub fn has_flag(args: &[&str], blocked: &[&str]) -> bool {
+    args.iter().any(|&arg| {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        blocked.contains(&flag)
+    })
+}
+
+/// Whether `args` passes any flag in `flags` with a value matching `values`
+/// (ASCII case-insensitively), in either `--flag=val` or `--flag val` form.
+pub fn has_flag_value(args: &[&str], flags: &[&str], values: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if let Some((flag, val)) = arg.split_once('=') {
+            if flags.contains(&flag) && values.iter().any(|v| val.eq_ignore_ascii_case(v)) {
+                return true;
+            }
+        } else if flags.contains(&arg)
+            && let Some(val) = iter.next()
+            && values.iter().any(|v| val.eq_ignore_ascii_case(v))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `args` passes a help/version/watch/machine-format flag that disables
+/// human-readable linter compaction.
+pub fn has_non_human_lint_flag(args: &[&str], reject_write_and_machine: bool) -> bool {
+    const MACHINE_FORMATS: &[&str] = &[
+        "json",
+        "jsonl",
+        "ndjson",
+        "sarif",
+        "xml",
+        "checkstyle",
+        "junit",
+        "github",
+        "gitlab",
+        "rdjson",
+        "yaml",
+        "machine",
+    ];
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        match flag {
+            "-h" | "--help" | "-V" | "--version" | "--json" | "--xml" | "--sarif"
+            | "--checkstyle" | "--watch" | "-w" => return true,
+            "--write" | "--machine" if reject_write_and_machine => return true,
+            "-f" | "--format" | "-format" | "--error-format" | "--formatter" | "--reporter"
+            | "--output-format" => {
+                let val = inline.or_else(|| iter.next()).unwrap_or("");
+                if any_eq_ascii_ci(val, MACHINE_FORMATS) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Split `text` into CR-trimmed, ANSI-stripped lines, returning `None` if empty
+/// or if any line reaches `max_line_bytes`.
+pub fn split_clean_lines(text: &str, max_line_bytes: usize) -> Option<Vec<Cow<'_, str>>> {
+    let has_ansi = text.contains('\x1b');
+    let mut lines: Vec<Cow<'_, str>> = Vec::with_capacity((text.len() / 48).clamp(16, 16_384));
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let clean = if has_ansi {
+            strip_ansi_cow(line)
+        } else {
+            Cow::Borrowed(line)
+        };
+        if clean.len() >= max_line_bytes {
+            return None;
+        }
+        lines.push(clean);
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// Trim `s` and collapse internal runs of whitespace to single ASCII spaces,
+/// borrowing with zero allocation when already normalized.
+pub fn collapse_spaces(s: &str) -> Cow<'_, str> {
+    let trimmed = s.trim();
+    if !trimmed.contains("  ")
+        && !trimmed.contains('\t')
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+    {
+        return Cow::Borrowed(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for (idx, part) in trimmed.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    Cow::Owned(out)
+}
+
+/// Whether leading indentation is semantically significant for `path` (only
+/// trailing whitespace differences may be folded, never leading indentation).
+pub fn is_indent_significant_path(path: &str) -> bool {
+    let Some(name) = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("makefile")
+        || name.eq_ignore_ascii_case("gnumakefile")
+        || starts_with_ascii_ci(name, "makefile.")
+        || [
+            ".py", ".pyi", ".yml", ".yaml", ".mk", ".haml", ".pug", ".nim", ".hs", ".lhs",
+        ]
+        .iter()
+        .any(|ext| {
+            name.len() >= ext.len()
+                && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        })
+}
+
+/// Whether removed and added diff line blocks differ only in whitespace outside
+/// quoted literals (or only trailing whitespace when `indent_significant`).
+pub fn is_ws_only_block(rem: &[String], add: &[String], indent_significant: bool) -> bool {
+    if rem.is_empty() && add.is_empty() {
+        return true;
+    }
+    if indent_significant {
+        return rem.len() == add.len()
+            && rem.iter().zip(add.iter()).all(|(r, a)| {
+                r.trim_end_matches([' ', '\t', '\r']) == a.trim_end_matches([' ', '\t', '\r'])
+            });
+    }
+    let mut r_iter = rem
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim_matches([' ', '\t', '\r']).is_empty());
+    let mut a_iter = add
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim_matches([' ', '\t', '\r']).is_empty());
+    loop {
+        match (r_iter.next(), a_iter.next()) {
+            (Some(r), Some(a)) => {
+                if !ws_only_line_eq(r, a) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn ws_only_line_eq(r: &str, a: &str) -> bool {
+    let rt = r.trim_matches([' ', '\t', '\r']);
+    let at = a.trim_matches([' ', '\t', '\r']);
+    rt == at || normalize_ws_outside_quotes(rt) == normalize_ws_outside_quotes(at)
+}
+
+/// Collapse runs of horizontal whitespace (`' '`, `'\t'`) outside quoted literals
+/// into a single space while preserving exact characters inside `"..."`, `'...'`
+/// and `` `...` `` so string-literal whitespace edits are never folded.
+fn normalize_ws_outside_quotes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut pending_space = false;
+    let mut prev: Option<char> = None;
+    for (idx, c) in s.char_indices() {
+        if let Some(q) = quote {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q != '`' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if matches!(c, ' ' | '\t' | '\r') {
+            pending_space = true;
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+            if matches!(c, '"' | '`') {
+                quote = Some(c);
+            } else if c == '\'' {
+                let rest = &s[idx + 1..];
+                if let Some(next_sq) = rest.find('\'') {
+                    let inside = &rest[..next_sq];
+                    if !(matches!(prev, Some('&' | '<')) && inside.contains(['>', '&', '('])) {
+                        quote = Some('\'');
+                    }
+                }
+            }
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// Like [`has_flag`], optionally also rejecting attached `-o<fmt>` forms.
+#[inline]
+pub fn has_blocked_flag(tail: &[&str], blocked: &[&str], reject_attached_o: bool) -> bool {
+    tail.iter().any(|&arg| {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        blocked.contains(&flag)
+            || (reject_attached_o
+                && arg.starts_with("-o")
+                && arg.len() > 2
+                && !arg.starts_with("--"))
+    })
+}
+
 /// Shared rustc lint classifier (rustc names a lint only on its first
 /// diagnostic and omits it under `--message-format=short`).
 pub fn rustc_lint(message: &str, include_deprecated: bool) -> Option<&'static str> {

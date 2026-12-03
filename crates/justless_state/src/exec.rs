@@ -1057,21 +1057,7 @@ fn shape_json_view(text: &str, max_bytes: usize, group: bool) -> Option<Vec<u8>>
         .filter(|view| view.len() < text.len() && view.len() <= max_bytes)
 }
 
-fn strip_ansi(text: &str) -> Cow<'_, str> {
-    if !text.contains('\x1b') {
-        return Cow::Borrowed(text);
-    }
-    crate::capture::ANSI.replace_all(text, "")
-}
-
-fn decimal_digits(mut n: usize) -> usize {
-    let mut digits = 1;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
-}
+use justless_core::view_util::{decimal_digits, strip_ansi_cow as strip_ansi};
 
 /// Clips a `jsonview` rendering at whole lines to `max_bytes`, keeping the legend,
 /// header, and whole rows unless too little would fit.

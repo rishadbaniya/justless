@@ -32,7 +32,6 @@ pub struct Heading {
 
 /// A heading and its section, which runs until the next heading of the same
 /// or a higher level.
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Section {
     pub heading: Heading,
@@ -111,7 +110,6 @@ fn section_ends(headings: &[Heading], total_lines: usize) -> Vec<usize> {
 }
 
 /// The sections of a Markdown file, in heading order.
-#[allow(dead_code)]
 pub fn sections<S: AsRef<str>>(lines: &[S]) -> Vec<Section> {
     let headings = headings(lines);
     let ends = section_ends(&headings, lines.len());
@@ -337,6 +335,27 @@ fn closes_fence_raw(raw: &str, marker: u8, width: usize) -> bool {
 }
 
 impl<'a> Scanner<'a> {
+    fn close_fence(&mut self, number: usize) {
+        if let Leaf::Fence {
+            first,
+            label,
+            top_level,
+            ..
+        } = std::mem::take(&mut self.leaf)
+        {
+            let end = number + 1;
+            if self.collect_blocks && top_level && end - first >= MIN_CODE_LINES {
+                self.blocks.push(OutlineBlock {
+                    kind: BlockKind::Code,
+                    name: label,
+                    first,
+                    header_last: first,
+                    end,
+                });
+            }
+        }
+    }
+
     fn line(&mut self, number: usize, line: &'a str) {
         let raw = line.strip_suffix('\r').unwrap_or(line);
         // Top-level fences and HTML blocks can often be decided on raw bytes
@@ -344,24 +363,8 @@ impl<'a> Scanner<'a> {
         if self.containers.is_empty() {
             match &self.leaf {
                 Leaf::Fence { marker, width, .. } => {
-                    if closes_fence_raw(raw, *marker, *width)
-                        && let Leaf::Fence {
-                            first,
-                            label,
-                            top_level,
-                            ..
-                        } = std::mem::take(&mut self.leaf)
-                    {
-                        let end = number + 1;
-                        if self.collect_blocks && top_level && end - first >= MIN_CODE_LINES {
-                            self.blocks.push(OutlineBlock {
-                                kind: BlockKind::Code,
-                                name: label,
-                                first,
-                                header_last: first,
-                                end,
-                            });
-                        }
+                    if closes_fence_raw(raw, *marker, *width) {
+                        self.close_fence(number);
                     }
                     return;
                 }
@@ -408,25 +411,8 @@ impl<'a> Scanner<'a> {
             match self.leaf {
                 Leaf::Fence { marker, width, .. } => {
                     let (indent, next) = indentation(text, at);
-                    if indent <= 3
-                        && closes_fence(&text[next..], marker, width)
-                        && let Leaf::Fence {
-                            first,
-                            label,
-                            top_level,
-                            ..
-                        } = std::mem::take(&mut self.leaf)
-                    {
-                        let end = number + 1;
-                        if self.collect_blocks && top_level && end - first >= MIN_CODE_LINES {
-                            self.blocks.push(OutlineBlock {
-                                kind: BlockKind::Code,
-                                name: label,
-                                first,
-                                header_last: first,
-                                end,
-                            });
-                        }
+                    if indent <= 3 && closes_fence(&text[next..], marker, width) {
+                        self.close_fence(number);
                     }
                     return;
                 }
@@ -591,36 +577,8 @@ impl<'a> Scanner<'a> {
                     {
                         return;
                     }
-                    if let Some((padding, empty)) = list_marker(rest, paragraph) {
-                        self.start(&mut matched, Leaf::None);
-                        self.containers.push(Container::Item {
-                            width: indent + padding,
-                            filled: !empty,
-                        });
-                        matched += 1;
-                        at = if empty { text.len() } else { next + padding };
-                        (paragraph, lazy) = (false, false);
-                        continue;
-                    }
                 }
-                b'*' => {
-                    if thematic_break(rest) {
-                        self.start(&mut matched, Leaf::None);
-                        return;
-                    }
-                    if let Some((padding, empty)) = list_marker(rest, paragraph) {
-                        self.start(&mut matched, Leaf::None);
-                        self.containers.push(Container::Item {
-                            width: indent + padding,
-                            filled: !empty,
-                        });
-                        matched += 1;
-                        at = if empty { text.len() } else { next + padding };
-                        (paragraph, lazy) = (false, false);
-                        continue;
-                    }
-                }
-                b'_' => {
+                b'*' | b'_' => {
                     if thematic_break(rest) {
                         self.start(&mut matched, Leaf::None);
                         return;
@@ -636,20 +594,20 @@ impl<'a> Scanner<'a> {
                         return;
                     }
                 }
-                b'+' | b'0'..=b'9' => {
-                    if let Some((padding, empty)) = list_marker(rest, paragraph) {
-                        self.start(&mut matched, Leaf::None);
-                        self.containers.push(Container::Item {
-                            width: indent + padding,
-                            filled: !empty,
-                        });
-                        matched += 1;
-                        at = if empty { text.len() } else { next + padding };
-                        (paragraph, lazy) = (false, false);
-                        continue;
-                    }
-                }
                 _ => {}
+            }
+            if matches!(rest.as_bytes()[0], b'-' | b'*' | b'+' | b'0'..=b'9')
+                && let Some((padding, empty)) = list_marker(rest, paragraph)
+            {
+                self.start(&mut matched, Leaf::None);
+                self.containers.push(Container::Item {
+                    width: indent + padding,
+                    filled: !empty,
+                });
+                matched += 1;
+                at = if empty { text.len() } else { next + padding };
+                (paragraph, lazy) = (false, false);
+                continue;
             }
             break;
         }
@@ -1339,39 +1297,14 @@ fn html(rest: &str, interrupts: bool) -> Option<HtmlEnd> {
     (!excluded).then_some(HtmlEnd::Blank)
 }
 
-fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some(&first) = needle.first() else {
-        return true;
-    };
-    let len = needle.len();
-    if haystack.len() < len {
-        return false;
-    }
-    let first_lower = first.to_ascii_lowercase();
-    let first_upper = first.to_ascii_uppercase();
-    let limit = haystack.len() - len;
-    let mut i = 0;
-    while i <= limit {
-        let byte = haystack[i];
-        if (byte == first_lower || byte == first_upper)
-            && haystack[i..i + len].eq_ignore_ascii_case(needle)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn contains(text: &str, ends: &[&str]) -> bool {
-    let haystack = text.as_bytes();
-    ends.iter()
-        .any(|end| contains_ascii_case_insensitive(haystack, end.as_bytes()))
+    crate::view_util::any_contains_ascii_ci(text, ends)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view_util::contains_ascii_ci as contains_ascii_case_insensitive;
 
     /// (first line, last line, level, title), lines 1-based.
     fn found(text: &str) -> Vec<(usize, usize, usize, String)> {

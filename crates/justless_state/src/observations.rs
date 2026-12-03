@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::capture::{Counted, source_digest};
 use crate::history::{age, human_bytes, now_ms};
+use justless_core::view_util::strip_ansi_cow as strip_ansi;
 use justless_core::workspace::{Workspace, private_dir};
 
 pub fn commands() -> Vec<Command<'static>> {
@@ -1313,8 +1314,6 @@ const MAX_CUE_LINE_BYTES: usize = 8 * 1024;
 /// original serialized JSON value.
 const MAX_ENRICHED_PERCENT: usize = 35;
 
-static ANSI_ESCAPE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("valid ansi pattern"));
 static RUN_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\[justless (run-[A-Za-z0-9]+)(?:\](.*)| · ([^\]]+)\])")
         .expect("valid run footer pattern")
@@ -1413,16 +1412,9 @@ fn bare_stub_cost(kind: &str) -> usize {
     cost
 }
 
-fn strip_ansi(text: &str) -> Cow<'_, str> {
-    if !text.as_bytes().contains(&0x1b) {
-        return Cow::Borrowed(text);
-    }
-    ANSI_ESCAPE.replace_all(text, "")
-}
-
 fn clean_single_line(line: &str) -> String {
     let bounded = &line[..line.floor_char_boundary(MAX_CUE_LINE_BYTES.min(line.len()))];
-    let plain = strip_ansi(bounded);
+    let plain = justless_core::view_util::strip_ansi_cow(bounded);
     let sanitized: String = plain
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -1544,30 +1536,34 @@ fn is_pass_summary(trimmed: &str) -> bool {
 
 /// Finds the highest-signal diagnostic or test-summary line in `text`, bounded
 /// to head + tail windows so multi-megabyte logs stay fast.
-fn extract_diagnostic(
-    text: &str,
+fn extract_diagnostic<'a>(
+    text: &'a str,
     redactor: Option<&justless_core::redact::Redactor>,
 ) -> Option<String> {
     let mut pass_candidate: Option<&str> = None;
-    let mut head_count = 0usize;
+    let mut check_line = |line: &'a str| -> Option<String> {
+        let trimmed = strip_ansi(line);
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if is_error_line(trimmed) {
+            let redacted = redact_line(redactor, line);
+            if !redacted.is_empty() {
+                return Some(redacted);
+            }
+        } else if pass_candidate.is_none() && is_pass_summary(trimmed) {
+            pass_candidate = Some(line);
+        }
+        None
+    };
     let mut total_lines = 0usize;
     for line in text.lines() {
         total_lines += 1;
-        if head_count < MAX_HEAD_SCAN_LINES {
-            head_count += 1;
-            let trimmed = strip_ansi(line);
-            let trimmed = trimmed.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if is_error_line(trimmed) {
-                let redacted = redact_line(redactor, line);
-                if !redacted.is_empty() {
-                    return Some(redacted);
-                }
-            } else if pass_candidate.is_none() && is_pass_summary(trimmed) {
-                pass_candidate = Some(line);
-            }
+        if total_lines <= MAX_HEAD_SCAN_LINES
+            && let Some(hit) = check_line(line)
+        {
+            return Some(hit);
         }
     }
     if total_lines > MAX_HEAD_SCAN_LINES {
@@ -1575,18 +1571,8 @@ fn extract_diagnostic(
             .saturating_sub(MAX_TAIL_SCAN_LINES)
             .max(MAX_HEAD_SCAN_LINES);
         for line in text.lines().skip(tail_start) {
-            let trimmed = strip_ansi(line);
-            let trimmed = trimmed.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if is_error_line(trimmed) {
-                let redacted = redact_line(redactor, line);
-                if !redacted.is_empty() {
-                    return Some(redacted);
-                }
-            } else if pass_candidate.is_none() && is_pass_summary(trimmed) {
-                pass_candidate = Some(line);
+            if let Some(hit) = check_line(line) {
+                return Some(hit);
             }
         }
     }

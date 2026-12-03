@@ -699,36 +699,8 @@ pub fn is_support_file(file: &str) -> bool {
     is_support_path(file, is_test_file(file))
 }
 
-fn is_support_path(file: &str, is_test: bool) -> bool {
-    is_test
-        || Path::new(file)
-            .parent()
-            .into_iter()
-            .flat_map(Path::components)
-            .any(|part| {
-                matches!(
-                    part.as_os_str().to_str(),
-                    Some(
-                        "tests"
-                            | "test"
-                            | "__tests__"
-                            | "spec"
-                            | "specs"
-                            | "fixtures"
-                            | "fixture"
-                            | "scripts"
-                            | "script"
-                            | "examples"
-                            | "benches"
-                            | "bench"
-                    )
-                )
-            })
-}
-
-/// Whether an area name such as `tests/` or `fixtures/` represents support code.
-fn is_support_area(area: &str) -> bool {
-    Path::new(area).components().any(|part| {
+fn is_support_dir(path: &Path) -> bool {
+    path.components().any(|part| {
         matches!(
             part.as_os_str().to_str(),
             Some(
@@ -749,6 +721,15 @@ fn is_support_area(area: &str) -> bool {
     })
 }
 
+fn is_support_path(file: &str, is_test: bool) -> bool {
+    is_test || Path::new(file).parent().is_some_and(is_support_dir)
+}
+
+/// Whether an area name such as `tests/` or `fixtures/` represents support code.
+fn is_support_area(area: &str) -> bool {
+    is_support_dir(Path::new(area))
+}
+
 /// Whether a test directory belongs to fixtures, examples or benchmarks rather
 /// than the project's primary test suites.
 fn is_fixture_test_dir(dir: &str) -> bool {
@@ -760,13 +741,7 @@ fn is_fixture_test_dir(dir: &str) -> bool {
     })
 }
 
-pub fn plural(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
-}
+pub use justless_core::text::plural_s as plural;
 
 // ---------------------------------------------------------------------------
 // The map

@@ -35,7 +35,6 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use justless_core::workspace::{Workspace, display_path, lock_state};
 use justless_syntax::polyglot::Grammar;
@@ -193,9 +192,7 @@ fn language_label(family: Family, grammar: Option<Grammar>) -> String {
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+use justless_core::text::{plural, source_digest as digest};
 
 fn line_of(text: &str, offset: usize) -> usize {
     text.as_bytes()[..offset.min(text.len())]
@@ -4431,10 +4428,6 @@ pub fn apply_move(workspace: &Workspace, plan: &MovePlan) -> Result<BTreeMap<Str
 // ---------------------------------------------------------------------------
 // Reports
 // ---------------------------------------------------------------------------
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
 
 /// The plan or, with `revisions`, the applied move as compact text.
 pub fn render(plan: &MovePlan, revisions: Option<&BTreeMap<String, String>>) -> String {

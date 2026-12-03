@@ -212,7 +212,6 @@ static DART_INLINE_LOC: LazyLock<Regex> = LazyLock::new(|| {
 // Public API
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runner {
     Pytest,
@@ -228,7 +227,6 @@ pub enum Runner {
     DartTest,
 }
 
-#[allow(dead_code)]
 impl Runner {
     pub fn label(self) -> &'static str {
         match self {
@@ -257,10 +255,14 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
     };
     let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
-    let base = std::path::Path::new(program)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(program);
+    let base = justless_core::view_util::program_name(program);
+    const PYTEST_DISALLOWED: &[&str] = &[
+        "--collect-only",
+        "--co",
+        "--fixtures",
+        "--markers",
+        "--junitxml",
+    ];
     let has_flag = |slice: &[&str], blocked: &[&str]| {
         slice.iter().take_while(|&&a| a != "--").any(|&arg| {
             let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
@@ -271,41 +273,13 @@ pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
         return None;
     }
     match base {
-        "pytest" | "py.test" => {
-            if has_flag(
-                args,
-                &[
-                    "--collect-only",
-                    "--co",
-                    "--fixtures",
-                    "--markers",
-                    "--junitxml",
-                ],
-            ) {
-                return None;
-            }
-            Some(Runner::Pytest)
-        }
+        "pytest" | "py.test" => (!has_flag(args, PYTEST_DISALLOWED)).then_some(Runner::Pytest),
         "python" | "python3" | "py" => {
             let ["-m", module, tail @ ..] = args else {
                 return None;
             };
             match *module {
-                "pytest" => {
-                    if has_flag(
-                        tail,
-                        &[
-                            "--collect-only",
-                            "--co",
-                            "--fixtures",
-                            "--markers",
-                            "--junitxml",
-                        ],
-                    ) {
-                        return None;
-                    }
-                    Some(Runner::Pytest)
-                }
+                "pytest" => (!has_flag(tail, PYTEST_DISALLOWED)).then_some(Runner::Pytest),
                 "unittest" => Some(Runner::Unittest),
                 _ => None,
             }
@@ -432,7 +406,6 @@ fn dart_test_excluded(tail: &[&str]) -> bool {
     false
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailureItem {
     /// Normalized root-cause grouping key (volatile tokens stripped).
@@ -449,7 +422,6 @@ pub struct FailureItem {
     pub end: usize,
 }
 
-#[allow(dead_code)]
 impl FailureItem {
     /// Convert to `summary::Item` for rerun comparison in `summary.rs`.
     pub fn to_summary_item(&self) -> Item {
@@ -470,7 +442,6 @@ impl FailureItem {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactReport {
     pub text: String,
@@ -487,7 +458,6 @@ pub struct CompactReport {
 /// - parsed failure counts contradict the runner's own summary totals,
 /// - the compact report is not strictly smaller than the raw stream(s) it replaces, or
 /// - the report cannot fit within `budget`.
-#[allow(dead_code)]
 pub fn format(
     runner: Runner,
     stdout: &str,
@@ -508,7 +478,6 @@ pub fn format(
 }
 
 /// Streaming scanner wrapper for line-by-line integration in `summary.rs`.
-#[allow(dead_code)]
 pub struct Scan {
     inner: RunnerScan,
 }
@@ -527,7 +496,6 @@ enum RunnerScan {
     DartTest(DartTestScan),
 }
 
-#[allow(dead_code)]
 impl Scan {
     pub fn new(runner: Runner) -> Self {
         let inner = match runner {
@@ -1183,6 +1151,29 @@ fn push_failure_bounded(
     Some(idx)
 }
 
+fn record_python_file_frame(
+    trimmed: &str,
+    line: &str,
+    f: &mut RawFailure,
+    has_in_repo_loc: &mut bool,
+) -> bool {
+    if trimmed.starts_with("File \"")
+        && let Some(cap) = PYTEST_FILE_LINE.captures(line)
+    {
+        let path = &cap[1];
+        let loc = format!("{path}:{}", &cap[2]);
+        let in_repo = !is_python_stdlib_or_venv(path);
+        if in_repo || !*has_in_repo_loc {
+            f.location = Some(loc);
+            if in_repo {
+                *has_in_repo_loc = true;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn is_python_stdlib_or_venv(path: &str) -> bool {
     path.contains("site-packages/")
         || path.contains("site-packages\\")
@@ -1503,18 +1494,7 @@ impl PytestScan {
                 return;
             }
             // Standard Python `File "path", line N, in fn` frame (`--tb=native`).
-            if trimmed.starts_with("File \"")
-                && let Some(cap) = PYTEST_FILE_LINE.captures(line)
-            {
-                let path = &cap[1];
-                let loc = format!("{path}:{}", &cap[2]);
-                let in_repo = !is_python_stdlib_or_venv(path);
-                if in_repo || !open.has_in_repo_loc {
-                    f.location = Some(loc);
-                    if in_repo {
-                        open.has_in_repo_loc = true;
-                    }
-                }
+            if record_python_file_frame(trimmed, line, f, &mut open.has_in_repo_loc) {
                 return;
             }
             // Bare exception line (`--tb=native` or collection `ImportError while importing...`).
@@ -1799,18 +1779,7 @@ impl UnittestScan {
         if let Some(open) = self.open.as_mut() {
             let f = &mut self.failures[open.index];
             f.end = n;
-            if trimmed.starts_with("File \"")
-                && let Some(cap) = PYTEST_FILE_LINE.captures(line)
-            {
-                let path = &cap[1];
-                let loc = format!("{path}:{}", &cap[2]);
-                let in_repo = !is_python_stdlib_or_venv(path);
-                if in_repo || !open.has_in_repo_loc {
-                    f.location = Some(loc);
-                    if in_repo {
-                        open.has_in_repo_loc = true;
-                    }
-                }
+            if record_python_file_frame(trimmed, line, f, &mut open.has_in_repo_loc) {
                 return;
             }
             // Final exception / assertion line (non-indented, not `Traceback`).

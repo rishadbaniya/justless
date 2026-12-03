@@ -917,24 +917,40 @@ impl JestScan {
         }
         let mut passed = Vec::new();
         push_passed_ranges(&self.passed, "passed suite(s)", &mut passed);
-        let (notes, stderr, other_count) = build_notes(
+        finish_js_report(
+            Runner::Jest,
+            self.failures,
+            passed,
+            self.totals,
             &self.other,
             self.has_test_stderr,
             &self.status,
-            "status line(s)",
-        );
-        Some((
-            other_count,
-            Report {
-                runner: Runner::Jest,
-                failures: self.failures,
-                passed,
-                totals: self.totals,
-                notes,
-                stderr,
-            },
-        ))
+        )
     }
+}
+
+fn finish_js_report(
+    runner: Runner,
+    failures: Vec<Failure>,
+    passed: Vec<PassedRange>,
+    totals: Vec<String>,
+    other: &[Other; 2],
+    has_test_stderr: bool,
+    status: &[LineRange; 2],
+) -> Option<(usize, Report)> {
+    let (notes, stderr, other_count) =
+        build_notes(other, has_test_stderr, status, "status line(s)");
+    Some((
+        other_count,
+        Report {
+            runner,
+            failures,
+            passed,
+            totals,
+            notes,
+            stderr,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,23 +1204,15 @@ impl VitestScan {
         }
         let mut passed = Vec::new();
         push_passed_ranges(&self.passed, "passed test file(s)", &mut passed);
-        let (notes, stderr, other_count) = build_notes(
+        finish_js_report(
+            Runner::Vitest,
+            failures,
+            passed,
+            self.totals,
             &self.other,
             self.has_test_stderr,
             &self.status,
-            "status line(s)",
-        );
-        Some((
-            other_count,
-            Report {
-                runner: Runner::Vitest,
-                failures,
-                passed,
-                totals: self.totals,
-                notes,
-                stderr,
-            },
-        ))
+        )
     }
 }
 
@@ -1537,23 +1545,15 @@ impl BunScan {
         }
         let mut passed = Vec::new();
         push_passed_ranges(&self.passed, "passed test(s)", &mut passed);
-        let (notes, stderr, other_count) = build_notes(
+        finish_js_report(
+            Runner::Bun,
+            self.failures,
+            passed,
+            self.totals,
             &self.other,
             self.has_test_stderr,
             &self.status,
-            "status line(s)",
-        );
-        Some((
-            other_count,
-            Report {
-                runner: Runner::Bun,
-                failures: self.failures,
-                passed,
-                totals: self.totals,
-                notes,
-                stderr,
-            },
-        ))
+        )
     }
 }
 
@@ -2026,19 +2026,15 @@ impl NodeTestScan {
         }
         let mut passed = Vec::new();
         push_passed_ranges(&self.passed, "passed test(s)", &mut passed);
-        let (notes, stderr, other_count) =
-            build_notes(&self.other, false, &self.status, "status line(s)");
-        Some((
-            other_count,
-            Report {
-                runner: Runner::NodeTest,
-                failures,
-                passed,
-                totals: self.totals,
-                notes,
-                stderr,
-            },
-        ))
+        finish_js_report(
+            Runner::NodeTest,
+            failures,
+            passed,
+            self.totals,
+            &self.other,
+            false,
+            &self.status,
+        )
     }
 }
 
@@ -2260,19 +2256,15 @@ impl PlaywrightScan {
         let mut passed = Vec::new();
         push_passed_ranges(&self.passed, "passed test(s)", &mut passed);
         push_passed_ranges(&self.progress_lines, "progress line(s)", &mut passed);
-        let (notes, stderr, other_count) =
-            build_notes(&self.other, false, &self.status, "status line(s)");
-        Some((
-            other_count,
-            Report {
-                runner: Runner::Playwright,
-                failures: self.failures,
-                passed,
-                totals: self.totals,
-                notes,
-                stderr,
-            },
-        ))
+        finish_js_report(
+            Runner::Playwright,
+            self.failures,
+            passed,
+            self.totals,
+            &self.other,
+            false,
+            &self.status,
+        )
     }
 }
 

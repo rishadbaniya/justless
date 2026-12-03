@@ -1068,7 +1068,6 @@ impl Import {
     /// Clean normalized module stem for display or alias/barrel matching:
     /// strips leading `./`, path-alias prefixes (`@/`, `~/`, `#/`), trailing
     /// `/index` barrel segments, and JS/TS file extensions.
-    #[allow(dead_code)]
     pub fn module_stem(&self) -> String {
         normalize_js_module_stem(&self.path)
     }
@@ -3970,6 +3969,11 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
             }
         }
 
+        let is_kw = |pos: usize, kw: &str| {
+            tokens
+                .get(pos)
+                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case(kw))
+        };
         let word = tok.text;
         let prev_word =
             (idx > 0 && tokens[idx - 1].kind == SqlTokKind::Word).then(|| tokens[idx - 1].text);
@@ -3980,11 +3984,7 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
             if !in_non_table_expr && !is_distinct_from {
                 let mut cur = idx + 1;
                 loop {
-                    while tokens.get(cur).is_some_and(|t| {
-                        t.kind == SqlTokKind::Word
-                            && (t.text.eq_ignore_ascii_case("ONLY")
-                                || t.text.eq_ignore_ascii_case("LATERAL"))
-                    }) {
+                    while is_kw(cur, "ONLY") || is_kw(cur, "LATERAL") {
                         cur += 1;
                     }
                     if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
@@ -3996,9 +3996,7 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
                         }
                         cur = after;
                         // Skip optional `[AS] alias` and check for comma-join `, table2`.
-                        if tokens.get(cur).is_some_and(|t| {
-                            t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("AS")
-                        }) {
+                        if is_kw(cur, "AS") {
                             cur += 1;
                         }
                         if tokens.get(cur).is_some_and(|t| {
@@ -4019,11 +4017,7 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
             }
         } else if word.eq_ignore_ascii_case("JOIN") {
             let mut cur = idx + 1;
-            while tokens.get(cur).is_some_and(|t| {
-                t.kind == SqlTokKind::Word
-                    && (t.text.eq_ignore_ascii_case("ONLY")
-                        || t.text.eq_ignore_ascii_case("LATERAL"))
-            }) {
+            while is_kw(cur, "ONLY") || is_kw(cur, "LATERAL") {
                 cur += 1;
             }
             if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
@@ -4036,107 +4030,50 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
                 idx = after;
                 continue;
             }
-        } else if (word.eq_ignore_ascii_case("INSERT") || word.eq_ignore_ascii_case("MERGE"))
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("INTO"))
-        {
-            let mut cur = idx + 2;
-            if tokens
-                .get(cur)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("ONLY"))
+        } else {
+            let table_start = if (word.eq_ignore_ascii_case("INSERT")
+                || word.eq_ignore_ascii_case("MERGE"))
+                && is_kw(idx + 1, "INTO")
             {
-                cur += 1;
-            }
-            if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
-                if !ctes.contains(&name) {
-                    refs.push((name, body_start_line + line_off));
-                }
-                idx = after;
-                continue;
-            }
-        } else if word.eq_ignore_ascii_case("UPDATE") {
-            let skip = prev_word.is_some_and(|w| {
-                w.eq_ignore_ascii_case("FOR")
-                    || w.eq_ignore_ascii_case("DO")
-                    || w.eq_ignore_ascii_case("ON")
-                    || w.eq_ignore_ascii_case("BEFORE")
-                    || w.eq_ignore_ascii_case("AFTER")
-                    || w.eq_ignore_ascii_case("OF")
-                    || w.eq_ignore_ascii_case("OR")
-            });
-            if !skip {
-                let mut cur = idx + 1;
-                if tokens.get(cur).is_some_and(|t| {
-                    t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("ONLY")
-                }) {
-                    cur += 1;
-                }
-                if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
-                    if !ctes.contains(&name) {
-                        refs.push((name, body_start_line + line_off));
-                    }
-                    idx = after;
-                    continue;
-                }
-            }
-        } else if word.eq_ignore_ascii_case("TRUNCATE") {
-            let mut cur = idx + 1;
-            if tokens
-                .get(cur)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("TABLE"))
-            {
-                cur += 1;
-            }
-            if tokens
-                .get(cur)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("ONLY"))
-            {
-                cur += 1;
-            }
-            if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
-                if !ctes.contains(&name) {
-                    refs.push((name, body_start_line + line_off));
-                }
-                idx = after;
-                continue;
-            }
-        } else if (word.eq_ignore_ascii_case("ALTER") || word.eq_ignore_ascii_case("DROP"))
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("TABLE"))
-        {
-            let mut cur = idx + 2;
-            if tokens
-                .get(cur)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("IF"))
-                && tokens.get(cur + 1).is_some_and(|t| {
-                    t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("EXISTS")
+                let cur = idx + 2;
+                Some(cur + usize::from(is_kw(cur, "ONLY")))
+            } else if word.eq_ignore_ascii_case("UPDATE")
+                && !prev_word.is_some_and(|w| {
+                    ["FOR", "DO", "ON", "BEFORE", "AFTER", "OF", "OR"]
+                        .iter()
+                        .any(|k| w.eq_ignore_ascii_case(k))
                 })
             {
-                cur += 2;
-            }
-            if tokens
-                .get(cur)
-                .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case("ONLY"))
+                let cur = idx + 1;
+                Some(cur + usize::from(is_kw(cur, "ONLY")))
+            } else if word.eq_ignore_ascii_case("TRUNCATE") {
+                let mut cur = idx + 1;
+                if is_kw(cur, "TABLE") {
+                    cur += 1;
+                }
+                Some(cur + usize::from(is_kw(cur, "ONLY")))
+            } else if (word.eq_ignore_ascii_case("ALTER") || word.eq_ignore_ascii_case("DROP"))
+                && is_kw(idx + 1, "TABLE")
             {
-                cur += 1;
-            }
-            if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
+                let mut cur = idx + 2;
+                if is_kw(cur, "IF") && is_kw(cur + 1, "EXISTS") {
+                    cur += 2;
+                }
+                Some(cur + usize::from(is_kw(cur, "ONLY")))
+            } else if word.eq_ignore_ascii_case("REFERENCES") || word.eq_ignore_ascii_case("COPY") {
+                Some(idx + 1)
+            } else {
+                None
+            };
+            if let Some(cur) = table_start
+                && let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur)
+            {
                 if !ctes.contains(&name) {
                     refs.push((name, body_start_line + line_off));
                 }
                 idx = after;
                 continue;
             }
-        } else if (word.eq_ignore_ascii_case("REFERENCES") || word.eq_ignore_ascii_case("COPY"))
-            && let Some((name, line_off, after)) = read_tok_object_ref(&tokens, idx + 1)
-        {
-            if !ctes.contains(&name) {
-                refs.push((name, body_start_line + line_off));
-            }
-            idx = after;
-            continue;
         }
 
         idx += 1;
@@ -4462,67 +4399,45 @@ fn parse_helm_values(chart_root: String, source: &str) -> HelmFacts {
             if !accepts_children {
                 continue;
             }
-            match section_child_indent {
-                None => {
-                    if let Some((key, after_colon)) = parse_yaml_mapping_key(rest) {
+            if section_child_indent.is_none_or(|c| indent == c) {
+                if let Some((key, after_colon)) = parse_yaml_mapping_key(rest) {
+                    if section_child_indent.is_none() {
                         section_child_indent = Some(indent);
-                        let full = format!("values.{l0_key}.{key}");
-                        let def_idx = definitions.len();
-                        definitions.push(Definition {
-                            bytes: line_start..line_end,
-                            signature_start: line_start,
-                            header_end: line_end,
-                            name: full.clone(),
-                            path: full,
-                            kind: "value".to_owned(),
-                            start: line_no,
-                            end: line_no,
-                            declaration: line_no,
-                            test: false,
-                        });
-                        active_l1 = Some((def_idx, indent));
-                        if is_yaml_block_scalar(after_colon) {
-                            block_scalar_indent = Some(indent);
-                        }
                     }
-                }
-                Some(child_indent) if indent == child_indent => {
-                    if let Some((key, after_colon)) = parse_yaml_mapping_key(rest) {
-                        let full = format!("values.{l0_key}.{key}");
-                        let def_idx = definitions.len();
-                        definitions.push(Definition {
-                            bytes: line_start..line_end,
-                            signature_start: line_start,
-                            header_end: line_end,
-                            name: full.clone(),
-                            path: full,
-                            kind: "value".to_owned(),
-                            start: line_no,
-                            end: line_no,
-                            declaration: line_no,
-                            test: false,
-                        });
-                        active_l1 = Some((def_idx, indent));
-                        if is_yaml_block_scalar(after_colon) {
-                            block_scalar_indent = Some(indent);
-                        }
-                    } else if let Some((l1_idx, _)) = active_l1 {
-                        definitions[l1_idx].end = line_no;
-                        definitions[l1_idx].bytes.end = line_end;
-                    }
-                }
-                Some(child_indent) if indent > child_indent => {
-                    if let Some((l1_idx, _)) = active_l1 {
-                        definitions[l1_idx].end = line_no;
-                        definitions[l1_idx].bytes.end = line_end;
-                    }
-                    if let Some((_, after_colon)) = parse_yaml_mapping_key(rest)
-                        && is_yaml_block_scalar(after_colon)
-                    {
+                    let full = format!("values.{l0_key}.{key}");
+                    let def_idx = definitions.len();
+                    definitions.push(Definition {
+                        bytes: line_start..line_end,
+                        signature_start: line_start,
+                        header_end: line_end,
+                        name: full.clone(),
+                        path: full,
+                        kind: "value".to_owned(),
+                        start: line_no,
+                        end: line_no,
+                        declaration: line_no,
+                        test: false,
+                    });
+                    active_l1 = Some((def_idx, indent));
+                    if is_yaml_block_scalar(after_colon) {
                         block_scalar_indent = Some(indent);
                     }
+                } else if section_child_indent.is_some()
+                    && let Some((l1_idx, _)) = active_l1
+                {
+                    definitions[l1_idx].end = line_no;
+                    definitions[l1_idx].bytes.end = line_end;
                 }
-                Some(_) => {}
+            } else if section_child_indent.is_some_and(|c| indent > c) {
+                if let Some((l1_idx, _)) = active_l1 {
+                    definitions[l1_idx].end = line_no;
+                    definitions[l1_idx].bytes.end = line_end;
+                }
+                if let Some((_, after_colon)) = parse_yaml_mapping_key(rest)
+                    && is_yaml_block_scalar(after_colon)
+                {
+                    block_scalar_indent = Some(indent);
+                }
             }
         }
     }

@@ -627,7 +627,6 @@ pub fn format(stdout: &str, stderr: &str, max_bytes: usize) -> Option<String> {
 /// compact, error-first summary with exact `[stream:line]` / `[stream:A-B]`
 /// archive pointers.
 // Wired into capture.rs during Wave-2 integration.
-#[allow(dead_code)]
 pub fn format_stream(stream: &str, text: &str, max_bytes: usize) -> Option<String> {
     format_streams(&[(stream, text)], max_bytes)
 }
