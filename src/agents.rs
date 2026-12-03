@@ -845,6 +845,7 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
     let rewritten = match wrap_event(workspace, &cwd, &command, session, rules) {
         Some(rewritten) => rewritten,
         None if !cfg!(windows)
+            && (agent == Agent::Gemini || vouches_for_session(&command))
             && crate::rewrite::Exclusions::of(workspace)
                 .is_ok_and(|exclusions| exclusions.line(&command).is_none()) =>
         {
@@ -1786,6 +1787,7 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
         return Some(json!({"decision":"ask","overwrite":{"CommandLine":rewritten}}));
     }
     if !cfg!(windows)
+        && vouches_for_session(command)
         && crate::rewrite::Exclusions::of(&workspace)
             .is_ok_and(|exclusions| exclusions.line(command).is_none())
         && let Some(rewritten) = with_seen_session(command, input)
@@ -2825,7 +2827,7 @@ fn bash_hook(workspace: &Workspace, agent: Agent, input: &Value, record: bool) -
         Some(routed) => routed,
         // Only with a reported mode for Claude Code, so the rules below always judge it.
         None if !cfg!(windows)
-            && (agent == Agent::Codex
+            && (agent == Agent::Codex && vouches_for_session(command)
                 || agent == Agent::Claude && crate::claude_permissions::mode(input).is_some())
             && crate::rewrite::Exclusions::of(workspace)
                 .is_ok_and(|exclusions| exclusions.line(command).is_none()) =>
@@ -2944,6 +2946,36 @@ fn append_seen_session(command: &str, digest: &str) -> Option<String> {
         return None;
     }
     Some(format!("{line} --session {digest}{tail}"))
+}
+
+/// Whether a client that runs a rewritten command without asking, such as Codex,
+/// Cursor, Copilot or Antigravity CLI's `allow`, may take the `--session` that
+/// [`with_seen_session`] adds to `command`. Only the `justless` found on `PATH`
+/// qualifies, never a path such as `./justless` that may name any program, with no
+/// `--root`, which would move the read anywhere on the machine, and no word that
+/// names a file holding credentials, as `--at .env:1` does (see
+/// `shellread::secret_path`), which `cat FILE` is left as written for too. Any
+/// other call stays as written, for the client to judge.
+fn vouches_for_session(command: &str) -> bool {
+    let line = command.trim_end();
+    let line = line.strip_suffix(" 2>&1").map_or(line, str::trim_end);
+    let Some(words) = literal_command(line) else {
+        return false;
+    };
+    let secret = |word: &str| {
+        [Some(word), word.split_once('=').map(|(_, value)| value)]
+            .into_iter()
+            .flatten()
+            .any(|text| {
+                let path = text.split_once(':').map_or(text, |(path, _)| path);
+                crate::shellread::secret_path(Path::new(text))
+                    || crate::shellread::secret_path(Path::new(path))
+            })
+    };
+    words.first().is_some_and(|program| program == "justless")
+        && !words
+            .iter()
+            .any(|word| word == "--root" || word.starts_with("--root=") || secret(word))
 }
 
 fn seen_session_digest(session: &str, agent_id: Option<&str>) -> Option<String> {

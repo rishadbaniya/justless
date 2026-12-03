@@ -35,10 +35,10 @@ mod redact;
 mod rename_fixes;
 mod report_fixes;
 mod retirement;
+mod review_hooks;
+mod review_source;
 mod source_upgrades;
 mod stacktrace;
 mod wave2_wiring;
 mod worktree_stats;
 mod wrap_clients;
-
-mod review_source;
