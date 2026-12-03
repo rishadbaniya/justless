@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::view_util::{fit_smaller, stdout_tag, strip_ansi_cow};
+use justless_core::view_util::{fit_smaller, stdout_tag, strip_ansi_cow};
 
 /// Whether `words` invoke a supported dependency-tree or dependency-graph command
 /// in a display-oriented mode (unwrapping safe command wrappers and `cargo +toolchain`).
@@ -37,12 +37,12 @@ pub fn format_words(words: &[&str], stdout: &str, budget: usize) -> Option<Strin
 }
 
 fn unwrap_deptree_command(words: &[&str]) -> Option<(String, Vec<String>)> {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let tool_slice = crate::filters::unwrap_tool(&refs);
+    let tool_slice = justless_shell::filters::unwrap_tool(&refs);
     let (&program, mut rest) = tool_slice.split_first()?;
     let base = Path::new(program)
         .file_name()

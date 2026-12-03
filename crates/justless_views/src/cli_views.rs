@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::view_util::{
+use justless_core::view_util::{
     any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str, short_slice as clip, stdout_tag,
     strip_ansi_cow,
 };
@@ -59,7 +59,7 @@ impl ViewKind {
 }
 
 /// Tag identifying which CLI view handles `words`, if any, for post-run planning.
-pub(crate) fn kind_tag(words: &[&str]) -> Option<&'static str> {
+pub fn kind_tag(words: &[&str]) -> Option<&'static str> {
     classify_words(words).map(ViewKind::tag)
 }
 
@@ -157,12 +157,12 @@ fn has_flag_value(args: &[&str], flags: &[&str], bad_values: &[&str]) -> bool {
 }
 
 fn classify_words(words: &[&str]) -> Option<ViewKind> {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let tool = crate::filters::unwrap_tool(&refs);
+    let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
     if has_flag(args, &["-h", "--help", "--version", "-V"]) {
         return None;

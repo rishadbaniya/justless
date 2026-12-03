@@ -23,7 +23,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::view_util::{StreamRangeTag, strip_ansi_cow, truncate_utf8_cow};
+use justless_core::view_util::{StreamRangeTag, strip_ansi_cow, truncate_utf8_cow};
 
 /// Maximum single line length accepted (matches `logview::MAX_LINE_BYTES`).
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -247,12 +247,12 @@ fn classify_command(words: &[&str]) -> CommandMatch {
     if words.is_empty() {
         return CommandMatch::Other;
     }
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let unwrapped = crate::filters::unwrap_tool(&refs);
+    let unwrapped = justless_shell::filters::unwrap_tool(&refs);
     let Some((&raw_prog, mut args)) = unwrapped.split_first() else {
         return CommandMatch::Other;
     };
@@ -314,12 +314,12 @@ fn classify_command(words: &[&str]) -> CommandMatch {
 }
 
 fn command_tool_label(words: &[&str]) -> Option<&'static str> {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let unwrapped = crate::filters::unwrap_tool(&refs);
+    let unwrapped = justless_shell::filters::unwrap_tool(&refs);
     let (&raw_prog, args) = unwrapped.split_first()?;
     let program = Path::new(raw_prog).file_name()?.to_str()?;
     match program {

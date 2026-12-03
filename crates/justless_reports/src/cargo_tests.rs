@@ -17,8 +17,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::summary::short;
-use crate::text::Stream;
-use crate::view_util::{
+use justless_core::text::Stream;
+use justless_core::view_util::{
     LineRange, OtherLines, StreamRangeTag, is_zero, rustc_lint, short_slice, strip_ansi_cow,
 };
 
@@ -142,7 +142,7 @@ fn observe_other(other: &mut OtherLines, line: &str, n: usize) {
     // and source lines that quote a lint's name.
     let trimmed = line.trim_end().trim_start();
     let diagnostic = trimmed.starts_with("--> ")
-        || crate::filters::diagnostic(line) && !trimmed.starts_with(['=', '|']);
+        || justless_shell::filters::diagnostic(line) && !trimmed.starts_with(['=', '|']);
     other.record(line, n, diagnostic, KEPT_DIAGNOSTICS);
 }
 
@@ -1302,7 +1302,7 @@ fn group_nextest_failures(failures: &[NextestFailure]) -> Vec<String> {
     rendered
 }
 
-pub(crate) fn nextest_failure(trimmed: &str) -> Option<(&'static str, &str)> {
+pub fn nextest_failure(trimmed: &str) -> Option<(&'static str, &str)> {
     let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("FAIL [") {
         ("FAIL", rest)
     } else {
@@ -1472,11 +1472,11 @@ mod tests {
     use super::*;
 
     /// Real `cargo test` output of `fixtures/affected`, a three-package workspace.
-    const OUT: &str = include_str!("../fixtures/cargo/test_workspace.out");
-    const ERR: &str = include_str!("../fixtures/cargo/test_workspace.err");
+    const OUT: &str = include_str!("../../../fixtures/cargo/test_workspace.out");
+    const ERR: &str = include_str!("../../../fixtures/cargo/test_workspace.err");
     /// Real `cargo test` output of `fixtures/failing`, its trace lines cut short.
-    const FAILING: &str = include_str!("../fixtures/cargo/test_failing.out");
-    const FAILING_ERR: &str = include_str!("../fixtures/cargo/test_failing.err");
+    const FAILING: &str = include_str!("../../../fixtures/cargo/test_failing.out");
+    const FAILING_ERR: &str = include_str!("../../../fixtures/cargo/test_failing.err");
 
     fn totals(streams: &[(&str, Stream)]) -> Option<Totals> {
         let mut scan = Scan::default();

@@ -24,12 +24,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::view_util::tabular::{
+use justless_core::view_util::tabular::{
     ColMode, ParsedRow, SourceLine, decode_col_spec, decode_tsv_row, decode_tsv_rows,
     encode_tsv_row, has_disallowed_control_bytes, plan_column_mode, saves_enough,
     write_cols_header,
 };
-use crate::view_util::{
+use justless_core::view_util::{
     any_eq_ascii_ci, decimal_digits, row_elision_line as elision_line,
     row_elision_line_len as elision_line_len,
 };

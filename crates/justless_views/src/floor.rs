@@ -20,7 +20,7 @@ const KEEP: usize = 12;
 /// Whether a line must reach the agent unchanged.
 fn kept(line: &str) -> bool {
     let trimmed = line.trim_start();
-    crate::filters::diagnostic(trimmed)
+    justless_shell::filters::diagnostic(trimmed)
         || crate::stacktrace::is_summary_line(trimmed)
         || ["Traceback", "thread '", "left:", "right:"]
             .iter()
@@ -33,7 +33,7 @@ fn kept(line: &str) -> bool {
 /// Whether `line`, without its line break and colours, is inside a patch hunk, given
 /// whether the line before it was: a `@@ ` hunk header, a combined diff's `@@@`
 /// one, and the context, added, removed and no-newline lines after it.
-pub(crate) fn in_hunk(before: bool, line: &str) -> bool {
+pub fn in_hunk(before: bool, line: &str) -> bool {
     line.starts_with("@@ ")
         || line.starts_with("@@@")
         || before && (line.is_empty() || line.starts_with([' ', '+', '-', '\\']))
@@ -144,11 +144,11 @@ fn kind(run: &str) -> Option<&'static str> {
 /// Whether `words` print a file's content, as `git show REV:PATH` and `git cat-file`
 /// do. Such output shown whole stays byte for byte.
 pub fn prints_file(words: &[&str]) -> bool {
-    let effective = crate::wrappers::effective_words(words);
+    let effective = justless_shell::wrappers::effective_words(words);
     let owned_refs: Vec<&str>;
     let words: &[&str] = match &effective {
-        Some(crate::wrappers::EffectiveWords::Borrowed(slice)) => slice,
-        Some(crate::wrappers::EffectiveWords::Owned(vec)) => {
+        Some(justless_shell::wrappers::EffectiveWords::Borrowed(slice)) => slice,
+        Some(justless_shell::wrappers::EffectiveWords::Owned(vec)) => {
             owned_refs = vec.iter().map(String::as_str).collect();
             &owned_refs
         }
@@ -255,7 +255,7 @@ impl Floor {
         let line = text.strip_suffix('\n').unwrap_or(text);
         // Colours, as `git diff --color` prints them, do not hide a hunk.
         let plain = if line.contains('\x1b') {
-            crate::text::ANSI.replace_all(line, "")
+            justless_core::text::ANSI.replace_all(line, "")
         } else {
             Cow::Borrowed(line)
         };
@@ -274,7 +274,7 @@ impl Floor {
         }
         let ts_key = if !keep {
             let trimmed = plain.trim();
-            let key = crate::filters::log_dedup_key(trimmed);
+            let key = justless_shell::filters::log_dedup_key(trimmed);
             (key != trimmed && !key.is_empty()).then_some(key)
         } else {
             None

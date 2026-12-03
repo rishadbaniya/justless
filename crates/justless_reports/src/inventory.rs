@@ -1,10 +1,10 @@
 //! Recognize human-readable Docker, Podman, Helm and Kubernetes tables.
-use crate::filters::Profile;
 use crate::summary::{Item, Summary};
-use crate::view_util::{
+use justless_core::view_util::{
     any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci_str, fit_smaller,
     starts_with_ascii_ci as starts_with_ascii_icase, stdout_tag, strip_ansi_cow,
 };
+use justless_shell::filters::Profile;
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2711,7 +2711,7 @@ fn parse_cronjob_row<'a>(
 #[cfg(test)]
 mod tests {
     use super::{Inventory, events, helm_list, images, replica_prefix, resources};
-    use crate::filters::Profile;
+    use justless_shell::filters::Profile;
 
     fn savings_pct(label: &str, raw: &str, compact: &str) -> f64 {
         let pct = (1.0 - (compact.len() as f64 / raw.len() as f64)) * 100.0;

@@ -5,6 +5,8 @@ default-members = [
     "crates/justless_core",
     "crates/justless_shell",
     "crates/justless_syntax",
+    "crates/justless_views",
+    "crates/justless_reports",
 ]
 
 [workspace.package]
@@ -59,8 +61,10 @@ tree-sitter-zig = "1.1"
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
 
 justless_core = { path = "crates/justless_core" }
+justless_reports = { path = "crates/justless_reports" }
 justless_shell = { path = "crates/justless_shell" }
 justless_syntax = { path = "crates/justless_syntax" }
+justless_views = { path = "crates/justless_views" }
 
 [package]
 name = "justless"
@@ -79,8 +83,10 @@ clap.workspace = true
 httparse.workspace = true
 ignore.workspace = true
 justless_core.workspace = true
+justless_reports.workspace = true
 justless_shell.workspace = true
 justless_syntax.workspace = true
+justless_views.workspace = true
 proc-macro2.workspace = true
 regex.workspace = true
 serde.workspace = true

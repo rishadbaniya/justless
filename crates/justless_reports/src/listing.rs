@@ -298,7 +298,7 @@ pub struct Listing {
 
 impl Listing {
     pub fn new(words: &[&str]) -> Self {
-        let words = crate::filters::unwrap_tool(words);
+        let words = justless_shell::filters::unwrap_tool(words);
         let program = words
             .first()
             .and_then(|p| Path::new(p).file_name())
@@ -333,7 +333,7 @@ impl Listing {
 
     /// A listing fed one plain path per call, such as each path of a status.
     /// `whole` keeps dependency and build directories instead of collapsing them.
-    pub(crate) fn of_paths(whole: bool) -> Self {
+    pub fn of_paths(whole: bool) -> Self {
         let mut listing = Self::with_format(Format::Paths);
         listing.dense_breakdown = false;
         if whole {
@@ -374,7 +374,7 @@ impl Listing {
             return;
         }
         let clean: Cow<'_, str> = if text.contains('\x1b') {
-            crate::text::ANSI.replace_all(text, "")
+            justless_core::text::ANSI.replace_all(text, "")
         } else {
             Cow::Borrowed(text)
         };
@@ -1188,7 +1188,7 @@ struct ActiveDir<'a> {
 
 /// Dependency and build directory names that a command names as its subject, so
 /// they are not collapsed.
-pub(crate) fn named_noise(words: &[&str]) -> Vec<String> {
+pub fn named_noise(words: &[&str]) -> Vec<String> {
     words
         .iter()
         .skip(1)
@@ -1200,7 +1200,7 @@ pub(crate) fn named_noise(words: &[&str]) -> Vec<String> {
 }
 
 /// The path up to the first dependency or build directory that contains it.
-pub(crate) fn noise_prefix<'a>(path: &'a str, keep: &[String]) -> Option<&'a str> {
+pub fn noise_prefix<'a>(path: &'a str, keep: &[String]) -> Option<&'a str> {
     let mut end = 0;
     let mut iter = path.split('/').peekable();
     while let Some(segment) = iter.next() {

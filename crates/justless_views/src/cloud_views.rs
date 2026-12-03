@@ -79,7 +79,7 @@ impl ViewKind {
 
 /// Tag identifying which cloud/K8s view handles `words`, if any, for capture
 /// and post-run planning.
-pub(crate) fn kind_tag(words: &[&str]) -> Option<&'static str> {
+pub fn kind_tag(words: &[&str]) -> Option<&'static str> {
     classify_words(words).map(ViewKind::tag)
 }
 
@@ -98,7 +98,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let clean = if has_ansi && line.contains('\x1b') {
-            crate::text::ANSI.replace_all(line, "")
+            justless_core::text::ANSI.replace_all(line, "")
         } else {
             Cow::Borrowed(line)
         };
@@ -184,12 +184,12 @@ fn has_flag_value(args: &[&str], flags: &[&str], values: &[&str]) -> bool {
 }
 
 fn classify_words(words: &[&str]) -> Option<ViewKind> {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let tool = crate::filters::unwrap_tool(&refs);
+    let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
     if has_flag(args, &["-h", "--help", "--version", "-V"]) {
         return None;

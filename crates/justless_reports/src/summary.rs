@@ -8,14 +8,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::view_util::{
+use justless_core::view_util::{
     StreamRangeTag, find_ascii_ci as find_ignore_ascii_case, is_zero,
     starts_with_ascii_ci as starts_with_ignore_ascii_case, stdout_tag, strip_ansi_cow,
 };
 
 /// Default budget for the middle "Compact Diff" tier when `Summary::render` does not
 /// receive an explicit budget from `capture.rs`.
-pub(crate) const COMPACT_DIFF_BUDGET: usize = 4096;
+pub const COMPACT_DIFF_BUDGET: usize = 4096;
 /// Hard cap on buffered compact diff lines across non-lockfile files so huge multi-MB
 /// diffs stay strictly bounded in memory.
 const COMPACT_BUFFER_CAP: usize = 32 * 1024;
@@ -116,23 +116,23 @@ pub struct Summary {
     pub xcodebuild: Option<XcodebuildDetails>,
     /// Total raw bytes observed for a diff/patch run (in-memory only).
     #[serde(skip)]
-    pub(crate) diff_raw_bytes: usize,
+    pub diff_raw_bytes: usize,
     /// Whether non-lockfile compact diff lines exceeded `COMPACT_BUFFER_CAP`.
     #[serde(skip)]
-    pub(crate) compact_overflowed: bool,
+    pub compact_overflowed: bool,
     /// Structured commit/file entries for tiered diff rendering (in-memory only).
     #[serde(skip)]
-    pub(crate) diff_entries: Vec<DiffEntry>,
+    pub diff_entries: Vec<DiffEntry>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum DiffEntry {
+pub enum DiffEntry {
     Commit { item_index: usize },
     File(DiffFile),
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DiffFile {
+pub struct DiffFile {
     path: String,
     first: usize,
     last: usize,
@@ -179,7 +179,7 @@ pub struct Item {
 
 pub fn family(args: &[OsString]) -> String {
     let all: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
-    let owned = crate::wrappers::effective(&all);
+    let owned = justless_shell::wrappers::effective(&all);
     let owned_refs: Vec<&str>;
     let refs: &[&str] = match &owned {
         Some(words) => {
@@ -188,7 +188,7 @@ pub fn family(args: &[OsString]) -> String {
         }
         None => &all,
     };
-    let tool = crate::filters::unwrap_tool(refs);
+    let tool = justless_shell::filters::unwrap_tool(refs);
     let mut words: Vec<_> = tool.iter().take(4).copied().collect();
     if let Some(command) = words.first_mut() {
         *command = std::path::Path::new(*command)
@@ -521,8 +521,8 @@ enum Place {
 }
 
 impl Parser {
-    pub fn new(family: &str, profile: Option<crate::filters::Profile>) -> Self {
-        let is_js_tests = profile == Some(crate::filters::Profile::JsTests)
+    pub fn new(family: &str, profile: Option<justless_shell::filters::Profile>) -> Self {
+        let is_js_tests = profile == Some(justless_shell::filters::Profile::JsTests)
             || (profile.is_none() && family == "playwright test");
         let commits = profile.is_none() && matches!(family, "git show" | "git log");
         let kind = match family {
@@ -681,16 +681,16 @@ impl Parser {
         } else if let Some(plan) = &mut self.plan {
             plan.observe(line, number);
         } else if let Some(xcodebuild) = &mut self.xcodebuild {
-            xcodebuild.observe(line, number, crate::text::Stream::Stdout);
+            xcodebuild.observe(line, number, justless_core::text::Stream::Stdout);
         } else if let Some(js) = &mut self.js_tests {
-            js.observe(line, number, crate::text::Stream::Stdout);
+            js.observe(line, number, justless_core::text::Stream::Stdout);
         } else if let Some(rspec) = &mut self.rspec {
             rspec.observe(line, number);
         } else if let Some(phpunit) = &mut self.phpunit {
             phpunit.observe(line, number);
         } else {
             if let Some(cargo) = &mut self.cargo {
-                cargo.observe(line, number, crate::text::Stream::Stdout);
+                cargo.observe(line, number, justless_core::text::Stream::Stdout);
             }
             self.test(line, number);
         }
@@ -700,7 +700,7 @@ impl Parser {
     /// plans, and `xcodebuild` print test output or diagnostics.
     pub fn observe_stderr(&mut self, text: &str, number: usize) {
         if let Some(cargo) = &mut self.cargo {
-            cargo.observe(text, number, crate::text::Stream::Stderr);
+            cargo.observe(text, number, justless_core::text::Stream::Stderr);
         }
         if let Some(js) = &mut self.js_tests
             && !self.discarded
@@ -712,7 +712,7 @@ impl Parser {
             js.observe(
                 text.trim_end_matches('\n'),
                 number,
-                crate::text::Stream::Stderr,
+                justless_core::text::Stream::Stderr,
             );
         }
         if let Some(plan) = &mut self.plan
@@ -734,7 +734,7 @@ impl Parser {
             xcodebuild.observe(
                 text.trim_end_matches('\n'),
                 number,
-                crate::text::Stream::Stderr,
+                justless_core::text::Stream::Stderr,
             );
         }
     }
@@ -1294,7 +1294,7 @@ impl Parser {
                 if let Some((name, left)) = self.go_after_fail.as_mut() {
                     if let Some(item) = self.failures.get_mut(name.as_str()) {
                         let snippet = short(line, 200);
-                        item.digest = crate::text::source_digest(
+                        item.digest = justless_core::text::source_digest(
                             format!("{}{}", item.digest, snippet).as_bytes(),
                         );
                         item.detail = if item.detail.is_empty() {
@@ -1349,7 +1349,7 @@ impl Parser {
                 .entry(short(name, 240))
                 .or_insert_with(|| Item::new(name, "", n));
             if !detail.is_empty() {
-                item.digest = crate::text::source_digest(detail.as_bytes());
+                item.digest = justless_core::text::source_digest(detail.as_bytes());
                 item.detail = short(detail, 320);
                 item.last = n;
             }
@@ -1370,7 +1370,7 @@ impl Parser {
                     .map(|(_, text)| text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                item.digest = crate::text::source_digest(joined.as_bytes());
+                item.digest = justless_core::text::source_digest(joined.as_bytes());
                 item.detail = short(&joined, 440);
             } else if self
                 .failures
@@ -1424,8 +1424,9 @@ impl Parser {
             {
                 self.panic_lines = 0;
             } else if let Some(item) = self.failures.get_mut(&self.current_test) {
-                item.digest =
-                    crate::text::source_digest(format!("{}{}", item.digest, line).as_bytes());
+                item.digest = justless_core::text::source_digest(
+                    format!("{}{}", item.digest, line).as_bytes(),
+                );
                 item.detail = short(&format!("{} {}", item.detail, short(line, 200)), 440);
                 item.last = n;
                 self.panic_lines -= 1;
@@ -1437,7 +1438,7 @@ impl Parser {
         {
             item.first = n;
             item.last = n;
-            item.digest = crate::text::source_digest(location.as_bytes());
+            item.digest = justless_core::text::source_digest(location.as_bytes());
             item.detail = short(location, 200);
             self.panic_lines = if location.ends_with(':') { 3 } else { 0 };
         }
@@ -1448,7 +1449,8 @@ impl Parser {
             && let Some(item) = self.failures.get_mut(&self.current_test)
             && n.saturating_sub(item.last) <= 2
         {
-            item.digest = crate::text::source_digest(format!("{}{}", item.digest, line).as_bytes());
+            item.digest =
+                justless_core::text::source_digest(format!("{}{}", item.digest, line).as_bytes());
             item.detail = short(&format!("{} {}", item.detail, line), 440);
             item.last = n;
         }
@@ -1649,7 +1651,7 @@ impl RspecScan {
                         } else {
                             item.detail = short(&format!("{} | {trimmed}", item.detail), 360);
                         }
-                        item.digest = crate::text::source_digest(item.detail.as_bytes());
+                        item.digest = justless_core::text::source_digest(item.detail.as_bytes());
                         self.capture_after_error = 3;
                     } else if trimmed.starts_with("# ") || trimmed.starts_with("Diff:") {
                         self.capture_after_error = 0;
@@ -1853,7 +1855,7 @@ fn append_item_snippet(item: &mut Item, trimmed: &str) {
     } else {
         short(&format!("{} {snippet}", item.detail), 360)
     };
-    item.digest = crate::text::source_digest(item.detail.as_bytes());
+    item.digest = justless_core::text::source_digest(item.detail.as_bytes());
 }
 
 /// Parse a top-level numbered failure heading such as `1) Foo#bar` (requiring
@@ -2652,7 +2654,7 @@ struct BlockDetail {
 
 struct ActiveXcodeDiag {
     kind: ActiveXcodeKind,
-    stream: crate::text::Stream,
+    stream: justless_core::text::Stream,
     item: Item,
     context_lines: usize,
     details: Vec<BlockDetail>,
@@ -2663,7 +2665,7 @@ struct ActiveXcodeDiag {
 }
 
 impl ActiveXcodeDiag {
-    fn new(kind: ActiveXcodeKind, stream: crate::text::Stream, item: Item) -> Self {
+    fn new(kind: ActiveXcodeKind, stream: justless_core::text::Stream, item: Item) -> Self {
         Self {
             kind,
             stream,
@@ -2769,8 +2771,8 @@ struct XcodebuildScan {
     outcomes: Vec<String>,
     details: XcodebuildDetails,
     active: Option<ActiveXcodeDiag>,
-    in_failed_commands: Option<crate::text::Stream>,
-    in_testing_failed: Option<crate::text::Stream>,
+    in_failed_commands: Option<justless_core::text::Stream>,
+    in_testing_failed: Option<justless_core::text::Stream>,
     overflowed: bool,
 }
 
@@ -2804,16 +2806,16 @@ impl XcodebuildScan {
         }
     }
 
-    fn note_collapsed(&mut self, n: usize, stream: crate::text::Stream) {
+    fn note_collapsed(&mut self, n: usize, stream: justless_core::text::Stream) {
         match stream {
-            crate::text::Stream::Stdout => {
+            justless_core::text::Stream::Stdout => {
                 if self.details.collapsed_stdout_first == 0 {
                     self.details.collapsed_stdout_first = n;
                 }
                 self.details.collapsed_stdout_last = n;
                 self.details.collapsed_stdout += 1;
             }
-            crate::text::Stream::Stderr => {
+            justless_core::text::Stream::Stderr => {
                 if self.details.collapsed_stderr_first == 0 {
                     self.details.collapsed_stderr_first = n;
                 }
@@ -2823,7 +2825,7 @@ impl XcodebuildScan {
         }
     }
 
-    fn observe(&mut self, raw: &str, n: usize, stream: crate::text::Stream) {
+    fn observe(&mut self, raw: &str, n: usize, stream: justless_core::text::Stream) {
         if self.overflowed {
             return;
         }
@@ -4146,21 +4148,21 @@ fn commit_id(line: &str) -> Option<&str> {
 
 impl Item {
     /// Whether this is a commit header from `git show` or `git log -p`.
-    pub(crate) fn is_commit(&self) -> bool {
+    pub fn is_commit(&self) -> bool {
         self.name
             .strip_prefix("commit ")
             .is_some_and(|id| id.len() >= 7 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
-    pub(crate) fn new(name: &str, detail: &str, n: usize) -> Self {
-        Self::new_in_stream(name, detail, n, crate::text::Stream::Stdout)
+    pub fn new(name: &str, detail: &str, n: usize) -> Self {
+        Self::new_in_stream(name, detail, n, justless_core::text::Stream::Stdout)
     }
 
-    pub(crate) fn new_in_stream(
+    pub fn new_in_stream(
         name: &str,
         detail: &str,
         n: usize,
-        stream: crate::text::Stream,
+        stream: justless_core::text::Stream,
     ) -> Self {
         Self {
             name: short(name, 320),
@@ -4168,14 +4170,14 @@ impl Item {
             digest: String::new(),
             first: n,
             last: n,
-            stderr: matches!(stream, crate::text::Stream::Stderr),
+            stderr: matches!(stream, justless_core::text::Stream::Stderr),
             added: 0,
             deleted: 0,
             file_first: 0,
         }
     }
 
-    pub(crate) fn stream_name(&self) -> &'static str {
+    pub fn stream_name(&self) -> &'static str {
         if self.stderr { "stderr" } else { "stdout" }
     }
     /// The identity used to compare runs. A patch hunk drops its line ranges,
@@ -4221,14 +4223,14 @@ impl Item {
         );
     }
 
-    pub(crate) fn display(&self) -> String {
+    pub fn display(&self) -> String {
         let mut out = String::with_capacity(self.name.len() + self.detail.len() + 24);
         self.write_display(&mut out);
         out
     }
 }
 
-pub use crate::text::short;
+pub use justless_core::text::short;
 
 impl Summary {
     /// A test outcome line that reports failures, such as `test result: FAILED.` or
@@ -4263,7 +4265,7 @@ impl Summary {
     }
 
     /// The first line of a patch summary, such as `1 commit(s), 3 diff section(s)`.
-    pub(crate) fn patch_heading(&self) -> String {
+    pub fn patch_heading(&self) -> String {
         let commits = self.items.iter().filter(|item| item.is_commit()).count();
         let sections = format!("{} diff section(s)", self.items.len() - commits);
         if commits == 0 {
@@ -4623,7 +4625,7 @@ impl Summary {
     /// 2. **File-grouped hunk index**: falls back when even the compact diff exceeds
     ///    `budget`, grouping multi-hunk files with `(+A -D, N hunks)` stats and
     ///    folding large generated files to 1 line.
-    pub(crate) fn render_diff_with<F>(&self, budget: usize, flags: &str, replace: F) -> String
+    pub fn render_diff_with<F>(&self, budget: usize, flags: &str, replace: F) -> String
     where
         F: Fn(&str, usize, usize, Option<usize>) -> Option<String>,
     {
@@ -4889,7 +4891,7 @@ mod tests {
     use super::*;
 
     /// Real `git show 0940ff5 4e5ef6a` output from this repository.
-    const SHOW: &str = include_str!("../fixtures/patches/git_show.txt");
+    const SHOW: &str = include_str!("../../../fixtures/patches/git_show.txt");
 
     fn parse(family: &str, text: &str) -> Summary {
         let mut parser = Parser::new(family, None);

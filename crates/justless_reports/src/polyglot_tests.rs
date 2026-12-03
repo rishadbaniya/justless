@@ -23,8 +23,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::summary::{Item, short};
-use crate::text::{Stream, source_digest};
-use crate::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
+use justless_core::text::{Stream, source_digest};
+use justless_core::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
 
 /// Diagnostics of `other` stream text kept in a report.
 const KEPT_DIAGNOSTICS: usize = 8;
@@ -250,12 +250,12 @@ impl Runner {
 /// Identify a supported polyglot test runner from command words, excluding
 /// machine-formatted or non-executing invocations (`--json`, `--help`, etc.).
 pub fn runner_for_words(words: &[&str]) -> Option<Runner> {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let tool = crate::filters::unwrap_tool(&refs);
+    let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
     let base = std::path::Path::new(program)
         .file_name()
@@ -696,7 +696,7 @@ struct Other(OtherLines);
 impl Other {
     fn observe(&mut self, line: &str, n: usize) {
         let trimmed = line.trim();
-        let diag = crate::filters::diagnostic(trimmed)
+        let diag = justless_shell::filters::diagnostic(trimmed)
             || trimmed.contains("Error:")
             || trimmed.contains("Exception:")
             || trimmed.contains("WARNING:")

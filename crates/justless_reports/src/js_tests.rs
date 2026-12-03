@@ -18,8 +18,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::summary::{Item, short};
-use crate::text::{Stream, source_digest};
-use crate::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
+use justless_core::text::{Stream, source_digest};
+use justless_core::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
 
 /// Diagnostics of `other` stream text kept in a report.
 const KEPT_DIAGNOSTICS: usize = 10;
@@ -524,7 +524,7 @@ fn is_js_error_header(trimmed: &str) -> bool {
 }
 
 fn is_js_diagnostic(trimmed: &str) -> bool {
-    crate::filters::diagnostic(trimmed)
+    justless_shell::filters::diagnostic(trimmed)
         || trimmed.starts_with("console.error")
         || trimmed.starts_with("console.warn")
         || trimmed.contains("UnhandledPromiseRejection")

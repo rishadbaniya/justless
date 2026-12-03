@@ -42,8 +42,8 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::summary::{Item, Summary, short};
-use crate::text::Stream;
-use crate::view_util::{
+use justless_core::text::Stream;
+use justless_core::view_util::{
     contains_ascii_ci, starts_with_ascii_ci as starts_with_ignore_ascii_case, strip_ansi_cow,
 };
 
@@ -367,7 +367,7 @@ static CREDO_CLEAN: LazyLock<Regex> = LazyLock::new(|| {
 // The package and, in recent Cargo, the target, such as `(lib test)` or `(bin "x")`.
 static UNCOMPILED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^error: could not compile `([^`]+)`(?: \(([^)]+)\))?").unwrap());
-pub(crate) static CARGO_STATUS: LazyLock<Regex> = LazyLock::new(|| {
+pub static CARGO_STATUS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^ +(?:Compiling|Checking|Finished|Building|Blocking|Fresh|Documenting|Generated|Scraping|Downloaded|Downloading|Updating|Locking|Adding|Running|Packaging|Verifying) \S",
     )
@@ -2185,7 +2185,7 @@ fn rustc_lint(finding: &Finding) -> Option<&'static str> {
     if !finding.file.ends_with(".rs") {
         return None;
     }
-    crate::view_util::rustc_lint(&finding.message, false)
+    justless_core::view_util::rustc_lint(&finding.message, false)
 }
 
 fn position(

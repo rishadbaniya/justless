@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::summary::{Item, Summary, short};
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
 
 const SHOWN: usize = 8;
 const LINE_BYTES: usize = 200;
@@ -41,14 +41,14 @@ const CROSS_DEDUP_MIN_LEN: usize = 10;
 const MAX_FILES: usize = 50_000;
 const MAX_CHECKS: usize = 200_000;
 /// Groups kept in a run record for rerun comparisons.
-pub(crate) const STORED: usize = 256;
+pub const STORED: usize = 256;
 
-use crate::search_cli::{CONTEXT, Parsed, basename, operands, searched};
-pub(crate) use crate::search_cli::{
+use justless_shell::search_cli::{CONTEXT, Parsed, basename, operands, searched};
+pub use justless_shell::search_cli::{
     LS, exclude_state, matches_every_line, parse, prints_context, route,
 };
 #[cfg(test)]
-use crate::search_cli::{read_only, select};
+use justless_shell::search_cli::{read_only, select};
 
 #[derive(Clone, Copy, Default)]
 struct LineMode {
@@ -803,12 +803,12 @@ impl Search {
     /// `base` is the directory relative paths in the output resolve against.
     /// Dependency and build directories named in `words` are not collapsed.
     pub fn new(base: &Path, words: &[&str]) -> Self {
-        let unwrapped = crate::wrappers::hook_effective(words);
+        let unwrapped = justless_shell::wrappers::hook_effective(words);
         let eff_refs: Vec<&str> = match &unwrapped {
             Some(eff) => eff.iter().map(String::as_str).collect(),
             None => words.to_vec(),
         };
-        let tool = crate::filters::unwrap_tool(&eff_refs);
+        let tool = justless_shell::filters::unwrap_tool(&eff_refs);
         let parsed_search = searched(tool);
         let line_mode = parsed_search
             .as_ref()
@@ -2442,10 +2442,10 @@ fn write_pointer(out: &mut String, pointers: bool, group: &Group) {
     }
 }
 
-pub(crate) use crate::text::plural;
+pub use justless_core::text::plural;
 
 /// Keep the exact text of a line, cut at a character boundary with a marker.
-pub(crate) fn clip(text: &str) -> String {
+pub fn clip(text: &str) -> String {
     if text.len() <= LINE_BYTES {
         return text.to_owned();
     }
@@ -2453,7 +2453,7 @@ pub(crate) fn clip(text: &str) -> String {
 }
 
 /// Rerun changes in per-group counts against the previous record of the same kind.
-pub(crate) fn compare<'a>(
+pub fn compare<'a>(
     previous: Option<(&str, &Summary)>,
     kind: &str,
     current: impl Iterator<Item = (&'a str, usize)>,
@@ -2772,7 +2772,7 @@ mod tests {
         ] {
             assert_eq!(
                 super::select(words),
-                Some(crate::filters::Profile::Search),
+                Some(justless_shell::filters::Profile::Search),
                 "{words:?}"
             );
             assert_eq!(super::read_only(words), Some(true), "{words:?}");
@@ -2791,7 +2791,7 @@ mod tests {
         ] {
             assert_eq!(
                 super::select(words),
-                Some(crate::filters::Profile::Listing),
+                Some(justless_shell::filters::Profile::Listing),
                 "{words:?}"
             );
             assert_eq!(super::route(words), Some(true), "{words:?}");
@@ -2804,7 +2804,7 @@ mod tests {
         ] {
             assert_eq!(
                 super::select(words),
-                Some(crate::filters::Profile::Listing),
+                Some(justless_shell::filters::Profile::Listing),
                 "{words:?}"
             );
             assert_eq!(super::route(words), Some(false), "{words:?}");
@@ -3792,11 +3792,12 @@ mod tests {
             }
         });
 
-        let ws = crate::workspace::Workspace::discover_from(&root)
+        let ws = justless_core::workspace::Workspace::discover_from(&root)
             .unwrap()
             .working_in(&root);
-        let archive =
-            |_: &crate::workspace::Workspace, _: &serde_json::Value| Ok("obs-test".to_owned());
+        let archive = |_: &justless_core::workspace::Workspace, _: &serde_json::Value| {
+            Ok("obs-test".to_owned())
+        };
         assert!(
             super::claude_tool_output(&ws, &grep_input, archive).is_some(),
             "baseline hook-claude after-search should group large Grep output"
@@ -3807,7 +3808,7 @@ mod tests {
         );
 
         std::fs::write(root.join(".justless.toml"), "lossless_only = true\n").unwrap();
-        let ws = crate::workspace::Workspace::discover_from(&root)
+        let ws = justless_core::workspace::Workspace::discover_from(&root)
             .unwrap()
             .working_in(&root);
         assert_eq!(

@@ -28,8 +28,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::listing::Listing;
-use crate::text::plural;
-use crate::view_util::{stdout_tag as line_range_tag, strip_ansi_cow};
+use justless_core::text::plural;
+use justless_core::view_util::{stdout_tag as line_range_tag, strip_ansi_cow};
 
 /// A Git command view, fed one stdout line at a time.
 pub enum View {
@@ -45,12 +45,12 @@ impl View {
     /// The view for `words`, when they run a display-oriented Git command this
     /// module understands.
     pub fn select(words: &[&str], budget: usize) -> Option<Self> {
-        let owned = crate::wrappers::effective(words);
+        let owned = justless_shell::wrappers::effective(words);
         let words: Vec<&str> = match &owned {
             Some(words) => words.iter().map(String::as_str).collect(),
             None => words.to_vec(),
         };
-        let (subcommand, args) = subcommand(crate::filters::unwrap_tool(&words))?;
+        let (subcommand, args) = subcommand(justless_shell::filters::unwrap_tool(&words))?;
         match subcommand {
             "log" => Log::new(args, budget).map(Box::new).map(Self::Log),
             "reflog" => Log::reflog(args, budget).map(Box::new).map(Self::Log),

@@ -21,11 +21,11 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::view_util::tabular::{
+use justless_core::view_util::tabular::{
     ColMode, ParsedRow, SourceLine, decode_col_spec, decode_tsv_rows, encode_tsv_row, escape_cell,
     has_disallowed_control_bytes, plan_column_mode, saves_enough, unescape_cell, write_cols_header,
 };
-use crate::view_util::{
+use justless_core::view_util::{
     decimal_digits, row_elision_line as elision_line, row_elision_line_len as elision_line_len,
     starts_with_ascii_ci as starts_with_ignore_ascii_case,
 };

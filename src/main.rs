@@ -2,56 +2,36 @@ mod adaptive;
 mod agents;
 mod agy_sessions;
 mod batch;
-mod buildkit;
 mod capture;
-mod cargo_tests;
 mod claude_permissions;
-mod cli_views;
-mod cloud_views;
 mod context;
-mod csvview;
-mod deptree;
 mod discover;
 mod doctor;
 mod exec;
 mod find;
-mod floor;
-mod gitview;
 mod global;
 mod history;
 mod impact;
 mod index;
-mod inventory;
-mod js_tests;
-mod jsonview;
 mod learn;
-mod lint;
-mod listing;
-mod lockdiff;
-mod logview;
 mod lookup;
 mod map;
 mod mcp;
 mod move_file;
 mod observations;
 mod pack;
-mod polyglot_tests;
 mod postroute;
 mod proxy;
 mod review;
 mod rewrite;
 mod rollouts;
 mod runners;
-mod search;
 mod seen;
 mod selection;
 mod shellread;
 mod source;
-mod stacktrace;
 mod stats;
 mod statusline;
-mod summary;
-mod tableview;
 mod testrun;
 mod tokens;
 mod uninstall;
@@ -60,8 +40,15 @@ use justless_core::{
     cli_args, components, focus, json_edit, markdown, privacy, redact, registry, text, tokens_core,
     view_util, workspace,
 };
-use justless_shell::{filters, known, merge, search_cli, shell_form, wrappers};
+use justless_reports::{
+    gitview, inventory, lint, listing, lockdiff, polyglot_tests, search, summary,
+};
+use justless_shell::{filters, known, merge, shell_form, wrappers};
 use justless_syntax::{doctests, polyglot, rust_syntax, snapshot, syntax_check};
+use justless_views::{
+    buildkit, cli_views, cloud_views, csvview, deptree, floor, jsonview, logview, stacktrace,
+    tableview,
+};
 
 use std::ffi::OsString;
 use std::io::ErrorKind;

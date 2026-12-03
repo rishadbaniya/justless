@@ -400,8 +400,10 @@ dependencies = [
  "httparse",
  "ignore",
  "justless_core",
+ "justless_reports",
  "justless_shell",
  "justless_syntax",
+ "justless_views",
  "libc",
  "proc-macro2",
  "regex",
@@ -429,6 +431,22 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex",
+ "tempfile",
+ "toml_edit",
+]
+
+[[package]]
+name = "justless_reports"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "justless_core",
+ "justless_shell",
+ "justless_views",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "toml_edit",
 ]
@@ -480,6 +498,17 @@ dependencies = [
  "tree-sitter-swift",
  "tree-sitter-typescript",
  "tree-sitter-zig",
+]
+
+[[package]]
+name = "justless_views"
+version = "0.1.0"
+dependencies = [
+ "justless_core",
+ "justless_shell",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

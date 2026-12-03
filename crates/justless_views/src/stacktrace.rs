@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::view_util::strip_ansi_cow;
+use justless_core::view_util::strip_ansi_cow;
 
 /// Minimum contiguous non-kept external frames needed before collapsing.
 pub const MIN_COLLAPSE_FRAMES: usize = 3;
@@ -50,7 +50,7 @@ static GO_LOC: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Runtime {
+pub enum Runtime {
     Node,
     Python,
     Java,
@@ -62,7 +62,7 @@ pub(crate) enum Runtime {
 /// One line emitted by [`StreamCollapser`], with the 1-based archive line range
 /// it represents and whether it is a collapsed summary line or failure-block line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OutputLine {
+pub struct OutputLine {
     pub text: String,
     pub range: (usize, usize),
     pub summary: bool,
@@ -71,7 +71,7 @@ pub(crate) struct OutputLine {
 
 /// Whether `line` (ANSI-stripped, without trailing line break) is a collapsed
 /// stack-trace frame summary line produced by this module.
-pub(crate) fn is_summary_line(line: &str) -> bool {
+pub fn is_summary_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("[… ") && trimmed.contains(" runtime/dependency frames")
 }
@@ -79,7 +79,7 @@ pub(crate) fn is_summary_line(line: &str) -> bool {
 /// Normalize a collapsed summary line by stripping its archive line range suffix
 /// (` in stderr:14-32`) so identical stack traces at different line offsets
 /// deduplicate cleanly in `[diagnostics]`.
-pub(crate) fn normalize_summary_for_dedup(line: &str) -> Option<String> {
+pub fn normalize_summary_for_dedup(line: &str) -> Option<String> {
     if !is_summary_line(line) {
         return None;
     }
@@ -95,7 +95,7 @@ pub(crate) fn normalize_summary_for_dedup(line: &str) -> Option<String> {
 /// Whether `line` (ANSI-stripped, no newline) is a single-line inline stack
 /// frame (Node/V8/Deno/Bun `at ...`, Java/Kotlin/Scala `\tat ...(...)`,
 /// Dart/Flutter `#N  Sym (package:...)`, or JVM `... N more`).
-pub(crate) fn is_inline_frame(line: &str) -> bool {
+pub fn is_inline_frame(line: &str) -> bool {
     parse_java_frame(line).is_some()
         || parse_node_frame(line).is_some()
         || parse_dart_frame(line).is_some()
@@ -119,13 +119,13 @@ fn is_java_elided_line(line: &str) -> bool {
 }
 
 /// Whether `line` (ANSI-stripped, no newline) is a Go stack frame location line.
-pub(crate) fn is_go_location_line(line: &str) -> bool {
+pub fn is_go_location_line(line: &str) -> bool {
     parse_go_location(line).is_some()
 }
 
 /// Whether `line` (ANSI-stripped, no newline) could be the function-call line
 /// preceding a Go stack frame location line.
-pub(crate) fn is_go_func_line(line: &str) -> bool {
+pub fn is_go_func_line(line: &str) -> bool {
     if line.is_empty() || line.starts_with('\t') {
         return false;
     }
@@ -153,7 +153,7 @@ pub(crate) fn is_go_func_line(line: &str) -> bool {
 }
 
 /// Whether `line` (ANSI-stripped, no newline) starts a Rust backtrace frame.
-pub(crate) fn is_rust_frame_start(line: &str, in_backtrace: bool) -> bool {
+pub fn is_rust_frame_start(line: &str, in_backtrace: bool) -> bool {
     let Some((indent, index, symbol)) = parse_rust_frame(line) else {
         return false;
     };
@@ -164,7 +164,7 @@ pub(crate) fn is_rust_frame_start(line: &str, in_backtrace: bool) -> bool {
 }
 
 /// Whether `line` (ANSI-stripped, no newline) is a Rust `at path:line[:col]` line.
-pub(crate) fn is_rust_at_line(line: &str) -> bool {
+pub fn is_rust_at_line(line: &str) -> bool {
     parse_rust_at(line).is_some()
 }
 
@@ -194,7 +194,7 @@ pub fn collapse(text: &str, workspace_root: Option<&Path>, stream: Option<&str>)
 
 /// Collapse external/runtime stack-trace frames across a slice of `(line_no, text)`
 /// pairs carrying exact 1-based archive line numbers.
-pub(crate) fn collapse_numbered(
+pub fn collapse_numbered(
     lines: &[(usize, String)],
     workspace_root: Option<&Path>,
     stream: Option<&str>,
@@ -530,7 +530,7 @@ enum Pending {
 /// Buffers only active stack-frame runs (bounded by `MAX_RUN_FRAMES`) and at
 /// most 1 lookahead line for multi-line Python, Go, and Rust frames, so line
 /// ordering and exact 1-based archive line numbers are always preserved.
-pub(crate) struct StreamCollapser {
+pub struct StreamCollapser {
     classifier: Classifier,
     stream: Option<String>,
     in_hunk: bool,
@@ -546,7 +546,7 @@ pub(crate) struct StreamCollapser {
 }
 
 impl StreamCollapser {
-    pub(crate) fn new(workspace_root: Option<&Path>, stream: Option<&str>) -> Self {
+    pub fn new(workspace_root: Option<&Path>, stream: Option<&str>) -> Self {
         Self {
             classifier: Classifier::new(workspace_root),
             stream: stream.map(str::to_owned),
@@ -561,19 +561,13 @@ impl StreamCollapser {
         }
     }
 
-    pub(crate) fn collapsed_any(&self) -> bool {
+    pub fn collapsed_any(&self) -> bool {
         self.collapsed_any
     }
 
     /// Push one line (with its original line break, if any) and exact 1-based
     /// archive line number, appending any ready output lines to `out`.
-    pub(crate) fn push(
-        &mut self,
-        raw: &str,
-        line_no: usize,
-        marked: bool,
-        out: &mut Vec<OutputLine>,
-    ) {
+    pub fn push(&mut self, raw: &str, line_no: usize, marked: bool, out: &mut Vec<OutputLine>) {
         let stripped_nl = raw.strip_suffix('\n').unwrap_or(raw);
         let plain_cow = strip_ansi_cow(stripped_nl);
         let plain = plain_cow.trim_end_matches('\r');
@@ -875,7 +869,7 @@ impl StreamCollapser {
     }
 
     /// Flush all buffered frames and lookahead lines at end-of-stream or boundary.
-    pub(crate) fn flush(&mut self, out: &mut Vec<OutputLine>) {
+    pub fn flush(&mut self, out: &mut Vec<OutputLine>) {
         if let Some(pending) = self.pending.take() {
             match pending {
                 Pending::Python {

@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::view_util::{
+use justless_core::view_util::{
     StreamRangeTag, any_contains_ascii_ci, any_eq_ascii_ci, contains_ascii_ci, strip_ansi_cow,
     truncate_utf8_cow,
 };

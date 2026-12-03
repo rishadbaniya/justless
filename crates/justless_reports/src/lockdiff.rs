@@ -21,17 +21,17 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::summary::Summary;
-use crate::view_util::{short_slice, strip_ansi_cow};
+use justless_core::view_util::{short_slice, strip_ansi_cow};
 
 /// The largest patch this module reads.
 pub const LIMIT: u64 = 8 * 1024 * 1024;
 
 /// Minimum patch section length (in lines) before a generated/snapshot file is folded.
-pub(crate) const GENERATED_FOLD_LINES: usize = 25;
+pub const GENERATED_FOLD_LINES: usize = 25;
 
 /// Minimum changed (`+` plus `-`) lines before a `.svg` file is folded as a
 /// large generated/exported graphic; small hand-edited SVGs stay inline.
-pub(crate) const SVG_FOLD_CHANGED_LINES: usize = 100;
+pub const SVG_FOLD_CHANGED_LINES: usize = 100;
 
 /// One lockfile or folded generated section of a patch.
 pub struct Section {
@@ -70,11 +70,11 @@ impl Section {
 /// `glab mr diff`, whose output may hold a patch, and do not print a file's
 /// content, as `git show REV:PATH` does.
 pub fn applies(words: &[&str]) -> bool {
-    if crate::floor::prints_file(words) {
+    if justless_views::floor::prints_file(words) {
         return false;
     }
     let raw_words = words;
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let words: Vec<&str> = match &owned {
         Some(words) => words.iter().map(String::as_str).collect(),
         None => words.to_vec(),
@@ -99,7 +99,7 @@ pub fn applies(words: &[&str]) -> bool {
                 return false;
             }
             while let Some((first, tail)) = rest.split_first() {
-                let stripped = crate::filters::git_display_subcommand(rest);
+                let stripped = justless_shell::filters::git_display_subcommand(rest);
                 if stripped.len() != rest.len() {
                     rest = stripped;
                     continue;
@@ -175,13 +175,13 @@ impl LockFormat {
 }
 
 /// Whether `path` names a lockfile with a dedicated dependency-diff parser.
-pub(crate) fn is_lockfile_path(path: &str) -> bool {
+pub fn is_lockfile_path(path: &str) -> bool {
     LockFormat::of_path(path).is_some()
 }
 
 /// Whether `path` is a generated artifact or snapshot whose large diff sections
 /// fold to a single summary line.
-pub(crate) fn is_generated_path(path: &str) -> bool {
+pub fn is_generated_path(path: &str) -> bool {
     let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -209,7 +209,7 @@ pub(crate) fn is_generated_path(path: &str) -> bool {
 
 /// Whether `path` names an SVG file, which only folds when its diff changes
 /// more than [`SVG_FOLD_CHANGED_LINES`] lines.
-pub(crate) fn is_svg_path(path: &str) -> bool {
+pub fn is_svg_path(path: &str) -> bool {
     Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -301,7 +301,7 @@ fn sections(patch: &str, cwd: &Path) -> Vec<Section> {
 pub fn sections_with_redactor(
     patch: &str,
     cwd: &Path,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
 ) -> Vec<Section> {
     let clean = strip_ansi_cow(patch);
     let redacted = match redactor {
@@ -541,7 +541,7 @@ fn describe(
     last: usize,
     ids: &str,
     cwd: &Path,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
 ) -> DescribeOutcome {
     let Some((old, new)) = ids.split_once("..") else {
         return DescribeOutcome::MissingBlob;
@@ -7936,7 +7936,7 @@ SPEC CHECKSUMS:
         let patch = git_ok(dir.path(), &["diff"]);
         let archive_dir = dir.path().join(".justless/runs/r1");
         std::fs::create_dir_all(&archive_dir).unwrap();
-        let redactor = crate::redact::for_archive(&archive_dir).unwrap();
+        let redactor = justless_core::redact::for_archive(&archive_dir).unwrap();
         let found = sections_with_redactor(&patch, dir.path(), Some(redactor));
         assert_eq!(found.len(), 1);
         let rendered = found[0].text();
