@@ -14,7 +14,13 @@ use justless_core::workspace::{Location, Workspace, display_path, lock_state};
 use justless_syntax::polyglot::{self, Grammar, Parsers};
 use justless_syntax::rust_syntax::{self, Import, Kind, Reference, Syntax};
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = if justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
+    == justless_syntax::polyglot::ALL_GRAMMARS_MASK
+{
+    13
+} else {
+    (13 << 28) | justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
+};
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {

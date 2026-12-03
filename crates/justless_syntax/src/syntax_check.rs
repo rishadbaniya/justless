@@ -204,12 +204,12 @@ fn grammar_blocks(grammar: Option<Grammar>) -> bool {
 /// of 766 files, nearly all from Julia 1.11.1; and Groovy in 527 of 3,174 files
 /// from Groovy 4.0.23 and Spock 2.3, Gradle scripts included.
 pub fn blocks(file: &str) -> bool {
-    grammar_blocks(Grammar::for_file(file))
+    grammar_blocks(Grammar::for_file(file).filter(|grammar| grammar.is_available()))
 }
 
 /// The parse problems in `text` read as `file`, in source order, or `None`
 /// when no parser checks this kind of file or the parse gave up.
-#[cfg(test)]
+#[cfg(all(test, any(feature = "lang-core", feature = "lang-all")))]
 fn problems(file: &str, text: &str) -> Option<Vec<Problem>> {
     parse(file, text).map(|parse| parse.problems)
 }
@@ -218,7 +218,8 @@ fn parse_with_tree_sitter(grammar: Grammar, text: &str) -> Option<Tree> {
     let run = |parser: &mut Parser, cached: &mut Option<Grammar>| -> Option<Tree> {
         if *cached != Some(grammar) {
             *cached = None;
-            parser.set_language(&grammar.language()).ok()?;
+            let language = grammar.language()?;
+            parser.set_language(&language).ok()?;
             *cached = Some(grammar);
         }
         parser.reset();
@@ -671,6 +672,7 @@ mod tests {
     use super::*;
 
     /// A workspace root that holds no crate root for `judge` to read.
+    #[cfg(any(feature = "lang-core", feature = "lang-all"))]
     const NO_ROOT: &str = "/nonexistent-justless-workspace";
 
     #[test]
@@ -695,6 +697,7 @@ mod tests {
     }
 
     /// The first problem as `LINE:COLUMN message`.
+    #[cfg(feature = "lang-core")]
     fn first(file: &str, text: &str) -> Option<String> {
         let found = problems(file, text).expect("a checked language");
         found.first().map(|problem| {
@@ -704,6 +707,7 @@ mod tests {
     }
 
     /// Judges replacing the first `old` in `before` with `new`.
+    #[cfg(feature = "lang-core")]
     fn edit(file: &str, before: &str, old: &str, new: &str) -> (String, Option<Verdict>) {
         let start = before.find(old).unwrap();
         let after = format!("{}{new}{}", &before[..start], &before[start + old.len()..]);
@@ -722,6 +726,7 @@ mod tests {
         (after, verdict)
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn problems_name_the_cause_and_where_it_starts() {
         for (file, text, expected) in [
@@ -786,6 +791,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn messages_quote_grammar_tokens_not_source_text() {
         let text = "def f():\n    secret_token_value = [1, 2\n";
@@ -796,6 +802,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn an_edit_that_breaks_a_parsing_file_is_introduced() {
         let before = "pub fn a() -> u32 {\n    1\n}\n\npub fn b() -> u32 {\n    2\n}\n";
@@ -831,6 +838,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn a_file_that_did_not_parse_reports_its_state() {
         /// The verdict on an edit to a file that did not parse.
@@ -879,6 +887,7 @@ mod tests {
 
     /// How an edit from `before` to `after` is judged: "clean", "certain" for a
     /// problem that blocks it, "reported" for one that does not.
+    #[cfg(feature = "lang-all")]
     fn judged(file: &str, before: &str, after: &str) -> &'static str {
         let change = Change::between(before, after);
         match judge(
@@ -896,6 +905,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-all")]
     #[test]
     fn only_missing_tokens_and_unpaired_brackets_block_tree_sitter_languages() {
         // Valid syntax newer than the bundled grammar, written into a file that
@@ -1095,6 +1105,7 @@ mod tests {
     /// Every fixture in `fixtures/parse_check` is valid code in a checked language,
     /// with macros, decorators, templates and recent syntax, so the check must find
     /// nothing in it.
+    #[cfg(feature = "lang-all")]
     #[test]
     fn valid_code_in_every_checked_language_has_no_problems() {
         let dir =

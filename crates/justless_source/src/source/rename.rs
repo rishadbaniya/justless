@@ -1403,7 +1403,8 @@ fn parse_polyglot_for_rename(
     let parser = parser_slot.get_or_insert_with(tree_sitter::Parser::new);
     if *cached_lang != Some(parse_grammar) {
         *cached_lang = None;
-        parser.set_language(&parse_grammar.language()).ok()?;
+        let language = parse_grammar.language()?;
+        parser.set_language(&language).ok()?;
         *cached_lang = Some(parse_grammar);
     }
     let parse_input = masked.as_deref().unwrap_or(text);

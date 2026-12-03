@@ -594,7 +594,83 @@ const GROOVY_TAGS: &str = r#"
 (object_creation_expression (type_identifier) @name) @reference.class
 "#;
 
+/// Bitmask covering all 28 [`Grammar`] variants.
+pub const ALL_GRAMMARS_MASK: u32 = (1u32 << 28) - 1;
+
+/// Bitmask of the [`Grammar`] variants compiled into this build via Cargo features.
+pub const ENABLED_GRAMMARS_MASK: u32 = {
+    let mut mask = 0u32;
+    if cfg!(feature = "lang-core") {
+        mask |= (1 << 0) // JavaScript
+            | (1 << 1) // TypeScript
+            | (1 << 2) // Tsx
+            | (1 << 3) // Python
+            | (1 << 4) // Go
+            | (1 << 6) // C
+            | (1 << 7) // Cpp
+            | (1 << 11) // Bash
+            | (1 << 12) // Sql
+            | (1 << 25) // Vue
+            | (1 << 26) // Svelte
+            | (1 << 27); // Astro
+    }
+    if cfg!(feature = "lang-jvm") {
+        mask |= (1 << 5) // Java
+            | (1 << 13) // Kotlin
+            | (1 << 15) // Scala
+            | (1 << 24); // Groovy
+    }
+    if cfg!(feature = "lang-dotnet") {
+        mask |= 1 << 8; // CSharp
+    }
+    if cfg!(feature = "lang-apple") {
+        mask |= (1 << 6) // C
+            | (1 << 14) // Swift
+            | (1 << 21); // ObjectiveC
+    }
+    if cfg!(feature = "lang-web") {
+        mask |= (1 << 9) // Ruby
+            | (1 << 10) // Php
+            | (1 << 16); // Dart
+    }
+    if cfg!(feature = "lang-systems") {
+        mask |= (1 << 18) // Lua
+            | (1 << 19) // Zig
+            | (1 << 20) // Elixir
+            | (1 << 23); // Julia
+    }
+    if cfg!(feature = "lang-infra") {
+        mask |= (1 << 17) // Hcl
+            | (1 << 22); // PowerShell
+    }
+    mask
+};
+
 impl Grammar {
+    /// Whether this grammar's Tree-sitter parser is compiled into this build.
+    pub const fn is_available(self) -> bool {
+        match self {
+            Self::JavaScript
+            | Self::TypeScript
+            | Self::Tsx
+            | Self::Python
+            | Self::Go
+            | Self::Cpp
+            | Self::Bash
+            | Self::Sql
+            | Self::Vue
+            | Self::Svelte
+            | Self::Astro => cfg!(feature = "lang-core"),
+            Self::C => cfg!(any(feature = "lang-core", feature = "lang-apple")),
+            Self::Java | Self::Kotlin | Self::Scala | Self::Groovy => cfg!(feature = "lang-jvm"),
+            Self::CSharp => cfg!(feature = "lang-dotnet"),
+            Self::Swift | Self::ObjectiveC => cfg!(feature = "lang-apple"),
+            Self::Ruby | Self::Php | Self::Dart => cfg!(feature = "lang-web"),
+            Self::Lua | Self::Zig | Self::Elixir | Self::Julia => cfg!(feature = "lang-systems"),
+            Self::Hcl | Self::PowerShell => cfg!(feature = "lang-infra"),
+        }
+    }
+
     pub fn for_file(file: &str) -> Option<Self> {
         let path = Path::new(file);
         let raw_ext = path.extension()?.to_str()?;
@@ -645,23 +721,26 @@ impl Grammar {
     /// takes the language its `#!` line names, and Objective-C headers and
     /// sources declare themselves with `@interface` or `#import`. MATLAB and
     /// Octave also use `.m`, so a `.m` file without those markers has none.
+    /// Returns `None` when the detected grammar's Cargo feature is disabled.
     pub fn detect(file: &str, text: &str) -> Option<Self> {
         let path = Path::new(file);
-        match Self::for_file(file) {
+        let detected = match Self::for_file(file) {
             Some(Self::C) if path.extension().is_some_and(|e| e == "h") && objective_c(text) => {
                 Some(Self::ObjectiveC)
             }
             Some(Self::ObjectiveC) if !objective_c(text) => None,
             None if path.extension().is_none() => {
                 if path.file_name().is_some_and(|name| name == "Jenkinsfile") {
-                    return Some(Self::Groovy);
+                    Some(Self::Groovy)
+                } else {
+                    Self::for_interpreter(
+                        &justless_core::text::Shebang::parse(text.as_bytes())?.program,
+                    )
                 }
-                Self::for_interpreter(
-                    &justless_core::text::Shebang::parse(text.as_bytes())?.program,
-                )
             }
             grammar => grammar,
-        }
+        };
+        detected.filter(|grammar| grammar.is_available())
     }
 
     /// The grammar for an interpreter a `#!` line names, such as `python3.12`.
@@ -730,39 +809,66 @@ impl Grammar {
         }
     }
 
-    /// The Tree-sitter language alone, without compiling the tags query.
-    pub fn language(self) -> Language {
+    /// The Tree-sitter language alone, without compiling the tags query, or
+    /// `None` when the grammar's Cargo feature is not enabled in this build.
+    #[allow(unreachable_patterns)]
+    pub fn language(self) -> Option<Language> {
         match self {
-            Self::JavaScript => tree_sitter_javascript::LANGUAGE,
+            #[cfg(feature = "lang-core")]
+            Self::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
             // Components are parsed as the TypeScript in their scripts.
+            #[cfg(feature = "lang-core")]
             Self::TypeScript | Self::Vue | Self::Svelte | Self::Astro => {
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT
+                Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
             }
-            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
-            Self::Python => tree_sitter_python::LANGUAGE,
-            Self::Go => tree_sitter_go::LANGUAGE,
-            Self::Java => tree_sitter_java::LANGUAGE,
-            Self::C => tree_sitter_c::LANGUAGE,
-            Self::Cpp => tree_sitter_cpp::LANGUAGE,
-            Self::CSharp => tree_sitter_c_sharp::LANGUAGE,
-            Self::Ruby => tree_sitter_ruby::LANGUAGE,
-            Self::Php => tree_sitter_php::LANGUAGE_PHP,
-            Self::Bash => tree_sitter_bash::LANGUAGE,
-            Self::Sql => tree_sitter_sequel::LANGUAGE,
-            Self::Kotlin => tree_sitter_kotlin_ng::LANGUAGE,
-            Self::Swift => tree_sitter_swift::LANGUAGE,
-            Self::Scala => tree_sitter_scala::LANGUAGE,
-            Self::Dart => tree_sitter_dart::LANGUAGE,
-            Self::Hcl => tree_sitter_hcl::LANGUAGE,
-            Self::Lua => tree_sitter_lua::LANGUAGE,
-            Self::Zig => tree_sitter_zig::LANGUAGE,
-            Self::Elixir => tree_sitter_elixir::LANGUAGE,
-            Self::ObjectiveC => tree_sitter_objc::LANGUAGE,
-            Self::PowerShell => tree_sitter_powershell::LANGUAGE,
-            Self::Julia => tree_sitter_julia::LANGUAGE,
-            Self::Groovy => dekobon_tree_sitter_groovy::LANGUAGE,
+            #[cfg(feature = "lang-core")]
+            Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+            #[cfg(feature = "lang-core")]
+            Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            #[cfg(feature = "lang-core")]
+            Self::Go => Some(tree_sitter_go::LANGUAGE.into()),
+            #[cfg(feature = "lang-jvm")]
+            Self::Java => Some(tree_sitter_java::LANGUAGE.into()),
+            #[cfg(any(feature = "lang-core", feature = "lang-apple"))]
+            Self::C => Some(tree_sitter_c::LANGUAGE.into()),
+            #[cfg(feature = "lang-core")]
+            Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+            #[cfg(feature = "lang-dotnet")]
+            Self::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+            #[cfg(feature = "lang-web")]
+            Self::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
+            #[cfg(feature = "lang-web")]
+            Self::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+            #[cfg(feature = "lang-core")]
+            Self::Bash => Some(tree_sitter_bash::LANGUAGE.into()),
+            #[cfg(feature = "lang-core")]
+            Self::Sql => Some(tree_sitter_sequel::LANGUAGE.into()),
+            #[cfg(feature = "lang-jvm")]
+            Self::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+            #[cfg(feature = "lang-apple")]
+            Self::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
+            #[cfg(feature = "lang-jvm")]
+            Self::Scala => Some(tree_sitter_scala::LANGUAGE.into()),
+            #[cfg(feature = "lang-web")]
+            Self::Dart => Some(tree_sitter_dart::LANGUAGE.into()),
+            #[cfg(feature = "lang-infra")]
+            Self::Hcl => Some(tree_sitter_hcl::LANGUAGE.into()),
+            #[cfg(feature = "lang-systems")]
+            Self::Lua => Some(tree_sitter_lua::LANGUAGE.into()),
+            #[cfg(feature = "lang-systems")]
+            Self::Zig => Some(tree_sitter_zig::LANGUAGE.into()),
+            #[cfg(feature = "lang-systems")]
+            Self::Elixir => Some(tree_sitter_elixir::LANGUAGE.into()),
+            #[cfg(feature = "lang-apple")]
+            Self::ObjectiveC => Some(tree_sitter_objc::LANGUAGE.into()),
+            #[cfg(feature = "lang-infra")]
+            Self::PowerShell => Some(tree_sitter_powershell::LANGUAGE.into()),
+            #[cfg(feature = "lang-systems")]
+            Self::Julia => Some(tree_sitter_julia::LANGUAGE.into()),
+            #[cfg(feature = "lang-jvm")]
+            Self::Groovy => Some(dekobon_tree_sitter_groovy::LANGUAGE.into()),
+            _ => None,
         }
-        .into()
     }
 
     fn canonical_query(self) -> Self {
@@ -772,19 +878,29 @@ impl Grammar {
         }
     }
 
+    #[allow(unreachable_patterns)]
     fn tags_source(self) -> String {
         let base = match self {
+            #[cfg(feature = "lang-core")]
             Self::JavaScript => tree_sitter_javascript::TAGS_QUERY,
+            #[cfg(feature = "lang-core")]
             Self::TypeScript | Self::Tsx | Self::Vue | Self::Svelte | Self::Astro => {
                 tree_sitter_typescript::TAGS_QUERY
             }
+            #[cfg(feature = "lang-core")]
             Self::Python => tree_sitter_python::TAGS_QUERY,
+            #[cfg(feature = "lang-core")]
             Self::Go => tree_sitter_go::TAGS_QUERY,
+            #[cfg(feature = "lang-jvm")]
             Self::Java => tree_sitter_java::TAGS_QUERY,
+            #[cfg(any(feature = "lang-core", feature = "lang-apple"))]
             Self::C => tree_sitter_c::TAGS_QUERY,
+            #[cfg(feature = "lang-core")]
             Self::Cpp => tree_sitter_cpp::TAGS_QUERY,
             Self::CSharp => CSHARP_TAGS,
+            #[cfg(feature = "lang-web")]
             Self::Ruby => tree_sitter_ruby::TAGS_QUERY,
+            #[cfg(feature = "lang-web")]
             Self::Php => tree_sitter_php::TAGS_QUERY,
             Self::Bash => {
                 "
@@ -804,8 +920,10 @@ impl Grammar {
             Self::PowerShell => POWERSHELL_TAGS,
             Self::Julia => JULIA_TAGS,
             Self::Groovy => GROOVY_TAGS,
+            _ => "",
         };
         let mut tags = base.to_owned();
+        #[cfg(feature = "lang-core")]
         if matches!(
             self,
             Self::TypeScript | Self::Tsx | Self::Vue | Self::Svelte | Self::Astro
@@ -850,6 +968,7 @@ impl Grammar {
                 ]) @reference.implementation\n",
             );
         }
+        #[cfg(any(feature = "lang-core", feature = "lang-apple"))]
         if self == Self::ObjectiveC {
             tags.push_str(tree_sitter_c::TAGS_QUERY);
         }
@@ -997,7 +1116,12 @@ struct CompiledQuery {
 
 impl CompiledQuery {
     fn compile(grammar: Grammar) -> Result<Self, String> {
-        let language = grammar.language();
+        let Some(language) = grammar.language() else {
+            return Err(format!(
+                "{} grammar is not enabled in this build",
+                grammar.name()
+            ));
+        };
         let tags = grammar.tags_source();
         let query = Query::new(&language, &tags).map_err(|error| error.to_string())?;
         let name_index = query.capture_index_for_name("name");
@@ -4755,6 +4879,7 @@ fn parse_helm_template(chart_root: String, source: &str) -> HelmFacts {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn owners_of_many_top_level_definitions_are_found_in_linear_time() {
         // Each definition used to look for its owner through every earlier
@@ -4841,7 +4966,11 @@ mod tests {
             ("build.gradle", "", Some(Grammar::Groovy)),
             ("App.vue", "", Some(Grammar::Vue)),
         ] {
-            assert_eq!(Grammar::detect(file, text), grammar, "{file}");
+            assert_eq!(
+                Grammar::detect(file, text),
+                grammar.filter(|g| g.is_available()),
+                "{file}"
+            );
         }
     }
 
@@ -4857,6 +4986,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "lang-core", feature = "lang-jvm"))]
     #[test]
     fn outline_headers_trim_go_struct_bodies_and_long_polyglot_initializers() {
         let mut parsers = Parsers::default();
@@ -4922,6 +5052,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn js_ts_tsx_test_blocks_extract_suites_tests_modifiers_and_each() {
         let mut parsers = Parsers::default();
@@ -4987,6 +5118,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-web")]
     #[test]
     fn ruby_rspec_blocks_extract_describe_context_it_specify() {
         let mut parsers = Parsers::default();
@@ -5034,6 +5166,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn sql_extended_ddl_extracts_functions_procedures_triggers_types_views_and_schemas() {
         let mut parsers = Parsers::default();
@@ -5105,6 +5238,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn compiled_queries_are_cached_across_parsers_and_component_grammars() {
         let ts = Grammar::TypeScript.compiled().unwrap();
@@ -5146,6 +5280,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn js_ts_barrel_reexports_dynamic_imports_require_and_alias_stems() {
         let mut parsers = Parsers::default();
@@ -5239,6 +5374,7 @@ mod tests {
         assert_eq!(js_paths, ["./orders", "./users", "./lazy", "./qux"]);
     }
 
+    #[cfg(feature = "lang-dotnet")]
     #[test]
     fn csharp_records_inheritance_attributes_and_qualified_receiver_calls() {
         let mut parsers = Parsers::default();
@@ -5319,6 +5455,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn sql_dollar_quoted_functions_and_procedures_keep_full_span_and_body_tables() {
         let mut parsers = Parsers::default();
@@ -5433,6 +5570,7 @@ mod tests {
         assert!(proc_tables.contains(&"app.orders"), "{proc_tables:?}");
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn fixtures_mixed_polyglot_extraction_remains_intact() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mixed");
@@ -5496,6 +5634,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn sql_dollar_quoted_body_handles_non_ascii_utf8_identifiers_and_punctuation() {
         let mut parsers = Parsers::default();
@@ -5544,6 +5683,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-infra")]
     #[test]
     fn hcl_inline_comments_in_references_and_module_sources() {
         let mut parsers = Parsers::default();
@@ -5636,6 +5776,7 @@ mod tests {
         assert!(tokenize_helm_action(strip_helm_action_trim("-/* comment */-"), 1).is_empty());
     }
     /// `(kind, name, qualifier, target name)` of every reference, for asserts.
+    #[allow(dead_code)]
     fn reference_rows(facts: &Facts) -> Vec<(Kind, String, Option<String>, Option<String>)> {
         facts
             .references
@@ -5653,12 +5794,14 @@ mod tests {
             .collect()
     }
 
+    #[allow(dead_code)]
     fn owner_of<'a>(facts: &'a Facts, reference: &Reference) -> Option<&'a str> {
         reference
             .from
             .map(|from| facts.definitions[from].path.as_str())
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn cpp_base_classes_are_implementation_references_of_the_derived_class() {
         let mut parsers = Parsers::default();
@@ -5699,6 +5842,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn typescript_signature_members_are_definitions_and_typed_receivers_qualify_calls() {
         let mut parsers = Parsers::default();
@@ -5782,6 +5926,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-core")]
     #[test]
     fn python_local_bindings_shadow_module_callables_and_nested_defs_bind_calls() {
         let mut parsers = Parsers::default();
@@ -5875,6 +6020,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-dotnet")]
     #[test]
     fn csharp_nested_types_are_named_through_their_enclosing_type() {
         let mut parsers = Parsers::default();
@@ -5952,5 +6098,57 @@ mod tests {
         has(21, "Inner", None, None);
         has(22, "Inner", Some("Outer"), None);
         has(23, "Inner", Some("App.Shop.Outer"), None);
+    }
+
+    #[test]
+    fn feature_flags_control_grammar_availability_and_mask() {
+        assert_eq!(
+            Grammar::Python.is_available(),
+            Grammar::Python.language().is_some()
+        );
+        assert_eq!(
+            Grammar::Java.is_available(),
+            Grammar::Java.language().is_some()
+        );
+        assert_eq!(
+            Grammar::CSharp.is_available(),
+            Grammar::CSharp.language().is_some()
+        );
+        assert_eq!(
+            Grammar::Swift.is_available(),
+            Grammar::Swift.language().is_some()
+        );
+        assert_eq!(
+            Grammar::Ruby.is_available(),
+            Grammar::Ruby.language().is_some()
+        );
+        assert_eq!(
+            Grammar::Zig.is_available(),
+            Grammar::Zig.language().is_some()
+        );
+        assert_eq!(
+            Grammar::Hcl.is_available(),
+            Grammar::Hcl.language().is_some()
+        );
+        assert_eq!(
+            ENABLED_GRAMMARS_MASK == ALL_GRAMMARS_MASK,
+            cfg!(all(
+                feature = "lang-core",
+                feature = "lang-jvm",
+                feature = "lang-dotnet",
+                feature = "lang-apple",
+                feature = "lang-web",
+                feature = "lang-systems",
+                feature = "lang-infra",
+            ))
+        );
+        if !Grammar::Java.is_available() {
+            assert_eq!(Grammar::detect("Main.java", "class Main {}"), None);
+            assert!(
+                Parsers::default()
+                    .parse(Grammar::Java, "class Main {}")
+                    .is_err()
+            );
+        }
     }
 }

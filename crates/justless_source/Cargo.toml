@@ -13,7 +13,7 @@ ignore.workspace = true
 justless_core.workspace = true
 justless_graph.workspace = true
 justless_state.workspace = true
-justless_syntax.workspace = true
+justless_syntax = { workspace = true, default-features = false }
 proc-macro2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,3 +25,6 @@ tree-sitter.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix.workspace = true
+
+[dev-dependencies]
+justless_syntax = { workspace = true, features = ["lang-all"] }

@@ -6,9 +6,58 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["lang-all"]
+lang-all = [
+    "lang-core",
+    "lang-jvm",
+    "lang-dotnet",
+    "lang-apple",
+    "lang-web",
+    "lang-systems",
+    "lang-infra",
+]
+lang-core = [
+    "dep:tree-sitter-bash",
+    "dep:tree-sitter-c",
+    "dep:tree-sitter-cpp",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-javascript",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-sequel",
+    "dep:tree-sitter-typescript",
+]
+lang-jvm = [
+    "dep:dekobon-tree-sitter-groovy",
+    "dep:tree-sitter-java",
+    "dep:tree-sitter-kotlin-ng",
+    "dep:tree-sitter-scala",
+]
+lang-dotnet = ["dep:tree-sitter-c-sharp"]
+lang-apple = [
+    "dep:tree-sitter-c",
+    "dep:tree-sitter-objc",
+    "dep:tree-sitter-swift",
+]
+lang-web = [
+    "dep:tree-sitter-dart",
+    "dep:tree-sitter-php",
+    "dep:tree-sitter-ruby",
+]
+lang-systems = [
+    "dep:tree-sitter-elixir",
+    "dep:tree-sitter-julia",
+    "dep:tree-sitter-lua",
+    "dep:tree-sitter-zig",
+]
+lang-infra = [
+    "dep:tree-sitter-hcl",
+    "dep:tree-sitter-powershell",
+]
+
 [dependencies]
 anyhow.workspace = true
-dekobon-tree-sitter-groovy.workspace = true
+dekobon-tree-sitter-groovy = { workspace = true, optional = true }
 justless_core.workspace = true
 proc-macro2.workspace = true
 regex.workspace = true
@@ -17,26 +66,26 @@ serde_json.workspace = true
 syn.workspace = true
 toml_edit.workspace = true
 tree-sitter.workspace = true
-tree-sitter-bash.workspace = true
-tree-sitter-c.workspace = true
-tree-sitter-c-sharp.workspace = true
-tree-sitter-cpp.workspace = true
-tree-sitter-dart.workspace = true
-tree-sitter-elixir.workspace = true
-tree-sitter-go.workspace = true
-tree-sitter-hcl.workspace = true
-tree-sitter-java.workspace = true
-tree-sitter-javascript.workspace = true
-tree-sitter-julia.workspace = true
-tree-sitter-kotlin-ng.workspace = true
-tree-sitter-lua.workspace = true
-tree-sitter-objc.workspace = true
-tree-sitter-php.workspace = true
-tree-sitter-powershell.workspace = true
-tree-sitter-python.workspace = true
-tree-sitter-ruby.workspace = true
-tree-sitter-scala.workspace = true
-tree-sitter-sequel.workspace = true
-tree-sitter-swift.workspace = true
-tree-sitter-typescript.workspace = true
-tree-sitter-zig.workspace = true
+tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-c = { workspace = true, optional = true }
+tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-cpp = { workspace = true, optional = true }
+tree-sitter-dart = { workspace = true, optional = true }
+tree-sitter-elixir = { workspace = true, optional = true }
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-hcl = { workspace = true, optional = true }
+tree-sitter-java = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-julia = { workspace = true, optional = true }
+tree-sitter-kotlin-ng = { workspace = true, optional = true }
+tree-sitter-lua = { workspace = true, optional = true }
+tree-sitter-objc = { workspace = true, optional = true }
+tree-sitter-php = { workspace = true, optional = true }
+tree-sitter-powershell = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-ruby = { workspace = true, optional = true }
+tree-sitter-scala = { workspace = true, optional = true }
+tree-sitter-sequel = { workspace = true, optional = true }
+tree-sitter-swift = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-zig = { workspace = true, optional = true }

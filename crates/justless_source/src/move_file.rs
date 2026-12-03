@@ -921,7 +921,8 @@ const SCRIPT_MENTIONS: &[&str] = &[
 
 fn parse_tree(grammar: Grammar, text: &str) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&grammar.language()).ok()?;
+    let language = grammar.language()?;
+    parser.set_language(&language).ok()?;
     parser.parse(text, None)
 }
 

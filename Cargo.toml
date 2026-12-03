@@ -92,8 +92,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["proxy"]
+default = ["proxy", "lang-all"]
 proxy = ["dep:justless_proxy", "justless_analytics/proxy"]
+lang-all = ["justless_syntax/lang-all"]
+lang-core = ["justless_syntax/lang-core"]
+lang-jvm = ["justless_syntax/lang-jvm"]
+lang-dotnet = ["justless_syntax/lang-dotnet"]
+lang-apple = ["justless_syntax/lang-apple"]
+lang-web = ["justless_syntax/lang-web"]
+lang-systems = ["justless_syntax/lang-systems"]
+lang-infra = ["justless_syntax/lang-infra"]
 
 [dependencies]
 anyhow.workspace = true
@@ -108,7 +116,7 @@ justless_reports.workspace = true
 justless_shell.workspace = true
 justless_source.workspace = true
 justless_state.workspace = true
-justless_syntax.workspace = true
+justless_syntax = { workspace = true, default-features = false }
 justless_views.workspace = true
 regex.workspace = true
 serde.workspace = true
