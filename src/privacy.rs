@@ -134,6 +134,14 @@ pub fn carries_credential(raw: &str, env: &[String]) -> bool {
     screen(raw, env, None)
 }
 
+/// Whether the run archive should leave out a command line because it may carry a
+/// credential or an address, or runs a network tool. `learn` drops such commands
+/// anyway, so withholding them loses no evidence.
+pub(crate) fn withhold_command(argv: &[String]) -> bool {
+    let raw = shlex::try_join(argv.iter().map(String::as_str)).unwrap_or_else(|_| argv.join(" "));
+    carries_credential(&raw, &[])
+}
+
 /// Whether an option or build-arg name looks like it carries a credential or secret.
 pub fn is_secret_name(name: &str) -> bool {
     keyword(name)

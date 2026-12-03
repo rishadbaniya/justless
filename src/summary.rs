@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::view_util::{
-    StreamRangeTag, find_ascii_ci as find_ignore_ascii_case, is_zero, short_slice,
+    StreamRangeTag, find_ascii_ci as find_ignore_ascii_case, is_zero,
     starts_with_ascii_ci as starts_with_ignore_ascii_case, stdout_tag, strip_ansi_cow,
 };
 
@@ -681,16 +681,16 @@ impl Parser {
         } else if let Some(plan) = &mut self.plan {
             plan.observe(line, number);
         } else if let Some(xcodebuild) = &mut self.xcodebuild {
-            xcodebuild.observe(line, number, crate::capture::Stream::Stdout);
+            xcodebuild.observe(line, number, crate::text::Stream::Stdout);
         } else if let Some(js) = &mut self.js_tests {
-            js.observe(line, number, crate::capture::Stream::Stdout);
+            js.observe(line, number, crate::text::Stream::Stdout);
         } else if let Some(rspec) = &mut self.rspec {
             rspec.observe(line, number);
         } else if let Some(phpunit) = &mut self.phpunit {
             phpunit.observe(line, number);
         } else {
             if let Some(cargo) = &mut self.cargo {
-                cargo.observe(line, number, crate::capture::Stream::Stdout);
+                cargo.observe(line, number, crate::text::Stream::Stdout);
             }
             self.test(line, number);
         }
@@ -700,7 +700,7 @@ impl Parser {
     /// plans, and `xcodebuild` print test output or diagnostics.
     pub fn observe_stderr(&mut self, text: &str, number: usize) {
         if let Some(cargo) = &mut self.cargo {
-            cargo.observe(text, number, crate::capture::Stream::Stderr);
+            cargo.observe(text, number, crate::text::Stream::Stderr);
         }
         if let Some(js) = &mut self.js_tests
             && !self.discarded
@@ -712,7 +712,7 @@ impl Parser {
             js.observe(
                 text.trim_end_matches('\n'),
                 number,
-                crate::capture::Stream::Stderr,
+                crate::text::Stream::Stderr,
             );
         }
         if let Some(plan) = &mut self.plan
@@ -734,7 +734,7 @@ impl Parser {
             xcodebuild.observe(
                 text.trim_end_matches('\n'),
                 number,
-                crate::capture::Stream::Stderr,
+                crate::text::Stream::Stderr,
             );
         }
     }
@@ -1294,7 +1294,7 @@ impl Parser {
                 if let Some((name, left)) = self.go_after_fail.as_mut() {
                     if let Some(item) = self.failures.get_mut(name.as_str()) {
                         let snippet = short(line, 200);
-                        item.digest = crate::capture::source_digest(
+                        item.digest = crate::text::source_digest(
                             format!("{}{}", item.digest, snippet).as_bytes(),
                         );
                         item.detail = if item.detail.is_empty() {
@@ -1349,7 +1349,7 @@ impl Parser {
                 .entry(short(name, 240))
                 .or_insert_with(|| Item::new(name, "", n));
             if !detail.is_empty() {
-                item.digest = crate::capture::source_digest(detail.as_bytes());
+                item.digest = crate::text::source_digest(detail.as_bytes());
                 item.detail = short(detail, 320);
                 item.last = n;
             }
@@ -1370,7 +1370,7 @@ impl Parser {
                     .map(|(_, text)| text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                item.digest = crate::capture::source_digest(joined.as_bytes());
+                item.digest = crate::text::source_digest(joined.as_bytes());
                 item.detail = short(&joined, 440);
             } else if self
                 .failures
@@ -1425,7 +1425,7 @@ impl Parser {
                 self.panic_lines = 0;
             } else if let Some(item) = self.failures.get_mut(&self.current_test) {
                 item.digest =
-                    crate::capture::source_digest(format!("{}{}", item.digest, line).as_bytes());
+                    crate::text::source_digest(format!("{}{}", item.digest, line).as_bytes());
                 item.detail = short(&format!("{} {}", item.detail, short(line, 200)), 440);
                 item.last = n;
                 self.panic_lines -= 1;
@@ -1437,7 +1437,7 @@ impl Parser {
         {
             item.first = n;
             item.last = n;
-            item.digest = crate::capture::source_digest(location.as_bytes());
+            item.digest = crate::text::source_digest(location.as_bytes());
             item.detail = short(location, 200);
             self.panic_lines = if location.ends_with(':') { 3 } else { 0 };
         }
@@ -1448,8 +1448,7 @@ impl Parser {
             && let Some(item) = self.failures.get_mut(&self.current_test)
             && n.saturating_sub(item.last) <= 2
         {
-            item.digest =
-                crate::capture::source_digest(format!("{}{}", item.digest, line).as_bytes());
+            item.digest = crate::text::source_digest(format!("{}{}", item.digest, line).as_bytes());
             item.detail = short(&format!("{} {}", item.detail, line), 440);
             item.last = n;
         }
@@ -1650,7 +1649,7 @@ impl RspecScan {
                         } else {
                             item.detail = short(&format!("{} | {trimmed}", item.detail), 360);
                         }
-                        item.digest = crate::capture::source_digest(item.detail.as_bytes());
+                        item.digest = crate::text::source_digest(item.detail.as_bytes());
                         self.capture_after_error = 3;
                     } else if trimmed.starts_with("# ") || trimmed.starts_with("Diff:") {
                         self.capture_after_error = 0;
@@ -1854,7 +1853,7 @@ fn append_item_snippet(item: &mut Item, trimmed: &str) {
     } else {
         short(&format!("{} {snippet}", item.detail), 360)
     };
-    item.digest = crate::capture::source_digest(item.detail.as_bytes());
+    item.digest = crate::text::source_digest(item.detail.as_bytes());
 }
 
 /// Parse a top-level numbered failure heading such as `1) Foo#bar` (requiring
@@ -2653,7 +2652,7 @@ struct BlockDetail {
 
 struct ActiveXcodeDiag {
     kind: ActiveXcodeKind,
-    stream: crate::capture::Stream,
+    stream: crate::text::Stream,
     item: Item,
     context_lines: usize,
     details: Vec<BlockDetail>,
@@ -2664,7 +2663,7 @@ struct ActiveXcodeDiag {
 }
 
 impl ActiveXcodeDiag {
-    fn new(kind: ActiveXcodeKind, stream: crate::capture::Stream, item: Item) -> Self {
+    fn new(kind: ActiveXcodeKind, stream: crate::text::Stream, item: Item) -> Self {
         Self {
             kind,
             stream,
@@ -2770,8 +2769,8 @@ struct XcodebuildScan {
     outcomes: Vec<String>,
     details: XcodebuildDetails,
     active: Option<ActiveXcodeDiag>,
-    in_failed_commands: Option<crate::capture::Stream>,
-    in_testing_failed: Option<crate::capture::Stream>,
+    in_failed_commands: Option<crate::text::Stream>,
+    in_testing_failed: Option<crate::text::Stream>,
     overflowed: bool,
 }
 
@@ -2805,16 +2804,16 @@ impl XcodebuildScan {
         }
     }
 
-    fn note_collapsed(&mut self, n: usize, stream: crate::capture::Stream) {
+    fn note_collapsed(&mut self, n: usize, stream: crate::text::Stream) {
         match stream {
-            crate::capture::Stream::Stdout => {
+            crate::text::Stream::Stdout => {
                 if self.details.collapsed_stdout_first == 0 {
                     self.details.collapsed_stdout_first = n;
                 }
                 self.details.collapsed_stdout_last = n;
                 self.details.collapsed_stdout += 1;
             }
-            crate::capture::Stream::Stderr => {
+            crate::text::Stream::Stderr => {
                 if self.details.collapsed_stderr_first == 0 {
                     self.details.collapsed_stderr_first = n;
                 }
@@ -2824,7 +2823,7 @@ impl XcodebuildScan {
         }
     }
 
-    fn observe(&mut self, raw: &str, n: usize, stream: crate::capture::Stream) {
+    fn observe(&mut self, raw: &str, n: usize, stream: crate::text::Stream) {
         if self.overflowed {
             return;
         }
@@ -4154,14 +4153,14 @@ impl Item {
     }
 
     pub(crate) fn new(name: &str, detail: &str, n: usize) -> Self {
-        Self::new_in_stream(name, detail, n, crate::capture::Stream::Stdout)
+        Self::new_in_stream(name, detail, n, crate::text::Stream::Stdout)
     }
 
     pub(crate) fn new_in_stream(
         name: &str,
         detail: &str,
         n: usize,
-        stream: crate::capture::Stream,
+        stream: crate::text::Stream,
     ) -> Self {
         Self {
             name: short(name, 320),
@@ -4169,7 +4168,7 @@ impl Item {
             digest: String::new(),
             first: n,
             last: n,
-            stderr: matches!(stream, crate::capture::Stream::Stderr),
+            stderr: matches!(stream, crate::text::Stream::Stderr),
             added: 0,
             deleted: 0,
             file_first: 0,
@@ -4229,9 +4228,7 @@ impl Item {
     }
 }
 
-pub fn short(s: &str, len: usize) -> String {
-    short_slice(s, len).to_owned()
-}
+pub use crate::text::short;
 
 impl Summary {
     /// A test outcome line that reports failures, such as `test result: FAILED.` or

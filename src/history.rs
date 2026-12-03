@@ -2,20 +2,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::capture::{self, Run, Stream};
-use crate::context::Report;
-use crate::mcp::MAX_LIMIT;
+use crate::capture::{self, Run};
+use crate::text::{MCP_MAX_LIMIT as MAX_LIMIT, Report, Stream, millis};
+pub use crate::text::{human_bytes, now_ms, utc_date};
+pub(crate) use crate::text::{open_regular, signed_bytes};
 use crate::workspace::{Workspace, lock_state, write_json};
-
-pub fn now_ms() -> u64 {
-    millis(SystemTime::now())
-}
 
 /// Programs whose second word names a subcommand rather than an argument.
 const SUBCOMMANDS: &[&str] = &[
@@ -150,12 +146,6 @@ pub fn label(words: &[&str]) -> String {
     }
 }
 
-fn millis(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 pub(crate) fn age(ms: u64) -> String {
     let seconds = now_ms().saturating_sub(ms) / 1000;
     match seconds {
@@ -166,7 +156,7 @@ pub(crate) fn age(ms: u64) -> String {
     }
 }
 
-fn skipped(id: &str, error: &anyhow::Error) {
+pub(crate) fn skipped(id: &str, error: &anyhow::Error) {
     eprintln!("justless: skipped run {id}: {error:#}");
 }
 
@@ -174,7 +164,7 @@ fn skipped(id: &str, error: &anyhow::Error) {
 /// this long before a `since_ms` window are skipped without being read.
 const RECORD_SLACK_MS: u64 = 60_000;
 
-fn valid_run_id(id: &str) -> bool {
+pub(crate) fn valid_run_id(id: &str) -> bool {
     id.strip_prefix("run-").is_some_and(|suffix| {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
@@ -355,20 +345,20 @@ pub enum Retrieval {
 /// How often a run's output was retrieved after its preview, in `recalls.json`
 /// beside the run. Records written before bytes were counted hold only the counts.
 #[derive(Default, Serialize, Deserialize)]
-struct Recalls {
+pub(crate) struct Recalls {
     #[serde(default)]
-    full: u64,
+    pub(crate) full: u64,
     #[serde(default)]
-    range: u64,
+    pub(crate) range: u64,
     #[serde(default)]
-    search: u64,
+    pub(crate) search: u64,
     #[serde(default)]
-    context: u64,
+    pub(crate) context: u64,
     /// Replays with `--unredacted`, counted on top of the full, range or search call.
     #[serde(default)]
-    unredacted: u64,
+    pub(crate) unredacted: u64,
     #[serde(default)]
-    excerpts: u64,
+    pub(crate) excerpts: u64,
     /// The bytes printed by the retrievals that `measured` counts.
     #[serde(default)]
     bytes: u64,
@@ -417,7 +407,7 @@ impl Recalls {
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
-    fn replayed(&self, directory: &Path) -> Replayed {
+    pub(crate) fn replayed(&self, directory: &Path) -> Replayed {
         let measured = &self.measured;
         let full = self.full.saturating_sub(measured.full);
         // A whole replay prints both archived streams, so their size bounds it.
@@ -464,7 +454,7 @@ impl Replayed {
         self.measured.saturating_add(self.estimated)
     }
 
-    fn add(&mut self, other: Replayed) {
+    pub(crate) fn add(&mut self, other: Replayed) {
         self.measured += other.measured;
         self.estimated += other.estimated;
         self.estimated_replays += other.estimated_replays;
@@ -495,24 +485,24 @@ pub fn net_bytes(raw: u64, shown: u64, replayed: u64) -> i64 {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Activity {
-    bypasses: BTreeMap<String, u64>,
-    reads: Vec<Read>,
-    repeat_reads: u64,
+pub(crate) struct Activity {
+    pub(crate) bypasses: BTreeMap<String, u64>,
+    pub(crate) reads: Vec<Read>,
+    pub(crate) repeat_reads: u64,
     #[serde(default)]
     last_pack: BTreeMap<String, String>,
     /// Views of symbols read before that printed only what changed, see
     /// `crate::seen`.
     #[serde(default)]
-    deltas: Deltas,
+    pub(crate) deltas: Deltas,
     /// Source outlines printed by `justless read` (CLI or MCP) instead of reading
     /// the full file, alongside follow-up `expand` bytes on those outlined files.
     #[serde(default)]
-    outlines: Outlines,
+    pub(crate) outlines: Outlines,
     /// Semantic code-graph invocations (`map`, `query`, `path`, `context`,
     /// `pack`, `review`) and their measured bytes vs. referenced files.
     #[serde(default, skip_serializing_if = "GraphUsage::is_empty")]
-    graph: GraphUsage,
+    pub(crate) graph: GraphUsage,
     /// Commands the Claude Code command hook left as written for the permission
     /// rules, by the permission mode the session reported. See `left_by_permissions`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -526,7 +516,7 @@ struct Activity {
 impl Activity {
     /// Adds a linked worktree's measured outlines, changed-since-read views and
     /// code-graph use, for `stats`.
-    fn include_worktree(&mut self, other: &Activity) {
+    pub(crate) fn include_worktree(&mut self, other: &Activity) {
         let (outlines, theirs) = (&mut self.outlines, &other.outlines);
         outlines.views = outlines.views.saturating_add(theirs.views);
         outlines.whole_bytes = outlines.whole_bytes.saturating_add(theirs.whole_bytes);
@@ -612,7 +602,7 @@ impl GraphUsage {
             "shown_bytes": self.shown_bytes,
             "referenced_file_bytes": self.referenced_file_bytes,
             "net_saved_bytes": net,
-            "estimated_tokens_net_saved": crate::tokens::Content::Code.tokens_signed(net),
+            "estimated_tokens_net_saved": crate::tokens_core::Content::Code.tokens_signed(net),
             "by_command": self.by_command,
         })
     }
@@ -635,8 +625,8 @@ impl GraphUsage {
             human_bytes(self.shown_bytes),
             human_bytes(self.referenced_file_bytes),
             signed_bytes(net),
-            crate::tokens::Content::Code.tokens_signed(net),
-            crate::tokens::Content::Code.bytes_per_token(),
+            crate::tokens_core::Content::Code.tokens_signed(net),
+            crate::tokens_core::Content::Code.bytes_per_token(),
         )
     }
 }
@@ -718,7 +708,7 @@ pub(crate) fn record_graph_files<'a>(
 /// How many views printed changes since an earlier read instead of the whole
 /// source, and the bytes of the whole views and of what they printed.
 #[derive(Default, Serialize, Deserialize)]
-struct Deltas {
+pub(crate) struct Deltas {
     views: u64,
     whole_bytes: u64,
     shown_bytes: u64,
@@ -732,7 +722,7 @@ const MAX_OUTLINE_SEEN: usize = 512;
 /// Measured bytes for `justless read` outlines and follow-up `expand` calls on
 /// those outlined files.
 #[derive(Default, Serialize, Deserialize)]
-struct Outlines {
+pub(crate) struct Outlines {
     views: u64,
     whole_bytes: u64,
     shown_bytes: u64,
@@ -755,7 +745,7 @@ pub(crate) struct OutlinesSummary {
 }
 
 impl OutlinesSummary {
-    fn from_activity(outlines: &Outlines) -> Self {
+    pub(crate) fn from_activity(outlines: &Outlines) -> Self {
         Self {
             views: outlines.views,
             whole_bytes: outlines.whole_bytes,
@@ -789,8 +779,8 @@ impl OutlinesSummary {
             "expanded_bytes": self.expanded_bytes,
             "saved_bytes": saved,
             "net_saved_bytes": net,
-            "estimated_tokens_saved": crate::tokens::Content::Code.tokens_signed(saved),
-            "estimated_tokens_net_saved": crate::tokens::Content::Code.tokens_signed(net),
+            "estimated_tokens_saved": crate::tokens_core::Content::Code.tokens_signed(saved),
+            "estimated_tokens_net_saved": crate::tokens_core::Content::Code.tokens_signed(net),
         })
     }
 
@@ -807,8 +797,8 @@ impl OutlinesSummary {
             human_bytes(self.shown_bytes),
             human_bytes(self.whole_bytes),
             signed_bytes(net),
-            crate::tokens::Content::Code.tokens_signed(net),
-            crate::tokens::Content::Code.bytes_per_token()
+            crate::tokens_core::Content::Code.tokens_signed(net),
+            crate::tokens_core::Content::Code.bytes_per_token()
         )
     }
 }
@@ -830,7 +820,7 @@ pub(crate) struct DeltasSummary {
 }
 
 impl DeltasSummary {
-    fn from_activity(deltas: &Deltas) -> Self {
+    pub(crate) fn from_activity(deltas: &Deltas) -> Self {
         Self {
             views: deltas.views,
             whole_bytes: deltas.whole_bytes,
@@ -855,7 +845,7 @@ impl DeltasSummary {
             "whole_bytes": self.whole_bytes,
             "shown_bytes": self.shown_bytes,
             "saved_bytes": saved,
-            "estimated_tokens_saved": crate::tokens::Content::Code.tokens(saved),
+            "estimated_tokens_saved": crate::tokens_core::Content::Code.tokens(saved),
         })
     }
 
@@ -867,8 +857,8 @@ impl DeltasSummary {
             human_bytes(self.shown_bytes),
             human_bytes(self.whole_bytes),
             human_bytes(saved),
-            crate::tokens::Content::Code.tokens(saved),
-            crate::tokens::Content::Code.bytes_per_token()
+            crate::tokens_core::Content::Code.tokens(saved),
+            crate::tokens_core::Content::Code.bytes_per_token()
         )
     }
 }
@@ -902,13 +892,13 @@ impl ObservationsSummary {
             "recalled_count": recalls.count,
             "recalled_bytes": recalls.bytes,
             "net_archived_bytes": net,
-            "estimated_tokens_archived": crate::tokens::Content::Logs.tokens(self.archived_bytes),
+            "estimated_tokens_archived": crate::tokens_core::Content::Logs.tokens(self.archived_bytes),
         })
     }
 
     pub fn line(&self, recalls: &ArchiveRecalls) -> String {
-        let ratio = crate::tokens::Content::Logs.bytes_per_token();
-        let tokens = crate::tokens::Content::Logs.tokens(self.archived_bytes);
+        let ratio = crate::tokens_core::Content::Logs.bytes_per_token();
+        let tokens = crate::tokens_core::Content::Logs.tokens(self.archived_bytes);
         if recalls.count > 0 {
             let net = net_bytes(self.archived_bytes, 0, recalls.bytes);
             format!(
@@ -965,7 +955,7 @@ pub(crate) fn observations_summary(workspace: &Workspace) -> ObservationsSummary
 }
 
 #[derive(Serialize, Deserialize)]
-struct Read {
+pub(crate) struct Read {
     file: String,
     digest: String,
     from: usize,
@@ -975,33 +965,7 @@ struct Read {
     outline: bool,
 }
 
-/// Opens `path` to read when it is, after links are followed, a regular file. A
-/// named pipe or a device in a checkout's state, this one's or that of a linked
-/// worktree `stats` reads too, is an `InvalidInput` error rather than an open or
-/// a read that never returns.
-pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
-    let refuse = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
-    if !fs::metadata(path)?.is_file() {
-        return Err(refuse());
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    // A file swapped for a named pipe after the check still opens at once, and
-    // the check on the open file then refuses it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if file.metadata()?.is_file() {
-        Ok(file)
-    } else {
-        Err(refuse())
-    }
-}
-
-fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+pub(crate) fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
     match open_regular(path) {
         Ok(file) => Ok(serde_json::from_reader(BufReader::new(file))?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
@@ -1010,7 +974,7 @@ fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
 }
 
 /// Reads state for a report, warning about a damaged file instead of failing.
-fn get_or_warn<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+pub(crate) fn get_or_warn<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     get(path).unwrap_or_else(|error| {
         eprintln!(
             "justless: ignored unreadable {}: {error:#} (run `justless doctor` to check local state)",
@@ -1383,7 +1347,7 @@ pub fn saw_pack(workspace: &Workspace, files: BTreeMap<String, String>) {
 }
 
 pub fn bypass(workspace: &Workspace, command: &str) {
-    if !workspace.state.is_dir() || crate::rewrite::previewing() {
+    if !workspace.state.is_dir() || crate::text::previewing() {
         return;
     }
     let Some(word) = command.split_whitespace().next() else {
@@ -1424,19 +1388,19 @@ pub fn left_by_permissions(workspace: &Workspace, mode: &str) {
 /// Byte totals for a group of runs. `preview_bytes` is what the agent received
 /// at first, footers included. Later retrievals are kept apart from it.
 #[derive(Default, Serialize)]
-struct Totals {
-    raw_bytes: u64,
-    preview_bytes: u64,
+pub(crate) struct Totals {
+    pub(crate) raw_bytes: u64,
+    pub(crate) preview_bytes: u64,
     /// Bytes that later retrievals printed, as measured.
-    replayed_bytes: u64,
+    pub(crate) replayed_bytes: u64,
     /// Whole replays recorded without their size, estimated from the archive.
-    estimated_replay_bytes: u64,
+    pub(crate) estimated_replay_bytes: u64,
     /// Raw output minus the preview and every measured or estimated retrieval.
-    net_saved_bytes: i64,
+    pub(crate) net_saved_bytes: i64,
 }
 
 impl Totals {
-    fn add(&mut self, raw: u64, shown: u64, replayed: Replayed) {
+    pub(crate) fn add(&mut self, raw: u64, shown: u64, replayed: Replayed) {
         self.raw_bytes += raw;
         self.preview_bytes += shown;
         self.replayed_bytes += replayed.measured;
@@ -1447,185 +1411,16 @@ impl Totals {
     }
 
     /// Savings at first preview, before any retrieval.
-    fn initial(&self) -> u64 {
+    pub(crate) fn initial(&self) -> u64 {
         self.raw_bytes.saturating_sub(self.preview_bytes)
     }
-}
-
-#[derive(Default, Serialize)]
-struct FamilyStats {
-    family: String,
-    runs: u64,
-    #[serde(flatten)]
-    totals: Totals,
-    reopened_runs: u64,
-    reopen_percent: f64,
-    estimated_tokens_net_saved: i64,
-    full_reads: u64,
-    targeted_lookups: u64,
-    /// Lines of these runs that `history TEXT`, `lookup --logs` or `pack` printed.
-    excerpts: u64,
-    unchanged_runs: u64,
-    /// Runs whose printed preview and footer were larger than the raw output.
-    grown_runs: u64,
-}
-
-/// How a captured run's output was presented to the agent, derived strictly from
-/// fields already stored in `record.json`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ViewKind {
-    StructuredView,
-    TestSummary,
-    DiffSummary,
-    PlanSummary,
-    Unchanged,
-    ClippedPreview,
-    Verbatim,
-}
-
-impl ViewKind {
-    const COUNT: usize = 7;
-    const ALL: [Self; Self::COUNT] = [
-        Self::StructuredView,
-        Self::TestSummary,
-        Self::DiffSummary,
-        Self::PlanSummary,
-        Self::Unchanged,
-        Self::ClippedPreview,
-        Self::Verbatim,
-    ];
-
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::StructuredView => "structured",
-            Self::TestSummary => "tests",
-            Self::DiffSummary => "diff",
-            Self::PlanSummary => "plan",
-            Self::Unchanged => "unchanged",
-            Self::ClippedPreview => "preview",
-            Self::Verbatim => "verbatim",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::StructuredView => "structured view",
-            Self::TestSummary => "test summary",
-            Self::DiffSummary => "diff summary",
-            Self::PlanSummary => "plan summary",
-            Self::Unchanged => "unchanged rerun",
-            Self::ClippedPreview => "clipped preview",
-            Self::Verbatim => "verbatim",
-        }
-    }
-}
-
-fn classify_view(
-    unchanged: bool,
-    replaced: Option<&str>,
-    summary_kind: &str,
-    raw_bytes: u64,
-    shown: u64,
-) -> ViewKind {
-    if unchanged {
-        ViewKind::Unchanged
-    } else if replaced.is_some() {
-        match summary_kind {
-            "tests" => ViewKind::TestSummary,
-            "diff" => ViewKind::DiffSummary,
-            "plan" => ViewKind::PlanSummary,
-            _ => ViewKind::StructuredView,
-        }
-    } else if shown < raw_bytes {
-        ViewKind::ClippedPreview
-    } else {
-        ViewKind::Verbatim
-    }
-}
-
-#[derive(Default, Serialize)]
-struct ViewStats {
-    kind: &'static str,
-    #[serde(skip)]
-    label: &'static str,
-    runs: u64,
-    #[serde(flatten)]
-    totals: Totals,
-    reopened_runs: u64,
-    reopen_percent: f64,
-    estimated_tokens_net_saved: i64,
-}
-
-#[derive(Default, Serialize)]
-struct DayStats {
-    date: String,
-    runs: u64,
-    #[serde(flatten)]
-    totals: Totals,
 }
 
 /// Tokens in command output, at the bytes per token measured for logs, for the status
 /// line and `discover`, which do not read archives. `stats` classifies each run with
 /// [`crate::tokens`].
 pub fn estimated_tokens(bytes: u64) -> u64 {
-    crate::tokens::Content::Logs.tokens(bytes)
-}
-
-/// [`human_bytes`] for net savings, which can be negative.
-pub(crate) fn signed_bytes(bytes: i64) -> String {
-    let size = human_bytes(bytes.unsigned_abs());
-    if bytes < 0 { format!("-{size}") } else { size }
-}
-
-fn signed_percent(part: i64, whole: u64) -> f64 {
-    if whole == 0 {
-        0.0
-    } else {
-        part as f64 * 100.0 / whole as f64
-    }
-}
-
-fn rounded(percent: f64) -> f64 {
-    (percent * 10.0).round() / 10.0
-}
-
-pub fn human_bytes(bytes: u64) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
-    }
-}
-
-fn percent(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        0.0
-    } else {
-        part as f64 * 100.0 / whole as f64
-    }
-}
-
-/// The UTC calendar date for a Unix timestamp in milliseconds.
-pub fn utc_date(ms: u64) -> String {
-    utc_date_from_day(ms / 86_400_000)
-}
-
-fn utc_date_from_day(day: u64) -> String {
-    // Civil-from-days conversion for the proleptic Gregorian calendar.
-    let z = day as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
+    crate::tokens_core::Content::Logs.tokens(bytes)
 }
 
 /// One project's run count and byte totals, counted as `stats` counts them.
@@ -1639,7 +1434,7 @@ pub(crate) struct Summary {
     pub net_saved_bytes: i64,
     /// Saved bytes by content type, for the token estimate.
     #[serde(skip)]
-    pub estimate: crate::tokens::Estimate,
+    pub estimate: crate::tokens_core::Estimate,
 }
 
 impl Summary {
@@ -1677,53 +1472,24 @@ struct SummaryRecord {
 }
 
 #[derive(Default, Deserialize)]
-struct SummaryKind {
+pub(crate) struct SummaryKind {
     #[serde(default)]
-    kind: String,
+    pub(crate) kind: String,
 }
 
-/// Lightweight projection of `capture::Run` for `stats`, validating all
-/// required `Run` fields while skipping unused collections with zero allocations.
-#[derive(Deserialize)]
-struct StatsRecord {
-    id: String,
-    #[serde(rename = "status")]
-    _status: serde::de::IgnoredAny,
-    raw_bytes: u64,
-    preview_bytes: usize,
-    #[serde(default)]
-    completed_ms: u64,
-    #[serde(default)]
-    family: String,
-    #[serde(default)]
-    unchanged: bool,
-    #[serde(default)]
-    footer_bytes: usize,
-    #[serde(default)]
-    redaction: Option<crate::redact::Found>,
-    #[serde(default)]
-    replaced: Option<String>,
-    #[serde(default)]
-    summary: SummaryKind,
-    #[serde(rename = "diagnostics")]
-    _diagnostics: serde::de::IgnoredAny,
-    #[serde(rename = "source_digests")]
-    _source_digests: serde::de::IgnoredAny,
-}
-
-fn add_run_estimate(
-    estimate: &mut crate::tokens::Estimate,
+pub(crate) fn add_run_estimate(
+    estimate: &mut crate::tokens_core::Estimate,
     directory: &Path,
     raw_bytes: u64,
     shown: u64,
     replayed_bytes: u64,
-) -> Option<(crate::tokens::Content, i64, i64)> {
+) -> Option<(crate::tokens_core::Content, i64, i64)> {
     let initial = net_bytes(raw_bytes, shown, 0);
     let net = net_bytes(raw_bytes, shown, replayed_bytes);
     // An uncompacted run with zero initial and zero net savings adds (0, 0) to
     // its bucket, so skip opening and classifying its archived streams.
     if initial != 0 || net != 0 {
-        let content = crate::tokens::run_content(directory);
+        let content = crate::tokens_core::run_content(directory);
         estimate.add(content, initial, net);
         Some((content, initial, net))
     } else {
@@ -1735,7 +1501,7 @@ fn add_run_estimate(
 /// `since_ms`, as the `stats` timeline counts them, quietly skipping unreadable runs.
 pub(crate) fn summary(workspace: &Workspace, since_ms: u64) -> Summary {
     let mut totals = Totals::default();
-    let mut estimate = crate::tokens::Estimate::default();
+    let mut estimate = crate::tokens_core::Estimate::default();
     let mut runs = 0;
     let Ok(entries) = fs::read_dir(workspace.state.join("runs")) else {
         return Summary::default();
@@ -1811,637 +1577,6 @@ pub(crate) fn summary(workspace: &Workspace, since_ms: u64) -> Summary {
         net_saved_bytes: totals.net_saved_bytes,
         estimate,
     }
-}
-
-struct StatsData {
-    count: u64,
-    skipped_runs: u64,
-    totals: Totals,
-    estimate: crate::tokens::Estimate,
-    replayed: Replayed,
-    secrets: u64,
-    unredacted: u64,
-    commands: Vec<FamilyStats>,
-    views: Vec<ViewStats>,
-    timeline: BTreeMap<u64, DayStats>,
-}
-
-#[derive(Default)]
-struct FamilyAccum {
-    stats: FamilyStats,
-    estimate: crate::tokens::Estimate,
-}
-
-#[derive(Default)]
-struct ViewAccum {
-    runs: u64,
-    totals: Totals,
-    reopened_runs: u64,
-    estimate: crate::tokens::Estimate,
-}
-
-/// Single-pass streaming scan of the `runs/` folder of each state folder in
-/// `states` for `stats`: the project's own first, then its linked worktrees',
-/// whose unreadable folders are passed over. A run ID found twice counts once.
-fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
-    let mut count = 0u64;
-    let mut skipped_runs = 0u64;
-    let mut totals = Totals::default();
-    let mut estimate = crate::tokens::Estimate::default();
-    let mut replayed = Replayed::default();
-    let (mut secrets, mut unredacted) = (0u64, 0u64);
-    let mut families: BTreeMap<String, FamilyAccum> = BTreeMap::new();
-    let mut view_accums: [ViewAccum; ViewKind::COUNT] = Default::default();
-    let mut timeline: BTreeMap<u64, DayStats> = BTreeMap::new();
-    let mut ids = HashSet::new();
-    for (position, state) in states.iter().enumerate() {
-        let runs_path = state.join("runs");
-        if !runs_path.exists() {
-            continue;
-        }
-        let entries = match fs::read_dir(&runs_path) {
-            Ok(entries) => entries,
-            Err(_) if position > 0 => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
-            let directory = entry.path();
-            let record_path = directory.join("record.json");
-            if !valid_run_id(&id) {
-                if record_path.exists() || directory.join("stdout").exists() {
-                    skipped(&id, &anyhow::anyhow!("invalid run ID"));
-                    skipped_runs += 1;
-                }
-                continue;
-            }
-            if !ids.insert(id.clone()) {
-                continue;
-            }
-            let (
-                raw_bytes,
-                preview_bytes,
-                footer_bytes,
-                completed_ms,
-                family,
-                unchanged,
-                found,
-                replaced,
-                summary_kind,
-            ) = match open_regular(&record_path) {
-                Ok(file) => {
-                    let parsed = serde_json::from_reader::<_, StatsRecord>(BufReader::new(&file))
-                        .context("decode run record");
-                    match parsed {
-                        Ok(record) => {
-                            if record.id != id {
-                                skipped(
-                                    &id,
-                                    &anyhow::anyhow!("run record does not match its directory"),
-                                );
-                                skipped_runs += 1;
-                                continue;
-                            }
-                            let completed = if record.completed_ms > 0 {
-                                record.completed_ms
-                            } else {
-                                file.metadata()
-                                    .and_then(|meta| meta.modified())
-                                    .map_or(0, millis)
-                            };
-                            let family = if record.family.is_empty() {
-                                "legacy".into()
-                            } else {
-                                record.family
-                            };
-                            (
-                                record.raw_bytes,
-                                record.preview_bytes,
-                                record.footer_bytes,
-                                completed,
-                                family,
-                                record.unchanged,
-                                record.redaction.map_or(0, |found| found.count),
-                                record.replaced,
-                                record.summary.kind,
-                            )
-                        }
-                        Err(error) => {
-                            skipped(&id, &error);
-                            skipped_runs += 1;
-                            continue;
-                        }
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    let Ok(modified) =
-                        fs::metadata(directory.join("stdout")).and_then(|meta| meta.modified())
-                    else {
-                        continue;
-                    };
-                    (
-                        0,
-                        0,
-                        0,
-                        millis(modified),
-                        "unknown".into(),
-                        false,
-                        0,
-                        None,
-                        String::new(),
-                    )
-                }
-                Err(e) => {
-                    skipped(&id, &anyhow::Error::new(e).context("read run record"));
-                    skipped_runs += 1;
-                    continue;
-                }
-            };
-            // Count everything the agent received, including the footer.
-            let shown = (preview_bytes + footer_bytes) as u64;
-            count += 1;
-            secrets += found;
-            let c: Recalls = get_or_warn(&directory.join("recalls.json"));
-            let later = c.replayed(&directory);
-            totals.add(raw_bytes, shown, later);
-            let classified =
-                add_run_estimate(&mut estimate, &directory, raw_bytes, shown, later.bytes());
-            replayed.add(later);
-            unredacted += c.unredacted;
-
-            let view = classify_view(
-                unchanged,
-                replaced.as_deref(),
-                &summary_kind,
-                raw_bytes,
-                shown,
-            );
-            let v = &mut view_accums[view.index()];
-            v.runs += 1;
-            v.totals.add(raw_bytes, shown, later);
-            v.reopened_runs += u64::from(c.full > 0);
-            if let Some((content, initial, net)) = classified {
-                v.estimate.add(content, initial, net);
-            }
-
-            let f = if let Some(existing) = families.get_mut(family.as_str()) {
-                existing
-            } else {
-                let key = family.clone();
-                families.entry(key).or_insert_with(|| FamilyAccum {
-                    stats: FamilyStats {
-                        family,
-                        ..Default::default()
-                    },
-                    estimate: crate::tokens::Estimate::default(),
-                })
-            };
-            f.stats.runs += 1;
-            f.stats.totals.add(raw_bytes, shown, later);
-            f.stats.reopened_runs += u64::from(c.full > 0);
-            f.stats.full_reads += c.full;
-            f.stats.targeted_lookups += c.range + c.search + c.context;
-            f.stats.excerpts += c.excerpts;
-            f.stats.unchanged_runs += u64::from(unchanged);
-            f.stats.grown_runs += u64::from(shown > raw_bytes);
-            if let Some((content, initial, net)) = classified {
-                f.estimate.add(content, initial, net);
-            }
-
-            // Retrievals are not timed, so they count on the day their run completed.
-            if completed_ms >= since && completed_ms > 0 {
-                let day = completed_ms / 86_400_000;
-                let d = timeline.entry(day).or_insert_with(|| DayStats {
-                    date: utc_date_from_day(day),
-                    ..Default::default()
-                });
-                d.runs += 1;
-                d.totals.add(raw_bytes, shown, later);
-            }
-        }
-    }
-    let mut commands: Vec<FamilyStats> = families
-        .into_values()
-        .map(|mut accum| {
-            accum.stats.reopen_percent =
-                rounded(percent(accum.stats.reopened_runs, accum.stats.runs));
-            accum.stats.estimated_tokens_net_saved = accum.estimate.net_tokens();
-            accum.stats
-        })
-        .collect();
-    commands.sort_unstable_by(|a, b| {
-        b.totals
-            .net_saved_bytes
-            .cmp(&a.totals.net_saved_bytes)
-            .then_with(|| a.family.cmp(&b.family))
-    });
-    let mut views: Vec<ViewStats> = ViewKind::ALL
-        .into_iter()
-        .filter_map(|kind| {
-            let accum = std::mem::take(&mut view_accums[kind.index()]);
-            (accum.runs > 0).then(|| ViewStats {
-                kind: kind.key(),
-                label: kind.label(),
-                runs: accum.runs,
-                reopen_percent: rounded(percent(accum.reopened_runs, accum.runs)),
-                reopened_runs: accum.reopened_runs,
-                estimated_tokens_net_saved: accum.estimate.net_tokens(),
-                totals: accum.totals,
-            })
-        })
-        .collect();
-    views.sort_unstable_by(|a, b| {
-        b.totals
-            .net_saved_bytes
-            .cmp(&a.totals.net_saved_bytes)
-            .then_with(|| a.kind.cmp(b.kind))
-    });
-    Ok(StatsData {
-        count,
-        skipped_runs,
-        totals,
-        estimate,
-        replayed,
-        secrets,
-        unredacted,
-        commands,
-        views,
-        timeline,
-    })
-}
-
-fn activity_summary_lines(
-    deltas: &DeltasSummary,
-    outlines: &OutlinesSummary,
-    graph: &GraphUsage,
-    observations: &ObservationsSummary,
-    recalls: &ArchiveRecalls,
-    has_proxy: bool,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    if deltas.views > 0 {
-        lines.push(deltas.line());
-    }
-    if outlines.views > 0 {
-        lines.push(outlines.line());
-    }
-    if graph.calls > 0 {
-        lines.push(graph.line());
-    }
-    if observations.archived_results > 0 && !has_proxy {
-        lines.push(observations.line(recalls));
-    }
-    lines
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_stats_json(
-    workspace: &Workspace,
-    data: StatsData,
-    activity: &Activity,
-    recalls: &ArchiveRecalls,
-    proxy: Option<serde_json::Value>,
-    codex: Option<&serde_json::Value>,
-    agy: Option<&serde_json::Value>,
-    claude_code_sessions: Option<serde_json::Value>,
-    outlines: &OutlinesSummary,
-    deltas: &DeltasSummary,
-    observations: &ObservationsSummary,
-) -> serde_json::Value {
-    let count = data.count;
-    let (raw, preview, saved, net) = (
-        data.totals.raw_bytes,
-        data.totals.preview_bytes,
-        data.totals.initial(),
-        data.totals.net_saved_bytes,
-    );
-    // The keys from before retrievals were measured keep their meaning:
-    // `saved_*` and `estimated_tokens_saved` are savings at first preview.
-    let mut report = serde_json::json!({
-        "runs": count,
-        "skipped_runs": data.skipped_runs,
-        "raw_bytes": raw,
-        "preview_bytes": preview,
-        "saved_bytes": saved,
-        "saved_percent": rounded(percent(saved, raw)),
-        "estimated_tokens_saved": data.estimate.saved_tokens(),
-        "replayed_bytes": data.replayed.measured,
-        "estimated_replay_bytes": data.replayed.estimated,
-        "estimated_replays": data.replayed.estimated_replays,
-        "unmeasured_retrievals": data.replayed.unmeasured,
-        "net_saved_bytes": net,
-        "net_saved_percent": rounded(signed_percent(net, raw)),
-        "estimated_tokens_net_saved": data.estimate.net_tokens(),
-        "token_estimate": crate::tokens::method(),
-        "estimate_by_content": data.estimate.json(),
-        "days": data.timeline.into_values().collect::<Vec<_>>(),
-        "commands": data.commands,
-        "views": data.views,
-        "repeated_source_reads": activity.repeat_reads,
-        "changed_since_read": deltas.json(),
-        "source_outlines": outlines.json(),
-        "graph": activity.graph.json(),
-        "observations": observations.json(recalls),
-        "redacted_secrets": data.secrets,
-        "unredacted_replays": data.unredacted,
-        "hook_pass_through": activity.bypasses,
-        "proxy": proxy,
-        "archive_recalls": recalls.json(),
-        "preview_budgets": crate::adaptive::stats_json(workspace),
-        "codex": codex,
-        "agy": agy,
-    });
-    if let Some(sessions_json) = claude_code_sessions {
-        report["claude_code_sessions"] = sessions_json;
-    }
-    report
-}
-
-pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) -> Result<()> {
-    let since = now_ms().saturating_sub(days.saturating_mul(86_400_000));
-    // The runs and source and code-graph activity of the repository's other
-    // linked worktrees count here too, read without changing them.
-    let linked = workspace.linked_worktree_state_dirs();
-    let states: Vec<&Path> = std::iter::once(workspace.state.as_path())
-        .chain(linked.iter().map(PathBuf::as_path))
-        .collect();
-    let data = collect_stats(&states, since)?;
-    let mut activity: Activity = get_or_warn(&workspace.state.join("activity.json"));
-    for state in &linked {
-        let other: Activity = get(&state.join("activity.json")).unwrap_or_default();
-        activity.include_worktree(&other);
-    }
-    let including =
-        (!linked.is_empty()).then(|| format!(" (including {} linked worktree(s))", linked.len()));
-    let recalls = archive_recalls(&workspace.state, since);
-    let proxy = crate::proxy::report(workspace, since, recalls.proxy_bytes)?;
-    let codex = crate::rollouts::stats(workspace, since);
-    let agy = crate::agy_sessions::stats(workspace, since);
-    let usage = sessions
-        .then(|| crate::tokens::sessions(&workspace.root, since))
-        .flatten();
-    let outlines = OutlinesSummary::from_activity(&activity.outlines);
-    let deltas = DeltasSummary::from_activity(&activity.deltas);
-    let observations = observations_summary(workspace);
-    if as_json {
-        let mut report = build_stats_json(
-            workspace,
-            data,
-            &activity,
-            &recalls,
-            proxy.as_ref().map(|p| p.json()),
-            codex.as_ref().map(|codex| &codex.json),
-            agy.as_ref().map(|agy| &agy.json),
-            sessions.then(|| crate::tokens::sessions_json(usage.as_ref(), days)),
-            &outlines,
-            &deltas,
-            &observations,
-        );
-        if !linked.is_empty() {
-            report["linked_worktrees"] = serde_json::json!(linked.len());
-        }
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-    let count = data.count;
-    let (raw, saved, net) = (
-        data.totals.raw_bytes,
-        data.totals.initial(),
-        data.totals.net_saved_bytes,
-    );
-    let including = including.unwrap_or_default();
-    if count == 0 {
-        let justless = workspace.justless();
-        println!(
-            "No captured runs yet{including}. Run a command with `{justless} run -- COMMAND`, install hooks with `{justless} init --hooks`, or check setup with `{justless} doctor`."
-        );
-        if data.skipped_runs > 0 {
-            println!(
-                "Skipped {} unreadable run record(s); run `{justless} doctor` to check local state.",
-                data.skipped_runs
-            );
-        }
-    } else {
-        println!(
-            "Kept {} of {} command output out of context at first preview ({:.1}%) across {count} run(s){including}",
-            human_bytes(saved),
-            human_bytes(raw),
-            percent(saved, raw)
-        );
-        let net_saved = format!(
-            "net saved: {} ({:.1}%)",
-            signed_bytes(net),
-            signed_percent(net, raw)
-        );
-        if data.replayed.bytes() == 0 && data.replayed.unmeasured == 0 {
-            println!("No run output was retrieved again, so {net_saved}");
-        } else {
-            let estimate = if data.replayed.estimated_replays > 0 {
-                format!(
-                    " and about {} estimated for {} whole replay(s) recorded without their size",
-                    human_bytes(data.replayed.estimated),
-                    data.replayed.estimated_replays
-                )
-            } else {
-                String::new()
-            };
-            println!(
-                "Later replays and lookups printed {} of run output again{estimate}, so {net_saved}",
-                human_bytes(data.replayed.measured)
-            );
-        }
-        if data.replayed.unmeasured > 0 {
-            println!(
-                "{} earlier range, search or context request(s) were recorded without their size and are not subtracted",
-                data.replayed.unmeasured
-            );
-        }
-        println!(
-            "≈{} tokens saved at first preview, ≈{} net (estimated at {})",
-            data.estimate.saved_tokens(),
-            data.estimate.net_tokens(),
-            data.estimate.basis()
-        );
-        if data.secrets > 0 {
-            println!("Redacted {} secret(s) in captured output", data.secrets);
-        }
-        if data.skipped_runs > 0 {
-            println!(
-                "Skipped {} unreadable run record(s); run `{} doctor` to check local state.",
-                data.skipped_runs,
-                workspace.justless()
-            );
-        }
-        if !data.timeline.is_empty() {
-            println!("\nLast {days} day(s), UTC, with retrievals on the day their run completed");
-            let peak = data
-                .timeline
-                .values()
-                .map(|d| d.totals.net_saved_bytes)
-                .max()
-                .unwrap_or(0)
-                .max(1) as u64;
-            for d in data.timeline.values() {
-                let t = &d.totals;
-                let bar = t.net_saved_bytes.max(0) as u64;
-                let width = (bar * 20).div_ceil(peak) as usize;
-                let row = format!(
-                    "  {}  {:>4} run(s)  {:>9} → {:<9} {:>5.1}%  net {:>6.1}%  {}",
-                    d.date,
-                    d.runs,
-                    human_bytes(t.raw_bytes),
-                    human_bytes(t.preview_bytes),
-                    percent(t.initial(), t.raw_bytes),
-                    signed_percent(t.net_saved_bytes, t.raw_bytes),
-                    "█".repeat(width)
-                );
-                println!("{}", row.trim_end());
-            }
-        }
-        println!("\nBy command, most net savings first");
-        let wide = data
-            .commands
-            .iter()
-            .map(|f| f.family.chars().count())
-            .max()
-            .unwrap_or(0)
-            .min(28);
-        for f in &data.commands {
-            let t = &f.totals;
-            let mut notes = Vec::new();
-            if f.reopened_runs > 0 {
-                notes.push(format!("{}/{} reopened in full", f.reopened_runs, f.runs));
-            } else {
-                notes.push("0 reopened".to_owned());
-            }
-            if f.targeted_lookups > 0 {
-                notes.push(format!("{} targeted lookup(s)", f.targeted_lookups));
-            }
-            if f.excerpts > 0 {
-                notes.push(format!("{} log excerpt(s)", f.excerpts));
-            }
-            let later = t.replayed_bytes + t.estimated_replay_bytes;
-            if later > 0 {
-                notes.push(format!(
-                    "{}{} retrieved later",
-                    if t.estimated_replay_bytes > 0 {
-                        "about "
-                    } else {
-                        ""
-                    },
-                    human_bytes(later)
-                ));
-            }
-            if f.unchanged_runs > 0 {
-                notes.push(format!("{} unchanged", f.unchanged_runs));
-            }
-            if f.grown_runs > 0 {
-                notes.push(format!("{} grew", f.grown_runs));
-            }
-            let family = crate::summary::short(&f.family, 28);
-            println!(
-                "  {family:<wide$}  {:>4} run(s)  {:>9} → {:<9} {:>5.1}%  net {:>6.1}%  · {}",
-                f.runs,
-                human_bytes(t.raw_bytes),
-                human_bytes(t.preview_bytes),
-                percent(t.initial(), t.raw_bytes),
-                signed_percent(t.net_saved_bytes, t.raw_bytes),
-                notes.join(" · ")
-            );
-        }
-        if !data.views.is_empty() {
-            println!("\nBy view, most net savings first");
-            let view_wide = data.views.iter().map(|v| v.label.len()).max().unwrap_or(0);
-            for v in &data.views {
-                let t = &v.totals;
-                let reopen = if v.reopened_runs > 0 {
-                    format!("{}/{} reopened in full", v.reopened_runs, v.runs)
-                } else {
-                    "0 reopened".to_owned()
-                };
-                let tokens = if v.estimated_tokens_net_saved != 0 {
-                    format!(" · ≈{} net tokens est.", v.estimated_tokens_net_saved)
-                } else {
-                    String::new()
-                };
-                println!(
-                    "  {:<view_wide$}  {:>4} run(s)  {:>9} → {:<9} {:>5.1}%  net {:>6.1}%  · {reopen}{tokens}",
-                    v.label,
-                    v.runs,
-                    human_bytes(t.raw_bytes),
-                    human_bytes(t.preview_bytes),
-                    percent(t.initial(), t.raw_bytes),
-                    signed_percent(t.net_saved_bytes, t.raw_bytes),
-                );
-            }
-        }
-        crate::adaptive::print_stats(workspace);
-    }
-    let reopened: u64 = data.commands.iter().map(|f| f.reopened_runs).sum();
-    let targeted: u64 = data.commands.iter().map(|f| f.targeted_lookups).sum();
-    let excerpts: u64 = data.commands.iter().map(|f| f.excerpts).sum();
-    if count > 0 || activity.repeat_reads > 0 {
-        println!(
-            "\nRecovery: {reopened} run(s) reopened in full · {targeted} targeted lookup(s){} · {} repeated source-range read(s){}",
-            if excerpts > 0 {
-                format!(" · {excerpts} log excerpt(s)")
-            } else {
-                String::new()
-            },
-            activity.repeat_reads,
-            if data.unredacted > 0 {
-                format!(" · {} unredacted replay(s)", data.unredacted)
-            } else {
-                String::new()
-            }
-        );
-    }
-    for line in activity_summary_lines(
-        &deltas,
-        &outlines,
-        &activity.graph,
-        &observations,
-        &recalls,
-        proxy.is_some(),
-    ) {
-        println!("{line}");
-    }
-    if !activity.bypasses.is_empty() {
-        let passed: Vec<_> = activity
-            .bypasses
-            .iter()
-            .map(|(family, n)| format!("{family} ×{n}"))
-            .collect();
-        println!(
-            "Hooks passed through: {}. Run `{} discover` to see what agents ran without Justless.",
-            passed.join(", "),
-            workspace.justless()
-        );
-    }
-    if let Some(codex) = &codex {
-        println!("{}", codex.line);
-    }
-    if let Some(agy) = &agy {
-        println!("{}", agy.line);
-    }
-    if let Some(proxy) = &proxy {
-        proxy.print(days, &workspace.justless());
-    }
-    if recalls.count > 0 {
-        println!(
-            "\nArchived tool results printed by `justless recall`, last {days} day(s): {}, {} back in context.",
-            recalls.count,
-            human_bytes(recalls.bytes)
-        );
-    }
-    if sessions {
-        crate::tokens::print_sessions(usage.as_ref(), days);
-    }
-    Ok(())
 }
 
 pub fn history(
@@ -2801,7 +1936,7 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
                         None => h,
                     }
                 })
-                .map(|h| format!(" · {}", crate::summary::short(&h, 160)))
+                .map(|h| format!(" · {}", crate::text::short(&h, 160)))
                 .unwrap_or_default()
         ));
         for d in run.diagnostics.iter().take(2) {
@@ -3011,7 +2146,15 @@ fn outcome(run: &Run, justless: &str) -> String {
     } else {
         // A run the Bash post-command hook recorded from a pipe or a list holds the
         // whole line's status, and says so.
-        format!("exit {}", crate::postroute::exit_status(run))
+        format!(
+            "exit {}",
+            crate::text::exit_status_label(
+                run.status,
+                &run.note,
+                &run.label,
+                !run.pieces.is_empty()
+            )
+        )
     }
 }
 
@@ -3156,6 +2299,7 @@ fn file_identity(meta: &fs::Metadata) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
     use tempfile::TempDir;
 
     fn temp_workspace() -> (TempDir, Workspace) {
@@ -3605,164 +2749,6 @@ mod tests {
     }
 
     #[test]
-    fn stats_attributes_views_ranks_families_and_skips_corrupt_records() {
-        let (_dir, ws) = temp_workspace();
-        let runs_dir = ws.state.join("runs");
-        fs::create_dir_all(&runs_dir).unwrap();
-
-        // Corrupt, partial, mismatched-ID, and invalid-ID records must never panic
-        // and must be counted in `skipped_runs`.
-        for (id, body) in [
-            ("run-empty", ""),
-            (
-                "run-partial",
-                r#"{"id":"run-partial","status":0,"completed_ms":99999999999999}"#,
-            ),
-            (
-                "run-mismatch",
-                r#"{"id":"run-other","status":0,"raw_bytes":100,"preview_bytes":50,"diagnostics":[],"source_digests":{}}"#,
-            ),
-            (
-                "not-a-valid-run",
-                r#"{"id":"not-a-valid-run","status":0,"raw_bytes":100,"preview_bytes":50,"diagnostics":[],"source_digests":{}}"#,
-            ),
-        ] {
-            let d = runs_dir.join(id);
-            fs::create_dir_all(&d).unwrap();
-            fs::write(d.join("record.json"), body).unwrap();
-        }
-
-        let now = now_ms();
-        let since = now.saturating_sub(7 * 86_400_000);
-        let write_run = |id: &str,
-                         family: &str,
-                         raw: u64,
-                         preview: usize,
-                         unchanged: bool,
-                         replaced: Option<&str>,
-                         summary_kind: &str| {
-            let d = runs_dir.join(id);
-            fs::create_dir_all(&d).unwrap();
-            let mut rec = serde_json::json!({
-                "id": id,
-                "status": 0,
-                "raw_bytes": raw,
-                "preview_bytes": preview,
-                "footer_bytes": 0,
-                "completed_ms": now - 1_000,
-                "family": family,
-                "unchanged": unchanged,
-                "summary": { "kind": summary_kind },
-                "diagnostics": [],
-                "source_digests": {},
-            });
-            if let Some(r) = replaced {
-                rec["replaced"] = serde_json::json!(r);
-            }
-            fs::write(d.join("record.json"), rec.to_string()).unwrap();
-            fs::write(d.join("stdout"), "INFO: synthetic log line\n".repeat(10)).unwrap();
-            fs::write(d.join("stderr"), "").unwrap();
-            d
-        };
-
-        // Structured lint view (biggest net saver: 19,000 net bytes, 0 reopened).
-        write_run("run-lint1", "mypy", 20_000, 1_000, false, Some("both"), "");
-        // Test summary: 2 runs, 1 reopened in full for 8,000 bytes (net: 20,000 - 2,000 - 8,000 = 10,000).
-        let t1 = write_run(
-            "run-test1",
-            "cargo test",
-            10_000,
-            1_000,
-            false,
-            Some("both"),
-            "tests",
-        );
-        recall(&t1, Retrieval::Full, Some(8_000));
-        write_run(
-            "run-test2",
-            "cargo test",
-            10_000,
-            1_000,
-            false,
-            Some("both"),
-            "tests",
-        );
-        // Diff summary + unchanged rerun.
-        write_run(
-            "run-diff1",
-            "git diff",
-            6_000,
-            1_000,
-            false,
-            Some("stdout"),
-            "diff",
-        );
-        write_run(
-            "run-diff2",
-            "git diff",
-            6_000,
-            200,
-            true,
-            Some("stdout"),
-            "diff",
-        );
-        // Clipped preview (no structured replacement) + verbatim small run.
-        write_run("run-cat1", "cat", 5_000, 2_000, false, None, "");
-        write_run("run-sh1", "sh", 100, 100, false, None, "");
-
-        let data = collect_stats(&[&ws.state], since).unwrap();
-        assert_eq!(data.count, 7);
-        assert_eq!(data.skipped_runs, 4);
-        assert_eq!(data.totals.raw_bytes, 57_100);
-        assert_eq!(data.totals.preview_bytes, 6_300);
-        assert_eq!(data.totals.replayed_bytes, 8_000);
-        assert_eq!(data.totals.net_saved_bytes, 42_800);
-
-        // Families are sorted strictly by net_saved_bytes descending.
-        let families: Vec<&str> = data.commands.iter().map(|f| f.family.as_str()).collect();
-        assert_eq!(
-            families,
-            vec!["mypy", "git diff", "cargo test", "cat", "sh"]
-        );
-        assert_eq!(data.commands[0].reopened_runs, 0);
-        assert_eq!(data.commands[0].reopen_percent, 0.0);
-        assert_eq!(data.commands[2].reopened_runs, 1);
-        assert_eq!(data.commands[2].reopen_percent, 50.0);
-        assert!(data.commands[0].estimated_tokens_net_saved > 0);
-
-        // Views attribute every run cleanly and sum exactly to overall totals.
-        let view_kinds: Vec<&str> = data.views.iter().map(|v| v.kind).collect();
-        assert_eq!(
-            view_kinds,
-            vec![
-                "structured",
-                "tests",
-                "unchanged",
-                "diff",
-                "preview",
-                "verbatim"
-            ]
-        );
-        assert_eq!(data.views.iter().map(|v| v.runs).sum::<u64>(), data.count);
-        assert_eq!(
-            data.views
-                .iter()
-                .map(|v| v.totals.net_saved_bytes)
-                .sum::<i64>(),
-            data.totals.net_saved_bytes
-        );
-        let test_view = data.views.iter().find(|v| v.kind == "tests").unwrap();
-        assert_eq!(test_view.runs, 2);
-        assert_eq!(test_view.reopened_runs, 1);
-        assert_eq!(test_view.reopen_percent, 50.0);
-        assert_eq!(
-            test_view.estimated_tokens_net_saved,
-            crate::tokens::Content::Logs.tokens_signed(10_000)
-        );
-        assert_eq!(data.timeline.len(), 1);
-    }
-
-    #[test]
     fn archive_recalls_streams_jsonl_and_skips_corrupt_or_old_lines() {
         let (_dir, ws) = temp_workspace();
         ws.prepare_state().unwrap();
@@ -3787,139 +2773,6 @@ mod tests {
         assert_eq!(recalls.proxy_bytes, 3_400);
     }
 
-    #[test]
-    fn graph_usage_records_and_renders_in_stats_and_json() {
-        let (_dir, ws) = temp_workspace();
-        let alpha = "fn alpha() -> u32 { 1 }\n".repeat(40);
-        let beta = "fn beta() -> u32 { 2 }\n".repeat(60);
-        fs::write(ws.root.join("alpha.rs"), &alpha).unwrap();
-        fs::write(ws.root.join("beta.rs"), &beta).unwrap();
-
-        // Without `.justless/`, recording must stay silent and never create state.
-        record_graph_use(&ws, "query", 200, 4_000);
-        assert!(!ws.state.exists());
-        assert_eq!(graph_usage(&ws), GraphUsage::default());
-
-        let render_json = |ws: &Workspace| -> serde_json::Value {
-            let since = now_ms().saturating_sub(14 * 86_400_000);
-            let data = collect_stats(&[&ws.state], since).unwrap();
-            let activity: Activity = get(&ws.state.join("activity.json")).unwrap_or_default();
-            let recalls = archive_recalls(&ws.state, since);
-            let outlines = OutlinesSummary::from_activity(&activity.outlines);
-            let deltas = DeltasSummary::from_activity(&activity.deltas);
-            let observations = observations_summary(ws);
-            build_stats_json(
-                ws,
-                data,
-                &activity,
-                &recalls,
-                None,
-                None,
-                None,
-                None,
-                &outlines,
-                &deltas,
-                &observations,
-            )
-        };
-
-        // 0-call workspaces omit the `Code graph:` line in text stats and report zeros in JSON.
-        let zero_lines = activity_summary_lines(
-            &DeltasSummary::default(),
-            &OutlinesSummary::default(),
-            &graph_usage(&ws),
-            &ObservationsSummary::default(),
-            &ArchiveRecalls::default(),
-            false,
-        );
-        assert!(
-            zero_lines.iter().all(|l| !l.contains("Code graph:")),
-            "0-call workspace must omit Code graph line: {zero_lines:?}"
-        );
-        let zero_json = render_json(&ws);
-        assert_eq!(zero_json["graph"]["calls"], 0);
-        assert_eq!(zero_json["graph"]["shown_bytes"], 0);
-        assert_eq!(zero_json["graph"]["referenced_file_bytes"], 0);
-        assert_eq!(zero_json["graph"]["net_saved_bytes"], 0);
-        assert_eq!(zero_json["graph"]["estimated_tokens_net_saved"], 0);
-        assert_eq!(zero_json["graph"]["by_command"], serde_json::json!({}));
-
-        // Metadata sizing deduplicates paths and skips traversal/missing paths safely.
-        assert_eq!(
-            referenced_file_bytes(
-                &ws,
-                [
-                    "alpha.rs",
-                    "alpha.rs",
-                    "beta.rs",
-                    "../outside.rs",
-                    "missing.rs"
-                ]
-            ),
-            (alpha.len() + beta.len()) as u64
-        );
-
-        // Once `.justless/` exists, record invocations and verify stats JSON + text.
-        ws.prepare_state().unwrap();
-        record_graph_use(&ws, "map", 1_024, 10_240);
-        record_graph_use(&ws, "query", 512, 5_120);
-        record_graph_use(&ws, "query", 512, 5_120);
-        record_graph_use(&ws, "pack", 2_048, 20_480);
-        record_graph_use(&ws, "review", 1_024, 10_240);
-
-        let usage = graph_usage(&ws);
-        assert_eq!(usage.calls, 5);
-        assert_eq!(usage.shown_bytes, 5_120);
-        assert_eq!(usage.referenced_file_bytes, 51_200);
-        assert_eq!(usage.net_saved_bytes(), 46_080);
-        assert_eq!(usage.by_command.get("map"), Some(&1));
-        assert_eq!(usage.by_command.get("query"), Some(&2));
-        assert_eq!(usage.by_command.get("pack"), Some(&1));
-        assert_eq!(usage.by_command.get("review"), Some(&1));
-
-        let expected_tokens = crate::tokens::Content::Code.tokens_signed(46_080);
-        let json = render_json(&ws);
-        assert_eq!(json["runs"], 0);
-        assert_eq!(json["graph"]["calls"], 5);
-        assert_eq!(json["graph"]["shown_bytes"], 5_120);
-        assert_eq!(json["graph"]["referenced_file_bytes"], 51_200);
-        assert_eq!(json["graph"]["net_saved_bytes"], 46_080);
-        assert_eq!(json["graph"]["estimated_tokens_net_saved"], expected_tokens);
-        assert_eq!(
-            json["graph"]["by_command"],
-            serde_json::json!({"map": 1, "pack": 1, "query": 2, "review": 1})
-        );
-
-        let lines = activity_summary_lines(
-            &DeltasSummary::default(),
-            &OutlinesSummary::default(),
-            &usage,
-            &ObservationsSummary::default(),
-            &ArchiveRecalls::default(),
-            false,
-        );
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let line = &lines[0];
-        let expected_ratio = format!("{:.2}", crate::tokens::Content::Code.bytes_per_token());
-        assert!(
-            line.contains("Code graph: 5 call(s) (map ×1, pack ×1, query ×2, review ×1)"),
-            "{line}"
-        );
-        assert!(
-            line.contains(
-                "printed 5.0 KB instead of 50.0 KB across referenced files, net 45.0 KB kept out"
-            ),
-            "{line}"
-        );
-        assert!(
-            line.contains(&format!(
-                "(≈{expected_tokens} tokens, estimated at {expected_ratio} bytes per token for code)"
-            )),
-            "{line}"
-        );
-    }
-
-    #[cfg(unix)]
     #[test]
     fn referenced_file_bytes_rejects_intermediate_directory_symlinks() {
         let (_dir, ws) = temp_workspace();

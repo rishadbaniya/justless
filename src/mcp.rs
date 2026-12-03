@@ -480,7 +480,7 @@ impl Server {
         else {
             return;
         };
-        let Ok((_, directory, _)) = crate::registry::locate(&self.workspace, &run) else {
+        let Ok((_, directory, _)) = crate::capture::locate_run(&self.workspace, &run) else {
             return;
         };
         let whole = arguments.get("from").and_then(Value::as_u64).unwrap_or(1) == 1
@@ -769,9 +769,7 @@ struct Tool {
 const MAX_TEXT: usize = 4096;
 const MAX_LINE: u64 = 100_000_000;
 const MAX_LIST_ITEMS: usize = 256;
-/// The largest `limit` a tool takes. A cut notice that a tool can return never
-/// suggests more.
-pub(crate) const MAX_LIMIT: usize = 1000;
+pub(crate) use crate::text::MCP_MAX_LIMIT as MAX_LIMIT;
 const STREAMS: &[&str] = &["both", "stdout", "stderr"];
 
 const fn positional(name: &'static str, kind: Kind, help: &'static str) -> Param {

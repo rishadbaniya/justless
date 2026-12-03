@@ -8612,7 +8612,7 @@ mod tests {
             "## Install\n\n",
             "Run `cargo install`.\n",
         );
-        let mut snap = crate::source::Snapshot::from_text("docs/guide.mdx", mdx.to_owned());
+        let mut snap = crate::snapshot::Snapshot::from_text("docs/guide.mdx", mdx.to_owned());
         snap.index("docs/guide.mdx").unwrap();
         let syms = snap.symbols();
         assert_eq!(
@@ -8752,7 +8752,7 @@ mod tests {
         assert!(mod_names.contains(&("section", "config")), "{mod_names:?}");
 
         // Snapshot outline + `--match` works cleanly.
-        let mut snap = crate::source::Snapshot::from_text("flake.nix", flake.to_owned());
+        let mut snap = crate::snapshot::Snapshot::from_text("flake.nix", flake.to_owned());
         snap.index("flake.nix").unwrap();
         let page = snap.page("mkService", None, 40, 4096).unwrap().display();
         assert!(page.contains("function lib.mkService"), "{page}");
@@ -8794,7 +8794,7 @@ mod tests {
         );
 
         let mut snap =
-            crate::source::Snapshot::from_text(".github/workflows/ci.yml", wf.to_owned());
+            crate::snapshot::Snapshot::from_text(".github/workflows/ci.yml", wf.to_owned());
         snap.index(".github/workflows/ci.yml").unwrap();
         let page = snap.page("", None, 40, 4096).unwrap().display();
         assert!(
@@ -8885,7 +8885,7 @@ mod tests {
         assert!(!spec_yaml[orders_path.bytes.clone()].contains("Cancel order"));
 
         let mut y_snap =
-            crate::source::Snapshot::from_text("api/openapi.yaml", spec_yaml.to_owned());
+            crate::snapshot::Snapshot::from_text("api/openapi.yaml", spec_yaml.to_owned());
         y_snap.index("api/openapi.yaml").unwrap();
         let y_page = y_snap.page("", None, 40, 4096).unwrap().display();
         assert!(y_page.contains("path /v1/orders [GET, POST]\n"), "{y_page}");
@@ -9009,7 +9009,7 @@ mod tests {
             );
             assert!(nginx[found[5].bytes.clone()].contains("proxy_pass http://api_backend;"));
         }
-        let mut n_snap = crate::source::Snapshot::from_text("nginx.conf", nginx.to_owned());
+        let mut n_snap = crate::snapshot::Snapshot::from_text("nginx.conf", nginx.to_owned());
         n_snap.index("nginx.conf").unwrap();
         let n_page = n_snap.page("", None, 40, 4096).unwrap().display();
         assert!(
@@ -9113,7 +9113,7 @@ mod tests {
             );
             assert!(haproxy[found[3].bytes.clone()].contains("server app1 10.0.0.1:8080"));
         }
-        let mut h_snap = crate::source::Snapshot::from_text("haproxy.cfg", haproxy.to_owned());
+        let mut h_snap = crate::snapshot::Snapshot::from_text("haproxy.cfg", haproxy.to_owned());
         h_snap.index("haproxy.cfg").unwrap();
         let h_page = h_snap.page("", None, 40, 4096).unwrap().display();
         assert!(
@@ -9437,7 +9437,7 @@ mod tests {
         // End-to-end Snapshot fallback: `.tfvars` has no Tree-sitter blocks, so
         // `Snapshot::index` routes straight into `config_outline::hcl_sections`.
         let mut var_snap =
-            crate::source::Snapshot::from_text("prod.auto.tfvars", tfvars.to_owned());
+            crate::snapshot::Snapshot::from_text("prod.auto.tfvars", tfvars.to_owned());
         var_snap.index("prod.auto.tfvars").unwrap();
         let var_page = var_snap.page("", None, 40, 4096).unwrap().display();
         assert!(
@@ -9579,7 +9579,8 @@ mod tests {
         }
 
         // End-to-end Snapshot outline, byte reduction, and secret non-leakage.
-        let mut snap = crate::source::Snapshot::from_text("docker-compose.yml", compose.to_owned());
+        let mut snap =
+            crate::snapshot::Snapshot::from_text("docker-compose.yml", compose.to_owned());
         snap.index("docker-compose.yml").unwrap();
         let page = snap.page("", None, 40, 4096).unwrap().display();
         assert!(
@@ -9729,7 +9730,7 @@ mod tests {
 
         // End-to-end Snapshot outline, byte reduction, and strict Secret non-leakage.
         let mut snap =
-            crate::source::Snapshot::from_text("k8s/manifests.yaml", manifests.to_owned());
+            crate::snapshot::Snapshot::from_text("k8s/manifests.yaml", manifests.to_owned());
         snap.index("k8s/manifests.yaml").unwrap();
         let page = snap.page("", None, 40, 4096).unwrap().display();
         assert!(
@@ -10241,7 +10242,7 @@ mod tests {
 
     /// The outline a reader sees for `text`, text pages included.
     fn outline_page(file: &str, text: &str) -> String {
-        let mut snap = crate::source::Snapshot::from_text(file, text.to_owned());
+        let mut snap = crate::snapshot::Snapshot::from_text(file, text.to_owned());
         snap.index(file).unwrap();
         snap.page("", None, 400, 1 << 20).unwrap().display()
     }

@@ -19,6 +19,45 @@ use crate::workspace::{Location, Workspace};
 
 /// New dependents followed from any one symbol. Certain links sort first.
 const FAN_OUT: usize = 256;
+
+/// Whether `file` is `directory` or lies below it. The empty directory holds everything.
+pub(crate) fn under(file: &str, directory: &str) -> bool {
+    directory.is_empty()
+        || file == directory
+        || file
+            .strip_prefix(directory)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn js_test_stem(file: &str) -> Option<&str> {
+    const EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
+    let name = file.rsplit('/').next().unwrap_or(file);
+    EXTS.iter().find_map(|ext| name.strip_suffix(ext))
+}
+
+/// Whether `file` matches Deno's default `deno test` discovery conventions
+/// (`*_test.<ext>`, `*.test.<ext>`, or `test.<ext>`).
+pub(crate) fn is_deno_test_file(file: &str) -> bool {
+    js_test_stem(file)
+        .is_some_and(|stem| stem == "test" || stem.ends_with("_test") || stem.ends_with(".test"))
+}
+
+/// Whether `file` looks like a Dart/Flutter test file (`test/.../*_test.dart`).
+pub(crate) fn is_dart_test_path(file: &str) -> bool {
+    file.ends_with("_test.dart") && (file.starts_with("test/") || file.contains("/test/"))
+}
+
+/// Whether a `pubspec.yaml` declares a Flutter SDK dependency (`sdk: flutter`).
+pub(crate) fn is_flutter_pubspec(workspace: &Workspace, pubspec: &str) -> bool {
+    let Ok(text) = fs::read_to_string(workspace.root.join(pubspec)) else {
+        return false;
+    };
+    text.lines().any(|raw| {
+        let line = raw.split('#').next().unwrap_or(raw).trim();
+        line.strip_prefix("sdk:")
+            .is_some_and(|rest| rest.trim().trim_matches(['"', '\'']) == "flutter")
+    })
+}
 /// Dependents gathered across the whole walk.
 const MAX_REACHED: usize = 5000;
 /// Tests named in one suggested command.
@@ -1357,7 +1396,7 @@ pub(crate) fn is_js_file(file: &str) -> bool {
 /// Whether `file` is a test file by either general or Deno naming conventions.
 #[inline]
 pub(crate) fn is_any_test_file(file: &str) -> bool {
-    is_test_file(file) || crate::runners::is_deno_test_file(file)
+    is_test_file(file) || is_deno_test_file(file)
 }
 
 /// Test definitions that reach a seed, from the walk and from call chains up to
@@ -1535,9 +1574,7 @@ fn tests(
                     .into(),
             );
         } else if let Some((site, line)) = dart_graph.reflection_sites.first()
-            && dart_files
-                .iter()
-                .any(|file| !crate::runners::is_dart_test_path(file))
+            && dart_files.iter().any(|file| !is_dart_test_path(file))
         {
             extra_notes.push(format!(
                 "Dynamic Dart reflection (dart:mirrors at {site}:{line}); additional tests may be affected."
@@ -1724,13 +1761,13 @@ fn js_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(Strin
 
 /// Suggests `flutter test` or `dart test` for a Dart/Flutter test file (`test/.../*_test.dart`).
 fn dart_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, String)> {
-    if !crate::runners::is_dart_test_path(file) {
+    if !is_dart_test_path(file) {
         return None;
     }
     for directory in Path::new(file).ancestors().skip(1) {
         let pubspec = join_rel(directory.to_str()?, "pubspec.yaml");
         if index.files.contains_key(&pubspec) {
-            let prefix = if crate::runners::is_flutter_pubspec(workspace, &pubspec) {
+            let prefix = if is_flutter_pubspec(workspace, &pubspec) {
                 "flutter test"
             } else {
                 "dart test"
@@ -1934,9 +1971,7 @@ pub(crate) struct ComputedImport {
 
 impl ComputedImport {
     pub(crate) fn matches(&self, changed_file: &str, runner_root: &str) -> bool {
-        if !crate::runners::under(&self.file, runner_root)
-            || !crate::runners::under(changed_file, runner_root)
-        {
+        if !under(&self.file, runner_root) || !under(changed_file, runner_root) {
             return false;
         }
         match &self.prefix {
@@ -2328,7 +2363,7 @@ impl JsGraph {
         while let Some((current, prefix_why)) = queue.pop_front() {
             let mut step = |from: &'a str, line: usize, kind: &str| {
                 let why = join_why(&prefix_why, &format!("{kind} at {from}:{line} → {current}"));
-                if crate::runners::is_deno_test_file(from) {
+                if is_deno_test_file(from) {
                     test_files.entry(from.to_owned()).or_insert((line, why));
                 } else if visited.insert(from) {
                     queue.push_back((from, why));
@@ -2541,7 +2576,7 @@ pub(crate) fn config_reference(
     let changed_base = file_name(changed_file);
     let changed_stem = changed_base.split('.').next().unwrap_or(changed_base);
     for config in index.files.keys() {
-        if !crate::runners::under(config, runner_root) || config == changed_file {
+        if !under(config, runner_root) || config == changed_file {
             continue;
         }
         let name = file_name(config);
@@ -2787,7 +2822,7 @@ impl DartGraph {
     }
 
     pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
-        walk_module_edges(&self.imports, starts, crate::runners::is_dart_test_path)
+        walk_module_edges(&self.imports, starts, is_dart_test_path)
     }
 }
 
@@ -2879,7 +2914,7 @@ pub(crate) fn dart_convention_tests(index: &Index, root: &str, file: &str) -> Ve
 /// existing matching Deno convention test files (`<path>_test.<ext>`,
 /// `<path>.test.<ext>`, plus mirrored `tests/` and `test/` locations).
 pub(crate) fn deno_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
-    if crate::runners::is_deno_test_file(file) {
+    if is_deno_test_file(file) {
         return Vec::new();
     }
     let Some(relative) = strip_root(root, file) else {

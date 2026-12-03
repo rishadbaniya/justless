@@ -260,14 +260,9 @@ fn rel_to<'a>(file: &'a str, dir: &str) -> &'a str {
     }
 }
 
-/// Whether `file` is `directory` or lies below it. The empty directory holds everything.
-pub(crate) fn under(file: &str, directory: &str) -> bool {
-    directory.is_empty()
-        || file == directory
-        || file
-            .strip_prefix(directory)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
+pub(crate) use crate::impact::{
+    is_dart_test_path, is_deno_test_file, is_flutter_pubspec, js_test_stem, under,
+};
 
 /// A shell-style pattern with `*` and `?`, as pytest's `python_files` uses.
 pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
@@ -3016,12 +3011,6 @@ fn swift_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&s
     runner
 }
 
-fn js_test_stem(file: &str) -> Option<&str> {
-    const EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
-    let name = basename(file);
-    EXTS.iter().find_map(|ext| name.strip_suffix(ext))
-}
-
 /// Whether `file` matches Bun's default test file discovery conventions.
 pub(crate) fn is_bun_test_file(file: &str) -> bool {
     js_test_stem(file).is_some_and(|stem| {
@@ -3055,33 +3044,9 @@ pub(crate) fn is_dot_test_or_spec_file(file: &str) -> bool {
     js_test_stem(file).is_some_and(|stem| stem.ends_with(".test") || stem.ends_with(".spec"))
 }
 
-/// Whether `file` matches Deno's default `deno test` discovery conventions
-/// (`*_test.<ext>`, `*.test.<ext>`, or `test.<ext>`).
-pub(crate) fn is_deno_test_file(file: &str) -> bool {
-    js_test_stem(file)
-        .is_some_and(|stem| stem == "test" || stem.ends_with("_test") || stem.ends_with(".test"))
-}
-
 /// Whether `file` is a Dart/Flutter test file under `<root>/test/` (`*_test.dart`).
 pub(crate) fn is_dart_test_file(root: &str, file: &str) -> bool {
     under(file, root) && file.ends_with("_test.dart") && rel_to(file, root).starts_with("test/")
-}
-
-/// Whether `file` looks like a Dart/Flutter test file (`test/.../*_test.dart`).
-pub(crate) fn is_dart_test_path(file: &str) -> bool {
-    file.ends_with("_test.dart") && (file.starts_with("test/") || file.contains("/test/"))
-}
-
-/// Whether a `pubspec.yaml` declares a Flutter SDK dependency (`sdk: flutter`).
-pub(crate) fn is_flutter_pubspec(workspace: &Workspace, pubspec: &str) -> bool {
-    let Ok(text) = fs::read_to_string(workspace.root.join(pubspec)) else {
-        return false;
-    };
-    text.lines().any(|raw| {
-        let line = raw.split('#').next().unwrap_or(raw).trim();
-        line.strip_prefix("sdk:")
-            .is_some_and(|rest| rest.trim().trim_matches(['"', '\'']) == "flutter")
-    })
 }
 
 /// The runner behind a command the user gave after `--`.

@@ -598,52 +598,7 @@ pub(crate) fn small(lines: usize, bytes: usize, whole: Option<u64>) -> bool {
     lines <= 150 && bytes <= 6144 || whole.is_some_and(|whole| lines as u64 <= whole)
 }
 
-/// Whether `path` names a file that holds credentials by its name or by a folder
-/// it is in, in any case: a dotenv file (`.env`, `.env.*`, `.envrc`), an SSH
-/// private key (`id_rsa`, `id_ed25519` and the like), a key or key store (`*.pem`,
-/// `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`), a password file
-/// (`.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.htpasswd`,
-/// `.git-credentials`), or anything under `.ssh/`, `.gnupg/`, `.aws/`, `.docker/`,
-/// `.kube/` or `.git/`.
-pub(crate) fn secret_path(path: &Path) -> bool {
-    const FOLDERS: [&str; 6] = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git"];
-    const NAMES: [&str; 14] = [
-        ".envrc",
-        ".netrc",
-        "_netrc",
-        ".npmrc",
-        ".pypirc",
-        ".pgpass",
-        ".htpasswd",
-        ".git-credentials",
-        "id_rsa",
-        "id_dsa",
-        "id_ecdsa",
-        "id_ecdsa_sk",
-        "id_ed25519",
-        "id_ed25519_sk",
-    ];
-    const EXTENSIONS: [&str; 7] = ["pem", "key", "p12", "pfx", "jks", "keystore", "ppk"];
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    let Some((name, folders)) = parts.split_last() else {
-        return false;
-    };
-    folders
-        .iter()
-        .any(|folder| FOLDERS.contains(&folder.as_str()))
-        || name == ".env"
-        || name.starts_with(".env.")
-        || NAMES.contains(&name.as_str())
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension))
-}
+pub(crate) use crate::text::secret_path;
 
 /// The read a command line runs, if it is one of the forms `ShellRead` describes.
 pub(crate) fn parse(line: &str) -> Option<ShellRead> {

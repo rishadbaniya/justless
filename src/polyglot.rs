@@ -656,7 +656,7 @@ impl Grammar {
                 if path.file_name().is_some_and(|name| name == "Jenkinsfile") {
                     return Some(Self::Groovy);
                 }
-                Self::for_interpreter(&crate::exec::Shebang::parse(text.as_bytes())?.program)
+                Self::for_interpreter(&crate::text::Shebang::parse(text.as_bytes())?.program)
             }
             grammar => grammar,
         }
@@ -4985,38 +4985,6 @@ mod tests {
     }
 
     #[test]
-    fn large_vitest_file_has_zero_uncovered_code() {
-        let mut src = String::from(
-            "import { describe, it, test, expect, beforeEach } from 'vitest';\nimport { calc } from './calc';\n\n",
-        );
-        for suite in 0..12 {
-            src.push_str(&format!("describe('suite {suite}', () => {{\n"));
-            src.push_str("  beforeEach(() => {\n    calc(0);\n  });\n");
-            for case in 0..8 {
-                src.push_str(&format!(
-                    "  it('case {suite}-{case}', () => {{\n    const a = calc({case});\n    const b = a + 1;\n    const c = b * 2;\n    const d = c - 1;\n    expect(d).toBeGreaterThan(0);\n  }});\n"
-                ));
-            }
-            src.push_str(&format!(
-                "  test.each([1, 2, 3])('table {suite} %i', (n) => {{\n    expect(calc(n)).toBeDefined();\n  }});\n"
-            ));
-            src.push_str("});\n\n");
-        }
-        assert!(
-            src.lines().count() >= 700,
-            "expected >= 700 lines, got {}",
-            src.lines().count()
-        );
-        let mut snap = crate::source::Snapshot::from_text("src/calc.test.ts", src.clone());
-        snap.index("src/calc.test.ts").unwrap();
-        let uncovered = crate::agents::uncovered_code("src/calc.test.ts", &snap).unwrap();
-        assert!(
-            uncovered.is_empty(),
-            "expected zero uncovered lines in 700-line Vitest file, got: {uncovered:?}"
-        );
-    }
-
-    #[test]
     fn ruby_rspec_blocks_extract_describe_context_it_specify() {
         let mut parsers = Parsers::default();
         let src = concat!(
@@ -5061,11 +5029,6 @@ mod tests {
                 ),
             ]
         );
-        let rspec_only = src.split("\nother.describe").next().unwrap().to_owned() + "\n";
-        let mut snap = crate::source::Snapshot::from_text("spec/order_spec.rb", rspec_only);
-        snap.index("spec/order_spec.rb").unwrap();
-        let uncovered = crate::agents::uncovered_code("spec/order_spec.rb", &snap).unwrap();
-        assert!(uncovered.is_empty(), "uncovered: {uncovered:?}");
     }
 
     #[test]

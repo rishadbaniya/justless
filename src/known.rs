@@ -17,7 +17,7 @@ const FOLLOW: &[&str] = &["-f", "--follow"];
 
 /// The words each routed command starts with, after any package runner, and the
 /// options that keep it as written.
-const ROUTED: &[(&[&str], &[&str])] = &[
+pub(crate) const ROUTED: &[(&[&str], &[&str])] = &[
     // Rust
     (&["cargo", "audit"], &["fix"]),
     (&["cargo", "fmt"], &[]),
@@ -639,7 +639,7 @@ mod tests {
     fn every_listed_command_is_routed_and_never_approved_for_the_client() {
         for (command, except) in ROUTED {
             let line = command.join(" ");
-            assert!(crate::agents::supported_words(command), "{line}");
+            assert!(routes(command), "{line}");
             assert!(!approvable(command), "{line} runs without asking");
             // A command with a report or rules of its own stays out of this list.
             assert!(
@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_that_change_remote_state_or_print_secrets_stay_as_written() {
+    fn commands_that_change_remote_state_or_print_secrets_stay_unrouted() {
         for line in [
             "terraform apply",
             "terraform destroy",
@@ -719,7 +719,7 @@ mod tests {
             "helm get all web",
         ] {
             let words: Vec<&str> = line.split(' ').collect();
-            assert!(!crate::agents::supported_words(&words), "{line}");
+            assert!(!routes(&words), "{line}");
         }
     }
 
@@ -1064,10 +1064,6 @@ mod tests {
         ] {
             let words: Vec<&str> = allowed.split(' ').collect();
             assert!(routes(&words), "expected routed: {allowed}");
-            assert!(
-                crate::agents::supported_words(&words),
-                "expected supported: {allowed}"
-            );
             assert!(!approvable(&words), "must never auto-approve: {allowed}");
         }
 
@@ -1091,10 +1087,6 @@ mod tests {
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must not route: {rejected}");
-            assert!(
-                !crate::agents::supported_words(&words),
-                "must stay as written: {rejected}"
-            );
         }
 
         for cmd in ["terragrunt plan", "terragrunt run-all plan"] {
@@ -1127,10 +1119,6 @@ mod tests {
         ] {
             let words: Vec<&str> = allowed.split(' ').collect();
             assert!(routes(&words), "expected routed: {allowed}");
-            assert!(
-                crate::agents::supported_words(&words),
-                "expected supported: {allowed}"
-            );
             assert!(!approvable(&words), "must never auto-approve: {allowed}");
         }
 
@@ -1162,10 +1150,6 @@ mod tests {
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must not route: {rejected}");
-            assert!(
-                !crate::agents::supported_words(&words),
-                "must stay as written: {rejected}"
-            );
         }
     }
 }

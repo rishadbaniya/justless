@@ -19,8 +19,8 @@ use crate::summary::{Parser, Summary};
 use crate::view_util::{StreamRangeTag, any_eq_ascii_ci, short_slice, strip_ansi_cow};
 use crate::workspace::{Location, Workspace, lock_state, private_dir, write_json};
 
-pub(crate) static ANSI: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("ANSI pattern"));
+pub(crate) use crate::text::ANSI;
+pub use crate::text::{Stream, source_digest};
 static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:(?:-->|:::|at)\s+)?([^\r\n]+?):(\d+)(?::\d+)?")
         .expect("source location pattern")
@@ -47,51 +47,6 @@ static EXCEPTION: LazyLock<Regex> = LazyLock::new(|| {
 static RUST_GUTTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\d+\s+\|").expect("source gutter pattern"));
 const SCAN_LINE_LIMIT: usize = 256 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Stream {
-    Stdout,
-    Stderr,
-}
-
-impl Stream {
-    pub(crate) const BOTH: [Self; 2] = [Self::Stdout, Self::Stderr];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
-    }
-
-    pub fn select(name: &str) -> &'static [Self] {
-        match name {
-            "stdout" => &[Self::Stdout],
-            "stderr" => &[Self::Stderr],
-            _ => &Self::BOTH,
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Stdout => 0,
-            Self::Stderr => 1,
-        }
-    }
-
-    fn print(self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            // Flush a final partial line now, so a shell's `2>&1` keeps it ahead of
-            // the stderr preview and the footer.
-            Self::Stdout => {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(bytes).and_then(|()| stdout.flush())
-            }
-            Self::Stderr => io::stderr().lock().write_all(bytes),
-        }
-    }
-}
 
 pub fn diagnostic_excerpt(directory: &Path, diagnostic: &Diagnostic) -> Result<Vec<String>> {
     let file = File::open(directory.join(diagnostic.stream.name()))?;
@@ -224,7 +179,13 @@ impl Run {
     /// post-command hook recorded keeps the whole line's status, which can hide
     /// a failure.
     pub(crate) fn may_have_failed(&self) -> bool {
-        self.status != 0 || crate::postroute::exit_status(self) != self.status.to_string()
+        self.status != 0
+            || crate::text::exit_status_label(
+                self.status,
+                &self.note,
+                &self.label,
+                !self.pieces.is_empty(),
+            ) != self.status.to_string()
     }
 
     fn unfinished(id: String, family: &str, label: &str, hook: bool) -> Self {
@@ -283,8 +244,40 @@ fn truncation(archived: &[u64], produced: &[u64]) -> String {
     text
 }
 
-pub fn source_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+/// Find run `id` in `workspace`, or else in another registered project, which is
+/// returned with it. Run IDs are unique, so the project that holds it owns it.
+pub fn locate_run(workspace: &Workspace, id: &str) -> Result<(Option<Workspace>, PathBuf, Run)> {
+    let local = match load(workspace, id) {
+        Ok((directory, run)) => return Ok((None, directory, run)),
+        Err(error) => error,
+    };
+    if !local.to_string().starts_with("unknown run ID") {
+        return Err(local);
+    }
+    for entry in crate::registry::projects() {
+        if entry.root == workspace.root || !entry.root.join(".justless/runs").join(id).is_dir() {
+            continue;
+        }
+        let Ok(owner) = Workspace::discover(Some(&entry.root)) else {
+            continue;
+        };
+        if let Ok((directory, run)) = load(&owner, id) {
+            return Ok((Some(owner), directory, run));
+        }
+    }
+    Err(local)
+}
+
+/// Apply the compaction floor to `text`, leaving failure blocks intact.
+pub fn compact_floor(text: &str) -> Option<String> {
+    crate::floor::compact_with(text, None, None, failure_lines)
+}
+
+/// Apply the compaction floor to a captured stream whose workspace root and
+/// stream name are known, collapsing external stack frames with exact archive
+/// line pointers while leaving failure blocks intact.
+pub fn compact_floor_stream(text: &str, workspace_root: &Path, stream: &str) -> Option<String> {
+    crate::floor::compact_with(text, Some(workspace_root), Some(stream), failure_lines)
 }
 
 /// How a capture is labelled, started and previewed. `execute` passes `run`'s flags.
@@ -1526,7 +1519,7 @@ impl Capture<'_> {
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let argv_withheld = crate::learn::withhold_command(&argv);
+        let argv_withheld = crate::privacy::withhold_command(&argv);
         let mut run = Run {
             pieces: pieces.to_vec(),
             status,
@@ -1630,7 +1623,7 @@ impl Capture<'_> {
             let preview = match std::str::from_utf8(&preview)
                 .ok()
                 .filter(|_| !lossless_only && direct && fits && !(json && index == 0))
-                .and_then(|text| crate::floor::compact_stream(text, &workspace.root, stream.name()))
+                .and_then(|text| compact_floor_stream(text, &workspace.root, stream.name()))
             {
                 Some(compact) if compact.len() + 64 < preview.len() => compact.into_bytes(),
                 _ => preview,
@@ -4223,7 +4216,7 @@ pub fn search(
         // MCP takes no `limit` above its cap, so past it the hint narrows the
         // search instead.
         let total = tally.total();
-        let hint = if total <= crate::mcp::MAX_LIMIT {
+        let hint = if total <= crate::text::MCP_MAX_LIMIT {
             format!("--limit {total} shows all")
         } else if Stream::BOTH.iter().all(|&stream| tally.of(stream).1 > 0) {
             "narrow TEXT or pick one --stream".to_owned()
@@ -5346,5 +5339,178 @@ done"#,
                 "fit_lines chopped marker at budget {budget}:\n{cut_lines}"
             );
         }
+    }
+
+    #[test]
+    fn floor_cuts_noise_and_says_what_it_cut() {
+        let base64: String = (0..300)
+            .map(|i| ["Qm", "x9", "aZ", "k+", "P0"][i % 5])
+            .collect();
+        let hex = "0123456789abcdef".repeat(12);
+        let frames: String = (0..=50).map(|i| format!("\r{:>3}%", i * 2)).collect();
+        for (input, expected) in [
+            (
+                format!("Downloading{frames}\n"),
+                "100% [51 earlier progress frame(s) cut]\n".to_owned(),
+            ),
+            ("ok\r\nok 2\r\n".to_owned(), "ok\r\nok 2\r\n".to_owned()),
+            (
+                format!("data: {base64} end\n"),
+                format!(
+                    "data: {}[… 576 base64 characters cut …]{} end\n",
+                    &base64[..12],
+                    &base64[588..]
+                ),
+            ),
+            (
+                format!("{hex}\n"),
+                format!(
+                    "{}[… 168 hex characters cut …]{}\n",
+                    &hex[..12],
+                    &hex[180..]
+                ),
+            ),
+            (
+                format!("checksum {}\n", "ab".repeat(64)),
+                format!("checksum {}\n", "ab".repeat(64)),
+            ),
+            (
+                format!("/{}\n", "dir/".repeat(80)),
+                format!("/{}\n", "dir/".repeat(80)),
+            ),
+            (
+                "tick\n".repeat(30),
+                "tick\n[last line repeated 29 more time(s)]\n".to_owned(),
+            ),
+            ("a\na\nb\n".to_owned(), "a\na\nb\n".to_owned()),
+            ("error: x\n".repeat(3), "error: x\n".repeat(3)),
+            (format!("error{frames}\n"), format!("error{frames}\n")),
+            (
+                format!("@@ -1 +1 @@\n{}", "+x\n".repeat(30)),
+                format!("@@ -1 +1 @@\n{}", "+x\n".repeat(30)),
+            ),
+        ] {
+            assert_eq!(
+                compact_floor(&input).unwrap_or_else(|| input.clone()),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_blocks_and_every_patch_stay_whole() {
+        let base64: String = (0..150)
+            .map(|i| ["Qm", "x9", "aZ", "k+", "P0"][i % 5])
+            .collect();
+        let hex: String = (0..200)
+            .map(|i| char::from(b"0123456789abcdef"[i * 7 % 16]))
+            .collect();
+        let e = "\u{1b}";
+        for input in [
+            format!(
+                "thread 'tests::digest' panicked at src/lib.rs:10:5:\nunexpected digest {hex}\n"
+            ),
+            format!(
+                "Traceback (most recent call last):\n  File \"a.py\", line 3, in <module>\n    load('{base64}')\n    load('{base64}')\nValueError: bad\n"
+            ),
+            format!(
+                "E       AssertionError: assert left == right\nE         + {base64}\n{}",
+                "E\n".repeat(30)
+            ),
+            format!(
+                "@@@ -1,3 -1,3 +1,30 @@@\n+ {base64}\n{}",
+                "+ same line\n".repeat(25)
+            ),
+            format!(
+                "{e}[36m@@ -1,3 +1,12 @@{e}[m\n{e}[32m+{base64}{e}[m\n{}",
+                format!("{e}[32m+same line{e}[m\n").repeat(10)
+            ),
+        ] {
+            assert_eq!(compact_floor(&input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn floor_folds_consecutive_timestamped_repeats_without_touching_errors() {
+        let mut log = String::new();
+        for s in 1..=10 {
+            log.push_str(&format!(
+                "2026-11-25T14:01:{s:02}.000Z INFO heartbeat ok worker=1\n"
+            ));
+        }
+        log.push_str("2026-11-25T14:01:11.000Z ERROR db down\n");
+        log.push_str("2026-11-25T14:01:12.000Z ERROR db down\n");
+        let out = compact_floor(&log).unwrap();
+        assert!(
+            out.contains("2026-11-25T14:01:01.000Z INFO heartbeat ok worker=1\n[similar line repeated 9 more time(s) with different timestamps]\n"),
+            "{out}"
+        );
+        assert_eq!(out.matches("ERROR db down").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn floor_collapses_external_stack_frames_while_preserving_archive_line_numbers() {
+        let mut log = String::new();
+        for _ in 0..20 {
+            log.push_str("waiting\n");
+        }
+        log.push_str("Error: connection lost\n");
+        log.push_str("    at throwSite (node:net:1495:16)\n");
+        for i in 0..8 {
+            log.push_str(&format!(
+                "    at Client.step{i} (/work/node_modules/pg/lib/client.js:{}:10)\n",
+                100 + i
+            ));
+        }
+        log.push_str("    at settle (/work/src/orders.ts:42:9)\n");
+        let out = compact_floor_stream(&log, std::path::Path::new("/work"), "stderr").unwrap();
+        assert!(
+            out.contains("[last line repeated 19 more time(s)]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    [… 8 runtime/dependency frames (node_modules/pg) in stderr:23-30]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    at settle (/work/src/orders.ts:42:9)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn floor_preserves_multibyte_utf8_across_progress_elision_and_ansi() {
+        let hex = "0123456789abcdef".repeat(12);
+        let frames: String = (0..=40)
+            .map(|i| format!("\r進捗🚀 {:>3}%", i * 2))
+            .collect();
+        let e = "\u{1b}";
+        let mut input = format!("開始{frames}\n日本語データ: {hex} 完了✨\n{e}[32m緑の行{e}[0m\n");
+        for s in 1..=8 {
+            input.push_str(&format!(
+                "2026-11-26T10:00:{s:02}.000Z INFO 同期完了✨ node=α\n"
+            ));
+        }
+        let out = compact_floor(&input).expect("compacted");
+        assert!(
+            out.contains("進捗🚀  80% [41 earlier progress frame(s) cut]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "日本語データ: {}[… 168 hex characters cut …]{} 完了✨\n",
+                &hex[..12],
+                &hex[180..]
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&format!("{e}[32m緑の行{e}[0m\n")), "{out}");
+        assert!(
+            out.contains(
+                "2026-11-26T10:00:01.000Z INFO 同期完了✨ node=α\n[similar line repeated 7 more time(s) with different timestamps]\n"
+            ),
+            "{out}"
+        );
     }
 }

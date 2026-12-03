@@ -9,9 +9,9 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::capture::source_digest;
 use crate::polyglot::{self, Grammar, Parsers};
 use crate::rust_syntax::{self, Import, Kind, Reference, Syntax};
+use crate::text::source_digest;
 use crate::workspace::{Location, Workspace, display_path, lock_state};
 
 pub(crate) const VERSION: u32 = 13;

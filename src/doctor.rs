@@ -3043,7 +3043,7 @@ fn machine_section(project: Option<&Workspace>) -> Section {
             file.display()
         )
     }));
-    let hooked = crate::registry::hooked_projects();
+    let hooked = hooked_projects();
     if !hooked.is_empty() {
         const SHOWN: usize = 8;
         let mut names: Vec<String> = hooked
@@ -3060,6 +3060,28 @@ fn machine_section(project: Option<&Workspace>) -> Section {
         )));
     }
     section
+}
+
+/// The registered projects whose own client settings run Justless hooks, with
+/// the files that do, for `doctor`. Reads only.
+fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
+    let mut found = Vec::new();
+    for entry in crate::registry::projects() {
+        let files: Vec<String> = crate::agents::AGENTS
+            .iter()
+            .map(|(_, agent)| agent.hook_file())
+            .filter(|file| {
+                fs::read_to_string(entry.root.join(file)).is_ok_and(|text| {
+                    text.contains("justless hook-") || text.starts_with("// Managed by Justless.")
+                })
+            })
+            .map(|file| file.display().to_string())
+            .collect();
+        if !files.is_empty() {
+            found.push((entry.root, files));
+        }
+    }
+    found
 }
 
 /// The global hooks `init --global` installs: present, current, duplicated by

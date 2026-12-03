@@ -10,7 +10,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::context::{Change, Since, changes, relationship};
 use crate::doctests::{Docs, Group, doc_like, markdown_examples, may_hold_examples, spans_lines};
@@ -137,14 +137,7 @@ const LOCKFILES: &[&str] = &[
     "gradle.lockfile",
 ];
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TestSettings {
-    /// Gitignore-syntax globs whose changes run every runner's full suite.
-    pub full_suite_on: Vec<String>,
-    /// Gitignore-syntax globs for changed files with no test impact.
-    pub ignore: Vec<String>,
-}
+pub use crate::workspace::TestSettings;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Reason {
@@ -692,7 +685,7 @@ fn git_text(workspace: &Workspace, args: &[&str]) -> Option<String> {
 
 /// Definition names and kinds in a file's text, by the same parser `read` uses.
 fn symbols(file: &str, text: String) -> Option<BTreeSet<(String, String)>> {
-    let mut snapshot = crate::source::Snapshot::from_text(file, text);
+    let mut snapshot = crate::snapshot::Snapshot::from_text(file, text);
     snapshot.index(file).ok()?;
     Some(
         snapshot

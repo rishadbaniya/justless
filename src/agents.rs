@@ -930,7 +930,8 @@ pub(crate) fn answer_hook(
         saw_claude_read(workspace, input, outline.is_some());
         outline.unwrap_or_else(|| json!({}))
     } else if agent == Agent::Claude && mode == "after-search" {
-        crate::search::claude_tool_output(workspace, input).unwrap_or_else(|| json!({}))
+        crate::search::claude_tool_output(workspace, input, crate::observations::archive)
+            .unwrap_or_else(|| json!({}))
     } else if agent == Agent::Claude && mode == "after-bash" {
         // Any failure, even a panic, answers with no change, so Claude reads the
         // original output.
@@ -1408,7 +1409,7 @@ fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> 
         return None;
     }
     let bytes = fs::read(ws.source_path(&file).ok()?).ok()?;
-    let digest = crate::capture::source_digest(&bytes);
+    let digest = crate::text::source_digest(&bytes);
     let ranged = ["offset", "limit"]
         .iter()
         .any(|key| !input["tool_input"][key].is_null());
@@ -1820,7 +1821,7 @@ fn agy_savings_banner(ws: &Workspace) -> Option<String> {
         parts.push(format!("**{}** source outlines", human(out_saved)));
     }
     let est_tokens = runs.estimate.net_tokens().max(0)
-        + crate::tokens::Content::Code
+        + crate::tokens_core::Content::Code
             .tokens_signed(outlines.net_saved_bytes())
             .max(0);
     let est = if est_tokens > 0 {
@@ -1873,7 +1874,7 @@ struct AgyNotes {
 }
 
 fn agy_key(text: &str) -> String {
-    crate::capture::source_digest(text.as_bytes())[..24].to_owned()
+    crate::text::source_digest(text.as_bytes())[..24].to_owned()
 }
 
 fn prune_dir_oldest(dir: &Path, max_files: usize) {
@@ -2073,7 +2074,7 @@ fn agy_before_read(
     };
     let span_lines = (last - first + 1) as u64;
     let slice_bytes = slice_byte_len(&text, first, last).min(46_080);
-    let digest = crate::capture::source_digest(text.as_bytes());
+    let digest = crate::text::source_digest(text.as_bytes());
     let denied_key = AgyDenied {
         file: file.clone(),
         from: first,
@@ -2344,7 +2345,7 @@ fn agy_before_read_outside(
     if total_lines as u64 <= settings.read_outline_lines {
         return None;
     }
-    let digest = crate::capture::source_digest(text.as_bytes());
+    let digest = crate::text::source_digest(text.as_bytes());
     let name = resolved.to_str()?;
     let denied_key = AgyDenied {
         file: name.to_owned(),
@@ -2498,7 +2499,7 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
         .map(<[u8]>::len)
         .sum::<usize>()
         .min(46_080) as u64;
-    let digest = crate::capture::source_digest(&bytes);
+    let digest = crate::text::source_digest(&bytes);
     crate::history::saw_expand(&ws, &file, from, to, digest.clone(), slice_bytes);
     if let (Some(conv), Some(step)) = (
         input
@@ -2986,7 +2987,7 @@ fn seen_session_digest(session: &str, agent_id: Option<&str>) -> Option<String> 
         Some(agent) => format!("{session}\0{agent}"),
         None => session.to_owned(),
     };
-    Some(crate::capture::source_digest(key.as_bytes())[..24].to_owned())
+    Some(crate::text::source_digest(key.as_bytes())[..24].to_owned())
 }
 
 /// The `--session` value for the agent whose hook sent `input`: a digest of
@@ -3184,7 +3185,7 @@ fn wrap_event(
         .map(|id| {
             format!(
                 " --session {}",
-                &crate::capture::source_digest(id.as_bytes())[..24]
+                &crate::text::source_digest(id.as_bytes())[..24]
             )
         })
         .unwrap_or_default();
@@ -6104,5 +6105,151 @@ mod tests {
             None,
             "lossless_only must bypass hook-claude after-read (outside)"
         );
+    }
+
+    #[test]
+    fn large_vitest_and_rspec_files_have_zero_uncovered_code() {
+        let mut src = String::from(
+            "import { describe, it, test, expect, beforeEach } from 'vitest';\nimport { calc } from './calc';\n\n",
+        );
+        for suite in 0..12 {
+            src.push_str(&format!("describe('suite {suite}', () => {{\n"));
+            src.push_str("  beforeEach(() => {\n    calc(0);\n  });\n");
+            for case in 0..8 {
+                src.push_str(&format!(
+                    "  it('case {suite}-{case}', () => {{\n    const a = calc({case});\n    const b = a + 1;\n    const c = b * 2;\n    const d = c - 1;\n    expect(d).toBeGreaterThan(0);\n  }});\n"
+                ));
+            }
+            src.push_str(&format!(
+                "  test.each([1, 2, 3])('table {suite} %i', (n) => {{\n    expect(calc(n)).toBeDefined();\n  }});\n"
+            ));
+            src.push_str("});\n\n");
+        }
+        assert!(src.lines().count() >= 700);
+        let mut snap = crate::snapshot::Snapshot::from_text("src/calc.test.ts", src);
+        snap.index("src/calc.test.ts").unwrap();
+        let uncovered = super::uncovered_code("src/calc.test.ts", &snap).unwrap();
+        assert!(
+            uncovered.is_empty(),
+            "expected zero uncovered lines in 700-line Vitest file, got: {uncovered:?}"
+        );
+
+        let rspec = concat!(
+            "require 'spec_helper'\n\n",
+            "RSpec.describe MyApp::OrderService do\n",
+            "  describe '#total' do\n",
+            "    context 'when discounted' do\n",
+            "      it 'applies discount' do\n",
+            "        expect(1).to eq(1)\n",
+            "      end\n\n",
+            "      specify('handles zero') { expect(0).to eq(0) }\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        );
+        let mut rspec_snap =
+            crate::snapshot::Snapshot::from_text("spec/order_spec.rb", rspec.to_owned());
+        rspec_snap.index("spec/order_spec.rb").unwrap();
+        let uncovered = super::uncovered_code("spec/order_spec.rb", &rspec_snap).unwrap();
+        assert!(uncovered.is_empty(), "uncovered: {uncovered:?}");
+    }
+
+    #[test]
+    fn known_routed_commands_match_supported_words_and_reject_unsafe_ones() {
+        for (command, _) in crate::known::ROUTED {
+            let line = command.join(" ");
+            assert!(super::supported_words(command), "{line}");
+        }
+        for line in [
+            "terraform apply",
+            "terraform destroy",
+            "pulumi up",
+            "pulumi stack rm dev",
+            "kubectl apply -f x.yaml",
+            "kubectl delete pod web",
+            "helm install web ./chart",
+            "docker run alpine",
+            "docker exec web env",
+            "docker compose up",
+            "docker compose logs -f",
+            "journalctl --follow",
+            "prisma migrate deploy",
+            "npm run dev",
+            "npm publish",
+            "sbt run",
+            "just deploy",
+            "mvnd deploy",
+            "nx run-many --target=deploy",
+            "docker build --push .",
+            "podman build --push .",
+            "podman run alpine",
+            "podman logs -f web",
+            "pio run -t upload",
+            "helm template web ./chart",
+            "deno run main.ts",
+            "sops -d secrets.yaml",
+            "psql -c select",
+            "aws s3 ls",
+            "gcloud compute instances list",
+            "curl https://example.com",
+            "ssh host uptime",
+            "env",
+            "git push",
+            "gh pr merge 1",
+            "gh pr view 1 --web",
+            "npm audit fix",
+            "pnpm audit --fix",
+            "cargo audit fix",
+            "terraform state rm aws_instance.web",
+            "terraform state show aws_instance.web",
+            "tofu state pull",
+            "aws secretsmanager get-secret-value --secret-id prod/db",
+            "aws ssm get-parameter --name /prod/db --with-decryption",
+            "aws ssm get-parameters-by-path --path /prod",
+            "aws sts get-caller-identity",
+            "aws iam list-access-keys",
+            "aws kms decrypt --ciphertext-blob abc",
+            "gcloud auth print-access-token",
+            "gcloud secrets versions access latest --secret=db",
+            "az keyvault secret show --vault-name prod --name db",
+            "az account get-access-token",
+            "kubectl get secret db-creds",
+            "helm get values web",
+            "helm get all web",
+            "terragrunt plan -json",
+            "terragrunt apply",
+            "terragrunt destroy",
+            "terragrunt output",
+            "terragrunt state show aws_instance.web",
+            "dart analyze --format json",
+            "dart test --machine",
+            "flutter test --reporter expanded",
+            "dart pub deps --json",
+            "dart pub publish",
+            "flutter build apk",
+            "flutter run",
+        ] {
+            let words: Vec<&str> = line.split(' ').collect();
+            assert!(!super::supported_words(&words), "{line}");
+        }
+        for allowed in [
+            "terragrunt plan",
+            "terragrunt run-all plan",
+            "terragrunt validate",
+            "terragrunt hclfmt",
+            "terragrunt state list",
+            "dart analyze",
+            "flutter analyze",
+            "dart test",
+            "flutter test",
+            "dart pub deps",
+            "flutter pub deps",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(
+                super::supported_words(&words),
+                "expected supported: {allowed}"
+            );
+        }
     }
 }

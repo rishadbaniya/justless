@@ -1091,7 +1091,7 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
             return Some(table);
         }
         if text.contains('\x1b') {
-            let stripped = crate::capture::ANSI.replace_all(text, "");
+            let stripped = crate::text::ANSI.replace_all(text, "");
             if let Some(table) = crate::tableview::format(&stripped, budget)
                 && table.len() <= budget
             {
@@ -1305,7 +1305,7 @@ fn looks_like_json_logs(text: &str) -> bool {
     let mut json_objects = 0usize;
     let mut json_logs = 0usize;
     for raw in text.lines() {
-        let clean = crate::capture::ANSI.replace_all(raw, "");
+        let clean = crate::text::ANSI.replace_all(raw, "");
         let line = clean.trim();
         if line.is_empty() {
             continue;
@@ -1356,7 +1356,7 @@ fn looks_like_structured_logs(text: &str) -> bool {
     let mut sampled = 0usize;
     let mut structured = 0usize;
     for raw in text.lines() {
-        let clean = crate::capture::ANSI.replace_all(raw, "");
+        let clean = crate::text::ANSI.replace_all(raw, "");
         let line = clean.trim();
         if line.is_empty() {
             continue;
@@ -2174,7 +2174,7 @@ mod tests {
                 .0;
             let archived_bytes =
                 std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
-            assert_eq!(crate::capture::source_digest(&archived_bytes), id);
+            assert_eq!(crate::text::source_digest(&archived_bytes), id);
             let recovered: String = serde_json::from_slice(&archived_bytes).unwrap();
             assert_eq!(recovered, *orig);
         }

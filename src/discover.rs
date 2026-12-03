@@ -3072,7 +3072,7 @@ impl DiscoverReport {
             "output_bytes": output,
             "token_estimate": format!(
                 "UTF-8 bytes / {:.2}, the bytes per token measured for command output",
-                crate::tokens::Content::Logs.bytes_per_token()
+                crate::tokens_core::Content::Logs.bytes_per_token()
             ),
             "plan": plan.then(|| {
                 let mut entries: Vec<_> = self.claude_unrouted.iter().collect();
@@ -3996,7 +3996,7 @@ impl AllReport {
             "temporary_projects_left_out": self.left_out,
             "token_estimate": format!(
                 "UTF-8 bytes / {:.2}, the bytes per token measured for command output",
-                crate::tokens::Content::Logs.bytes_per_token()
+                crate::tokens_core::Content::Logs.bytes_per_token()
             ),
             "totals": total,
             "fixes": self.fixes,

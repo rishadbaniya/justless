@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::capture::Stream;
+use crate::text::Stream;
 
 /// Strip ANSI CSI and OSC escape sequences (including truncated trailing CSI/OSC
 /// sequences at EOL or before `\r`/`\n` so clipped lines never drop parsed nodes

@@ -6,6 +6,7 @@ mod buildkit;
 mod capture;
 mod cargo_tests;
 mod claude_permissions;
+mod cli_args;
 mod cli_views;
 mod cloud_views;
 mod components;
@@ -47,6 +48,7 @@ mod pack;
 mod polyglot;
 mod polyglot_tests;
 mod postroute;
+mod privacy;
 mod proxy;
 mod redact;
 mod registry;
@@ -56,18 +58,23 @@ mod rollouts;
 mod runners;
 mod rust_syntax;
 mod search;
+mod search_cli;
 mod seen;
 mod selection;
 mod shell_form;
 mod shellread;
+mod snapshot;
 mod source;
 mod stacktrace;
+mod stats;
 mod statusline;
 mod summary;
 mod syntax_check;
 mod tableview;
 mod testrun;
+mod text;
 mod tokens;
+mod tokens_core;
 mod uninstall;
 mod view_util;
 mod workspace;
@@ -81,32 +88,10 @@ use std::process::ExitCode;
 use anyhow::{Result, ensure};
 use clap::{Arg, ArgGroup, ArgMatches, Command};
 
-use crate::capture::Stream;
+use crate::cli_args::{base_arg, budget, context_budget, number, read_num};
 use crate::index::Index;
+use crate::text::Stream;
 use crate::workspace::Workspace;
-
-fn number(name: &'static str, value: &'static str, help: &'static str) -> Arg<'static> {
-    Arg::new(name)
-        .long(name)
-        .value_name("N")
-        .default_value(value)
-        .help(help)
-}
-
-/// `--base REF`: compare with the merge base of a ref and `HEAD`, as for a
-/// branch review, instead of with `HEAD` alone.
-fn base_arg() -> Arg<'static> {
-    Arg::new("base").long("base").value_name("REF").help(
-        "Compare with the merge base of REF and HEAD: the branch's commits and the working tree",
-    )
-}
-
-fn budget() -> Arg<'static> {
-    Arg::new("budget")
-        .long("budget")
-        .value_name("N")
-        .help("Context token ceiling (default 2400, conservatively budgeted by UTF-8 byte)")
-}
 
 /// The session whose earlier views `context --symbol`, `context --at` and
 /// `pack` compare with. The Claude Code hook adds it.
@@ -550,23 +535,6 @@ fn cli() -> Command<'static> {
         }))
 }
 
-fn read_num(matches: &ArgMatches, name: &str, minimum: usize) -> Result<usize> {
-    let value = matches.value_of_t::<usize>(name)?;
-    ensure!(
-        value >= minimum,
-        "--{name} expects a number of at least {minimum}"
-    );
-    Ok(value)
-}
-
-fn context_budget(workspace: &Workspace, matches: &ArgMatches) -> Result<usize> {
-    if matches.is_present("budget") {
-        read_num(matches, "budget", 128)
-    } else {
-        Ok(workspace.settings()?.context_budget)
-    }
-}
-
 /// The `--root` values given before the subcommand. Clap copies a global
 /// argument given after the subcommand over the one given before it, so
 /// `justless --root A query X --root B` would otherwise run in B without a word.
@@ -723,6 +691,25 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         _ => Workspace::discover(root)?,
     };
     match matches.subcommand().expect("subcommand is required") {
+        ("read", sub) if sub.is_present("shell-range") => {
+            let range = sub.value_of("shell-range").unwrap();
+            let files: Vec<&str> = sub.values_of("file").unwrap().collect();
+            ensure!(files.len() == 1, "--shell-range applies to a single file");
+            shellread::read(
+                &workspace,
+                files[0],
+                sub.value_of("shell-object"),
+                (
+                    range,
+                    sub.value_of("shell-numbered")
+                        .map(|numbering| match numbering {
+                            "cat" => shellread::Numbering::Cat,
+                            _ => shellread::Numbering::Nl,
+                        }),
+                ),
+                sub.value_of("shell-session").unwrap_or("terminal"),
+            )?
+        }
         (name @ ("read" | "expand" | "edit"), sub) => {
             source::run(&workspace, name, sub, matches.is_present("root"))?
         }
@@ -774,7 +761,8 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
             );
         }
         ("log", sub) => {
-            let (_, directory, _) = registry::locate(&workspace, sub.value_of("run-id").unwrap())?;
+            let (_, directory, _) =
+                capture::locate_run(&workspace, sub.value_of("run-id").unwrap())?;
             if sub.is_present("unredacted") {
                 redact::bypass();
                 history::recall(&directory, history::Retrieval::Unredacted, None);
@@ -807,7 +795,7 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         }
         ("search", sub) => {
             let (_, directory, run) =
-                registry::locate(&workspace, sub.value_of("run-id").unwrap())?;
+                capture::locate_run(&workspace, sub.value_of("run-id").unwrap())?;
             if sub.is_present("unredacted") {
                 redact::bypass();
                 history::recall(&directory, history::Retrieval::Unredacted, None);
@@ -851,9 +839,9 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         )?,
         ("learn", sub) => learn::run(&workspace, sub)?,
         ("stats", sub) if sub.is_present("all") => {
-            registry::stats(sub, &workspace, read_num(sub, "days", 1)? as u64)?
+            stats::stats_all(sub, &workspace, read_num(sub, "days", 1)? as u64)?
         }
-        ("stats", sub) => history::stats(
+        ("stats", sub) => stats::stats(
             &workspace,
             read_num(sub, "days", 1)? as u64,
             sub.is_present("json"),
@@ -900,7 +888,7 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         ("context", sub) if sub.is_present("run") => {
             // A run made in another project is read with that project's source.
             let id = sub.value_of("run").unwrap();
-            let (owner, _, _) = registry::locate(&workspace, id)?;
+            let (owner, _, _) = capture::locate_run(&workspace, id)?;
             let workspace = owner.unwrap_or(workspace);
             let limit = context_budget(&workspace, sub)?;
             context::from_run(&workspace, &Index::open(&workspace)?, id, limit)?;
@@ -1258,14 +1246,10 @@ fn init_global_dry_run(sub: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-/// Parsers recurse once per level of source nesting, so a deep but valid file
-/// needs more stack than the default main thread has.
-pub(crate) const STACK_BYTES: usize = 512 << 20;
-
 fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
         .name("main".into())
-        .stack_size(STACK_BYTES)
+        .stack_size(text::STACK_BYTES)
         .spawn(run);
     match worker {
         Ok(handle) => handle

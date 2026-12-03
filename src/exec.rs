@@ -151,49 +151,7 @@ impl Lang {
     }
 }
 
-/// A `#!` first line: the interpreter it names, the options it passes, and the
-/// variables an `env` form sets.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Shebang {
-    pub(crate) program: String,
-    options: Vec<String>,
-    env: Vec<(String, String)>,
-}
-
-impl Shebang {
-    /// Reads `#!/bin/sh -e`, `#!/usr/bin/env -S bash -eu` or
-    /// `#!/usr/bin/env PYTHONUTF8=1 python3`. Options are split at whitespace, as
-    /// macOS does; Linux would pass them as one argument.
-    pub(crate) fn parse(code: &[u8]) -> Option<Self> {
-        let line = code.strip_prefix(b"#!")?;
-        let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
-        let line = String::from_utf8_lossy(line);
-        let mut words = line.trim_end_matches('\r').split_whitespace();
-        let basename = |word: &str| word.rsplit('/').next().unwrap_or(word).to_owned();
-        let mut program = basename(words.next()?);
-        let mut env = Vec::new();
-        if program == "env" {
-            program = loop {
-                let word = words.next()?;
-                if matches!(word, "-u" | "-C" | "-P" | "--unset" | "--chdir") {
-                    // The next word is this option's value.
-                    words.next();
-                } else if word.starts_with('-') {
-                    // `-S` and other options of `env` itself.
-                } else if let Some((name, value)) = word.split_once('=') {
-                    env.push((name.to_owned(), value.to_owned()));
-                } else {
-                    break basename(word);
-                }
-            };
-        }
-        Some(Self {
-            program,
-            options: words.map(str::to_owned).collect(),
-            env,
-        })
-    }
-}
+pub(crate) use crate::text::Shebang;
 
 pub fn command() -> clap::Command<'static> {
     clap::Command::new("exec")

@@ -40,7 +40,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::history::{net_bytes, now_ms};
-use crate::tokens::Content;
+use crate::tokens_core::Content;
 use crate::workspace::{Workspace, lock_state, private_dir, write_text};
 
 /// The command `init --statusline` installs. Other setup code matches it to tell
@@ -714,7 +714,7 @@ struct Replacement<'a> {
 /// The digest that names a Claude Code session's files, the same one its hooks
 /// pass to routed commands as `--session`.
 fn session_digest(session: &str) -> String {
-    crate::capture::source_digest(session.as_bytes())[..24].to_owned()
+    crate::text::source_digest(session.as_bytes())[..24].to_owned()
 }
 
 /// Each session's replacements are appended to their own file, named by its

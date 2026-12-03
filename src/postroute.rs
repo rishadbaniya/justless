@@ -622,7 +622,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             let candidate = if collapsed.len() <= budget {
                 Some(collapsed)
             } else {
-                crate::floor::compact_stream(&redacted_text, &run_ws.root, "stdout")
+                crate::capture::compact_floor_stream(&redacted_text, &run_ws.root, "stdout")
                     .filter(|floored| floored.len() <= budget)
             };
             if let Some(candidate) = candidate
@@ -664,7 +664,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         if lossless_only {
             return None;
         }
-        let floor = crate::floor::compact(&redacted_text)?;
+        let floor = crate::capture::compact_floor(&redacted_text)?;
         if output.len().saturating_sub(floor.len()) < (output.len() / 4).max(512) {
             return None;
         }
@@ -775,21 +775,6 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         "hookEventName":"PostToolUse",
         "updatedToolOutput":updated
     }}))
-}
-
-/// How `history` and `resume` show a run's exit status. A run this hook recorded
-/// from a pipe or a list holds the whole line's status, which can hide a failure of
-/// the command it names, so the status says whose it is.
-pub fn exit_status(run: &crate::capture::Run) -> String {
-    if run.note.is_empty() {
-        run.status.to_string()
-    } else if run.label.contains(" | ") {
-        format!("{} (pipe)", run.status)
-    } else if !run.pieces.is_empty() || run.label.ends_with("; …") {
-        format!("{} (last command)", run.status)
-    } else {
-        run.status.to_string()
-    }
 }
 
 /// The full output Claude Code saved for a large result. The inline `stdout` is

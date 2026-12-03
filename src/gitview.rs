@@ -28,7 +28,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::listing::Listing;
-use crate::search::plural;
+use crate::text::plural;
 use crate::view_util::{stdout_tag as line_range_tag, strip_ansi_cow};
 
 /// A Git command view, fed one stdout line at a time.

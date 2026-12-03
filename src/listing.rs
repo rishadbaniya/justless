@@ -374,7 +374,7 @@ impl Listing {
             return;
         }
         let clean: Cow<'_, str> = if text.contains('\x1b') {
-            crate::capture::ANSI.replace_all(text, "")
+            crate::text::ANSI.replace_all(text, "")
         } else {
             Cow::Borrowed(text)
         };

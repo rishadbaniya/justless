@@ -5,9 +5,8 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use regex::Regex;
-use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -859,7 +858,7 @@ fn kubectl_subcommand<'a, 'b>(mut args: &'a [&'b str]) -> &'a [&'b str] {
 pub fn profile(words: &[&str]) -> Option<Profile> {
     let unwrapped = crate::wrappers::hook_effective_slice(words)?;
     let words = unwrap_tool(unwrapped);
-    if let Some(profile) = crate::search::select(words) {
+    if let Some(profile) = crate::search_cli::select(words) {
         return Some(profile);
     }
     let (&program, mut args) = words.split_first()?;
@@ -1958,7 +1957,7 @@ pub fn approvable(words: &[&str]) -> bool {
     // Searches and listings take only the options their spec lists, which only
     // read, so `rg --pre`, `--hostname-bin` and `-z`, which run other programs,
     // fail like any option the spec does not know.
-    if let Some(read_only) = crate::search::read_only(tool) {
+    if let Some(read_only) = crate::search_cli::read_only(tool) {
         return read_only;
     }
     // Git display commands and JSON reads only read, and their options are
@@ -2613,27 +2612,7 @@ fn local_argument(arg: &str) -> bool {
         && !is_local_value(chars.as_str()))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rule {
-    pub command: Vec<String>,
-    pub omit: String,
-}
-
-impl Rule {
-    pub fn validate(&self) -> Result<Regex> {
-        ensure!(
-            !self.command.is_empty() && self.command.iter().all(|s| !s.is_empty()),
-            "filters.command needs a nonempty argv prefix"
-        );
-        let regex = Regex::new(&self.omit).context("invalid filters.omit regex")?;
-        ensure!(
-            !regex.is_match(""),
-            "filters.omit must not match empty text"
-        );
-        Ok(regex)
-    }
-}
+pub use crate::workspace::Rule;
 
 pub struct Selection {
     pub profile: Option<Profile>,

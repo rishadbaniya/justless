@@ -628,7 +628,7 @@ fn enables_features(text: &str) -> bool {
 fn both(file: &str, before: &str, after: &str) -> Option<(Parse, Option<Parse>)> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
-            .stack_size(crate::STACK_BYTES)
+            .stack_size(crate::text::STACK_BYTES)
             .spawn_scoped(scope, || parse(file, before));
         let now = parse(file, after);
         let was = match worker {

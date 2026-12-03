@@ -9,9 +9,8 @@
 
 use std::io::Read;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::{Arg, ArgMatches, Command};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -50,27 +49,6 @@ pub fn pass(agent: Agent, mode: &str) {
     if let Some(answer) = noop(agent, mode) {
         println!("{answer}");
     }
-}
-
-/// Set while `justless rewrite` asks a hook, so the hook records nothing.
-static PREVIEW: AtomicBool = AtomicBool::new(false);
-
-/// Whether the running hook is only a preview for `justless rewrite`.
-pub fn previewing() -> bool {
-    PREVIEW.load(Ordering::Relaxed)
-}
-
-/// Reject an `exclude_commands` entry that is empty or an invalid expression.
-pub fn check_exclusion(entry: &str) -> Result<()> {
-    ensure!(
-        !entry.trim().is_empty(),
-        "exclude_commands entries must not be empty"
-    );
-    if entry.starts_with('^') {
-        Regex::new(entry)
-            .map_err(|error| anyhow::anyhow!("invalid exclude_commands regex {entry}: {error}"))?;
-    }
-    Ok(())
 }
 
 /// The project's `exclude_commands`.
@@ -284,9 +262,9 @@ fn label(agent: Agent) -> &'static str {
 
 /// Ask the hook without letting it record a pass-through.
 fn ask(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Value> {
-    PREVIEW.store(true, Ordering::Relaxed);
+    crate::text::set_previewing(true);
     let answer = agents::preview_command(workspace, agent, input);
-    PREVIEW.store(false, Ordering::Relaxed);
+    crate::text::set_previewing(false);
     answer
 }
 

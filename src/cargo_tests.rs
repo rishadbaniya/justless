@@ -16,8 +16,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::capture::Stream;
 use crate::summary::short;
+use crate::text::Stream;
 use crate::view_util::{
     LineRange, OtherLines, StreamRangeTag, is_zero, rustc_lint, short_slice, strip_ansi_cow,
 };

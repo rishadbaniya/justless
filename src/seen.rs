@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::capture::source_digest;
-use crate::context::Report;
+use crate::text::{Report, source_digest};
 use crate::workspace::{Workspace, display_path, lock_state, shell_text, write_json};
 
 /// Session files under `.justless/`, one per session.
@@ -279,7 +278,7 @@ impl Memory {
         let count = wb - wa + 1;
         let seen = (wa..=wb).filter(|&i| status[i] == Line::Seen).count();
         let changed = !window_removed.is_empty() || seen < count;
-        let revision = crate::source::revision_for(symbol.file, text.as_bytes());
+        let revision = crate::text::revision_for(symbol.file, text.as_bytes());
         let path = display_path(symbol.file);
         let location = format!("{path}:{}-{end}", symbol.start);
         let whole_symbol = format!(
@@ -1434,7 +1433,7 @@ mod tests {
     fn show_range_emits_unchanged_delta_fresh_and_handles_reverts() {
         let dir = tempfile::tempdir().unwrap();
         let text1 = make_lines(40);
-        let rev1 = crate::source::revision_for("src/lib.rs", text1.as_bytes());
+        let rev1 = crate::text::revision_for("src/lib.rs", text1.as_bytes());
         let hint = "full: justless expand src/lib.rs L1-40 --fresh";
 
         // First read prints whole and records the seen range.
@@ -1465,7 +1464,7 @@ mod tests {
 
         // Small edit produces a line-level delta with AROUND = 2 context.
         let text2 = text1.replace("compute_value(20)", "compute_value(200)");
-        let rev2 = crate::source::revision_for("src/lib.rs", text2.as_bytes());
+        let rev2 = crate::text::revision_for("src/lib.rs", text2.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-range", false);
         let delta = mem
             .show_range("src/lib.rs", &rev2, &text2, 1, 40, &text2, false, hint)
@@ -1497,7 +1496,7 @@ mod tests {
         let text3 = text2
             .replace("compute_value(5)", "compute_value(55)")
             .replace("compute_value(35)", "compute_value(355)");
-        let rev3 = crate::source::revision_for("src/lib.rs", text3.as_bytes());
+        let rev3 = crate::text::revision_for("src/lib.rs", text3.as_bytes());
         let top_slice: String = text3.split_inclusive('\n').take(15).collect();
         let (ws, mut mem) = test_memory(&dir, "s-range", false);
         let partial = mem
@@ -1508,7 +1507,7 @@ mod tests {
         mem.save(&ws);
 
         let text4 = text3.replace("compute_value(55)", "compute_value(5)");
-        let rev4 = crate::source::revision_for("src/lib.rs", text4.as_bytes());
+        let rev4 = crate::text::revision_for("src/lib.rs", text4.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-range", false);
         let after_revert = mem.show_range("src/lib.rs", &rev4, &text4, 1, 40, &text4, false, hint);
         // Either printed whole (None) or a delta that includes both lines 5 and 35.
@@ -1524,7 +1523,7 @@ mod tests {
     fn record_range_merges_and_saw_outline_preserves_range_history() {
         let dir = tempfile::tempdir().unwrap();
         let text1 = make_lines(30);
-        let rev1 = crate::source::revision_for("src/a.rs", text1.as_bytes());
+        let rev1 = crate::text::revision_for("src/a.rs", text1.as_bytes());
         let outline_text = "revision abc · 30 lines\n".to_owned()
             + &"#1 L1-30 function demo  pub fn demo()\n".repeat(6);
         let outline_hint = "full outline: justless read src/a.rs --outline --fresh";
@@ -1557,7 +1556,7 @@ mod tests {
         // Editing the file invalidates the outline, and re-outlining at rev2
         // still preserves rev1's seen text so a follow-up range read diffs cleanly.
         let text2 = text1.replace("compute_value(12)", "compute_value(120)");
-        let rev2 = crate::source::revision_for("src/a.rs", text2.as_bytes());
+        let rev2 = crate::text::revision_for("src/a.rs", text2.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-outline", false);
         assert!(
             mem.saw_outline("src/a.rs", &rev2, &outline_text, false, outline_hint)
@@ -1604,7 +1603,7 @@ mod tests {
         //    and coalesced in-memory `record_range` updates don't duplicate entries.
         let dir = tempfile::tempdir().unwrap();
         let text = make_lines(50);
-        let rev = crate::source::revision_for("src/big.rs", text.as_bytes());
+        let rev = crate::text::revision_for("src/big.rs", text.as_bytes());
         let hint = "full: justless expand src/big.rs L1-50 --fresh";
         let (ws, mut mem) = test_memory(&dir, "s-edge", false);
         mem.record_range("src/big.rs", &rev, &text, 1, 35);
@@ -1630,7 +1629,7 @@ mod tests {
         //    still emits unchanged notice on repeat read and prints whole after edit.
         let large_text = make_lines(3500);
         assert!(large_text.len() > FILE_TEXT_BYTES);
-        let large_rev = crate::source::revision_for("src/huge.rs", large_text.as_bytes());
+        let large_rev = crate::text::revision_for("src/huge.rs", large_text.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-large", false);
         assert!(
             mem.show_range(
@@ -1659,7 +1658,7 @@ mod tests {
             .expect("large unchanged notice");
         assert!(hit.contains("unchanged since you read it"), "{hit}");
         let large_edited = large_text.replacen("compute_value(1)", "compute_value(999)", 1);
-        let large_rev2 = crate::source::revision_for("src/huge.rs", large_edited.as_bytes());
+        let large_rev2 = crate::text::revision_for("src/huge.rs", large_edited.as_bytes());
         assert!(
             mem.show_range(
                 "src/huge.rs",

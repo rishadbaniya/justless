@@ -41,8 +41,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::capture::Stream;
 use crate::summary::{Item, Summary, short};
+use crate::text::Stream;
 use crate::view_util::{
     contains_ascii_ci, starts_with_ascii_ci as starts_with_ignore_ascii_case, strip_ansi_cow,
 };

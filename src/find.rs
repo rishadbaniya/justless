@@ -760,7 +760,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches, root_given: bool) -> Res
     let in_scope: Vec<&String> = index
         .files
         .keys()
-        .filter(|file| scope.contains(file) && !crate::shellread::secret_path(Path::new(file)))
+        .filter(|file| scope.contains(file) && !crate::text::secret_path(Path::new(file)))
         .collect();
     let after = match matches.value_of("after") {
         None => None,

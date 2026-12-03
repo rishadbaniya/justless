@@ -70,7 +70,7 @@ impl CachedSource {
     pub(crate) fn revision(&mut self, file: &str) -> &str {
         let text = &self.text;
         self.revision
-            .get_or_insert_with(|| crate::source::revision_for(file, text.as_bytes()))
+            .get_or_insert_with(|| crate::text::revision_for(file, text.as_bytes()))
             .as_str()
     }
 }
@@ -137,64 +137,7 @@ impl SourceCache {
     }
 }
 
-pub(crate) struct Report {
-    output: String,
-    cap: usize,
-    pub(crate) clipped: bool,
-}
-
-impl Report {
-    const CLIPPED: &str = "[context budget reached]\n";
-
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            output: String::with_capacity(cap.min(8192)),
-            cap,
-            clipped: false,
-        }
-    }
-
-    pub(crate) fn line(&mut self, line: impl AsRef<str>) {
-        let line = line.as_ref();
-        let left = self
-            .cap
-            .saturating_sub(self.output.len() + Self::CLIPPED.len());
-        if self.clipped || left == 0 {
-            self.clipped = true;
-        } else if line.len() < left {
-            self.output.push_str(line);
-            self.output.push('\n');
-        } else {
-            let end = line.floor_char_boundary(left.saturating_sub(4));
-            if end > 0 {
-                self.output.push_str(&line[..end]);
-                self.output.push_str("…\n");
-            }
-            self.clipped = true;
-        }
-    }
-
-    /// Bytes still available before the budget is reached. A line is kept
-    /// whole while it is shorter than this.
-    pub(crate) fn left(&self) -> usize {
-        self.cap
-            .saturating_sub(self.output.len() + Self::CLIPPED.len())
-    }
-
-    pub(crate) fn into_string(mut self) -> String {
-        if self.clipped {
-            self.output.push_str(Self::CLIPPED);
-        }
-        self.output
-    }
-
-    pub(crate) fn finish(self) -> Result<()> {
-        io::stdout()
-            .lock()
-            .write_all(self.into_string().as_bytes())?;
-        Ok(())
-    }
-}
+pub(crate) use crate::text::Report;
 
 /// Longest common directory prefix (ending in `/`) shared by all `paths`.
 pub(crate) fn common_dir_prefix(paths: &[&str]) -> String {
@@ -2226,7 +2169,7 @@ fn deleted_symbols(workspace: &Workspace, file: &str, rev: &str, deletions: &mut
     let Ok(text) = String::from_utf8(output.stdout) else {
         return;
     };
-    let mut snapshot = crate::source::Snapshot::from_text(file, text);
+    let mut snapshot = crate::snapshot::Snapshot::from_text(file, text);
     if snapshot.index(file).is_err() {
         return;
     }

@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -115,9 +116,53 @@ pub(crate) const PROJECT_MARKERS: &[&str] = &[
 ];
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub command: Vec<String>,
+    pub omit: String,
+}
+
+impl Rule {
+    pub fn validate(&self) -> Result<Regex> {
+        ensure!(
+            !self.command.is_empty() && self.command.iter().all(|s| !s.is_empty()),
+            "filters.command needs a nonempty argv prefix"
+        );
+        let regex = Regex::new(&self.omit).context("invalid filters.omit regex")?;
+        ensure!(
+            !regex.is_match(""),
+            "filters.omit must not match empty text"
+        );
+        Ok(regex)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TestSettings {
+    /// Gitignore-syntax globs whose changes run every runner's full suite.
+    pub full_suite_on: Vec<String>,
+    /// Gitignore-syntax globs for changed files with no test impact.
+    pub ignore: Vec<String>,
+}
+
+/// Reject an `exclude_commands` entry that is empty or an invalid expression.
+pub fn check_exclusion(entry: &str) -> Result<()> {
+    ensure!(
+        !entry.trim().is_empty(),
+        "exclude_commands entries must not be empty"
+    );
+    if entry.starts_with('^') {
+        Regex::new(entry)
+            .map_err(|error| anyhow::anyhow!("invalid exclude_commands regex {entry}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    pub filters: Vec<crate::filters::Rule>,
+    pub filters: Vec<Rule>,
     pub context_budget: usize,
     /// A Claude Code or Antigravity CLI read that returns at most this many lines
     /// is never replaced by an outline; 0 outlines any whole read over the context
@@ -140,7 +185,7 @@ pub struct Settings {
     /// Regular expressions for detected values to leave visible.
     pub redact_allow: Vec<String>,
     /// `[test]`: which changes run the full suite or have no test impact.
-    pub test: crate::selection::TestSettings,
+    pub test: TestSettings,
     /// Adapt each command family's preview budget to how often agents reopened
     /// its clipped logs in full. See `adaptive.rs`.
     pub adaptive_previews: bool,
@@ -183,7 +228,7 @@ impl Default for Settings {
             max_run_bytes: 256 * 1024 * 1024,
             redact: true,
             redact_allow: Vec::new(),
-            test: crate::selection::TestSettings::default(),
+            test: TestSettings::default(),
             adaptive_previews: true,
             adaptive_cap_bytes: None,
             adaptive_floor_bytes: None,
@@ -711,7 +756,7 @@ impl Workspace {
             "adaptive_floor_bytes must be at least 512 and at most max_output_bytes"
         );
         for entry in &settings.exclude_commands {
-            crate::rewrite::check_exclusion(entry)?;
+            check_exclusion(entry)?;
         }
         Ok(settings)
     }

@@ -98,7 +98,7 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let clean = if has_ansi && line.contains('\x1b') {
-            crate::capture::ANSI.replace_all(line, "")
+            crate::text::ANSI.replace_all(line, "")
         } else {
             Cow::Borrowed(line)
         };

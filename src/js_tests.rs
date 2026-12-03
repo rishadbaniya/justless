@@ -17,8 +17,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::capture::{Stream, source_digest};
 use crate::summary::{Item, short};
+use crate::text::{Stream, source_digest};
 use crate::view_util::{LineRange, OtherLines, StreamRangeTag, strip_ansi_cow};
 
 /// Diagnostics of `other` stream text kept in a report.

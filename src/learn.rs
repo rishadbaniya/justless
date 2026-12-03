@@ -9,7 +9,7 @@
 mod block;
 pub(crate) mod events;
 mod patterns;
-mod privacy;
+pub(crate) use crate::privacy;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,14 +23,6 @@ use events::Pointer;
 use patterns::{Candidate, Check, Env, Scope};
 
 const DAY_MS: u64 = 86_400_000;
-
-/// Whether the run archive should leave out a command line because it may carry a
-/// credential or an address, or runs a network tool. `learn` drops such commands
-/// anyway, so withholding them loses no evidence.
-pub(crate) fn withhold_command(argv: &[String]) -> bool {
-    let raw = shlex::try_join(argv.iter().map(String::as_str)).unwrap_or_else(|_| argv.join(" "));
-    privacy::carries_credential(&raw, &[])
-}
 
 pub fn command() -> Command<'static> {
     Command::new("learn")

@@ -228,7 +228,7 @@ fn excerpt(
     memory: Option<&mut Memory>,
 ) {
     shown_files.insert(file.to_owned());
-    if crate::shellread::secret_path(Path::new(file)) {
+    if crate::text::secret_path(Path::new(file)) {
         return;
     }
     let Some(source) = cache.get_or_try_read(workspace, file) else {
@@ -615,7 +615,7 @@ fn passages(
     let mut covered: Vec<usize> = Vec::with_capacity(needles.len());
     for (_, _, file) in files.into_iter().take(96) {
         // A pack can run without approval, so credentials never reach it.
-        if crate::shellread::secret_path(Path::new(file)) {
+        if crate::text::secret_path(Path::new(file)) {
             continue;
         }
         let Some(cached) = cache.get_or_try_read(workspace, file) else {
@@ -797,7 +797,7 @@ fn show_text(
     let revision = cache
         .get_or_try_read(workspace, &hit.location.file)
         .map(|source| source.revision(&hit.location.file).to_owned())
-        .unwrap_or_else(|| crate::source::revision_for(&hit.location.file, &[]));
+        .unwrap_or_else(|| crate::text::revision_for(&hit.location.file, &[]));
     let first = hit.lines.first().map_or(primary, |(line, _)| *line);
     let last = hit.lines.last().map_or(primary, |(line, _)| *line);
     let line_list = hit

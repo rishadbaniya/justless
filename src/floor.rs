@@ -255,7 +255,7 @@ impl Floor {
         let line = text.strip_suffix('\n').unwrap_or(text);
         // Colours, as `git diff --color` prints them, do not hide a hunk.
         let plain = if line.contains('\x1b') {
-            crate::capture::ANSI.replace_all(line, "")
+            crate::text::ANSI.replace_all(line, "")
         } else {
             Cow::Borrowed(line)
         };
@@ -350,30 +350,17 @@ impl Floor {
     }
 }
 
-/// The floor applied to a whole text, when it changed anything.
-pub fn compact(text: &str) -> Option<String> {
-    compact_with(text, None, None)
-}
-
-/// The floor applied to a captured stream whose workspace root and stream name
-/// are known, collapsing external stack-trace frames with exact archive line
-/// pointers before applying line-level folding.
-pub fn compact_stream(
-    text: &str,
-    workspace_root: &std::path::Path,
-    stream: &str,
-) -> Option<String> {
-    compact_with(text, Some(workspace_root), Some(stream))
-}
-
-fn compact_with(
+/// The floor applied to a whole text, when it changed anything. `failure_lines`
+/// marks lines belonging to failure blocks so the floor leaves them whole.
+pub fn compact_with(
     text: &str,
     workspace_root: Option<&std::path::Path>,
     stream: Option<&str>,
+    mut failure_lines: impl FnMut(&str) -> Vec<bool>,
 ) -> Option<String> {
     let stacked = crate::stacktrace::collapse(text, workspace_root, stream);
     let source = stacked.as_deref().unwrap_or(text);
-    let marks = crate::capture::failure_lines(source);
+    let marks = failure_lines(source);
     let mut floor = Floor::default();
     let mut lines = Vec::new();
     for (line, marked) in source.split_inclusive('\n').zip(marks) {
@@ -420,190 +407,5 @@ mod tests {
         ] {
             assert_eq!(prints_file(words), expected, "{words:?}");
         }
-    }
-
-    #[test]
-    fn floor_cuts_noise_and_says_what_it_cut() {
-        let base64: String = (0..300)
-            .map(|i| ["Qm", "x9", "aZ", "k+", "P0"][i % 5])
-            .collect();
-        let hex = "0123456789abcdef".repeat(12);
-        let frames: String = (0..=50).map(|i| format!("\r{:>3}%", i * 2)).collect();
-        for (input, expected) in [
-            (
-                format!("Downloading{frames}\n"),
-                "100% [51 earlier progress frame(s) cut]\n".to_owned(),
-            ),
-            // CRLF line ends are not frames.
-            ("ok\r\nok 2\r\n".to_owned(), "ok\r\nok 2\r\n".to_owned()),
-            (
-                format!("data: {base64} end\n"),
-                format!(
-                    "data: {}[… 576 base64 characters cut …]{} end\n",
-                    &base64[..12],
-                    &base64[588..]
-                ),
-            ),
-            (
-                format!("{hex}\n"),
-                format!(
-                    "{}[… 168 hex characters cut …]{}\n",
-                    &hex[..12],
-                    &hex[180..]
-                ),
-            ),
-            // Digests, paths and identifiers stay.
-            (
-                format!("checksum {}\n", "ab".repeat(64)),
-                format!("checksum {}\n", "ab".repeat(64)),
-            ),
-            (
-                format!("/{}\n", "dir/".repeat(80)),
-                format!("/{}\n", "dir/".repeat(80)),
-            ),
-            (
-                "tick\n".repeat(30),
-                "tick\n[last line repeated 29 more time(s)]\n".to_owned(),
-            ),
-            // A short repeat costs less than its marker, so it stays.
-            ("a\na\nb\n".to_owned(), "a\na\nb\n".to_owned()),
-            // Failures are never folded or changed, and neither is a patch hunk.
-            ("error: x\n".repeat(3), "error: x\n".repeat(3)),
-            (format!("error{frames}\n"), format!("error{frames}\n")),
-            (
-                format!("@@ -1 +1 @@\n{}", "+x\n".repeat(30)),
-                format!("@@ -1 +1 @@\n{}", "+x\n".repeat(30)),
-            ),
-        ] {
-            assert_eq!(
-                compact(&input).unwrap_or_else(|| input.clone()),
-                expected,
-                "{input:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn failure_blocks_and_every_patch_stay_whole() {
-        let base64: String = (0..150)
-            .map(|i| ["Qm", "x9", "aZ", "k+", "P0"][i % 5])
-            .collect();
-        let hex: String = (0..200)
-            .map(|i| char::from(b"0123456789abcdef"[i * 7 % 16]))
-            .collect();
-        let e = "\u{1b}";
-        for input in [
-            // A panic's message.
-            format!(
-                "thread 'tests::digest' panicked at src/lib.rs:10:5:\nunexpected digest {hex}\n"
-            ),
-            // A traceback's frames, one of them repeated.
-            format!(
-                "Traceback (most recent call last):\n  File \"a.py\", line 3, in <module>\n    load('{base64}')\n    load('{base64}')\nValueError: bad\n"
-            ),
-            // pytest's explanation of a failed assertion.
-            format!(
-                "E       AssertionError: assert left == right\nE         + {base64}\n{}",
-                "E\n".repeat(30)
-            ),
-            // A combined diff's hunk.
-            format!(
-                "@@@ -1,3 -1,3 +1,30 @@@\n+ {base64}\n{}",
-                "+ same line\n".repeat(25)
-            ),
-            // A coloured hunk.
-            format!(
-                "{e}[36m@@ -1,3 +1,12 @@{e}[m\n{e}[32m+{base64}{e}[m\n{}",
-                format!("{e}[32m+same line{e}[m\n").repeat(10)
-            ),
-        ] {
-            assert_eq!(compact(&input), None, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn floor_folds_consecutive_timestamped_repeats_without_touching_errors() {
-        let mut log = String::new();
-        for s in 1..=10 {
-            log.push_str(&format!(
-                "2026-11-25T14:01:{s:02}.000Z INFO heartbeat ok worker=1\n"
-            ));
-        }
-        log.push_str("2026-11-25T14:01:11.000Z ERROR db down\n");
-        log.push_str("2026-11-25T14:01:12.000Z ERROR db down\n");
-        let out = compact(&log).unwrap();
-        assert!(
-            out.contains("2026-11-25T14:01:01.000Z INFO heartbeat ok worker=1\n[similar line repeated 9 more time(s) with different timestamps]\n"),
-            "{out}"
-        );
-        // Errors stay verbatim even when repeated with different timestamps.
-        assert_eq!(out.matches("ERROR db down").count(), 2, "{out}");
-    }
-
-    #[test]
-    fn floor_collapses_external_stack_frames_while_preserving_archive_line_numbers() {
-        let mut log = String::new();
-        for _ in 0..20 {
-            log.push_str("waiting\n");
-        }
-        log.push_str("Error: connection lost\n");
-        log.push_str("    at throwSite (node:net:1495:16)\n");
-        for i in 0..8 {
-            log.push_str(&format!(
-                "    at Client.step{i} (/work/node_modules/pg/lib/client.js:{}:10)\n",
-                100 + i
-            ));
-        }
-        log.push_str("    at settle (/work/src/orders.ts:42:9)\n");
-        let out = compact_stream(&log, std::path::Path::new("/work"), "stderr").unwrap();
-        // Repeat folding folded lines 2..20, while stacktrace pointer still
-        // points to exact original archive lines 23..30!
-        assert!(
-            out.contains("[last line repeated 19 more time(s)]\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains("    [… 8 runtime/dependency frames (node_modules/pg) in stderr:23-30]\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains("    at settle (/work/src/orders.ts:42:9)\n"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn floor_preserves_multibyte_utf8_across_progress_elision_and_ansi() {
-        let hex = "0123456789abcdef".repeat(12);
-        let frames: String = (0..=40)
-            .map(|i| format!("\r進捗🚀 {:>3}%", i * 2))
-            .collect();
-        let e = "\u{1b}";
-        let mut input = format!("開始{frames}\n日本語データ: {hex} 完了✨\n{e}[32m緑の行{e}[0m\n");
-        for s in 1..=8 {
-            input.push_str(&format!(
-                "2026-11-26T10:00:{s:02}.000Z INFO 同期完了✨ node=α\n"
-            ));
-        }
-        let out = compact(&input).expect("compacted");
-        assert!(
-            out.contains("進捗🚀  80% [41 earlier progress frame(s) cut]\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains(&format!(
-                "日本語データ: {}[… 168 hex characters cut …]{} 完了✨\n",
-                &hex[..12],
-                &hex[180..]
-            )),
-            "{out}"
-        );
-        assert!(out.contains(&format!("{e}[32m緑の行{e}[0m\n")), "{out}");
-        assert!(
-            out.contains(
-                "2026-11-26T10:00:01.000Z INFO 同期完了✨ node=α\n[similar line repeated 7 more time(s) with different timestamps]\n"
-            ),
-            "{out}"
-        );
     }
 }
