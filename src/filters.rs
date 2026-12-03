@@ -1917,7 +1917,21 @@ pub fn approvable(words: &[&str]) -> bool {
     let Some(effective) = crate::wrappers::hook_effective_ref(words) else {
         return false;
     };
-    if effective.env_clears || effective.runner_unapprovable {
+    // A program named by a path, such as `./tools/rg` or `/usr/bin/env`, may be any
+    // program, such as a script the agent just wrote, so only one found on `PATH`
+    // runs without asking, behind wrappers and package runners alike. The build
+    // wrappers `./gradlew` and `./mvnw` are the exception: their targets are
+    // checked below like those of `gradle` and `mvn`.
+    let named_by_path =
+        |word: &str| word.contains(['/', '\\']) && !matches!(word, "./gradlew" | "./mvnw");
+    if effective.env_clears
+        || effective.runner_unapprovable
+        || effective.named_by_path
+        || effective
+            .words
+            .first()
+            .is_some_and(|word| named_by_path(word))
+    {
         return false;
     }
     let (tool, fetches) = runners(effective.words);
@@ -1927,6 +1941,9 @@ pub fn approvable(words: &[&str]) -> bool {
     let Some((&program, args)) = tool.split_first() else {
         return false;
     };
+    if named_by_path(program) {
+        return false;
+    }
     if !effective.env_assignments.is_empty() {
         let is_make = matches!(program_name(program), "make" | "gmake");
         if is_make
@@ -3802,6 +3819,52 @@ mod tests {
             "golangci-lint run",
             "swiftlint",
             "biome check .",
+        ] {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert!(approvable(&words), "not approved: {command}");
+        }
+    }
+
+    #[test]
+    fn approval_takes_only_programs_found_on_path() {
+        // A program named by a path may be any program, such as a script the agent
+        // wrote at `./tools/rg`, so neither it nor a wrapper so named is approved.
+        for command in [
+            "./evil/rg foo",
+            "/work/evil/rg foo",
+            "evil/rg foo",
+            "./evil/git status",
+            "./evil/kubectl get pods -o json",
+            "./evil/eslint src",
+            "./evil/cargo fmt --check",
+            "/usr/bin/env rg foo",
+            "env ./evil/rg foo",
+            "/work/evil/env rg foo",
+            "/work/evil/timeout 5 rg foo",
+            "timeout 5 ./evil/rg foo",
+            "nice -n 5 /work/evil/rg foo",
+            "bundle exec ./evil/rspec",
+            "./evil/bundle exec rspec",
+            "/work/evil/gradlew build",
+            "sub/mvnw test",
+            "/usr/bin/timeout 5 ./gradlew build",
+            r"evil\rg foo",
+        ] {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert!(!approvable(&words), "auto-approved: {command}");
+        }
+        // The project's own build wrappers keep their checked build and test targets.
+        for command in [
+            "rg foo src/",
+            "env rg foo",
+            "timeout 5 rg foo",
+            "git status",
+            "git diff -- src/main.rs",
+            "eslint src",
+            "cargo fmt --check",
+            "./gradlew build",
+            "timeout 600 ./gradlew test",
+            "./mvnw -q test",
         ] {
             let words: Vec<&str> = command.split_whitespace().collect();
             assert!(approvable(&words), "not approved: {command}");

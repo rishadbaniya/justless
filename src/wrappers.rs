@@ -67,6 +67,9 @@ pub(crate) struct HookEffectiveRef<'a, 'b> {
     pub env_clears: bool,
     pub env_assignments: Vec<(&'b str, &'b str)>,
     pub runner_unapprovable: bool,
+    /// Whether an unwrapped wrapper is named by a path, such as `/usr/bin/timeout`,
+    /// which may name any program.
+    pub named_by_path: bool,
 }
 
 /// Borrowed-or-owned result of [`effective_words`], avoiding `Vec<String>` clones
@@ -475,6 +478,7 @@ fn unwrap_hook_slice<'a, 'b>(
     let mut env_clears = false;
     let mut env_assignments = Vec::new();
     let mut runner_unapprovable = false;
+    let mut named_by_path = false;
     loop {
         let &first = refs.first()?;
         let program = program_name(first);
@@ -736,6 +740,7 @@ fn unwrap_hook_slice<'a, 'b>(
             }
             _ => break,
         };
+        named_by_path |= first.contains(['/', '\\']);
         refs = rest;
     }
     Some(HookEffectiveRef {
@@ -743,6 +748,7 @@ fn unwrap_hook_slice<'a, 'b>(
         env_clears,
         env_assignments,
         runner_unapprovable,
+        named_by_path,
     })
 }
 
