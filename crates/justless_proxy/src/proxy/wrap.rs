@@ -7,6 +7,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -137,6 +138,55 @@ impl Client {
 /// set, including requests for 127.0.0.1, unless `NO_PROXY` exempts them. Returns
 /// the list with loopback added, or `None` when no proxy is set or loopback is
 /// already exempt.
+fn no_proxy_exempts_loopback(raw: &str) -> bool {
+    let mut has_v4 = false;
+    let mut has_localhost = false;
+    for host in raw.split(',').map(str::trim) {
+        if host == "*" {
+            return true;
+        }
+        if host == "127.0.0.1" {
+            has_v4 = true;
+        } else if host.eq_ignore_ascii_case("localhost") {
+            has_localhost = true;
+        }
+    }
+    has_v4 && has_localhost
+}
+
+fn no_proxy_for(proxied: bool, upper: Option<&str>, lower: Option<&str>) -> Option<String> {
+    if !proxied {
+        return None;
+    }
+    let upper = upper.filter(|value| !value.trim().is_empty());
+    let lower = lower.filter(|value| !value.trim().is_empty());
+    let already_exempt = match (upper, lower) {
+        (Some(u), Some(l)) => no_proxy_exempts_loopback(u) && no_proxy_exempts_loopback(l),
+        (Some(v), None) | (None, Some(v)) => no_proxy_exempts_loopback(v),
+        (None, None) => false,
+    };
+    if already_exempt {
+        return None;
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    for raw in [upper, lower].into_iter().flatten() {
+        for host in raw.split(',') {
+            let host = host.trim();
+            if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+                hosts.push(host.to_owned());
+            }
+        }
+    }
+    if !hosts.iter().any(|h| h == "*") {
+        for host in ["127.0.0.1", "localhost"] {
+            if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                hosts.push(host.to_owned());
+            }
+        }
+    }
+    Some(hosts.join(","))
+}
+
 fn no_proxy() -> Option<String> {
     let set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
     let proxied = [
@@ -149,28 +199,9 @@ fn no_proxy() -> Option<String> {
     ]
     .iter()
     .any(|name| set(name));
-    if !proxied {
-        return None;
-    }
-    let mut hosts: Vec<String> = Vec::new();
-    for name in ["NO_PROXY", "no_proxy"] {
-        for host in env::var(name).unwrap_or_default().split(',') {
-            let host = host.trim();
-            if !host.is_empty() && !hosts.iter().any(|h| h == host) {
-                hosts.push(host.to_owned());
-            }
-        }
-    }
-    if hosts.iter().any(|h| h == "*") {
-        return None;
-    }
-    let before = hosts.len();
-    for host in ["127.0.0.1", "localhost"] {
-        if !hosts.iter().any(|h| h == host) {
-            hosts.push(host.to_owned());
-        }
-    }
-    (hosts.len() > before).then(|| hosts.join(","))
+    let upper = env::var("NO_PROXY").ok();
+    let lower = env::var("no_proxy").ok();
+    no_proxy_for(proxied, upper.as_deref(), lower.as_deref())
 }
 
 fn truthy(name: &str) -> bool {
@@ -219,7 +250,7 @@ fn settings_warnings(cwd: &Path) -> Vec<String> {
     user.into_iter()
         .chain(project)
         .filter_map(|(path, label)| {
-            let value: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let value: Value = serde_json::from_str(&read_settings(&path)?).ok()?;
             let names: Vec<&str> = value["env"]
                 .as_object()?
                 .keys()
@@ -239,11 +270,14 @@ fn settings_warnings(cwd: &Path) -> Vec<String> {
 /// A client's settings file when it is a regular file of at most 1 MiB, so a pipe
 /// or a device in its place never blocks `wrap`.
 fn read_settings(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
+    const LIMIT: u64 = 1024 * 1024;
+    let file = justless_core::text::open_regular(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
         return None;
     }
-    fs::read_to_string(path).ok()
+    String::from_utf8(bytes).ok()
 }
 
 /// A user's folder under `$NAME` when it is set and not empty, else `~/FOLDER`,
@@ -949,5 +983,52 @@ base_url = "https://example-resource.openai.azure.com/openai"
             None
         );
         assert_eq!(pick(r#"{"theme":"dark"}"#), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_warnings_skip_named_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        let fifo = claude.join("settings.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cwd = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let warnings = settings_warnings(&cwd);
+            let _ = tx.send(warnings);
+        });
+        let warnings = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("settings_warnings blocked on a named pipe");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn no_proxy_updates_when_either_case_lacks_loopback() {
+        assert_eq!(no_proxy_for(false, None, None), None);
+        assert_eq!(
+            no_proxy_for(true, None, None).as_deref(),
+            Some("127.0.0.1,localhost")
+        );
+        assert_eq!(no_proxy_for(true, Some("127.0.0.1,localhost"), None), None);
+        assert_eq!(no_proxy_for(true, None, Some("*")), None);
+        // When NO_PROXY exempts loopback but lowercase no_proxy does not, clients
+        // that prioritize no_proxy would route 127.0.0.1 through the corporate proxy.
+        assert_eq!(
+            no_proxy_for(true, Some("127.0.0.1,localhost"), Some("corp.internal")).as_deref(),
+            Some("127.0.0.1,localhost,corp.internal")
+        );
+        assert_eq!(
+            no_proxy_for(true, Some("*"), Some("corp.internal")).as_deref(),
+            Some("*,corp.internal")
+        );
     }
 }

@@ -1917,3 +1917,125 @@ fn cursor_and_gemini_hooks_started_in_a_removed_folder_still_answer() {
         assert_eq!(answer.trim(), "{}", "{client}: {input}");
     }
 }
+
+#[test]
+fn global_gemini_respects_gemini_cli_home() {
+    let lab = Lab::new();
+    let gemini_home = lab.base.join("custom-gemini-home");
+    let gemini = gemini_home.join(".gemini/settings.json");
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    let original = "{\"theme\": \"Dracula\"}\n";
+    fs::write(&gemini, original).unwrap();
+    let plain = lab.project("plain", "");
+    let inside = project_in(&gemini_home.join(".gemini/tmp/p"));
+    let env = [("GEMINI_CLI_HOME", gemini_home.to_str().unwrap())];
+
+    // Auto-detection picks up `$GEMINI_CLI_HOME/.gemini/settings.json`, not `~/.gemini`.
+    let setup = lab.output(&lab.base, &["init", "--global"], None, &env);
+    assert!(setup.status.success(), "{}", text(&setup.stderr));
+    has(
+        &text(&setup.stdout),
+        &format!("Updated {}", gemini.display()),
+    );
+    assert!(!lab.home.join(".gemini/settings.json").exists());
+
+    // Doctor reports the global Gemini CLI hooks under `$GEMINI_CLI_HOME`.
+    let report = lab.output(&plain, &["doctor"], None, &env);
+    has(
+        &text(&report.stdout),
+        "Global hooks for Gemini CLI: 2 handlers in ",
+    );
+    has(&text(&report.stdout), &gemini.display().to_string());
+
+    // Projects inside `$GEMINI_CLI_HOME/.gemini` are treated as client config, never served.
+    let answer = lab.hook(
+        &lab.base,
+        &["hook-gemini", "before-command", "--global"],
+        &gemini_shell(&inside, json!({"command": "cargo test"})),
+        &env,
+    );
+    assert_eq!(answer.trim(), "{}", "{answer}");
+
+    // Removal restores `$GEMINI_CLI_HOME/.gemini/settings.json` byte for byte.
+    let removed = lab.output(&lab.base, &["init", "--remove", "--global"], None, &env);
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert_eq!(fs::read_to_string(&gemini).unwrap(), original);
+}
+
+#[test]
+fn cursor_hooks_resolve_relative_working_directory() {
+    let lab = Lab::new();
+    let plain = lab.project("plain", "");
+    let nested = plain.join("sub/nested");
+    fs::create_dir_all(&nested).unwrap();
+    let loose = lab.base.join("loose");
+    fs::create_dir_all(&loose).unwrap();
+    lab.run(&lab.base, &words("init --global --agent cursor"));
+
+    let wrapped = Some("justless run --hook -- cargo test".to_owned());
+    let answer = lab.hook(
+        &lab.base,
+        &["hook-cursor", "before-command", "--global"],
+        &cursor_shell(&plain, Some(Path::new("src")), "cargo test"),
+        &[],
+    );
+    assert_eq!(rewritten(&answer), wrapped, "{answer}");
+
+    // Relative working_directory under a subdirectory cwd resolves against cwd.
+    let answer = lab.hook(
+        &lab.base,
+        &["hook-cursor", "before-command", "--global"],
+        &cursor_shell(&plain.join("sub"), Some(Path::new("nested")), "cargo test"),
+        &[],
+    );
+    assert_eq!(rewritten(&answer), wrapped, "{answer}");
+
+    // Parent traversal in working_directory is still rejected.
+    let answer = lab.hook(
+        &lab.base,
+        &["hook-cursor", "before-command", "--global"],
+        &cursor_shell(&loose, Some(Path::new("../plain/src")), "cargo test"),
+        &[],
+    );
+    assert_eq!(answer.trim(), "{}", "{answer}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_skips_global_hook_files_that_are_named_pipes() {
+    let lab = Lab::new();
+    let plain = lab.project("plain", "");
+    let mkfifo = |path: &Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("mkfifo").arg(path).status().unwrap().success(),
+            "mkfifo {}",
+            path.display()
+        );
+    };
+    mkfifo(&lab.home.join(".cursor/hooks.json"));
+    mkfifo(&lab.home.join(".gemini/settings.json"));
+    mkfifo(&lab.home.join(".local/state/justless/global-setup.json"));
+
+    let mut command = lab.command(&plain, &["doctor"], &[]);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.code().is_some(), "{}", text(&output.stderr));
+            return;
+        }
+        if Instant::now() > deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("doctor blocked on a named pipe in user hook settings");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

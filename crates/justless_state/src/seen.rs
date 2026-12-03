@@ -1088,7 +1088,7 @@ fn clear(state: &Path, name: Option<&str>) {
 }
 
 fn load(path: &std::path::Path) -> Store {
-    fs::read(path)
+    justless_core::text::read_regular(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()

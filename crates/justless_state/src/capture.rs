@@ -1670,7 +1670,7 @@ impl Capture<'_> {
         let previous = if fresh || guard.is_none() {
             None
         } else {
-            fs::read_to_string(&baseline)
+            justless_core::text::read_regular_to_string(&baseline)
                 .ok()
                 .and_then(|id| load(workspace, id.trim()).ok())
                 .map(|(_, run)| run)
@@ -4060,7 +4060,7 @@ pub fn load(workspace: &Workspace, id: &str) -> Result<(PathBuf, Run)> {
 /// Decode a run record in one read. A run directory with streams but no record
 /// belongs to a run that Justless could not finish, and stays replayable.
 fn read_record(directory: &Path, id: &str) -> Result<Run> {
-    match fs::read(directory.join("record.json")) {
+    match justless_core::text::read_regular(&directory.join("record.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("decode run record"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let started = fs::metadata(directory.join("stdout"))
@@ -4093,7 +4093,7 @@ pub fn log(directory: &Path, streams: &[Stream], from: usize, to: usize) -> Resu
     let Lengths {
         stream_bytes: recorded,
         produced_bytes: produced,
-    } = fs::read(directory.join("record.json"))
+    } = justless_core::text::read_regular(&directory.join("record.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Lengths>(&bytes).ok())
         .unwrap_or_default();

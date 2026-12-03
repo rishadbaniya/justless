@@ -172,9 +172,13 @@ pub fn read_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
         }
         Err(error) => return Err(invalid(&error.to_string())),
     }
+    let target = request.path.unwrap_or_default();
+    if !target.starts_with('/') {
+        return Err(invalid("request target must start with '/'"));
+    }
     Ok(Some(Head {
         method: request.method.unwrap_or_default().to_owned(),
-        target: request.path.unwrap_or_default().to_owned(),
+        target: target.to_owned(),
         http10: request.version == Some(0),
         headers: request
             .headers
@@ -440,5 +444,20 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(head.framing().is_err());
+    }
+
+    #[test]
+    fn rejects_non_origin_form_request_targets() {
+        for raw in [
+            b"POST @evil.example/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+            b"POST .evil.example/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+            b"POST :8443/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+            b"GET http://evil.example/v1/models HTTP/1.1\r\nHost: evil.example\r\n\r\n".as_slice(),
+        ] {
+            let err = read_head(&mut BufReader::new(raw))
+                .err()
+                .expect("non-origin-form target must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

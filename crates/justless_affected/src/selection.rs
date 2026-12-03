@@ -4615,6 +4615,13 @@ fn file_plan(
                 );
             }
         }
+        Kind::Phpunit | Kind::Mix => {
+            for id in &mut ids {
+                if id.starts_with('-') {
+                    *id = format!("./{id}");
+                }
+            }
+        }
         _ => {}
     }
     if !ids.is_empty() && runner.kind == Kind::Phpunit {
@@ -4868,10 +4875,7 @@ fn class_argv(runner: &Runner, names: &[String]) -> Vec<String> {
     match runner.kind {
         Kind::Maven => argv.push(format!("-Dtest={}", names.join(","))),
         Kind::Gradle => {
-            let at = argv
-                .iter()
-                .position(|word| word == "test")
-                .map_or(argv.len(), |at| at + 1);
+            let at = crate::runners::gradle_test_task_index(&argv).map_or(argv.len(), |at| at + 1);
             let filters = names
                 .iter()
                 .flat_map(|name| ["--tests".to_owned(), name.clone()]);
@@ -6608,5 +6612,40 @@ mod tests {
         assert!(dotnet_test_config("ci.runsettings"));
         assert!(dotnet_test_config("xunit.runner.json"));
         assert!(!dotnet_test_config("appsettings.json"));
+    }
+
+    #[test]
+    fn gradle_class_argv_places_tests_after_task_not_option_value() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("build.gradle"), "plugins {}\n").unwrap();
+        let ws = Workspace {
+            root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_path_buf(),
+        };
+        let index = Index::open(&ws).unwrap();
+        let base = vec![
+            "./gradlew".to_owned(),
+            "--project-cache-dir".to_owned(),
+            "test".to_owned(),
+            "test".to_owned(),
+        ];
+        let runner = crate::runners::detect(&ws, &index, Some(&base))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let argv = class_argv(&runner, &["com.acme.TaxTest".to_owned()]);
+        assert_eq!(
+            argv,
+            [
+                "./gradlew",
+                "--project-cache-dir",
+                "test",
+                "test",
+                "--tests",
+                "com.acme.TaxTest"
+            ]
+        );
     }
 }

@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::history::{human_bytes, now_ms};
+use justless_core::text::{open_regular, read_regular};
 use justless_core::workspace::{Settings, Workspace, lock_state, write_json};
 
 /// Clipped runs considered at the current budget, newest first.
@@ -198,7 +199,7 @@ struct Recalls {
 
 fn read_into(path: &Path, buf: &mut Vec<u8>) -> bool {
     buf.clear();
-    File::open(path)
+    open_regular(path)
         .and_then(|mut file| file.read_to_end(buf))
         .is_ok()
 }
@@ -237,7 +238,7 @@ pub fn note_replay(directory: &Path, stream: &str) {
     let Ok(_guard) = lock_state(&path.with_extension("lock")) else {
         return;
     };
-    let mut replays: Replays = fs::read(&path)
+    let mut replays: Replays = read_regular(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
@@ -620,7 +621,7 @@ const INDEX_VERSION: u32 = 3;
 fn load_index(workspace: &Workspace, save: bool) -> Option<Index> {
     let directory = workspace.state.join("runs");
     let path = workspace.state.join(INDEX);
-    let cached = fs::read(&path)
+    let cached = read_regular(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
         .filter(|index| index.version == INDEX_VERSION);
@@ -830,7 +831,7 @@ fn parse_state(bytes: &[u8]) -> State {
 }
 
 fn read_state(workspace: &Workspace) -> State {
-    fs::read(workspace.state.join(STATE))
+    read_regular(&workspace.state.join(STATE))
         .ok()
         .map_or_else(State::new, |bytes| parse_state(&bytes))
 }
@@ -1057,7 +1058,7 @@ fn forget_baselines(workspace: &Workspace, key: &str) -> Result<()> {
     for entry in fs::read_dir(&baselines)? {
         let path = entry?.path();
         id_buf.clear();
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(mut file) = open_regular(&path) else {
             continue;
         };
         if file.read_to_string(&mut id_buf).is_err() {
@@ -2039,5 +2040,34 @@ mod tests {
         let (cleaned, changed) = refresh(&runs, blank_only).expect("valid seen run exists");
         assert!(changed);
         assert!(cleaned.runs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_and_baseline_cleanup_skip_named_pipes() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = |path: &Path| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo {}", path.display());
+        };
+        let state = temp.path().join(".justless");
+        let run_dir = state.join("runs/run-1");
+        let baselines = state.join("baselines");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&baselines).unwrap();
+        fifo(&run_dir.join(REPLAYS));
+        fifo(&baselines.join("fifo-baseline"));
+        let workspace = Workspace {
+            root: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            state,
+            origin: temp.path().to_path_buf(),
+        };
+        // Neither replay recording nor baseline invalidation may block on a FIFO.
+        note_replay(&run_dir, "stdout");
+        forget_baselines(&workspace, "cargo test").unwrap();
     }
 }

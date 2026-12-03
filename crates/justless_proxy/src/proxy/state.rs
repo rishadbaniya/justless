@@ -3,7 +3,6 @@
 //! one cache rewrite, never correctness. Two proxies on one project merge on write.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
@@ -43,7 +42,7 @@ pub struct Store {
 
 impl Store {
     pub fn load(path: PathBuf) -> Self {
-        let conversations = fs::read(&path)
+        let conversations = justless_core::text::read_regular(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
             .map(|saved| saved.conversations.into_iter().collect())
@@ -100,7 +99,7 @@ impl Store {
             return Ok(());
         }
         let _guard = lock_state(&self.path.with_extension("lock"))?;
-        let mut saved: Saved = match fs::read(&self.path) {
+        let mut saved: Saved = match justless_core::text::read_regular(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             Err(error) if error.kind() == ErrorKind::NotFound => Saved::default(),
             Err(error) => return Err(error.into()),
@@ -222,5 +221,28 @@ mod tests {
         let boundaries = &loaded.get("toolu_0").unwrap().boundaries;
         assert_eq!(boundaries.len(), MAX_BOUNDARIES);
         assert_eq!(boundaries.last().unwrap(), "b69");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_load_skips_named_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("conversations.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let store = Store::load(fifo);
+            let _ = tx.send(store.conversations.is_empty());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .expect("Store::load blocked on a named pipe")
+        );
     }
 }

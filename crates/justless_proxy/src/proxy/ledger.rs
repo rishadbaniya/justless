@@ -3,8 +3,8 @@
 //! fail a request. `justless stats` reads the ledger back.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -134,7 +134,7 @@ pub struct Log(Arc<Mutex<PathBuf>>);
 impl Log {
     pub fn open(path: PathBuf) -> Self {
         // Keep only the last megabyte from earlier runs.
-        if let Ok(mut file) = File::open(&path)
+        if let Ok(mut file) = justless_core::text::open_regular(&path)
             && let Ok(meta) = file.metadata()
             && meta.len() > MAX_LOG
             && file.seek(SeekFrom::Start(meta.len() - MAX_LOG)).is_ok()
@@ -150,9 +150,8 @@ impl Log {
 
     pub fn line(&self, text: &str) {
         let path = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&*path) {
-            let _ = writeln!(file, "{} {text}", now_ms());
-        }
+        let entry = format!("{} {text}\n", now_ms());
+        let _ = justless_state::statusline::append(&path, entry.as_bytes());
     }
 }
 
@@ -321,10 +320,23 @@ fn append(ws: &Workspace, record: &Record) -> Result<()> {
     let dir = ledger_dir(ws);
     let _guard = lock_state(&dir.join("ledger.lock"))?;
     let month = &utc_date(record.ts)[..7];
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(format!("requests-{month}.jsonl")))?;
+    let path = dir.join(format!("requests-{month}.jsonl"));
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && !meta.is_file()
+    {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file").into());
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file").into());
+    }
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
     file.write_all(&line)?;
@@ -474,7 +486,9 @@ impl Report {
         self.unobserved += u64::from(record.observed == Some(false));
         self.archived_results += record.archived;
         self.archived_bytes += record.archived_bytes;
-        if let Some(live) = &record.live_compacted {
+        if let Some(live) = &record.live_compacted
+            && (record.is_messages_api() || (200..300).contains(&record.status))
+        {
             self.live_compacted.results += live.results;
             self.live_compacted.bytes_before += live.bytes_before;
             self.live_compacted.bytes_after += live.bytes_after;
@@ -819,6 +833,85 @@ mod tests {
         assert_eq!(totals.live_compacted, 8);
         assert_eq!(totals.live_saved_bytes, 4 * 84_000);
         assert_eq!(totals.archived, 2 + 2 + 5);
+    }
+
+    #[test]
+    fn stats_report_ignores_failed_openai_and_gemini_live_compaction_retries() {
+        let live = LiveCompacted {
+            results: 2,
+            bytes_before: 90_000,
+            bytes_after: 6_000,
+            saved_bytes: 84_000,
+            est_tokens: 21_000,
+        };
+        let mut report = Report::default();
+        for (path, status) in [
+            ("responses", 429),
+            ("responses", 200),
+            ("chat_completions", 502),
+            ("gemini", 503),
+            ("gemini", 200),
+            ("messages", 500),
+        ] {
+            report.add(&Record {
+                path: path.into(),
+                status,
+                live_compacted: Some(live.clone()),
+                ..Default::default()
+            });
+        }
+        // Only the two accepted OpenAI/Gemini requests plus Messages count.
+        assert_eq!(report.live_compacted.results, 6);
+        assert_eq!(report.live_compacted.saved_bytes, 3 * 84_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_and_append_refuse_named_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace {
+            root: dir.path().to_owned(),
+            cwd: dir.path().to_owned(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_owned(),
+        };
+        let proxy_dir = ledger_dir(&ws);
+        fs::create_dir_all(&proxy_dir).unwrap();
+        let log_fifo = proxy_dir.join("proxy.log");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&log_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let month = &utc_date(1_793_836_800_000)[..7];
+        let ledger_fifo = proxy_dir.join(format!("requests-{month}.jsonl"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&ledger_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let log = Log::open(log_fifo);
+            log.line("hello");
+            let res = append(
+                &ws,
+                &Record {
+                    ts: 1_793_836_800_000,
+                    path: "responses".into(),
+                    ..Default::default()
+                },
+            );
+            let _ = tx.send(res.is_err());
+        });
+        let append_errored = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("log or ledger append blocked on a named pipe");
+        assert!(append_errored);
     }
 
     #[test]

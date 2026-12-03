@@ -51,7 +51,7 @@ fn valid_id(id: &str) -> bool {
 fn recover(ws: &Workspace, id: &str) -> Result<Value> {
     ensure!(valid_id(id), "invalid observation ID");
     let path = ws.source_path(&format!(".justless/observations/{id}.json"))?;
-    let bytes = fs::read(path)?;
+    let bytes = justless_core::text::read_regular(&path)?;
     ensure!(source_digest(&bytes) == id, "observation checksum mismatch");
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -66,7 +66,7 @@ fn verify_archived(ws: &Workspace, id: &str, meta: &fs::Metadata, expected: &[u8
         "observation checksum mismatch"
     );
     let path = ws.source_path(&format!(".justless/observations/{id}.json"))?;
-    let existing = fs::read(path)?;
+    let existing = justless_core::text::read_regular(&path)?;
     ensure!(existing == expected, "observation checksum mismatch");
     Ok(())
 }
@@ -304,7 +304,7 @@ fn tool_uses(ws: &Workspace) -> Result<Vec<ToolUse>> {
     for file in listing.flatten() {
         let path = file.path();
         if path.extension().is_some_and(|e| e == "json")
-            && let Ok(bytes) = fs::read(&path)
+            && let Ok(bytes) = justless_core::text::read_regular(&path)
             && let Ok(entry) = serde_json::from_slice::<ToolUse>(&bytes)
         {
             entries.push(entry);
@@ -317,7 +317,7 @@ fn tool_uses(ws: &Workspace) -> Result<Vec<ToolUse>> {
 /// Prints an archived result by its tool_use ID. Returns the bytes printed.
 fn recall_tool_use(ws: &Workspace, id: &str, as_json: bool, selection: &Selection) -> Result<u64> {
     ensure!(valid_tool_use_id(id), "invalid tool_use ID");
-    let entry: ToolUse = match fs::read(tool_use_path(ws, id)) {
+    let entry: ToolUse = match justless_core::text::read_regular(&tool_use_path(ws, id)) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("read tool result index")?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             bail!(

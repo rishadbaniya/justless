@@ -77,19 +77,22 @@ fn label(agent: Agent) -> &'static str {
 
 /// A client's user-level config directory: `CLAUDE_CONFIG_DIR` or `~/.claude`,
 /// `CODEX_HOME` or `~/.codex`, `~/.gemini/config` for Antigravity CLI, `~/.cursor`
-/// for Cursor, and `GEMINI_CONFIG_DIR` or `~/.gemini` for Gemini CLI. Tests
-/// override the last three with `JUSTLESS_TEST_AGY_CONFIG_DIR`,
-/// `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
+/// for Cursor, and `GEMINI_CONFIG_DIR`, `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`
+/// for Gemini CLI. Tests override the last three with
+/// `JUSTLESS_TEST_AGY_CONFIG_DIR`, `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and
+/// `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
 pub fn config_dir(agent: Agent) -> Option<PathBuf> {
+    if agent == Agent::Gemini {
+        return variable("JUSTLESS_TEST_GEMINI_CONFIG_DIR")
+            .or_else(|| variable("GEMINI_CONFIG_DIR"))
+            .or_else(|| variable("GEMINI_CLI_HOME").map(|dir| dir.join(".gemini")))
+            .or_else(|| home().map(|home| home.join(".gemini")));
+    }
     let (keys, folder): (&[&str], &str) = match agent {
         Agent::Claude => (&["CLAUDE_CONFIG_DIR"], ".claude"),
         Agent::Codex => (&["CODEX_HOME"], ".codex"),
         Agent::Agy => (&["JUSTLESS_TEST_AGY_CONFIG_DIR"], ".gemini/config"),
         Agent::Cursor => (&["JUSTLESS_TEST_CURSOR_CONFIG_DIR"], ".cursor"),
-        Agent::Gemini => (
-            &["JUSTLESS_TEST_GEMINI_CONFIG_DIR", "GEMINI_CONFIG_DIR"],
-            ".gemini",
-        ),
         _ => return None,
     };
     keys.iter()
@@ -132,7 +135,7 @@ fn digest(text: &str) -> String {
 
 fn load() -> Record {
     justless_core::registry::home()
-        .and_then(|home| fs::read(home.join(RECORD)).ok())
+        .and_then(|home| justless_core::text::read_regular(&home.join(RECORD)).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
@@ -160,7 +163,7 @@ fn remember(agent: Agent, path: &Path, contents: &str) {
             _ => break,
         }
     }
-    let current = fs::read_to_string(path).ok();
+    let current = read_regular_file(path).ok();
     let key = path.display().to_string();
     let recorded = record.files.get(path);
     let before = match (&current, recorded) {
@@ -314,7 +317,7 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
             }
             Ok(_) => {}
         }
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let text = read_regular_file(&path).with_context(|| format!("read {}", path.display()))?;
         let key = path.display().to_string();
         // Setup's record of the file as it was keeps the user's own hook arrays,
         // even after the file changed since.
@@ -667,7 +670,7 @@ pub fn installed() -> Vec<Installed> {
         let Some(file) = hook_file(agent) else {
             continue;
         };
-        let Ok(text) = fs::read_to_string(&file) else {
+        let Ok(text) = read_regular_file(&file) else {
             continue;
         };
         let entry = |global, plain, incomplete, broken| Installed {

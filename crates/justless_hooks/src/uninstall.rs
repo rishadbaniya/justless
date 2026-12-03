@@ -1280,7 +1280,7 @@ pub fn has_json_mcp_server(path: &Path, servers_key: &str) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = crate::global::read_regular_file(path) else {
         return false;
     };
     has_json_mcp_server_in_text(&text, servers_key)

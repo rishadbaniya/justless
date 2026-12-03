@@ -118,3 +118,74 @@ fn run_and_resume_skip_run_state_that_is_a_named_pipe() {
     let output = bounded(root, &["resume"], b"", "runs/run-fifo/record.json");
     assert!(output.status.success(), "{}", text(&output.stderr));
 }
+
+#[test]
+fn run_and_stats_skip_adaptive_state_that_is_a_named_pipe() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    let ran = bounded(root, &["run", "--", "echo", "hi"], b"", "first run");
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    // `adaptive::refresh` reads every unseen run record, and `load_index` /
+    // `read_state` read `budget-runs.json` and `budgets.json`.
+    let run = root.join(".justless/runs/run-fifo");
+    fs::create_dir_all(&run).unwrap();
+    mkfifo(&run.join("record.json"));
+    let budget_runs = root.join(".justless/budget-runs.json");
+    let _ = fs::remove_file(&budget_runs);
+    mkfifo(&budget_runs);
+    let budgets = root.join(".justless/budgets.json");
+    let _ = fs::remove_file(&budgets);
+    mkfifo(&budgets);
+    let output = bounded(
+        root,
+        &["run", "--", "echo", "after-fifo"],
+        b"",
+        "run with adaptive FIFOs",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = bounded(root, &["stats"], b"", "stats with adaptive FIFOs");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}
+
+#[test]
+fn status_line_skips_run_record_and_transcript_named_pipes() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    let run = root.join(".justless/runs/run-fifo");
+    fs::create_dir_all(&run).unwrap();
+    mkfifo(&run.join("record.json"));
+    let transcript = base.path().join("transcript.jsonl");
+    mkfifo(&transcript);
+    let input = json!({
+        "session_id": "s1",
+        "transcript_path": transcript,
+        "cwd": root,
+        "workspace": {"current_dir": root, "project_dir": root},
+        "cost": {"total_duration_ms": 1000}
+    })
+    .to_string();
+    let output = bounded(
+        root,
+        &["statusline"],
+        input.as_bytes(),
+        "statusline with record.json and transcript FIFOs",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout).lines().count(), 1, "{output:?}");
+}
+
+#[test]
+fn recall_and_hooks_skip_session_and_tool_use_named_pipes() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    fs::create_dir_all(root.join(".justless/tool-uses")).unwrap();
+    mkfifo(&root.join(".justless/tool-uses/fifo.json"));
+    mkfifo(&root.join(".justless/archive-recalls.jsonl"));
+    let output = bounded(
+        root,
+        &["recall", "--list", "anything"],
+        b"",
+        "recall --list with tool-use FIFO",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}

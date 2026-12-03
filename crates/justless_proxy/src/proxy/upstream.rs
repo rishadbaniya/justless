@@ -43,15 +43,16 @@ impl Upstream {
         if authority.contains('@') {
             bail!("the upstream URL cannot contain credentials; the client's headers carry them");
         }
+        let shown = base.split(['?', '#']).next().unwrap_or(&base);
         let uri: http::Uri = match base.parse() {
             Ok(uri) => uri,
-            Err(error) => bail!("invalid upstream URL {base}: {error}"),
+            Err(error) => bail!("invalid upstream URL {shown}: {error}"),
         };
         if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
-            bail!("the upstream URL must start with http:// or https://: {base}");
+            bail!("the upstream URL must start with http:// or https://: {shown}");
         }
         if uri.query().is_some() {
-            bail!("the upstream URL cannot have a query: {base}");
+            bail!("the upstream URL cannot have a query: {shown}");
         }
         let config = Agent::config_builder()
             .max_redirects(0)
@@ -102,6 +103,11 @@ impl Upstream {
         headers: &[(String, Vec<u8>)],
         body: Outbound,
     ) -> Result<http::Response<Body>, SendError> {
+        if !target.starts_with('/') {
+            return Err(SendError::Request(
+                "request target must start with '/'".to_owned(),
+            ));
+        }
         let mut builder = http::Request::builder()
             .method(method)
             .uri(self.url(target));
@@ -210,12 +216,17 @@ mod tests {
     #[test]
     fn refuses_credentials_queries_and_other_schemes() {
         let credentials = concat!("https://user:", "hunter2", "@gateway.example/v1");
+        let query_secret = concat!(
+            "https://generativelanguage.googleapis.com?key=",
+            "AIzaFakeQuerySecret999"
+        );
         for (base, error) in [
             (credentials, "cannot contain credentials"),
             (
                 "https://api.openai.com/v1?api-version=1",
                 "cannot have a query",
             ),
+            (query_secret, "cannot have a query"),
             (
                 "ftp://api.openai.com/v1",
                 "must start with http:// or https://",
@@ -227,6 +238,24 @@ mod tests {
             let message = message.to_string();
             assert!(message.contains(error), "{base}: {message}");
             assert!(!message.contains("hunter2"), "{message}");
+            assert!(!message.contains("AIzaFakeQuerySecret999"), "{message}");
+        }
+    }
+
+    #[test]
+    fn refuses_non_origin_form_targets_that_alter_authority() {
+        let upstream = Upstream::new("http://127.0.0.1").unwrap();
+        for target in [
+            "@127.0.0.1:1/v1/responses",
+            ".invalid/v1/responses",
+            ":1/v1/responses",
+            "http://127.0.0.1:1/v1/responses",
+        ] {
+            let result = upstream.send("POST", target, &[], Outbound::Bytes(b"{}"));
+            assert!(
+                matches!(result, Err(SendError::Request(_))),
+                "{target} was not rejected as a bad request target"
+            );
         }
     }
 }

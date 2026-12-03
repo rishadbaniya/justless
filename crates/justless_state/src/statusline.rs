@@ -29,7 +29,7 @@
 //! session started.
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,6 +40,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::history::{net_bytes, now_ms};
+use justless_core::text::{open_regular, read_regular, read_regular_to_string};
 use justless_core::tokens_core::Content;
 use justless_core::workspace::{Workspace, lock_state, private_dir, write_text};
 
@@ -225,7 +226,7 @@ fn workspaces(root: Option<&Path>, input: &Value, digest: Option<&str>) -> Vec<(
         path_buf.push(&found[index].0.state);
         path_buf.push("sessions");
         path_buf.push(&roots_name);
-        let Ok(file) = File::open(&path_buf) else {
+        let Ok(file) = open_regular(&path_buf) else {
             continue;
         };
         listed.clear();
@@ -282,7 +283,7 @@ fn transcript_start(path: &Path) -> Option<u64> {
         #[serde(borrow)]
         timestamp: Option<Cow<'a, str>>,
     }
-    let file = match File::open(path) {
+    let file = match open_regular(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return fs::metadata(path).ok()?.created().ok().map(millis),
@@ -440,12 +441,15 @@ impl Tally {
             path.push("record.json");
             let matched = (|| {
                 let metadata = fs::metadata(&*path).ok()?;
+                if !metadata.is_file() {
+                    return None;
+                }
                 let modified = metadata.modified().map_or(0, millis);
                 if modified.saturating_add(RECORD_SLACK_MS) < start {
                     return None;
                 }
                 buf.clear();
-                File::open(&*path).ok()?.read_to_end(buf).ok()?;
+                open_regular(&*path).ok()?.read_to_end(buf).ok()?;
                 let cost: Cost = serde_json::from_slice(buf).ok()?;
                 // Records written before completion times existed use their modification time.
                 let completed = if cost.completed_ms > 0 {
@@ -482,7 +486,7 @@ impl Tally {
         path.push(&workspace.state);
         path.push("sessions");
         path.push(ledger_name);
-        let Ok(file) = File::open(&*path) else {
+        let Ok(file) = open_regular(&*path) else {
             return;
         };
         let mut reader = BufReader::new(file.take(8 << 20));
@@ -733,14 +737,23 @@ fn roots_file(state: &Path, digest: &str) -> PathBuf {
 /// following a link. One short write per call, so concurrent writers do not
 /// interleave lines.
 pub fn append(path: &Path, bytes: &[u8]) -> Option<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return None;
+    }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    options.open(path).ok()?.write_all(bytes).ok()
+    let mut file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.write_all(bytes).ok()
 }
 
 /// Records what a Claude Code hook kept out of context, so the status line can
@@ -856,7 +869,7 @@ pub fn register(root: &Path, digest: &str) {
             continue;
         }
         listed.clear();
-        let read = File::open(&path)
+        let read = open_regular(&path)
             .and_then(|file| file.take(ROOTS_SCAN).read_to_string(&mut listed))
             .is_ok();
         if read && !listed.lines().any(|line| line == text) {
@@ -930,7 +943,15 @@ fn user_settings() -> Option<PathBuf> {
 fn read_settings(path: &Path, follow: bool) -> Result<Option<Value>> {
     let text = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() || (follow && metadata.file_type().is_symlink()) => {
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
+            match read_regular_to_string(path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    anyhow::bail!("{} must be a regular file", path.display());
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()));
+                }
+            }
         }
         Ok(_) => anyhow::bail!("{} must be a regular file", path.display()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1159,7 +1180,7 @@ fn ignore_local(workspace: &Workspace) -> Result<Option<(PathBuf, String)>> {
                 "{} must be a regular file",
                 path.display()
             );
-            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?
+            read_regular_to_string(&path).with_context(|| format!("read {}", path.display()))?
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
@@ -1278,7 +1299,7 @@ pub fn install(workspace: &Workspace) -> Result<()> {
 
 /// The project's Claude Code settings as stored, to tell whether setup changed them.
 pub fn project_settings(workspace: &Workspace) -> Option<Vec<u8>> {
-    fs::read(workspace.root.join(".claude").join("settings.json")).ok()
+    read_regular(&workspace.root.join(".claude").join("settings.json")).ok()
 }
 
 /// Mentions the status line when setup has just changed the project's Claude Code
@@ -1653,5 +1674,48 @@ mod tests {
             .and_then(|meta| meta.created().ok())
             .map(millis);
         assert_eq!(transcript_start(temp.path()), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_files_append_and_symlinked_settings_refuse_named_pipes() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = |path: &Path| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo {}", path.display());
+        };
+        let state = temp.path().join(".justless");
+        let sessions = state.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let digest = session_digest("fifo-session");
+        let ledger_path = ledger(&state, &digest);
+        let roots_path = roots_file(&state, &digest);
+        fifo(&ledger_path);
+        fifo(&roots_path);
+        // Appending to a named pipe must fail immediately instead of blocking.
+        assert!(append(&ledger_path, b"{\"tool\":\"Read\"}\n").is_none());
+        assert!(append(&roots_path, b"/tmp/nested\n").is_none());
+        // Registering a nested root against a parent whose `.roots` is a FIFO must not block.
+        let nested = temp.path().join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        register(&nested, &digest);
+        // Computing the status line when both `.jsonl` and `.roots` are FIFOs must not block.
+        let input = json!({
+            "session_id": "fifo-session",
+            "cwd": temp.path(),
+            "workspace": {"current_dir": temp.path(), "project_dir": temp.path()},
+            "cost": {"total_duration_ms": 1000}
+        });
+        assert!(line(Some(temp.path()), &input, now_ms(), None).is_some());
+        // A symlink to a named pipe must be rejected even when `follow` is true.
+        let pipe_target = temp.path().join("settings.fifo");
+        fifo(&pipe_target);
+        let link = temp.path().join("settings-link.json");
+        std::os::unix::fs::symlink(&pipe_target, &link).unwrap();
+        let err = read_settings(&link, true).unwrap_err().to_string();
+        assert!(err.contains("must be a regular file"), "{err}");
     }
 }

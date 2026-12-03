@@ -1,7 +1,7 @@
 //! Shared Layer 0 leaf primitives used across command views, syntax parsers,
 //! run state, code graph, hooks and analytics.
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,6 +217,20 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     } else {
         Err(refuse())
     }
+}
+
+/// Read a regular file to bytes without blocking on a named pipe.
+pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read a regular file to UTF-8 text without blocking on a named pipe.
+pub fn read_regular_to_string(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_regular(path)?.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 pub fn millis(time: SystemTime) -> u64 {

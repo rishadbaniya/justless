@@ -778,10 +778,22 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
                 return None;
             }
             let args = input["tool_input"].clone();
-            let cwd = args["working_directory"]
+            fn strip(text: &str) -> &Path {
+                Path::new(text.strip_prefix("file://").unwrap_or(text))
+            }
+            let base = [&input["cwd"], &input["workspace_roots"][0]]
+                .into_iter()
+                .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
+                .map(strip);
+            let cwd = match args["working_directory"]
                 .as_str()
-                .or_else(|| input["cwd"].as_str())
-                .map(PathBuf::from);
+                .filter(|text| !text.is_empty())
+                .map(strip)
+            {
+                Some(dir) if dir.is_absolute() => Some(dir.to_path_buf()),
+                Some(dir) => Some(base.map_or_else(|| dir.to_path_buf(), |b| b.join(dir))),
+                None => base.map(Path::to_path_buf),
+            };
             let session = input["conversation_id"]
                 .as_str()
                 .or_else(|| input["session_id"].as_str());
@@ -876,14 +888,24 @@ pub fn hook_cwd<'a>(
     }
     let path = |text: &'a str| Path::new(text.strip_prefix("file://").unwrap_or(text));
     if agent == Agent::Cursor {
-        return [
-            &input["tool_input"]["working_directory"],
-            &input["cwd"],
-            &input["workspace_roots"][0],
-        ]
-        .into_iter()
-        .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
-        .map(|directory| Cow::Borrowed(path(directory)));
+        let base = [&input["cwd"], &input["workspace_roots"][0]]
+            .into_iter()
+            .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
+            .map(path);
+        if let Some(directory) = input["tool_input"]["working_directory"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(path)
+        {
+            return Some(if directory.is_absolute() {
+                Cow::Borrowed(directory)
+            } else if let Some(base) = base {
+                Cow::Owned(base.join(directory))
+            } else {
+                Cow::Borrowed(directory)
+            });
+        }
+        return base.map(Cow::Borrowed);
     }
     let cwd = path(input["cwd"].as_str()?);
     // `dir_path` is absolute or relative to `cwd`, as `client_command` reads it.
@@ -4962,7 +4984,7 @@ fn read_regular(path: &Path) -> Result<String> {
                 "{} must be a regular file",
                 path.display()
             );
-            Ok(fs::read_to_string(path)?)
+            Ok(justless_core::text::read_regular_to_string(path)?)
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error.into()),

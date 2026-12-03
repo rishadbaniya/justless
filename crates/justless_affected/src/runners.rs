@@ -2069,7 +2069,11 @@ fn phpunit_facts(workspace: &Workspace, config: Option<&str>, runner: &mut Runne
             }
         },
     };
-    let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+    let Ok(resolved) = workspace.source_path(&file) else {
+        runner.error = Some(format!("{file} is outside the workspace"));
+        return;
+    };
+    let Ok(text) = justless_core::text::read_regular_to_string(&resolved) else {
         runner.error = Some(format!("{file} could not be read"));
         return;
     };
@@ -2169,7 +2173,11 @@ fn attribute(open: &str, name: &str) -> Option<String> {
 /// other than ExUnit's `test/**/*_test.exs`.
 fn mix_facts(workspace: &Workspace, runner: &mut Runner) {
     let file = join_rel(&runner.root, "mix.exs");
-    let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+    let Ok(resolved) = workspace.source_path(&file) else {
+        runner.error = Some(format!("{file} is outside the workspace"));
+        return;
+    };
+    let Ok(text) = justless_core::text::read_regular_to_string(&resolved) else {
         runner.error = Some(format!("{file} could not be read"));
         return;
     };
@@ -2196,7 +2204,11 @@ fn mix_facts(workspace: &Workspace, runner: &mut Runner) {
 /// `Tests/<Target>`.
 fn swift_facts(workspace: &Workspace, runner: &mut Runner) {
     let file = join_rel(&runner.root, "Package.swift");
-    let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+    let Ok(resolved) = workspace.source_path(&file) else {
+        runner.error = Some(format!("{file} is outside the workspace"));
+        return;
+    };
+    let Ok(text) = justless_core::text::read_regular_to_string(&resolved) else {
         runner.error = Some(format!("{file} could not be read"));
         return;
     };
@@ -2365,8 +2377,12 @@ fn dotnet_command(
     let scan = strict_scan(tail, &DOTNET_OPTIONS, &|word| {
         // MSBuild properties can carry `VSTestTestCaseFilter`, so a property
         // narrows the suite as far as Justless knows.
-        (word.starts_with("-p:") || word.starts_with("--property:") || word.starts_with("/p:"))
-            .then_some(Word::Selects)
+        let lower = word.to_ascii_lowercase();
+        (lower.starts_with("-p:")
+            || lower.starts_with("--property:")
+            || lower.starts_with("/p:")
+            || lower.starts_with("/property:"))
+        .then_some(Word::Selects)
     });
     if let Some(mode) = scan.unknown {
         return Runner::unknown(cwd, base, format!("dotnet test {mode}"));
@@ -2532,8 +2548,9 @@ fn maven_property(word: &str) -> Option<Word> {
     }
     let property = word.strip_prefix("-D")?;
     if property.is_empty() {
-        // `-D name=value`: the value is the next word.
-        return Some(Word::Value);
+        // Bare `-D` that could not be joined with a non-flag argument: treat as
+        // selecting so a following `-Dtest=…` is never swallowed as a plain value.
+        return Some(Word::Selects);
     }
     let name = property.split_once('=').map_or(property, |(name, _)| name);
     let selects = matches!(
@@ -2667,13 +2684,44 @@ fn gradle_property(word: &str) -> Option<Word> {
         .strip_prefix("-D")
         .or_else(|| word.strip_prefix("-P"))?;
     if property.is_empty() {
-        return Some(Word::Value);
+        return Some(Word::Selects);
     }
     Some(if property.starts_with("test.") {
         Word::Selects
     } else {
         Word::Plain
     })
+}
+
+/// Index of the positional `test` task in a Gradle command's `argv`, skipping
+/// any option values that happen to be spelled `"test"` (such as
+/// `--project-cache-dir test`).
+pub fn gradle_test_task_index(argv: &[String]) -> Option<usize> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let unwrapped = justless_shell::filters::unwrap_tool(&words);
+    let start = words.len().saturating_sub(unwrapped.len()) + 1;
+    let mut index = start;
+    while index < words.len() {
+        let word = words[index];
+        if word == "--" {
+            break;
+        }
+        let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+        let inline = word.contains('=');
+        if word == "-D" || word == "-P" {
+            index += 2;
+            continue;
+        }
+        if GRADLE_OPTIONS.values.contains(&flag) || GRADLE_OPTIONS.select_values.contains(&flag) {
+            index += if inline { 1 } else { 2 };
+            continue;
+        }
+        if word == "test" {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
 }
 
 /// `gradle` or `./gradlew`: the `test` task, alone or after `clean`.
@@ -2826,11 +2874,20 @@ const PHPUNIT_OPTIONS: Options = Options {
 /// the command line selects; `-c` names the configuration to read.
 fn phpunit_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
     let mut config = None;
+    let mut missing_config = None;
     let mut words = tail.iter().peekable();
     let mut rest = Vec::new();
     while let Some(&word) = words.next() {
+        if word == "--" {
+            rest.push(word);
+            rest.extend(words);
+            break;
+        }
         if word == "-c" || word == "--configuration" {
-            config = words.next().map(|value| (*value).to_owned());
+            match words.next() {
+                Some(value) => config = Some((*value).to_owned()),
+                None => missing_config = Some(word.to_owned()),
+            }
         } else if let Some(value) = word.strip_prefix("--configuration=") {
             config = Some(value.to_owned());
         } else {
@@ -2841,19 +2898,26 @@ fn phpunit_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[
     if let Some(mode) = scan.unknown {
         return Runner::unknown(cwd, base, format!("phpunit {mode}"));
     }
-    let selects = scan
-        .selects
+    let selects = missing_config
+        .or(scan.selects)
         .or_else(|| scan.positional.first().map(|path| (*path).to_owned()));
     let mut runner = Runner::with_selects(Kind::Phpunit, cwd, base, selects);
     if runner.selects.is_none() {
         // A configuration given as a directory holds the usual file names.
         let config = config.map(|config| {
             let joined = join_rel(cwd, &config);
-            if workspace.root.join(&joined).is_dir() {
+            if workspace
+                .source_path(&joined)
+                .is_ok_and(|path| path.is_dir())
+            {
                 PHPUNIT_CONFIGS
                     .iter()
                     .map(|name| join_rel(&config, name))
-                    .find(|file| workspace.root.join(join_rel(cwd, file)).is_file())
+                    .find(|file| {
+                        workspace
+                            .source_path(&join_rel(cwd, file))
+                            .is_ok_and(|path| path.is_file())
+                    })
                     .unwrap_or(config)
             } else {
                 config
@@ -5514,7 +5578,9 @@ pub fn report_stamps(directory: &Path) -> BTreeMap<std::path::PathBuf, std::time
         let name = name.to_string_lossy();
         if name.starts_with("TEST-")
             && name.ends_with(".xml")
-            && let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified())
+            && let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
+            && let Ok(modified) = metadata.modified()
         {
             stamps.insert(path, modified);
         }
@@ -5532,13 +5598,13 @@ pub fn merge_reports(
     before: &BTreeMap<std::path::PathBuf, std::time::SystemTime>,
 ) {
     let after = report_stamps(directory);
-    let (mut ran, mut ignored, mut failed) = (0, 0, Vec::new());
+    let (mut ran, mut ignored, mut suite_failures, mut failed) = (0, 0, 0, Vec::new());
     let mut classes = Vec::new();
     for (path, modified) in &after {
         if before.get(path) == Some(modified) {
             continue;
         }
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(text) = justless_core::text::read_regular_to_string(path) else {
             continue;
         };
         let Some(open) = text
@@ -5557,15 +5623,22 @@ pub fn merge_reports(
         let skipped = count("skipped");
         ran += tests.saturating_sub(skipped);
         ignored += skipped;
+        suite_failures += count("failures") + count("errors");
         if let Some(name) = attribute(open, "name") {
             classes.push(name);
         }
         // `<testcase name="adds" classname="com.acme.TaxTest">` with a
-        // `<failure>` or `<error>` before the next test case.
+        // `<failure>` or `<error>` before `</testcase>`. Self-closing
+        // `<testcase .../>` elements have no child elements.
         for case in text.split("<testcase").skip(1) {
-            let case = case.split("</testcase>").next().unwrap_or(case);
-            if case.contains("<failure") || case.contains("<error") {
-                let head = case.split('>').next().unwrap_or(case);
+            let Some((head, after_head)) = case.split_once('>') else {
+                continue;
+            };
+            if head.trim_end().ends_with('/') {
+                continue;
+            }
+            let body = after_head.split("</testcase>").next().unwrap_or(after_head);
+            if body.contains("<failure") || body.contains("<error") {
                 let class = attribute(head, "classname").unwrap_or_default();
                 let name = attribute(head, "name").unwrap_or_default();
                 failed.push(format!("{class}.{name}"));
@@ -5578,9 +5651,10 @@ pub fn merge_reports(
     tally.known = true;
     tally.ran = ran;
     tally.ignored = ignored;
-    if tally.failed.iter().all(|name| name.starts_with(UNNAMED)) {
+    if !failed.is_empty() && tally.failed.iter().all(|name| name.starts_with(UNNAMED)) {
         tally.failed = failed;
     }
+    count_failures(tally, suite_failures);
     for class in classes {
         ran_class(tally, &class);
     }
@@ -6654,5 +6728,167 @@ mod tests {
         assert!(!quiet.known);
         assert_eq!(report_dir(Kind::Maven), Some("target/surefire-reports"));
         assert_eq!(report_dir(Kind::Mix), None);
+    }
+
+    #[test]
+    fn junit_reports_handle_self_closing_testcases_suite_errors_and_named_pipes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let before = report_stamps(dir.path());
+        // Self-closing passing testcase followed by `<system-out>` mentioning `<error>`.
+        fs::write(
+            dir.path().join("TEST-com.acme.PassTest.xml"),
+            concat!(
+                "<testsuite name=\"com.acme.PassTest\" tests=\"1\" skipped=\"0\" failures=\"0\" errors=\"0\">\n",
+                "  <testcase name=\"adds\" classname=\"com.acme.PassTest\" time=\"0.01\"/>\n",
+                "  <system-out><![CDATA[handled <error> cleanly]]></system-out>\n",
+                "</testsuite>\n"
+            ),
+        )
+        .unwrap();
+        let mut ok_tally = Tally::default();
+        merge_reports(&mut ok_tally, dir.path(), &before);
+        assert_eq!(ok_tally.ran, 1);
+        assert!(
+            ok_tally.failed.is_empty(),
+            "passing self-closing testcase must not bleed into <system-out>: {:?}",
+            ok_tally.failed
+        );
+
+        // A `@BeforeAll` error at `<testsuite>` level has no `<testcase>` child
+        // and must keep the suite failure count rather than wiping console failures.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let before2 = report_stamps(dir2.path());
+        fs::write(
+            dir2.path().join("TEST-com.acme.BrokenSuite.xml"),
+            "<testsuite name=\"com.acme.BrokenSuite\" tests=\"0\" skipped=\"0\" failures=\"0\" errors=\"1\"></testsuite>\n",
+        )
+        .unwrap();
+        let mut suite_err = tally(
+            Kind::Maven,
+            "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0\n",
+            "",
+        );
+        merge_reports(&mut suite_err, dir2.path(), &before2);
+        assert!(
+            !suite_err.failed.is_empty(),
+            "testsuite-level error must not be erased by empty testcase failures"
+        );
+
+        #[cfg(unix)]
+        {
+            let dir3 = tempfile::TempDir::new().unwrap();
+            let before3 = report_stamps(dir3.path());
+            let fifo = dir3.path().join("TEST-com.acme.PipeTest.xml");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let path = dir3.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut t = Tally::default();
+                merge_reports(&mut t, &path, &before3);
+                let _ = tx.send(t.known);
+            });
+            let known = rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("merge_reports blocked on a named pipe");
+            assert!(!known);
+        }
+    }
+
+    #[test]
+    fn polyglot_command_scans_reject_slash_properties_dangling_d_and_phpunit_config_escapes() {
+        let outer = tempfile::TempDir::new().unwrap();
+        let outside_xml = outer.path().join("outside.xml");
+        fs::write(
+            &outside_xml,
+            "<phpunit><testsuites><testsuite name=\"u\"><directory>tests</directory></testsuite></testsuites></phpunit>",
+        )
+        .unwrap();
+        let root = outer.path().join("repo");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("phpunit.xml"),
+            "<phpunit><testsuites><testsuite name=\"u\"><directory>tests</directory></testsuite></testsuites></phpunit>",
+        )
+        .unwrap();
+        fs::write(root.join("pom.xml"), "<project/>").unwrap();
+        fs::write(root.join("build.gradle"), "plugins {}\n").unwrap();
+        let ws = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let index = Index::open(&ws).unwrap();
+
+        // MSBuild `/P:` and `/property:` are case-insensitive property flags.
+        for flag in [
+            "/P:VSTestTestCaseFilter=Foo",
+            "/property:VSTestTestCaseFilter=Foo",
+        ] {
+            let runner = dotnet_command(&ws, &index, "", words(&["dotnet", "test", flag]), &[flag]);
+            assert!(
+                runner.selects.is_some(),
+                "{flag} must be treated as selecting tests"
+            );
+        }
+
+        // Bare `-D` before `-Dtest=Foo` must never swallow `-Dtest=Foo`.
+        let mvn = maven_command(
+            &ws,
+            "",
+            words(&["mvn", "-D", "-Dtest=TaxTest", "test"]),
+            &["-D", "-Dtest=TaxTest", "test"],
+        );
+        assert!(
+            mvn.selects.is_some(),
+            "mvn -D -Dtest=TaxTest must be treated as selecting tests"
+        );
+        let gradle = gradle_command(
+            &ws,
+            "",
+            words(&["gradle", "-D", "-Dtest.single=TaxTest", "test"]),
+            &["-D", "-Dtest.single=TaxTest", "test"],
+        );
+        assert!(
+            gradle.selects.is_some(),
+            "gradle -D -Dtest.single=TaxTest must be treated as selecting tests"
+        );
+
+        // `phpunit -- -c phpunit.xml` stops option parsing at `--`.
+        let after_sep = phpunit_command(
+            &ws,
+            "",
+            words(&["phpunit", "--", "-c", "phpunit.xml"]),
+            &["--", "-c", "phpunit.xml"],
+        );
+        assert!(
+            after_sep.selects.is_some(),
+            "phpunit -- -c must treat `--` as selecting"
+        );
+
+        // `phpunit -c` with a missing value must not silently use default phpunit.xml.
+        let missing_val = phpunit_command(&ws, "", words(&["phpunit", "-c"]), &["-c"]);
+        assert!(
+            missing_val.selects.is_some() || missing_val.error.is_some(),
+            "trailing phpunit -c must not silently fall back to phpunit.xml"
+        );
+
+        // `phpunit -c ../outside.xml` must not read outside the workspace.
+        let escaped = phpunit_command(
+            &ws,
+            "",
+            words(&["phpunit", "-c", "../outside.xml"]),
+            &["-c", "../outside.xml"],
+        );
+        assert!(
+            escaped.error.is_some() && escaped.discovery.dirs.is_empty(),
+            "phpunit -c ../outside.xml must refuse paths outside the workspace"
+        );
     }
 }
