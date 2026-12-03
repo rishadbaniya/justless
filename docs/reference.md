@@ -1238,6 +1238,7 @@ A hook-routed command whose output was shown in full still ends with a footer wh
 
 Source views are not redacted:
 - `read`, `expand`, `code`, `find`, `query`, `context --at`, source lines in `pack`, and Claude Code's Read, Grep and Glob results show workspace files that the agent can also open with its own tools.
+- They leave text out instead: `find` and `pack`, which hooks may run without asking, skip credentials files, and `pack` also skips a line the redactor would hide; an outline of a config file, such as YAML, JSON, HCL, Nix, a Makefile or XML, keeps the name and lines of an entry whose value could be a credential but not its signature.
 - `edit` relies on `expand` returning the exact bytes a replacement will overwrite.
 - `recall` returns archived tool results exactly, since they came from the agent's client.
 
