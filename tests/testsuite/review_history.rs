@@ -1,0 +1,120 @@
+//! History review: regressions for run history state files that are named
+//! pipes. Each blocked a hook or the status line for good. Each test failed
+//! before its fix, and kills the command at a deadline so a regression fails
+//! instead of hanging. Named pipes are Unix's, so these run on Unix.
+#![cfg(unix)]
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tempfile::TempDir;
+
+use crate::common::{BIN, text};
+
+fn mkfifo(path: &Path) {
+    assert!(
+        Command::new("mkfifo").arg(path).status().unwrap().success(),
+        "mkfifo {}",
+        path.display()
+    );
+}
+
+/// Runs Justless with `args` in `dir` and `input` on stdin, killed if it is
+/// still running after 30 seconds.
+fn bounded(dir: &Path, args: &[&str], input: &[u8], case: &str) -> Output {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .current_dir(dir)
+        .env("CLAUDE_CONFIG_DIR", dir.join(".no-claude-config"))
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("JUSTLESS_DISABLE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{case}: blocked on a named pipe");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn antigravity_session_start_skips_a_run_record_that_is_a_named_pipe() {
+    let base = TempDir::new().unwrap();
+    let root = base.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    let ran = Command::new(BIN)
+        .args(["run", "--", "echo", "hi"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    // `history::summary` and the check for any earlier run opened this.
+    let run = root.join(".justless/runs/run-fifo");
+    fs::create_dir_all(&run).unwrap();
+    mkfifo(&run.join("record.json"));
+    let input = json!({"workspacePaths":[root]}).to_string();
+    let output = bounded(
+        base.path(),
+        &["hook-agy", "session-start"],
+        input.as_bytes(),
+        "runs/run-fifo/record.json",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(answer["injectSteps"].is_array(), "{answer}");
+}
+
+#[test]
+fn status_line_skips_an_archive_recall_log_that_is_a_named_pipe() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    fs::create_dir_all(root.join(".justless")).unwrap();
+    // `history::archive_recalls` opened this for every status line.
+    mkfifo(&root.join(".justless/archive-recalls.jsonl"));
+    let input = json!({"session_id":"s1","cwd":root,
+        "workspace":{"current_dir":root,"project_dir":root},
+        "cost":{"total_duration_ms":1000}})
+    .to_string();
+    let output = bounded(
+        root,
+        &["statusline"],
+        input.as_bytes(),
+        "archive-recalls.jsonl",
+    );
+    // Claude Code blanks the status line on a non-zero exit or empty output.
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout).lines().count(), 1, "{output:?}");
+}
+
+#[test]
+fn run_and_resume_skip_run_state_that_is_a_named_pipe() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    let ran = bounded(root, &["run", "--", "echo", "hi"], b"", "first run");
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    // Pruning after each run read every rerun baseline.
+    fs::create_dir_all(root.join(".justless/baselines")).unwrap();
+    mkfifo(&root.join(".justless/baselines/fifo"));
+    let output = bounded(root, &["run", "--", "echo", "again"], b"", "baselines/fifo");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // `resume` listed runs through this record.
+    let run = root.join(".justless/runs/run-fifo");
+    fs::create_dir_all(&run).unwrap();
+    mkfifo(&run.join("record.json"));
+    let output = bounded(root, &["resume"], b"", "runs/run-fifo/record.json");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}

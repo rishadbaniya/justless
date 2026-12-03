@@ -136,3 +136,4 @@ Details: [Run history and stats](docs/reference.md#task-packs-and-run-history) Â
 - `move`'s text report quotes paths, import specifiers and notes that hold control characters, so a newline in a name no longer splits a line.
 - `git status` views show a file whose name holds ` -> ` by its whole name; only a rename or copy splits at the arrow, so `notes -> old.txt` no longer shows as `old.txt`.
 - A failing `cargo test` doctest that does not compile now points its summary line at its block under `failures:`, which holds the compiler error, instead of at its `... FAILED` line.
+- Run history opens its state only when it is a regular file: a named pipe at a run's `record.json` no longer blocks the Antigravity session-start hook or `resume`, one at `archive-recalls.jsonl` no longer blocks the Claude Code status line, and one in `.justless/baselines/` no longer blocks `run`.

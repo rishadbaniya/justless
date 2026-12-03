@@ -37,6 +37,7 @@ mod rename_fixes;
 mod report_fixes;
 mod retirement;
 mod review_gitmap;
+mod review_history;
 mod review_hooks;
 mod review_source;
 mod source_upgrades;

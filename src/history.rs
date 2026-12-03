@@ -218,7 +218,7 @@ pub fn records(
             let id = entry.file_name().to_string_lossy().into_owned();
             let directory = entry.path();
             let record = directory.join("record.json");
-            let file = match fs::File::open(&record) {
+            let file = match open_regular(&record) {
                 Ok(file) => file,
                 // A run that Justless could not finish has streams but may lack a
                 // record. It sorts by the last write to its output.
@@ -329,7 +329,7 @@ fn decode_run_file(id: &str, path: &Path, completed: u64) -> Result<Run> {
     if !valid_run_id(id) {
         anyhow::bail!("invalid run ID");
     }
-    let file = fs::File::open(path).context("read run record")?;
+    let file = open_regular(path).context("read run record")?;
     let run: Run = serde_json::from_reader(BufReader::new(file)).context("decode run record")?;
     finalize_run(id, run, completed)
 }
@@ -1105,7 +1105,7 @@ impl ArchiveRecalls {
 /// and their bytes. Streams line by line so long logs stay O(1) in memory and
 /// truncated lines are skipped cleanly.
 pub(crate) fn archive_recalls(state: &Path, since_ms: u64) -> ArchiveRecalls {
-    let Ok(file) = fs::File::open(state.join(ARCHIVE_RECALLS)) else {
+    let Ok(file) = open_regular(&state.join(ARCHIVE_RECALLS)) else {
         return ArchiveRecalls::default();
     };
     let mut reader = BufReader::new(file);
@@ -1760,7 +1760,7 @@ pub(crate) fn summary(workspace: &Workspace, since_ms: u64) -> Summary {
                     if since_ms > 0 && modified.saturating_add(RECORD_SLACK_MS) < since_ms {
                         continue;
                     }
-                    let Ok(file) = fs::File::open(&record_path) else {
+                    let Ok(file) = open_regular(&record_path) else {
                         continue;
                     };
                     let Ok(record) =
@@ -2749,7 +2749,7 @@ fn has_any_run(workspace: &Workspace) -> bool {
             continue;
         }
         let directory = entry.path();
-        match fs::File::open(directory.join("record.json")) {
+        match open_regular(&directory.join("record.json")) {
             Ok(file) => {
                 if serde_json::from_reader::<_, SummaryRecord>(BufReader::new(file))
                     .is_ok_and(|record| record.id == id)
@@ -3039,10 +3039,9 @@ fn in_flight(directory: &std::path::Path, age_ms: u64) -> bool {
         // Only a recent run can still be in progress, so older records stay unread.
         None => {
             age_ms < UNLOCKED_MS
-                && match fs::read(&record) {
-                    Ok(bytes) => {
-                        serde_json::from_slice::<State>(&bytes).is_ok_and(|state| state.unfinished)
-                    }
+                && match open_regular(&record) {
+                    Ok(file) => serde_json::from_reader::<_, State>(BufReader::new(file))
+                        .is_ok_and(|state| state.unfinished),
                     Err(_) => age_ms < STARTING_MS,
                 }
         }
@@ -3071,7 +3070,7 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
             .flatten()
             .flatten()
             .filter_map(|entry| {
-                let id = fs::read_to_string(entry.path()).ok()?;
+                let id = io::read_to_string(open_regular(&entry.path()).ok()?).ok()?;
                 Some((id.trim().to_owned(), entry.path()))
             })
             .fold(BTreeMap::new(), |mut map, (id, path)| {
@@ -3164,6 +3163,31 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let ws = Workspace::discover(Some(&root)).unwrap();
         (dir, ws)
+    }
+
+    /// Pruning read the record of each recent run without a lock, which blocked
+    /// every `justless run` for good when that record was a named pipe.
+    #[cfg(unix)]
+    #[test]
+    fn prune_skips_a_run_record_that_is_a_named_pipe() {
+        let (_dir, ws) = temp_workspace();
+        let record = ws.state.join("runs/run-fifo/record.json");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&record)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(prune(&ws, "run-current", 0, 0));
+        });
+        let pruned = receiver.recv_timeout(std::time::Duration::from_secs(30));
+        if pruned.is_err() {
+            // A writer releases the blocked open, so the thread ends.
+            drop(fs::OpenOptions::new().write(true).open(&record));
+            panic!("prune blocked on a named pipe");
+        }
     }
 
     #[test]
