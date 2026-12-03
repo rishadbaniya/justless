@@ -62,7 +62,7 @@ Commands that Justless prints for the agent to run next, such as a `Next:` line,
 
 Queries refresh the index automatically and persist it in a compact string-interned binary cache (`.justless/index.bin`, ~10.5× smaller on disk than legacy `index.json`, with automatic rebuild on schema change). In a linked Git worktree, pure-Rust zero-subprocess `.git` pointer parsing detects the primary checkout and seeds the warm index cache read-only unless `share_worktree_index = false` is set in `.justless.toml`. Justless compares file identity and high-resolution timestamps where available, hashes files that need closer inspection, reuses parsed facts for unchanged content, and removes deleted files. In a Git checkout it uses tracked and unignored files. Files under version-control and dependency directories such as `node_modules`, `.venv` and `__pycache__` are left out, as are untracked files under `target`. Add patterns to `.justlessignore` for repo-specific exclusions. Files larger than `max_file_bytes` and files or directories Justless cannot read are skipped without stopping the index. `justless index` lists them on stderr, except binary files. A `find` that finds nothing names them, and a `query` that finds nothing names the skipped source files and unreadable paths. A file name that contains a control character, such as a newline, is printed as a quoted string with escapes.
 
-Structured navigation supports Rust, JavaScript, TypeScript and TSX, Python, Go, Java, Kotlin, Scala, Groovy (including Gradle build scripts and `Jenkinsfile`), C, C++, Objective-C, C#, Swift, Dart, Ruby, PHP, Elixir, Julia, Lua, Zig, Bash, PowerShell, SQL, and HCL, including Terraform. Compiled Tree-sitter queries are cached per grammar with `LazyLock` (`src/polyglot.rs`), avoiding query recompilation across files. The `<script>` elements of Vue and Svelte components and the frontmatter and scripts of Astro components are indexed as TypeScript at their own lines; markup and styles are not. An extensionless file whose `#!` line names sh, Bash, Zsh, Python, Node, Deno, Ruby, PHP, Lua, Elixir, PowerShell, Julia or Groovy, directly or through `env`, is indexed as that language. A `.h` file that uses `#import`, `@interface` or `@protocol` is Objective-C, and a `.m` file without them, such as MATLAB code, is left as text. Objective-C++ `.mm` files are not indexed: in 357 of them from MMKV, Texture and Realm, the Objective-C grammar found errors in 209. The available symbols and relationships vary by language. Calls across implicit imports, framework discovery, dynamic dispatch, and macro expansion can require source verification. Use `find` for any indexed UTF-8 text file. When source has changed since a recorded run, Justless preserves the original log location and flags the mismatch.
+Structured navigation supports Rust, JavaScript, TypeScript and TSX, Python, Go, Java, Kotlin, Scala, Groovy (including Gradle build scripts and `Jenkinsfile`), C, C++, Objective-C, C#, Swift, Dart, Ruby, PHP, Elixir, Julia, Lua, Zig, Bash, PowerShell, SQL, and HCL, including Terraform (all enabled by default via `lang-all`; see [Build features](#build-features) for trimmed Cargo builds). Compiled Tree-sitter queries are cached per grammar with `LazyLock` (`crates/justless_syntax/src/polyglot.rs`), avoiding query recompilation across files. The `<script>` elements of Vue and Svelte components and the frontmatter and scripts of Astro components are indexed as TypeScript at their own lines; markup and styles are not. An extensionless file whose `#!` line names sh, Bash, Zsh, Python, Node, Deno, Ruby, PHP, Lua, Elixir, PowerShell, Julia or Groovy, directly or through `env`, is indexed as that language. A `.h` file that uses `#import`, `@interface` or `@protocol` is Objective-C, and a `.m` file without them, such as MATLAB code, is left as text. Objective-C++ `.mm` files are not indexed: in 357 of them from MMKV, Texture and Realm, the Objective-C grammar found errors in 209. The available symbols and relationships vary by language. Calls across implicit imports, framework discovery, dynamic dispatch, and macro expansion can require source verification. Use `find` for any indexed UTF-8 text file. When source has changed since a recorded run, Justless preserves the original log location and flags the mismatch.
 
 ### Narrow and page `find`
 
@@ -615,6 +615,32 @@ Justless publishes no prebuilt binaries. The installer builds it from source wit
 | --- | --- |
 | `JUSTLESS_VERSION` | Build tag `vX.Y.Z` instead of the `main` branch. |
 | `CARGO_INSTALL_ROOT`, `CARGO_HOME` | Choose the install prefix. |
+
+### Build features
+
+The default Cargo build enables `proxy` and `lang-all`. For smaller binaries or faster builds from source, pass `--no-default-features` with only the packs you need:
+
+| Feature | Includes |
+| --- | --- |
+| `proxy` (default) | Local HTTP/HTTPS proxy (`justless proxy`, `justless wrap`) and TLS stack (`ureq` / `rustls`) |
+| `lang-all` (default) | All 7 Tree-sitter language packs below |
+| `lang-core` | JavaScript, TypeScript/TSX (plus Vue/Svelte/Astro `<script>` blocks), Python, Go, C, C++, Bash, SQL |
+| `lang-jvm` | Java, Kotlin, Scala, Groovy |
+| `lang-dotnet` | C# |
+| `lang-apple` | C, Objective-C, Swift |
+| `lang-web` | Ruby, PHP, Dart |
+| `lang-systems` | Elixir, Julia, Lua, Zig |
+| `lang-infra` | HCL / Terraform, PowerShell |
+
+Rust (`syn`), Markdown, JSON/YAML/TOML/XML config outlines, plain-text search, command capture, hooks, views, MCP, `mask`, `recall`, `stats`, `discover`, `learn`, `doctor` and `init` are always compiled in even with `--no-default-features`. Changing the enabled grammar set invalidates `.justless/index.bin` automatically on the next query.
+
+```sh
+# Rust + core languages, without the HTTP proxy or TLS stack
+cargo build --locked --release --no-default-features --features lang-core
+
+# Minimal build: Rust, config outlines, command capture, hooks, MCP, views
+cargo build --locked --release --no-default-features
+```
 
 The binary goes in `$CARGO_INSTALL_ROOT/bin`, defaulting to `$CARGO_HOME/bin` or `~/.cargo/bin`. Put that directory on the agent's `PATH`. The installer is a POSIX shell script, so on Windows build with `cargo install --locked --git https://github.com/rishadbaniya/justless.git justless` instead. There the command hooks pass every shell command through unchanged. Once the binary is installed, configure another project from its root with `justless init --hooks --agent codex --agent claude --agent agy` (add `--dry-run` for a zero-write preview of every planned file change, and `--mcp` to install matching MCP server configs at the same time). Select only the clients you use. Running setup again preserves existing instructions, settings, and hooks.
 
