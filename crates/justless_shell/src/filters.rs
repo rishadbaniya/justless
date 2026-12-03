@@ -2609,11 +2609,15 @@ fn local_argument(arg: &str) -> bool {
         && !is_local_value(chars.as_str()))
 }
 
-pub use justless_core::workspace::Rule;
+pub use justless_core::workspace::{CompiledRule, ReplaceRule, Rule};
 
 pub struct Selection {
     pub profile: Option<Profile>,
     pub omit: Option<Regex>,
+    pub keep: Option<Regex>,
+    pub replace: Vec<(Regex, String)>,
+    pub max_line_bytes: Option<usize>,
+    pub on_empty: Option<String>,
     /// Whether `omit` holds a tool's built-in progress lines, not a rule from the
     /// settings. Such a preview replaces the ordinary one only when it shows
     /// every other line.
@@ -2650,20 +2654,33 @@ impl Selection {
             })
             .max_by_key(|r| r.command.len());
         // A rule from the settings replaces the tool's built-in progress lines.
-        let (omit, built_in) = match rule {
-            Some(rule) => (Some(rule.validate()?), false),
+        let (compiled, built_in) = match rule {
+            Some(rule) => (rule.compile()?, false),
             None => {
                 let omit = crate::known::progress(words)
                     .map(Regex::new)
                     .transpose()
                     .context("invalid built-in progress rule")?;
                 let built_in = omit.is_some();
-                (omit, built_in)
+                (
+                    CompiledRule {
+                        omit,
+                        keep: None,
+                        replace: Vec::new(),
+                        max_line_bytes: None,
+                        on_empty: None,
+                    },
+                    built_in,
+                )
             }
         };
         Ok(Self {
             profile: profile(words),
-            omit,
+            omit: compiled.omit,
+            keep: compiled.keep,
+            replace: compiled.replace,
+            max_line_bytes: compiled.max_line_bytes,
+            on_empty: compiled.on_empty,
             built_in,
         })
     }
@@ -2681,6 +2698,7 @@ pub struct LineFilter<'a> {
     retained: usize,
     omitted: usize,
     duplicate: usize,
+    transformed: usize,
     last: String,
     evidence_until: usize,
     clipped: bool,
@@ -2699,6 +2717,7 @@ impl<'a> LineFilter<'a> {
             retained: 0,
             omitted: 0,
             duplicate: 0,
+            transformed: 0,
             last: String::new(),
             evidence_until: 0,
             clipped: false,
@@ -2709,6 +2728,9 @@ impl<'a> LineFilter<'a> {
     pub fn observe(&mut self, text: &str, n: usize) {
         if self.invalid
             || (self.config.omit.is_none()
+                && self.config.keep.is_none()
+                && self.config.replace.is_empty()
+                && self.config.max_line_bytes.is_none()
                 && !matches!(self.config.profile, Some(Profile::JsTests | Profile::Logs)))
         {
             return;
@@ -2734,7 +2756,11 @@ impl<'a> LineFilter<'a> {
                     || line.starts_with("√ ")
                     || line.starts_with("ok ")
                         && line[3..].starts_with(|c: char| c.is_ascii_digit()));
-            if success || self.config.omit.as_ref().is_some_and(|r| r.is_match(line)) {
+            let dropped_by_keep = self.config.keep.as_ref().is_some_and(|r| !r.is_match(line));
+            if success
+                || dropped_by_keep
+                || self.config.omit.as_ref().is_some_and(|r| r.is_match(line))
+            {
                 self.omitted += 1;
                 self.last.clear();
                 return;
@@ -2751,18 +2777,55 @@ impl<'a> LineFilter<'a> {
             self.last.clear();
             self.last.push_str(key);
         }
+        let mut owned: Cow<'_, str> = Cow::Borrowed(text);
+        if !self.config.replace.is_empty() {
+            let has_nl = owned.ends_with('\n');
+            let body = owned.strip_suffix('\n').unwrap_or(&owned);
+            let mut current: Cow<'_, str> = Cow::Borrowed(body);
+            let mut changed = false;
+            for (re, with) in &self.config.replace {
+                if let Cow::Owned(replaced) = re.replace_all(&current, with.as_str()) {
+                    current = Cow::Owned(replaced);
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut rebuilt = current.into_owned();
+                if has_nl {
+                    rebuilt.push('\n');
+                }
+                owned = Cow::Owned(rebuilt);
+                self.transformed += 1;
+            }
+        }
+        if let Some(max_line) = self.config.max_line_bytes {
+            let has_nl = owned.ends_with('\n');
+            let body = owned.strip_suffix('\n').unwrap_or(&owned);
+            if body.len() > max_line {
+                let cut = body.floor_char_boundary(max_line.saturating_sub(3));
+                let mut truncated = String::with_capacity(cut + 4);
+                truncated.push_str(&body[..cut]);
+                truncated.push('…');
+                if has_nl {
+                    truncated.push('\n');
+                }
+                owned = Cow::Owned(truncated);
+                self.transformed += 1;
+            }
+        }
+        let shown = owned.as_ref();
         self.retained += 1;
-        if !self.clipped && self.prefix.len() + text.len() <= self.limit {
-            self.prefix.push_str(text);
+        if !self.clipped && self.prefix.len() + shown.len() <= self.limit {
+            self.prefix.push_str(shown);
         } else {
             self.clipped = true;
         }
         if (error || context) && self.evidence.len() < self.limit / 2 {
-            let detail = format!("L{n} {}\n", line);
+            let detail = format!("L{n} {}\n", shown.trim());
             append(&mut self.evidence, &detail, self.limit / 2);
         }
         let mut end = String::new();
-        append(&mut end, text, self.limit / 4);
+        append(&mut end, shown, self.limit / 4);
         self.tail_bytes += end.len();
         self.tail.push_back(end);
         while self.tail_bytes > self.limit / 4 || self.tail.len() > 32 {
@@ -2772,13 +2835,28 @@ impl<'a> LineFilter<'a> {
 
     /// The filtered preview, and whether it shows every line the filter kept.
     pub fn finish(self) -> Option<(Vec<u8>, bool)> {
-        if self.invalid || self.omitted + self.duplicate == 0 {
+        if self.invalid || self.omitted + self.duplicate + self.transformed == 0 {
             return None;
         }
-        let mut report = format!(
-            "[{} retained lines, {} filtered, {} repeats]\n",
-            self.retained, self.omitted, self.duplicate
-        );
+        if self.retained == 0
+            && self.omitted > 0
+            && !self.config.built_in
+            && let Some(empty) = self.config.on_empty.as_deref()
+        {
+            let mut out = empty.to_owned();
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            return Some((out.into_bytes(), true));
+        }
+        let mut report = if self.omitted + self.duplicate > 0 {
+            format!(
+                "[{} retained lines, {} filtered, {} repeats]\n",
+                self.retained, self.omitted, self.duplicate
+            )
+        } else {
+            String::new()
+        };
         let whole = !self.clipped && report.len() + self.prefix.len() <= self.limit;
         if whole {
             report.push_str(&self.prefix);
@@ -2834,7 +2912,7 @@ pub fn log_dedup_key(line: &str) -> &str {
     }
     static LEADING_TIMESTAMP: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(
-            r"^(?:\[?(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\]?\s+)+",
+            r"^(?-u)(?:\[?(?:[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+[0-9]{1,2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?)\]?\s+)+",
         )
         .unwrap()
     });
@@ -3845,5 +3923,55 @@ mod tests {
             let words: Vec<&str> = command.split_whitespace().collect();
             assert!(approvable(&words), "not approved: {command}");
         }
+    }
+
+    #[test]
+    fn custom_filter_supports_keep_replace_max_line_bytes_and_on_empty() {
+        let args: Vec<OsString> = ["mytool", "build"].iter().map(OsString::from).collect();
+        let rules = [Rule {
+            command: vec!["mytool".into(), "build".into()],
+            omit: Some("^DEBUG ".into()),
+            keep: Some("^(INFO|WARN|Summary)".into()),
+            replace: vec![ReplaceRule {
+                pattern: "^INFO: ".into(),
+                with: "".into(),
+            }],
+            max_line_bytes: Some(24),
+            on_empty: Some("ok".into()),
+        }];
+        let selection = Selection::for_run(&args, &rules).unwrap();
+        let mut filter = LineFilter::new(&selection, 4096);
+        filter.observe("DEBUG noise line\n", 1);
+        filter.observe("random chatter\n", 2);
+        filter.observe(
+            "INFO: a very long status message that must be truncated cleanly\n",
+            3,
+        );
+        filter.observe("error: real failure must survive keep\n", 4);
+        let (bytes, whole) = filter.finish().expect("filtered output");
+        assert!(whole);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.starts_with("[2 retained lines, 2 filtered, 0 repeats]\n"),
+            "{text}"
+        );
+        assert!(text.contains("a very long status me…\n"), "{text}");
+        assert!(
+            text.contains("error: real failure must survive keep\n")
+                || text.contains("error: real failure m…\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("DEBUG") && !text.contains("random chatter"),
+            "{text}"
+        );
+
+        // When every line is filtered out, `on_empty` replaces the empty result.
+        let mut empty_filter = LineFilter::new(&selection, 4096);
+        empty_filter.observe("DEBUG noise 1\n", 1);
+        empty_filter.observe("chatter 2\n", 2);
+        let (empty_bytes, empty_whole) = empty_filter.finish().expect("on_empty output");
+        assert!(empty_whole);
+        assert_eq!(String::from_utf8(empty_bytes).unwrap(), "ok\n");
     }
 }

@@ -94,21 +94,21 @@ static HTTP_STATUS_SPAN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static EXCEPTION_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault|Failure)\b").unwrap()
+    Regex::new(r"(?-u)\b[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault|Failure)\b").unwrap()
 });
 
 static GOROUTINE_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^goroutine\s+\d+\s+\[").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?-u)goroutine\s+[0-9]+\s+\[").unwrap());
 
 static INLINE_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?)\b",
+        r"(?-u)\b(?:[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?|[0-9]{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\s+[+-][0-9]{4})?)\b",
     )
     .unwrap()
 });
 
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap()
+    Regex::new(r"(?i-u)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap()
 });
 
 static KV_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -119,18 +119,19 @@ static KV_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static IPV6_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\](?::\d{1,5})?|::ffff:\d{1,3}(?:\.\d{1,3}){3}")
+    Regex::new(r"(?-u)\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\](?::[0-9]{1,5})?|::ffff:[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
         .unwrap()
 });
 
-static IPV4_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b").unwrap());
+static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]{1,5})?\b").unwrap()
+});
 
 static HEX_ADDR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b0x[0-9a-fA-F]{4,}\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?-u)\b0x[0-9a-fA-F]{4,}\b").unwrap());
 
 static PREFIXED_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b([A-Za-z][A-Za-z0-9_]{1,15}[-_])([0-9a-fA-F]{6,}|\d{3,})\b").unwrap()
+    Regex::new(r"(?-u)\b([A-Za-z][A-Za-z0-9_]{1,15}[-_])([0-9a-fA-F]{6,}|[0-9]{3,})\b").unwrap()
 });
 
 static DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {

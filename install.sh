@@ -4,9 +4,12 @@ set -eu
 repo=rishadbaniya/justless
 
 usage() {
-    echo "Usage: sh install.sh [codex|claude|agy|opencode|cursor|gemini|copilot|windsurf|cline|roo|kiro|kilo ... | --cli-only]"
+    echo "Usage: sh install.sh [--lite|--core] [codex|claude|agy|opencode|cursor|gemini|copilot|windsurf|cline|roo|kiro|kilo ... | --cli-only]"
     echo "By default, configure project hooks for supported agents found on PATH."
     echo "Builds Justless from source with Cargo. JUSTLESS_VERSION=X.Y.Z builds tag vX.Y.Z instead of main."
+    echo "  --lite    Fast minimal build (no tree-sitter grammars or proxy; Rust + full command compaction)"
+    echo "  --core    Core language pack (Rust, TS/JS, Python, Go, C/C++, Bash, SQL; no proxy)"
+    echo "  JUSTLESS_FEATURES=PACKS  Custom Cargo feature list (implies --no-default-features)"
 }
 
 install_from_source() {
@@ -21,22 +24,43 @@ install_from_source() {
         CARGO_NET_GIT_FETCH_WITH_CLI=true
         export CARGO_NET_GIT_FETCH_WITH_CLI
     fi
-    if [ -n "$source_dir" ]; then
-        cargo install --locked --root "$prefix" --path "$source_dir"
-    elif [ -n "$version" ]; then
-        cargo install --locked --root "$prefix" --git "https://github.com/$repo.git" --tag "v$version" justless
-    else
-        cargo install --locked --root "$prefix" --git "https://github.com/$repo.git" justless
+    set -- install --locked --root "$prefix"
+    if [ "$no_default_features" = 1 ]; then
+        set -- "$@" --no-default-features
     fi
+    if [ -n "$features" ]; then
+        set -- "$@" --features "$features"
+    fi
+    if [ -n "$source_dir" ]; then
+        set -- "$@" --path "$source_dir"
+    elif [ -n "$version" ]; then
+        set -- "$@" --git "https://github.com/$repo.git" --tag "v$version" justless
+    else
+        set -- "$@" --git "https://github.com/$repo.git" justless
+    fi
+    cargo "$@"
 }
 
 main() {
+    no_default_features=0
+    features=${JUSTLESS_FEATURES-}
+    if [ -n "$features" ]; then
+        no_default_features=1
+    fi
     # Every install builds from source, so --from-source, which once skipped a
     # prebuilt download, is accepted and ignored.
     for arg do
         shift
         case "$arg" in
             --from-source) ;;
+            --lite)
+                no_default_features=1
+                features=
+                ;;
+            --core)
+                no_default_features=1
+                features=lang-core
+                ;;
             *) set -- "$@" "$arg" ;;
         esac
     done

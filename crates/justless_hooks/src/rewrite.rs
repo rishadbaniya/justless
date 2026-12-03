@@ -134,7 +134,20 @@ pub struct Routes(Vec<String>);
 
 impl Routes {
     pub fn of(workspace: &Workspace) -> Result<Self> {
-        Ok(Self(workspace.settings()?.route_commands))
+        let settings = workspace.settings()?;
+        let mut entries = settings.route_commands;
+        // User-defined `[[filters]]` (project or ~/.config/justless/filters.toml)
+        // automatically route through non-auto-approving hook paths unless excluded.
+        for rule in &settings.filters {
+            if !rule.command.is_empty() && rule.command.iter().all(|s| !s.is_empty()) {
+                let prefix = shlex::try_join(rule.command.iter().map(String::as_str))
+                    .unwrap_or_else(|_| rule.command.join(" "));
+                if !prefix.starts_with('^') && !entries.contains(&prefix) {
+                    entries.push(prefix);
+                }
+            }
+        }
+        Ok(Self(entries))
     }
 
     pub fn is_empty(&self) -> bool {

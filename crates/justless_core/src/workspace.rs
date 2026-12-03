@@ -114,26 +114,145 @@ pub const PROJECT_MARKERS: &[&str] = &[
     "CMakeLists.txt",
 ];
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceRule {
+    pub pattern: String,
+    pub with: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub command: Vec<String>,
-    pub omit: String,
+    #[serde(default)]
+    pub omit: Option<String>,
+    #[serde(default)]
+    pub keep: Option<String>,
+    #[serde(default)]
+    pub replace: Vec<ReplaceRule>,
+    #[serde(default)]
+    pub max_line_bytes: Option<usize>,
+    #[serde(default)]
+    pub on_empty: Option<String>,
+}
+
+pub struct CompiledRule {
+    pub omit: Option<Regex>,
+    pub keep: Option<Regex>,
+    pub replace: Vec<(Regex, String)>,
+    pub max_line_bytes: Option<usize>,
+    pub on_empty: Option<String>,
 }
 
 impl Rule {
-    pub fn validate(&self) -> Result<Regex> {
+    pub fn compile(&self) -> Result<CompiledRule> {
         ensure!(
             !self.command.is_empty() && self.command.iter().all(|s| !s.is_empty()),
             "filters.command needs a nonempty argv prefix"
         );
-        let regex = Regex::new(&self.omit).context("invalid filters.omit regex")?;
         ensure!(
-            !regex.is_match(""),
-            "filters.omit must not match empty text"
+            self.omit.is_some()
+                || self.keep.is_some()
+                || !self.replace.is_empty()
+                || self.max_line_bytes.is_some()
+                || self.on_empty.is_some(),
+            "filters entry needs at least one of omit, keep, replace, max_line_bytes or on_empty"
         );
-        Ok(regex)
+        let omit = match &self.omit {
+            Some(pattern) => {
+                let regex = Regex::new(pattern).context("invalid filters.omit regex")?;
+                ensure!(
+                    !regex.is_match(""),
+                    "filters.omit must not match empty text"
+                );
+                Some(regex)
+            }
+            None => None,
+        };
+        let keep = match &self.keep {
+            Some(pattern) => {
+                let regex = Regex::new(pattern).context("invalid filters.keep regex")?;
+                ensure!(
+                    !regex.is_match(""),
+                    "filters.keep must not match empty text"
+                );
+                Some(regex)
+            }
+            None => None,
+        };
+        let mut replace = Vec::with_capacity(self.replace.len());
+        for entry in &self.replace {
+            let regex =
+                Regex::new(&entry.pattern).context("invalid filters.replace.pattern regex")?;
+            ensure!(
+                !regex.is_match(""),
+                "filters.replace.pattern must not match empty text"
+            );
+            replace.push((regex, entry.with.clone()));
+        }
+        if let Some(limit) = self.max_line_bytes {
+            ensure!(limit >= 16, "filters.max_line_bytes must be at least 16");
+        }
+        Ok(CompiledRule {
+            omit,
+            keep,
+            replace,
+            max_line_bytes: self.max_line_bytes,
+            on_empty: self.on_empty.clone(),
+        })
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GlobalFiltersFile {
+    filters: Vec<Rule>,
+}
+
+/// Optional user-level custom filters file:
+/// `$XDG_CONFIG_HOME/justless/filters.toml`, or `~/.config/justless/filters.toml`
+/// (`%APPDATA%\justless\filters.toml` on Windows).
+pub fn user_filters_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("justless").join("filters.toml"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir).join("justless").join("filters.toml"));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("justless")
+                .join("filters.toml")
+        })
+}
+
+fn load_user_filters() -> Result<Vec<Rule>> {
+    let Some(path) = user_filters_path() else {
+        return Ok(Vec::new());
+    };
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {} metadata", path.display()));
+        }
+    };
+    ensure!(
+        metadata.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    let text = crate::text::read_regular_to_string_nofollow(&path)?;
+    let parsed = toml_edit::de::from_str::<GlobalFiltersFile>(&text)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(parsed.filters)
 }
 
 #[derive(Default, Deserialize)]
@@ -730,15 +849,27 @@ impl Workspace {
     }
 
     pub fn settings(&self) -> Result<Settings> {
+        let user_filters = load_user_filters()?;
         let path = self.root.join(".justless.toml");
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Settings {
+                    filters: user_filters,
+                    ..Settings::default()
+                });
+            }
             Err(error) => return Err(error).context("read .justless.toml metadata"),
         };
         ensure!(metadata.is_file(), ".justless.toml must be a regular file");
         let text = crate::text::read_regular_to_string_nofollow(&path)?;
-        let settings = toml_edit::de::from_str::<Settings>(&text).context("read .justless.toml")?;
+        let mut settings =
+            toml_edit::de::from_str::<Settings>(&text).context("read .justless.toml")?;
+        if !user_filters.is_empty() {
+            let mut merged = user_filters;
+            merged.extend(settings.filters);
+            settings.filters = merged;
+        }
         ensure!(
             settings.context_budget >= 128,
             "context_budget must be at least 128"

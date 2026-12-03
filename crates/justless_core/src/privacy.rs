@@ -9,19 +9,47 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+const TOKEN_TRIGGERS: &[&str] = &[
+    "A3T",
+    "AKIA",
+    "ASIA",
+    "ABIA",
+    "ACCA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xox",
+    "xapp-",
+    "sk-",
+    "sk_",
+    "rk_",
+    "npm_",
+    "pypi-AgEIcHlwaS5vcmc",
+    "AIza",
+    ".ey",
+    "-----BEGIN ",
+    "hooks.slack.com/",
+    "hf_",
+];
+
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
+        r"(?-u)",
         r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b",
         r"|\bgh[pousr]_[0-9A-Za-z]{36}\b",
-        r"|github_pat_\w{22,}",
-        r"|glpat-[\w-]{20}",
+        r"|github_pat_[A-Za-z0-9_]{22,}",
+        r"|glpat-[A-Za-z0-9_-]{20}",
         r"|xox[abposr]-[0-9A-Za-z-]{10,}",
-        r"|xapp-\d-",
+        r"|xapp-[0-9]-",
         r"|\bsk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}",
         r"|\b[sr]k_(?:live|test|prod)_[A-Za-z0-9]{10,}",
         r"|\bnpm_[A-Za-z0-9]{36}\b",
         r"|pypi-AgEIcHlwaS5vcmc",
-        r"|\bAIza[\w-]{35}\b",
+        r"|\bAIza[A-Za-z0-9_-]{35}\b",
         r"|\bey[A-Za-z0-9_-]{10,}\.ey[A-Za-z0-9_-]{10,}\.",
         r"|-----BEGIN [A-Z ]*PRIVATE KEY",
         r"|hooks\.slack\.com/",
@@ -29,11 +57,18 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("token patterns")
 });
+
+fn has_token(text: &str) -> bool {
+    text.len() >= 7
+        && TOKEN_TRIGGERS.iter().any(|trigger| text.contains(trigger))
+        && TOKENS.is_match(text)
+}
+
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         // user@host and e-mail addresses; a version such as pkg@1.2 is not a host.
-        r"[A-Za-z0-9._%+-]@[A-Za-z][A-Za-z0-9-]*",
-        r"|\b(?:\d{1,3}\.){3}\d{1,3}\b",
+        r"(?-u)[A-Za-z0-9._%+-]@[A-Za-z][A-Za-z0-9-]*",
+        r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
     ))
     .expect("address patterns")
 });
@@ -43,6 +78,9 @@ const DIST_TAGS: &[&str] = &[
 ];
 
 fn address(text: &str) -> bool {
+    if !text.contains('@') && text.bytes().filter(|&b| b == b'.').count() < 3 {
+        return false;
+    }
     ADDRESS.find_iter(text).any(|found| {
         let Some((_, host)) = found.as_str().split_once('@') else {
             return true;
@@ -630,7 +668,7 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
     if depth > MAX_SCREEN_DEPTH {
         return true;
     }
-    if TOKENS.is_match(raw) || raw.contains("://") || address(raw) {
+    if has_token(raw) || raw.contains("://") || address(raw) {
         return true;
     }
     if contains_ascii_ignore_case(raw, b"authorization:")
@@ -646,7 +684,7 @@ fn screen_at(raw: &str, env: &[String], root: Option<&Path>, depth: usize) -> bo
         .any(|word| {
             secret_assignment(word)
                 || json_secret_pair(word)
-                || TOKENS.is_match(word)
+                || has_token(word)
                 || word.contains("://")
                 || address(word)
                 || contains_ascii_ignore_case(word, b"authorization:")

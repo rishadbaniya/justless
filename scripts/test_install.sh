@@ -149,6 +149,23 @@ status=0
 check checkout '[ "$status" -eq 0 ] && cargo_ran checkout "install --locked --root ROOT --path $repo"'
 check checkout 'grep -qxF "$building" "$work/checkout/out"'
 
+run lite "" --lite --cli-only
+check lite '[ "$status" -eq 0 ] && cargo_ran lite "install --locked --root ROOT --no-default-features --git https://github.com/rishadbaniya/justless.git justless"'
+
+run core "" --core --cli-only
+check core '[ "$status" -eq 0 ] && cargo_ran core "install --locked --root ROOT --no-default-features --features lang-core --git https://github.com/rishadbaniya/justless.git justless"'
+
+# JUSTLESS_FEATURES selects custom Cargo feature packs.
+mkdir -p "$work/features/project"
+status=0
+(
+    cd "$work/features/project"
+    env PATH="$work/stub:$PATH" CARGO_INSTALL_ROOT="$work/features/root" CARGO_LOG="$work/features/cargo.log" \
+        FAKE_LOG="$work/features/fake.log" JUSTLESS_FEATURES="lang-core,lang-jvm" \
+        "$shell_path" -s -- --cli-only < "$repo/install.sh"
+) > "$work/features/out" 2>&1 || status=$?
+check features '[ "$status" -eq 0 ] && cargo_ran features "install --locked --root ROOT --no-default-features --features lang-core,lang-jvm --git https://github.com/rishadbaniya/justless.git justless"'
+
 run usage "" --unknown
 check usage '[ "$status" -eq 2 ] && grep -q "Usage:" "$work/usage/out" && [ ! -e "$work/usage/cargo.log" ]'
 

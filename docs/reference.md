@@ -515,12 +515,15 @@ The cap must be at least `max_output_bytes`, and the floor between 512 and `max_
 
 A `.justless.toml` with an unknown key or an invalid value stops every Justless command that reads it, including `justless run`, with an error. Until it is fixed, every hook leaves every command and its output as written, and the global hooks leave the project alone, so no command is routed into a run that would not start. `justless doctor` names the problem.
 
-Add `[[filters]]` entries to omit known noise from a command's preview. `command` is an argument prefix matched against the program name and its leading arguments. The longest matching prefix applies. `omit` is a regular expression tested against each trimmed line. Lines that look like failures, errors, warnings or assertions, and the four lines after them, are always kept. The full stream stays in the log. An entry replaces the progress lines Justless leaves out for that command on its own (see the list above).
+Add `[[filters]]` entries in `.justless.toml` (or user-wide in `$XDG_CONFIG_HOME/justless/filters.toml`, defaulting to `~/.config/justless/filters.toml`) to shape custom command previews. `command` is an argument prefix matched against the program name and its leading arguments; the longest matching prefix applies (project entries beat global entries on ties). Each entry may specify any combination of `omit` (drop matching lines), `keep` (keep only matching lines), `replace` (`[{ pattern = "...", with = "..." }]` regex substitutions), `max_line_bytes` (truncate retained lines >= 16 bytes), and `on_empty` (replacement message when all lines were filtered out). Lines that look like failures, errors, warnings or assertions, and the four lines after them, are always kept, and the full stream stays in the log. Custom `[[filters]]` commands automatically route in non-auto-approving hook paths (like `route_commands`) unless excluded. An entry replaces the built-in progress rule for that command.
 
 ```toml
 [[filters]]
 command = ["make"]
 omit = '^make\[\d+\]: (Entering|Leaving) directory'
+replace = [{ pattern = '^\[INFO\] ', with = '' }]
+max_line_bytes = 200
+on_empty = "ok"
 ```
 
 An empty prefix, an invalid expression or one that matches empty text stops the run with an error.
@@ -613,14 +616,16 @@ Run the installer from the project where you want hooks. With no arguments it de
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rishadbaniya/justless/main/install.sh | sh -s -- claude agy
-curl -fsSL https://raw.githubusercontent.com/rishadbaniya/justless/main/install.sh | sh -s -- --cli-only
+curl -fsSL https://raw.githubusercontent.com/rishadbaniya/justless/main/install.sh | sh -s -- --lite claude
+curl -fsSL https://raw.githubusercontent.com/rishadbaniya/justless/main/install.sh | sh -s -- --core --cli-only
 ```
 
-Justless publishes no prebuilt binaries. The installer builds it from source with `cargo install --locked`, which needs Rust 1.91 or newer ([rustup](https://rustup.rs)) and a C compiler for the Tree-sitter grammars. The first build takes a few minutes. Without `cargo` on `PATH`, the installer names what to install and stops. Running `install.sh` from a Justless checkout builds that checkout. Otherwise Cargo fetches the `main` branch from GitHub. On macOS or Linux with Homebrew, the build-from-source formula at `Formula/justless.rb` installs via Cargo as well (`brew install --HEAD Formula/justless.rb`).
+Justless publishes no prebuilt binaries. The installer builds it from source with `cargo install --locked`, which needs Rust 1.91 or newer ([rustup](https://rustup.rs)) and a C compiler for the Tree-sitter grammars. Pass `--lite` for a fast minimal build (`--no-default-features`: full command compaction and Rust/text graph with no Tree-sitter grammars or proxy) or `--core` (`lang-core` only). Without `cargo` on `PATH`, the installer names what to install and stops. Running `install.sh` from a Justless checkout builds that checkout. Otherwise Cargo fetches the `main` branch from GitHub. On macOS or Linux with Homebrew, the build-from-source formula at `Formula/justless.rb` installs via Cargo as well (`brew install --HEAD Formula/justless.rb`).
 
 | Variable | Effect |
 | --- | --- |
 | `JUSTLESS_VERSION` | Build tag `vX.Y.Z` instead of the `main` branch. |
+| `JUSTLESS_FEATURES` | Custom Cargo feature list (implies `--no-default-features`), e.g. `lang-core,lang-jvm`. |
 | `CARGO_INSTALL_ROOT`, `CARGO_HOME` | Choose the install prefix. |
 
 ### Build features

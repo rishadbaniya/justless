@@ -593,3 +593,55 @@ fn large_branch_tag_and_stash_outputs_compact_and_replay_accurately() {
     let stash_replayed = repo.replay(&stash_out, range(stash_fold));
     assert!(stash_replayed.contains("stash@{14}: "), "{stash_replayed}");
 }
+
+#[test]
+fn sub_budget_verbose_git_log_and_status_compact_with_exact_replay() {
+    let repo = Repo::with_commits(5);
+    let raw_log = repo.raw(&["log"]);
+    assert!(
+        raw_log.len() < 4096,
+        "expected sub-budget log: {}",
+        raw_log.len()
+    );
+    let log_out = repo.run(&["log"]);
+    assert_eq!(log_out.status.code(), Some(0));
+    let shown_log = text(&log_out.stdout);
+    assert!(
+        shown_log.len() + 64 < raw_log.len(),
+        "expected sub-budget git log compaction ({} vs {}):\n{shown_log}",
+        shown_log.len(),
+        raw_log.len()
+    );
+    let first_line = shown_log.lines().next().unwrap();
+    assert!(first_line.contains("t: change 5 [stdout:"), "{first_line}");
+    let replayed = repo.replay(&log_out, range(first_line));
+    assert!(replayed.contains("body line for change 5\n"), "{replayed}");
+
+    // Verbose `git status` under 4 KB with `(use "git ...")` hints strips the hints.
+    for path in ["a.txt", "b.txt", "c.txt"] {
+        repo.file(path, "v1\n");
+    }
+    git(&repo.root, &["add", "a.txt", "b.txt", "c.txt"]);
+    git(&repo.root, &["commit", "-q", "-m", "files"]);
+    repo.file("a.txt", "staged\n");
+    git(&repo.root, &["add", "a.txt"]);
+    repo.file("b.txt", "dirty\n");
+    repo.file("untracked.txt", "new\n");
+    let raw_status = repo.raw(&["status"]);
+    assert!(raw_status.len() < 4096, "{}", raw_status.len());
+    assert!(raw_status.contains("(use \"git "), "{raw_status}");
+    let status_out = repo.run(&["status"]);
+    assert_eq!(status_out.status.code(), Some(0));
+    let shown_status = text(&status_out.stdout);
+    assert!(
+        shown_status.len() + 64 < raw_status.len(),
+        "expected sub-budget git status compaction ({} vs {}):\n{shown_status}",
+        shown_status.len(),
+        raw_status.len()
+    );
+    lacks(&shown_status, "(use \"git ");
+    has(&shown_status, "1 staged · 1 modified · 1 untracked");
+    has(&shown_status, "a.txt");
+    has(&shown_status, "b.txt");
+    has(&shown_status, "untracked.txt");
+}

@@ -2185,8 +2185,31 @@ fn in_flight(directory: &std::path::Path, age_ms: u64) -> bool {
         None => {
             age_ms < UNLOCKED_MS
                 && match open_regular(&record) {
-                    Ok(file) => serde_json::from_reader::<_, State>(BufReader::new(file))
-                        .is_ok_and(|state| state.unfinished),
+                    Ok(mut file) => {
+                        let mut head = Vec::new();
+                        if io::Read::read_to_end(
+                            &mut io::Read::take(&mut file, INLINE_RECORD_CAP),
+                            &mut head,
+                        )
+                        .is_err()
+                        {
+                            return false;
+                        }
+                        // Finished records omit `unfinished` (`skip_serializing_if = Not::not`),
+                        // so a fast byte check skips JSON parsing for finished runs.
+                        if (head.len() as u64) < INLINE_RECORD_CAP {
+                            head.windows(12).any(|w| w == b"\"unfinished\"")
+                                && serde_json::from_slice::<State>(&head)
+                                    .is_ok_and(|state| state.unfinished)
+                        } else {
+                            open_regular(&record)
+                                .ok()
+                                .and_then(|f| {
+                                    serde_json::from_reader::<_, State>(BufReader::new(f)).ok()
+                                })
+                                .is_some_and(|state| state.unfinished)
+                        }
+                    }
                     Err(_) => age_ms < STARTING_MS,
                 }
         }
@@ -2198,6 +2221,82 @@ struct Stored {
     modified: u64,
     referenced: bool,
     files: Vec<(u64, u64, u64)>,
+}
+
+const PRUNE_STATE: &str = "prune-state.json";
+/// Small caps (tight budgets or tests) always run an exact full scan, which is
+/// already sub-millisecond with only a handful of runs.
+const FAST_PRUNE_MIN_RUNS: usize = 16;
+const FAST_PRUNE_MIN_BYTES: u64 = 1024 * 1024;
+/// Re-audit exact disk usage at least this often even while under the limits.
+const PRUNE_AUDIT_INTERVAL: usize = 64;
+/// Per-run upper-bound headroom for metadata files (`record.json`, `replays.json`,
+/// `recalls.json`) beyond raw stream lengths.
+const PRUNE_META_HEADROOM: u64 = 4096;
+
+#[derive(Default, Serialize, Deserialize)]
+struct PruneState {
+    upper_bytes: u64,
+    known_dirs: usize,
+    runs_since_audit: usize,
+    in_flight: bool,
+}
+
+fn load_prune_state(workspace: &Workspace) -> Option<PruneState> {
+    let bytes = justless_core::text::read_regular(&workspace.state.join(PRUNE_STATE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_prune_state(workspace: &Workspace, state: &PruneState) {
+    if let Ok(bytes) = serde_json::to_vec(state) {
+        let _ = fs::write(workspace.state.join(PRUNE_STATE), bytes);
+    }
+}
+
+/// Amortized retention check called after recording a single run under
+/// `capture.lock`. Skips the O(N_runs + N_baselines) disk scan when the run
+/// count, directory delta, and upper-bound byte counter guarantee nothing can
+/// exceed `max_runs` or `max_bytes`.
+pub fn prune_after_run(
+    workspace: &Workspace,
+    current: &str,
+    added_bytes: u64,
+    drained: bool,
+    max_runs: usize,
+    max_bytes: u64,
+) -> usize {
+    if !drained
+        && max_runs >= FAST_PRUNE_MIN_RUNS
+        && max_bytes >= FAST_PRUNE_MIN_BYTES
+        && let Some(mut state) = load_prune_state(workspace)
+        && !state.in_flight
+        && state.runs_since_audit < PRUNE_AUDIT_INTERVAL
+        && let Ok(entries) = fs::read_dir(workspace.state.join("runs"))
+    {
+        let dir_count = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("run-"))
+                    && entry.file_type().is_ok_and(|t| t.is_dir())
+            })
+            .count();
+        let added = added_bytes.saturating_add(PRUNE_META_HEADROOM);
+        let next_bytes = state.upper_bytes.saturating_add(added);
+        if dir_count <= max_runs
+            && dir_count == state.known_dirs.saturating_add(1)
+            && next_bytes <= max_bytes
+        {
+            state.upper_bytes = next_bytes;
+            state.known_dirs = dir_count;
+            state.runs_since_audit += 1;
+            save_prune_state(workspace, &state);
+            return 0;
+        }
+    }
+    prune(workspace, current, max_runs, max_bytes)
 }
 
 /// Delete the oldest runs beyond `max_runs` or `max_bytes`. The current run and runs
@@ -2224,6 +2323,7 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
             });
     let now = now_ms();
     let mut stored = Vec::new();
+    let mut in_flight_count = 0usize;
     for entry in entries.flatten() {
         let id = entry.file_name().to_string_lossy().into_owned();
         if !id.starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -2235,6 +2335,7 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
             .and_then(|meta| meta.modified())
             .map_or(now, millis);
         if id != current && in_flight(&directory, now.saturating_sub(modified)) {
+            in_flight_count += 1;
             continue;
         }
         let files = fs::read_dir(&directory)
@@ -2283,6 +2384,15 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
         bytes += size;
         held.extend(added.iter().map(|(device, inode, _)| (*device, *inode)));
     }
+    save_prune_state(
+        workspace,
+        &PruneState {
+            upper_bytes: bytes,
+            known_dirs: count + in_flight_count,
+            runs_since_audit: 0,
+            in_flight: in_flight_count > 0,
+        },
+    );
     deleted
 }
 

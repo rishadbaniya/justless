@@ -508,6 +508,22 @@ const PROGRESS: &[(&[&str], &str)] = &[
         &["turbo", "run", "build"],
         r"^(?:• Packages in scope:|• Running \S+ in \d+ packages?|• Remote caching |.+: cache hit, replaying logs )",
     ),
+    (
+        &["git", "push"],
+        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
+    ),
+    (
+        &["git", "pull"],
+        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
+    ),
+    (
+        &["git", "fetch"],
+        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
+    ),
+    (
+        &["git", "clone"],
+        r"^(?-u)(?:remote:\s+)?(?:(?:Enumerating|Counting|Compressing|Writing|Receiving|Updating files)(?:\s+objects)?:\s*[0-9]|Delta compression using up to [0-9]+ threads|Total [0-9]+ \(delta [0-9]+\)|Resolving deltas:\s*[0-9])",
+    ),
 ];
 
 /// The entry with the longest command that `words` start with, reading the
@@ -1006,6 +1022,26 @@ mod tests {
                 "web:build: cache hit, replaying logs 8a7b6c",
                 "Tasks:    4 successful, 4 total",
             ),
+            (
+                "git push origin main",
+                "Compressing objects: 100% (28/28), done.",
+                "   a1b2c3d..e4f5g6h  main -> main",
+            ),
+            (
+                "git pull",
+                "remote: Resolving deltas: 100% (18/18), completed with 10 local objects.",
+                "Fast-forward",
+            ),
+            (
+                "git fetch origin",
+                "Receiving objects: 100% (100/100), 1.23 MiB | 5.00 MiB/s, done.",
+                "From github.com:org/repo",
+            ),
+            (
+                "git clone https://example.com/repo.git",
+                "Updating files: 100% (50/50), done.",
+                "Cloning into 'repo'...",
+            ),
         ] {
             assert!(omitted(command, dropped), "{command}: {dropped}");
             assert!(!omitted(command, kept), "{command}: {kept}");
@@ -1041,7 +1077,8 @@ mod tests {
         assert!(Selection::for_run(&args, &[]).unwrap().built_in);
         let rules = [crate::filters::Rule {
             command: vec!["pip".into()],
-            omit: "^Looking in indexes".into(),
+            omit: Some("^Looking in indexes".into()),
+            ..Default::default()
         }];
         let selection = Selection::for_run(&args, &rules).unwrap();
         assert!(!selection.built_in);

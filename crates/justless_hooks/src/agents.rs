@@ -6515,4 +6515,41 @@ mod tests {
             "previewing mode must never write agy-notes"
         );
     }
+
+    #[test]
+    fn custom_filters_auto_route_in_non_approving_hooks_only() {
+        use super::{Agent, Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(
+            root.join(".justless.toml"),
+            "[[filters]]\ncommand = [\"just\", \"build\"]\nomit = \"^Downloading \"\n",
+        )
+        .unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        let agy_in = json!({
+            "cwd": root,
+            "workspacePaths": [root],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "just build --release"}}
+        });
+        let agy_out = super::preview_command(&ws, Agent::Agy, &agy_in)
+            .expect("[[filters]] command should route in Agy Tier 2");
+        assert_eq!(agy_out["decision"], "ask", "{agy_out}");
+        assert_eq!(
+            agy_out["overwrite"]["CommandLine"],
+            "justless run --hook -- just build --release"
+        );
+
+        let codex_in = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": root,
+            "tool_name": "Bash",
+            "tool_input": {"command": "just build --release"}
+        });
+        assert!(
+            super::preview_command(&ws, Agent::Codex, &codex_in).is_none(),
+            "Codex must never auto-approve [[filters]] commands"
+        );
+    }
 }

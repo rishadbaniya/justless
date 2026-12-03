@@ -21,31 +21,29 @@ use justless_reports::summary::{Parser, Summary};
 
 pub use justless_core::text::ANSI;
 pub use justless_core::text::{Stream, source_digest};
-static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:(?:-->|:::|at)\s+)?([^\r\n]+?):(\d+)(?::\d+)?")
-        .expect("source location pattern")
-});
 static PYTHON_SOURCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*File "([^"]+)", line (\d+)"#).expect("Python traceback pattern")
+    Regex::new(r#"^\s*File "([^"]+)", line ([0-9]+)"#).expect("Python traceback pattern")
 });
 static TYPESCRIPT_SOURCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*([^()\r\n]+)\((\d+),\s*\d+\):").expect("TypeScript diagnostic pattern")
+    Regex::new(r"^\s*([^()\r\n]+)\(([0-9]+),\s*[0-9]+\):").expect("TypeScript diagnostic pattern")
 });
 /// A compiler or checker error after a `path:line[:col]:` or `path(line,col):` prefix.
 static LOCATED_ERROR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\s*(?:[A-Za-z]:)?[^\s:()]+(?:(?::\d+){1,2}:|\(\d+(?:,\s*\d+)?\):)\s*(?:fatal error|error)\b",
+        r"^\s*(?:[A-Za-z]:)?[^\s:()]+(?:(?::[0-9]+){1,2}:|\([0-9]+(?:,\s*[0-9]+)?\):)\s*(?:fatal error|error)(?-u:\b)",
     )
     .expect("located error pattern")
 });
 /// An exception line such as `ValueError: bad input` or `TypeError: x is undefined`.
 static EXCEPTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[A-Za-z_][\w.]*\.)?(?:[A-Z]\w*)?(?:Error|Exception):(?:\s|$)")
-        .expect("exception pattern")
+    Regex::new(
+        r"^(?-u)(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:[A-Z][A-Za-z0-9_]*)?(?:Error|Exception):(?:\s|$)",
+    )
+    .expect("exception pattern")
 });
 /// A numbered source line under a rustc diagnostic, such as `42 |     call();`.
 static RUST_GUTTER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*\d+\s+\|").expect("source gutter pattern"));
+    LazyLock::new(|| Regex::new(r"^(?-u)\s*[0-9]+\s+\|").expect("source gutter pattern"));
 const SCAN_LINE_LIMIT: usize = 256 * 1024;
 
 pub fn diagnostic_excerpt(directory: &Path, diagnostic: &Diagnostic) -> Result<Vec<String>> {
@@ -1709,20 +1707,21 @@ impl Capture<'_> {
                 Grouping::Listing(listing) => listing
                     .finish(&run.family, max_bytes, previous, true)
                     .map(|(groups, summary)| (groups, Some(summary))),
-                // Output that fits takes the path it would take without one.
                 // Under `lossless_only`, only `git blame` reaches this arm and
                 // passing `usize::MAX` forces the full lossless table with zero
-                // elided lines.
+                // elided lines. Otherwise allow `gitview` to apply its own
+                // sub-budget compaction thresholds (e.g. verbose multi-line
+                // `git log` or long `git status` with usage hints).
                 Grouping::Git(view) => {
                     if lossless_only {
                         view.finish(usize::MAX).map(|view| (view, None))
                     } else {
-                        (!stdout_fits)
-                            .then(|| {
-                                view.finish(max_bytes.min(previews[0].1.len().saturating_sub(1)))
-                            })
-                            .flatten()
-                            .map(|view| (view, None))
+                        let limit = if stdout_fits {
+                            max_bytes
+                        } else {
+                            max_bytes.min(previews[0].1.len().saturating_sub(1))
+                        };
+                        view.finish(limit).map(|view| (view, None))
                     }
                 }
             }
@@ -1967,12 +1966,35 @@ impl Capture<'_> {
             report = true;
             run.replaced = Some("both".to_owned());
         } else if let Some((groups, summary)) = grouped {
-            // Search and listing groups replace a large stdout only. Smaller output stays
-            // verbatim, and stderr keeps messages such as unreadable directories.
-            if !stdout_fits
+            // Over budget: replace whenever non-empty (and strictly smaller for Git views).
+            // Under budget: account for the hook footer (including any `[reopen with
+            // justless --root ...]` line) so sub-budget compaction never causes a net
+            // byte increase.
+            // - Git views (`summary.is_none()`): `gitview` already opts in only when
+            //   sub-budget compaction is worthwhile (verbose multi-line `git log`, long
+            //   `git status` with usage hints or dense dirs, dense `git branch`).
+            // - Search & Listing (`summary.is_some()`): on direct hook-routed output of
+            //   at least 512 bytes, replace when grouping saves >=25% net of footer.
+            let raw_len = previews[0].1.len();
+            let footer_overhead = if agent_footer {
+                let cmd = workspace.justless();
+                64 + if cmd == "justless" { 0 } else { cmd.len() + 36 }
+            } else {
+                64
+            };
+            let replace_over =
+                !stdout_fits && !groups.is_empty() && (summary.is_some() || groups.len() < raw_len);
+            let replace_under = stdout_fits
                 && !groups.is_empty()
-                && (summary.is_some() || groups.len() < previews[0].1.len())
-            {
+                && if summary.is_none() {
+                    groups.len().saturating_add(footer_overhead) < raw_len
+                } else {
+                    direct
+                        && raw_len >= 512
+                        && groups.len().saturating_add(footer_overhead.max(96)) < raw_len
+                        && groups.len().saturating_mul(4) <= raw_len.saturating_mul(3)
+                };
+            if replace_over || replace_under {
                 previews[0].1 = fit_redacted(groups, max_bytes, redactor).into_bytes();
                 report = true;
                 run.replaced = Some("stdout".to_owned());
@@ -2237,7 +2259,14 @@ impl Capture<'_> {
             {
                 eprintln!("justless: could not update run baseline: {error:#}");
             }
-            history::prune(workspace, &run.id, retention.0, retention.1);
+            history::prune_after_run(
+                workspace,
+                &run.id,
+                run.raw_bytes,
+                run.drained,
+                retention.0,
+                retention.1,
+            );
         }
         drop(guard);
         Ok(((previews, report), footer, run))
@@ -3372,7 +3401,7 @@ impl Block {
             trace: Vec::new(),
             trace_overflow: 0,
             pending_blank: None,
-            compiler_located: LOCATED_ERROR.is_match(line),
+            compiler_located: is_located_error(line),
         }
     }
 
@@ -3777,6 +3806,18 @@ impl Section {
     }
 }
 
+/// Fast-prefiltered check for `LOCATED_ERROR`.
+#[inline]
+fn is_located_error(line: &str) -> bool {
+    line.contains("error") && line.contains(':') && LOCATED_ERROR.is_match(line)
+}
+
+/// Fast-prefiltered check for `EXCEPTION`.
+#[inline]
+fn is_exception(body: &str) -> bool {
+    (body.contains("Error:") || body.contains("Exception:")) && EXCEPTION.is_match(body)
+}
+
 /// Classify a line that can explain why a command failed.
 fn failure_tier(line: &str) -> Option<Tier> {
     let trimmed = line.trim_start();
@@ -3802,7 +3843,7 @@ fn failure_tier(line: &str) -> Option<Tier> {
     .iter()
     .any(|prefix| body.starts_with(prefix))
         || body.trim_end().ends_with("... FAILED")
-        || LOCATED_ERROR.is_match(line)
+        || is_located_error(line)
     {
         return Some(Tier::Failure);
     }
@@ -3820,7 +3861,7 @@ fn failure_tier(line: &str) -> Option<Tier> {
     .iter()
     .any(|prefix| body.starts_with(prefix));
     if trimmed.len() == line.len() {
-        (error || EXCEPTION.is_match(body)).then_some(Tier::Failure)
+        (error || is_exception(body)).then_some(Tier::Failure)
     } else {
         // Indented `error:` lines are also struct fields and diff context.
         error.then_some(Tier::Indented)
@@ -3846,17 +3887,58 @@ fn read_prefix(file: &mut impl BufRead, prefix: &mut Vec<u8>, limit: usize) -> i
     }
 }
 
+/// Zero-allocation parser equivalent to
+/// `^\s*(?:(?:-->|:::|at)\s+)?([^\r\n]+?):([0-9]+)(?::[0-9]+)?`.
+fn parse_source_line(candidate: &str) -> Option<(&str, usize)> {
+    let line = candidate.split(['\r', '\n']).next().unwrap_or("");
+    let trimmed = line.trim_start();
+    let after_prefix = trimmed
+        .strip_prefix("-->")
+        .or_else(|| trimmed.strip_prefix(":::"))
+        .or_else(|| trimmed.strip_prefix("at"))
+        .and_then(|tail| {
+            let next = tail.trim_start();
+            (next.len() < tail.len()).then_some(next)
+        });
+    fn find_in(s: &str) -> Option<(&str, usize)> {
+        let bytes = s.as_bytes();
+        let mut i = 1;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b':' && bytes[i + 1].is_ascii_digit() {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let line_no = s[start..end].parse().ok()?;
+                return Some((s[..i].trim(), line_no));
+            }
+            i += 1;
+        }
+        None
+    }
+    after_prefix.and_then(find_in).or_else(|| find_in(trimmed))
+}
+
 fn source_location(
     workspace: &Workspace,
     locations: &mut Locations,
     text: &str,
 ) -> Option<Location> {
-    if let Some(captures) = PYTHON_SOURCE
-        .captures(text)
-        .or_else(|| TYPESCRIPT_SOURCE.captures(text))
+    if text.contains("File \"")
+        && let Some(captures) = PYTHON_SOURCE.captures(text)
     {
         let start = captures[2].parse().ok()?;
         return locate(workspace, locations, &captures[1], start, start);
+    }
+    if text.contains("):")
+        && let Some(captures) = TYPESCRIPT_SOURCE.captures(text)
+    {
+        let start = captures[2].parse().ok()?;
+        return locate(workspace, locations, &captures[1], start, start);
+    }
+    if !text.contains(':') {
+        return None;
     }
     let candidate = if text.contains("panicked at ") {
         text.split_once("panicked at ")?.1
@@ -3867,9 +3949,7 @@ fn source_location(
     } else {
         text
     };
-    let captures = SOURCE.captures(candidate)?;
-    let start: usize = captures[2].parse().ok()?;
-    let name = captures.get(1)?.as_str().trim();
+    let (name, start) = parse_source_line(candidate)?;
     // A marker such as `[redacted:secret:1d0d]` looks like `name:line`.
     if name.contains("[redacted:") {
         return None;

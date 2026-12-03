@@ -42,23 +42,23 @@ const MAX_ACTIVE_TESTS: usize = 512;
 // ---------------------------------------------------------------------------
 
 static VOLATILE_TS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+    Regex::new(r"(?-u)[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?")
         .expect("volatile timestamp pattern")
 });
 static VOLATILE_UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+    Regex::new(r"(?i-u)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
         .expect("volatile uuid pattern")
 });
 static VOLATILE_HEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b0x[0-9a-f]{6,}\b").expect("volatile hex pattern"));
+    LazyLock::new(|| Regex::new(r"(?i-u)\b0x[0-9a-f]{6,}\b").expect("volatile hex pattern"));
 static VOLATILE_OFFSET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\+0x[0-9a-f]+\b").expect("volatile offset pattern"));
+    LazyLock::new(|| Regex::new(r"(?i-u)\+0x[0-9a-f]+\b").expect("volatile offset pattern"));
 static VOLATILE_TIME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s|sec|seconds?)\b")
+    Regex::new(r"\b[0-9]+(?:\.[0-9]+)?\s*(?:ns|us|µs|ms|s|sec|seconds?)\b")
         .expect("volatile time pattern")
 });
 static VOLATILE_GOROUTINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bgoroutine \d+\b").expect("volatile goroutine pattern"));
+    LazyLock::new(|| Regex::new(r"(?-u)\bgoroutine [0-9]+\b").expect("volatile goroutine pattern"));
 static EPHEMERAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:",
