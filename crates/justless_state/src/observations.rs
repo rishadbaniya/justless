@@ -13,14 +13,14 @@ use sha2::{Digest, Sha256};
 
 use crate::capture::{Counted, source_digest};
 use crate::history::{age, human_bytes, now_ms};
-use crate::workspace::{Workspace, private_dir};
+use justless_core::workspace::{Workspace, private_dir};
 
 pub fn commands() -> Vec<Command<'static>> {
     vec![
         Command::new("mask").about("Replace older tool outputs in an outbound model request with recoverable references")
-            .arg(crate::number("keep", "3", "Number of newest tool results to retain"))
-            .arg(crate::number("min-bytes", "1024", "Smallest result eligible for retirement"))
-            .arg(crate::number("trigger-bytes", "0", "Only retire once eligible tool data reaches this size"))
+            .arg(justless_core::cli_args::number("keep", "3", "Number of newest tool results to retain"))
+            .arg(justless_core::cli_args::number("min-bytes", "1024", "Smallest result eligible for retirement"))
+            .arg(justless_core::cli_args::number("trigger-bytes", "0", "Only retire once eligible tool data reaches this size"))
             .arg(Arg::new("keep-tool").long("keep-tool").value_name("NAME").multiple_occurrences(true))
             .arg(Arg::new("pin").long("pin").value_name("CALL_ID").multiple_occurrences(true))
             .arg(Arg::new("stats").long("stats").help("Write byte counts to stderr"))
@@ -30,7 +30,7 @@ pub fn commands() -> Vec<Command<'static>> {
             .arg(Arg::new("id").value_name("ID").help("Recall ID from a placeholder, or a tool_use ID the proxy archived"))
             .arg(Arg::new("tool-use").long("tool-use").value_name("TOOL_USE_ID").help("Print a result the proxy archived, by its tool_use ID"))
             .arg(Arg::new("list").long("list").value_name("TEXT").min_values(0).max_values(1).help("List archived tool results whose tool or call matches TEXT"))
-            .arg(crate::number("limit", "20", "Maximum rows for --list or matching lines for --grep"))
+            .arg(justless_core::cli_args::number("limit", "20", "Maximum rows for --list or matching lines for --grep"))
             .arg(Arg::new("from").long("from").value_name("N").help("First line to print, inclusive"))
             .arg(Arg::new("to").long("to").value_name("N").help("Last line to print, inclusive"))
             .arg(Arg::new("grep").long("grep").value_name("TEXT").help("Print only numbered lines that contain TEXT"))
@@ -102,7 +102,7 @@ fn archive_serialized(ws: &Workspace, bytes: &[u8]) -> Result<String> {
     }
 }
 
-pub(crate) fn archive(ws: &Workspace, value: &Value) -> Result<String> {
+pub fn archive(ws: &Workspace, value: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(value)?;
     archive_serialized(ws, &bytes)
 }
@@ -153,7 +153,7 @@ impl<'a> Selection<'a> {
             from,
             to,
             grep: args.value_of("grep"),
-            limit: crate::read_num(args, "limit", 1)?,
+            limit: justless_core::cli_args::read_num(args, "limit", 1)?,
         })
     }
 
@@ -224,7 +224,7 @@ fn print_json(value: &Value) -> Result<u64> {
     Ok(out.written)
 }
 
-pub(crate) fn valid_tool_use_id(id: &str) -> bool {
+pub fn valid_tool_use_id(id: &str) -> bool {
     (1..=200).contains(&id.len())
         && id
             .bytes()
@@ -241,7 +241,7 @@ fn tool_use_path(ws: &Workspace, id: &str) -> std::path::PathBuf {
 /// Archives one tool result under its tool_use ID. The first copy wins, so a result
 /// the client later trims stays recoverable. Returns whether a new entry was made.
 /// The call an archived result answered.
-pub(crate) struct ToolCall<'a> {
+pub struct ToolCall<'a> {
     pub id: &'a str,
     pub tool: &'a str,
     /// A one-line summary, such as a path, a command or a pattern.
@@ -258,7 +258,7 @@ fn input_text(input: &Value) -> String {
     text[..text.floor_char_boundary(512)].to_owned()
 }
 
-pub(crate) fn archive_tool_use(
+pub fn archive_tool_use(
     ws: &Workspace,
     call: &ToolCall,
     content: &Value,
@@ -1430,7 +1430,7 @@ fn clean_single_line(line: &str) -> String {
     sanitized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn redact_line(redactor: Option<&crate::redact::Redactor>, line: &str) -> String {
+fn redact_line(redactor: Option<&justless_core::redact::Redactor>, line: &str) -> String {
     let clean = clean_single_line(line);
     if clean.is_empty() || (clean.contains("-----BEGIN") && clean.contains("PRIVATE KEY")) {
         return String::new();
@@ -1544,7 +1544,10 @@ fn is_pass_summary(trimmed: &str) -> bool {
 
 /// Finds the highest-signal diagnostic or test-summary line in `text`, bounded
 /// to head + tail windows so multi-megabyte logs stay fast.
-fn extract_diagnostic(text: &str, redactor: Option<&crate::redact::Redactor>) -> Option<String> {
+fn extract_diagnostic(
+    text: &str,
+    redactor: Option<&justless_core::redact::Redactor>,
+) -> Option<String> {
     let mut pass_candidate: Option<&str> = None;
     let mut head_count = 0usize;
     let mut total_lines = 0usize;
@@ -1592,7 +1595,10 @@ fn extract_diagnostic(text: &str, redactor: Option<&crate::redact::Redactor>) ->
         .filter(|s| !s.is_empty())
 }
 
-fn extract_run_footer(text: &str, redactor: Option<&crate::redact::Redactor>) -> Option<String> {
+fn extract_run_footer(
+    text: &str,
+    redactor: Option<&justless_core::redact::Redactor>,
+) -> Option<String> {
     let mut non_empty_seen = 0usize;
     let mut matched: Option<(String, Option<String>)> = None;
     for line in text.lines().rev() {
@@ -1636,7 +1642,7 @@ fn extract_run_footer(text: &str, redactor: Option<&crate::redact::Redactor>) ->
 
 fn extract_outline_header(
     text: &str,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
 ) -> Option<String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let first_raw = lines.next()?;
@@ -1687,7 +1693,7 @@ fn extract_outline_header(
 
 /// Extracts a deterministic, redacted, single-line semantic cue purely from a
 /// retired result's text, or `None` for generic plain text.
-fn semantic_cue(text: &str, redactor: Option<&crate::redact::Redactor>) -> Option<String> {
+fn semantic_cue(text: &str, redactor: Option<&justless_core::redact::Redactor>) -> Option<String> {
     if let Some(cue) = extract_run_footer(text, redactor) {
         return Some(cue);
     }
@@ -1788,7 +1794,7 @@ fn build_stub(
     kind: &str,
     id: &str,
     original_bytes: usize,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
     superseded_target: Option<&TargetKey>,
 ) -> Result<Value> {
     let bare = wrap_stub(kind, format!("{PREFIX}{id}]"));
@@ -2072,7 +2078,7 @@ fn mask_request(
         changes.clear();
     }
     let count = changes.len();
-    let mut redactor: Option<Option<&crate::redact::Redactor>> = None;
+    let mut redactor: Option<Option<&justless_core::redact::Redactor>> = None;
     for (path, change) in changes {
         let original = request.pointer_mut(path).context("missing result field")?;
         let (before_bytes, next) = match change {
@@ -2086,7 +2092,8 @@ fn mask_request(
                 let serialized = serde_json::to_vec(original)?;
                 debug_assert_eq!(serialized.len(), bytes);
                 let id = archive_serialized(ws, &serialized)?;
-                let redactor = *redactor.get_or_insert_with(|| crate::redact::for_workspace(ws));
+                let redactor =
+                    *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
                 let stub = build_stub(original, kind, &id, bytes, redactor, superseded)?;
                 (bytes, stub)
             }
@@ -2125,9 +2132,9 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches) -> Result<()> {
         return Ok(io::stdout().lock().write_all(&input)?);
     }
     let opts = MaskOptions {
-        keep: crate::read_num(args, "keep", 0)?,
-        minimum: crate::read_num(args, "min-bytes", 0)?,
-        trigger: crate::read_num(args, "trigger-bytes", 0)?,
+        keep: justless_core::cli_args::read_num(args, "keep", 0)?,
+        minimum: justless_core::cli_args::read_num(args, "min-bytes", 0)?,
+        trigger: justless_core::cli_args::read_num(args, "trigger-bytes", 0)?,
         restore,
         pins: args.values_of("pin").into_iter().flatten().collect(),
         keep_tools: args.values_of("keep-tool").into_iter().flatten().collect(),
@@ -2679,7 +2686,7 @@ mod tests {
             "",
             &id,
             orig_bytes,
-            crate::redact::for_workspace(&ws),
+            justless_core::redact::for_workspace(&ws),
             None,
         )
         .unwrap();

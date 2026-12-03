@@ -40,12 +40,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::history::{net_bytes, now_ms};
-use crate::tokens_core::Content;
-use crate::workspace::{Workspace, lock_state, private_dir, write_text};
+use justless_core::tokens_core::Content;
+use justless_core::workspace::{Workspace, lock_state, private_dir, write_text};
 
 /// The command `init --statusline` installs. Other setup code matches it to tell
 /// a Justless status line from the user's own.
-pub(crate) const COMMAND: &str = "justless statusline";
+pub const COMMAND: &str = "justless statusline";
 /// What the status line prints when it cannot read the project.
 const FALLBACK: &str = "justless";
 /// How much of a transcript is read to find when its session began.
@@ -714,7 +714,7 @@ struct Replacement<'a> {
 /// The digest that names a Claude Code session's files, the same one its hooks
 /// pass to routed commands as `--session`.
 fn session_digest(session: &str) -> String {
-    crate::text::source_digest(session.as_bytes())[..24].to_owned()
+    justless_core::text::source_digest(session.as_bytes())[..24].to_owned()
 }
 
 /// Each session's replacements are appended to their own file, named by its
@@ -732,7 +732,7 @@ fn roots_file(state: &Path, digest: &str) -> PathBuf {
 /// Appends `bytes` to a file in a state directory, creating it but never
 /// following a link. One short write per call, so concurrent writers do not
 /// interleave lines.
-pub(crate) fn append(path: &Path, bytes: &[u8]) -> Option<()> {
+pub fn append(path: &Path, bytes: &[u8]) -> Option<()> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -982,7 +982,7 @@ enum Plan {
 /// Read-only audit of Claude Code's `statusLine` setting for `workspace`,
 /// checked in Claude Code's settings precedence order (local, project, user).
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Audit {
+pub enum Audit {
     /// A Justless status line applies, from `label`.
     Installed { label: String },
     /// Another status line in `label` takes precedence (optionally shadowing a
@@ -999,7 +999,7 @@ pub(crate) enum Audit {
 
 /// Checks Claude Code's local, project and user settings for `statusLine`
 /// without writing anything.
-pub(crate) fn audit(workspace: &Workspace) -> Audit {
+pub fn audit(workspace: &Workspace) -> Audit {
     let directory = workspace.root.join(".claude");
     let project = directory.join("settings.json");
     let local = workspace.root.join(LOCAL);

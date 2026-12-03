@@ -15,12 +15,12 @@ use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 
 use crate::history;
-use crate::summary::{Parser, Summary};
-use crate::view_util::{StreamRangeTag, any_eq_ascii_ci, short_slice, strip_ansi_cow};
-use crate::workspace::{Location, Workspace, lock_state, private_dir, write_json};
+use justless_core::view_util::{StreamRangeTag, any_eq_ascii_ci, short_slice, strip_ansi_cow};
+use justless_core::workspace::{Location, Workspace, lock_state, private_dir, write_json};
+use justless_reports::summary::{Parser, Summary};
 
-pub(crate) use crate::text::ANSI;
-pub use crate::text::{Stream, source_digest};
+pub use justless_core::text::ANSI;
+pub use justless_core::text::{Stream, source_digest};
 static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:(?:-->|:::|at)\s+)?([^\r\n]+?):(\d+)(?::\d+)?")
         .expect("source location pattern")
@@ -53,7 +53,8 @@ pub fn diagnostic_excerpt(directory: &Path, diagnostic: &Diagnostic) -> Result<V
     let start = diagnostic.log_line.saturating_sub(2).max(1);
     let end = diagnostic.log_line.saturating_add(2);
     let mut excerpt = Vec::new();
-    let mut file = crate::redact::Reader::new(file, crate::redact::for_archive(directory));
+    let mut file =
+        justless_core::redact::Reader::new(file, justless_core::redact::for_archive(directory));
     let mut raw = Vec::new();
     for line in 1..=end {
         if !read_prefix(&mut file, &mut raw, SCAN_LINE_LIMIT)? {
@@ -142,7 +143,7 @@ pub struct Run {
     pub session: String,
     /// Secrets replaced in the previews; absent when redaction was off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redaction: Option<crate::redact::Found>,
+    pub redaction: Option<justless_core::redact::Found>,
     pub diagnostics: Vec<Diagnostic>,
     pub source_digests: BTreeMap<String, String>,
     /// Bytes each stream held when the command exited. A background process can keep
@@ -178,9 +179,9 @@ impl Run {
     /// Whether the run failed or may have. A pipe or a list that the Bash
     /// post-command hook recorded keeps the whole line's status, which can hide
     /// a failure.
-    pub(crate) fn may_have_failed(&self) -> bool {
+    pub fn may_have_failed(&self) -> bool {
         self.status != 0
-            || crate::text::exit_status_label(
+            || justless_core::text::exit_status_label(
                 self.status,
                 &self.note,
                 &self.label,
@@ -254,7 +255,7 @@ pub fn locate_run(workspace: &Workspace, id: &str) -> Result<(Option<Workspace>,
     if !local.to_string().starts_with("unknown run ID") {
         return Err(local);
     }
-    for entry in crate::registry::projects() {
+    for entry in justless_core::registry::projects() {
         if entry.root == workspace.root || !entry.root.join(".justless/runs").join(id).is_dir() {
             continue;
         }
@@ -270,14 +271,14 @@ pub fn locate_run(workspace: &Workspace, id: &str) -> Result<(Option<Workspace>,
 
 /// Apply the compaction floor to `text`, leaving failure blocks intact.
 pub fn compact_floor(text: &str) -> Option<String> {
-    crate::floor::compact_with(text, None, None, failure_lines)
+    justless_views::floor::compact_with(text, None, None, failure_lines)
 }
 
 /// Apply the compaction floor to a captured stream whose workspace root and
 /// stream name are known, collapsing external stack frames with exact archive
 /// line pointers while leaving failure blocks intact.
 pub fn compact_floor_stream(text: &str, workspace_root: &Path, stream: &str) -> Option<String> {
-    crate::floor::compact_with(text, Some(workspace_root), Some(stream), failure_lines)
+    justless_views::floor::compact_with(text, Some(workspace_root), Some(stream), failure_lines)
 }
 
 /// How a capture is labelled, started and previewed. `execute` passes `run`'s flags.
@@ -366,12 +367,12 @@ pub fn execute_shaped(workspace: &Workspace, args: &[OsString], shape: Shape<'_>
     let explicit_budget = !crate::adaptive::take_advised(workspace, args, max_bytes);
 
     let settings = workspace.settings()?;
-    let selection = crate::filters::Selection::for_run(args, &settings.filters)?;
-    let redactor = crate::redact::for_run(workspace)?;
+    let selection = justless_shell::filters::Selection::for_run(args, &settings.filters)?;
+    let redactor = justless_core::redact::for_run(workspace)?;
     let words: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     // A recursive grep would otherwise read the archived logs, including the stdout
     // file it is writing.
-    if let Some(exclude) = crate::search::exclude_state(&words) {
+    if let Some(exclude) = justless_reports::search::exclude_state(&words) {
         command.arg(exclude);
     }
     command.args(&args[1..]);
@@ -386,7 +387,7 @@ pub fn execute_shaped(workspace: &Workspace, args: &[OsString], shape: Shape<'_>
             return Ok(uncaptured(&mut command, &args[0]));
         }
     };
-    let merged = crate::merge::joins(merge, selection.profile);
+    let merged = justless_shell::merge::joins(merge, selection.profile);
     let (status, exited) = match spawn {
         Some(spawn) => (archive.run_with(spawn, settings.max_run_bytes)?, None),
         None => {
@@ -456,15 +457,15 @@ pub fn execute_shaped(workspace: &Workspace, args: &[OsString], shape: Shape<'_>
 }
 
 /// How stats, history and resume label a run of `args`.
-fn family_of(args: &[OsString], selection: &crate::filters::Selection) -> String {
+fn family_of(args: &[OsString], selection: &justless_shell::filters::Selection) -> String {
     match selection.profile {
         Some(
-            crate::filters::Profile::Lint
-            | crate::filters::Profile::Search
-            | crate::filters::Profile::Listing,
-        ) => crate::filters::tool_label(args),
+            justless_shell::filters::Profile::Lint
+            | justless_shell::filters::Profile::Search
+            | justless_shell::filters::Profile::Listing,
+        ) => justless_shell::filters::tool_label(args),
         Some(profile) => profile.label().to_owned(),
-        None => crate::summary::family(args),
+        None => justless_reports::summary::family(args),
     }
 }
 
@@ -529,7 +530,7 @@ pub fn record(
     )
 }
 
-pub(crate) fn record_with_pieces(
+pub fn record_with_pieces(
     workspace: &Workspace,
     args: &[OsString],
     output: &[u8],
@@ -552,7 +553,7 @@ pub(crate) fn record_with_pieces(
 /// `record_with_pieces`, for output that can stop in the middle of an item, as
 /// `| head` can leave a patch (`ends_early`). A patch report then marks a last
 /// hunk that stops short of its header's line counts.
-pub(crate) fn record_cut(
+pub fn record_cut(
     workspace: &Workspace,
     args: &[OsString],
     output: &[u8],
@@ -563,8 +564,8 @@ pub(crate) fn record_cut(
 ) -> Result<Recorded> {
     ensure!(!args.is_empty(), "no command to record");
     let settings = workspace.settings()?;
-    let selection = crate::filters::Selection::for_run(args, &settings.filters)?;
-    let redactor = crate::redact::for_run(workspace)?;
+    let selection = justless_shell::filters::Selection::for_run(args, &settings.filters)?;
+    let redactor = justless_core::redact::for_run(workspace)?;
     let words: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     let family = if origin.outline.is_some() {
         origin.label.clone()
@@ -960,13 +961,15 @@ impl Archive {
 
     /// Print both complete streams from the open handles, with secrets replaced as
     /// in a preview. Returns the last byte printed.
-    fn replay(&self, redactor: Option<&crate::redact::Redactor>) -> Option<u8> {
+    fn replay(&self, redactor: Option<&justless_core::redact::Redactor>) -> Option<u8> {
         let mut last = None;
         for (stream, mut file) in Stream::BOTH.into_iter().zip(&self.readers) {
-            match file
-                .seek(SeekFrom::Start(0))
-                .and_then(|_| copy_out(&mut crate::redact::Reader::new(file, redactor), stream))
-            {
+            match file.seek(SeekFrom::Start(0)).and_then(|_| {
+                copy_out(
+                    &mut justless_core::redact::Reader::new(file, redactor),
+                    stream,
+                )
+            }) {
                 Ok((byte, _)) => last = byte.or(last),
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
                 Err(error) => eprintln!("justless: could not replay {}: {error}", stream.name()),
@@ -1436,7 +1439,7 @@ struct Capture<'a> {
     workspace: &'a Workspace,
     args: &'a [OsString],
     words: &'a [&'a str],
-    selection: &'a crate::filters::Selection,
+    selection: &'a justless_shell::filters::Selection,
     max_bytes: usize,
     /// `max_bytes` was supplied explicitly rather than chosen by `adaptive`.
     explicit_budget: bool,
@@ -1451,7 +1454,7 @@ struct Capture<'a> {
     /// The command wrote both streams to the stdout archive.
     merged: bool,
     /// Replaces secrets in what the agent sees; the archive keeps the original bytes.
-    redactor: Option<&'a crate::redact::Redactor>,
+    redactor: Option<&'a justless_core::redact::Redactor>,
     /// The most runs and archive bytes to keep.
     retention: (usize, u64),
     /// Output another program captured, recorded after its command ran.
@@ -1519,7 +1522,7 @@ impl Capture<'_> {
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let argv_withheld = crate::privacy::withhold_command(&argv);
+        let argv_withheld = justless_core::privacy::withhold_command(&argv);
         let mut run = Run {
             pieces: pieces.to_vec(),
             status,
@@ -1540,12 +1543,12 @@ impl Capture<'_> {
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             session: session.to_owned(),
-            redaction: redactor.map(|r| crate::redact::Found::new(r.fingerprint())),
+            redaction: redactor.map(|r| justless_core::redact::Found::new(r.fingerprint())),
             ..Run::unfinished(archive.id(), &family, "", hook)
         };
         // A file's content, as `git show REV:PATH` prints it, is no patch or commit
         // whatever it holds.
-        let prints_file = crate::floor::prints_file(words);
+        let prints_file = justless_views::floor::prints_file(words);
         let mut parser = Parser::new(
             if prints_file { "" } else { &run.family },
             selection.profile,
@@ -1555,29 +1558,30 @@ impl Capture<'_> {
         }
         let mut lint = if lossless_only {
             None
-        } else if selection.profile == Some(crate::filters::Profile::Lint) {
-            Some(crate::lint::Lint::new(&workspace.root))
+        } else if selection.profile == Some(justless_shell::filters::Profile::Lint) {
+            Some(justless_reports::lint::Lint::new(&workspace.root))
         } else {
-            known_lint_tool(words).map(|tool| crate::lint::Lint::for_tool(&workspace.root, tool))
+            known_lint_tool(words)
+                .map(|tool| justless_reports::lint::Lint::for_tool(&workspace.root, tool))
         };
         let mut grouping = if lossless_only {
             (!merged && origin.is_none() && !ends_early)
-                .then(|| crate::gitview::View::select(words, max_bytes))
+                .then(|| justless_reports::gitview::View::select(words, max_bytes))
                 .flatten()
-                .filter(|view| matches!(view, crate::gitview::View::Blame(_)))
+                .filter(|view| matches!(view, justless_reports::gitview::View::Blame(_)))
                 .map(Grouping::Git)
         } else {
             match selection.profile {
-                Some(crate::filters::Profile::Search) => Some(Grouping::Search(
-                    crate::search::Search::new(&workspace.cwd, words),
+                Some(justless_shell::filters::Profile::Search) => Some(Grouping::Search(
+                    justless_reports::search::Search::new(&workspace.cwd, words),
                 )),
-                Some(crate::filters::Profile::Listing) => {
-                    Some(Grouping::Listing(crate::listing::Listing::new(words)))
-                }
+                Some(justless_shell::filters::Profile::Listing) => Some(Grouping::Listing(
+                    justless_reports::listing::Listing::new(words),
+                )),
                 // A joined stderr, output another program cut or recorded, or a
                 // stream cut short would make the counts of a log or status wrong.
                 None if !merged && origin.is_none() && !ends_early => {
-                    crate::gitview::View::select(words, max_bytes).map(Grouping::Git)
+                    justless_reports::gitview::View::select(words, max_bytes).map(Grouping::Git)
                 }
                 _ => None,
             }
@@ -1592,7 +1596,7 @@ impl Capture<'_> {
         // decodes to the same data is smaller (see `json_view`), so the floor leaves
         // its stdout. Claude Code's post-run hook, which records such a command after
         // it ran (`origin`), keeps the floor.
-        let json = origin.is_none() && crate::filters::json_output(words);
+        let json = origin.is_none() && justless_shell::filters::json_output(words);
         // Whether each stream, after redaction, fits the budget and is shown whole,
         // and how many secrets it held.
         let mut fit_whole = [true; 2];
@@ -1683,10 +1687,10 @@ impl Capture<'_> {
         let clean = lint
             .as_ref()
             .filter(|_| status == 0 && run.produced_bytes.is_empty())
-            .and_then(|lint| lint.clean(&crate::filters::tool_label(args)));
+            .and_then(|lint| lint.clean(&justless_shell::filters::tool_label(args)));
         let lint = lint.and_then(|lint| {
             lint.finish(
-                &crate::filters::tool_label(args),
+                &justless_shell::filters::tool_label(args),
                 max_bytes,
                 previous.as_ref().map(|r| (r.id.as_str(), &r.summary)),
             )
@@ -1762,20 +1766,23 @@ impl Capture<'_> {
         let locks = (!lossless_only
             && !merged
             && run.produced_bytes.is_empty()
-            && crate::lockdiff::applies(words))
+            && justless_reports::lockdiff::applies(words))
         .then(|| {
             read_redacted_text(
                 &archive.readers[0],
                 lengths[0],
-                crate::lockdiff::LIMIT,
+                justless_reports::lockdiff::LIMIT,
                 redactor,
                 secrets[0] > 0,
             )
         })
         .flatten()
         .map(|patch| {
-            let sections =
-                crate::lockdiff::sections_with_redactor(&patch, &workspace.cwd, redactor);
+            let sections = justless_reports::lockdiff::sections_with_redactor(
+                &patch,
+                &workspace.cwd,
+                redactor,
+            );
             (patch, sections)
         })
         .filter(|(_, sections)| !sections.is_empty());
@@ -1784,7 +1791,7 @@ impl Capture<'_> {
         let lock_view = locks
             .as_ref()
             .filter(|_| previous.is_none())
-            .map(|(patch, sections)| crate::lockdiff::view(patch, sections))
+            .map(|(patch, sections)| justless_reports::lockdiff::view(patch, sections))
             .filter(|view| (view.len() as u64) < lengths[0] && view.len() <= max_bytes);
         let mut flags_shown = false;
         let mut notice = false;
@@ -1821,11 +1828,11 @@ impl Capture<'_> {
             )
         };
         let polyglot_report = {
-            use crate::polyglot_tests::Runner as PR;
+            use justless_reports::polyglot_tests::Runner as PR;
             if !lossless_only
                 && run.produced_bytes.is_empty()
                 && selection.profile.is_none()
-                && let Some(runner) = crate::polyglot_tests::runner_for_words(words)
+                && let Some(runner) = justless_reports::polyglot_tests::runner_for_words(words)
                 && (!merged
                     || matches!(
                         runner,
@@ -1843,7 +1850,13 @@ impl Capture<'_> {
                     ))
             {
                 read_pair(true).and_then(|[out, err]| {
-                    crate::polyglot_tests::format(runner, &out, &err, Some(run.status), max_bytes)
+                    justless_reports::polyglot_tests::format(
+                        runner,
+                        &out,
+                        &err,
+                        Some(run.status),
+                        max_bytes,
+                    )
                 })
             } else {
                 None
@@ -1854,7 +1867,7 @@ impl Capture<'_> {
             run.summary.items = poly
                 .items
                 .iter()
-                .map(crate::polyglot_tests::FailureItem::to_summary_item)
+                .map(justless_reports::polyglot_tests::FailureItem::to_summary_item)
                 .collect();
         }
         if lossless_only {
@@ -1888,8 +1901,8 @@ impl Capture<'_> {
                 .or_else(|| {
                     (can_data && !prints_file)
                         .then(|| {
-                            read_stdout(crate::tableview::LIMIT as u64)
-                                .and_then(|t| crate::tableview::format(&t, usize::MAX))
+                            read_stdout(justless_views::tableview::LIMIT as u64)
+                                .and_then(|t| justless_views::tableview::format(&t, usize::MAX))
                                 .filter(|v| better(v.len()))
                                 .map(|v| (v.into_bytes(), false))
                         })
@@ -1898,8 +1911,8 @@ impl Capture<'_> {
                 .or_else(|| {
                     (can_data && !prints_file)
                         .then(|| {
-                            read_stdout(crate::csvview::LIMIT as u64)
-                                .and_then(|t| crate::csvview::format(&t, usize::MAX))
+                            read_stdout(justless_views::csvview::LIMIT as u64)
+                                .and_then(|t| justless_views::csvview::format(&t, usize::MAX))
                                 .filter(|v| better(v.len()))
                                 .map(|v| (v.into_bytes(), false))
                         })
@@ -1981,7 +1994,7 @@ impl Capture<'_> {
             let summary = match &locks {
                 Some((_, sections)) if previous.is_none() && run.summary.kind == "diff" => {
                     flags_shown = true;
-                    crate::lockdiff::summarize(&run.summary, sections, max_bytes / 4)
+                    justless_reports::lockdiff::summarize(&run.summary, sections, max_bytes / 4)
                 }
                 _ => summary,
             };
@@ -1994,7 +2007,7 @@ impl Capture<'_> {
         } else if run.produced_bytes.is_empty()
             && is_log_stream(words, selection.profile)
             && let Some(folded) = read_pair(false)
-                .and_then(|[out, err]| crate::logview::format(&out, &err, max_bytes))
+                .and_then(|[out, err]| justless_views::logview::format(&out, &err, max_bytes))
             && (fit_whole.contains(&false) || folded.len() + 64 < shown)
         {
             previews[0].1 = folded.into_bytes();
@@ -2002,9 +2015,15 @@ impl Capture<'_> {
             report = true;
             run.replaced = Some("both".to_owned());
         } else if run.produced_bytes.is_empty()
-            && crate::buildkit::is_build_command(words)
+            && justless_views::buildkit::is_build_command(words)
             && let Some(view) = read_pair(true).and_then(|[out, err]| {
-                crate::buildkit::format_for_command(words, &out, &err, Some(run.status), max_bytes)
+                justless_views::buildkit::format_for_command(
+                    words,
+                    &out,
+                    &err,
+                    Some(run.status),
+                    max_bytes,
+                )
             })
             && (fit_whole.contains(&false) || view.len() + 64 < shown)
         {
@@ -2028,26 +2047,27 @@ impl Capture<'_> {
             // as tables. A stream that fits takes a view only when it saves more than the footer.
             let can_data = origin.is_none_or(|o| o.outline.is_none()) && (direct || !stdout_fits);
             let picked = try_rep(
-                crate::deptree::is_supported(words)
+                justless_views::deptree::is_supported(words)
                     .then(|| {
-                        read_stdout(VIEW_LIMIT)
-                            .and_then(|t| crate::deptree::format_words(words, &t, max_bytes))
+                        read_stdout(VIEW_LIMIT).and_then(|t| {
+                            justless_views::deptree::format_words(words, &t, max_bytes)
+                        })
                     })
                     .flatten(),
             )
             .or_else(|| try_rep(extra_inventory_view(words, &read_stdout, max_bytes)))
             .or_else(|| {
                 try_rep(
-                    crate::cli_views::kind_tag(words)
+                    justless_views::cli_views::kind_tag(words)
                         .and_then(|_| read_stdout(VIEW_LIMIT))
-                        .and_then(|t| crate::cli_views::format(words, &t, max_bytes)),
+                        .and_then(|t| justless_views::cli_views::format(words, &t, max_bytes)),
                 )
             })
             .or_else(|| {
                 try_rep(
-                    crate::cloud_views::kind_tag(words)
+                    justless_views::cloud_views::kind_tag(words)
                         .and_then(|_| read_stdout(VIEW_LIMIT))
-                        .and_then(|t| crate::cloud_views::format(words, &t, max_bytes)),
+                        .and_then(|t| justless_views::cloud_views::format(words, &t, max_bytes)),
                 )
             })
             .or_else(|| {
@@ -2068,8 +2088,8 @@ impl Capture<'_> {
             .or_else(|| {
                 (can_data && !prints_file)
                     .then(|| {
-                        read_stdout(crate::tableview::LIMIT as u64)
-                            .and_then(|t| crate::tableview::format(&t, max_bytes))
+                        read_stdout(justless_views::tableview::LIMIT as u64)
+                            .and_then(|t| justless_views::tableview::format(&t, max_bytes))
                             .filter(|v| better(v.len()))
                             .map(|v| (v.into_bytes(), false))
                     })
@@ -2096,7 +2116,7 @@ impl Capture<'_> {
         if let Some((_, sections)) = &locks
             && !flags_shown
         {
-            let flags = crate::lockdiff::flag_lines(sections, max_bytes / 4);
+            let flags = justless_reports::lockdiff::flag_lines(sections, max_bytes / 4);
             if !flags.is_empty() {
                 let flags = match redactor {
                     Some(r) => r.text(&flags).into_owned(),
@@ -2212,7 +2232,8 @@ impl Capture<'_> {
             archive.share(&workspace.state.join("runs").join(&prior.id), prior, &run);
         }
         if guard.is_some() {
-            if !window && let Err(error) = crate::workspace::write_text(&baseline, &run.id) {
+            if !window && let Err(error) = justless_core::workspace::write_text(&baseline, &run.id)
+            {
                 eprintln!("justless: could not update run baseline: {error:#}");
             }
             history::prune(workspace, &run.id, retention.0, retention.1);
@@ -2229,7 +2250,7 @@ fn redacted_copy(
     mut file: &File,
     length: u64,
     directory: &Path,
-    redactor: &crate::redact::Redactor,
+    redactor: &justless_core::redact::Redactor,
 ) -> Result<tempfile::NamedTempFile> {
     let mut copy = Builder::new()
         .prefix(".redacted-")
@@ -2237,7 +2258,7 @@ fn redacted_copy(
         .context("create a redacted copy of stdout")?;
     file.seek(SeekFrom::Start(0))?;
     io::copy(
-        &mut crate::redact::Reader::new(file.take(length), Some(redactor)),
+        &mut justless_core::redact::Reader::new(file.take(length), Some(redactor)),
         copy.as_file_mut(),
     )
     .context("write a redacted copy of stdout")?;
@@ -2248,8 +2269,8 @@ fn redacted_copy(
 struct Shown<'a> {
     /// Print the agent footer.
     agent: bool,
-    selection: &'a crate::filters::Selection,
-    redactor: Option<&'a crate::redact::Redactor>,
+    selection: &'a justless_shell::filters::Selection,
+    redactor: Option<&'a justless_core::redact::Redactor>,
     /// The unchanged notice replaced the previews.
     notice: bool,
     /// Both streams have output that a `--merge` run kept apart.
@@ -2319,7 +2340,7 @@ fn footer(
     // A search that matched nothing exits 1 with no output; that is an answer, not a failure.
     let empty_search = run.status == 1
         && run.raw_bytes == 0
-        && shown.selection.profile == Some(crate::filters::Profile::Search);
+        && shown.selection.profile == Some(justless_shell::filters::Profile::Search);
     let separator = separator(
         previews
             .iter()
@@ -2380,15 +2401,15 @@ fn read_text(mut file: &File, length: u64, limit: u64) -> Option<String> {
 
 /// Whether `words` / `profile` runs a structured container, Kubernetes or
 /// systemd log command eligible for `logview` template folding.
-fn is_log_stream(words: &[&str], profile: Option<crate::filters::Profile>) -> bool {
-    if profile == Some(crate::filters::Profile::Logs) {
+fn is_log_stream(words: &[&str], profile: Option<justless_shell::filters::Profile>) -> bool {
+    if profile == Some(justless_shell::filters::Profile::Logs) {
         return true;
     }
-    let Some(unwrapped) = crate::wrappers::hook_effective(words) else {
+    let Some(unwrapped) = justless_shell::wrappers::hook_effective(words) else {
         return false;
     };
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
-    let tool = crate::filters::unwrap_tool(&refs);
+    let tool = justless_shell::filters::unwrap_tool(&refs);
     tool.first()
         .and_then(|p| Path::new(p).file_name()?.to_str())
         == Some("journalctl")
@@ -2401,7 +2422,7 @@ fn read_redacted_text(
     reader: &File,
     length: u64,
     limit: u64,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
     has_secrets: bool,
 ) -> Option<String> {
     if length == 0 || length > limit {
@@ -2418,7 +2439,7 @@ fn read_redacted_text(
 fn read_redacted_pair(
     readers: &[File],
     lengths: &[u64],
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
     secrets: &[u64; 2],
     limit: u64,
     check_sum: bool,
@@ -2447,9 +2468,9 @@ fn extra_inventory_view(
     read_stdout: &dyn Fn(u64) -> Option<String>,
     max_bytes: usize,
 ) -> Option<String> {
-    let unwrapped = crate::wrappers::hook_effective(words)?;
+    let unwrapped = justless_shell::wrappers::hook_effective(words)?;
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
-    let tool = crate::filters::unwrap_tool(&refs);
+    let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, mut args) = tool.split_first()?;
     let program = Path::new(program).file_name()?.to_str()?;
     let has_machine_flag = |tail: &[&str], blocked: &[&str]| {
@@ -2523,17 +2544,19 @@ fn extra_inventory_view(
     };
     let text = read_stdout(VIEW_LIMIT)?;
     match kind {
-        Kind::Events => crate::inventory::events(&text, max_bytes),
-        Kind::HelmList => crate::inventory::helm_list(&text, max_bytes),
-        Kind::Images => crate::inventory::images(&text, max_bytes),
-        Kind::Resource(resource) => crate::inventory::resources(resource, &text, max_bytes),
+        Kind::Events => justless_reports::inventory::events(&text, max_bytes),
+        Kind::HelmList => justless_reports::inventory::helm_list(&text, max_bytes),
+        Kind::Images => justless_reports::inventory::images(&text, max_bytes),
+        Kind::Resource(resource) => {
+            justless_reports::inventory::resources(resource, &text, max_bytes)
+        }
     }
 }
 
 /// Match the 12 Wave-6 ecosystem linters routed via `known::ROUTED` (so they
 /// keep non-approvable hook behavior while still receiving grouped rule reports
 /// and clean summaries in `capture`).
-fn known_lint_tool(words: &[&str]) -> Option<crate::lint::Tool> {
+fn known_lint_tool(words: &[&str]) -> Option<justless_reports::lint::Tool> {
     const MACHINE_FORMATS: &[&str] = &[
         "json",
         "jsonl",
@@ -2548,12 +2571,12 @@ fn known_lint_tool(words: &[&str]) -> Option<crate::lint::Tool> {
         "yaml",
         "machine",
     ];
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let tool = crate::filters::unwrap_tool(&refs);
+    let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
     let base = Path::new(program)
         .file_name()
@@ -2581,24 +2604,26 @@ fn known_lint_tool(words: &[&str]) -> Option<crate::lint::Tool> {
         }
     }
     match (base, args) {
-        ("phpstan", ["analyse" | "analyze", ..]) => Some(crate::lint::Tool::Phpstan),
-        ("clang-tidy", _) => Some(crate::lint::Tool::ClangTidy),
-        ("cppcheck", _) => Some(crate::lint::Tool::Cppcheck),
-        ("yamllint", _) => Some(crate::lint::Tool::Yamllint),
-        ("markdownlint" | "markdownlint-cli2", _) => Some(crate::lint::Tool::Markdownlint),
-        ("sqlfluff", ["lint", ..]) => Some(crate::lint::Tool::Sqlfluff),
-        ("ktlint", _) => Some(crate::lint::Tool::Ktlint),
-        ("stylelint", _) => Some(crate::lint::Tool::Stylelint),
-        ("deno", ["lint" | "check", ..]) => Some(crate::lint::Tool::Deno),
-        ("ansible-lint", _) => Some(crate::lint::Tool::AnsibleLint),
-        ("actionlint", _) => Some(crate::lint::Tool::Actionlint),
-        ("mix", ["credo", ..]) => Some(crate::lint::Tool::Credo),
+        ("phpstan", ["analyse" | "analyze", ..]) => Some(justless_reports::lint::Tool::Phpstan),
+        ("clang-tidy", _) => Some(justless_reports::lint::Tool::ClangTidy),
+        ("cppcheck", _) => Some(justless_reports::lint::Tool::Cppcheck),
+        ("yamllint", _) => Some(justless_reports::lint::Tool::Yamllint),
+        ("markdownlint" | "markdownlint-cli2", _) => {
+            Some(justless_reports::lint::Tool::Markdownlint)
+        }
+        ("sqlfluff", ["lint", ..]) => Some(justless_reports::lint::Tool::Sqlfluff),
+        ("ktlint", _) => Some(justless_reports::lint::Tool::Ktlint),
+        ("stylelint", _) => Some(justless_reports::lint::Tool::Stylelint),
+        ("deno", ["lint" | "check", ..]) => Some(justless_reports::lint::Tool::Deno),
+        ("ansible-lint", _) => Some(justless_reports::lint::Tool::AnsibleLint),
+        ("actionlint", _) => Some(justless_reports::lint::Tool::Actionlint),
+        ("mix", ["credo", ..]) => Some(justless_reports::lint::Tool::Credo),
         ("dart" | "flutter", ["analyze", tail @ ..]) => {
             let skip = tail.iter().take_while(|&&a| a != "--").any(|&arg| {
                 let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
                 matches!(flag, "--write" | "--machine")
             });
-            (!skip).then_some(crate::lint::Tool::DartAnalyze)
+            (!skip).then_some(justless_reports::lint::Tool::DartAnalyze)
         }
         _ => None,
     }
@@ -2610,11 +2635,11 @@ fn known_lint_tool(words: &[&str]) -> Option<crate::lint::Tool> {
 fn json_view(
     mut file: &File,
     length: u64,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
     max_bytes: Option<usize>,
     group: bool,
 ) -> Option<Vec<u8>> {
-    if length > crate::jsonview::LIMIT as u64 {
+    if length > justless_views::jsonview::LIMIT as u64 {
         return None;
     }
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -2641,7 +2666,7 @@ fn json_view(
     if text.contains("\"compiler-message\"") {
         return None;
     }
-    let views = crate::jsonview::views(&text, group);
+    let views = justless_views::jsonview::views(&text, group);
     match max_bytes {
         // The smallest view that fits or can be cut: a compact document on one line
         // longer than the budget cannot be, and the tables then still can.
@@ -2738,7 +2763,7 @@ fn fit(mut report: String, max_bytes: usize) -> String {
 fn fit_redacted(
     report: String,
     max_bytes: usize,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
 ) -> String {
     let report = match redactor {
         Some(r) => match r.text(&report) {
@@ -2766,8 +2791,8 @@ impl<R: Read> Read for HashedFile<R> {
 /// Line consumers that see every captured line during the single scan of a stream.
 struct Observers<'a> {
     parser: &'a mut Parser,
-    selection: &'a crate::filters::Selection,
-    lint: &'a mut Option<crate::lint::Lint>,
+    selection: &'a justless_shell::filters::Selection,
+    lint: &'a mut Option<justless_reports::lint::Lint>,
     grouping: &'a mut Option<Grouping>,
     locations: &'a mut Locations,
 }
@@ -2775,9 +2800,9 @@ struct Observers<'a> {
 /// Groups stdout of a search by file, or of a file listing by directory, or keeps
 /// the newest commits of a log or groups a status by state.
 enum Grouping {
-    Search(crate::search::Search),
-    Listing(crate::listing::Listing),
-    Git(crate::gitview::View),
+    Search(justless_reports::search::Search),
+    Listing(justless_reports::listing::Listing),
+    Git(justless_reports::gitview::View),
 }
 
 /// Read one stream once, through the redactor, and return its preview and whether
@@ -2790,7 +2815,7 @@ fn scan(
     stream: Stream,
     max_bytes: usize,
     lossless_only: bool,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
     run: &mut Run,
     observers: &mut Observers,
 ) -> Result<(Vec<u8>, bool)> {
@@ -2820,7 +2845,7 @@ fn scan(
     let section_store_budget = section_budget.saturating_mul(2).saturating_add(payload / 2);
     file.seek(SeekFrom::Start(0))?;
     // Every consumer below sees redacted lines; the digest covers the raw bytes.
-    let mut file = crate::redact::Reader::new(
+    let mut file = justless_core::redact::Reader::new(
         HashedFile {
             file: file.take(length),
             digest: Sha256::new(),
@@ -2835,7 +2860,7 @@ fn scan(
     let tail_limit = payload / 3;
     let mut bufs = TruncatedBuffers::new(&workspace.root, stream.name(), payload / 6, tail_limit);
     let mut line_no = 0;
-    let mut filter = crate::filters::LineFilter::new(selection, max_bytes);
+    let mut filter = justless_shell::filters::LineFilter::new(selection, max_bytes);
     let mut progress_omitted: usize = 0;
     let mut progress_context_until: usize = 0;
 
@@ -2899,7 +2924,7 @@ fn scan(
             preview.extend_from_slice(&raw);
         } else {
             let trimmed = line.trim_start();
-            let diag_body = crate::filters::log_dedup_key(trimmed);
+            let diag_body = justless_shell::filters::log_dedup_key(trimmed);
             let is_warning = ["warning", "WARNING", "WARN ", "WARN:", "[WARN"]
                 .iter()
                 .any(|p| diag_body.starts_with(p));
@@ -2911,7 +2936,7 @@ fn scan(
                     section_store_budget,
                 );
             }
-            let is_diag = failure || crate::filters::diagnostic(trimmed);
+            let is_diag = failure || justless_shell::filters::diagnostic(trimmed);
             if is_diag {
                 progress_context_until = line_no.saturating_add(4);
             }
@@ -3098,10 +3123,10 @@ struct TruncatedBuffers {
     head: Excerpt,
     head_covered: LineRanges,
     tail: TailBuf,
-    stack: crate::stacktrace::StreamCollapser,
-    stacked: Vec<crate::stacktrace::OutputLine>,
-    floor: crate::floor::Floor,
-    floored: Vec<crate::floor::Shown>,
+    stack: justless_views::stacktrace::StreamCollapser,
+    stacked: Vec<justless_views::stacktrace::OutputLine>,
+    floor: justless_views::floor::Floor,
+    floored: Vec<justless_views::floor::Shown>,
 }
 
 impl TruncatedBuffers {
@@ -3114,9 +3139,12 @@ impl TruncatedBuffers {
                 bytes: 0,
                 limit: tail_limit,
             },
-            stack: crate::stacktrace::StreamCollapser::new(Some(workspace_root), Some(stream)),
+            stack: justless_views::stacktrace::StreamCollapser::new(
+                Some(workspace_root),
+                Some(stream),
+            ),
             stacked: Vec::new(),
-            floor: crate::floor::Floor::default(),
+            floor: justless_views::floor::Floor::default(),
             floored: Vec::new(),
         }
     }
@@ -3314,7 +3342,7 @@ const MAX_TRACE_LINES: usize = 512;
 impl Block {
     fn new(tier: Tier, line: &str, shown: &str, line_no: usize) -> Self {
         let trimmed = line.trim_start();
-        let body = crate::filters::log_dedup_key(trimmed);
+        let body = justless_shell::filters::log_dedup_key(trimmed);
         let kind = if tier == Tier::Note {
             Follow::Nothing
         } else if body.starts_with("Traceback") {
@@ -3393,8 +3421,8 @@ impl Block {
             }
             Follow::RustBacktrace => {
                 if !blank
-                    && (crate::stacktrace::is_rust_frame_start(line, true)
-                        || crate::stacktrace::is_rust_at_line(line))
+                    && (justless_views::stacktrace::is_rust_frame_start(line, true)
+                        || justless_views::stacktrace::is_rust_at_line(line))
                 {
                     self.push_trace(line_no, shown);
                     return Extend::More;
@@ -3435,8 +3463,8 @@ impl Block {
                 if blank {
                     return Extend::Stop;
                 }
-                if crate::stacktrace::is_go_location_line(line)
-                    || crate::stacktrace::is_go_func_line(line)
+                if justless_views::stacktrace::is_go_location_line(line)
+                    || justless_views::stacktrace::is_go_func_line(line)
                     || trimmed.starts_with("...")
                 {
                     self.push_trace(line_no, shown);
@@ -3446,7 +3474,7 @@ impl Block {
             }
             Follow::StackFrames => {
                 if !blank
-                    && (crate::stacktrace::is_inline_frame(line)
+                    && (justless_views::stacktrace::is_inline_frame(line)
                         || trimmed.starts_with("Caused by:")
                         || trimmed.starts_with("Suppressed:")
                         || trimmed.starts_with("[cause]:"))
@@ -3457,7 +3485,7 @@ impl Block {
                 Extend::Stop
             }
             Follow::Indented => {
-                if !blank && crate::stacktrace::is_inline_frame(line) {
+                if !blank && justless_views::stacktrace::is_inline_frame(line) {
                     self.kind = Follow::StackFrames;
                     self.compiler_located = false;
                     self.push_trace(line_no, shown);
@@ -3486,9 +3514,11 @@ impl Block {
         if self.trace.is_empty() {
             return;
         }
-        if let Some(collapsed) =
-            crate::stacktrace::collapse_numbered(&self.trace, Some(workspace_root), Some(stream))
-        {
+        if let Some(collapsed) = justless_views::stacktrace::collapse_numbered(
+            &self.trace,
+            Some(workspace_root),
+            Some(stream),
+        ) {
             self.text.push_str(&collapsed);
             self.trace.clear();
         } else if self.kind == Follow::Traceback && self.trace.len() > TRACEBACK_FRAMES * 3 {
@@ -3539,7 +3569,7 @@ impl Failures {
         mut done: impl FnMut(Block),
     ) -> bool {
         // Lines inside a patch hunk are file content, not diagnostics.
-        self.patch = crate::floor::in_hunk(self.patch, line);
+        self.patch = justless_views::floor::in_hunk(self.patch, line);
         // A failure keeps the lines that explain it: a traceback through its
         // exception line, a panic's message/backtrace, a stack trace, or a
         // compiler error's location.
@@ -3569,7 +3599,7 @@ impl Failures {
 
 /// Whether each line of `text` belongs to a failure block, as a clipped preview's
 /// scan reads it, so the floor leaves it whole.
-pub(crate) fn failure_lines(text: &str) -> Vec<bool> {
+pub fn failure_lines(text: &str) -> Vec<bool> {
     let mut failures = Failures::default();
     text.split_inclusive('\n')
         .enumerate()
@@ -3603,16 +3633,17 @@ fn block_dedup_key(text: &str) -> (String, bool) {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let trimmed = line.trim_start();
         let indent = &line[..line.len() - trimmed.len()];
-        let body = if let Some(norm) = crate::stacktrace::normalize_summary_for_dedup(trimmed) {
-            stripped = true;
-            Cow::Owned(norm)
-        } else {
-            let key = crate::filters::log_dedup_key(trimmed);
-            if key.len() != trimmed.len() {
+        let body =
+            if let Some(norm) = justless_views::stacktrace::normalize_summary_for_dedup(trimmed) {
                 stripped = true;
-            }
-            Cow::Borrowed(key)
-        };
+                Cow::Owned(norm)
+            } else {
+                let key = justless_shell::filters::log_dedup_key(trimmed);
+                if key.len() != trimmed.len() {
+                    stripped = true;
+                }
+                Cow::Borrowed(key)
+            };
         out.push_str(indent);
         out.push_str(&body);
         if raw.ends_with('\n') {
@@ -3748,7 +3779,7 @@ impl Section {
 /// Classify a line that can explain why a command failed.
 fn failure_tier(line: &str) -> Option<Tier> {
     let trimmed = line.trim_start();
-    let body = crate::filters::log_dedup_key(trimmed);
+    let body = justless_shell::filters::log_dedup_key(trimmed);
     // These prefixes mean a failure wherever they appear, including in indented
     // build script output.
     if [
@@ -3996,7 +4027,7 @@ fn json_locations(
         .collect()
 }
 
-pub(crate) fn exit_code(status: ExitStatus) -> i32 {
+pub fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -4109,8 +4140,8 @@ pub fn log(directory: &Path, streams: &[Stream], from: usize, to: usize) -> Resu
 /// Replay a stream file, or a range of its lines, and flush it. Returns the last
 /// byte printed and how many bytes were printed.
 fn replay_file(path: &Path, stream: Stream, from: usize, to: usize) -> Result<(Option<u8>, u64)> {
-    let redactor = path.parent().and_then(crate::redact::for_archive);
-    let mut file = crate::redact::Reader::new(File::open(path)?, redactor);
+    let redactor = path.parent().and_then(justless_core::redact::for_archive);
+    let mut file = justless_core::redact::Reader::new(File::open(path)?, redactor);
     if from == 1 && to == usize::MAX {
         return Ok(copy_out(&mut file, stream)?);
     }
@@ -4172,13 +4203,13 @@ fn separator(last: Option<u8>) -> &'static str {
 }
 
 /// A writer that counts the bytes written through it.
-pub(crate) struct Counted<W> {
+pub struct Counted<W> {
     inner: W,
-    pub(crate) written: u64,
+    pub written: u64,
 }
 
 impl<W: Write> Counted<W> {
-    pub(crate) fn new(inner: W) -> Self {
+    pub fn new(inner: W) -> Self {
         Self { inner, written: 0 }
     }
 }
@@ -4216,7 +4247,7 @@ pub fn search(
         // MCP takes no `limit` above its cap, so past it the hint narrows the
         // search instead.
         let total = tally.total();
-        let hint = if total <= crate::text::MCP_MAX_LIMIT {
+        let hint = if total <= justless_core::text::MCP_MAX_LIMIT {
             format!("--limit {total} shows all")
         } else if Stream::BOTH.iter().all(|&stream| tally.of(stream).1 > 0) {
             "narrow TEXT or pick one --stream".to_owned()
@@ -4266,21 +4297,21 @@ fn kind_of(failed: bool, stream: Stream, text: &str) -> usize {
 /// Matching lines shown and found per stream, for the notice that counts what a
 /// listing left out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Tally {
+pub struct Tally {
     shown: [usize; 2],
     total: [usize; 2],
 }
 
 impl Tally {
-    pub(crate) fn found(&mut self, stream: Stream, count: usize) {
+    pub fn found(&mut self, stream: Stream, count: usize) {
         self.total[stream.index()] += count;
     }
 
-    pub(crate) fn show(&mut self, stream: Stream) {
+    pub fn show(&mut self, stream: Stream) {
         self.shown[stream.index()] += 1;
     }
 
-    pub(crate) fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         for index in 0..2 {
             self.shown[index] += other.shown[index];
             self.total[index] += other.total[index];
@@ -4288,23 +4319,23 @@ impl Tally {
     }
 
     /// The same counts with every match shown.
-    pub(crate) fn every_shown(&self) -> Self {
+    pub fn every_shown(&self) -> Self {
         Self {
             shown: self.total,
             total: self.total,
         }
     }
 
-    pub(crate) fn shown(&self) -> usize {
+    pub fn shown(&self) -> usize {
         self.shown.iter().sum()
     }
 
-    pub(crate) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.total.iter().sum()
     }
 
     /// Shown and found for one stream.
-    pub(crate) fn of(&self, stream: Stream) -> (usize, usize) {
+    pub fn of(&self, stream: Stream) -> (usize, usize) {
         (self.shown[stream.index()], self.total[stream.index()])
     }
 }
@@ -4331,7 +4362,7 @@ impl std::fmt::Display for Tally {
 /// The lines of a run's streams that contain a text. Every match is counted,
 /// and the first `keep` of each kind are kept in line order, enough to choose
 /// the lines for any limit up to `keep`.
-pub(crate) struct Found {
+pub struct Found {
     failed: bool,
     streams: Vec<Stream>,
     counts: Vec<[usize; KINDS]>,
@@ -4340,7 +4371,7 @@ pub(crate) struct Found {
 
 impl Found {
     /// Reads `streams` to the end. `failed` is whether the run failed.
-    pub(crate) fn scan(
+    pub fn scan(
         directory: &Path,
         streams: &[Stream],
         needle: &str,
@@ -4372,12 +4403,12 @@ impl Found {
         Ok(found)
     }
 
-    pub(crate) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.counts.iter().flatten().sum()
     }
 
     /// Every match counted, none shown yet.
-    pub(crate) fn tally(&self) -> Tally {
+    pub fn tally(&self) -> Tally {
         let mut tally = Tally::default();
         for (&stream, counts) in self.streams.iter().zip(&self.counts) {
             tally.found(stream, counts.iter().sum());
@@ -4387,7 +4418,7 @@ impl Found {
 
     /// The line of `stream` a cut shows first: on a failed run its first
     /// failure line, otherwise its first match.
-    pub(crate) fn first(&self, stream: Stream) -> Option<(Stream, usize, &str)> {
+    pub fn first(&self, stream: Stream) -> Option<(Stream, usize, &str)> {
         let index = self
             .streams
             .iter()
@@ -4402,7 +4433,7 @@ impl Found {
     /// a place. On a failed run, failure lines take the places first, then
     /// stderr lines, and the streams holding them come first. Lines stay in
     /// order within a stream.
-    pub(crate) fn choose(&self, limit: usize) -> Vec<(Stream, usize, &str)> {
+    pub fn choose(&self, limit: usize) -> Vec<(Stream, usize, &str)> {
         let cut = self.total() > limit;
         let mut quota = vec![[0usize; KINDS]; self.streams.len()];
         if cut {
@@ -4460,9 +4491,9 @@ pub fn matches(
     mut emit: impl FnMut(Stream, usize, &str, &str) -> bool,
 ) -> Result<()> {
     for &stream in streams {
-        let mut file = crate::redact::Reader::new(
+        let mut file = justless_core::redact::Reader::new(
             File::open(directory.join(stream.name()))?,
-            crate::redact::for_archive(directory),
+            justless_core::redact::for_archive(directory),
         );
         let mut window = Vec::new();
         let mut line_number = 1;
@@ -4705,9 +4736,13 @@ done"#,
         ];
         let words: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
         let settings = ws.settings().unwrap();
-        let selection = crate::filters::Selection::for_run(&args, &settings.filters).unwrap();
-        assert_eq!(selection.profile, Some(crate::filters::Profile::Logs));
-        let merged = crate::merge::joins(true, selection.profile);
+        let selection =
+            justless_shell::filters::Selection::for_run(&args, &settings.filters).unwrap();
+        assert_eq!(
+            selection.profile,
+            Some(justless_shell::filters::Profile::Logs)
+        );
+        let merged = justless_shell::merge::joins(true, selection.profile);
         assert!(merged, "docker logs --merge must join streams");
 
         let budget = crate::adaptive::preview_budget(&ws, &args).unwrap();
@@ -4951,7 +4986,7 @@ done"#,
         ] {
             assert_eq!(
                 known_lint_tool(words),
-                Some(crate::lint::Tool::DartAnalyze),
+                Some(justless_reports::lint::Tool::DartAnalyze),
                 "expected DartAnalyze for {words:?}"
             );
         }
@@ -5118,7 +5153,8 @@ done"#,
             OsString::from("build"),
         ];
         let words: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
-        let selection = crate::filters::Selection::for_run(&args, &settings.filters).unwrap();
+        let selection =
+            justless_shell::filters::Selection::for_run(&args, &settings.filters).unwrap();
         let family = family_of(&args, &selection);
         assert_eq!(family, "xcodebuild");
 
@@ -5255,14 +5291,15 @@ done"#,
 
         let ws = test_workspace(dir.path());
         let settings = ws.settings().unwrap();
-        let redactor = crate::redact::for_run(&ws).unwrap();
+        let redactor = justless_core::redact::for_run(&ws).unwrap();
         assert!(redactor.is_some());
 
         let run_git_diff = |extra_args: &[&str], max_bytes: usize, session: &str| {
             let mut args = vec![OsString::from("git"), OsString::from("diff")];
             args.extend(extra_args.iter().map(OsString::from));
             let words: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
-            let selection = crate::filters::Selection::for_run(&args, &settings.filters).unwrap();
+            let selection =
+                justless_shell::filters::Selection::for_run(&args, &settings.filters).unwrap();
             let family = family_of(&args, &selection);
             let mut archive = Archive::create(&ws, &family, &history::label(&words), true).unwrap();
             let mut cmd = Command::new(&args[0]);

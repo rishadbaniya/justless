@@ -22,7 +22,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::history::{human_bytes, now_ms};
-use crate::workspace::{Settings, Workspace, lock_state, write_json};
+use justless_core::workspace::{Settings, Workspace, lock_state, write_json};
 
 /// Clipped runs considered at the current budget, newest first.
 const WINDOW: usize = 20;
@@ -369,17 +369,17 @@ fn wants_raise(clipped: usize, reopened: usize) -> bool {
 
 /// The family `capture` will record for `args`, and the command label beside it.
 fn family(args: &[OsString]) -> String {
-    use crate::filters::{Profile, Selection};
+    use justless_shell::filters::{Profile, Selection};
     // Project filters never change the profile, so none are needed here.
     let profile = Selection::for_run(args, &[])
         .ok()
         .and_then(|selection| selection.profile);
     match profile {
         Some(Profile::Lint | Profile::Search | Profile::Listing) => {
-            crate::filters::tool_label(args)
+            justless_shell::filters::tool_label(args)
         }
         Some(profile) => profile.label().to_owned(),
-        None => crate::summary::family(args),
+        None => justless_reports::summary::family(args),
     }
 }
 
@@ -453,7 +453,7 @@ fn runner(key: &str) -> bool {
         return false;
     }
     let words: Vec<OsString> = key.split(' ').map(OsString::from).collect();
-    crate::filters::Selection::for_run(&words, &[])
+    justless_shell::filters::Selection::for_run(&words, &[])
         .ok()
         .and_then(|selection| selection.profile)
         .is_none()
@@ -1105,7 +1105,7 @@ thread_local! {
 /// and command on this thread, consuming the handoff. Callers that passed an
 /// explicit budget (such as `run --max-bytes`) bypass `preview_budget` and get
 /// `false`.
-pub(crate) fn take_advised(workspace: &Workspace, args: &[OsString], budget: usize) -> bool {
+pub fn take_advised(workspace: &Workspace, args: &[OsString], budget: usize) -> bool {
     LAST_ADVISED.with(|cell| {
         cell.borrow_mut().take().is_some_and(|advised| {
             advised.state == workspace.state && advised.args == args && advised.budget == budget
@@ -1288,7 +1288,7 @@ pub fn print_stats(workspace: &Workspace) {
     for row in rows {
         println!(
             "  {:<wide$}  {:>8} · {}",
-            crate::summary::short(&row.family, 28),
+            justless_reports::summary::short(&row.family, 28),
             human_bytes(row.budget_bytes as u64),
             row.reason
         );

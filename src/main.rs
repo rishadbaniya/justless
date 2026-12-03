@@ -1,16 +1,12 @@
-mod adaptive;
 mod agents;
 mod agy_sessions;
 mod batch;
-mod capture;
 mod claude_permissions;
 mod context;
 mod discover;
 mod doctor;
-mod exec;
 mod find;
 mod global;
-mod history;
 mod impact;
 mod index;
 mod learn;
@@ -18,36 +14,31 @@ mod lookup;
 mod map;
 mod mcp;
 mod move_file;
-mod observations;
 mod pack;
 mod postroute;
-mod proxy;
 mod review;
 mod rewrite;
 mod rollouts;
 mod runners;
-mod seen;
 mod selection;
 mod shellread;
 mod source;
 mod stats;
-mod statusline;
 mod testrun;
 mod tokens;
 mod uninstall;
 
 use justless_core::{
-    cli_args, components, focus, json_edit, markdown, privacy, redact, registry, text, tokens_core,
+    cli_args, components, json_edit, markdown, privacy, redact, registry, text, tokens_core,
     view_util, workspace,
 };
-use justless_reports::{
-    gitview, inventory, lint, listing, lockdiff, polyglot_tests, search, summary,
-};
+use justless_proxy::proxy;
+use justless_reports::{inventory, lint, lockdiff, polyglot_tests, search, summary};
 use justless_shell::{filters, known, merge, shell_form, wrappers};
+use justless_state::{adaptive, capture, exec, history, observations, seen, statusline};
 use justless_syntax::{doctests, polyglot, rust_syntax, snapshot, syntax_check};
 use justless_views::{
-    buildkit, cli_views, cloud_views, csvview, deptree, floor, jsonview, logview, stacktrace,
-    tableview,
+    buildkit, cli_views, cloud_views, deptree, floor, logview, stacktrace, tableview,
 };
 
 use std::ffi::OsString;

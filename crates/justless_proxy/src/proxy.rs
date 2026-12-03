@@ -33,10 +33,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgMatches, Command};
 use ureq::http::HeaderMap;
 
-use crate::history::{human_bytes, now_ms};
-use crate::workspace::{Workspace, private_dir};
 use http::{Framing, Head};
-pub(crate) use ledger::report;
+use justless_core::workspace::{Workspace, private_dir};
+use justless_state::history::{human_bytes, now_ms};
+pub use ledger::report;
 use ledger::{Job, LiveCompacted, Log, Record, Totals, short};
 use observe::{Observed, Observer};
 use plan::{Body, Request, Role};
@@ -52,18 +52,18 @@ const JSON: &str = "application/json";
 
 fn clearing_args() -> Vec<Arg<'static>> {
     vec![
-        crate::number("keep", "12", "The newest N tool calls are never cleared"),
-        crate::number(
+        justless_core::cli_args::number("keep", "12", "The newest N tool calls are never cleared"),
+        justless_core::cli_args::number(
             "floor",
             "100000",
             "No clearing while the estimated prompt is below this many tokens",
         ),
-        crate::number(
+        justless_core::cli_args::number(
             "clear-at-least",
             "20000",
             "Minimum estimated tokens one clear must remove; also sent to the API",
         ),
-        crate::number(
+        justless_core::cli_args::number(
             "payback",
             "12",
             "A clear on a warm cache must repay its cache rewrite within N requests (0: never)",
@@ -86,7 +86,7 @@ fn clearing_args() -> Vec<Arg<'static>> {
             .long("no-compact-live")
             .overrides_with("compact-live")
             .help("Never compact newest tool results (or set JUSTLESS_PROXY_COMPACT_LIVE=0); the later of the two flags wins"),
-        crate::number(
+        justless_core::cli_args::number(
             "compact-live-min-bytes",
             "8192",
             "Smallest newest tool_result text block (bytes) eligible for --compact-live",
@@ -173,13 +173,14 @@ fn settings(args: &ArgMatches, live_by_default: bool) -> Result<Settings> {
         .transpose()?;
     let archive = !args.is_present("no-archive");
     let compact_live = compact_live_choice(args).unwrap_or(live_by_default && archive);
-    let compact_live_min_bytes = crate::read_num(args, "compact-live-min-bytes", 1)?;
+    let compact_live_min_bytes =
+        justless_core::cli_args::read_num(args, "compact-live-min-bytes", 1)?;
     Ok(Settings {
         options: plan::Options {
-            keep: crate::read_num(args, "keep", 0)?,
-            floor: crate::read_num(args, "floor", 0)? as u64,
-            clear_at_least: crate::read_num(args, "clear-at-least", 0)? as u64,
-            payback: crate::read_num(args, "payback", 0)? as u64,
+            keep: justless_core::cli_args::read_num(args, "keep", 0)?,
+            floor: justless_core::cli_args::read_num(args, "floor", 0)? as u64,
+            clear_at_least: justless_core::cli_args::read_num(args, "clear-at-least", 0)? as u64,
+            payback: justless_core::cli_args::read_num(args, "payback", 0)? as u64,
             cold_after,
             clear: !args.is_present("no-clear"),
             compact_live,

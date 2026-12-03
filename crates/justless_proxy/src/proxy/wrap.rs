@@ -18,8 +18,8 @@ use super::ledger::{Totals, short, thousands};
 use super::plan::Options;
 use super::upstream::Upstream;
 use super::{DEFAULT_UPSTREAM, Proxy, base_url_from, settings};
-use crate::history::human_bytes;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_state::history::human_bytes;
 
 pub const USAGE: &str = "justless wrap [OPTIONS] <claude|codex|gemini> [CLIENT_ARGS]...";
 

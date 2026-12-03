@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::{Report, source_digest};
-use crate::workspace::{Workspace, display_path, lock_state, shell_text, write_json};
+use justless_core::text::{Report, source_digest};
+use justless_core::workspace::{Workspace, display_path, lock_state, shell_text, write_json};
 
 /// Session files under `.justless/`, one per session.
 const DIRECTORY: &str = "seen";
@@ -160,7 +160,7 @@ impl View {
 
 /// One session's remembered views, loaded for a command and written back after
 /// it prints.
-pub(crate) struct Memory {
+pub struct Memory {
     path: PathBuf,
     fresh: bool,
     store: Store,
@@ -176,11 +176,11 @@ pub(crate) struct Memory {
 }
 
 /// A symbol `context` shows, with its current span, lines from 1.
-pub(crate) struct Symbol<'a> {
-    pub(crate) file: &'a str,
-    pub(crate) name: &'a str,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+pub struct Symbol<'a> {
+    pub file: &'a str,
+    pub name: &'a str,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -202,7 +202,7 @@ enum Row {
 impl Memory {
     /// The current session's memory, or `None` without a session, which
     /// leaves every view as it was.
-    pub(crate) fn open(workspace: &Workspace, explicit: Option<&str>, fresh: bool) -> Option<Self> {
+    pub fn open(workspace: &Workspace, explicit: Option<&str>, fresh: bool) -> Option<Self> {
         let key = session(explicit)?;
         let path = workspace.state.join(DIRECTORY).join(file_name(&key));
         Some(Self {
@@ -224,7 +224,7 @@ impl Memory {
     /// symbols that share lines with this one, such as its methods or the
     /// block around it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn show(
+    pub fn show(
         &mut self,
         workspace: &Workspace,
         text: &str,
@@ -278,7 +278,7 @@ impl Memory {
         let count = wb - wa + 1;
         let seen = (wa..=wb).filter(|&i| status[i] == Line::Seen).count();
         let changed = !window_removed.is_empty() || seen < count;
-        let revision = crate::text::revision_for(symbol.file, text.as_bytes());
+        let revision = justless_core::text::revision_for(symbol.file, text.as_bytes());
         let path = display_path(symbol.file);
         let location = format!("{path}:{}-{end}", symbol.start);
         let whole_symbol = format!(
@@ -473,7 +473,7 @@ impl Memory {
     /// record made at another revision of one of them, and the file's `pack`
     /// excerpts from another revision, are dropped, so a line changed back
     /// later is printed again.
-    pub(crate) fn showed(&mut self, file: &str, revision: &str, names: &[String]) {
+    pub fn showed(&mut self, file: &str, revision: &str, names: &[String]) {
         for name in names {
             let stale =
                 self.store.views.iter().any(|view| {
@@ -509,7 +509,7 @@ impl Memory {
     /// Whether this session was already shown `lines` of `file`, exactly as
     /// `pack` prints them now, with no other view of the file at another
     /// revision since, and `--fresh` was not given.
-    pub(crate) fn saw_excerpt(&self, file: &str, revision: &str, lines: &[String]) -> bool {
+    pub fn saw_excerpt(&self, file: &str, revision: &str, lines: &[String]) -> bool {
         if self.fresh || self.pack_revision(file) != Some(revision) {
             return false;
         }
@@ -520,7 +520,7 @@ impl Memory {
     }
 
     /// Remembers that `pack` printed `lines` of `file` at `revision`.
-    pub(crate) fn remember_excerpt(&mut self, file: &str, revision: &str, lines: &[String]) {
+    pub fn remember_excerpt(&mut self, file: &str, revision: &str, lines: &[String]) {
         self.pack.push(PackFile {
             file: file.to_owned(),
             revision: revision.to_owned(),
@@ -576,7 +576,7 @@ impl Memory {
 
     /// Records that this session was shown inclusive 1-based lines `first..=last`
     /// of `file` at `revision`.
-    pub(crate) fn record_range(
+    pub fn record_range(
         &mut self,
         file: &str,
         revision: &str,
@@ -667,7 +667,7 @@ impl Memory {
     /// line-level exact delta when strictly smaller than `whole`, or `None` when
     /// `whole` should be printed as-is.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn show_range(
+    pub fn show_range(
         &mut self,
         file: &str,
         revision: &str,
@@ -886,7 +886,7 @@ impl Memory {
     /// `revision`. Returns a 1-line unchanged notice when smaller than `whole`
     /// and `--fresh` was not given; otherwise records `outlined_revision` while
     /// preserving any seen source ranges for future line diffs.
-    pub(crate) fn saw_outline(
+    pub fn saw_outline(
         &mut self,
         file: &str,
         revision: &str,
@@ -946,13 +946,13 @@ impl Memory {
     /// over what other commands wrote meanwhile, within the store's bounds.
     /// Counts a view that printed `shown` bytes where the whole view would
     /// have printed `whole`.
-    pub(crate) fn count_saved(&mut self, whole: usize, shown: usize) {
+    pub fn count_saved(&mut self, whole: usize, shown: usize) {
         self.saved.0 += 1;
         self.saved.1 += whole as u64;
         self.saved.2 += shown as u64;
     }
 
-    pub(crate) fn save(self, workspace: &Workspace) {
+    pub fn save(self, workspace: &Workspace) {
         let (views, whole, shown) = self.saved;
         if views > 0 {
             crate::history::saw_delta(workspace, views, whole, shown);
@@ -1056,13 +1056,13 @@ fn file_name(key: &str) -> String {
 /// session's commands, its records in every other project the registry lists,
 /// such as a nested repository or another `--root` its commands read. Other
 /// sessions' records there stay, since their agents still hold what they read.
-pub(crate) fn forget(workspace: &Workspace, session: Option<&str>) {
+pub fn forget(workspace: &Workspace, session: Option<&str>) {
     clear(&workspace.state, None);
     let Some(session) = session.filter(|session| !session.is_empty()) else {
         return;
     };
     let name = file_name(session);
-    for project in crate::registry::projects() {
+    for project in justless_core::registry::projects() {
         if project.root != workspace.root {
             clear(&project.root.join(".justless"), Some(&name));
         }
@@ -1433,7 +1433,7 @@ mod tests {
     fn show_range_emits_unchanged_delta_fresh_and_handles_reverts() {
         let dir = tempfile::tempdir().unwrap();
         let text1 = make_lines(40);
-        let rev1 = crate::text::revision_for("src/lib.rs", text1.as_bytes());
+        let rev1 = justless_core::text::revision_for("src/lib.rs", text1.as_bytes());
         let hint = "full: justless expand src/lib.rs L1-40 --fresh";
 
         // First read prints whole and records the seen range.
@@ -1464,7 +1464,7 @@ mod tests {
 
         // Small edit produces a line-level delta with AROUND = 2 context.
         let text2 = text1.replace("compute_value(20)", "compute_value(200)");
-        let rev2 = crate::text::revision_for("src/lib.rs", text2.as_bytes());
+        let rev2 = justless_core::text::revision_for("src/lib.rs", text2.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-range", false);
         let delta = mem
             .show_range("src/lib.rs", &rev2, &text2, 1, 40, &text2, false, hint)
@@ -1496,7 +1496,7 @@ mod tests {
         let text3 = text2
             .replace("compute_value(5)", "compute_value(55)")
             .replace("compute_value(35)", "compute_value(355)");
-        let rev3 = crate::text::revision_for("src/lib.rs", text3.as_bytes());
+        let rev3 = justless_core::text::revision_for("src/lib.rs", text3.as_bytes());
         let top_slice: String = text3.split_inclusive('\n').take(15).collect();
         let (ws, mut mem) = test_memory(&dir, "s-range", false);
         let partial = mem
@@ -1507,7 +1507,7 @@ mod tests {
         mem.save(&ws);
 
         let text4 = text3.replace("compute_value(55)", "compute_value(5)");
-        let rev4 = crate::text::revision_for("src/lib.rs", text4.as_bytes());
+        let rev4 = justless_core::text::revision_for("src/lib.rs", text4.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-range", false);
         let after_revert = mem.show_range("src/lib.rs", &rev4, &text4, 1, 40, &text4, false, hint);
         // Either printed whole (None) or a delta that includes both lines 5 and 35.
@@ -1523,7 +1523,7 @@ mod tests {
     fn record_range_merges_and_saw_outline_preserves_range_history() {
         let dir = tempfile::tempdir().unwrap();
         let text1 = make_lines(30);
-        let rev1 = crate::text::revision_for("src/a.rs", text1.as_bytes());
+        let rev1 = justless_core::text::revision_for("src/a.rs", text1.as_bytes());
         let outline_text = "revision abc · 30 lines\n".to_owned()
             + &"#1 L1-30 function demo  pub fn demo()\n".repeat(6);
         let outline_hint = "full outline: justless read src/a.rs --outline --fresh";
@@ -1556,7 +1556,7 @@ mod tests {
         // Editing the file invalidates the outline, and re-outlining at rev2
         // still preserves rev1's seen text so a follow-up range read diffs cleanly.
         let text2 = text1.replace("compute_value(12)", "compute_value(120)");
-        let rev2 = crate::text::revision_for("src/a.rs", text2.as_bytes());
+        let rev2 = justless_core::text::revision_for("src/a.rs", text2.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-outline", false);
         assert!(
             mem.saw_outline("src/a.rs", &rev2, &outline_text, false, outline_hint)
@@ -1603,7 +1603,7 @@ mod tests {
         //    and coalesced in-memory `record_range` updates don't duplicate entries.
         let dir = tempfile::tempdir().unwrap();
         let text = make_lines(50);
-        let rev = crate::text::revision_for("src/big.rs", text.as_bytes());
+        let rev = justless_core::text::revision_for("src/big.rs", text.as_bytes());
         let hint = "full: justless expand src/big.rs L1-50 --fresh";
         let (ws, mut mem) = test_memory(&dir, "s-edge", false);
         mem.record_range("src/big.rs", &rev, &text, 1, 35);
@@ -1629,7 +1629,7 @@ mod tests {
         //    still emits unchanged notice on repeat read and prints whole after edit.
         let large_text = make_lines(3500);
         assert!(large_text.len() > FILE_TEXT_BYTES);
-        let large_rev = crate::text::revision_for("src/huge.rs", large_text.as_bytes());
+        let large_rev = justless_core::text::revision_for("src/huge.rs", large_text.as_bytes());
         let (ws, mut mem) = test_memory(&dir, "s-large", false);
         assert!(
             mem.show_range(
@@ -1658,7 +1658,7 @@ mod tests {
             .expect("large unchanged notice");
         assert!(hit.contains("unchanged since you read it"), "{hit}");
         let large_edited = large_text.replacen("compute_value(1)", "compute_value(999)", 1);
-        let large_rev2 = crate::text::revision_for("src/huge.rs", large_edited.as_bytes());
+        let large_rev2 = justless_core::text::revision_for("src/huge.rs", large_edited.as_bytes());
         assert!(
             mem.show_range(
                 "src/huge.rs",

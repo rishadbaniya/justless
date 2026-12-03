@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 pub use super::plan::PrefixDrift;
 use super::plan::{self, Request};
-use crate::history::{human_bytes, now_ms, utc_date};
-use crate::observations::{ToolCall, archive_tool_use, valid_tool_use_id};
-use crate::workspace::{Workspace, lock_state};
+use justless_core::workspace::{Workspace, lock_state};
+use justless_state::history::{human_bytes, now_ms, utc_date};
+use justless_state::observations::{ToolCall, archive_tool_use, valid_tool_use_id};
 
 /// Results larger than this are not archived.
 const MAX_ARCHIVED: u64 = 32 * 1024 * 1024;
@@ -428,7 +428,7 @@ pub fn report(ws: &Workspace, since_ms: u64, recalled_bytes: u64) -> Result<Opti
         }
         // A named pipe or a device in a ledger's place is skipped rather than read
         // forever, and a line that is not UTF-8 is skipped like any other bad line.
-        let mut file = match crate::history::open_regular(&path) {
+        let mut file = match justless_state::history::open_regular(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::InvalidInput => continue,
             Err(error) => return Err(error.into()),
@@ -446,7 +446,7 @@ pub fn report(ws: &Workspace, since_ms: u64, recalled_bytes: u64) -> Result<Opti
     report.prefix_drift_causes.truncate(5);
     report.recalled_bytes = recalled_bytes;
     report.net_cleared_bytes =
-        crate::history::net_bytes(report.newly_cleared.bytes, 0, recalled_bytes);
+        justless_state::history::net_bytes(report.newly_cleared.bytes, 0, recalled_bytes);
     Ok(Some(report))
 }
 
@@ -570,7 +570,7 @@ impl Report {
             "  {} initially marked for clearing · {} returned by proxy archive recalls · {} net",
             human_bytes(self.newly_cleared.bytes),
             human_bytes(self.recalled_bytes),
-            crate::history::signed_bytes(self.net_cleared_bytes)
+            justless_state::history::signed_bytes(self.net_cleared_bytes)
         );
         println!(
             "  {} input tokens not sent to the model, summed over requests as reported by the API",

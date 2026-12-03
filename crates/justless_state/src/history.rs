@@ -8,10 +8,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::capture::{self, Run};
-use crate::text::{MCP_MAX_LIMIT as MAX_LIMIT, Report, Stream, millis};
-pub use crate::text::{human_bytes, now_ms, utc_date};
-pub(crate) use crate::text::{open_regular, signed_bytes};
-use crate::workspace::{Workspace, lock_state, write_json};
+use justless_core::text::{MCP_MAX_LIMIT as MAX_LIMIT, Report, Stream, millis};
+pub use justless_core::text::{human_bytes, now_ms, utc_date};
+pub use justless_core::text::{open_regular, signed_bytes};
+use justless_core::workspace::{Workspace, lock_state, write_json};
 
 /// Programs whose second word names a subcommand rather than an argument.
 const SUBCOMMANDS: &[&str] = &[
@@ -97,12 +97,12 @@ const KUBECTL_RESOURCES: &[&str] = &[
 /// Only programs known to take subcommands keep their second word, so host,
 /// database and file names never appear in a label.
 pub fn label(words: &[&str]) -> String {
-    let owned = crate::wrappers::hook_effective(words);
+    let owned = justless_shell::wrappers::hook_effective(words);
     let refs: Vec<&str> = match &owned {
         Some(unwrapped) => unwrapped.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
-    let words = crate::filters::unwrap_tool(&refs);
+    let words = justless_shell::filters::unwrap_tool(&refs);
     let Some((program, rest)) = words.split_first() else {
         return "other".into();
     };
@@ -124,7 +124,7 @@ pub fn label(words: &[&str]) -> String {
         return format!("{program} -m {module}");
     }
     let rest = if program == "git" {
-        crate::filters::git_display_subcommand(rest)
+        justless_shell::filters::git_display_subcommand(rest)
     } else {
         rest
     };
@@ -146,7 +146,7 @@ pub fn label(words: &[&str]) -> String {
     }
 }
 
-pub(crate) fn age(ms: u64) -> String {
+pub fn age(ms: u64) -> String {
     let seconds = now_ms().saturating_sub(ms) / 1000;
     match seconds {
         0..60 => format!("{seconds}s ago"),
@@ -156,7 +156,7 @@ pub(crate) fn age(ms: u64) -> String {
     }
 }
 
-pub(crate) fn skipped(id: &str, error: &anyhow::Error) {
+pub fn skipped(id: &str, error: &anyhow::Error) {
     eprintln!("justless: skipped run {id}: {error:#}");
 }
 
@@ -164,7 +164,7 @@ pub(crate) fn skipped(id: &str, error: &anyhow::Error) {
 /// this long before a `since_ms` window are skipped without being read.
 const RECORD_SLACK_MS: u64 = 60_000;
 
-pub(crate) fn valid_run_id(id: &str) -> bool {
+pub fn valid_run_id(id: &str) -> bool {
     id.strip_prefix("run-").is_some_and(|suffix| {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
@@ -345,20 +345,20 @@ pub enum Retrieval {
 /// How often a run's output was retrieved after its preview, in `recalls.json`
 /// beside the run. Records written before bytes were counted hold only the counts.
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Recalls {
+pub struct Recalls {
     #[serde(default)]
-    pub(crate) full: u64,
+    pub full: u64,
     #[serde(default)]
-    pub(crate) range: u64,
+    pub range: u64,
     #[serde(default)]
-    pub(crate) search: u64,
+    pub search: u64,
     #[serde(default)]
-    pub(crate) context: u64,
+    pub context: u64,
     /// Replays with `--unredacted`, counted on top of the full, range or search call.
     #[serde(default)]
-    pub(crate) unredacted: u64,
+    pub unredacted: u64,
     #[serde(default)]
-    pub(crate) excerpts: u64,
+    pub excerpts: u64,
     /// The bytes printed by the retrievals that `measured` counts.
     #[serde(default)]
     bytes: u64,
@@ -407,7 +407,7 @@ impl Recalls {
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
-    pub(crate) fn replayed(&self, directory: &Path) -> Replayed {
+    pub fn replayed(&self, directory: &Path) -> Replayed {
         let measured = &self.measured;
         let full = self.full.saturating_sub(measured.full);
         // A whole replay prints both archived streams, so their size bounds it.
@@ -454,7 +454,7 @@ impl Replayed {
         self.measured.saturating_add(self.estimated)
     }
 
-    pub(crate) fn add(&mut self, other: Replayed) {
+    pub fn add(&mut self, other: Replayed) {
         self.measured += other.measured;
         self.estimated += other.estimated;
         self.estimated_replays += other.estimated_replays;
@@ -485,24 +485,24 @@ pub fn net_bytes(raw: u64, shown: u64, replayed: u64) -> i64 {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Activity {
-    pub(crate) bypasses: BTreeMap<String, u64>,
-    pub(crate) reads: Vec<Read>,
-    pub(crate) repeat_reads: u64,
+pub struct Activity {
+    pub bypasses: BTreeMap<String, u64>,
+    pub reads: Vec<Read>,
+    pub repeat_reads: u64,
     #[serde(default)]
     last_pack: BTreeMap<String, String>,
     /// Views of symbols read before that printed only what changed, see
     /// `crate::seen`.
     #[serde(default)]
-    pub(crate) deltas: Deltas,
+    pub deltas: Deltas,
     /// Source outlines printed by `justless read` (CLI or MCP) instead of reading
     /// the full file, alongside follow-up `expand` bytes on those outlined files.
     #[serde(default)]
-    pub(crate) outlines: Outlines,
+    pub outlines: Outlines,
     /// Semantic code-graph invocations (`map`, `query`, `path`, `context`,
     /// `pack`, `review`) and their measured bytes vs. referenced files.
     #[serde(default, skip_serializing_if = "GraphUsage::is_empty")]
-    pub(crate) graph: GraphUsage,
+    pub graph: GraphUsage,
     /// Commands the Claude Code command hook left as written for the permission
     /// rules, by the permission mode the session reported. See `left_by_permissions`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -516,7 +516,7 @@ pub(crate) struct Activity {
 impl Activity {
     /// Adds a linked worktree's measured outlines, changed-since-read views and
     /// code-graph use, for `stats`.
-    pub(crate) fn include_worktree(&mut self, other: &Activity) {
+    pub fn include_worktree(&mut self, other: &Activity) {
         let (outlines, theirs) = (&mut self.outlines, &other.outlines);
         outlines.views = outlines.views.saturating_add(theirs.views);
         outlines.whole_bytes = outlines.whole_bytes.saturating_add(theirs.whole_bytes);
@@ -602,7 +602,7 @@ impl GraphUsage {
             "shown_bytes": self.shown_bytes,
             "referenced_file_bytes": self.referenced_file_bytes,
             "net_saved_bytes": net,
-            "estimated_tokens_net_saved": crate::tokens_core::Content::Code.tokens_signed(net),
+            "estimated_tokens_net_saved": justless_core::tokens_core::Content::Code.tokens_signed(net),
             "by_command": self.by_command,
         })
     }
@@ -625,8 +625,8 @@ impl GraphUsage {
             human_bytes(self.shown_bytes),
             human_bytes(self.referenced_file_bytes),
             signed_bytes(net),
-            crate::tokens_core::Content::Code.tokens_signed(net),
-            crate::tokens_core::Content::Code.bytes_per_token(),
+            justless_core::tokens_core::Content::Code.tokens_signed(net),
+            justless_core::tokens_core::Content::Code.bytes_per_token(),
         )
     }
 }
@@ -634,7 +634,7 @@ impl GraphUsage {
 /// Measured code-graph usage totals from a project's `activity.json`, quietly
 /// returning zeros when unreadable or absent.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn graph_usage(workspace: &Workspace) -> GraphUsage {
+pub fn graph_usage(workspace: &Workspace) -> GraphUsage {
     let activity: Activity = get(&workspace.state.join("activity.json")).unwrap_or_default();
     activity.graph
 }
@@ -670,7 +670,7 @@ pub fn record_graph_use(
 /// metadata only (never reading file bodies). Rejects non-normal path
 /// components, direct symlinks, intermediate directory symlinks, and missing
 /// files silently via `workspace.source_path`.
-pub(crate) fn referenced_file_bytes<'a>(
+pub fn referenced_file_bytes<'a>(
     workspace: &Workspace,
     files: impl IntoIterator<Item = &'a str>,
 ) -> u64 {
@@ -692,7 +692,7 @@ pub(crate) fn referenced_file_bytes<'a>(
 
 /// Records one code-graph invocation by stat-ing distinct referenced files only
 /// when the workspace's `.justless/` state directory already exists.
-pub(crate) fn record_graph_files<'a>(
+pub fn record_graph_files<'a>(
     workspace: &Workspace,
     command: &str,
     shown_bytes: u64,
@@ -708,7 +708,7 @@ pub(crate) fn record_graph_files<'a>(
 /// How many views printed changes since an earlier read instead of the whole
 /// source, and the bytes of the whole views and of what they printed.
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Deltas {
+pub struct Deltas {
     views: u64,
     whole_bytes: u64,
     shown_bytes: u64,
@@ -722,7 +722,7 @@ const MAX_OUTLINE_SEEN: usize = 512;
 /// Measured bytes for `justless read` outlines and follow-up `expand` calls on
 /// those outlined files.
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Outlines {
+pub struct Outlines {
     views: u64,
     whole_bytes: u64,
     shown_bytes: u64,
@@ -737,7 +737,7 @@ pub(crate) struct Outlines {
 /// Measured source outline and follow-up `expand` totals for `stats` and
 /// `stats --all`.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct OutlinesSummary {
+pub struct OutlinesSummary {
     pub views: u64,
     pub whole_bytes: u64,
     pub shown_bytes: u64,
@@ -745,7 +745,7 @@ pub(crate) struct OutlinesSummary {
 }
 
 impl OutlinesSummary {
-    pub(crate) fn from_activity(outlines: &Outlines) -> Self {
+    pub fn from_activity(outlines: &Outlines) -> Self {
         Self {
             views: outlines.views,
             whole_bytes: outlines.whole_bytes,
@@ -779,8 +779,8 @@ impl OutlinesSummary {
             "expanded_bytes": self.expanded_bytes,
             "saved_bytes": saved,
             "net_saved_bytes": net,
-            "estimated_tokens_saved": crate::tokens_core::Content::Code.tokens_signed(saved),
-            "estimated_tokens_net_saved": crate::tokens_core::Content::Code.tokens_signed(net),
+            "estimated_tokens_saved": justless_core::tokens_core::Content::Code.tokens_signed(saved),
+            "estimated_tokens_net_saved": justless_core::tokens_core::Content::Code.tokens_signed(net),
         })
     }
 
@@ -797,15 +797,15 @@ impl OutlinesSummary {
             human_bytes(self.shown_bytes),
             human_bytes(self.whole_bytes),
             signed_bytes(net),
-            crate::tokens_core::Content::Code.tokens_signed(net),
-            crate::tokens_core::Content::Code.bytes_per_token()
+            justless_core::tokens_core::Content::Code.tokens_signed(net),
+            justless_core::tokens_core::Content::Code.bytes_per_token()
         )
     }
 }
 
 /// Measured source outline totals from a project's `activity.json`, quietly
 /// returning zeros when unreadable or absent.
-pub(crate) fn outlines_summary(workspace: &Workspace) -> OutlinesSummary {
+pub fn outlines_summary(workspace: &Workspace) -> OutlinesSummary {
     let activity: Activity = get(&workspace.state.join("activity.json")).unwrap_or_default();
     OutlinesSummary::from_activity(&activity.outlines)
 }
@@ -813,14 +813,14 @@ pub(crate) fn outlines_summary(workspace: &Workspace) -> OutlinesSummary {
 /// Measured repeat-read / delta totals recorded by `seen::Memory` (`context`,
 /// `pack`, and session `read`/`expand` dedup) for `stats` and `stats --all`.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DeltasSummary {
+pub struct DeltasSummary {
     pub views: u64,
     pub whole_bytes: u64,
     pub shown_bytes: u64,
 }
 
 impl DeltasSummary {
-    pub(crate) fn from_activity(deltas: &Deltas) -> Self {
+    pub fn from_activity(deltas: &Deltas) -> Self {
         Self {
             views: deltas.views,
             whole_bytes: deltas.whole_bytes,
@@ -845,7 +845,7 @@ impl DeltasSummary {
             "whole_bytes": self.whole_bytes,
             "shown_bytes": self.shown_bytes,
             "saved_bytes": saved,
-            "estimated_tokens_saved": crate::tokens_core::Content::Code.tokens(saved),
+            "estimated_tokens_saved": justless_core::tokens_core::Content::Code.tokens(saved),
         })
     }
 
@@ -857,15 +857,15 @@ impl DeltasSummary {
             human_bytes(self.shown_bytes),
             human_bytes(self.whole_bytes),
             human_bytes(saved),
-            crate::tokens_core::Content::Code.tokens(saved),
-            crate::tokens_core::Content::Code.bytes_per_token()
+            justless_core::tokens_core::Content::Code.tokens(saved),
+            justless_core::tokens_core::Content::Code.bytes_per_token()
         )
     }
 }
 
 /// Measured repeat-read delta totals from a project's `activity.json`, quietly
 /// returning zeros when unreadable or absent.
-pub(crate) fn deltas_summary(workspace: &Workspace) -> DeltasSummary {
+pub fn deltas_summary(workspace: &Workspace) -> DeltasSummary {
     let activity: Activity = get(&workspace.state.join("activity.json")).unwrap_or_default();
     DeltasSummary::from_activity(&activity.deltas)
 }
@@ -873,7 +873,7 @@ pub(crate) fn deltas_summary(workspace: &Workspace) -> DeltasSummary {
 /// Measured on-disk archived tool results under `.justless/observations/`
 /// (created by `justless mask` or `justless proxy`) for `stats` and `stats --all`.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ObservationsSummary {
+pub struct ObservationsSummary {
     pub archived_results: u64,
     pub archived_bytes: u64,
 }
@@ -892,13 +892,13 @@ impl ObservationsSummary {
             "recalled_count": recalls.count,
             "recalled_bytes": recalls.bytes,
             "net_archived_bytes": net,
-            "estimated_tokens_archived": crate::tokens_core::Content::Logs.tokens(self.archived_bytes),
+            "estimated_tokens_archived": justless_core::tokens_core::Content::Logs.tokens(self.archived_bytes),
         })
     }
 
     pub fn line(&self, recalls: &ArchiveRecalls) -> String {
-        let ratio = crate::tokens_core::Content::Logs.bytes_per_token();
-        let tokens = crate::tokens_core::Content::Logs.tokens(self.archived_bytes);
+        let ratio = justless_core::tokens_core::Content::Logs.bytes_per_token();
+        let tokens = justless_core::tokens_core::Content::Logs.tokens(self.archived_bytes);
         if recalls.count > 0 {
             let net = net_bytes(self.archived_bytes, 0, recalls.bytes);
             format!(
@@ -933,7 +933,7 @@ fn is_observation_file(name: &str) -> bool {
 
 /// Count unique archived tool-result files stored under `.justless/observations/`
 /// and their measured bytes on disk.
-pub(crate) fn observations_summary(workspace: &Workspace) -> ObservationsSummary {
+pub fn observations_summary(workspace: &Workspace) -> ObservationsSummary {
     let Ok(entries) = fs::read_dir(workspace.state.join("observations")) else {
         return ObservationsSummary::default();
     };
@@ -955,7 +955,7 @@ pub(crate) fn observations_summary(workspace: &Workspace) -> ObservationsSummary
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Read {
+pub struct Read {
     file: String,
     digest: String,
     from: usize,
@@ -965,7 +965,7 @@ pub(crate) struct Read {
     outline: bool,
 }
 
-pub(crate) fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+pub fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
     match open_regular(path) {
         Ok(file) => Ok(serde_json::from_reader(BufReader::new(file))?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
@@ -974,7 +974,7 @@ pub(crate) fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Resu
 }
 
 /// Reads state for a report, warning about a damaged file instead of failing.
-pub(crate) fn get_or_warn<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+pub fn get_or_warn<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     get(path).unwrap_or_else(|error| {
         eprintln!(
             "justless: ignored unreadable {}: {error:#} (run `justless doctor` to check local state)",
@@ -1044,20 +1044,20 @@ pub fn recalled_archive(workspace: &Workspace, bytes: u64, proxy: bool) {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ArchiveRecalls {
-    pub(crate) count: u64,
-    pub(crate) bytes: u64,
-    pub(crate) proxy_bytes: u64,
+pub struct ArchiveRecalls {
+    pub count: u64,
+    pub bytes: u64,
+    pub proxy_bytes: u64,
 }
 
 impl ArchiveRecalls {
-    pub(crate) fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         self.count += other.count;
         self.bytes += other.bytes;
         self.proxy_bytes += other.proxy_bytes;
     }
 
-    pub(crate) fn json(&self) -> serde_json::Value {
+    pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "recalls": self.count,
             "bytes": self.bytes,
@@ -1068,7 +1068,7 @@ impl ArchiveRecalls {
 /// How many archived tool results `justless recall` printed since `since_ms`,
 /// and their bytes. Streams line by line so long logs stay O(1) in memory and
 /// truncated lines are skipped cleanly.
-pub(crate) fn archive_recalls(state: &Path, since_ms: u64) -> ArchiveRecalls {
+pub fn archive_recalls(state: &Path, since_ms: u64) -> ArchiveRecalls {
     let Ok(file) = open_regular(&state.join(ARCHIVE_RECALLS)) else {
         return ArchiveRecalls::default();
     };
@@ -1197,7 +1197,7 @@ pub fn saw_expand(
     );
 }
 
-pub(crate) fn saw_range(
+pub fn saw_range(
     workspace: &Workspace,
     file: &str,
     from: usize,
@@ -1220,7 +1220,7 @@ pub(crate) fn saw_range(
 /// lines or 6 KiB whose outline was not printed. Each session hears it once per
 /// file, and a range read again never counts twice. Outlines are recorded without
 /// a session, so an outline of the file printed in any session counts.
-pub(crate) fn should_hint_outline(
+pub fn should_hint_outline(
     workspace: &Workspace,
     session: &str,
     file: &str,
@@ -1271,9 +1271,9 @@ pub(crate) fn should_hint_outline(
 /// the commands for the file's outline and for a symbol, with the file's name and
 /// size where they fit, or with `FILE` to fill in when even the commands with
 /// the path, or with `--root`, would not.
-pub(crate) fn outline_hint(workspace: &Workspace, file: &str, lines: usize) -> String {
+pub fn outline_hint(workspace: &Workspace, file: &str, lines: usize) -> String {
     let justless = workspace.invocation().files;
-    let quoted = crate::workspace::shell_path(file);
+    let quoted = justless_core::workspace::shell_path(file);
     let outline = format!("`{justless} read {quoted} --outline`");
     let query = format!(" or `{justless} query SYM`");
     let reads = format!("justless: {HINT_READS} range reads");
@@ -1347,7 +1347,7 @@ pub fn saw_pack(workspace: &Workspace, files: BTreeMap<String, String>) {
 }
 
 pub fn bypass(workspace: &Workspace, command: &str) {
-    if !workspace.state.is_dir() || crate::text::previewing() {
+    if !workspace.state.is_dir() || justless_core::text::previewing() {
         return;
     }
     let Some(word) = command.split_whitespace().next() else {
@@ -1388,19 +1388,19 @@ pub fn left_by_permissions(workspace: &Workspace, mode: &str) {
 /// Byte totals for a group of runs. `preview_bytes` is what the agent received
 /// at first, footers included. Later retrievals are kept apart from it.
 #[derive(Default, Serialize)]
-pub(crate) struct Totals {
-    pub(crate) raw_bytes: u64,
-    pub(crate) preview_bytes: u64,
+pub struct Totals {
+    pub raw_bytes: u64,
+    pub preview_bytes: u64,
     /// Bytes that later retrievals printed, as measured.
-    pub(crate) replayed_bytes: u64,
+    pub replayed_bytes: u64,
     /// Whole replays recorded without their size, estimated from the archive.
-    pub(crate) estimated_replay_bytes: u64,
+    pub estimated_replay_bytes: u64,
     /// Raw output minus the preview and every measured or estimated retrieval.
-    pub(crate) net_saved_bytes: i64,
+    pub net_saved_bytes: i64,
 }
 
 impl Totals {
-    pub(crate) fn add(&mut self, raw: u64, shown: u64, replayed: Replayed) {
+    pub fn add(&mut self, raw: u64, shown: u64, replayed: Replayed) {
         self.raw_bytes += raw;
         self.preview_bytes += shown;
         self.replayed_bytes += replayed.measured;
@@ -1411,7 +1411,7 @@ impl Totals {
     }
 
     /// Savings at first preview, before any retrieval.
-    pub(crate) fn initial(&self) -> u64 {
+    pub fn initial(&self) -> u64 {
         self.raw_bytes.saturating_sub(self.preview_bytes)
     }
 }
@@ -1420,12 +1420,12 @@ impl Totals {
 /// line and `discover`, which do not read archives. `stats` classifies each run with
 /// [`crate::tokens`].
 pub fn estimated_tokens(bytes: u64) -> u64 {
-    crate::tokens_core::Content::Logs.tokens(bytes)
+    justless_core::tokens_core::Content::Logs.tokens(bytes)
 }
 
 /// One project's run count and byte totals, counted as `stats` counts them.
 #[derive(Default, Serialize)]
-pub(crate) struct Summary {
+pub struct Summary {
     pub runs: u64,
     pub raw_bytes: u64,
     pub preview_bytes: u64,
@@ -1434,7 +1434,7 @@ pub(crate) struct Summary {
     pub net_saved_bytes: i64,
     /// Saved bytes by content type, for the token estimate.
     #[serde(skip)]
-    pub estimate: crate::tokens_core::Estimate,
+    pub estimate: justless_core::tokens_core::Estimate,
 }
 
 impl Summary {
@@ -1472,24 +1472,24 @@ struct SummaryRecord {
 }
 
 #[derive(Default, Deserialize)]
-pub(crate) struct SummaryKind {
+pub struct SummaryKind {
     #[serde(default)]
-    pub(crate) kind: String,
+    pub kind: String,
 }
 
-pub(crate) fn add_run_estimate(
-    estimate: &mut crate::tokens_core::Estimate,
+pub fn add_run_estimate(
+    estimate: &mut justless_core::tokens_core::Estimate,
     directory: &Path,
     raw_bytes: u64,
     shown: u64,
     replayed_bytes: u64,
-) -> Option<(crate::tokens_core::Content, i64, i64)> {
+) -> Option<(justless_core::tokens_core::Content, i64, i64)> {
     let initial = net_bytes(raw_bytes, shown, 0);
     let net = net_bytes(raw_bytes, shown, replayed_bytes);
     // An uncompacted run with zero initial and zero net savings adds (0, 0) to
     // its bucket, so skip opening and classifying its archived streams.
     if initial != 0 || net != 0 {
-        let content = crate::tokens_core::run_content(directory);
+        let content = justless_core::tokens_core::run_content(directory);
         estimate.add(content, initial, net);
         Some((content, initial, net))
     } else {
@@ -1499,9 +1499,9 @@ pub(crate) fn add_run_estimate(
 
 /// The totals of the runs in a project's archive that finished at or after
 /// `since_ms`, as the `stats` timeline counts them, quietly skipping unreadable runs.
-pub(crate) fn summary(workspace: &Workspace, since_ms: u64) -> Summary {
+pub fn summary(workspace: &Workspace, since_ms: u64) -> Summary {
     let mut totals = Totals::default();
-    let mut estimate = crate::tokens_core::Estimate::default();
+    let mut estimate = justless_core::tokens_core::Estimate::default();
     let mut runs = 0;
     let Ok(entries) = fs::read_dir(workspace.state.join("runs")) else {
         return Summary::default();
@@ -1861,7 +1861,7 @@ pub fn resume_text(workspace: &Workspace, cap: usize) -> Result<String> {
 }
 
 /// Whether `resume` has recorded runs, reads or a pack to show.
-pub(crate) fn has_activity(workspace: &Workspace) -> bool {
+pub fn has_activity(workspace: &Workspace) -> bool {
     let activity: Activity = get_or_warn(&workspace.state.join("activity.json"));
     !activity.reads.is_empty() || !activity.last_pack.is_empty() || has_any_run(workspace)
 }
@@ -1913,7 +1913,7 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
     let activity: Activity = get_or_warn(&workspace.state.join("activity.json"));
     let justless = workspace.justless();
     let mut has_runs = false;
-    let mut redactor: Option<Option<&'static crate::redact::Redactor>> = None;
+    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut digests: HashMap<String, Option<String>> = HashMap::new();
     for run in records(workspace, false)?.take(5) {
         let run = run?;
@@ -1931,12 +1931,14 @@ fn activity_text(workspace: &Workspace, cap: usize) -> Result<String> {
             run.summary
                 .headline()
                 .map(|h| {
-                    match *redactor.get_or_insert_with(|| crate::redact::for_workspace(workspace)) {
+                    match *redactor
+                        .get_or_insert_with(|| justless_core::redact::for_workspace(workspace))
+                    {
                         Some(redactor) => redactor.text(&h).into_owned(),
                         None => h,
                     }
                 })
-                .map(|h| format!(" · {}", crate::text::short(&h, 160)))
+                .map(|h| format!(" · {}", justless_core::text::short(&h, 160)))
                 .unwrap_or_default()
         ));
         for d in run.diagnostics.iter().take(2) {
@@ -2148,7 +2150,7 @@ fn outcome(run: &Run, justless: &str) -> String {
         // whole line's status, and says so.
         format!(
             "exit {}",
-            crate::text::exit_status_label(
+            justless_core::text::exit_status_label(
                 run.status,
                 &run.note,
                 &run.label,
@@ -2478,7 +2480,7 @@ mod tests {
         }
         // Below the root the commands need `--root`, which leaves room only for the
         // outline command, or with a long root for none.
-        let root = crate::workspace::shell_quote(&ws.root);
+        let root = justless_core::workspace::shell_quote(&ws.root);
         let hint = outline_hint(&below, "a.rs", 300);
         let outline =
             format!("justless: 3 range reads; try `justless --root {root} read a.rs --outline`.");

@@ -19,7 +19,7 @@
 //!    (`jsonview`, `tableview`, `logview`, `stacktrace`, or bounded head+tail).
 //! 3. Replaced **only** when the compacted text plus its exact recall footer fits
 //!    within `compact_live_budget` and saves at least 30% of the original bytes.
-//! 4. Archived verbatim via `crate::observations::archive` *before* replacement so
+//! 4. Archived verbatim via `justless_state::observations::archive` *before* replacement so
 //!    `justless recall <id>` always reproduces 100% exact original bytes.
 //!
 //! All bytes outside the replaced string spans are copied byte-for-byte untouched.
@@ -36,8 +36,8 @@ use serde_json::value::RawValue;
 
 use super::ledger::LiveCompacted;
 use super::plan::{self, Body, Options};
-use crate::history::human_bytes;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_state::history::human_bytes;
 
 /// Upper bound on text fed to `logview` / `stacktrace` to keep latency bounded.
 const MAX_STRUCTURED_BYTES: usize = 2 * 1024 * 1024;
@@ -129,7 +129,7 @@ pub fn compact_live_zone(ws: &Workspace, body: &Body<'_>, options: &Options) -> 
     }
 
     let retrieval_ids = anthropic_retrieval_ids(&messages[..messages.len() - 1]);
-    let mut redactor: Option<Option<&'static crate::redact::Redactor>> = None;
+    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
 
     for raw_block in eligible {
@@ -205,7 +205,7 @@ pub fn compact_openai_chat_live_zone(
     }
 
     let retrieval_ids = openai_chat_retrieval_ids(&messages[..run_start]);
-    let mut redactor: Option<Option<&'static crate::redact::Redactor>> = None;
+    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
 
     for raw_msg in eligible {
@@ -295,7 +295,7 @@ pub fn compact_openai_responses_live_zone(
     }
 
     let retrieval_ids = openai_responses_retrieval_ids(&items[..run_start]);
-    let mut redactor: Option<Option<&'static crate::redact::Redactor>> = None;
+    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
 
     for raw_item in eligible {
@@ -367,7 +367,7 @@ pub fn compact_gemini_live_zone(
     }
 
     let guard = gemini_retrieval_guard(&contents[..contents.len() - 1]);
-    let mut redactor: Option<Option<&'static crate::redact::Redactor>> = None;
+    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
 
     for raw_part in eligible {
@@ -836,7 +836,7 @@ fn compact_field_raw(
     field_raw: &RawValue,
     text_types: &[&str],
     options: &Options,
-    redactor: &mut Option<Option<&'static crate::redact::Redactor>>,
+    redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
     replacements: &mut Vec<Replacement>,
 ) {
     let trimmed = field_raw.get().trim_start();
@@ -943,7 +943,7 @@ fn compact_string_raw(
     body: &Body<'_>,
     raw_string: &RawValue,
     options: &Options,
-    redactor: &mut Option<Option<&'static crate::redact::Redactor>>,
+    redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
 ) -> Option<Replacement> {
     let raw_text: String = serde_json::from_str(raw_string.get()).ok()?;
     let before = raw_text.len();
@@ -954,7 +954,7 @@ fn compact_string_raw(
         return None;
     }
 
-    let active_redactor = *redactor.get_or_insert_with(|| crate::redact::for_workspace(ws));
+    let active_redactor = *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
     let safe: Cow<'_, str> = match active_redactor {
         Some(r) => r.text(&raw_text),
         None => Cow::Borrowed(&raw_text),
@@ -988,7 +988,7 @@ fn compact_string_raw(
 
     // Archive the exact unredacted original bytes BEFORE replacing.
     // Fail open on any archive error.
-    let id = crate::observations::archive(ws, &Value::String(raw_text)).ok()?;
+    let id = justless_state::observations::archive(ws, &Value::String(raw_text)).ok()?;
     if id.len() != OBSERVATION_ID_LEN {
         return None;
     }
@@ -1065,13 +1065,13 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
     if could_be_json_prefix(text.as_bytes()) {
         if text.len() <= MAX_STRUCTURED_BYTES
             && looks_like_json_logs(text)
-            && let Some(folded) = crate::logview::format(text, "", budget)
+            && let Some(folded) = justless_views::logview::format(text, "", budget)
             && folded.len() <= budget
         {
             return Some(folded);
         }
-        if text.len() <= crate::jsonview::LIMIT {
-            let views = crate::jsonview::views(text, true);
+        if text.len() <= justless_views::jsonview::LIMIT {
+            let views = justless_views::jsonview::views(text, true);
             if let Some(best) = views.into_iter().next() {
                 if best.len() <= budget {
                     return Some(best);
@@ -1084,15 +1084,15 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
     }
 
     // 2. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
-    if text.len() <= crate::tableview::LIMIT {
-        if let Some(table) = crate::tableview::format(text, budget)
+    if text.len() <= justless_views::tableview::LIMIT {
+        if let Some(table) = justless_views::tableview::format(text, budget)
             && table.len() <= budget
         {
             return Some(table);
         }
         if text.contains('\x1b') {
-            let stripped = crate::text::ANSI.replace_all(text, "");
-            if let Some(table) = crate::tableview::format(&stripped, budget)
+            let stripped = justless_core::text::ANSI.replace_all(text, "");
+            if let Some(table) = justless_views::tableview::format(&stripped, budget)
                 && table.len() <= budget
             {
                 return Some(table);
@@ -1103,7 +1103,7 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
     // 3. Structured container / timestamped / level-prefixed logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && looks_like_structured_logs(text)
-        && let Some(folded) = crate::logview::format(text, "", budget)
+        && let Some(folded) = justless_views::logview::format(text, "", budget)
         && folded.len() <= budget
     {
         return Some(folded);
@@ -1111,7 +1111,8 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
 
     // 4. Multi-language stack traces / tracebacks (Python, Node, Rust, Go, Java).
     if text.len() <= MAX_STRUCTURED_BYTES
-        && let Some(collapsed) = crate::stacktrace::collapse(text, Some(workspace_root), None)
+        && let Some(collapsed) =
+            justless_views::stacktrace::collapse(text, Some(workspace_root), None)
     {
         if collapsed.len() <= budget {
             return Some(collapsed);
@@ -1305,7 +1306,7 @@ fn looks_like_json_logs(text: &str) -> bool {
     let mut json_objects = 0usize;
     let mut json_logs = 0usize;
     for raw in text.lines() {
-        let clean = crate::text::ANSI.replace_all(raw, "");
+        let clean = justless_core::text::ANSI.replace_all(raw, "");
         let line = clean.trim();
         if line.is_empty() {
             continue;
@@ -1356,7 +1357,7 @@ fn looks_like_structured_logs(text: &str) -> bool {
     let mut sampled = 0usize;
     let mut structured = 0usize;
     for raw in text.lines() {
-        let clean = crate::text::ANSI.replace_all(raw, "");
+        let clean = justless_core::text::ANSI.replace_all(raw, "");
         let line = clean.trim();
         if line.is_empty() {
             continue;
@@ -2174,7 +2175,7 @@ mod tests {
                 .0;
             let archived_bytes =
                 std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
-            assert_eq!(crate::text::source_digest(&archived_bytes), id);
+            assert_eq!(justless_core::text::source_digest(&archived_bytes), id);
             let recovered: String = serde_json::from_slice(&archived_bytes).unwrap();
             assert_eq!(recovered, *orig);
         }

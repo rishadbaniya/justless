@@ -11,7 +11,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::plan::Conversation;
-use crate::workspace::{lock_state, write_json};
+use justless_core::workspace::{lock_state, write_json};
 
 const MAX_CONVERSATIONS: usize = 512;
 const MAX_BOUNDARIES: usize = 64;

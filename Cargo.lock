@@ -397,11 +397,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "httparse",
  "ignore",
  "justless_core",
+ "justless_proxy",
  "justless_reports",
  "justless_shell",
+ "justless_state",
  "justless_syntax",
  "justless_views",
  "libc",
@@ -416,7 +417,6 @@ dependencies = [
  "tempfile",
  "toml_edit",
  "tree-sitter",
- "ureq",
 ]
 
 [[package]]
@@ -433,6 +433,27 @@ dependencies = [
  "shlex",
  "tempfile",
  "toml_edit",
+]
+
+[[package]]
+name = "justless_proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "httparse",
+ "justless_core",
+ "justless_state",
+ "justless_views",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "toml_edit",
+ "ureq",
 ]
 
 [[package]]
@@ -459,6 +480,25 @@ dependencies = [
  "justless_core",
  "regex",
  "shlex",
+]
+
+[[package]]
+name = "justless_state"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "justless_core",
+ "justless_reports",
+ "justless_shell",
+ "justless_views",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
 ]
 
 [[package]]

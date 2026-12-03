@@ -21,7 +21,7 @@ use clap::{Arg, ArgMatches};
 use regex::Regex;
 
 use crate::capture::{self, Shape};
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
 
 /// Largest script read from stdin. Data belongs in `--file`.
 const STDIN_LIMIT: u64 = 1024 * 1024;
@@ -151,7 +151,7 @@ impl Lang {
     }
 }
 
-pub(crate) use crate::text::Shebang;
+pub use justless_core::text::Shebang;
 
 pub fn command() -> clap::Command<'static> {
     clap::Command::new("exec")
@@ -226,7 +226,7 @@ enum Script {
 
 pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
     let max_bytes = if matches.is_present("max-bytes") {
-        crate::read_num(matches, "max-bytes", 512)?
+        justless_core::cli_args::read_num(matches, "max-bytes", 512)?
     } else {
         workspace.settings()?.max_output_bytes
     };
@@ -239,7 +239,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
     let intent = matches.value_of("intent");
     if let Some(intent) = intent {
         ensure!(
-            !crate::focus::terms(intent).is_empty(),
+            !justless_core::focus::terms(intent).is_empty(),
             "--intent needs a word other than common words such as \"the\" or \"what\""
         );
     }
@@ -809,7 +809,7 @@ static RUBY_FRAME: LazyLock<Regex> = LazyLock::new(|| {
 enum ShapedText {
     /// Compacted preview ready to display (guaranteed `<= max_bytes`).
     Ready(Vec<u8>),
-    /// Native `crate::stacktrace` collapsed frames but the result still exceeds
+    /// Native `justless_views::stacktrace` collapsed frames but the result still exceeds
     /// `max_bytes`, so `capture`'s stacktrace-collapsed `head + [diagnostics] + tail`
     /// preview should be kept instead of overwriting with a plain outline.
     UseCaptureStacktrace,
@@ -865,7 +865,7 @@ fn shape_stdout_with_mode(
     }
 
     let size = fs::metadata(stdout)?.len();
-    if size > 0 && size <= crate::jsonview::LIMIT as u64 {
+    if size > 0 && size <= justless_views::jsonview::LIMIT as u64 {
         let head = read_prefix(stdout, 64)?;
         let can_read = size <= TEXT_SHAPE_LIMIT || could_be_json_prefix(&head);
         if can_read {
@@ -904,7 +904,8 @@ fn shape_stdout_with_mode(
         return Ok(None);
     }
 
-    crate::focus::outline(stdout, max_bytes, justless, run_id).context("could not outline stdout")
+    justless_core::focus::outline(stdout, max_bytes, justless, run_id)
+        .context("could not outline stdout")
 }
 
 /// Shapes UTF-8 stream text using the Wave-1/Wave-2 engines (`jsonview`,
@@ -917,7 +918,7 @@ fn shape_text_preview(
     workspace_root: &Path,
     stream: &str,
     json_grouping: bool,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
 ) -> ShapedText {
     shape_text_preview_with_mode(
         raw,
@@ -936,7 +937,7 @@ fn shape_text_preview_with_mode(
     workspace_root: &Path,
     stream: &str,
     json_grouping: bool,
-    redactor: Option<&crate::redact::Redactor>,
+    redactor: Option<&justless_core::redact::Redactor>,
     lossless_only: bool,
 ) -> ShapedText {
     let text = match redactor {
@@ -961,7 +962,7 @@ fn shape_text_preview_with_mode(
             return ShapedText::Ready(folded.into_bytes());
         }
         let view = if lossless_only {
-            crate::jsonview::views(text, json_grouping)
+            justless_views::jsonview::views(text, json_grouping)
                 .into_iter()
                 .next()
                 .map(String::into_bytes)
@@ -975,15 +976,15 @@ fn shape_text_preview_with_mode(
 
     let view_budget = if lossless_only { usize::MAX } else { max_bytes };
     if stream == "stdout"
-        && text.len() <= crate::tableview::LIMIT
-        && let Some(view) = crate::tableview::format(text, view_budget)
+        && text.len() <= justless_views::tableview::LIMIT
+        && let Some(view) = justless_views::tableview::format(text, view_budget)
     {
         return ShapedText::Ready(view.into_bytes());
     }
 
     if stream == "stdout"
-        && text.len() <= crate::csvview::LIMIT
-        && let Some(view) = crate::csvview::format(text, view_budget)
+        && text.len() <= justless_views::csvview::LIMIT
+        && let Some(view) = justless_views::csvview::format(text, view_budget)
     {
         return ShapedText::Ready(view.into_bytes());
     }
@@ -1050,7 +1051,7 @@ fn could_be_json_prefix(bytes: &[u8]) -> bool {
 /// Lossless deep-schema `jsonview` (table or compact JSON), clipped at whole lines
 /// when larger than `max_bytes`, only when strictly smaller than `text`.
 fn shape_json_view(text: &str, max_bytes: usize, group: bool) -> Option<Vec<u8>> {
-    crate::jsonview::views(text, group)
+    justless_views::jsonview::views(text, group)
         .into_iter()
         .find_map(|view| clip_json_view(view, max_bytes))
         .filter(|view| view.len() < text.len() && view.len() <= max_bytes)
@@ -1100,9 +1101,9 @@ fn clip_json_view(view: String, max_bytes: usize) -> Option<Vec<u8>> {
 
 fn format_logview(stream: &str, text: &str, max_bytes: usize) -> Option<String> {
     let folded = if stream == "stderr" {
-        crate::logview::format("", text, max_bytes)?
+        justless_views::logview::format("", text, max_bytes)?
     } else {
-        crate::logview::format(text, "", max_bytes)?
+        justless_views::logview::format(text, "", max_bytes)?
     };
     (folded.len() <= max_bytes && folded.len() < text.len()).then_some(folded)
 }
@@ -1257,7 +1258,7 @@ fn looks_like_structured_logs(text: &str) -> bool {
 }
 
 /// Collapses external runtime/package stack frames across Python, Node/V8/Deno/Bun,
-/// Java/Kotlin/Scala, Go, Rust (via `crate::stacktrace`), and Ruby, keeping 100% of
+/// Java/Kotlin/Scala, Go, Rust (via `justless_views::stacktrace`), and Ruby, keeping 100% of
 /// error headers, throw-site frames, workspace/script frames, and redacted frames.
 /// Returns `(collapsed, used_native_stacktrace)`.
 fn collapse_stacktrace(
@@ -1265,7 +1266,7 @@ fn collapse_stacktrace(
     workspace_root: Option<&Path>,
     stream: Option<&str>,
 ) -> Option<(String, bool)> {
-    if let Some(collapsed) = crate::stacktrace::collapse(text, workspace_root, stream) {
+    if let Some(collapsed) = justless_views::stacktrace::collapse(text, workspace_root, stream) {
         return Some((collapsed, true));
     }
     collapse_ruby_stacktrace(text, workspace_root, stream).map(|collapsed| (collapsed, false))
@@ -1375,7 +1376,7 @@ fn collapse_ruby_stacktrace(
             if run.is_empty() {
                 return;
             }
-            if run.len() >= crate::stacktrace::MIN_COLLAPSE_FRAMES {
+            if run.len() >= justless_views::stacktrace::MIN_COLLAPSE_FRAMES {
                 let first_line = run.first().map_or(0, |r| r.0);
                 let last_line = run.last().map_or(0, |r| r.0);
                 let indent = run.first().map_or("", |r| r.2.as_str());
@@ -2344,7 +2345,7 @@ fn intent_preview(
         }
     })?;
     if frequency.iter().all(|&count| count == 0) {
-        return crate::focus::preview(stdout, intent, max_bytes, justless, run_id);
+        return justless_core::focus::preview(stdout, intent, max_bytes, justless, run_id);
     }
 
     let shown_intent = intent_show(intent);
@@ -2905,10 +2906,10 @@ mod tests {
         assert!(shaped.contains("user120"), "{shaped}");
     }
 
-    fn test_redactor() -> &'static crate::redact::Redactor {
+    fn test_redactor() -> &'static justless_core::redact::Redactor {
         let dir = tempfile::TempDir::new().unwrap();
         let ws = Workspace::discover(Some(dir.path())).unwrap();
-        crate::redact::for_workspace(&ws).expect("default redactor enabled")
+        justless_core::redact::for_workspace(&ws).expect("default redactor enabled")
     }
 
     #[test]
@@ -3342,7 +3343,8 @@ mod tests {
 
         // Baseline focus::preview gets swamped by boilerplate and misses the distinct causes.
         let baseline = String::from_utf8(
-            crate::focus::preview(&path, "payments timeout", 2048, "justless", "run-1").unwrap(),
+            justless_core::focus::preview(&path, "payments timeout", 2048, "justless", "run-1")
+                .unwrap(),
         )
         .unwrap();
         let baseline_distinct = distinct_reasons
