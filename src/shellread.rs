@@ -598,6 +598,53 @@ pub(crate) fn small(lines: usize, bytes: usize, whole: Option<u64>) -> bool {
     lines <= 150 && bytes <= 6144 || whole.is_some_and(|whole| lines as u64 <= whole)
 }
 
+/// Whether `path` names a file that holds credentials by its name or by a folder
+/// it is in, in any case: a dotenv file (`.env`, `.env.*`, `.envrc`), an SSH
+/// private key (`id_rsa`, `id_ed25519` and the like), a key or key store (`*.pem`,
+/// `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`), a password file
+/// (`.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.htpasswd`,
+/// `.git-credentials`), or anything under `.ssh/`, `.gnupg/`, `.aws/`, `.docker/`,
+/// `.kube/` or `.git/`.
+pub(crate) fn secret_path(path: &Path) -> bool {
+    const FOLDERS: [&str; 6] = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".git"];
+    const NAMES: [&str; 14] = [
+        ".envrc",
+        ".netrc",
+        "_netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".htpasswd",
+        ".git-credentials",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ecdsa_sk",
+        "id_ed25519",
+        "id_ed25519_sk",
+    ];
+    const EXTENSIONS: [&str; 7] = ["pem", "key", "p12", "pfx", "jks", "keystore", "ppk"];
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some((name, folders)) = parts.split_last() else {
+        return false;
+    };
+    folders
+        .iter()
+        .any(|folder| FOLDERS.contains(&folder.as_str()))
+        || name == ".env"
+        || name.starts_with(".env.")
+        || NAMES.contains(&name.as_str())
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension))
+}
+
 /// The read a command line runs, if it is one of the forms `ShellRead` describes.
 pub(crate) fn parse(line: &str) -> Option<ShellRead> {
     if !may_start_read(line) {
@@ -724,6 +771,13 @@ impl ShellRead {
     /// Whether `cut` keeps only the start of each line the read prints.
     pub(crate) fn cut(&self) -> bool {
         self.cut.is_some()
+    }
+
+    /// Whether the command names a file that holds credentials, judged from its
+    /// text as [`secret_path`] judges a path, for a prediction made without the
+    /// files.
+    pub(crate) fn names_secret(&self) -> bool {
+        secret_path(&Path::new(self.dir.as_deref().unwrap_or("")).join(&self.file))
     }
 
     /// Whether the read stays in `root` when it runs from `cwd`, judged from the
@@ -939,6 +993,13 @@ impl Selection {
 
     fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether the read may print a credential: its file's name or a folder it is
+    /// in marks the file as holding one (see [`secret_path`]), or the lines it
+    /// prints hold text that a run would redact.
+    fn may_show_secret(&self) -> bool {
+        secret_path(Path::new(&self.file)) || crate::redact::finds_secret(&self.text)
     }
 
     fn observe(&self, ws: &Workspace, outline: bool) {
@@ -1168,12 +1229,17 @@ impl Selection {
 /// command itself and `claude` checks it after, except a wide `cat` that the
 /// range outline cannot show, which every client reroutes to the outline
 /// `justless read` gives the whole file when there is one.
+///
+/// `checked` says the client checks the rewritten command before it runs it.
+/// Another client would run it without asking, so a read that may print a
+/// credential stays as written, for the client's own approval.
 pub(crate) fn rewrite(
     ws: &Workspace,
     cwd: &Path,
     shell: &ShellRead,
     session: Option<&str>,
     claude: bool,
+    checked: bool,
 ) -> Option<String> {
     // A count from the end is resolved here, before the command runs, so a file
     // that grows in between would print other lines. Only the post-run hook,
@@ -1190,7 +1256,7 @@ pub(crate) fn rewrite(
         &shell.file,
         &shell.range,
     )?;
-    if read.closed && !read.text().ends_with('\n') {
+    if read.closed && !read.text().ends_with('\n') || !checked && read.may_show_secret() {
         return None;
     }
     // A read into `cut` prints its lines as they are into the stage as written, so
@@ -1240,12 +1306,14 @@ pub(crate) fn parse_script(line: &str) -> Option<ShellRead> {
 /// which a single read leaves alone, gets the command too, and it prints the same
 /// bytes. A read counted from the end, a file outside the workspace, one that
 /// cannot be read as text and a closed range that ends without a newline leave the
-/// list as written.
+/// list as written, and so does, unless the client is `checked` (see [`rewrite`]),
+/// a read that may print a credential.
 pub(crate) fn piece(
     ws: &Workspace,
     cwd: &Path,
     shell: &ShellRead,
     session: Option<&str>,
+    checked: bool,
 ) -> Option<String> {
     if ws.settings().is_ok_and(|s| s.lossless_only)
         || shell.range.object
@@ -1259,7 +1327,7 @@ pub(crate) fn piece(
         &shell.file,
         &shell.range,
     )?;
-    if read.closed && !read.text().ends_with('\n') {
+    if read.closed && !read.text().ends_with('\n') || !checked && read.may_show_secret() {
         return None;
     }
     if let Some(cut) = &shell.cut {

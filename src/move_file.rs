@@ -406,6 +406,16 @@ fn clean_relative(raw: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Whether `raw` ends the way a directory is named, in `/` or `/.`, which `mv`
+/// never reads as a file.
+fn names_directory(raw: &str) -> bool {
+    let raw = raw
+        .strip_suffix('.')
+        .filter(|rest| rest.ends_with(std::path::is_separator))
+        .unwrap_or(raw);
+    raw.ends_with(std::path::is_separator)
+}
+
 fn is_bare(raw: &str) -> bool {
     !raw.is_empty()
         && Path::new(raw)
@@ -428,6 +438,10 @@ fn reject_reserved(relative: &str, raw: &str) -> Result<()> {
 /// workspace root rather than from the current directory.
 fn resolve_old(ws: &Workspace, raw: &str, root_given: bool) -> Result<(String, bool)> {
     ensure!(!raw.trim().is_empty(), "expected the file to move");
+    ensure!(
+        !names_directory(raw),
+        "{raw} names a directory; justless move moves one file"
+    );
     let resolved = crate::source::workspace_file(ws, raw, root_given)
         .with_context(|| format!("{raw} must be a workspace file reached without symlinks"))?;
     let relative =
@@ -469,6 +483,10 @@ fn resolve_old(ws: &Workspace, raw: &str, root_given: bool) -> Result<(String, b
 /// current directory, like a shell path.
 fn resolve_new(ws: &Workspace, raw: &str, old_from_root: bool) -> Result<String> {
     ensure!(!raw.trim().is_empty(), "expected the destination path");
+    ensure!(
+        !names_directory(raw),
+        "{raw} names a directory; give the full destination file path"
+    );
     let relative = if is_bare(raw) {
         if old_from_root || ws.cwd == ws.root {
             raw.to_owned()

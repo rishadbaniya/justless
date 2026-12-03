@@ -3038,7 +3038,14 @@ fn wrap_event(
                 return None;
             }
         } else {
-            let rewritten = crate::shellread::rewrite(workspace, cwd, &read, session, rules.claude);
+            let rewritten = crate::shellread::rewrite(
+                workspace,
+                cwd,
+                &read,
+                session,
+                rules.claude,
+                rules.mixed,
+            );
             if rewritten.is_none() && read.whole() && !rules.claude {
                 crate::history::bypass(workspace, command);
             }
@@ -3078,9 +3085,9 @@ fn wrap_event(
     let mut reads = Vec::new();
     for wrap in plan.wrap.iter().filter(|wrap| wrap.step == Step::Read) {
         let directory = directories.get(wrap.entered).map_or(cwd, PathBuf::as_path);
-        match crate::shellread::parse_script(&command[wrap.words.clone()])
-            .and_then(|read| crate::shellread::piece(workspace, directory, &read, session))
-        {
+        match crate::shellread::parse_script(&command[wrap.words.clone()]).and_then(|read| {
+            crate::shellread::piece(workspace, directory, &read, session, rules.mixed)
+        }) {
             Some(text) => reads.push(text),
             None => {
                 plan.other
@@ -4622,8 +4629,13 @@ pub(crate) fn codex_would_route(command: &str, exclusions: &crate::rewrite::Excl
     if exclusions.line(command).is_some() {
         return false;
     }
-    if !cfg!(windows) && crate::shellread::parse(command).is_some() {
-        return true;
+    // A read that may show a credential stays as written (see `shellread::rewrite`),
+    // judged here by the file it names, as there are no files to read. A `git show`
+    // blob that is not outlined takes the run route.
+    if !cfg!(windows)
+        && let Some(read) = crate::shellread::parse(command)
+    {
+        return read.object() || !read.names_secret();
     }
     let rules = Rules {
         mixed: false,
@@ -4649,6 +4661,10 @@ pub(crate) fn agy_would_route(command: &str, exclusions: &crate::rewrite::Exclus
     }
     if exclusions.line(command).is_some() {
         return false;
+    }
+    // Tier 2 asks before it runs a read that Tier 1 leaves for naming a secret.
+    if !cfg!(windows) && crate::shellread::parse(command).is_some() {
+        return true;
     }
     let rules = Rules {
         mixed: true,

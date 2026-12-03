@@ -114,6 +114,11 @@ Details: [Run history and stats](docs/reference.md#task-packs-and-run-history) Â
 
 ### Fixes
 
+- Codex, Cursor, Copilot and Antigravity CLI hooks leave a shell read of a file that may hold a credential (`.env`, private keys, `.ssh/`, `.git/`, or lines the redactor would hide) as written, into `cut` or not, so the client's own approval applies rather than an automatic one.
+- `move` refuses an OLD or NEW that ends in `/` or `/.`, which it used to read as a file of that name.
+- Claude Code, Codex and Antigravity CLI project hooks started in a removed folder answer with the no-op when the input names no folder that still exists, instead of failing and blocking the tool call.
+- `query --exclude ./tests/**` leaves out `tests/` at the workspace root, as `/tests/**` does, where it used to leave out nothing.
+- `stats` skips a run record, archived stream or `activity.json` that is a named pipe or a device, in this checkout's state or a linked worktree's, where it used to wait on it for good.
 - Command hooks check the argument after an option with an attached value, so Codex, Cursor and Antigravity no longer approve `shfmt --indent=2 -w -l .` or `prettier --log-level=warn --write --list-different .` as display commands.
 - `map --html --out PATH` refuses `.git/` and `.justless/`, symlinks, paths that resolve outside the workspace and anything but a regular file, and writes through a temporary file.
 - `map --cycles` no longer reports a Python package's `__init__.py` importing its own submodules as a cycle, nor a Rust module with no items, reached through a re-export, as a cycle with its parent.

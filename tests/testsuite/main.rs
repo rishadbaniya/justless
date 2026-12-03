@@ -27,6 +27,7 @@ mod nested_reads;
 mod output_fixes;
 mod outside_reads;
 mod piped;
+mod q19_audit;
 mod read_batch;
 mod read_fixes;
 mod read_shapes;

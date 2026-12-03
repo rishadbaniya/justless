@@ -661,7 +661,20 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         let agent = agents::Agent::parse(client)?;
         let mode = sub.value_of("mode").unwrap();
         let input = agents::read_input();
-        let workspace = Workspace::for_hook(root, agents::hook_cwd(agent, mode, &input))?;
+        // Claude Code and Codex block a tool call whose hook exits with status 2, so
+        // a hook that finds no project, as from a removed folder whose input names
+        // no folder that still exists, answers with the no-op. An explicit root that
+        // does not exist still fails.
+        let workspace = match Workspace::for_hook(root, agents::hook_cwd(agent, mode, &input)) {
+            Ok(workspace) => workspace,
+            Err(_) if root.is_none() => {
+                if let Some(answer) = rewrite::noop(agent, mode) {
+                    println!("{answer}");
+                }
+                return Ok(0);
+            }
+            Err(error) => return Err(error),
+        };
         agents::answer_hook(&workspace, agent, mode, &input)?;
         return Ok(0);
     }

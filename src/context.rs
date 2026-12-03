@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -507,8 +508,13 @@ impl Exclude {
                 !glob.starts_with('!'),
                 "--exclude {glob}: name the files to leave out, without a leading `!`"
             );
+            let pattern = from_root(glob);
+            ensure!(
+                pattern != "/",
+                "--exclude {glob} names the whole workspace; name the files to leave out"
+            );
             builder
-                .add(&format!("!{glob}"))
+                .add(&format!("!{pattern}"))
                 .with_context(|| format!("invalid --exclude glob {glob}"))?;
         }
         let matcher = builder.build().context("invalid --exclude glob")?;
@@ -521,6 +527,21 @@ impl Exclude {
         self.matcher
             .as_ref()
             .is_none_or(|matcher| !crate::find::touches(matcher, file, |found| found.is_ignore()))
+    }
+}
+
+/// `glob` with a leading `./` spelled as `.gitignore` syntax spells the workspace
+/// root, a leading `/`, since a glob that starts with `.` matches no path there.
+fn from_root(glob: &str) -> Cow<'_, str> {
+    let Some(mut rest) = glob.strip_prefix("./") else {
+        return Cow::Borrowed(glob);
+    };
+    loop {
+        rest = rest.trim_start_matches('/');
+        match rest.strip_prefix("./") {
+            Some(after) => rest = after,
+            None => return Cow::Owned(format!("/{rest}")),
+        }
     }
 }
 

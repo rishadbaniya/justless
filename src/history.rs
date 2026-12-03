@@ -975,8 +975,34 @@ struct Read {
     outline: bool,
 }
 
+/// Opens `path` to read when it is, after links are followed, a regular file. A
+/// named pipe or a device in a checkout's state, this one's or that of a linked
+/// worktree `stats` reads too, is an `InvalidInput` error rather than an open or
+/// a read that never returns.
+pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let refuse = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
+    if !fs::metadata(path)?.is_file() {
+        return Err(refuse());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // A file swapped for a named pipe after the check still opens at once, and
+    // the check on the open file then refuses it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(refuse())
+    }
+}
+
 fn get<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match fs::File::open(path) {
+    match open_regular(path) {
         Ok(file) => Ok(serde_json::from_reader(BufReader::new(file))?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
@@ -1866,7 +1892,7 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
                 found,
                 replaced,
                 summary_kind,
-            ) = match fs::File::open(&record_path) {
+            ) = match open_regular(&record_path) {
                 Ok(file) => {
                     let parsed = serde_json::from_reader::<_, StatsRecord>(BufReader::new(&file))
                         .context("decode run record");
