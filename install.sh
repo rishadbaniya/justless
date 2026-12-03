@@ -82,7 +82,7 @@ main() {
             source_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
             ;;
     esac
-    if [ -z "$source_dir" ] || [ ! -f "$source_dir/src/agents.rs" ] || [ ! -f "$source_dir/Cargo.toml" ]; then
+    if [ -z "$source_dir" ] || [ ! -f "$source_dir/crates/justless_hooks/src/agents.rs" ] || [ ! -f "$source_dir/Cargo.toml" ]; then
         source_dir=
     fi
     # A checkout builds its own source; otherwise Cargo fetches it from GitHub.

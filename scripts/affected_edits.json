@@ -18,9 +18,9 @@
     "replace": "assert!(true);\n    assert!("
   },
   {
-    "name": "src: summary short() body",
-    "file": "src/summary.rs",
-    "find": "s[..s.floor_char_boundary(s.len().min(len))].to_owned()",
-    "replace": "s[..s.floor_char_boundary(len.min(s.len()))].to_owned()"
+    "name": "src: summary short_slice() body",
+    "file": "crates/justless_core/src/view_util.rs",
+    "find": "s.floor_char_boundary(s.len().min(max_bytes))",
+    "replace": "s.floor_char_boundary(max_bytes.min(s.len()))"
   }
 ]

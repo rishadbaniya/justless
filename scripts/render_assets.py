@@ -301,6 +301,7 @@ def capture_all(binary: Path) -> dict[str, Any]:
         (repo_copy / ".justless.toml").write_text("", encoding="utf-8")
         shutil.copy2(REPO_ROOT / "Cargo.toml", repo_copy / "Cargo.toml")
         shutil.copytree(REPO_ROOT / "src", repo_copy / "src")
+        shutil.copytree(REPO_ROOT / "crates", repo_copy / "crates")
         (repo_copy / "docs").mkdir()
         shutil.copy2(REPO_ROOT / "docs/reference.md", repo_copy / "docs/reference.md")
 
@@ -374,15 +375,15 @@ def capture_all(binary: Path) -> dict[str, Any]:
             "replay_lines": rg_replay.splitlines(),
         }
 
-        # 2c. Live query would_route vs rg -n -w would_route src + cat src/agents.rs
-        q_rg = run_cmd(["rg", "-n", "-w", "would_route", "src"], repo_copy, env)
-        agents_raw = (repo_copy / "src/agents.rs").read_bytes()
+        # 2c. Live query would_route vs rg -n -w would_route src crates + cat crates/justless_hooks/src/agents.rs
+        q_rg = run_cmd(["rg", "-n", "-w", "would_route", "src", "crates"], repo_copy, env)
+        agents_raw = (repo_copy / "crates/justless_hooks/src/agents.rs").read_bytes()
         agents_lines = agents_raw.decode("utf-8").splitlines()
         q_jl = run_cmd([str(binary), "query", "would_route"], repo_copy, env)
         if q_jl.returncode != 0:
             raise RuntimeError(f"query would_route failed: {q_jl.stderr.decode('utf-8', 'replace')}")
         q_jl_text = q_jl.stdout.decode("utf-8")
-        def_m = re.search(r"at src/agents\.rs:(\d+)-(\d+)", q_jl_text)
+        def_m = re.search(r"at crates/justless_hooks/src/agents\.rs:(\d+)-(\d+)", q_jl_text)
         if not def_m:
             raise RuntimeError(f"could not parse definition span from query:\n{q_jl_text}")
         def_start, def_end = int(def_m.group(1)), int(def_m.group(2))

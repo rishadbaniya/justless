@@ -1637,7 +1637,7 @@ def case_16_rg_search(binary: Path, repo_copy: Path, home: Path) -> dict[str, An
     env = clean_env(home)
     t0 = time.monotonic()
     jl = run_cmd(
-        [str(binary), "run", "--fresh", "--", "rg", "-n", "--sort", "path", "fn ", "src"],
+        [str(binary), "run", "--fresh", "--", "rg", "-n", "--sort", "path", "fn ", "src", "crates"],
         repo_copy,
         env,
     )
@@ -1745,9 +1745,9 @@ def case_18_graph_and_mask(binary: Path, repo_copy: Path, work: Path, home: Path
     (mixed_copy / ".justless.toml").write_text("", encoding="utf-8")
 
     t0 = time.monotonic()
-    # 18a: query would_route vs rg -n -w would_route src + cat src/agents.rs
-    raw_rg = run_cmd(["rg", "-n", "-w", "would_route", "src"], repo_copy, env)
-    agents_bytes = (repo_copy / "src/agents.rs").read_bytes()
+    # 18a: query would_route vs rg -n -w would_route src crates + cat crates/justless_hooks/src/agents.rs
+    raw_rg = run_cmd(["rg", "-n", "-w", "would_route", "src", "crates"], repo_copy, env)
+    agents_bytes = (repo_copy / "crates/justless_hooks/src/agents.rs").read_bytes()
     raw_query_bytes = len(raw_rg.stdout) + len(agents_bytes)
     raw_query_lines = count_lines(raw_rg.stdout) + count_lines(agents_bytes)
 
@@ -1755,7 +1755,7 @@ def case_18_graph_and_mask(binary: Path, repo_copy: Path, work: Path, home: Path
     if q_proc.returncode != 0:
         raise AssertionError(f"[query] failed: {q_proc.stderr.decode('utf-8', 'replace')}")
     q_text = q_proc.stdout.decode("utf-8")
-    assert_contains(q_text, "would_route [function] at src/agents.rs:", "query")
+    assert_contains(q_text, "would_route [function] at crates/justless_hooks/src/agents.rs:", "query")
     assert_contains(q_text, "(from :", "query")
 
     # 18b: map --explain would_route
@@ -2863,6 +2863,7 @@ def run_suite(binary: Path) -> dict[str, Any]:
         (repo_copy / ".justless.toml").write_text("", encoding="utf-8")
         shutil.copy2(REPO_ROOT / "Cargo.toml", repo_copy / "Cargo.toml")
         shutil.copytree(REPO_ROOT / "src", repo_copy / "src")
+        shutil.copytree(REPO_ROOT / "crates", repo_copy / "crates")
         (repo_copy / "docs").mkdir()
         shutil.copy2(REPO_ROOT / "docs/reference.md", repo_copy / "docs/reference.md")
 
