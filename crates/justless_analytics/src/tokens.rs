@@ -4,7 +4,6 @@
 //! [`justless_core::tokens_core`], re-exported here for callers in analytics.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -187,7 +186,7 @@ fn sessions_in(directory: PathBuf, since_ms: u64) -> Sessions {
     let mut subagent_requests = 0u64;
     let mut bytes = Vec::new();
     for file in &files {
-        let Ok(handle) = File::open(file) else {
+        let Ok(handle) = justless_core::text::open_regular(file) else {
             continue;
         };
         let mut reader = BufReader::new(handle);

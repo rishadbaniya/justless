@@ -22,7 +22,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::Range;
@@ -2279,7 +2278,7 @@ fn recorded_clean(directory: &Path, fingerprint: &str) -> bool {
         #[serde(default)]
         unfinished: bool,
     }
-    File::open(directory.join("record.json"))
+    crate::text::open_regular(&directory.join("record.json"))
         .ok()
         .and_then(|file| serde_json::from_reader::<_, Record>(BufReader::new(file)).ok())
         .filter(|record| !record.drained && !record.unfinished)
@@ -2288,7 +2287,7 @@ fn recorded_clean(directory: &Path, fingerprint: &str) -> bool {
 }
 
 fn load_key(path: &Path) -> Option<[u8; 32]> {
-    match fs::read(path) {
+    match crate::text::read_regular(path) {
         Ok(bytes) => bytes.try_into().ok(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => create_key(path),
         Err(_) => None,
@@ -2319,7 +2318,7 @@ fn create_key(path: &Path) -> Option<[u8; 32]> {
     match temporary.persist_noclobber(path) {
         Ok(_) => Some(key),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            fs::read(path).ok()?.try_into().ok()
+            crate::text::read_regular(path).ok()?.try_into().ok()
         }
         Err(_) => None,
     }

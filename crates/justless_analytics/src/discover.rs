@@ -690,7 +690,7 @@ pub fn for_each_jsonl_line(
     if !sym_meta.is_file() || max_file_bytes.is_some_and(|limit| sym_meta.len() > limit) {
         return;
     }
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = justless_core::text::open_regular_nofollow(path) else {
         return;
     };
     if file
@@ -731,7 +731,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     if !sym_meta.is_file() || sym_meta.len() > max_bytes {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let file = justless_core::text::open_regular_nofollow(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;

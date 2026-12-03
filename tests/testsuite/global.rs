@@ -2007,6 +2007,7 @@ fn doctor_skips_global_hook_files_that_are_named_pipes() {
     let plain = lab.project("plain", "");
     let mkfifo = |path: &Path| {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(path);
         assert!(
             Command::new("mkfifo").arg(path).status().unwrap().success(),
             "mkfifo {}",
@@ -2035,6 +2036,50 @@ fn doctor_skips_global_hook_files_that_are_named_pipes() {
             child.kill().ok();
             child.wait().ok();
             panic!("doctor blocked on a named pipe in user hook settings");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_block_on_project_state_or_registry_fifos() {
+    let lab = Lab::new();
+    let plain = lab.project("plain", "");
+    let mkfifo = |path: &Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(path);
+        assert!(
+            Command::new("mkfifo").arg(path).status().unwrap().success(),
+            "mkfifo {}",
+            path.display()
+        );
+    };
+    mkfifo(&lab.home.join(".local/state/justless/projects.json"));
+    mkfifo(&plain.join(".justless/activity.json"));
+    mkfifo(&plain.join(".justless/runs/r1/record.json"));
+    mkfifo(&plain.join(".claude/settings.json"));
+    mkfifo(&plain.join("CLAUDE.md"));
+    mkfifo(&plain.join("Cargo.toml"));
+
+    let mut command = lab.command(&plain, &["doctor"], &[]);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.code().is_some(), "{}", text(&output.stderr));
+            return;
+        }
+        if Instant::now() > deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("doctor blocked on a named pipe in project state or registry");
         }
         std::thread::sleep(Duration::from_millis(50));
     }

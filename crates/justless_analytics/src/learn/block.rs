@@ -70,7 +70,7 @@ fn state_path(workspace: &Workspace) -> PathBuf {
 }
 
 pub fn load(workspace: &Workspace) -> Result<State> {
-    match fs::read_to_string(state_path(workspace)) {
+    match justless_core::text::read_regular_to_string(&state_path(workspace)) {
         Ok(text) => serde_json::from_str(&text).context("decode .justless/learned.json"),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(State {
             version: 1,
@@ -241,7 +241,7 @@ fn shadow(root: &Path) -> Option<PathBuf> {
     match fs::symlink_metadata(&own) {
         Ok(metadata) if metadata.file_type().is_symlink() => return None,
         Ok(_) => {
-            return fs::read_to_string(&own)
+            return justless_core::text::read_regular_to_string_nofollow(&own)
                 .ok()
                 .filter(|text| !imports(text, AGENTS))
                 .map(|_| own);
@@ -264,7 +264,7 @@ fn shadow(root: &Path) -> Option<PathBuf> {
 }
 
 fn read(root: &Path, file: &str) -> Result<String> {
-    match fs::read(root.join(file)) {
+    match justless_core::text::read_regular(&root.join(file)) {
         Ok(bytes) => String::from_utf8(bytes).with_context(|| format!("{file} is not UTF-8")),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error).with_context(|| format!("read {file}")),
@@ -812,5 +812,49 @@ mod tests {
         assert!(!imports("```\n@AGENTS.md\n```\n", "AGENTS.md"));
         assert!(!imports("mail me@AGENTS.md or @AGENTS.mdx\n", "AGENTS.md"));
         assert!(!imports("See @AGENTS.md.\n", "AGENTS.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_learned_state_and_shadow_do_not_block() {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join(".justless");
+        fs::create_dir_all(&state).unwrap();
+        for path in [state.join("learned.json"), root.join(CLAUDE)] {
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root_owned = root.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ws = Workspace::discover(Some(&root_owned)).unwrap();
+            let loaded = load(&ws).is_err();
+            let shadowed = shadow(&root_owned).is_none();
+            let _ = tx.send((loaded, shadowed));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok((loaded_err, shadowed_none)) => {
+                assert!(
+                    loaded_err,
+                    "learn::block::load must refuse a FIFO learned.json"
+                );
+                assert!(
+                    shadowed_none,
+                    "learn::block::shadow must skip a FIFO CLAUDE.md"
+                );
+            }
+            Err(_) => panic!("learn::block blocked on a FIFO"),
+        }
     }
 }

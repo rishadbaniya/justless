@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -16,7 +16,8 @@ use justless_syntax::rust_syntax::Kind as RefKind;
 use justless_syntax::syntax_check::{self, Change, Verdict};
 
 use super::{
-    Snapshot, clipped, format_rejection, replaceable, revision_for, workspace_file, write_in_place,
+    Snapshot, clipped, format_rejection, reject_workspace_symlinks, replaceable, revision_for,
+    workspace_file, write_in_place,
 };
 
 // ---------------------------------------------------------------------------
@@ -370,6 +371,7 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
     }
 
     let mut seen_paths = BTreeSet::new();
+    let mut seen_abs_paths = BTreeSet::new();
     let mut prepared = Vec::with_capacity(plan.files.len());
 
     // Phase 1: verify every revision, span, permission, and syntax parse in memory.
@@ -384,8 +386,15 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
             "file `{}` in rename plan has no replacements",
             file_rename.path
         );
+        reject_reserved_rename_path(&file_rename.path)?;
+        reject_rename_symlinks(workspace, &file_rename.path)?;
 
         let abs_path = workspace.source_path(&file_rename.path)?;
+        ensure!(
+            seen_abs_paths.insert(abs_path.clone()),
+            "duplicate canonical target `{}` in rename plan",
+            file_rename.path
+        );
         let snap = Snapshot::open(workspace, &file_rename.path)
             .with_context(|| format!("failed to read {} for rename", file_rename.path))?;
         ensure!(
@@ -442,6 +451,10 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
             edited.push_str(&snap.text[offset..span.start]);
             let after_start = span.start.saturating_add_signed(shift);
             let replacement = custom.unwrap_or(plan.new_name.as_str());
+            ensure!(
+                !replacement.contains('\0'),
+                "replacement name must be valid text"
+            );
             edited.push_str(replacement);
             shift += replacement.len() as isize - span.len() as isize;
             changes.push(Change {
@@ -460,15 +473,12 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
         );
 
         // Verify write permission up front before mutating any file.
-        File::options()
-            .write(true)
-            .open(&abs_path)
-            .with_context(|| {
-                format!(
-                    "{} is not writable; rename aborted with 0 files modified",
-                    file_rename.path
-                )
-            })?;
+        justless_core::text::open_regular_write_nofollow(&abs_path).with_context(|| {
+            format!(
+                "{} is not writable; rename aborted with 0 files modified",
+                file_rename.path
+            )
+        })?;
 
         if edited != snap.text {
             let verdict = syntax_check::judge(
@@ -624,9 +634,7 @@ pub fn render_rename_plan(plan: &RenamePlan, dry_run: bool) -> String {
 }
 
 pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut target = File::options()
-        .write(true)
-        .open(path)
+    let mut target = justless_core::text::open_regular_write_nofollow(path)
         .with_context(|| format!("{} is not writable", path.display()))?;
     let replacement = path
         .parent()
@@ -636,7 +644,7 @@ pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         Some(mut temp) => {
             temp.write_all(bytes)?;
             temp.as_file()
-                .set_permissions(fs::metadata(path)?.permissions())?;
+                .set_permissions(target.metadata()?.permissions())?;
             if temp.persist(path).is_err() {
                 write_in_place(&mut target, bytes)?;
             }
@@ -803,6 +811,33 @@ fn rename_lang_for_file(index: &Index, workspace: &Workspace, file: &str) -> Opt
     }
 }
 
+fn reject_reserved_rename_path(rel: &str) -> Result<()> {
+    if let Some(part) = rel
+        .split(['/', '\\'])
+        .find(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".justless"))
+    {
+        bail!("{rel} is inside {part}/, which justless rename never modifies");
+    }
+    Ok(())
+}
+
+fn reject_rename_symlinks(workspace: &Workspace, rel: &str) -> Result<()> {
+    let mut cur = workspace.root.clone();
+    for part in Path::new(rel).components() {
+        let Component::Normal(name) = part else {
+            continue;
+        };
+        cur.push(name);
+        if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            bail!(
+                "{rel}: {} is a symlink; justless rename only operates on real workspace files",
+                cur.strip_prefix(&workspace.root).unwrap_or(&cur).display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn normalize_rename_filter(
     workspace: &Workspace,
     raw: &str,
@@ -825,8 +860,9 @@ fn normalize_rename_filter(
         }
         return Ok(RenameFilter::WholeWorkspace);
     }
+    let joined = workspace.cwd.join(Path::new(trimmed));
     let mut resolved = PathBuf::new();
-    for part in workspace.cwd.join(Path::new(trimmed)).components() {
+    for part in joined.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -835,6 +871,7 @@ fn normalize_rename_filter(
             part => resolved.push(part),
         }
     }
+    reject_workspace_symlinks(&workspace.root, &joined, &resolved, trimmed)?;
     if let Ok(canon) = resolved.canonicalize()
         && canon == workspace.root
     {
@@ -849,6 +886,8 @@ fn normalize_rename_filter(
     if clean.is_empty() || clean == "." {
         return Ok(RenameFilter::WholeWorkspace);
     }
+    reject_reserved_rename_path(clean)?;
+    reject_rename_symlinks(workspace, clean)?;
     Ok(RenameFilter::Path(clean.to_owned()))
 }
 
@@ -925,7 +964,9 @@ pub fn go_module_import_path(workspace: &Workspace, def_file: &str) -> Option<St
         } else {
             anc.join("go.mod")
         };
-        let Ok(contents) = fs::read_to_string(workspace.root.join(&go_mod_rel)) else {
+        let Ok(contents) =
+            justless_core::text::read_regular_to_string(&workspace.root.join(&go_mod_rel))
+        else {
             continue;
         };
         for line in contents.lines() {
@@ -1032,7 +1073,9 @@ fn strip_jsonc(raw: &str) -> String {
 pub fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
     let text = ["tsconfig.json", "jsconfig.json"]
         .into_iter()
-        .find_map(|name| fs::read_to_string(workspace.root.join(name)).ok())?;
+        .find_map(|name| {
+            justless_core::text::read_regular_to_string(&workspace.root.join(name)).ok()
+        })?;
     let val: serde_json::Value = serde_json::from_str(&strip_jsonc(&text)).ok()?;
     let opts = val.get("compilerOptions")?.as_object()?;
     let base_url = opts
@@ -10869,5 +10912,146 @@ mod tests {
             fs::read_to_string(svc_dir.path().join("services/other/app.py")).unwrap(),
             other_app_orig
         );
+    }
+
+    #[test]
+    fn rename_rejects_reserved_dirs_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .expect("git init")
+                .success()
+        );
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        fs::create_dir_all(root.join(".justless")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let lib_src = "pub fn old_fn() -> i32 { 1 }\n";
+        let reserved_src = "pub fn call() -> i32 { old_fn() }\n";
+        fs::write(root.join("src/lib.rs"), lib_src).unwrap();
+        fs::write(root.join(".git/hooks/evil.rs"), reserved_src).unwrap();
+        fs::write(root.join(".justless/evil.rs"), reserved_src).unwrap();
+
+        let ws = test_workspace(root);
+        let idx = Index::open(&ws).unwrap();
+
+        // 1. `--file` inside `.git/` or `.justless/` must be refused at plan time.
+        let git_filter = vec!["src/lib.rs".to_owned(), ".git/hooks/evil.rs".to_owned()];
+        let err = plan_symbol_rename(&ws, &idx, "old_fn", "new_fn", Some(&git_filter), true)
+            .expect_err("--file .git/... must be rejected");
+        assert!(
+            err.to_string().contains(".git"),
+            "unexpected error for .git filter: {err:#}"
+        );
+        let state_filter = vec!["src/lib.rs".to_owned(), ".justless/evil.rs".to_owned()];
+        let err = plan_symbol_rename(&ws, &idx, "old_fn", "new_fn", Some(&state_filter), true)
+            .expect_err("--file .justless/... must be rejected");
+        assert!(
+            err.to_string().contains(".justless"),
+            "unexpected error for .justless filter: {err:#}"
+        );
+
+        // 2. `apply_symbol_rename` must also reject plans targeting `.git/` or `.justless/`.
+        let offset = reserved_src.find("old_fn").unwrap();
+        for reserved_rel in [".git/hooks/evil.rs", ".justless/evil.rs"] {
+            let crafted = RenamePlan {
+                qualified: "old_fn".to_owned(),
+                old_name: "old_fn".to_owned(),
+                new_name: "new_fn".to_owned(),
+                kind: "function".to_owned(),
+                definition_file: "src/lib.rs".to_owned(),
+                definition_line: 1,
+                files: vec![FileRename {
+                    path: reserved_rel.to_owned(),
+                    revision: revision_for(reserved_rel, reserved_src.as_bytes()),
+                    replacements: vec![RenameSpan {
+                        bytes: offset..offset + "old_fn".len(),
+                        line: 1,
+                        column: offset + 1,
+                        snippet: reserved_src.trim().to_owned(),
+                        replacement: None,
+                    }],
+                }],
+            };
+            assert!(
+                apply_symbol_rename(&ws, &crafted).is_err(),
+                "apply_symbol_rename must refuse {reserved_rel}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join(reserved_rel)).unwrap(),
+                reserved_src
+            );
+        }
+
+        // 3. Symlinks and FIFOs (Unix): `--file` symlink, `write_rename_bytes` symlink/FIFO,
+        // and FIFO `go.mod` / `tsconfig.json` must fail fast without blocking or following links.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.rs");
+            fs::write(&secret, "SECRET\n").unwrap();
+
+            symlink(root.join("src/lib.rs"), root.join("src/alias.rs")).unwrap();
+            let sym_filter = vec!["src/lib.rs".to_owned(), "src/alias.rs".to_owned()];
+            let err = plan_symbol_rename(&ws, &idx, "old_fn", "new_fn", Some(&sym_filter), true)
+                .expect_err("--file symlink must be rejected explicitly");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("symlink") || msg.contains("expected a workspace file or directory"),
+                "unexpected error for symlink filter: {msg}"
+            );
+
+            let out_link = root.join("src/escape.rs");
+            symlink(&secret, &out_link).unwrap();
+            assert!(
+                write_rename_bytes(&out_link, b"OVERWRITTEN\n").is_err(),
+                "write_rename_bytes must refuse symlinks"
+            );
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET\n");
+
+            let fifo_write = root.join("src/pipe.rs");
+            let go_mod_fifo = root.join("go.mod");
+            let tsconfig_fifo = root.join("tsconfig.json");
+            for fifo in [&fifo_write, &go_mod_fifo, &tsconfig_fifo] {
+                assert!(
+                    Command::new("mkfifo")
+                        .arg(fifo)
+                        .status()
+                        .expect("mkfifo")
+                        .success()
+                );
+            }
+
+            let root_owned = root.to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let ws_t = test_workspace(&root_owned);
+                let write_res = write_rename_bytes(&root_owned.join("src/pipe.rs"), b"hi");
+                let go_res = go_module_import_path(&ws_t, "pkg/foo.go");
+                let ts_res = load_js_ts_config(&ws_t);
+                let _ = tx.send((write_res.is_err(), go_res.is_none(), ts_res.is_none()));
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok((write_err, go_none, ts_none)) => {
+                    assert!(write_err, "write_rename_bytes must refuse a FIFO");
+                    assert!(go_none, "go_module_import_path must skip a FIFO go.mod");
+                    assert!(ts_none, "load_js_ts_config must skip a FIFO tsconfig.json");
+                }
+                Err(_) => panic!("rename helper blocked on a FIFO"),
+            }
+        }
     }
 }

@@ -5,7 +5,6 @@
 //! exit status and a bounded copy of its output. Commands are normalized without
 //! running anything, and their output is scanned, never printed.
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -264,7 +263,7 @@ pub fn transcripts(
             .unwrap_or(&file)
             .to_string_lossy()
             .into_owned();
-        let Ok(handle) = File::open(&file) else {
+        let Ok(handle) = justless_core::text::open_regular(&file) else {
             continue;
         };
         let mut pending: HashMap<String, Pending> = HashMap::new();
@@ -786,7 +785,7 @@ fn bounded(text: &str) -> String {
 }
 
 fn read_bounded(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    let mut file = justless_core::text::open_regular(path).ok()?;
     let length = file.metadata().ok()?.len();
     let mut bytes = Vec::with_capacity(length.min((HEAD + TAIL + 1) as u64) as usize);
     (&mut file).take(HEAD as u64).read_to_end(&mut bytes).ok()?;
@@ -808,7 +807,7 @@ fn read_bounded(path: &Path) -> Option<String> {
 
 fn count_tests(path: &Path) -> Tests {
     let mut tests = Tests::default();
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = justless_core::text::open_regular(path) else {
         return tests;
     };
     let mut reader = BufReader::new(file.take(TEST_SCAN));

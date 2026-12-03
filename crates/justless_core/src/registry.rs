@@ -61,7 +61,7 @@ pub fn home() -> Option<PathBuf> {
 }
 
 fn load(directory: &Path) -> Registry {
-    fs::read(directory.join(FILE))
+    crate::text::read_regular(&directory.join(FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -305,5 +305,34 @@ mod tests {
         assert_eq!(dupes[0].used_ms, t1);
         assert_eq!(dupes[0].repository, Some(primary.join(".git")));
         assert_eq!(dupes[1].root, worktree);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_projects_json_does_not_block_load() {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join(FILE);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let dir = temp.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reg = load(&dir);
+            let _ = tx.send(reg.projects.len());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(count) => assert_eq!(count, 0),
+            Err(_) => panic!("registry::load blocked on a FIFO projects.json"),
+        }
     }
 }

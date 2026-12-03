@@ -140,7 +140,7 @@ fn remove(
         }
         let ignore = workspace.root.join(".gitignore");
         if regular_file(&workspace.root, &ignore)?
-            && fs::read_to_string(&ignore)
+            && justless_core::text::read_regular_to_string_nofollow(&ignore)
                 .is_ok_and(|text| text.lines().any(|line| line.trim() == IGNORE_LINE))
         {
             kept.push("the /.justless/ line in .gitignore");
@@ -308,7 +308,7 @@ impl Written {
 }
 
 fn load(workspace: &Workspace) -> Record {
-    fs::read(workspace.state.join(RECORD))
+    justless_core::text::read_regular(&workspace.state.join(RECORD))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -333,7 +333,7 @@ pub fn remember(workspace: &Workspace, path: &Path, contents: &str) {
 fn try_remember(workspace: &Workspace, path: &Path, contents: &str) -> Result<()> {
     let root = &workspace.root;
     let file = key(root, path)?;
-    let current = match fs::read_to_string(path) {
+    let current = match justless_core::text::read_regular_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -941,7 +941,7 @@ fn empty_directories(
 /// Whether an instructions file outside the project, reached through a link, may
 /// hold a Justless section.
 fn holds_section(path: &Path) -> bool {
-    match fs::read_to_string(path) {
+    match justless_core::text::read_regular_to_string(path) {
         Ok(text) => text.contains(START),
         Err(error) => error.kind() == ErrorKind::PermissionDenied,
     }
@@ -960,7 +960,8 @@ fn plan_file(
     if !regular_file(&workspace.root, path)? {
         return Ok(None);
     }
-    let text = fs::read_to_string(path).with_context(|| format!("read {key}"))?;
+    let text = justless_core::text::read_regular_to_string_nofollow(path)
+        .with_context(|| format!("read {key}"))?;
     let scan = strip(key, kind, &text)?;
     leftover.extend(scan.leftover.into_iter().map(|at| (key.to_owned(), at)));
     let recorded = record
@@ -1005,9 +1006,13 @@ fn configured(workspace: &Workspace, record: &Record, agent: Agent, file: &str) 
                 let path = workspace.root.join(&key);
                 match regular_file(&workspace.root, &path) {
                     Ok(false) => false,
-                    Ok(true) => fs::read_to_string(&path).map_or(true, |text| {
-                        strip(&key, kind_of(&key), &text).map_or(true, |scan| scan.found.is_some())
-                    }),
+                    Ok(true) => justless_core::text::read_regular_to_string_nofollow(&path).map_or(
+                        true,
+                        |text| {
+                            strip(&key, kind_of(&key), &text)
+                                .map_or(true, |scan| scan.found.is_some())
+                        },
+                    ),
                     Err(_) => true,
                 }
             })

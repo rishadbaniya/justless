@@ -99,7 +99,7 @@ impl Files {
         if !self.files.contains_key(&key) {
             let cap = (MAX_BYTES as u64).min(ws.settings().ok()?.max_file_bytes);
             let mut bytes = Vec::new();
-            std::fs::File::open(real)
+            justless_core::text::open_regular_nofollow(Path::new(real))
                 .ok()?
                 .take(cap.saturating_add(1))
                 .read_to_end(&mut bytes)

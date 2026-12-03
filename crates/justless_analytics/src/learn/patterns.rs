@@ -2893,7 +2893,11 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                 }
                 "make" => {
                     let Some((name, text)) = MAKEFILES.iter().find_map(|name| {
-                        Some((*name, std::fs::read_to_string(at(dir).join(name)).ok()?))
+                        Some((
+                            *name,
+                            justless_core::text::read_regular_to_string(&at(dir).join(name))
+                                .ok()?,
+                        ))
                     }) else {
                         return Check::Unverified;
                     };
@@ -3059,12 +3063,12 @@ fn joined(dir: &str, name: &str) -> String {
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&justless_core::text::read_regular_to_string(path).ok()?).ok()
 }
 
 /// Package names declared by Cargo.toml files under the root, with their manifest.
 fn cargo_packages(root: &Path, dir: &Path, depth: usize, names: &mut BTreeMap<String, String>) {
-    if let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml"))
+    if let Ok(text) = justless_core::text::read_regular_to_string(&dir.join("Cargo.toml"))
         && let Ok(document) = text.parse::<toml_edit::DocumentMut>()
         && let Some(name) = document
             .get("package")

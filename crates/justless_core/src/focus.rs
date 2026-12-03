@@ -1096,7 +1096,7 @@ pub fn outline(
     justless: &str,
     run_id: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let mut file = File::open(stdout)?;
+    let mut file = crate::text::open_regular(stdout)?;
     let size = file.metadata()?.len();
     let mut newlines = 0;
     let mut last = b'\n';
@@ -1303,7 +1303,7 @@ fn show_intent(intent: &str) -> String {
 /// Calls `visit` with each line's number, its text without ANSI escapes or the line
 /// ending, and whether it was cut at `LINE_LIMIT`. A final unterminated line counts.
 fn each_line(path: &Path, mut visit: impl FnMut(usize, &str, bool)) -> io::Result<()> {
-    let mut file = BufReader::new(File::open(path)?);
+    let mut file = BufReader::new(crate::text::open_regular(path)?);
     let mut raw = Vec::new();
     let mut number = 0;
     while let Some(cut) = read_line(&mut file, &mut raw)? {

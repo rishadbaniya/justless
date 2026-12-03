@@ -249,7 +249,7 @@ fn read_git_pointer(path: &Path) -> Option<String> {
     if !metadata.is_file() || metadata.len() > MAX_GIT_POINTER_BYTES {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let text = crate::text::read_regular_to_string_nofollow(path).ok()?;
     let line = text.trim_end_matches(['\r', '\n']);
     if line.contains(['\r', '\n', '\0']) {
         return None;
@@ -726,7 +726,7 @@ impl Workspace {
             Err(error) => return Err(error).context("read .justless.toml metadata"),
         };
         ensure!(metadata.is_file(), ".justless.toml must be a regular file");
-        let text = fs::read_to_string(&path)?;
+        let text = crate::text::read_regular_to_string_nofollow(&path)?;
         let settings = toml_edit::de::from_str::<Settings>(&text).context("read .justless.toml")?;
         ensure!(
             settings.context_budget >= 128,

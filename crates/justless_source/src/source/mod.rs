@@ -766,7 +766,7 @@ fn is_lockfile(name: &str) -> bool {
 
 fn looks_binary_file(path: &Path) -> bool {
     let mut head = [0u8; 8192];
-    File::open(path)
+    justless_core::text::open_regular(path)
         .and_then(|mut file| file.read(&mut head))
         .map_or(true, |n| head[..n].contains(&0))
 }
@@ -2587,7 +2587,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     let path = ws.source_path(file)?;
     if dry_run {
         ensure!(
-            fs::read(&path)? == source.text.as_bytes(),
+            justless_core::text::read_regular(&path)? == source.text.as_bytes(),
             "stale revision; file changed during edit"
         );
         preview(file, &path, &source.text, &edited)?;
@@ -2598,9 +2598,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
         return Ok(());
     }
     // Opening for writing applies the same permission check as a shell write.
-    let mut target = File::options()
-        .write(true)
-        .open(&path)
+    let mut target = justless_core::text::open_regular_write_nofollow(&path)
         .with_context(|| format!("{file} is not writable"))?;
     let replacement = path
         .parent()
@@ -2608,7 +2606,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
         .filter(|temp| replaceable(&path, temp));
     let unchanged = || -> Result<()> {
         ensure!(
-            fs::read(ws.source_path(file)?)? == source.text.as_bytes(),
+            justless_core::text::read_regular(&ws.source_path(file)?)? == source.text.as_bytes(),
             "stale revision; file changed during edit"
         );
         Ok(())
@@ -2617,7 +2615,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
         Some(mut temp) if edited != source.text => {
             temp.write_all(edited.as_bytes())?;
             temp.as_file()
-                .set_permissions(fs::metadata(&path)?.permissions())?;
+                .set_permissions(target.metadata()?.permissions())?;
             unchanged()?;
             // A bind-mounted file, for one, cannot be renamed over.
             if temp.persist(&path).is_err() {

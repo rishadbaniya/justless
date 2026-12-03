@@ -4,7 +4,6 @@
 //! Lives in the syntax layer (alongside `rust_syntax`, `polyglot`,
 //! `config_outline` and `syntax_check`) so code-graph, affected-test and
 //! outline consumers do not depend on `source` edit/rename workflows.
-use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
@@ -49,7 +48,7 @@ impl Snapshot {
         let cap = ws.settings()?.max_file_bytes;
         // Check the size before decoding: the cap can split a multibyte character.
         let mut bytes = Vec::new();
-        File::open(path)?
+        justless_core::text::open_regular(&path)?
             .take(cap.saturating_add(1))
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= cap, "file exceeds max_file_bytes");

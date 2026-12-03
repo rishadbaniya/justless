@@ -133,11 +133,12 @@ fn repository(dir: &Path) -> Option<(PathBuf, bool)> {
     let main = if checkout {
         Some(top.to_path_buf())
     } else {
-        fs::read_to_string(top.join(".git"))
+        justless_core::text::read_regular_to_string(&top.join(".git"))
             .ok()
             .and_then(|text| Some(top.join(text.trim().strip_prefix("gitdir:")?.trim())))
             .and_then(|git| {
-                let common = fs::read_to_string(git.join("commondir")).ok()?;
+                let common =
+                    justless_core::text::read_regular_to_string(&git.join("commondir")).ok()?;
                 git.join(common.trim()).canonicalize().ok()
             })
             .filter(|common| common.file_name() == Some(".git".as_ref()))

@@ -1747,7 +1747,8 @@ fn read_regular(path: &Path) -> Result<String> {
                 "{} must be a regular file",
                 path.display()
             );
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
+            justless_core::text::read_regular_to_string_nofollow(path)
+                .with_context(|| format!("read {}", path.display()))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),

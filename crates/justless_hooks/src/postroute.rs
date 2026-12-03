@@ -41,9 +41,9 @@
 //! note, so it is left as it is.
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -795,6 +795,9 @@ pub fn read_persisted(path: &str, size: &Value, stdout: &str) -> Option<Vec<u8>>
     let path = Path::new(path);
     if !path.is_absolute()
         || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        || path
             .parent()
             .and_then(Path::file_name)
             .is_none_or(|name| name != "tool-results")
@@ -807,7 +810,7 @@ pub fn read_persisted(path: &str, size: &Value, stdout: &str) -> Option<Vec<u8>>
         return None;
     }
     let mut bytes = Vec::new();
-    File::open(path)
+    justless_core::text::open_regular(path)
         .ok()?
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -918,18 +921,98 @@ fn entered(cwd: &Path, root: &Path, cd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Strip leading assignments and execution wrappers (including `env` flags and
+/// full paths) so `exclude_commands` still matches wrapped stages.
+fn unwrap_for_exclusion(words: &[String]) -> &[String] {
+    let mut rest = words;
+    loop {
+        let Some(first) = rest.first() else {
+            return rest;
+        };
+        if assignment(first) {
+            rest = &rest[1..];
+            continue;
+        }
+        rest = match basename(first.as_str()) {
+            "env" => {
+                let mut i = 1;
+                while let Some(arg) = rest.get(i) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    } else if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-P") {
+                        i += 2;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                rest.get(i..).unwrap_or(&[])
+            }
+            "time" | "nohup" => &rest[1..],
+            "command" => {
+                let mut i = 1;
+                while let Some(arg) = rest.get(i) {
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    } else if arg.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                rest.get(i..).unwrap_or(&[])
+            }
+            "nice" => match rest.get(1).map(String::as_str) {
+                Some("-n") => rest.get(3..).unwrap_or(&[]),
+                Some(w) if w.starts_with('-') => rest.get(2..).unwrap_or(&[]),
+                _ => &rest[1..],
+            },
+            "timeout" => {
+                let mut i = 1;
+                while let Some(option) = rest.get(i).filter(|w| w.starts_with('-')) {
+                    if option == "--" {
+                        i += 1;
+                        break;
+                    }
+                    i += if matches!(option.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                rest.get(i + 1..).unwrap_or(&[])
+            }
+            _ => return rest,
+        };
+    }
+}
+
 /// The supported command whose lines make up a shell command line's output.
 /// Whether `exclude_commands` names the line, a command in it, or a command in a
 /// pipe, after its assignments and wrappers such as `env` or `timeout`.
 fn excluded(exclusions: &crate::rewrite::Exclusions, command: &str) -> bool {
-    !exclusions.is_empty()
-        && (exclusions.any(command).is_some()
-            || parse(command).is_some_and(|segments| {
-                segments.iter().flatten().any(|stage| {
-                    let words = strip(&stage.words).unwrap_or(&stage.words);
-                    exclusions.matching(&words.join(" ")).is_some()
-                })
-            }))
+    if exclusions.is_empty() {
+        return false;
+    }
+    if exclusions.any(command).is_some() {
+        return true;
+    }
+    let matches_stage = |words: &[String]| {
+        let stripped = unwrap_for_exclusion(words);
+        !stripped.is_empty() && exclusions.matching(&stripped.join(" ")).is_some()
+    };
+    if let Some(segments) = parse(command) {
+        return segments
+            .iter()
+            .flatten()
+            .any(|stage| matches_stage(&stage.words));
+    }
+    loose_stages(command)
+        .iter()
+        .any(|words| matches_stage(words))
 }
 
 /// What [`claude_bash`] does with a successful Bash result, judged from the command
@@ -1512,13 +1595,24 @@ fn shell_pieces(command: &str) -> Option<Vec<ShellPiece>> {
     while let Some(c) = chars.next() {
         match c {
             '\'' if !double => {
-                // Opaque text, which still makes a word.
+                // Opaque text, which still makes a word. Preserve the literal value
+                // only when finishing a `JUSTLESS_DISABLE=` assignment so `'0'` and
+                // `''` do not falsely trigger the kill switch.
+                let mut quoted = String::new();
+                let keep_value = word == "JUSTLESS_DISABLE=";
                 for c in chars.by_ref() {
                     if c == '\'' {
                         break;
                     }
+                    if keep_value && quoted.len() < 16 {
+                        quoted.push(c);
+                    }
                 }
-                word.push('\0');
+                if keep_value {
+                    word.push_str(&quoted);
+                } else {
+                    word.push('\0');
+                }
             }
             '"' => double = !double,
             '\\' => {
@@ -2319,15 +2413,33 @@ fn stage_disables_justless(words: &[String]) -> bool {
         if disables_justless_assignment(first) {
             return true;
         }
-        rest = match first.as_str() {
-            word if assignment(word) => &rest[1..],
+        if assignment(first) {
+            rest = &rest[1..];
+            continue;
+        }
+        rest = match basename(first.as_str()) {
             "env" => {
                 let mut i = 1;
                 while let Some(arg) = rest.get(i) {
                     if arg == "--" {
                         i += 1;
                         break;
-                    } else if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                    } else if matches!(arg.as_str(), "-S" | "--split-string") {
+                        if let Some(spec) = rest.get(i + 1)
+                            && let Some(expanded) = shlex::split(spec)
+                            && stage_disables_justless(&expanded)
+                        {
+                            return true;
+                        }
+                        i += 2;
+                    } else if let Some(spec) = arg.strip_prefix("--split-string=") {
+                        if let Some(expanded) = shlex::split(spec)
+                            && stage_disables_justless(&expanded)
+                        {
+                            return true;
+                        }
+                        i += 1;
+                    } else if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-P") {
                         i += 2;
                     } else if arg.starts_with('-') {
                         i += 1;
@@ -2337,7 +2449,7 @@ fn stage_disables_justless(words: &[String]) -> bool {
                 }
                 rest.get(i..).unwrap_or(&[])
             }
-            "export" => {
+            "export" | "declare" | "typeset" => {
                 let mut i = 1;
                 while let Some(arg) = rest.get(i) {
                     if arg == "--" {
@@ -4141,6 +4253,62 @@ data:
             assert!(
                 post_bash(&ws, enabled_cmd, &noisy).is_some(),
                 "claude_bash should still compact: {enabled_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn postroute_kill_switch_and_exclude_commands_cover_paths_env_flags_declare_and_compounds() {
+        let (_dir, ws) = test_workspace("exclude_commands = [\"python3\"]\n");
+        let exclusions = crate::rewrite::Exclusions::of(&ws).unwrap();
+        let mut noisy = String::new();
+        for i in 1..=200 {
+            noisy.push_str(&format!(
+                "2026-01-15T10:00:{:02}Z INFO worker processed batch item={i:04} ok=true\n",
+                i % 60
+            ));
+        }
+
+        // Kill-switch forms with absolute wrapper paths, env -P/-S, and declare/typeset.
+        for disabled_cmd in [
+            "/usr/bin/env JUSTLESS_DISABLE=1 python3 report.py",
+            "/usr/bin/timeout 30 JUSTLESS_DISABLE=1 python3 report.py",
+            "env -P /usr/bin JUSTLESS_DISABLE=1 python3 report.py",
+            "env -S \"FOO=1 JUSTLESS_DISABLE=1 python3 report.py\"",
+            "declare -x JUSTLESS_DISABLE=1 && python3 report.py",
+            "typeset -x JUSTLESS_DISABLE=1; python3 report.py",
+        ] {
+            assert!(
+                command_disables_justless(disabled_cmd),
+                "command_disables_justless should be true for: {disabled_cmd}"
+            );
+        }
+
+        // Single-quoted empty or `0` in a subshell must NOT falsely trigger the kill-switch.
+        for enabled_cmd in [
+            "(JUSTLESS_DISABLE='0' python3 report.py)",
+            "(JUSTLESS_DISABLE='' python3 report.py)",
+        ] {
+            assert!(
+                !command_disables_justless(enabled_cmd),
+                "false positive in command_disables_justless for: {enabled_cmd}"
+            );
+        }
+
+        // `exclude_commands` must also hold in loops, subshells, if blocks, and `env -u` pipes.
+        for excluded_cmd in [
+            "(python3 report.py)",
+            "if true; then python3 report.py; fi",
+            "for i in 1; do python3 report.py; done",
+            "env -u FOO python3 report.py | head -n 50",
+        ] {
+            assert!(
+                excluded(&exclusions, excluded_cmd),
+                "excluded should be true for: {excluded_cmd}"
+            );
+            assert!(
+                post_bash(&ws, excluded_cmd, &noisy).is_none(),
+                "claude_bash must not compact excluded command: {excluded_cmd}"
             );
         }
     }

@@ -217,7 +217,7 @@ pub fn planned_files(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Re
 fn other_bash_output_hooks(root: &Path) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for file in [".claude/settings.json", ".claude/settings.local.json"] {
-        let Ok(text) = fs::read_to_string(root.join(file)) else {
+        let Ok(text) = justless_core::text::read_regular_to_string(&root.join(file)) else {
             continue;
         };
         let Ok(config) = serde_json::from_str::<Value>(&text) else {
@@ -1425,7 +1425,7 @@ fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> 
     if !ws.state.is_dir() {
         return None;
     }
-    let bytes = fs::read(ws.source_path(&file).ok()?).ok()?;
+    let bytes = justless_core::text::read_regular(&ws.source_path(&file).ok()?).ok()?;
     let digest = justless_core::text::source_digest(&bytes);
     let ranged = ["offset", "limit"]
         .iter()
@@ -1932,7 +1932,7 @@ fn agy_read_state_path(ws: &Workspace, conv_id: &str) -> PathBuf {
 }
 
 fn load_agy_read_state(ws: &Workspace, conv_id: &str) -> AgyReadState {
-    fs::read(agy_read_state_path(ws, conv_id))
+    justless_core::text::read_regular(&agy_read_state_path(ws, conv_id))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -2066,7 +2066,7 @@ fn agy_before_read(
     if meta.len() > settings.max_file_bytes {
         return None;
     }
-    let bytes = fs::read(&source_path).ok()?;
+    let bytes = justless_core::text::read_regular(&source_path).ok()?;
     if bytes.contains(&0) {
         return None;
     }
@@ -2355,7 +2355,7 @@ fn agy_before_read_outside(
     if meta.len() > settings.max_file_bytes || meta.len() as usize <= settings.context_budget {
         return None;
     }
-    let bytes = fs::read(resolved).ok()?;
+    let bytes = justless_core::text::read_regular(resolved).ok()?;
     if bytes.contains(&0) {
         return None;
     }
@@ -2486,7 +2486,7 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
     if fs::metadata(&source_path).ok()?.len() > cap {
         return None;
     }
-    let bytes = fs::read(&source_path).ok()?;
+    let bytes = justless_core::text::read_regular(&source_path).ok()?;
     if bytes.contains(&0) {
         return None;
     }
@@ -2653,7 +2653,7 @@ fn agy_before_edit(
         if fs::metadata(&source_path).ok()?.len() > cap {
             return None;
         }
-        let bytes = fs::read(&source_path).ok()?;
+        let bytes = justless_core::text::read_regular(&source_path).ok()?;
         if bytes.contains(&0) {
             return None;
         }
@@ -2691,7 +2691,7 @@ fn agy_after_edit(
         .state
         .join("agy-edits")
         .join(format!("{}.json", agy_key(call_id)));
-    let raw = fs::read(&snap_path).ok();
+    let raw = justless_core::text::read_regular(&snap_path).ok();
     let _ = fs::remove_file(&snap_path);
     if !exists || input.get("error").and_then(explicit_value).is_some() {
         return None;
@@ -2755,7 +2755,7 @@ fn agy_after_edit(
     let dir = base_ws.state.join("agy-notes");
     private_dir(&dir).ok()?;
     let note_path = dir.join(format!("{}.json", agy_key(conv_id)));
-    let mut queued: AgyNotes = fs::read(&note_path)
+    let mut queued: AgyNotes = justless_core::text::read_regular(&note_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
@@ -2787,7 +2787,7 @@ fn agy_post_invocation(
         .state
         .join("agy-notes")
         .join(format!("{}.json", agy_key(conv_id)));
-    let bytes = fs::read(&note_path).ok()?;
+    let bytes = justless_core::text::read_regular(&note_path).ok()?;
     let _ = fs::remove_file(&note_path);
     let queued: AgyNotes = serde_json::from_slice(&bytes).ok()?;
     let notes: Vec<&str> = queued
@@ -5059,14 +5059,19 @@ pub fn imported_instructions(root: &Path, shared: bool) -> Option<(PathBuf, Path
     let claude = instructions_file(root, &root.join("CLAUDE.md")).ok()??;
     let agents = instructions_file(root, &root.join("AGENTS.md")).ok()??;
     let mut fenced = false;
-    let imports = fs::read_to_string(&claude).ok()?.lines().any(|line| {
-        let line = line.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
-        }
-        !fenced && line == "@AGENTS.md"
-    });
-    let holds = || fs::read_to_string(&agents).is_ok_and(|text| text.contains(START));
+    let imports = justless_core::text::read_regular_to_string(&claude)
+        .ok()?
+        .lines()
+        .any(|line| {
+            let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fenced = !fenced;
+            }
+            !fenced && line == "@AGENTS.md"
+        });
+    let holds = || {
+        justless_core::text::read_regular_to_string(&agents).is_ok_and(|text| text.contains(START))
+    };
     (claude != agents && imports && (shared || holds())).then_some((claude, agents))
 }
 

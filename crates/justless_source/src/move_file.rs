@@ -231,7 +231,8 @@ pub fn plan_move(
         "{old_raw} and {new_raw} name the same file ({old})"
     );
     let created_dirs = check_new(workspace, &new, new_raw)?;
-    let old_bytes = fs::read(workspace.root.join(&old)).with_context(|| format!("read {old}"))?;
+    let old_bytes = justless_core::text::read_regular(&workspace.root.join(&old))
+        .with_context(|| format!("read {old}"))?;
     let max_bytes = workspace.settings()?.max_file_bytes;
     let old_text = text_of(&old_bytes, max_bytes);
     let (old_family, old_grammar) = family(&old, old_text);
@@ -689,7 +690,7 @@ impl Planner<'_> {
         if !meta.is_file() || meta.len() > self.max_bytes {
             return None;
         }
-        let bytes = fs::read(&path).ok()?;
+        let bytes = justless_core::text::read_regular(&path).ok()?;
         let text = text_of(&bytes, self.max_bytes)?.to_owned();
         Some(Source {
             path: file.to_owned(),
@@ -3586,7 +3587,8 @@ impl Planner<'_> {
         let mut dir = parent_dir(&self.old).to_owned();
         loop {
             let manifest = join_dir(&dir, "Cargo.toml");
-            if let Ok(text) = fs::read_to_string(self.ws.root.join(&manifest))
+            if let Ok(text) =
+                justless_core::text::read_regular_to_string(&self.ws.root.join(&manifest))
                 && let Ok(document) = text.parse::<toml_edit::DocumentMut>()
                 && document.get("package").is_some()
             {
@@ -4295,7 +4297,7 @@ impl Undo {
     fn rollback(self) -> Vec<String> {
         let mut errors = Vec::new();
         for (path, original, name) in self.written.into_iter().rev() {
-            if fs::read(&path).is_ok_and(|bytes| bytes == original) {
+            if justless_core::text::read_regular(&path).is_ok_and(|bytes| bytes == original) {
                 continue;
             }
             if let Err(error) = crate::source::write_rename_bytes(&path, &original) {
@@ -4340,7 +4342,8 @@ pub fn apply_move(workspace: &Workspace, plan: &MovePlan) -> Result<BTreeMap<Str
     check_old(workspace, &plan.old)?;
     let missing =
         check_new(workspace, &plan.new, &plan.new).context("move aborted with 0 files changed")?;
-    let old_bytes = fs::read(&old_path).with_context(|| format!("read {}", plan.old))?;
+    let old_bytes = justless_core::text::read_regular(&old_path)
+        .with_context(|| format!("read {}", plan.old))?;
     ensure!(
         digest(&old_bytes) == plan.old_digest && old_bytes == plan.old_bytes,
         "stale plan: {} changed since the move was planned; move aborted with 0 files changed",
@@ -4361,7 +4364,8 @@ pub fn apply_move(workspace: &Workspace, plan: &MovePlan) -> Result<BTreeMap<Str
                     file.path
                 )
             })?;
-            fs::read(path).with_context(|| format!("read {}", file.path))?
+            justless_core::text::read_regular(&path)
+                .with_context(|| format!("read {}", file.path))?
         };
         ensure!(
             digest(&bytes) == file.digest && bytes == file.original.as_bytes(),

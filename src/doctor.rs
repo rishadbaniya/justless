@@ -846,7 +846,8 @@ impl Doctor<'_> {
         if !metadata.is_file() {
             return Some(format!("Make {file} a regular file rather than a link"));
         }
-        let text = fs::read_to_string(root.join(&relative)).ok()?;
+        let text =
+            justless_core::text::read_regular_to_string_nofollow(&root.join(&relative)).ok()?;
         if agent == Agent::OpenCode || serde_json::from_str::<Value>(&text).is_ok() {
             return None;
         }
@@ -959,10 +960,11 @@ impl Doctor<'_> {
     /// file is older than the last commit. One `git log` reads HEAD.
     fn checkout_build(&self, copy: &Path, revision: Option<&str>) -> Option<Check> {
         let root = &self.workspace.root;
-        let manifest: toml_edit::DocumentMut = fs::read_to_string(root.join("Cargo.toml"))
-            .ok()?
-            .parse()
-            .ok()?;
+        let manifest: toml_edit::DocumentMut =
+            justless_core::text::read_regular_to_string(&root.join("Cargo.toml"))
+                .ok()?
+                .parse()
+                .ok()?;
         if manifest.get("package")?.get("name")?.as_str()? != "justless" {
             return None;
         }
@@ -1173,18 +1175,19 @@ impl Doctor<'_> {
         let file = relative.display().to_string();
         let init_cmd = || self.init(&[profile.name], true);
         let init_fix = || self.init_fix(profile.name, true);
-        let text = match fs::read_to_string(self.workspace.root.join(&relative)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Hooks::none(),
-            Err(error) => {
-                return Hooks::problem(
-                    Check::fail(format!("Hooks: cannot read {file}: {error}")).manual_fix(format!(
-                        "Make {file} a readable file, then run `{}`",
-                        init_cmd()
-                    )),
-                );
-            }
-        };
+        let text =
+            match justless_core::text::read_regular_to_string(&self.workspace.root.join(&relative))
+            {
+                Ok(text) => text,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Hooks::none(),
+                Err(error) => {
+                    return Hooks::problem(
+                        Check::fail(format!("Hooks: cannot read {file}: {error}")).manual_fix(
+                            format!("Make {file} a readable file, then run `{}`", init_cmd()),
+                        ),
+                    );
+                }
+            };
         let pending = agents::pending_hooks(self.workspace, profile.agent);
         if profile.agent == Agent::OpenCode {
             return Hooks::problem(match pending {
@@ -1382,7 +1385,7 @@ impl Doctor<'_> {
                 ))
             }
         };
-        let text = match fs::read_to_string(&path) {
+        let text = match justless_core::text::read_regular_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return (
@@ -1448,7 +1451,7 @@ impl Doctor<'_> {
             if !path.starts_with(root) {
                 continue;
             }
-            let Ok(imported) = fs::read_to_string(&path) else {
+            let Ok(imported) = justless_core::text::read_regular_to_string(&path) else {
                 continue;
             };
             // The client whose instructions file `init` writes there.
@@ -1512,7 +1515,7 @@ impl Doctor<'_> {
                 targets.push((user_path, file));
             }
             for (path, file) in targets {
-                let Ok(text) = fs::read_to_string(&path) else {
+                let Ok(text) = justless_core::text::read_regular_to_string(&path) else {
                     continue;
                 };
                 if !text.contains("justless") {
@@ -2643,7 +2646,7 @@ impl Facts {
         for (position, (modified, directory)) in runs.iter().enumerate() {
             if position < SCANNED_RUNS {
                 facts.scanned += 1;
-                let record = fs::read(directory.join("record.json"))
+                let record = justless_core::text::read_regular(&directory.join("record.json"))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<RunFacts>(&bytes).ok());
                 if let Some(record) = record {
@@ -2707,7 +2710,7 @@ impl Facts {
                 break;
             }
         }
-        let activity = fs::read(state.join("activity.json"))
+        let activity = justless_core::text::read_regular(&state.join("activity.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Activity>(&bytes).ok())
             .unwrap_or_default();
@@ -3072,9 +3075,12 @@ fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
             .iter()
             .map(|(_, agent)| agent.hook_file())
             .filter(|file| {
-                fs::read_to_string(entry.root.join(file)).is_ok_and(|text| {
-                    text.contains("justless hook-") || text.starts_with("// Managed by Justless.")
-                })
+                justless_core::text::read_regular_to_string(&entry.root.join(file)).is_ok_and(
+                    |text| {
+                        text.contains("justless hook-")
+                            || text.starts_with("// Managed by Justless.")
+                    },
+                )
             })
             .map(|file| file.display().to_string())
             .collect();

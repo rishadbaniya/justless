@@ -233,6 +233,59 @@ pub fn read_regular_to_string(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+/// Open a regular file without following a final symlink or blocking on a named pipe.
+pub fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    let refuse = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(refuse());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(refuse())
+    }
+}
+
+/// Read a regular file to UTF-8 text without following a final symlink or
+/// blocking on a named pipe.
+pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_regular_nofollow(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Open an existing regular file for writing without following a final symlink
+/// or blocking on a named pipe.
+pub fn open_regular_write_nofollow(path: &Path) -> io::Result<fs::File> {
+    let refuse = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(refuse());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(refuse())
+    }
+}
+
 pub fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

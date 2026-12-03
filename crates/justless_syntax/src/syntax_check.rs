@@ -593,7 +593,7 @@ fn unstable_rust(root: &Path, file: &str, after: &str) -> bool {
         let unstable = ["lib.rs", "main.rs"].iter().any(|name| {
             let root_file = directory.join(name);
             root_file != path
-                && std::fs::read_to_string(root.join(&root_file))
+                && justless_core::text::read_regular_to_string(&root.join(&root_file))
                     .is_ok_and(|text| enables_features(&text))
         });
         if unstable {
