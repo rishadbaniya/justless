@@ -15,19 +15,19 @@ use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::history::{
+use justless_core::registry::{self, Entry, repository, temporary_folders};
+use justless_core::text::{
+    human_bytes, millis, now_ms, open_regular, percent, rounded, short, signed_bytes,
+    signed_percent, utc_date_from_day,
+};
+use justless_core::tokens_core::{self, Estimate};
+use justless_core::workspace::Workspace;
+use justless_state::history::{
     Activity, ArchiveRecalls, DeltasSummary, GraphUsage, ObservationsSummary, OutlinesSummary,
     Recalls, Replayed, Summary, SummaryKind, Totals, add_run_estimate, archive_recalls,
     deltas_summary, get, get_or_warn, net_bytes, observations_summary, outlines_summary, skipped,
     summary, valid_run_id,
 };
-use crate::registry::{self, Entry, repository, temporary_folders};
-use crate::text::{
-    human_bytes, millis, now_ms, open_regular, percent, rounded, short, signed_bytes,
-    signed_percent, utc_date_from_day,
-};
-use crate::tokens_core::{self, Estimate};
-use crate::workspace::Workspace;
 
 #[derive(Default, Serialize)]
 struct FamilyStats {
@@ -163,7 +163,7 @@ struct StatsRecord {
     #[serde(default)]
     footer_bytes: usize,
     #[serde(default)]
-    redaction: Option<crate::redact::Found>,
+    redaction: Option<justless_core::redact::Found>,
     #[serde(default)]
     replaced: Option<String>,
     #[serde(default)]
@@ -512,7 +512,7 @@ fn build_stats_json(
         "hook_pass_through": activity.bypasses,
         "proxy": proxy,
         "archive_recalls": recalls.json(),
-        "preview_budgets": crate::adaptive::stats_json(workspace),
+        "preview_budgets": justless_state::adaptive::stats_json(workspace),
         "codex": codex,
         "agy": agy,
     });
@@ -539,7 +539,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
     let including =
         (!linked.is_empty()).then(|| format!(" (including {} linked worktree(s))", linked.len()));
     let recalls = archive_recalls(&workspace.state, since);
-    let proxy = crate::proxy::report(workspace, since, recalls.proxy_bytes)?;
+    let proxy = justless_proxy::proxy::report(workspace, since, recalls.proxy_bytes)?;
     let codex = crate::rollouts::stats(workspace, since);
     let agy = crate::agy_sessions::stats(workspace, since);
     let usage = sessions
@@ -740,7 +740,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
                 );
             }
         }
-        crate::adaptive::print_stats(workspace);
+        justless_state::adaptive::print_stats(workspace);
     }
     let reopened: u64 = data.commands.iter().map(|f| f.reopened_runs).sum();
     let targeted: u64 = data.commands.iter().map(|f| f.targeted_lookups).sum();
@@ -936,7 +936,7 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
                         outlines_summary(&project).views > 0
                             || deltas_summary(&project).views > 0
                             || observations_summary(&project).archived_results > 0
-                            || crate::proxy::report(&project, since, 0)
+                            || justless_proxy::proxy::report(&project, since, 0)
                                 .ok()
                                 .flatten()
                                 .is_some_and(|r| r.json()["requests"].as_u64().unwrap_or(0) > 0)
@@ -965,7 +965,7 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
         recalls.add(&project_recalls);
         if has_proxy
             && let Ok(Some(report)) =
-                crate::proxy::report(&project, since, project_recalls.proxy_bytes)
+                justless_proxy::proxy::report(&project, since, project_recalls.proxy_bytes)
         {
             proxy_all.add_report(&report.json());
         }
@@ -1130,7 +1130,9 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{Retrieval, graph_usage, recall, record_graph_use, referenced_file_bytes};
+    use justless_state::history::{
+        Retrieval, graph_usage, recall, record_graph_use, referenced_file_bytes,
+    };
     use tempfile::TempDir;
 
     fn temp_workspace() -> (TempDir, Workspace) {

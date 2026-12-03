@@ -7,9 +7,9 @@
 //! tree, `PATH` or `$SHELL`, and rules are built from validated slots, never copied
 //! from commands. Without `--apply` nothing is written.
 mod block;
-pub(crate) mod events;
+pub mod events;
 mod patterns;
-pub(crate) use crate::privacy;
+pub use justless_core::privacy;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,9 +17,9 @@ use anyhow::{Result, ensure};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
 
-use crate::history::{human_bytes, now_ms, utc_date};
-use crate::workspace::{Workspace, lock_state};
 use events::Pointer;
+use justless_core::workspace::{Workspace, lock_state};
+use justless_state::history::{human_bytes, now_ms, utc_date};
 use patterns::{Candidate, Check, Env, Scope};
 
 const DAY_MS: u64 = 86_400_000;

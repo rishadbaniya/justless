@@ -397,10 +397,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "ignore",
  "justless_affected",
+ "justless_analytics",
  "justless_core",
  "justless_graph",
+ "justless_hooks",
  "justless_proxy",
  "justless_reports",
  "justless_shell",
@@ -441,6 +442,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "justless_analytics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "justless_core",
+ "justless_hooks",
+ "justless_proxy",
+ "justless_reports",
+ "justless_shell",
+ "justless_state",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "toml_edit",
+]
+
+[[package]]
 name = "justless_core"
 version = "0.1.0"
 dependencies = [
@@ -468,6 +490,30 @@ dependencies = [
  "justless_state",
  "justless_syntax",
  "proc-macro2",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "toml_edit",
+]
+
+[[package]]
+name = "justless_hooks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "justless_core",
+ "justless_graph",
+ "justless_reports",
+ "justless_shell",
+ "justless_source",
+ "justless_state",
+ "justless_syntax",
+ "justless_views",
+ "libc",
  "regex",
  "serde",
  "serde_json",

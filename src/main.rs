@@ -1,36 +1,13 @@
-mod agents;
-mod agy_sessions;
-mod batch;
-mod claude_permissions;
-mod discover;
 mod doctor;
-mod global;
-mod learn;
-mod mcp;
-mod postroute;
-mod rewrite;
-mod rollouts;
-mod shellread;
-mod stats;
-mod tokens;
-mod uninstall;
 
 use justless_affected::testrun;
-use justless_core::{
-    cli_args, components, json_edit, privacy, redact, registry, text, tokens_core, workspace,
-};
+use justless_analytics::{discover, learn, stats};
+use justless_core::{cli_args, redact, text, workspace};
 use justless_graph::{context, find, impact, index, lookup, map, pack, review};
+use justless_hooks::{agents, global, mcp, rewrite, shellread, uninstall};
 use justless_proxy::proxy;
-use justless_reports::{inventory, lint, polyglot_tests, search, summary};
-use justless_shell::{filters, known, merge, shell_form, wrappers};
 use justless_source::{move_file, source};
 use justless_state::{adaptive, capture, exec, history, observations, seen, statusline};
-#[cfg(test)]
-use justless_syntax::snapshot;
-use justless_syntax::{polyglot, syntax_check};
-use justless_views::{
-    buildkit, cli_views, cloud_views, deptree, floor, logview, stacktrace, tableview,
-};
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -1224,5 +1201,84 @@ fn run() -> ExitCode {
             eprintln!("justless: {error:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, Value, json};
+
+    fn map(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn mcp_argv_parses_cleanly_in_cli_without_flag_injection() {
+        let cases: &[(&str, Value)] = &[
+            ("query", json!({"symbol": "--html"})),
+            ("query", json!({"symbol": "--help"})),
+            ("path", json!({"from": "--help", "to": "-V"})),
+            ("find", json!({"text": "--json"})),
+            ("lookup", json!({"question": "--help"})),
+            ("read", json!({"file": "-flag.rs"})),
+            ("read", json!({"files": ["./-flag.rs", "--outline"]})),
+            ("code", json!({"file": "-flag.rs", "to": 5})),
+            ("expand", json!({"file": "-flag.rs", "selector": "--json"})),
+            ("pack", json!({"question": "--fresh"})),
+            ("affected", json!({"target": "--json"})),
+            (
+                "search",
+                json!({"run_id": "run-abc", "text": "--unredacted"}),
+            ),
+            ("history", json!({"text": "--oldest"})),
+        ];
+        for (name, args) in cases {
+            let argv = mcp::tool_argv(name, &map(args.clone()))
+                .expect("tool exists")
+                .unwrap();
+            let mut full = vec!["justless".to_owned()];
+            full.extend(argv);
+            let parsed = cli()
+                .try_get_matches_from(&full)
+                .unwrap_or_else(|e| panic!("{name} failed clap parse for {full:?}: {e}"));
+            let (sub_name, sub) = parsed.subcommand().unwrap();
+            assert_eq!(sub_name, *name);
+            for flag in ["json", "html", "outline", "fresh", "unredacted", "oldest"] {
+                assert!(
+                    !matches!(sub.try_contains_id(flag), Ok(true)),
+                    "{name} unexpectedly activated --{flag} for {full:?}"
+                );
+            }
+            match *name {
+                "query" => assert!(sub.value_of("symbol").unwrap().starts_with('-')),
+                "read" => assert!(sub.values_of("file").unwrap().any(|v| v == "-flag.rs")),
+                "code" => assert_eq!(sub.value_of("file"), Some("-flag.rs")),
+                "expand" => assert_eq!(
+                    sub.values_of("file").unwrap().collect::<Vec<_>>(),
+                    ["-flag.rs", "--json"]
+                ),
+                "search" => assert_eq!(sub.value_of("text"), Some("--unredacted")),
+                "find" => assert_eq!(sub.value_of("text"), Some("--json")),
+                "lookup" => assert_eq!(
+                    sub.values_of("question").unwrap().collect::<Vec<_>>(),
+                    ["--help"]
+                ),
+                "pack" => assert_eq!(sub.value_of("task"), Some("--fresh")),
+                "path" => {
+                    assert_eq!(sub.value_of("from"), Some("--help"));
+                    assert_eq!(sub.value_of("to"), Some("-V"));
+                }
+                "affected" => assert_eq!(sub.value_of("target"), Some("--json")),
+                "history" => assert_eq!(sub.value_of("text"), Some("--oldest")),
+                _ => {}
+            }
+        }
+        let map_parsed = cli()
+            .try_get_matches_from(["justless", "map", "--explain=--html"])
+            .unwrap();
+        let (_, map_sub) = map_parsed.subcommand().unwrap();
+        assert_eq!(map_sub.value_of("explain"), Some("--html"));
+        assert!(!map_sub.is_present("html"));
     }
 }

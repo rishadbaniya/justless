@@ -1,7 +1,7 @@
 //! Claude Code session-transcript token usage reporting.
 //!
 //! Pure byte-to-token conversion ratios and content classification live in
-//! [`crate::tokens_core`], re-exported here for callers in analytics.
+//! [`justless_core::tokens_core`], re-exported here for callers in analytics.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 /// Provider-reported token counts.
 #[derive(Default, Clone, Serialize)]
-pub(crate) struct Usage {
+pub struct Usage {
     /// Responses billed to the model: one per request, plus one per advisor call.
     pub requests: u64,
     pub input_tokens: u64,
@@ -62,7 +62,7 @@ impl Usage {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ModelUsage {
+pub struct ModelUsage {
     pub model: String,
     #[serde(flatten)]
     pub usage: Usage,
@@ -70,7 +70,7 @@ pub(crate) struct ModelUsage {
 
 /// What Claude Code's sessions for a workspace recorded.
 #[derive(Default, Serialize)]
-pub(crate) struct Sessions {
+pub struct Sessions {
     #[serde(skip)]
     pub directory: PathBuf,
     pub sessions: u64,
@@ -153,7 +153,7 @@ fn iso(ms: u64) -> String {
     let day = ms % 86_400_000;
     format!(
         "{}T{:02}:{:02}:{:02}.{:03}Z",
-        crate::text::utc_date(ms),
+        justless_core::text::utc_date(ms),
         day / 3_600_000,
         day / 60_000 % 60,
         day / 1000 % 60,
@@ -167,7 +167,7 @@ fn iso(ms: u64) -> String {
 /// once. When a response lists `iterations`, they are its billed parts: the
 /// model's own and those of an advisor, each under its model. `None` when the
 /// Claude Code configuration directory cannot be located.
-pub(crate) fn sessions(root: &Path, since_ms: u64) -> Option<Sessions> {
+pub fn sessions(root: &Path, since_ms: u64) -> Option<Sessions> {
     Some(sessions_in(
         crate::discover::transcript_dir(root)?,
         since_ms,
@@ -295,7 +295,7 @@ fn sessions_in(directory: PathBuf, since_ms: u64) -> Sessions {
 }
 
 /// `stats --sessions` in JSON.
-pub(crate) fn sessions_json(found: Option<&Sessions>, days: u64) -> Value {
+pub fn sessions_json(found: Option<&Sessions>, days: u64) -> Value {
     let Some(found) = found else {
         return Value::Null;
     };
@@ -320,7 +320,7 @@ fn short(n: u64) -> String {
 }
 
 /// `stats --sessions` as text: a block apart from the savings.
-pub(crate) fn print_sessions(found: Option<&Sessions>, days: u64) {
+pub fn print_sessions(found: Option<&Sessions>, days: u64) {
     println!(
         "\nClaude Code usage in this workspace's sessions, last {days} day(s), as the provider reported it. This is total usage, not savings."
     );
@@ -353,7 +353,7 @@ pub(crate) fn print_sessions(found: Option<&Sessions>, days: u64) {
     let rows = found
         .models
         .iter()
-        .map(|m| (crate::text::short(&m.model, 28), &m.usage))
+        .map(|m| (justless_core::text::short(&m.model, 28), &m.usage))
         .chain(std::iter::once(("total".to_owned(), &found.total)));
     for (label, u) in rows {
         println!(

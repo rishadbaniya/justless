@@ -10,10 +10,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::capture::{self, Origin, SourceOutline};
-use crate::history;
-use crate::source::Snapshot;
-use crate::workspace::{Workspace, shell_quote};
+use justless_core::workspace::{Workspace, shell_quote};
+use justless_source::source::Snapshot;
+use justless_state::capture::{self, Origin, SourceOutline};
+use justless_state::history;
 
 /// One window a read prints: lines `first..=last`, or `first` to the end of
 /// the file. With `from_end`, `first` counts lines back from the end, as
@@ -27,7 +27,7 @@ struct Span {
 
 /// The windows of a recognized read, in the order the command prints them.
 #[derive(Clone)]
-pub(crate) struct LineRange {
+pub struct LineRange {
     spans: Vec<Span>,
     /// The operand names a Git object, such as `HEAD~1:src/a.rs`, rather than
     /// a file in the working tree.
@@ -41,7 +41,7 @@ pub(crate) struct LineRange {
 /// How a read numbers its lines: as `cat -n` and `nl -ba` both print them, the
 /// number right-aligned in six columns and a tab before the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Numbering {
+pub enum Numbering {
     Cat,
     /// `nl` also starts a new section, and its numbers again, at a line that is
     /// only `\:`, `\:\:` or `\:\:\:`.
@@ -246,7 +246,7 @@ impl LineRange {
 /// The object name in `git show REV:path`, `git show REV:./path` or
 /// `git show :path` (the index), also after safe Git display global flags such
 /// as `--no-pager`, `-P` or `--no-optional-locks`.
-pub(crate) fn show(words: &[String]) -> Option<&str> {
+pub fn show(words: &[String]) -> Option<&str> {
     if words.first().map(String::as_str) != Some("git") {
         return None;
     }
@@ -258,7 +258,7 @@ fn show_refs<'a>(words: &[&'a str]) -> Option<&'a str> {
     let ["git", rest @ ..] = words else {
         return None;
     };
-    let ["show", spec] = crate::filters::git_display_subcommand(rest) else {
+    let ["show", spec] = justless_shell::filters::git_display_subcommand(rest) else {
         return None;
     };
     blob_path(spec).map(|_| *spec)
@@ -267,7 +267,7 @@ fn show_refs<'a>(words: &[&'a str]) -> Option<&'a str> {
 /// The path part of an object name that names a file, such as `src/a.rs` in
 /// `HEAD~1:./src/a.rs`. The revision is a plain name with `~`, `^` and `@`, so
 /// a `:/text` message search, a `:N:path` stage or a `^{type}` peel is not one.
-pub(crate) fn blob_path(spec: &str) -> Option<&str> {
+pub fn blob_path(spec: &str) -> Option<&str> {
     let (rev, path) = spec.split_once(':')?;
     if rev.starts_with('-')
         || !rev
@@ -333,7 +333,7 @@ fn blob(dir: &Path, id: &str, cap: u64) -> Option<String> {
 }
 
 /// The blob that `git show SPEC` prints in `dir`, and its id.
-pub(crate) fn object(dir: &Path, spec: &str, cap: u64) -> Option<(String, String)> {
+pub fn object(dir: &Path, spec: &str, cap: u64) -> Option<(String, String)> {
     blob_path(spec)?;
     let output = git(dir)
         .args(["rev-parse", "--verify", "--quiet", "--end-of-options", spec])
@@ -575,7 +575,7 @@ fn head_count(mut words: Vec<String>) -> Vec<String> {
 /// A recognized read: one of the forms `command` takes, or `cat FILE` piped
 /// into one `head -n N`, `tail -n N`, `tail -n +N` or `sed -n` script, each
 /// after an optional `cd DIR &&` and before an optional `| cat` or `| cut`.
-pub(crate) struct ShellRead {
+pub struct ShellRead {
     /// The `cd DIR && ` that starts the command line, as written.
     prefix: String,
     /// The directory that `cd` enters.
@@ -594,14 +594,14 @@ pub(crate) struct ShellRead {
 /// project's Claude Code transcripts, a compacted shell read of at most 600
 /// lines was read again 67% to 83% of the time and left the agent with 95% to
 /// 127% of the bytes of the raw read (`scripts/read_followups.py`, 2026-11-20).
-pub(crate) fn small(lines: usize, bytes: usize, whole: Option<u64>) -> bool {
+pub fn small(lines: usize, bytes: usize, whole: Option<u64>) -> bool {
     lines <= 150 && bytes <= 6144 || whole.is_some_and(|whole| lines as u64 <= whole)
 }
 
-pub(crate) use crate::text::secret_path;
+pub use justless_core::text::secret_path;
 
 /// The read a command line runs, if it is one of the forms `ShellRead` describes.
-pub(crate) fn parse(line: &str) -> Option<ShellRead> {
+pub fn parse(line: &str) -> Option<ShellRead> {
     if !may_start_read(line) {
         return None;
     }
@@ -707,39 +707,39 @@ pub(crate) fn parse(line: &str) -> Option<ShellRead> {
 impl ShellRead {
     /// `line`, the command this read was parsed from, without its last `| cat`,
     /// so every hook judges the read as it would the read alone.
-    pub(crate) fn unpiped<'l>(&self, line: &'l str) -> &'l str {
+    pub fn unpiped<'l>(&self, line: &'l str) -> &'l str {
         self.unpiped
             .map_or(line, |end| line[..end].trim_end_matches([' ', '\t']))
     }
 
     /// Whether the read is a `git show` of an object, which falls back to the
     /// ordinary run report when it cannot be outlined.
-    pub(crate) fn object(&self) -> bool {
+    pub fn object(&self) -> bool {
         self.range.object
     }
 
     /// Whether the read is a `cat` of the whole file.
-    pub(crate) fn whole(&self) -> bool {
+    pub fn whole(&self) -> bool {
         self.range.whole
     }
 
     /// Whether `cut` keeps only the start of each line the read prints.
-    pub(crate) fn cut(&self) -> bool {
+    pub fn cut(&self) -> bool {
         self.cut.is_some()
     }
 
     /// Whether the command names a file that holds credentials, judged from its
     /// text as [`secret_path`] judges a path, for a prediction made without the
     /// files.
-    pub(crate) fn names_secret(&self) -> bool {
+    pub fn names_secret(&self) -> bool {
         secret_path(&Path::new(self.dir.as_deref().unwrap_or("")).join(&self.file))
     }
 
     /// Whether the read stays in `root` when it runs from `cwd`, judged from the
     /// command alone as `directory` and `Selection::open` judge it, for a read
     /// recorded in a transcript whose files may have changed since.
-    pub(crate) fn inside(&self, root: &Path, cwd: &Path) -> bool {
-        let dir = crate::find::lexical(&cwd.join(self.dir.as_deref().unwrap_or("")));
+    pub fn inside(&self, root: &Path, cwd: &Path) -> bool {
+        let dir = justless_graph::find::lexical(&cwd.join(self.dir.as_deref().unwrap_or("")));
         dir.starts_with(root)
             && (self.range.object
                 || dir
@@ -954,7 +954,7 @@ impl Selection {
     /// in marks the file as holding one (see [`secret_path`]), or the lines it
     /// prints hold text that a run would redact.
     fn may_show_secret(&self) -> bool {
-        secret_path(Path::new(&self.file)) || crate::redact::finds_secret(&self.text)
+        secret_path(Path::new(&self.file)) || justless_core::redact::finds_secret(&self.text)
     }
 
     fn observe(&self, ws: &Workspace, outline: bool) {
@@ -1082,7 +1082,7 @@ impl Selection {
             outline.push_str(&format!("  … {} more symbols\n", count - shown));
         }
         // A digest or name cut out of a sensitive line must not escape redaction.
-        if let Some(redactor) = crate::redact::for_run(ws).ok()?
+        if let Some(redactor) = justless_core::redact::for_run(ws).ok()?
             && matches!(redactor.text(self.text()), std::borrow::Cow::Owned(_))
         {
             return None;
@@ -1188,7 +1188,7 @@ impl Selection {
 /// `checked` says the client checks the rewritten command before it runs it.
 /// Another client would run it without asking, so a read that may print a
 /// credential stays as written, for the client's own approval.
-pub(crate) fn rewrite(
+pub fn rewrite(
     ws: &Workspace,
     cwd: &Path,
     shell: &ShellRead,
@@ -1248,7 +1248,7 @@ pub(crate) fn rewrite(
 /// A read a Codex command list runs as one of its commands, as `parse` takes it,
 /// that `piece` can print before it runs: not a `git show` blob, which takes the
 /// run route there, and not counted from the end of the file.
-pub(crate) fn parse_script(line: &str) -> Option<ShellRead> {
+pub fn parse_script(line: &str) -> Option<ShellRead> {
     parse(line).filter(|read| {
         read.prefix.is_empty()
             && !read.range.object
@@ -1263,7 +1263,7 @@ pub(crate) fn parse_script(line: &str) -> Option<ShellRead> {
 /// cannot be read as text and a closed range that ends without a newline leave the
 /// list as written, and so does, unless the client is `checked` (see [`rewrite`]),
 /// a read that may print a credential.
-pub(crate) fn piece(
+pub fn piece(
     ws: &Workspace,
     cwd: &Path,
     shell: &ShellRead,
@@ -1305,7 +1305,7 @@ pub(crate) fn piece(
 /// `read --shell-range`: `file` is a workspace file, or with `object` the name
 /// a `git show` gave blob `object`. A range that ends in `,raw` prints the lines
 /// even where an outline would fit.
-pub(crate) fn read(
+pub fn read(
     ws: &Workspace,
     file: &str,
     object: Option<&str>,
@@ -1443,7 +1443,7 @@ fn ran(ws: &Workspace, input: &Value, shell: &ShellRead) -> Option<(Selection, P
 /// Claude executes the original command itself and checks permissions on the original command.
 /// Accept the result only if it matches the selected source bytes. A result this
 /// cannot outline, other than a small read that keeps its text, gets `fallback`.
-pub(crate) fn claude(
+pub fn claude(
     ws: &Workspace,
     input: &Value,
     shell: &ShellRead,

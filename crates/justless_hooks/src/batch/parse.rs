@@ -321,7 +321,7 @@ fn piece<'a>(
     let original = stages.next()?.1?;
     let words = {
         let refs: Vec<&str> = original.iter().map(String::as_str).collect();
-        crate::wrappers::effective(&refs)?
+        justless_shell::wrappers::effective(&refs)?
     };
     let (program, args) = words.split_first()?;
     let object = crate::shellread::show(&words).map(str::to_owned);
@@ -425,7 +425,7 @@ fn piece<'a>(
 fn change(stage: &str) -> Option<Option<String>> {
     let words = shlex::split(stage)?;
     match words.as_slice() {
-        [word] if crate::wrappers::assignment(word) => Some(None),
+        [word] if justless_shell::wrappers::assignment(word) => Some(None),
         [word, dir] if word == "cd" => local(dir).then(|| Some(dir.clone())),
         _ => None,
     }
@@ -490,7 +490,7 @@ fn assigned(stage: &str) -> Option<(String, Option<String>)> {
     let [word] = words.as_slice() else {
         return None;
     };
-    if !crate::wrappers::assignment(word) {
+    if !justless_shell::wrappers::assignment(word) {
         return None;
     }
     let (name, value) = word.split_once('=')?;
@@ -766,7 +766,7 @@ pub(super) fn single(command: &str, plain: bool) -> Option<Vec<Piece<'_>>> {
     }
     let words = shlex::split(command)?;
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-    let effective = crate::wrappers::effective(&refs)?;
+    let effective = justless_shell::wrappers::effective(&refs)?;
     let differs =
         effective.len() != refs.len() || effective.iter().zip(&refs).any(|(a, b)| a.as_str() != *b);
     let program = effective.first().map(String::as_str);

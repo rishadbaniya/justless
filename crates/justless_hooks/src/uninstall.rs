@@ -23,9 +23,9 @@ use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item};
 
 use crate::agents::{self, Agent, END, START};
-use crate::json_edit::{self, Step};
 use crate::mcp::Client;
-use crate::workspace::{Workspace, lock_state, write_json, write_text};
+use justless_core::json_edit::{self, Step};
+use justless_core::workspace::{Workspace, lock_state, write_json, write_text};
 
 /// Every client `init` sets up, by the name `--agent` takes.
 const AGENTS: [&str; 12] = [
@@ -168,7 +168,7 @@ fn remove(
 
     let applied = apply(workspace, &plan, &mut guard);
     if purge && applied.error.is_none() {
-        crate::registry::forget(&workspace.root);
+        justless_core::registry::forget(&workspace.root);
     }
     if state && !applied.state && forget(&mut record, &plan, &applied, &chosen) {
         // A stale entry never matches the edited file, so this is best effort.
@@ -1093,7 +1093,7 @@ fn strip(key: &str, kind: Kind, text: &str) -> Result<Scan> {
 }
 
 /// The text without its Justless section, checked the way setup checks it.
-pub(crate) fn strip_section(key: &str, text: &str) -> Result<Option<String>> {
+pub fn strip_section(key: &str, text: &str) -> Result<Option<String>> {
     let Some(start) = text.find(START) else {
         ensure!(
             !text.contains(END),
@@ -1241,7 +1241,7 @@ fn is_global(handler: &Value) -> bool {
 /// or `None` when nothing else is left in it. `Ok(None)` when it has none.
 /// `before`, the file as setup's record holds it from before setup, keeps the
 /// hook groups and event arrays it had even when removal empties them.
-pub(crate) fn strip_global(
+pub fn strip_global(
     agent: Agent,
     key: &str,
     text: &str,
@@ -1273,7 +1273,7 @@ pub(crate) fn strip_global(
 /// Whether a regular JSON config file at `path` configures a `justless` MCP
 /// server under `servers_key`. Read-only; returns `false` when missing, a
 /// symlink/directory, unreadable or invalid JSON.
-pub(crate) fn has_json_mcp_server(path: &Path, servers_key: &str) -> bool {
+pub fn has_json_mcp_server(path: &Path, servers_key: &str) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -1904,7 +1904,7 @@ mod tests {
         for file in crate::mcp::config_entries(&ws, &clients).unwrap() {
             if let Some(contents) = file.contents {
                 remember(&ws, &file.path, &contents);
-                crate::workspace::private_dir(file.path.parent().unwrap()).unwrap();
+                justless_core::workspace::private_dir(file.path.parent().unwrap()).unwrap();
                 write_text(&file.path, &contents).unwrap();
             }
         }

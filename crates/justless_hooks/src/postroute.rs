@@ -49,18 +49,18 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::capture::{self, Origin};
-use crate::workspace::{Workspace, write_json};
+use justless_core::workspace::{Workspace, write_json};
+use justless_state::capture::{self, Origin};
 
 /// The largest output this hook archives, in lines and bytes. Grouping looks up a
 /// path for each line, and a review measured up to about 145 µs per line, so a
 /// larger result could outrun the hook's 10-second timeout. Claude Code shows such
 /// a result as the path of its saved copy and a short preview, so it passes through.
-pub(crate) const MAX_LINES: usize = 20_000;
-pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_LINES: usize = 20_000;
+pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Claude Code's preview of a result it saved to a file: up to the first 2,000
 /// characters. A report that replaces such a result must be no larger.
-pub(crate) const PREVIEW_CHARS: usize = 2_000;
+pub const PREVIEW_CHARS: usize = 2_000;
 /// Lines of the original that the shown text left out and that report an error.
 const ERROR_LINES: usize = 8;
 /// Programs whose output is file content an agent may be about to edit or copy.
@@ -161,7 +161,7 @@ const TOOL_ERRORS: &[&str] = &[
 /// empty, or only the note Claude Code adds on a line of its own after a command
 /// left the session's working directories, `Shell cwd was reset to DIR`. Claude
 /// Code's main session adds it to every `cd` to a folder outside them.
-pub(crate) fn no_stderr(stderr: &str) -> bool {
+pub fn no_stderr(stderr: &str) -> bool {
     let note = stderr.trim_matches('\n');
     note.is_empty()
         || note
@@ -173,7 +173,7 @@ pub(crate) fn no_stderr(stderr: &str) -> bool {
 /// explicit non-zero exit codes (`exitCode`, `exit_code`, `returnCode`,
 /// `exitStatus`, integer `status`) and falls back to `returnCodeInterpretation`
 /// (parsing an explicit non-zero code when phrased like `Exit code N`, else 1).
-pub(crate) fn response_exit_status(response: &serde_json::Map<String, Value>) -> i32 {
+pub fn response_exit_status(response: &serde_json::Map<String, Value>) -> i32 {
     for key in [
         "exitCode",
         "exit_code",
@@ -370,7 +370,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
     // The preview budget `justless run` would give these words, which adapts to
     // how often agents reopened the family's clipped logs. The run path shows
     // output up to this size, or the context budget, verbatim.
-    let run_budget = crate::adaptive::preview_budget(&run_ws, &args).ok()?;
+    let run_budget = justless_state::adaptive::preview_budget(&run_ws, &args).ok()?;
     let threshold = settings.context_budget.max(run_budget);
     let output = match persisted {
         Some(path) => read_persisted(path, response.get("persistedOutputSize")?, stdout)?,
@@ -394,7 +394,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             // A line `cut -c1-N` may have clipped reads as a search match still, since a
             // match keeps its path and line number at the start, but not as a test, patch,
             // lint or listing line.
-            if clipped_columns && plan.profile != Some(crate::filters::Profile::Search) {
+            if clipped_columns && plan.profile != Some(justless_shell::filters::Profile::Search) {
                 return None;
             }
             let (start_cut, end_cut, ends_early) = plan.cut(shown_text.lines().count());
@@ -436,7 +436,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
     };
     // The same redactor the capture uses for the previews and footer. A
     // configuration it cannot read stops the capture too.
-    let redactor = crate::redact::for_run(ws).ok()?;
+    let redactor = justless_core::redact::for_run(ws).ok()?;
     let record = |budget: usize| {
         capture::record_cut(
             &run_ws,
@@ -484,7 +484,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         Cow::Borrowed("")
     };
     if will_try_replace {
-        let mut replacement: Option<(String, bool, Option<crate::summary::Summary>)> = None;
+        let mut replacement: Option<(String, bool, Option<justless_reports::summary::Summary>)> =
+            None;
         // 1. Extended DevOps inventories (`kubectl get events|svc|ing|pvc|cj`,
         //    `helm list|ls`, `docker|podman images`) when capture did not match
         //    them directly (e.g. flags before subcommands, aliases, or pipes).
@@ -500,7 +501,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //    `gh`/`glab` views, security audits, `outdated`/`pip list|freeze`,
         //    and `terraform`/`tofu state list`).
         if replacement.is_none()
-            && let Some(view) = crate::cli_views::format(&cmd_refs, &redacted_text, budget)
+            && let Some(view) = justless_views::cli_views::format(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
@@ -510,7 +511,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         // 2a. Cloud & Kubernetes diff/manifest/listing compactors (`kubectl`/`oc diff`,
         //     `helm template`/`get manifest`, `aws s3 ls`, `gcloud`/`az`/`aws` display lists).
         if replacement.is_none()
-            && let Some(view) = crate::cloud_views::format(&cmd_refs, &redacted_text, budget)
+            && let Some(view) =
+                justless_views::cloud_views::format(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
@@ -519,8 +521,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         }
         // 2b. BuildKit / Docker / Compose / Podman build logs.
         if replacement.is_none()
-            && crate::buildkit::is_build_command(&cmd_refs)
-            && let Some(view) = crate::buildkit::format_for_command(
+            && justless_views::buildkit::is_build_command(&cmd_refs)
+            && let Some(view) = justless_views::buildkit::format_for_command(
                 &cmd_refs,
                 &redacted_text,
                 "",
@@ -566,7 +568,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //     `deno`, `dart test`, `flutter test`).
         if replacement.is_none()
             && let Some(runner) = polyglot_test_runner(&cmd_refs)
-            && let Some(poly) = crate::polyglot_tests::format(
+            && let Some(poly) = justless_reports::polyglot_tests::format(
                 runner,
                 &redacted_text,
                 "",
@@ -582,16 +584,16 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             summary.items = poly
                 .items
                 .iter()
-                .map(crate::polyglot_tests::FailureItem::to_summary_item)
+                .map(justless_reports::polyglot_tests::FailureItem::to_summary_item)
                 .collect();
             replacement = Some((poly.text, false, Some(summary)));
         }
         // 2e. Universal lossless / bounded tables (`psql`, `mysql`, `duckdb`,
         //     `sqlite3`, `aws --output table`, Markdown tables).
         if replacement.is_none()
-            && !crate::floor::prints_file(&cmd_refs)
-            && redacted_text.len() <= crate::tableview::LIMIT
-            && let Some(view) = crate::tableview::format(&redacted_text, budget)
+            && !justless_views::floor::prints_file(&cmd_refs)
+            && redacted_text.len() <= justless_views::tableview::LIMIT
+            && let Some(view) = justless_views::tableview::format(&redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
@@ -604,7 +606,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
                 || (!plan.strict()
                     && plan.profile.is_none()
                     && looks_like_structured_logs(&redacted_text)))
-            && let Some(folded) = crate::logview::format(&redacted_text, "", budget)
+            && let Some(folded) = justless_views::logview::format(&redacted_text, "", budget)
             && folded.len() <= budget
             && folded.len() < output.len()
             && (was_clipped || folded.len() + 64 < text.len())
@@ -616,14 +618,21 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         //    keeping 100% of workspace frames & errors verbatim with `[stdout:A-B]`
         //    links, avoiding blind head/tail clipping whenever the result fits.
         if replacement.is_none()
-            && let Some(collapsed) =
-                crate::stacktrace::collapse(&redacted_text, Some(&run_ws.root), Some("stdout"))
+            && let Some(collapsed) = justless_views::stacktrace::collapse(
+                &redacted_text,
+                Some(&run_ws.root),
+                Some("stdout"),
+            )
         {
             let candidate = if collapsed.len() <= budget {
                 Some(collapsed)
             } else {
-                crate::capture::compact_floor_stream(&redacted_text, &run_ws.root, "stdout")
-                    .filter(|floored| floored.len() <= budget)
+                justless_state::capture::compact_floor_stream(
+                    &redacted_text,
+                    &run_ws.root,
+                    "stdout",
+                )
+                .filter(|floored| floored.len() <= budget)
             };
             if let Some(candidate) = candidate
                 && candidate.len() < output.len()
@@ -664,7 +673,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         if lossless_only {
             return None;
         }
-        let floor = crate::capture::compact_floor(&redacted_text)?;
+        let floor = justless_state::capture::compact_floor(&redacted_text)?;
         if output.len().saturating_sub(floor.len()) < (output.len() / 4).max(512) {
             return None;
         }
@@ -716,7 +725,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
     // A report of what a `head`, `tail` or `sed -n` window kept says so, since the
     // command may have printed more.
     let note = if start_cut || end_cut {
-        let chain = crate::summary::short(&plan.chains(), 160);
+        let chain = justless_reports::summary::short(&plan.chains(), 160);
         format!("Covers only the lines `{chain}` passed on, not the command's whole output.\n")
     } else {
         String::new()
@@ -738,7 +747,8 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
     // A search with context lines is shown as blocks or not at all: any other
     // preview would hide lines the agent asked for.
     let words: Vec<&str> = plan.words.iter().map(String::as_str).collect();
-    let blocks = crate::search::prints_context(crate::filters::unwrap_tool(&words));
+    let blocks =
+        justless_reports::search::prints_context(justless_shell::filters::unwrap_tool(&words));
     if shown.footer.is_empty() || small || blocks && summary.kind != "search" {
         // The agent keeps the original, so the archive adds nothing.
         let _ = fs::remove_dir_all(&archive);
@@ -781,7 +791,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
 /// only its start, so a file that is missing, larger than this hook archives or not
 /// this result's leaves the result unchanged. Claude Code cuts its copy at 64 MiB,
 /// far above that size.
-pub(crate) fn read_persisted(path: &str, size: &Value, stdout: &str) -> Option<Vec<u8>> {
+pub fn read_persisted(path: &str, size: &Value, stdout: &str) -> Option<Vec<u8>> {
     let path = Path::new(path);
     if !path.is_absolute()
         || path
@@ -835,7 +845,11 @@ fn unshown_errors(
             more += 1;
             continue;
         }
-        let entry = format!("stdout:{}: {}\n", index + 1, crate::search::clip(trimmed));
+        let entry = format!(
+            "stdout:{}: {}\n",
+            index + 1,
+            justless_reports::search::clip(trimmed)
+        );
         if lines.len() + entry.len() <= budget {
             lines.push_str(&entry);
             listed += 1;
@@ -921,7 +935,7 @@ fn excluded(exclusions: &crate::rewrite::Exclusions, command: &str) -> bool {
 /// What [`claude_bash`] does with a successful Bash result, judged from the command
 /// line and the size of the output alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AfterRun {
+pub enum AfterRun {
     /// It replaces the result with a compaction.
     Compacts,
     /// It handles this kind of command but keeps this result whole, as it does a
@@ -937,7 +951,7 @@ pub(crate) enum AfterRun {
 /// takes `context_budget` as the threshold, so a family whose adaptive preview
 /// budget is larger keeps more output whole, and it cannot tell a compaction that
 /// the hook drops after the run for saving too little.
-pub(crate) fn after_run(
+pub fn after_run(
     command: &str,
     (root, cwd): (&Path, &Path),
     exclusions: &crate::rewrite::Exclusions,
@@ -1007,7 +1021,7 @@ pub(crate) fn after_run(
     let large = size > MAX_BYTES as u64 || persisted.is_none() && lines > MAX_LINES;
     if let Some(plan) = plan(command) {
         // As `entered` judges the directory, from the text alone.
-        let entered = crate::find::lexical(&cwd.join(&plan.cd)).starts_with(root)
+        let entered = justless_graph::find::lexical(&cwd.join(&plan.cd)).starts_with(root)
             || plan.cd.is_relative()
                 && plan
                     .cd
@@ -1043,7 +1057,7 @@ struct Plan {
     /// The filters of each later command of the same kind in a list.
     later: Vec<Vec<(Filter, String)>>,
     /// The display profile that compacts its output.
-    profile: Option<crate::filters::Profile>,
+    profile: Option<justless_shell::filters::Profile>,
 }
 
 impl Plan {
@@ -1159,7 +1173,7 @@ enum Filter {
 /// The read list this hook compacts: one of reads alone, or one that mixes in
 /// other pieces when no single-command report below takes the line, so
 /// `echo NOTE; git diff` keeps the diff report.
-pub(crate) fn read_list(command: &str) -> Option<crate::batch::Batch<'_>> {
+pub fn read_list(command: &str) -> Option<crate::batch::Batch<'_>> {
     crate::batch::Batch::parse(command)
         .filter(|batch| batch.reads_only() || plan(command).is_none())
 }
@@ -1175,7 +1189,7 @@ fn plan(command: &str) -> Option<Plan> {
     let segments = parse(command)?;
     let mut cd = PathBuf::new();
     type KindKey = (
-        Option<crate::filters::Profile>,
+        Option<justless_shell::filters::Profile>,
         String,
         Option<&'static str>,
         Option<&'static str>,
@@ -1237,8 +1251,8 @@ fn plan(command: &str) -> Option<Plan> {
         let words = strip(&first.words)?;
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let extra_inv = extra_inventory_kind(&refs).map(ExtraInventory::tag);
-        let cli_view = crate::cli_views::kind_tag(&refs);
-        let cloud_view = crate::cloud_views::kind_tag(&refs);
+        let cli_view = justless_views::cli_views::kind_tag(&refs);
+        let cloud_view = justless_views::cloud_views::kind_tag(&refs);
         let dart_flutter = dart_flutter_kind(&refs);
         let log_cmd = is_log_command(&refs);
         if !crate::agents::supported_words(&refs)
@@ -1252,8 +1266,8 @@ fn plan(command: &str) -> Option<Plan> {
         }
         let args: Vec<OsString> = words.iter().map(OsString::from).collect();
         let kind: KindKey = (
-            crate::filters::profile(&refs),
-            crate::summary::family(&args),
+            justless_shell::filters::profile(&refs),
+            justless_reports::summary::family(&args),
             extra_inv,
             cli_view,
             cloud_view,
@@ -1266,9 +1280,9 @@ fn plan(command: &str) -> Option<Plan> {
         // which `claude_bash` checks after the run. A listing filtered by `grep`
         // names the paths the agent asked for, which a listing report can collapse
         // into one directory count.
-        let tool = crate::filters::unwrap_tool(&refs);
-        if crate::search::matches_every_line(tool)
-            || kind.0 == Some(crate::filters::Profile::Listing)
+        let tool = justless_shell::filters::unwrap_tool(&refs);
+        if justless_reports::search::matches_every_line(tool)
+            || kind.0 == Some(justless_shell::filters::Profile::Listing)
                 && filters.iter().any(|filter| {
                     strip(&filter.words)
                         .and_then(|words| words.first())
@@ -1293,7 +1307,7 @@ fn plan(command: &str) -> Option<Plan> {
                 plan.later.push(kept);
             }
             None => {
-                let mut label = crate::history::label(&refs);
+                let mut label = justless_state::history::label(&refs);
                 for filter in filters {
                     if let Some(program) = strip(&filter.words).and_then(|w| w.first()) {
                         label.push_str(" | ");
@@ -1363,7 +1377,7 @@ fn lone(command: &str) -> Option<Plan> {
         words: words.to_vec(),
         command_words: Vec::new(),
         program: program.to_owned(),
-        label: crate::history::label(&refs),
+        label: justless_state::history::label(&refs),
         cd: PathBuf::new(),
         filters: Vec::new(),
         later: Vec::new(),
@@ -1390,7 +1404,7 @@ fn loose(commands: &Commands, alone: bool) -> Option<Plan> {
         let known = refs
             .first()
             .is_some_and(|word| SEARCHERS.contains(&basename(word)))
-            || crate::agents::supported_words(&refs) && !crate::known::listed(&refs);
+            || crate::agents::supported_words(&refs) && !justless_shell::known::listed(&refs);
         if !piped && known {
             return None;
         }
@@ -1399,13 +1413,13 @@ fn loose(commands: &Commands, alone: bool) -> Option<Plan> {
     let words = first?;
     let program = basename(words.first()?).to_owned();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-    let mut label = crate::history::label(&refs);
+    let mut label = justless_state::history::label(&refs);
     if !alone {
         label.push_str("; …");
     }
     // A program some report is made for, such as a linter printing a machine
     // format, is recorded as `sh`, which selects none.
-    let reported = crate::filters::Selection::for_run(&[OsString::from(&program)], &[])
+    let reported = justless_shell::filters::Selection::for_run(&[OsString::from(&program)], &[])
         .map_or(true, |selection| selection.profile.is_some());
     let recorded = if reported { "sh" } else { program.as_str() };
     Some(Plan {
@@ -1741,11 +1755,11 @@ fn has_blocked_flag(tail: &[&str], blocked: &[&str], reject_attached_o: bool) ->
 }
 
 /// Recognize DevOps inventory commands formatted by
-/// `crate::inventory::{events, helm_list, images, resources}`:
+/// `justless_reports::inventory::{events, helm_list, images, resources}`:
 /// `kubectl`/`oc get events|svc|ing|pvc|cj`, `helm list|ls`, and
 /// `docker`/`podman images|image ls|image list`.
 fn extra_inventory_kind<'a>(words: &'a [&'a str]) -> Option<ExtraInventory<'a>> {
-    let tool = crate::filters::unwrap_tool(words);
+    let tool = justless_shell::filters::unwrap_tool(words);
     let (&program, args) = tool.split_first()?;
     let program = basename(program);
     match program {
@@ -1858,18 +1872,18 @@ fn format_extra_inventory(
     max_bytes: usize,
 ) -> Option<String> {
     match kind {
-        ExtraInventory::Events => crate::inventory::events(text, max_bytes),
-        ExtraInventory::HelmList => crate::inventory::helm_list(text, max_bytes),
-        ExtraInventory::Images => crate::inventory::images(text, max_bytes),
+        ExtraInventory::Events => justless_reports::inventory::events(text, max_bytes),
+        ExtraInventory::HelmList => justless_reports::inventory::helm_list(text, max_bytes),
+        ExtraInventory::Images => justless_reports::inventory::images(text, max_bytes),
         ExtraInventory::Resource(resource) => {
-            crate::inventory::resources(resource, text, max_bytes)
+            justless_reports::inventory::resources(resource, text, max_bytes)
         }
     }
 }
 
 /// Skip safe leading `dart` / `flutter` display flags before a subcommand.
 fn dart_flutter_subcommand<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
-    let tool = crate::filters::unwrap_tool(words);
+    let tool = justless_shell::filters::unwrap_tool(words);
     let (&program, mut args) = tool.split_first()?;
     let base = basename(program);
     if !matches!(base, "dart" | "flutter") {
@@ -1902,7 +1916,7 @@ fn dart_flutter_subcommand<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'
 /// Whether `words` runs display-oriented `dart analyze` or `flutter analyze`
 /// (matching `capture::known_lint_tool`, plus safe leading display flags).
 fn is_dart_analyze(words: &[&str]) -> bool {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
@@ -1950,11 +1964,11 @@ fn is_dart_analyze(words: &[&str]) -> bool {
 
 /// Polyglot test runner recognition for `postroute`, also unwrapping safe
 /// leading `dart` / `flutter` display flags before `test`.
-fn polyglot_test_runner(words: &[&str]) -> Option<crate::polyglot_tests::Runner> {
-    if let Some(runner) = crate::polyglot_tests::runner_for_words(words) {
+fn polyglot_test_runner(words: &[&str]) -> Option<justless_reports::polyglot_tests::Runner> {
+    if let Some(runner) = justless_reports::polyglot_tests::runner_for_words(words) {
         return Some(runner);
     }
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
@@ -1966,11 +1980,11 @@ fn polyglot_test_runner(words: &[&str]) -> Option<crate::polyglot_tests::Runner>
     let mut normalized = Vec::with_capacity(args.len() + 1);
     normalized.push(base);
     normalized.extend_from_slice(args);
-    crate::polyglot_tests::runner_for_words(&normalized)
+    justless_reports::polyglot_tests::runner_for_words(&normalized)
 }
 
 fn format_deptree(words: &[&str], text: &str, budget: usize) -> Option<String> {
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
@@ -1979,9 +1993,9 @@ fn format_deptree(words: &[&str], text: &str, budget: usize) -> Option<String> {
         let mut normalized = Vec::with_capacity(args.len() + 1);
         normalized.push(base);
         normalized.extend_from_slice(args);
-        return crate::deptree::format_words(&normalized, text, budget);
+        return justless_views::deptree::format_words(&normalized, text, budget);
     }
-    crate::deptree::format_words(words, text, budget)
+    justless_views::deptree::format_words(words, text, budget)
 }
 
 /// Recognize display-oriented `dart`/`flutter` `analyze`, `test`, and `pub deps`
@@ -1990,10 +2004,10 @@ fn dart_flutter_kind(words: &[&str]) -> Option<&'static str> {
     if is_dart_analyze(words) {
         return Some("dart-analyze");
     }
-    if polyglot_test_runner(words) == Some(crate::polyglot_tests::Runner::DartTest) {
+    if polyglot_test_runner(words) == Some(justless_reports::polyglot_tests::Runner::DartTest) {
         return Some("dart-test");
     }
-    let owned = crate::wrappers::effective(words);
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
@@ -2002,7 +2016,7 @@ fn dart_flutter_kind(words: &[&str]) -> Option<&'static str> {
         let mut normalized = Vec::with_capacity(args.len() + 1);
         normalized.push(base);
         normalized.extend_from_slice(args);
-        if crate::deptree::is_supported(&normalized) {
+        if justless_views::deptree::is_supported(&normalized) {
             return Some("pub-deps");
         }
     }
@@ -2015,22 +2029,23 @@ fn format_dart_analyze(
     text: &str,
     status: i32,
     budget: usize,
-) -> Option<(String, Option<crate::summary::Summary>)> {
-    let owned = crate::wrappers::effective(words);
+) -> Option<(String, Option<justless_reports::summary::Summary>)> {
+    let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
         Some(w) => w.iter().map(String::as_str).collect(),
         None => words.to_vec(),
     };
     let (base, _) = dart_flutter_subcommand(&refs)?;
     let label = format!("{base} analyze");
-    let mut lint = crate::lint::Lint::for_tool(root, crate::lint::Tool::DartAnalyze);
+    let mut lint =
+        justless_reports::lint::Lint::for_tool(root, justless_reports::lint::Tool::DartAnalyze);
     for (index, raw) in text.lines().enumerate() {
         let cleaned = if raw.contains('\x1b') {
-            crate::capture::ANSI.replace_all(raw, "")
+            justless_state::capture::ANSI.replace_all(raw, "")
         } else {
             Cow::Borrowed(raw)
         };
-        lint.observe(&cleaned, index + 1, crate::capture::Stream::Stdout);
+        lint.observe(&cleaned, index + 1, justless_state::capture::Stream::Stdout);
     }
     if status == 0
         && let Some(clean) = lint.clean(&label)
@@ -2042,9 +2057,9 @@ fn format_dart_analyze(
 }
 
 /// Whether `words` runs a container, Kubernetes, systemd or cloud log stream
-/// command eligible for `crate::logview::format` post-run compaction.
+/// command eligible for `justless_views::logview::format` post-run compaction.
 fn is_log_command(words: &[&str]) -> bool {
-    let tool = crate::filters::unwrap_tool(words);
+    let tool = justless_shell::filters::unwrap_tool(words);
     let Some((&program, args)) = tool.split_first() else {
         return false;
     };
@@ -2165,7 +2180,7 @@ fn is_structured_log_line(trimmed: &str) -> bool {
 
 /// Whether `text` is predominantly structured multi-line log output (timestamps,
 /// syslog/klog headers, container/compose prefixes, log-level prefixes, or
-/// structured JSON log records), suitable for `crate::logview::format`.
+/// structured JSON log records), suitable for `justless_views::logview::format`.
 fn looks_like_structured_logs(text: &str) -> bool {
     let mut non_empty = 0usize;
     let mut structured = 0usize;
@@ -2187,7 +2202,7 @@ fn looks_like_structured_logs(text: &str) -> bool {
     };
     for raw in text.lines() {
         let cleaned = if raw.contains('\x1b') {
-            crate::capture::ANSI.replace_all(raw, "")
+            justless_state::capture::ANSI.replace_all(raw, "")
         } else {
             Cow::Borrowed(raw)
         };
@@ -2224,7 +2239,7 @@ fn looks_like_structured_logs(text: &str) -> bool {
 /// Rebuild the agent run marker footer after replacing the preview body on a
 /// complete (untruncated) archive, keeping `preview_bytes + footer_bytes` exact
 /// for `record.json` and `stats`.
-fn rebuild_footer(run: &crate::capture::Run, preview_bytes: usize) -> String {
+fn rebuild_footer(run: &justless_state::capture::Run, preview_bytes: usize) -> String {
     let secrets = run.redaction.as_ref().map_or(0, |found| found.count);
     let redacted = match secrets {
         0 => String::new(),
@@ -2239,8 +2254,8 @@ fn rebuild_footer(run: &crate::capture::Run, preview_bytes: usize) -> String {
     format!(
         "[justless {} · {} of {} shown{redacted}{exit}]\n",
         run.id,
-        crate::history::human_bytes(preview_bytes as u64),
-        crate::history::human_bytes(run.raw_bytes),
+        justless_state::history::human_bytes(preview_bytes as u64),
+        justless_state::history::human_bytes(run.raw_bytes),
     )
 }
 

@@ -30,7 +30,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::agents::{self, Agent};
-use crate::workspace::{Workspace, private_dir, write_json, write_text};
+use justless_core::workspace::{Workspace, private_dir, write_json, write_text};
 
 /// The clients with user-level hooks.
 pub const CLIENTS: [Agent; 5] = [
@@ -55,7 +55,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// The `--agent` name of a client with user-level hooks.
-pub(crate) fn name(agent: Agent) -> &'static str {
+pub fn name(agent: Agent) -> &'static str {
     match agent {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
@@ -131,15 +131,15 @@ fn digest(text: &str) -> String {
 }
 
 fn load() -> Record {
-    crate::registry::home()
+    justless_core::registry::home()
         .and_then(|home| fs::read(home.join(RECORD)).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
 fn save(record: &Record) -> Result<()> {
-    let home =
-        crate::registry::home().context("no state or home directory for the setup record")?;
+    let home = justless_core::registry::home()
+        .context("no state or home directory for the setup record")?;
     if let Some(parent) = home.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -193,7 +193,7 @@ fn remember(agent: Agent, path: &Path, contents: &str) {
 
 /// The clients `--agent` names, which must have user-level hooks. Without it,
 /// setup takes those [`detected`] here and removal takes all of them.
-pub(crate) fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
+pub fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
     if matches.occurrences_of("agent") > 0 {
         let mut agents = Vec::new();
         for value in matches.values_of("agent").into_iter().flatten() {
@@ -416,8 +416,8 @@ fn project(agent: Agent, mode: &str, input: &Value) -> Option<Workspace> {
         return None;
     }
     // A `cwd` the agent removed is served from the nearest directory above it.
-    let cwd = crate::workspace::existing_dir(&cwd)?;
-    let root = crate::workspace::marked_root(&cwd)?;
+    let cwd = justless_core::workspace::existing_dir(&cwd)?;
+    let root = justless_core::workspace::marked_root(&cwd)?;
     let workspace = Workspace::for_hook(Some(root), None).ok()?;
     skip(agent, Some(mode), &cwd, &workspace)
         .is_none()
@@ -464,7 +464,7 @@ pub fn skip(agent: Agent, mode: Option<&str>, cwd: &Path, workspace: &Workspace)
 /// Why the global hooks leave the project of a call made in `cwd` alone whatever
 /// its own hooks are, or `None` when they would serve it.
 pub fn leaves(cwd: &Path, workspace: &Workspace) -> Option<Skip> {
-    if crate::workspace::marked_root(cwd).is_none() {
+    if justless_core::workspace::marked_root(cwd).is_none() {
         return Some(Skip::Unmarked);
     }
     if outside(&workspace.root) {
@@ -494,7 +494,7 @@ const MAX_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The text of a project's hook or instructions file, or `None` when
 /// [`read_regular_file`] refuses or cannot read it.
-pub(crate) fn read_project_file(path: &Path) -> Option<String> {
+pub fn read_project_file(path: &Path) -> Option<String> {
     read_regular_file(path).ok()
 }
 
@@ -503,7 +503,7 @@ pub(crate) fn read_project_file(path: &Path) -> Option<String> {
 /// error and is never read, so a project's files can neither block a hook nor
 /// fill memory. A missing file is `NotFound` or `NotADirectory`, as from
 /// `fs::read_to_string`, so a caller can tell it from one it must not trust.
-pub(crate) fn read_regular_file(path: &Path) -> std::io::Result<String> {
+pub fn read_regular_file(path: &Path) -> std::io::Result<String> {
     use std::io::Error;
     let check = |meta: fs::Metadata| {
         if !meta.is_file() {

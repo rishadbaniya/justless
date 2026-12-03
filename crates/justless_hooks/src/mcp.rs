@@ -28,7 +28,7 @@ use clap::{Arg, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
-use crate::workspace::{Workspace, lock_state, private_dir, write_text};
+use justless_core::workspace::{Workspace, lock_state, private_dir, write_text};
 
 /// Revisions served statelessly through per-request `_meta`.
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
@@ -98,7 +98,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
 // Protocol loop
 
 /// A paged log is accounted for by the server once it knows the delivered size.
-pub(crate) const PAGED_REPLAY: &str = "JUSTLESS_PAGED_REPLAY";
+pub const PAGED_REPLAY: &str = "JUSTLESS_PAGED_REPLAY";
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -107,11 +107,11 @@ fn new_session() -> String {
     let seed = format!(
         "mcp-{}-{}-{seq}",
         std::process::id(),
-        crate::history::now_ms()
+        justless_state::history::now_ms()
     );
     format!(
         "mcp-{}",
-        &crate::capture::source_digest(seed.as_bytes())[..24]
+        &justless_state::capture::source_digest(seed.as_bytes())[..24]
     )
 }
 
@@ -432,7 +432,7 @@ impl Server {
             .arg(&self.root)
             .args(argv)
             .current_dir(&self.root)
-            .env(crate::workspace::ORIGIN_UNKNOWN, "1")
+            .env(justless_core::workspace::ORIGIN_UNKNOWN, "1")
             .stdin(Stdio::null())
             .output();
         let output = match output {
@@ -480,17 +480,18 @@ impl Server {
         else {
             return;
         };
-        let Ok((_, directory, _)) = crate::capture::locate_run(&self.workspace, &run) else {
+        let Ok((_, directory, _)) = justless_state::capture::locate_run(&self.workspace, &run)
+        else {
             return;
         };
         let whole = arguments.get("from").and_then(Value::as_u64).unwrap_or(1) == 1
             && arguments.get("to").is_none_or(Value::is_null);
         let retrieval = if whole {
-            crate::history::Retrieval::Full
+            justless_state::history::Retrieval::Full
         } else {
-            crate::history::Retrieval::Range
+            justless_state::history::Retrieval::Range
         };
-        crate::history::recall(&directory, retrieval, Some(bytes as u64));
+        justless_state::history::recall(&directory, retrieval, Some(bytes as u64));
     }
 }
 
@@ -508,7 +509,7 @@ fn log_pages(
     root: &std::path::Path,
 ) -> Vec<String> {
     let run = arguments["run_id"].as_str().unwrap_or_default();
-    let root = crate::workspace::shell_quote(root);
+    let root = justless_core::workspace::shell_quote(root);
     let from = arguments
         .get("from")
         .and_then(Value::as_u64)
@@ -648,7 +649,7 @@ fn recall_pages(
                     ),
                 }
             } else if lines == 0 {
-                let root = crate::workspace::shell_quote(root);
+                let root = justless_core::workspace::shell_quote(root);
                 format!(
                     "\n[justless: recall line {from} is longer than {LOG_PAGE} bytes and was cut. \
                      Run `justless --root {root} recall {id} --from {from} --to {from}` in a shell \
@@ -769,7 +770,7 @@ struct Tool {
 const MAX_TEXT: usize = 4096;
 const MAX_LINE: u64 = 100_000_000;
 const MAX_LIST_ITEMS: usize = 256;
-pub(crate) use crate::text::MCP_MAX_LIMIT as MAX_LIMIT;
+pub use justless_core::text::MCP_MAX_LIMIT as MAX_LIMIT;
 const STREAMS: &[&str] = &["both", "stdout", "stderr"];
 
 const fn positional(name: &'static str, kind: Kind, help: &'static str) -> Param {
@@ -1410,12 +1411,12 @@ fn kiro_mcp_path(kiro_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Pa
 }
 
 impl Client {
-    pub(crate) const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 11] = [
         "claude", "cursor", "gemini", "vscode", "codex", "agy", "windsurf", "cline", "roo", "kiro",
         "kilo",
     ];
 
-    pub(crate) fn parse(name: &str) -> Result<Self> {
+    pub fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "claude" => Self::Claude,
             "cursor" => Self::Cursor,
@@ -1432,7 +1433,7 @@ impl Client {
         })
     }
 
-    pub(crate) fn for_agent(agent: crate::agents::Agent) -> Option<Self> {
+    pub fn for_agent(agent: crate::agents::Agent) -> Option<Self> {
         use crate::agents::Agent;
         match agent {
             Agent::Claude => Some(Self::Claude),
@@ -1450,7 +1451,7 @@ impl Client {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Cursor => "Cursor",
@@ -1467,7 +1468,7 @@ impl Client {
     }
 
     /// Whether this client's default MCP config is user-level rather than project-local.
-    pub(crate) fn is_global(self) -> bool {
+    pub fn is_global(self) -> bool {
         matches!(self, Self::Agy | Self::Windsurf)
     }
 
@@ -1512,7 +1513,7 @@ impl Client {
     }
 
     /// User-level MCP config path for clients that support `--global` (or are always global).
-    pub(crate) fn user_path(self) -> Option<Result<PathBuf>> {
+    pub fn user_path(self) -> Option<Result<PathBuf>> {
         match self {
             Self::Agy => Some(
                 crate::global::config_dir(crate::agents::Agent::Agy)
@@ -1541,14 +1542,14 @@ impl Client {
         }
     }
 
-    pub(crate) fn path(self, workspace: &Workspace) -> Result<PathBuf> {
+    pub fn path(self, workspace: &Workspace) -> Result<PathBuf> {
         if self.is_global() {
             return self.user_path().expect("global MCP client has a user_path");
         }
         Ok(workspace.root.join(self.file()))
     }
 
-    pub(crate) fn servers_key(self) -> &'static str {
+    pub fn servers_key(self) -> &'static str {
         match self {
             Self::VsCode => "servers",
             Self::Codex => "mcp_servers",
@@ -1753,22 +1754,31 @@ fn read_regular(path: &Path) -> Result<String> {
     }
 }
 
+/// Build the CLI argv for MCP tool `name` with JSON `args`, or `None` if `name`
+/// is not an exposed read-only MCP tool.
+pub fn tool_argv(
+    name: &str,
+    args: &Map<String, Value>,
+) -> Option<std::result::Result<Vec<String>, String>> {
+    TOOLS
+        .iter()
+        .find(|tool| tool.name == name)
+        .map(|t| t.argv(args))
+}
+
 #[cfg(test)]
 fn install(workspace: &Workspace, clients: &BTreeSet<Client>) -> Result<()> {
     install_with_scope(workspace, clients, false)
 }
 
-pub(crate) fn clients_for_agents(agents: &[crate::agents::Agent]) -> BTreeSet<Client> {
+pub fn clients_for_agents(agents: &[crate::agents::Agent]) -> BTreeSet<Client> {
     agents
         .iter()
         .filter_map(|&agent| Client::for_agent(agent))
         .collect()
 }
 
-pub(crate) fn install_for_agents(
-    workspace: &Workspace,
-    agents: &[crate::agents::Agent],
-) -> Result<()> {
+pub fn install_for_agents(workspace: &Workspace, agents: &[crate::agents::Agent]) -> Result<()> {
     let clients = clients_for_agents(agents);
     for &agent in agents {
         if Client::for_agent(agent).is_none() {
@@ -2430,55 +2440,12 @@ mod tests {
         for (name, args, expected) in cases {
             let argv = tool(name).argv(&map(args.clone())).unwrap();
             assert_eq!(argv, *expected, "{name}");
-            let mut full = vec!["justless".to_owned()];
-            full.extend(argv);
-            let parsed = crate::cli()
-                .try_get_matches_from(&full)
-                .unwrap_or_else(|e| panic!("{name} failed clap parse for {full:?}: {e}"));
-            let (sub_name, sub) = parsed.subcommand().unwrap();
-            assert_eq!(sub_name, *name);
-            // Verify unintended flags were never activated by positional values.
-            for flag in ["json", "html", "outline", "fresh", "unredacted", "oldest"] {
-                assert!(
-                    !matches!(sub.try_contains_id(flag), Ok(true)),
-                    "{name} unexpectedly activated --{flag} for {full:?}"
-                );
-            }
-            match *name {
-                "query" => assert!(sub.value_of("symbol").unwrap().starts_with('-')),
-                "read" => assert!(sub.values_of("file").unwrap().any(|v| v == "-flag.rs")),
-                "code" => assert_eq!(sub.value_of("file"), Some("-flag.rs")),
-                "expand" => assert_eq!(
-                    sub.values_of("file").unwrap().collect::<Vec<_>>(),
-                    ["-flag.rs", "--json"]
-                ),
-                "search" => assert_eq!(sub.value_of("text"), Some("--unredacted")),
-                "find" => assert_eq!(sub.value_of("text"), Some("--json")),
-                "lookup" => assert_eq!(
-                    sub.values_of("question").unwrap().collect::<Vec<_>>(),
-                    ["--help"]
-                ),
-                "pack" => assert_eq!(sub.value_of("task"), Some("--fresh")),
-                "path" => {
-                    assert_eq!(sub.value_of("from"), Some("--help"));
-                    assert_eq!(sub.value_of("to"), Some("-V"));
-                }
-                "affected" => assert_eq!(sub.value_of("target"), Some("--json")),
-                "history" => assert_eq!(sub.value_of("text"), Some("--oldest")),
-                _ => {}
-            }
         }
         // Option values use `--flag=value`, so `map --explain=--html` never triggers `--html`.
         let map_argv = tool("map")
             .argv(&map(json!({"explain": "--html"})))
             .unwrap();
         assert_eq!(map_argv, ["map", "--explain=--html"]);
-        let map_parsed = crate::cli()
-            .try_get_matches_from(["justless", "map", "--explain=--html"])
-            .unwrap();
-        let (_, map_sub) = map_parsed.subcommand().unwrap();
-        assert_eq!(map_sub.value_of("explain"), Some("--html"));
-        assert!(!map_sub.is_present("html"));
 
         // 3. Malformed ranges, locations, recall IDs, and Git refs are rejected cleanly.
         for (name, bad) in [

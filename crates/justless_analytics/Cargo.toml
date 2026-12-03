@@ -1,0 +1,24 @@
+[package]
+name = "justless_analytics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+justless_core.workspace = true
+justless_hooks.workspace = true
+justless_proxy.workspace = true
+justless_reports.workspace = true
+justless_shell.workspace = true
+justless_state.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+toml_edit.workspace = true

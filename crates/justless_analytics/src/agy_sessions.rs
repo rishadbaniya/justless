@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::discover::{Groups, Part, Route, for_each_jsonl_line};
 
 /// One shell command Antigravity CLI ran.
-pub(crate) struct Shell {
+pub struct Shell {
     pub file: PathBuf,
     pub line: usize,
     pub session: String,
@@ -38,7 +38,7 @@ pub(crate) struct Shell {
 }
 
 #[derive(Default)]
-pub(crate) struct Scan {
+pub struct Scan {
     /// `$JUSTLESS_TEST_AGY_HOME`, or `~/.gemini/antigravity-cli`.
     pub home: Option<PathBuf>,
     /// Transcript files belonging to the workspace that were read.
@@ -51,7 +51,7 @@ pub(crate) struct Scan {
 const REWRITE_PREFIX: &str =
     "A pre-tool hook changed the arguments of this tool call before it ran.";
 
-pub(crate) fn home() -> Option<PathBuf> {
+pub fn home() -> Option<PathBuf> {
     std::env::var_os("JUSTLESS_TEST_AGY_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
@@ -102,7 +102,7 @@ fn workspace_sessions(home: &Path, root: &Path) -> BTreeMap<String, PathBuf> {
 
 /// The workspace of each Antigravity CLI conversation whose transcript was written
 /// at or after `since_ms`, for `discover --all`.
-pub(crate) fn workspaces(since_ms: u64) -> Vec<String> {
+pub fn workspaces(since_ms: u64) -> Vec<String> {
     let mut found = Vec::new();
     let Some(home) = home() else {
         return found;
@@ -167,7 +167,7 @@ fn is_regular_file(path: &Path) -> bool {
 }
 
 /// Shell calls Antigravity CLI ran in `root` at or after `since_ms`.
-pub(crate) fn scan(root: &Path, since_ms: u64, each: impl FnMut(Shell)) -> Scan {
+pub fn scan(root: &Path, since_ms: u64, each: impl FnMut(Shell)) -> Scan {
     scan_home(home(), root, since_ms, each)
 }
 
@@ -229,7 +229,7 @@ fn read(
 }
 
 #[cfg(test)]
-pub(crate) fn read_for_test(
+pub fn read_for_test(
     file: &Path,
     session: &str,
     compact: bool,
@@ -517,7 +517,7 @@ fn parse_result(raw: &str) -> (bool, Option<i32>, &str) {
 /// Antigravity CLI shell commands by route and label, as `discover` and `stats`
 /// report them.
 #[derive(Default)]
-pub(crate) struct Coverage {
+pub struct Coverage {
     pub scan: Scan,
     pub groups: Groups,
     /// Each conversation's commands by the folder they ran in: its workspace.
@@ -547,14 +547,14 @@ impl Coverage {
 
 /// Classify each Antigravity CLI `run_command` call by whether it went through
 /// Justless, using the Antigravity CLI hook's two-tier rules.
-pub(crate) fn coverage(workspace: &crate::workspace::Workspace, since_ms: u64) -> Coverage {
-    let exclusions = crate::rewrite::Exclusions::of(workspace).unwrap_or_default();
+pub fn coverage(workspace: &justless_core::workspace::Workspace, since_ms: u64) -> Coverage {
+    let exclusions = justless_hooks::rewrite::Exclusions::of(workspace).unwrap_or_default();
     tally(&exclusions, |each| scan(&workspace.root, since_ms, each))
 }
 
 /// Group the shells `scan` yields by route and label.
 fn tally(
-    exclusions: &crate::rewrite::Exclusions,
+    exclusions: &justless_hooks::rewrite::Exclusions,
     scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
 ) -> Coverage {
     let mut groups = Groups::new();
@@ -567,7 +567,8 @@ fn tally(
         let label = crate::discover::discover_label(&shell.command);
         let content = Value::String(shell.output);
         let routed = crate::discover::routed(&shell.command, &label, &content)
-            || shell.hook_rewrote && crate::agents::agy_would_route(&shell.command, exclusions);
+            || shell.hook_rewrote
+                && justless_hooks::agents::agy_would_route(&shell.command, exclusions);
         let route = if routed {
             Route::ThroughJustless
         } else {
@@ -576,7 +577,7 @@ fn tally(
                 &label,
                 exclusions,
                 false,
-                crate::agents::agy_would_route,
+                justless_hooks::agents::agy_would_route,
             )
         };
         let counted = (route, label.as_str(), shell.bytes);
@@ -599,17 +600,17 @@ fn tally(
 
 /// Aggregate Antigravity CLI coverage across several workspaces, counting each
 /// conversation session at most once.
-pub(crate) fn stats_all(roots: &[PathBuf], since_ms: u64) -> Option<Stats> {
+pub fn stats_all(roots: &[PathBuf], since_ms: u64) -> Option<Stats> {
     let mut seen_sessions = BTreeSet::new();
     let mut commands = 0u64;
     let mut bytes = 0u64;
     let mut routed = 0u64;
     let mut routed_bytes = 0u64;
     for root in roots {
-        let Ok(workspace) = crate::workspace::Workspace::discover(Some(root)) else {
+        let Ok(workspace) = justless_core::workspace::Workspace::discover(Some(root)) else {
             continue;
         };
-        let exclusions = crate::rewrite::Exclusions::of(&workspace).unwrap_or_default();
+        let exclusions = justless_hooks::rewrite::Exclusions::of(&workspace).unwrap_or_default();
         let mut local_sessions = BTreeSet::new();
         scan(&workspace.root, since_ms, |shell| {
             if seen_sessions.contains(&shell.session) {
@@ -619,14 +620,14 @@ pub(crate) fn stats_all(roots: &[PathBuf], since_ms: u64) -> Option<Stats> {
             if crate::discover::command_disables_justless(&shell.command) {
                 return;
             }
-            let words = crate::agents::command_label(&shell.command);
-            let label = crate::discover::sanitize_discover_label(crate::history::label(
+            let words = justless_hooks::agents::command_label(&shell.command);
+            let label = crate::discover::sanitize_discover_label(justless_state::history::label(
                 &words.split(' ').collect::<Vec<_>>(),
             ));
             let content = Value::String(shell.output);
             let is_routed = crate::discover::routed(&shell.command, &label, &content)
                 || shell.hook_rewrote
-                    && crate::agents::agy_would_route(&shell.command, &exclusions);
+                    && justless_hooks::agents::agy_would_route(&shell.command, &exclusions);
             commands += 1;
             bytes += shell.bytes;
             if is_routed {
@@ -639,7 +640,7 @@ pub(crate) fn stats_all(roots: &[PathBuf], since_ms: u64) -> Option<Stats> {
     if commands == 0 {
         return None;
     }
-    let human = crate::history::human_bytes;
+    let human = justless_state::history::human_bytes;
     Some(Stats {
         json: json!({
             "sessions": seen_sessions.len(),
@@ -659,12 +660,12 @@ pub(crate) fn stats_all(roots: &[PathBuf], since_ms: u64) -> Option<Stats> {
 
 /// The `agy` part of `stats`: how much Antigravity CLI shell output went through
 /// Justless, or `None` when Antigravity CLI ran no shell command here in the window.
-pub(crate) struct Stats {
+pub struct Stats {
     pub json: Value,
     pub line: String,
 }
 
-pub(crate) fn stats(workspace: &crate::workspace::Workspace, since_ms: u64) -> Option<Stats> {
+pub fn stats(workspace: &justless_core::workspace::Workspace, since_ms: u64) -> Option<Stats> {
     let agy = coverage(workspace, since_ms);
     let (commands, bytes) = (agy.commands(), agy.bytes());
     if commands == 0 {
@@ -672,7 +673,7 @@ pub(crate) fn stats(workspace: &crate::workspace::Workspace, since_ms: u64) -> O
     }
     let routed = agy.groups.get(&Route::ThroughJustless);
     let (routed, routed_bytes) = routed.map_or((0, 0), |g| (g.commands, g.output_bytes));
-    let human = crate::history::human_bytes;
+    let human = justless_state::history::human_bytes;
     Some(Stats {
         json: json!({
             "commands": commands,
@@ -781,7 +782,7 @@ mod tests {
 
     #[test]
     fn coverage_drops_justless_disable_commands_like_the_other_agents() {
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         let coverage = super::tally(&none, |each| {
             each(shell("JUSTLESS_DISABLE=1 git status"));
             each(shell("git status"));
@@ -795,7 +796,7 @@ mod tests {
     fn coverage_labels_hide_secrets_and_keep_each_conversation_apart() {
         let token = concat!("ghp", "_", "16C7e42F292c6912E7710c838347Ae178B4a");
         let key = concat!("./wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         let coverage = super::tally(&none, |each| {
             each(shell(&format!("{token} status")));
             each(shell(&format!("{key} --version")));

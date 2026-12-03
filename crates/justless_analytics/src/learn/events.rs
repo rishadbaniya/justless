@@ -14,8 +14,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::capture::source_digest;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_state::capture::source_digest;
 
 const HEAD: usize = 16 * 1024;
 const TAIL: usize = 4 * 1024;
@@ -545,7 +545,7 @@ fn event(
         for captures in LINK.captures_iter(&body) {
             let id = captures[1].to_owned();
             linked.insert(id.clone());
-            let Ok((directory, _)) = crate::capture::load(workspace, &id) else {
+            let Ok((directory, _)) = justless_state::capture::load(workspace, &id) else {
                 continue;
             };
             for stream in ["stderr", "stdout"] {
@@ -599,7 +599,7 @@ pub fn runs(
 ) -> Vec<Event> {
     let mut events = Vec::new();
     stats.available = workspace.state.join("runs").is_dir();
-    let records = match crate::history::records(workspace, false) {
+    let records = match justless_state::history::records(workspace, false) {
         Ok(records) => records,
         Err(_) => {
             stats.unreadable += 1;
@@ -742,7 +742,7 @@ pub fn runner(argv: &[String]) -> Option<Runner> {
 /// Skip package runners such as `uv run` and `npx`, and `python -m pytest`.
 pub fn unwrap(argv: &[String]) -> &[String] {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let rest = crate::filters::unwrap_tool(&words);
+    let rest = justless_shell::filters::unwrap_tool(&words);
     let mut start = argv.len() - rest.len();
     if let [python, flag, module, ..] = &argv[start..]
         && basename(python).starts_with("python")
@@ -1441,7 +1441,7 @@ mod tests {
             Some(1_794_963_723_456)
         );
         assert_eq!(
-            crate::history::utc_date(parse_timestamp("2024-02-29T23:59:59.9Z").unwrap()),
+            justless_state::history::utc_date(parse_timestamp("2024-02-29T23:59:59.9Z").unwrap()),
             "2024-02-29"
         );
         assert_eq!(parse_timestamp("2026-11-18 01:02:03Z"), None);

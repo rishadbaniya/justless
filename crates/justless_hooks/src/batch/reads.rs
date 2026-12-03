@@ -10,7 +10,8 @@ use super::{
     MAX_BYTES,
     parse::{Filter, Numbers},
 };
-use crate::{source::Snapshot, workspace::Workspace};
+use justless_core::workspace::Workspace;
+use justless_source::source::Snapshot;
 
 pub(super) struct Files {
     files: HashMap<String, Snapshot>,
@@ -91,7 +92,7 @@ impl Files {
         numbered: Numbers,
         filters: &[Filter],
     ) -> Option<(String, SourceLines)> {
-        let named = crate::find::lexical(named);
+        let named = justless_graph::find::lexical(named);
         let real = outside(ws, path, &named)?;
         let (name, real) = (named.to_str()?, real.to_str()?);
         let key = format!("\0\0{real}");
@@ -251,9 +252,9 @@ impl Files {
         let Some(snap) = self.files.get(&source.key).filter(|_| recorded) else {
             return;
         };
-        let digest = crate::capture::source_digest(snap.text.as_bytes());
+        let digest = justless_state::capture::source_digest(snap.text.as_bytes());
         for &(first, last) in &source.spans {
-            crate::history::saw_range(
+            justless_state::history::saw_range(
                 ws,
                 &source.path,
                 first,
@@ -334,7 +335,7 @@ impl Files {
 pub(super) fn outside(ws: &Workspace, path: &Path, named: &Path) -> Option<std::path::PathBuf> {
     let real = path.canonicalize().ok()?;
     let allowed = |path: &Path| crate::agents::outside_file(&ws.root, path);
-    (allowed(&crate::find::lexical(named))
+    (allowed(&justless_graph::find::lexical(named))
         && allowed(path)
         && allowed(&real)
         && std::fs::symlink_metadata(path).ok()?.file_type().is_file())

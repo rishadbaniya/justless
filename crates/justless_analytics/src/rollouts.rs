@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use crate::discover::{Groups, Part, Route, for_each_jsonl_line, ids_may_match};
 
 /// One shell command Codex ran.
-pub(crate) struct Shell {
+pub struct Shell {
     /// The root thread, which Codex hooks send as `session_id`.
     pub session: String,
     pub time_ms: u64,
@@ -59,7 +59,7 @@ pub(crate) struct Shell {
 }
 
 #[derive(Default)]
-pub(crate) struct Scan {
+pub struct Scan {
     /// `$CODEX_HOME`, or `~/.codex`.
     pub home: Option<PathBuf>,
     /// Rollouts of threads that started in the workspace.
@@ -74,7 +74,7 @@ pub(crate) struct Scan {
 
 const SHELL_TOOLS: [&str; 3] = ["exec_command", "shell_command", "shell"];
 
-pub(crate) fn home() -> Option<PathBuf> {
+pub fn home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
@@ -83,7 +83,7 @@ pub(crate) fn home() -> Option<PathBuf> {
 
 /// Shell calls that ran in `root` or below at or after `since_ms`, from rollouts of
 /// threads that started there, each rollout's calls in order.
-pub(crate) fn scan(root: &Path, since_ms: u64, mut each: impl FnMut(Shell)) -> Scan {
+pub fn scan(root: &Path, since_ms: u64, mut each: impl FnMut(Shell)) -> Scan {
     let mut scan = Scan {
         home: home(),
         ..Scan::default()
@@ -125,7 +125,7 @@ fn rollouts(home: &Path, since_ms: u64) -> Vec<PathBuf> {
 
 /// The folder each Codex thread with a rollout written at or after `since_ms`
 /// started in, as its `session_meta` records it, for `discover --all`.
-pub(crate) fn started(since_ms: u64) -> Vec<String> {
+pub fn started(since_ms: u64) -> Vec<String> {
     let mut folders = Vec::new();
     for file in home().map_or_else(Vec::new, |home| rollouts(&home, since_ms)) {
         for_each_jsonl_line(&file, None, |_, line| {
@@ -190,7 +190,7 @@ fn read(
 }
 
 #[cfg(test)]
-pub(crate) fn read_for_test(
+pub fn read_for_test(
     file: &Path,
     root: &Path,
     since_ms: u64,
@@ -502,7 +502,7 @@ fn result(text: &str) -> Option<(Option<i32>, String)> {
 
 /// Codex shell commands by route and label, as `discover` and `stats` report them.
 #[derive(Default)]
-pub(crate) struct Coverage {
+pub struct Coverage {
     pub scan: Scan,
     pub groups: Groups,
     /// Each thread's commands by the folder each ran in.
@@ -539,14 +539,14 @@ impl Coverage {
 
 /// Classify each Codex shell command by whether it went through Justless, with the
 /// Codex hook's rules: a list is routed only when every command in it is supported.
-pub(crate) fn coverage(workspace: &crate::workspace::Workspace, since_ms: u64) -> Coverage {
-    let exclusions = crate::rewrite::Exclusions::of(workspace).unwrap_or_default();
+pub fn coverage(workspace: &justless_core::workspace::Workspace, since_ms: u64) -> Coverage {
+    let exclusions = justless_hooks::rewrite::Exclusions::of(workspace).unwrap_or_default();
     tally(&exclusions, |each| scan(&workspace.root, since_ms, each))
 }
 
 /// Group the shells `scan` yields by route and label.
 fn tally(
-    exclusions: &crate::rewrite::Exclusions,
+    exclusions: &justless_hooks::rewrite::Exclusions,
     scan: impl FnOnce(&mut dyn FnMut(Shell)) -> Scan,
 ) -> Coverage {
     let mut groups = Groups::new();
@@ -568,7 +568,7 @@ fn tally(
                 &label,
                 exclusions,
                 false,
-                crate::agents::codex_would_route,
+                justless_hooks::agents::codex_would_route,
             )
         };
         if shell.nested {
@@ -592,12 +592,12 @@ fn tally(
 
 /// The `codex` part of `stats`: how much Codex shell output went through Justless,
 /// or `None` when Codex ran no shell command here in the window.
-pub(crate) struct Stats {
+pub struct Stats {
     pub json: Value,
     pub line: String,
 }
 
-pub(crate) fn stats(workspace: &crate::workspace::Workspace, since_ms: u64) -> Option<Stats> {
+pub fn stats(workspace: &justless_core::workspace::Workspace, since_ms: u64) -> Option<Stats> {
     let codex = coverage(workspace, since_ms);
     let (commands, bytes) = (codex.commands(), codex.bytes());
     if commands == 0 {
@@ -605,7 +605,7 @@ pub(crate) fn stats(workspace: &crate::workspace::Workspace, since_ms: u64) -> O
     }
     let routed = codex.groups.get(&Route::ThroughJustless);
     let (routed, routed_bytes) = routed.map_or((0, 0), |g| (g.commands, g.output_bytes));
-    let human = crate::history::human_bytes;
+    let human = justless_state::history::human_bytes;
     Some(Stats {
         json: json!({
             "commands": commands,
@@ -642,7 +642,7 @@ mod tests {
             file: std::path::PathBuf::new(),
             line: 1,
         };
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         let coverage = super::tally(&none, |each| {
             each(shell("JUSTLESS_DISABLE=1 cargo test"));
             each(shell("cargo test"));

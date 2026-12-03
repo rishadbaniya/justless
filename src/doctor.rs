@@ -18,11 +18,11 @@ use clap::{Arg, ArgMatches, Command};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::agents::{self, AGENTS, Agent};
-use crate::claude_permissions;
-use crate::history::{human_bytes, now_ms};
-use crate::mcp::Client;
-use crate::workspace::{PROJECT_MARKERS, Settings, Workspace};
+use justless_core::workspace::{PROJECT_MARKERS, Settings, Workspace};
+use justless_hooks::agents::{self, AGENTS, Agent};
+use justless_hooks::claude_permissions;
+use justless_hooks::mcp::Client;
+use justless_state::history::{human_bytes, now_ms};
 
 pub fn command() -> Command<'static> {
     Command::new("doctor")
@@ -167,9 +167,9 @@ fn user_config_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(gemini).join(".gemini"));
     }
     dirs.extend(
-        crate::global::CLIENTS
+        justless_hooks::global::CLIENTS
             .into_iter()
-            .filter_map(crate::global::config_dir),
+            .filter_map(justless_hooks::global::config_dir),
     );
     dirs
 }
@@ -177,7 +177,7 @@ fn user_config_dirs() -> Vec<PathBuf> {
 /// Whether `path`, or the nearest folder above it that exists, is in one of
 /// `dirs`, as written or after links are resolved.
 fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    let resolved = crate::workspace::existing_dir(path);
+    let resolved = justless_core::workspace::existing_dir(path);
     dirs.iter().any(|dir| {
         path.starts_with(dir)
             || dir.canonicalize().is_ok_and(|dir| {
@@ -482,7 +482,7 @@ impl Doctor<'_> {
         if at_home {
             return self.outside(sections, &profiles, &clis, true);
         }
-        let installed = crate::global::installed();
+        let installed = justless_hooks::global::installed();
         let mut audits: Vec<AgentAudit> = profiles
             .iter()
             .zip(&clis)
@@ -1042,7 +1042,7 @@ impl Doctor<'_> {
         &self,
         profile: &'p Profile,
         cli: Option<PathBuf>,
-        installed: &[crate::global::Installed],
+        installed: &[justless_hooks::global::Installed],
     ) -> AgentAudit<'p> {
         let hooks = self.audit_hooks(profile);
         // Global hooks count as this client's hooks where they serve the project,
@@ -1053,7 +1053,8 @@ impl Doctor<'_> {
             .find(|global| global.agent == profile.agent && global.global > 0)
             .filter(|_| {
                 !hooks.hooked
-                    && crate::global::skip(profile.agent, None, &workspace.cwd, workspace).is_none()
+                    && justless_hooks::global::skip(profile.agent, None, &workspace.cwd, workspace)
+                        .is_none()
             })
             .map(|global| global.file.clone());
         // Offer `init --hooks` for the instructions only where it runs and adds no
@@ -1139,8 +1140,8 @@ impl Doctor<'_> {
     /// Read-only check of Claude Code's `statusLine` setting across local,
     /// project and user settings files.
     fn claude_statusline_check(&self) -> Check {
-        use crate::statusline::{Audit, COMMAND};
-        match crate::statusline::audit(self.workspace) {
+        use justless_state::statusline::{Audit, COMMAND};
+        match justless_state::statusline::audit(self.workspace) {
             Audit::Installed { label } => {
                 Check::ok(format!("Status line: {label} runs `{COMMAND}`"))
             }
@@ -1880,7 +1881,7 @@ impl Doctor<'_> {
                     continue;
                 }
             };
-            if crate::global::outside(root) {
+            if justless_hooks::global::outside(root) {
                 skip(
                     false,
                     "the project is the home folder, the filesystem root or a client's settings folder"
@@ -3026,11 +3027,11 @@ fn list<'a>(items: impl Iterator<Item = &'a str>) -> String {
 fn machine_section(project: Option<&Workspace>) -> Section {
     let mut section = Section::new("machine", "This machine");
     section.checks.extend(global_checks(project));
-    let Some(home) = crate::registry::home() else {
+    let Some(home) = justless_core::registry::home() else {
         return section;
     };
     let file = home.join("projects.json");
-    let projects = crate::registry::projects();
+    let projects = justless_core::registry::projects();
     section.push(Check::info(if projects.is_empty() {
         format!(
             "Project registry: none yet at {}. Justless lists each project there as it uses it, for `stats --all` and finding runs from another project.",
@@ -3066,8 +3067,8 @@ fn machine_section(project: Option<&Workspace>) -> Section {
 /// the files that do, for `doctor`. Reads only.
 fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
     let mut found = Vec::new();
-    for entry in crate::registry::projects() {
-        let files: Vec<String> = crate::agents::AGENTS
+    for entry in justless_core::registry::projects() {
+        let files: Vec<String> = justless_hooks::agents::AGENTS
             .iter()
             .map(|(_, agent)| agent.hook_file())
             .filter(|file| {
@@ -3087,7 +3088,7 @@ fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
 /// The global hooks `init --global` installs: present, current, duplicated by
 /// other Justless hooks in the same user file, and whether they serve `project`.
 fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
-    let installed = crate::global::installed();
+    let installed = justless_hooks::global::installed();
     if installed.is_empty() {
         return vec![Check::info(
             "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI that work in every project.",
@@ -3096,7 +3097,7 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
     let mut checks = Vec::new();
     for hooks in &installed {
         let file = hooks.file.display();
-        let name = crate::global::name(hooks.agent);
+        let name = justless_hooks::global::name(hooks.agent);
         // Setup stops on a file it cannot read or update, so the fix starts by hand.
         if let Some(problem) = &hooks.broken {
             checks.push(
@@ -3144,10 +3145,10 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
         let Some(workspace) = project.filter(|_| hooks.global > 0) else {
             continue;
         };
-        use crate::global::Skip;
+        use justless_hooks::global::Skip;
         let label = hooks.label;
         checks.push(Check::info(
-            match crate::global::skip(hooks.agent, None, &workspace.cwd, workspace) {
+            match justless_hooks::global::skip(hooks.agent, None, &workspace.cwd, workspace) {
                 Some(Skip::OptedOut) => format!(
                     "This project sets global_hooks = false, so the global {label} hooks leave it alone"
                 ),

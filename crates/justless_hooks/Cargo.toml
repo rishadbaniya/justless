@@ -1,0 +1,29 @@
+[package]
+name = "justless_hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+justless_core.workspace = true
+justless_graph.workspace = true
+justless_reports.workspace = true
+justless_shell.workspace = true
+justless_source.workspace = true
+justless_state.workspace = true
+justless_syntax.workspace = true
+justless_views.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+toml_edit.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

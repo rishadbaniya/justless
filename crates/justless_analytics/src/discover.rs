@@ -19,14 +19,14 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::agents::Agent;
-use crate::history::{estimated_tokens, human_bytes, now_ms, utc_date};
-use crate::rewrite::Exclusions;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_hooks::agents::Agent;
+use justless_hooks::rewrite::Exclusions;
+use justless_state::history::{estimated_tokens, human_bytes, now_ms, utc_date};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Route {
+pub enum Route {
     ThroughJustless,
     SupportedNotRouted,
     /// A supported command that the Claude Code hook leaves as written under the
@@ -64,7 +64,7 @@ impl Route {
     /// `SupportedNotRouted` when it would route it now. With `post_run`, the
     /// client's post-run hook compacts the forms the command hook passes through,
     /// unless an entry names them.
-    pub(crate) fn unrouted(
+    pub fn unrouted(
         command: &str,
         label: &str,
         exclusions: &Exclusions,
@@ -220,7 +220,7 @@ fn words_disable_justless(words: &[String], depth: usize) -> bool {
     }
 }
 
-pub(crate) fn command_disables_justless(command: &str) -> bool {
+pub fn command_disables_justless(command: &str) -> bool {
     if !command.contains("JUSTLESS_DISABLE=") {
         return false;
     }
@@ -349,19 +349,19 @@ fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) 
             && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
     };
     split_shell_stages(command).into_iter().any(|stage| {
-        let text = crate::shell_form::parse(stage)
+        let text = justless_shell::shell_form::parse(stage)
             .and_then(|form| stage.get(form.command))
             .unwrap_or(stage);
         let Some(words) = shlex::split(text) else {
             return false;
         };
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-        let unwrapped = crate::wrappers::effective(&refs);
+        let unwrapped = justless_shell::wrappers::effective(&refs);
         let effective: Vec<&str> = match &unwrapped {
             Some(inner) => inner.iter().map(String::as_str).collect(),
             None => refs,
         };
-        let tool = crate::filters::unwrap_tool(&effective);
+        let tool = justless_shell::filters::unwrap_tool(&effective);
         let Some((&program, rest)) = tool.split_first() else {
             return false;
         };
@@ -393,12 +393,12 @@ fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) 
 fn excluded_stage(exclusions: &Exclusions, command: &str) -> bool {
     exclusions.any(command).is_some()
         || split_shell_stages(command).into_iter().any(|stage| {
-            let text = crate::shell_form::parse(stage)
+            let text = justless_shell::shell_form::parse(stage)
                 .and_then(|form| stage.get(form.command))
                 .unwrap_or(stage);
             let words = shlex::split(text).unwrap_or_default();
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            crate::wrappers::effective(&words)
+            justless_shell::wrappers::effective(&words)
                 .is_some_and(|words| exclusions.matching(&words.join(" ")).is_some())
         })
 }
@@ -457,11 +457,13 @@ fn after_running(
     let cwd = entry["cwd"].as_str().map_or(root, Path::new);
     let judge = |exclusions| {
         let place = (root, cwd);
-        crate::postroute::after_run(command, place, exclusions, &output, persisted, *budget)
+        justless_hooks::postroute::after_run(
+            command, place, exclusions, &output, persisted, *budget,
+        )
     };
     match judge(exclusions) {
-        Some(crate::postroute::AfterRun::Compacts) => Route::CompactedAfterRunning,
-        Some(crate::postroute::AfterRun::KeepsWhole) if route == Route::NotSupported => {
+        Some(justless_hooks::postroute::AfterRun::Compacts) => Route::CompactedAfterRunning,
+        Some(justless_hooks::postroute::AfterRun::KeepsWhole) if route == Route::NotSupported => {
             Route::PassedThrough
         }
         // An entry keeps a command from the post-run hook that would handle it.
@@ -490,14 +492,14 @@ static OUTLINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[derive(Default, Serialize, PartialEq, Debug)]
-pub(crate) struct Group {
+pub struct Group {
     pub commands: u64,
     pub output_bytes: u64,
     pub labels: BTreeMap<String, (u64, u64)>,
 }
 
 /// Commands by how they were routed.
-pub(crate) type Groups = BTreeMap<Route, Group>;
+pub type Groups = BTreeMap<Route, Group>;
 
 impl Group {
     fn add(groups: &mut Groups, route: Route, label: &str, commands: u64, bytes: u64) {
@@ -515,12 +517,12 @@ impl Group {
 
 /// The commands of a session that ran in one folder: the session, and the folder
 /// as `normalized` gives it, or `None` where the transcript records none.
-pub(crate) type Part = (String, Option<PathBuf>);
+pub type Part = (String, Option<PathBuf>);
 
 /// Count one command toward `groups`, and toward the part of its session that ran
 /// in `place` in `parts`, so `discover --all` can credit each command to the
 /// project it ran in.
-pub(crate) fn count(
+pub fn count(
     groups: &mut Groups,
     parts: &mut BTreeMap<Part, Groups>,
     (session, place): (&str, Option<&Path>),
@@ -558,7 +560,7 @@ fn claude_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
 }
 
-pub(crate) fn transcript_dir(root: &Path) -> Option<PathBuf> {
+pub fn transcript_dir(root: &Path) -> Option<PathBuf> {
     let base = claude_home()?;
     let slug: String = root
         .to_string_lossy()
@@ -582,7 +584,7 @@ fn is_regular_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
-pub(crate) fn transcripts(dir: &Path, since: SystemTime, depth: usize, out: &mut Vec<PathBuf>) {
+pub fn transcripts(dir: &Path, since: SystemTime, depth: usize, out: &mut Vec<PathBuf>) {
     if !is_regular_dir(dir) {
         return;
     }
@@ -610,7 +612,7 @@ pub(crate) fn transcripts(dir: &Path, since: SystemTime, depth: usize, out: &mut
 
 /// Upper bound on a JSON file read whole, and on any single JSONL line. Streamed
 /// JSONL transcripts have no file-size limit, so the longest sessions still count.
-pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 const READER_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_LINE_BUF: usize = 256 * 1024;
 /// Claude Code `api-request-blob` lines replay earlier API payloads without a cwd or timestamp.
@@ -618,7 +620,7 @@ const CLAUDE_BLOB_PREFIX: &str = "{\"type\":\"api-request-blob\"";
 
 /// Whether `id` contains only plain ASCII characters that JSON serializers emit
 /// verbatim, making raw-line substring prefiltering lossless for pending call IDs.
-pub(crate) fn is_plain_json_id(id: &str) -> bool {
+pub fn is_plain_json_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
@@ -626,11 +628,7 @@ pub(crate) fn is_plain_json_id(id: &str) -> bool {
 }
 
 /// Whether `line` can possibly reference any pending call ID in `ids`.
-pub(crate) fn ids_may_match<'a>(
-    mut ids: impl Iterator<Item = &'a str>,
-    len: usize,
-    line: &str,
-) -> bool {
+pub fn ids_may_match<'a>(mut ids: impl Iterator<Item = &'a str>, len: usize, line: &str) -> bool {
     if len == 0 {
         return false;
     }
@@ -680,7 +678,7 @@ fn read_bounded_line(
 /// Stream a JSONL file line-by-line into a reusable byte buffer (zero per-line
 /// heap allocation on steady-state lines), safely skipping symlinks, non-UTF8,
 /// or oversized files and lines. Stops early when `f` returns `false`.
-pub(crate) fn for_each_jsonl_line(
+pub fn for_each_jsonl_line(
     path: &Path,
     max_file_bytes: Option<u64>,
     mut f: impl FnMut(usize, &str) -> bool,
@@ -798,7 +796,7 @@ fn env_non_empty(key: &str) -> Option<PathBuf> {
 /// symlink. `None` where it cannot be compared safely: a relative path, whose
 /// meaning depends on where it was used, or one that leads through a broken or
 /// looping symlink, a file or a folder that cannot be read.
-pub(crate) fn normalized(path: &Path) -> Option<PathBuf> {
+pub fn normalized(path: &Path) -> Option<PathBuf> {
     use std::io::ErrorKind::NotFound;
     use std::path::Component;
     if !path.is_absolute() {
@@ -999,14 +997,14 @@ fn text_matches(content: &Value, pattern: &Regex) -> bool {
 /// labelled command is a `justless` binary at any path, or it is a shell file
 /// read (`cat FILE`, `head`, `tail`, `sed -n`) whose result is the outline the
 /// hooks substitute.
-pub(crate) fn routed(command: &str, label: &str, content: &Value) -> bool {
+pub fn routed(command: &str, label: &str, content: &Value) -> bool {
     if text_matches(content, &FOOTER) {
         return true;
     }
     let invokes_justless = label == "justless"
         || label.starts_with("justless ")
         || split_shell_stages(command).into_iter().any(|stage| {
-            let text = crate::shell_form::parse(stage)
+            let text = justless_shell::shell_form::parse(stage)
                 .and_then(|form| stage.get(form.command))
                 .unwrap_or(stage);
             text.split_whitespace()
@@ -1016,7 +1014,8 @@ pub(crate) fn routed(command: &str, label: &str, content: &Value) -> bool {
     let words: Vec<_> = command.split_whitespace().collect();
     let bare_cat = matches!(words.as_slice(), ["cat", file]
         if !file.starts_with('-') && !file.contains(|c: char| "|;&<>$`*?(){}[]!#~\\\"'".contains(c)));
-    let shell_read = bare_cat || (!cfg!(windows) && crate::shellread::parse(command).is_some());
+    let shell_read =
+        bare_cat || (!cfg!(windows) && justless_hooks::shellread::parse(command).is_some());
     let first = match content {
         Value::Array(parts) => parts.first().and_then(|p| p["text"].as_str()),
         other => other.as_str(),
@@ -1196,7 +1195,7 @@ fn looks_like_secret_label_word(word: &str) -> bool {
 /// Collapses any label that looks like a pasted token or oversized identifier
 /// to `"other"` so `discover` never emits secrets even when an agent invokes a
 /// malformed command starting with a credential token.
-pub(crate) fn sanitize_discover_label(label: String) -> String {
+pub fn sanitize_discover_label(label: String) -> String {
     if label.is_empty()
         || label.len() > 48
         || label.chars().any(char::is_control)
@@ -1211,12 +1210,12 @@ pub(crate) fn sanitize_discover_label(label: String) -> String {
 /// `history::label`, and preserves allowlisted 3-word labels (`python3 -m
 /// unittest`, `python -m unittest`, `kubectl get events|svc|pods|…`) without
 /// ever exposing arguments, paths, namespaces or patterns.
-pub(crate) fn discover_label(command: &str) -> String {
-    let words = crate::agents::command_label(command);
+pub fn discover_label(command: &str) -> String {
+    let words = justless_hooks::agents::command_label(command);
     if words.split(' ').any(looks_like_secret_label_word) {
         return "other".into();
     }
-    let base = crate::history::label(&words.split(' ').collect::<Vec<_>>());
+    let base = justless_state::history::label(&words.split(' ').collect::<Vec<_>>());
     // Catch base64/AWS secrets containing `/` (e.g. `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`)
     // even behind `cd`, `env`, or quoted assignments, before `Path::file_name()` trims them
     // below the entropy length threshold.
@@ -1291,14 +1290,14 @@ pub(crate) fn discover_label(command: &str) -> String {
         return sanitize_discover_label(base);
     }
     for stage in split_shell_stages(command) {
-        let text = crate::shell_form::parse(stage)
+        let text = justless_shell::shell_form::parse(stage)
             .and_then(|form| stage.get(form.command))
             .unwrap_or(stage);
         let Some(stage_words) = shlex::split(text) else {
             continue;
         };
         let refs: Vec<&str> = stage_words.iter().map(String::as_str).collect();
-        let refined = crate::history::label(&refs);
+        let refined = justless_state::history::label(&refs);
         if refined != base && refined.starts_with(&base) {
             return sanitize_discover_label(refined);
         }
@@ -1321,7 +1320,7 @@ struct PlanEntry {
 /// Coverage for an agent discovered from local session transcripts.
 /// Only aggregate command counts, byte totals, session counts, and command-family
 /// labels are retained — never full command lines or raw output text.
-pub(crate) struct AgentCoverage {
+pub struct AgentCoverage {
     pub key: &'static str,
     pub name: &'static str,
     pub install_hint: Option<&'static str>,
@@ -1768,7 +1767,7 @@ fn scan_gemini_in(
                             &content,
                             bytes,
                             exclusions,
-                            crate::agents::agy_would_route,
+                            justless_hooks::agents::agy_would_route,
                         );
                     }
                 }
@@ -1829,7 +1828,7 @@ fn scan_gemini_in(
                                     &content,
                                     bytes,
                                     exclusions,
-                                    crate::agents::agy_would_route,
+                                    justless_hooks::agents::agy_would_route,
                                 );
                             }
                         }
@@ -2116,7 +2115,7 @@ fn scan_opencode_in(
             &content,
             bytes,
             exclusions,
-            crate::agents::agy_would_route,
+            justless_hooks::agents::agy_would_route,
         );
     }
     cov
@@ -2312,7 +2311,7 @@ fn scan_cursor_in(
                                     record_content,
                                     bytes,
                                     exclusions,
-                                    crate::agents::codex_would_route,
+                                    justless_hooks::agents::codex_would_route,
                                 );
                             }
                         }
@@ -2385,7 +2384,7 @@ fn scan_cursor_in(
                             &content_val,
                             bytes,
                             exclusions,
-                            crate::agents::codex_would_route,
+                            justless_hooks::agents::codex_would_route,
                         );
                     }
                 }
@@ -2423,7 +2422,7 @@ fn scan_cursor_in(
                                         &content_val,
                                         bytes,
                                         exclusions,
-                                        crate::agents::codex_would_route,
+                                        justless_hooks::agents::codex_would_route,
                                     );
                                 }
                             } else if let Some(id) =
@@ -2460,7 +2459,7 @@ fn scan_cursor_in(
                                 &content_val,
                                 bytes,
                                 exclusions,
-                                crate::agents::codex_would_route,
+                                justless_hooks::agents::codex_would_route,
                             );
                         }
                     }
@@ -2491,7 +2490,7 @@ fn scan_cursor_in(
                         &content_val,
                         bytes,
                         exclusions,
-                        crate::agents::codex_would_route,
+                        justless_hooks::agents::codex_would_route,
                     );
                 }
             }
@@ -2624,7 +2623,7 @@ fn extract_xml_commands(text: &str) -> Vec<String> {
 /// The Cline and Roo Code task conversations one run has read, each read and
 /// parsed once however many projects `discover --all` scans.
 #[derive(Default)]
-pub(crate) struct Tasks(HashMap<PathBuf, Option<TaskRead>>);
+pub struct Tasks(HashMap<PathBuf, Option<TaskRead>>);
 
 /// What a task's conversation holds for `discover`.
 struct TaskRead {
@@ -2832,7 +2831,12 @@ fn scan_cline_like_in(
             };
             for seen in &read.calls {
                 let at = (task_id.as_str(), Some(place.as_path()));
-                cov.count_seen(at, seen, exclusions, crate::agents::agy_would_route);
+                cov.count_seen(
+                    at,
+                    seen,
+                    exclusions,
+                    justless_hooks::agents::agy_would_route,
+                );
             }
         }
     }
@@ -2856,7 +2860,7 @@ struct ClaudeScanContext<'a> {
     plan: bool,
     exclusions: &'a Exclusions,
     post_run: Option<&'a (Exclusions, (usize, u64))>,
-    rules: Option<crate::claude_permissions::Rules>,
+    rules: Option<justless_hooks::claude_permissions::Rules>,
     session_modes: HashMap<String, BTreeSet<String>>,
     groups: Groups,
     unrouted: BTreeMap<String, PlanEntry>,
@@ -2970,18 +2974,24 @@ fn scan_claude_file(
                             &label,
                             ctx.exclusions,
                             true,
-                            crate::agents::would_route,
+                            justless_hooks::agents::would_route,
                         );
                         // Without a recorded mode the hook rewrites as it always has.
                         let left = route == Route::SupportedNotRouted
                             && call.mode.as_deref().is_some_and(|mode| {
                                 let rules = ctx.rules.get_or_insert_with(|| {
                                     let root = &ctx.workspace.root;
-                                    crate::claude_permissions::load(
-                                        &crate::claude_permissions::Sources::locate(root, root),
+                                    justless_hooks::claude_permissions::load(
+                                        &justless_hooks::claude_permissions::Sources::locate(
+                                            root, root,
+                                        ),
                                     )
                                 });
-                                crate::agents::left_by_permissions(&call.command, mode, rules)
+                                justless_hooks::agents::left_by_permissions(
+                                    &call.command,
+                                    mode,
+                                    rules,
+                                )
                             });
                         let route = if left {
                             Route::LeftByPermissions
@@ -3072,7 +3082,7 @@ impl DiscoverReport {
             "output_bytes": output,
             "token_estimate": format!(
                 "UTF-8 bytes / {:.2}, the bytes per token measured for command output",
-                crate::tokens_core::Content::Logs.bytes_per_token()
+                justless_core::tokens_core::Content::Logs.bytes_per_token()
             ),
             "plan": plan.then(|| {
                 let mut entries: Vec<_> = self.claude_unrouted.iter().collect();
@@ -3491,7 +3501,7 @@ fn project_root(recorded: &str) -> Option<PathBuf> {
     if !folder.is_absolute() || !is_regular_dir(folder) {
         return None;
     }
-    Some(crate::workspace::found_root(&folder.canonicalize().ok()?).to_path_buf())
+    Some(justless_core::workspace::found_root(&folder.canonicalize().ok()?).to_path_buf())
 }
 
 /// Where the commands run in `folder`, which no project scan starts from, lie: a
@@ -3504,7 +3514,7 @@ fn unscanned(folder: &Path) -> Option<PathBuf> {
                 .canonicalize()
                 .ok()
                 .filter(|target| target.is_dir())?;
-            Some(crate::workspace::found_root(&target).to_path_buf())
+            Some(justless_core::workspace::found_root(&target).to_path_buf())
         }
         _ => None,
     }
@@ -3540,7 +3550,7 @@ fn project_roots(window: &Window, include_temp: bool, tasks: &mut Tasks) -> Root
         }
     }
     let worked = roots.len();
-    let temporary = crate::registry::temporary_folders();
+    let temporary = justless_core::registry::temporary_folders();
     if !include_temp {
         let held = |root: &PathBuf| temporary.iter().any(|folder| root.starts_with(folder));
         left_out.extend(roots.keys().filter(|root| held(root)).cloned());
@@ -3548,7 +3558,7 @@ fn project_roots(window: &Window, include_temp: bool, tasks: &mut Tasks) -> Root
         roots.retain(|root, _| !held(root));
     }
     let temporary_left_out = worked - roots.len();
-    for entry in crate::registry::projects() {
+    for entry in justless_core::registry::projects() {
         if is_regular_dir(&entry.root)
             && let Ok(root) = entry.root.canonicalize()
             && (include_temp || !temporary.iter().any(|folder| root.starts_with(folder)))
@@ -3589,14 +3599,14 @@ impl Hooks {
         };
         let root = &workspace.root;
         if !agent.has_hooks() {
-            let (start, _, _) = crate::agents::instruction_block();
+            let (start, _, _) = justless_hooks::agents::instruction_block();
             let file = root.join(agent.instructions_for(root));
-            return match crate::global::read_project_file(&file) {
+            return match justless_hooks::global::read_project_file(&file) {
                 Some(text) if text.contains(start) => Self::Instructions,
                 _ => Self::None,
             };
         }
-        if crate::global::hooked_at(agent, root) {
+        if justless_hooks::global::hooked_at(agent, root) {
             Self::Project
         } else if served && global.contains(&agent) {
             Self::Global
@@ -3783,7 +3793,7 @@ fn projects(
     }
     let mut projects = Vec::new();
     for (i, (workspace, report)) in scanned.iter().enumerate() {
-        let served = crate::global::leaves(&workspace.root, workspace).is_none();
+        let served = justless_hooks::global::leaves(&workspace.root, workspace).is_none();
         let mut agents = Vec::new();
         for (key, name, _) in report.by_part() {
             if let Some((groups, sessions)) = credited.remove(&(i, key)) {
@@ -3801,7 +3811,7 @@ fn projects(
             projects.push(Project {
                 root: workspace.root.clone(),
                 served,
-                outside: crate::global::outside(&workspace.root),
+                outside: justless_hooks::global::outside(&workspace.root),
                 share: Share::of(agents.iter().map(|used| &used.groups)),
                 agents,
                 fixes: Vec::new(),
@@ -3824,7 +3834,7 @@ fn projects(
 fn fix_quote(path: &Path) -> String {
     let text = path.to_string_lossy();
     if !text.chars().any(char::is_control) {
-        return crate::workspace::shell_quote(path);
+        return justless_core::workspace::shell_quote(path);
     }
     let mut quoted = String::from("$'");
     // A hex digit right after an escape is escaped too, so no shell reads it as
@@ -3864,7 +3874,8 @@ fn fixes(projects: &mut [Project]) -> Vec<String> {
         for used in &project.agents {
             if used.hooks == Hooks::None
                 && project.served
-                && Agent::parse(used.key).is_ok_and(|a| crate::global::CLIENTS.contains(&a))
+                && Agent::parse(used.key)
+                    .is_ok_and(|a| justless_hooks::global::CLIENTS.contains(&a))
             {
                 wanting.entry(used.key).or_default().push(i);
             }
@@ -3996,7 +4007,7 @@ impl AllReport {
             "temporary_projects_left_out": self.left_out,
             "token_estimate": format!(
                 "UTF-8 bytes / {:.2}, the bytes per token measured for command output",
-                crate::tokens_core::Content::Logs.bytes_per_token()
+                justless_core::tokens_core::Content::Logs.bytes_per_token()
             ),
             "totals": total,
             "fixes": self.fixes,
@@ -4031,7 +4042,7 @@ impl AllReport {
                         human_bytes(share.unrouted.1),
                         human_bytes(share.now.1),
                         format!("{}/{}", share.unrouted.0, share.commands),
-                        crate::workspace::display_path(&project.root.to_string_lossy())
+                        justless_core::workspace::display_path(&project.root.to_string_lossy())
                             .into_owned(),
                         agents.join(", "),
                     ]
@@ -4132,7 +4143,7 @@ pub fn discover_all(days: u64, as_json: bool, plan: bool, include_temp: bool) ->
             (workspace, report)
         })
         .collect();
-    let global: Vec<Agent> = crate::global::installed()
+    let global: Vec<Agent> = justless_hooks::global::installed()
         .into_iter()
         .filter(|installed| installed.global > 0)
         .map(|installed| installed.agent)
@@ -4155,7 +4166,7 @@ pub fn discover_all(days: u64, as_json: bool, plan: bool, include_temp: bool) ->
     Ok(())
 }
 
-pub(crate) fn groups_json(groups: &BTreeMap<Route, Group>) -> Vec<Value> {
+pub fn groups_json(groups: &BTreeMap<Route, Group>) -> Vec<Value> {
     groups
         .iter()
         .map(|(route, g)| {
@@ -4617,14 +4628,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unrouted_chains_with_routable_segments_count_as_passed_through() {
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         assert_eq!(
             Route::unrouted(
                 "cargo fmt --all -- --check && python3 scripts/check.py",
                 "cargo fmt",
                 &none,
                 false,
-                crate::agents::codex_would_route,
+                justless_hooks::agents::codex_would_route,
             ),
             Route::PassedThrough
         );
@@ -4634,7 +4645,7 @@ mod tests {
                 "cargo fmt",
                 &none,
                 false,
-                crate::agents::codex_would_route,
+                justless_hooks::agents::codex_would_route,
             ),
             Route::NotSupported
         );
@@ -4644,7 +4655,7 @@ mod tests {
                 "ls",
                 &none,
                 false,
-                crate::agents::codex_would_route,
+                justless_hooks::agents::codex_would_route,
             ),
             Route::PassedThrough
         );
@@ -4653,18 +4664,36 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wave2_routing_rules_classify_accurately_across_claude_codex_and_agy() {
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         let claude = |cmd: &str| {
             let label = discover_label(cmd);
-            Route::unrouted(cmd, &label, &none, true, crate::agents::would_route)
+            Route::unrouted(
+                cmd,
+                &label,
+                &none,
+                true,
+                justless_hooks::agents::would_route,
+            )
         };
         let codex = |cmd: &str| {
             let label = discover_label(cmd);
-            Route::unrouted(cmd, &label, &none, false, crate::agents::codex_would_route)
+            Route::unrouted(
+                cmd,
+                &label,
+                &none,
+                false,
+                justless_hooks::agents::codex_would_route,
+            )
         };
         let agy = |cmd: &str| {
             let label = discover_label(cmd);
-            Route::unrouted(cmd, &label, &none, false, crate::agents::agy_would_route)
+            Route::unrouted(
+                cmd,
+                &label,
+                &none,
+                false,
+                justless_hooks::agents::agy_would_route,
+            )
         };
 
         // Single-quoted regexes: direct invocations route across all 3 clients;
@@ -4763,15 +4792,15 @@ mod tests {
             "exclude_commands = [\"rg\"]\n",
         )
         .unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(dir.path())).unwrap();
-        let excl = crate::rewrite::Exclusions::of(&ws).unwrap();
+        let ws = justless_core::workspace::Workspace::discover(Some(dir.path())).unwrap();
+        let excl = justless_hooks::rewrite::Exclusions::of(&ws).unwrap();
         assert_eq!(
             Route::unrouted(
                 "timeout 30 rg 'foo|bar' src | wc -l",
                 "rg",
                 &excl,
                 true,
-                crate::agents::would_route,
+                justless_hooks::agents::would_route,
             ),
             Route::Excluded
         );
@@ -4877,18 +4906,36 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mixed_var_chains_classify_as_supported_not_routed_for_claude_and_agy() {
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         let claude = |cmd: &str| {
             let label = discover_label(cmd);
-            Route::unrouted(cmd, &label, &none, true, crate::agents::would_route)
+            Route::unrouted(
+                cmd,
+                &label,
+                &none,
+                true,
+                justless_hooks::agents::would_route,
+            )
         };
         let codex = |cmd: &str| {
             let label = discover_label(cmd);
-            Route::unrouted(cmd, &label, &none, false, crate::agents::codex_would_route)
+            Route::unrouted(
+                cmd,
+                &label,
+                &none,
+                false,
+                justless_hooks::agents::codex_would_route,
+            )
         };
         let agy = |cmd: &str| {
             let label = discover_label(cmd);
-            Route::unrouted(cmd, &label, &none, false, crate::agents::agy_would_route)
+            Route::unrouted(
+                cmd,
+                &label,
+                &none,
+                false,
+                justless_hooks::agents::agy_would_route,
+            )
         };
 
         for cmd in [
@@ -4931,10 +4978,10 @@ mod tests {
         let other = temp.path().join("other");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
-        let exclusions = crate::rewrite::Exclusions::default();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
+        let exclusions = justless_hooks::rewrite::Exclusions::default();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
 
         // 1. Synthetic Gemini CLI sessions: hashed project + unrelated project.
         let gemini_home = temp.path().join("gemini");
@@ -5100,10 +5147,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
-        let exclusions = crate::rewrite::Exclusions::default();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
+        let exclusions = justless_hooks::rewrite::Exclusions::default();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
         let storage = temp.path().join("opencode");
         for dir in ["session/proj", "message", "part/msg-out"] {
             std::fs::create_dir_all(storage.join(dir)).unwrap();
@@ -5135,10 +5182,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("my_cursor_repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
-        let exclusions = crate::rewrite::Exclusions::default();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
+        let exclusions = justless_hooks::rewrite::Exclusions::default();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
 
         let cursor_home = temp.path().join("cursor");
         let slug = super::normalize_slug_collapsed(&ws.root.to_string_lossy());
@@ -5252,10 +5299,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("privacy_repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
-        let exclusions = crate::rewrite::Exclusions::default();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
+        let exclusions = justless_hooks::rewrite::Exclusions::default();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
 
         let secret_arg = "SECRET_ARG_TOKEN_ghp_99887766";
         let secret_path = "secrets/payroll_2099.sql";
@@ -5368,9 +5415,9 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("prefilter_repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
         let root_str = ws.root.to_string_lossy().into_owned();
-        let exclusions = crate::rewrite::Exclusions::default();
+        let exclusions = justless_hooks::rewrite::Exclusions::default();
         let since_ms = 1_700_000_000_000u64;
 
         // 1. Claude Code transcript with noise, non-Bash Read/Edit tools, orphaned Bash call,
@@ -5512,10 +5559,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("cursor_anon_repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
-        let exclusions = crate::rewrite::Exclusions::default();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
+        let exclusions = justless_hooks::rewrite::Exclusions::default();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
 
         let cursor_home = temp.path().join("cursor");
         let slug = super::normalize_slug_collapsed(&ws.root.to_string_lossy());
@@ -5561,7 +5608,7 @@ mod tests {
         use std::collections::HashMap;
         use std::time::{Duration, SystemTime};
 
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
 
         // 1. Direct `Route::unrouted` classifies `JUSTLESS_DISABLE=<non-0>` as Excluded
         //    (never SupportedNotRouted), while `JUSTLESS_DISABLE=0` and data arguments still route.
@@ -5583,7 +5630,7 @@ mod tests {
                     "cargo test",
                     &none,
                     true,
-                    crate::agents::would_route,
+                    justless_hooks::agents::would_route,
                 ),
                 Route::Excluded,
                 "{disabled_cmd}"
@@ -5606,10 +5653,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("disable_repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
         let root_str = ws.root.to_string_lossy().into_owned();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
 
         let secret_token = concat!("ghp", "_99887766554433221100aabbccddeeff00");
         let secret_stdout = "TOKEN=SUPER_SECRET_DISABLE_STDOUT_VALUE\n";
@@ -5968,7 +6015,7 @@ mod label_secret_tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        let ws = crate::workspace::Workspace::discover(Some(&root)).unwrap();
+        let ws = justless_core::workspace::Workspace::discover(Some(&root)).unwrap();
         let root_str = ws.root.to_string_lossy().into_owned();
         let lines = [
             serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:00Z","message":{"content":[
@@ -5989,9 +6036,9 @@ mod label_secret_tests {
         std::fs::create_dir_all(&linked).unwrap();
         std::os::unix::fs::symlink(&outside, linked.join("agent-transcripts")).unwrap();
 
-        let none = crate::rewrite::Exclusions::default();
+        let none = justless_hooks::rewrite::Exclusions::default();
         let since = SystemTime::now() - Duration::from_secs(3600);
-        let since_ms = crate::history::now_ms().saturating_sub(3_600_000);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
         let scan = |base: &std::path::Path| {
             super::scan_cursor_in(base, &ws, &none, since, since_ms).commands()
         };

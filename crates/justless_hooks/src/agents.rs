@@ -10,11 +10,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::index::Index;
-use crate::workspace::{Workspace, lock_state, private_dir, write_json, write_text};
+use justless_core::workspace::{Workspace, lock_state, private_dir, write_json, write_text};
+use justless_graph::index::Index;
 
-pub(crate) const START: &str = "<!-- justless:begin -->";
-pub(crate) const END: &str = "<!-- justless:end -->";
+pub const START: &str = "<!-- justless:begin -->";
+pub const END: &str = "<!-- justless:end -->";
 /// The block rides in every model request, so it holds only guidance that changes
 /// what agents do and that no tool output gives where it is needed: command
 /// routing, log inspection, large-file outlines, code-graph navigation, and the
@@ -65,14 +65,14 @@ impl Agent {
     }
 
     /// Whether `init --hooks` writes a project-local hook or plugin file for this agent.
-    pub(crate) fn has_hooks(self) -> bool {
+    pub fn has_hooks(self) -> bool {
         !matches!(
             self,
             Self::Windsurf | Self::Cline | Self::Roo | Self::Kiro | Self::Kilo
         )
     }
 
-    pub(crate) fn config(self) -> (&'static str, &'static str) {
+    pub fn config(self) -> (&'static str, &'static str) {
         match self {
             Self::Codex => (".codex", "hooks.json"),
             Self::Claude => (".claude", "settings.json"),
@@ -113,7 +113,7 @@ impl Agent {
     /// (or a legacy single `.clinerules` file; see [`Self::instructions_for`]),
     /// Roo Code loads `.roo/rules/*.md`, Kiro loads `.kiro/steering/*.md`,
     /// and Kilo Code loads `.kilocode/rules/*.md`.
-    pub(crate) fn instructions(self) -> &'static str {
+    pub fn instructions(self) -> &'static str {
         match self {
             Self::Claude => "CLAUDE.md",
             Self::Gemini => "GEMINI.md",
@@ -130,7 +130,7 @@ impl Agent {
     /// `.clinerules/` rules directory (the default for new setups) and a legacy single
     /// `.clinerules` regular file; when `.clinerules` already exists as a regular file
     /// (or symlink to one), Justless manages its section inside that file.
-    pub(crate) fn instructions_for(self, root: &Path) -> &'static str {
+    pub fn instructions_for(self, root: &Path) -> &'static str {
         if self == Self::Cline {
             let legacy = root.join(".clinerules");
             if let Ok(metadata) = fs::symlink_metadata(&legacy)
@@ -201,11 +201,7 @@ pub fn setup(
 }
 
 /// The files `init` would write for `agents`, planned without writing any.
-pub(crate) fn planned_files(
-    workspace: &Workspace,
-    agents: &[Agent],
-    hooks: bool,
-) -> Result<Vec<PathBuf>> {
+pub fn planned_files(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Result<Vec<PathBuf>> {
     Ok(planned_changes(workspace, agents, hooks)?
         .0
         .into_keys()
@@ -343,7 +339,7 @@ fn planned_changes(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Resu
 /// `CLAUDE.md -> AGENTS.md`, resolves to its target when that stays inside the
 /// project, so the shared file is edited once and the link is kept. Returns `None`
 /// for a link that leaves the project.
-pub(crate) fn instructions_file(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
+pub fn instructions_file(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {}
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
@@ -413,7 +409,7 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
         return prepare_client_hooks(&dir, &path, agent, "");
     }
     if agent == Agent::OpenCode {
-        let plugin = include_str!("../integrations/opencode.js");
+        let plugin = include_str!("../../../integrations/opencode.js");
         let old = read_regular(&path)?;
         ensure!(
             old.is_empty() || old.starts_with("// Managed by Justless."),
@@ -430,7 +426,7 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
 /// has them all. Other keys and hooks stay. Claude Code, Codex and Antigravity CLI
 /// share this layout, and Cursor, Gemini CLI and Copilot files take the schemas of
 /// [`prepare_client_hooks`]; `init --global` passes ` --global` for user-level files.
-pub(crate) fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<String>> {
+pub fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<String>> {
     if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
         let dir = path.parent().unwrap_or(path);
         return Ok(prepare_client_hooks(dir, path, agent, suffix)?.map(|(_, contents)| contents));
@@ -869,7 +865,7 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
 /// first of `workspace_roots`, which is all its `sessionStart` input names,
 /// Gemini CLI's from `cwd` joined with a shell call's `dir_path`, and every other
 /// client's from `cwd`.
-pub(crate) fn hook_cwd<'a>(
+pub fn hook_cwd<'a>(
     agent: Agent,
     mode: &str,
     input: &'a Value,
@@ -902,18 +898,13 @@ pub(crate) fn hook_cwd<'a>(
 }
 
 /// A hook's JSON input from stdin, or `null` when it is not JSON.
-pub(crate) fn read_input() -> Value {
+pub fn read_input() -> Value {
     serde_json::from_reader(io::stdin().take(8 * 1024 * 1024)).unwrap_or(Value::Null)
 }
 
 /// Print the answer of a hook to `input`: a Claude Code, Codex or Antigravity CLI
 /// hook, or a global Cursor or Gemini CLI one, which answers as `run_client_hook`.
-pub(crate) fn answer_hook(
-    workspace: &Workspace,
-    agent: Agent,
-    mode: &str,
-    input: &Value,
-) -> Result<()> {
+pub fn answer_hook(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> Result<()> {
     let workspace = &agent_workspace(workspace, input);
     let output = if agent == Agent::Agy {
         agy_hook(workspace, mode, input).unwrap_or_else(|| {
@@ -930,8 +921,12 @@ pub(crate) fn answer_hook(
         saw_claude_read(workspace, input, outline.is_some());
         outline.unwrap_or_else(|| json!({}))
     } else if agent == Agent::Claude && mode == "after-search" {
-        crate::search::claude_tool_output(workspace, input, crate::observations::archive)
-            .unwrap_or_else(|| json!({}))
+        justless_reports::search::claude_tool_output(
+            workspace,
+            input,
+            justless_state::observations::archive,
+        )
+        .unwrap_or_else(|| json!({}))
     } else if agent == Agent::Claude && mode == "after-bash" {
         // Any failure, even a panic, answers with no change, so Claude reads the
         // original output.
@@ -985,7 +980,7 @@ pub(crate) fn answer_hook(
         json!({})
     };
     if agent == Agent::Claude {
-        crate::statusline::observe(workspace, mode, input, &output);
+        justless_state::statusline::observe(workspace, mode, input, &output);
     }
     println!("{output}");
     Ok(())
@@ -993,7 +988,7 @@ pub(crate) fn answer_hook(
 
 /// What the command hook answers for a shell call, as `run_hook` and
 /// `run_client_hook` would, for `justless rewrite`.
-pub(crate) fn preview_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Value> {
+pub fn preview_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Value> {
     let workspace = &agent_workspace(workspace, input);
     match agent {
         Agent::Claude | Agent::Codex if input["permission_mode"] != "plan" => {
@@ -1083,7 +1078,7 @@ fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     if settings.lossless_only || lines <= settings.read_outline_lines {
         return None;
     }
-    let mut source = crate::source::Snapshot::open(ws, &file).ok()?;
+    let mut source = justless_source::source::Snapshot::open(ws, &file).ok()?;
     let budget = settings.context_budget;
     let native = result["content"].as_str()?;
     if native.len() <= budget {
@@ -1182,7 +1177,7 @@ fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Valu
         return None;
     }
     let name = path.to_str()?;
-    let mut source = crate::source::Snapshot::from_text(name, native.clone());
+    let mut source = justless_source::source::Snapshot::from_text(name, native.clone());
     source.index(name).ok()?;
     // Plain text and Rust that does not parse get 80-line pages, not rows.
     let symbols = source.symbols();
@@ -1224,7 +1219,7 @@ fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Valu
         covered = ", and code that no row covers follows the rows verbatim";
     }
     let first = |id: &str| format!("[justless recall {id}] exact original Read result · {lines}\n");
-    let size = crate::history::human_bytes(native.len() as u64);
+    let size = justless_state::history::human_bytes(native.len() as u64);
     let context = format!(
         "Justless outline of a file outside the workspace. L ranges are source line numbers{covered}. Exact lines: a Read with offset and a limit of at most {READ_WINDOW_LINES} lines. A Read with allow_large: true, or `{} recall ID` with the first line's ID, returns all {lines} ({size}) as they are.",
         ws.justless()
@@ -1233,7 +1228,7 @@ fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Valu
     if first(&"0".repeat(64)).len() + body.len() + context.len() >= native.len() {
         return None;
     }
-    let id = crate::observations::archive(ws, &Value::String(native)).ok()?;
+    let id = justless_state::observations::archive(ws, &Value::String(native)).ok()?;
     let content = first(&id) + &body;
     result["numLines"] = json!(content.lines().count());
     result["content"] = json!(content.trim_end_matches('\n'));
@@ -1246,7 +1241,7 @@ fn outside_read(ws: &Workspace, path: &Path, mut response: Value) -> Option<Valu
 /// directory is resolved, that is not a dotfile, anything under `$HOME/.*`, such
 /// as Claude Code's own settings and transcripts, or a tool result Claude Code
 /// saved to a `tool-results` directory.
-pub(crate) fn outside_file(root: &Path, path: &Path) -> bool {
+pub fn outside_file(root: &Path, path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
     };
@@ -1325,7 +1320,7 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
     if settings.lossless_only || native.len() <= budget || count <= settings.read_outline_lines {
         return None;
     }
-    let mut source = crate::source::Snapshot::open(ws, &file).ok()?;
+    let mut source = justless_source::source::Snapshot::open(ws, &file).ok()?;
     let normalized = source.text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let first = usize::try_from(start.max(1)).ok()?;
@@ -1371,7 +1366,7 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
     let context = format!(
         "Justless outline of lines {first}-{last}, the lines this Read returned. L ranges are source line numbers{covered}. Exact lines: `{justless} expand {quoted} 'REV#ID'` for a row, or a Read of at most {READ_WINDOW_LINES} lines, which is never outlined. The same Read with allow_large: true returns all {} lines ({}) as they are.",
         last + 1 - first,
-        crate::history::human_bytes(native.len() as u64)
+        justless_state::history::human_bytes(native.len() as u64)
     );
     // Rows drop their signatures when that is what fits the context budget.
     let content = [true, false]
@@ -1409,12 +1404,12 @@ fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> 
         return None;
     }
     let bytes = fs::read(ws.source_path(&file).ok()?).ok()?;
-    let digest = crate::text::source_digest(&bytes);
+    let digest = justless_core::text::source_digest(&bytes);
     let ranged = ["offset", "limit"]
         .iter()
         .any(|key| !input["tool_input"][key].is_null());
     if outlined && !ranged {
-        crate::history::saw_outline(ws, &file, digest);
+        justless_state::history::saw_outline(ws, &file, digest);
         return Some(());
     }
     // Read returns lines from `max(1, offset)` with `startLine` set to the offset,
@@ -1429,10 +1424,10 @@ fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> 
         + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
     let to = from.checked_add(lines - 1)?.min(total.max(from));
     if outlined {
-        crate::history::saw_range(ws, &file, from, to, digest, true);
+        justless_state::history::saw_range(ws, &file, from, to, digest, true);
     } else {
         let returned = result["content"].as_str().map_or(0, str::len) as u64;
-        crate::history::saw_expand(ws, &file, from, to, digest, returned);
+        justless_state::history::saw_expand(ws, &file, from, to, digest, returned);
     }
     Some(())
 }
@@ -1443,7 +1438,7 @@ fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> 
 /// Claude Code 2.1.327 passes the file as it was before in
 /// `tool_response.originalFile`, which is null for a Write that created it.
 fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
-    use crate::syntax_check::{Change, Verdict};
+    use justless_syntax::syntax_check::{Change, Verdict};
     let tool = input["tool_name"].as_str()?;
     if input["hook_event_name"] != "PostToolUse" || !matches!(tool, "Edit" | "MultiEdit" | "Write")
     {
@@ -1458,10 +1453,10 @@ fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
         .or_else(|| ws.relative_file(&path.canonicalize().ok()?))?;
     // C, C++ and Bash grammars reject much valid code, such as a new file of
     // macros, so their errors get no note.
-    if !crate::syntax_check::blocks(&file) {
+    if !justless_syntax::syntax_check::blocks(&file) {
         return None;
     }
-    crate::syntax_check::parser_name(&file)?;
+    justless_syntax::syntax_check::parser_name(&file)?;
     let response = &input["tool_response"];
     let before = match &response["originalFile"] {
         Value::String(text) => Some(text.as_str()),
@@ -1469,7 +1464,9 @@ fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
         _ => return None,
     };
     // Within `max_file_bytes`, like any source read.
-    let after = crate::source::Snapshot::open(ws, &file).ok()?.text;
+    let after = justless_source::source::Snapshot::open(ws, &file)
+        .ok()?
+        .text;
     let cap = ws.settings().ok()?.max_file_bytes;
     if before.is_some_and(|text| text.len() as u64 > cap) {
         return None;
@@ -1480,13 +1477,13 @@ fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
         parsed_before,
         certain,
         ..
-    } = crate::syntax_check::judge(&ws.root, &file, before, &after, &[change], false)?
+    } = justless_syntax::syntax_check::judge(&ws.root, &file, before, &after, &[change], false)?
     else {
         return None;
     };
     let note = format!(
         "Justless parse check: after this {tool}, {}. {}{}",
-        crate::syntax_check::located(&file, &after, &problem),
+        justless_syntax::syntax_check::located(&file, &after, &problem),
         match (before, parsed_before) {
             (None, _) => "The file is new.",
             (Some(_), true) => "The file parsed before it.",
@@ -1498,7 +1495,7 @@ fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
             " The parser may not know newer syntax, so check the line before changing it."
         }
     );
-    let note = match crate::redact::for_workspace(ws) {
+    let note = match justless_core::redact::for_workspace(ws) {
         Some(redactor) => redactor.text(&note).into_owned(),
         None => note,
     };
@@ -1521,12 +1518,12 @@ const BEFORE_COMPACT: &str = "Keep these Justless references verbatim in the sum
 /// symbols `context` and `pack` remember for the session that `input` names are
 /// forgotten first, in every project, including one with no state of its own.
 fn compact_state(workspace: &Workspace, input: &Value, intro: &str) -> Option<String> {
-    crate::seen::forget(workspace, seen_session(input).as_deref());
+    justless_state::seen::forget(workspace, seen_session(input).as_deref());
     if !workspace.state.is_dir() {
         return None;
     }
     let room = HANDOFF_BYTES.checked_sub(intro.len())?;
-    let state = crate::history::resume_text(workspace, room).ok()?;
+    let state = justless_state::history::resume_text(workspace, room).ok()?;
     (!state.trim().is_empty() && !state.starts_with("No recorded project activity"))
         .then(|| format!("{intro}{state}"))
 }
@@ -1544,7 +1541,7 @@ const STARTUP_GRAPH_MIN_SYMBOLS: usize = 30;
 /// is built now, so the first query does not wait for it.
 fn startup(workspace: &Workspace) -> Option<String> {
     let index = Index::open(workspace).ok();
-    crate::history::has_activity(workspace).then(|| {
+    justless_state::history::has_activity(workspace).then(|| {
         let justless = workspace.justless();
         if let Some(index) = index
             && index.definitions.len() >= STARTUP_GRAPH_MIN_SYMBOLS
@@ -1624,7 +1621,7 @@ fn agy_edit_path(args: &Value) -> Option<&str> {
 
 /// The working directory an Antigravity hook input targets, for `init --global`
 /// to locate the project before invoking `agy_hook`.
-pub(crate) fn agy_input_cwd<'a>(mode: &str, input: &'a Value) -> Option<&'a Path> {
+pub fn agy_input_cwd<'a>(mode: &str, input: &'a Value) -> Option<&'a Path> {
     let paths = input["workspacePaths"].as_array()?;
     if mode == "before-command" {
         return agy_cwd(&input["toolCall"]["args"], input, paths);
@@ -1804,15 +1801,15 @@ fn agy_savings_banner(ws: &Workspace) -> Option<String> {
     if !ws.state.is_dir() {
         return None;
     }
-    let since = crate::history::now_ms().saturating_sub(7 * 86_400_000);
-    let runs = crate::history::summary(ws, since);
-    let outlines = crate::history::outlines_summary(ws);
+    let since = justless_state::history::now_ms().saturating_sub(7 * 86_400_000);
+    let runs = justless_state::history::summary(ws, since);
+    let outlines = justless_state::history::outlines_summary(ws);
     let cmd_saved = runs.net_saved_bytes.max(0) as u64;
     let out_saved = outlines.net_saved_bytes().max(0) as u64;
     if cmd_saved == 0 && out_saved == 0 {
         return None;
     }
-    let human = crate::history::human_bytes;
+    let human = justless_state::history::human_bytes;
     let mut parts = Vec::new();
     if cmd_saved > 0 {
         parts.push(format!("**{}** command output", human(cmd_saved)));
@@ -1821,7 +1818,7 @@ fn agy_savings_banner(ws: &Workspace) -> Option<String> {
         parts.push(format!("**{}** source outlines", human(out_saved)));
     }
     let est_tokens = runs.estimate.net_tokens().max(0)
-        + crate::tokens_core::Content::Code
+        + justless_core::tokens_core::Content::Code
             .tokens_signed(outlines.net_saved_bytes())
             .max(0);
     let est = if est_tokens > 0 {
@@ -1874,7 +1871,7 @@ struct AgyNotes {
 }
 
 fn agy_key(text: &str) -> String {
-    crate::text::source_digest(text.as_bytes())[..24].to_owned()
+    justless_core::text::source_digest(text.as_bytes())[..24].to_owned()
 }
 
 fn prune_dir_oldest(dir: &Path, max_files: usize) {
@@ -2074,7 +2071,7 @@ fn agy_before_read(
     };
     let span_lines = (last - first + 1) as u64;
     let slice_bytes = slice_byte_len(&text, first, last).min(46_080);
-    let digest = crate::text::source_digest(text.as_bytes());
+    let digest = justless_core::text::source_digest(text.as_bytes());
     let denied_key = AgyDenied {
         file: file.clone(),
         from: first,
@@ -2167,7 +2164,7 @@ fn agy_before_read(
             return finish_allow(state, state_dirty);
         }
         // Never risk exposing a redacted secret in an outline header.
-        let Ok(redactor) = crate::redact::for_run(&ws) else {
+        let Ok(redactor) = justless_core::redact::for_run(&ws) else {
             return finish_allow(state, state_dirty);
         };
         if let Some(redactor) = redactor
@@ -2175,7 +2172,7 @@ fn agy_before_read(
         {
             return finish_allow(state, state_dirty);
         }
-        let mut source = crate::source::Snapshot::from_text(&file, text.clone());
+        let mut source = justless_source::source::Snapshot::from_text(&file, text.clone());
         if source.index(&file).is_err() {
             return finish_allow(state, state_dirty);
         }
@@ -2201,11 +2198,11 @@ fn agy_before_read(
                 code.push_str(&format!("L{}: {line}\n", index + 1));
             }
         }
-        let quoted = crate::workspace::shell_path(&file);
+        let quoted = justless_core::workspace::shell_path(&file);
         let justless = ws.invocation().files;
         let hint = format!(
             "Justless outline of {file} lines {first}-{last} ({span_lines} lines, {}). Use `read_file` with a range of at most {READ_WINDOW_LINES} lines, `{justless} expand {quoted} 'REV#N'` for a row, or retry this exact `read_file` call for the raw lines:\n",
-            crate::history::human_bytes(slice_bytes as u64)
+            justless_state::history::human_bytes(slice_bytes as u64)
         );
         let Some(content) = [true, false]
             .into_iter()
@@ -2222,14 +2219,14 @@ fn agy_before_read(
             state.last_denied = Some(denied_key);
             save_agy_read_state(&base_ws, conv, &state);
         }
-        crate::history::saw_range(&ws, &file, first, last, digest, true);
+        justless_state::history::saw_range(&ws, &file, first, last, digest, true);
         return Some(json!({"decision": "deny", "reason": reason}));
     }
     if text.len() <= settings.context_budget || total_lines as u64 <= settings.read_outline_lines {
         return finish_allow(state, state_dirty);
     }
     // Never risk exposing a redacted secret in an outline header.
-    let Ok(redactor) = crate::redact::for_run(&ws) else {
+    let Ok(redactor) = justless_core::redact::for_run(&ws) else {
         return finish_allow(state, state_dirty);
     };
     if let Some(redactor) = redactor
@@ -2237,7 +2234,7 @@ fn agy_before_read(
     {
         return finish_allow(state, state_dirty);
     }
-    let mut source = crate::source::Snapshot::from_text(&file, text.clone());
+    let mut source = justless_source::source::Snapshot::from_text(&file, text.clone());
     if source.index(&file).is_err() {
         return finish_allow(state, state_dirty);
     }
@@ -2267,8 +2264,8 @@ fn agy_before_read(
         }
         display.push_str(&code);
     }
-    let size = crate::history::human_bytes(text.len() as u64);
-    let quoted = crate::workspace::shell_path(&file);
+    let size = justless_state::history::human_bytes(text.len() as u64);
+    let quoted = justless_core::workspace::shell_path(&file);
     let justless = ws.invocation().files;
     let reason = format!(
         "Justless outline of {file} ({total_lines} lines, {size}). Use `read_file` with StartLine/EndLine or `{justless} expand {quoted} 'REV#N'` to read exact spans:\n{display}"
@@ -2281,7 +2278,7 @@ fn agy_before_read(
         state.last_denied = Some(denied_key);
         save_agy_read_state(&base_ws, conv, &state);
     }
-    crate::history::saw_outline_measured(
+    justless_state::history::saw_outline_measured(
         &ws,
         &file,
         digest,
@@ -2345,7 +2342,7 @@ fn agy_before_read_outside(
     if total_lines as u64 <= settings.read_outline_lines {
         return None;
     }
-    let digest = crate::text::source_digest(text.as_bytes());
+    let digest = justless_core::text::source_digest(text.as_bytes());
     let name = resolved.to_str()?;
     let denied_key = AgyDenied {
         file: name.to_owned(),
@@ -2366,12 +2363,12 @@ fn agy_before_read_outside(
             save_agy_read_state(&ws, conv, &state);
         }
     }
-    if let Some(redactor) = crate::redact::for_run(&ws).ok()?
+    if let Some(redactor) = justless_core::redact::for_run(&ws).ok()?
         && matches!(redactor.text(&text), std::borrow::Cow::Owned(_))
     {
         return None;
     }
-    let mut source = crate::source::Snapshot::from_text(name, text.clone());
+    let mut source = justless_source::source::Snapshot::from_text(name, text.clone());
     source.index(name).ok()?;
     let symbols = source.symbols();
     if symbols.is_empty() || symbols.iter().any(|(_, kind, ..)| kind == "text") {
@@ -2408,7 +2405,7 @@ fn agy_before_read_outside(
         }
         body.push_str(&code);
     }
-    let size = crate::history::human_bytes(text.len() as u64);
+    let size = justless_state::history::human_bytes(text.len() as u64);
     let reason = format!(
         "Justless outline of outside file {name} ({total_lines} lines, {size}). Use `read_file` with StartLine/EndLine (at most {READ_WINDOW_LINES} lines) or retry this exact `read_file` call for the raw file:\n{body}"
     );
@@ -2499,8 +2496,8 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
         .map(<[u8]>::len)
         .sum::<usize>()
         .min(46_080) as u64;
-    let digest = crate::text::source_digest(&bytes);
-    crate::history::saw_expand(&ws, &file, from, to, digest.clone(), slice_bytes);
+    let digest = justless_core::text::source_digest(&bytes);
+    justless_state::history::saw_expand(&ws, &file, from, to, digest.clone(), slice_bytes);
     if let (Some(conv), Some(step)) = (
         input
             .get("conversationId")
@@ -2624,10 +2621,10 @@ fn agy_before_edit(
     }
     let call_id = call["id"].as_str().filter(|id| !id.is_empty())?;
     let (base_ws, ws, file, exists) = agy_edit_target(roots, paths, input)?;
-    if !crate::syntax_check::blocks(&file) {
+    if !justless_syntax::syntax_check::blocks(&file) {
         return None;
     }
-    crate::syntax_check::parser_name(&file)?;
+    justless_syntax::syntax_check::parser_name(&file)?;
     let cap = ws.settings().ok()?.max_file_bytes;
     let before = if exists {
         let source_path = ws.source_path(&file).ok()?;
@@ -2660,7 +2657,7 @@ fn agy_after_edit(
     paths: &[Value],
     input: &Value,
 ) -> Option<()> {
-    use crate::syntax_check::{Change, Verdict};
+    use justless_syntax::syntax_check::{Change, Verdict};
     let call = &input["toolCall"];
     let tool = call["name"].as_str()?;
     if !AGY_EDIT_TOOLS.contains(&tool) {
@@ -2678,11 +2675,13 @@ fn agy_after_edit(
         return None;
     }
     let snap: AgyEditSnapshot = serde_json::from_slice(&raw?).ok()?;
-    if snap.file != file || !crate::syntax_check::blocks(&file) {
+    if snap.file != file || !justless_syntax::syntax_check::blocks(&file) {
         return None;
     }
-    crate::syntax_check::parser_name(&file)?;
-    let after = crate::source::Snapshot::open(&ws, &file).ok()?.text;
+    justless_syntax::syntax_check::parser_name(&file)?;
+    let after = justless_source::source::Snapshot::open(&ws, &file)
+        .ok()?
+        .text;
     let cap = ws.settings().ok()?.max_file_bytes;
     if snap
         .before
@@ -2697,7 +2696,7 @@ fn agy_after_edit(
         parsed_before,
         certain,
         ..
-    } = crate::syntax_check::judge(
+    } = justless_syntax::syntax_check::judge(
         &ws.root,
         &file,
         snap.before.as_deref(),
@@ -2710,7 +2709,7 @@ fn agy_after_edit(
     };
     let note = format!(
         "Justless parse check: after this {tool}, {}. {}{}",
-        crate::syntax_check::located(&file, &after, &problem),
+        justless_syntax::syntax_check::located(&file, &after, &problem),
         match (snap.before.as_deref(), parsed_before) {
             (None, _) => "The file is new.",
             (Some(_), true) => "The file parsed before it.",
@@ -2722,7 +2721,7 @@ fn agy_after_edit(
             " The parser may not know newer syntax, so check the line before changing it."
         }
     );
-    let note = match crate::redact::for_workspace(&ws) {
+    let note = match justless_core::redact::for_workspace(&ws) {
         Some(redactor) => redactor.text(&note).into_owned(),
         None => note,
     };
@@ -2806,7 +2805,7 @@ fn bash_hook(workspace: &Workspace, agent: Agent, input: &Value, record: bool) -
     // Claude Code returns at once from a background command and reads its output
     // later, so a server or watcher keeps streaming to the agent.
     if args["run_in_background"] == true {
-        crate::history::bypass(workspace, command);
+        justless_state::history::bypass(workspace, command);
         return None;
     }
     let mut updated = args.clone();
@@ -2850,7 +2849,7 @@ fn bash_hook(workspace: &Workspace, agent: Agent, input: &Value, record: bool) -
         match crate::claude_permissions::decide(&workspace.root, mode, &segments) {
             crate::claude_permissions::Answer::Leave => {
                 if record {
-                    crate::history::left_by_permissions(workspace, mode);
+                    justless_state::history::left_by_permissions(workspace, mode);
                 }
                 return None;
             }
@@ -2881,7 +2880,7 @@ fn bash_hook(workspace: &Workspace, agent: Agent, input: &Value, record: bool) -
 
 /// A `justless context`, `pack`, `read`, or `expand` command with `--session`
 /// added, so a symbol or file view the agent reads again prints only what
-/// changed since (see `crate::seen` and `crate::source`). The session digests
+/// changed since (see `justless_state::seen` and `justless_source::source`). The session digests
 /// the client's session/conversation ID with the `agent_id` that hooks add
 /// inside a subagent, which has a context of its own, so a subagent's reads
 /// never stand for its parent's, nor the parent's for a subagent's. Only a
@@ -2987,7 +2986,7 @@ fn seen_session_digest(session: &str, agent_id: Option<&str>) -> Option<String> 
         Some(agent) => format!("{session}\0{agent}"),
         None => session.to_owned(),
     };
-    Some(crate::text::source_digest(key.as_bytes())[..24].to_owned())
+    Some(justless_core::text::source_digest(key.as_bytes())[..24].to_owned())
 }
 
 /// The `--session` value for the agent whose hook sent `input`: a digest of
@@ -3124,7 +3123,7 @@ fn wrap_event(
                 rules.mixed,
             );
             if rewritten.is_none() && read.whole() && !rules.claude {
-                crate::history::bypass(workspace, command);
+                justless_state::history::bypass(workspace, command);
             }
             // A `git show` blob the read would not outline keeps the run route.
             if rewritten.is_some() || !read.object() || rules.claude {
@@ -3174,7 +3173,7 @@ fn wrap_event(
         }
     }
     for range in std::mem::take(&mut plan.other) {
-        crate::history::bypass(workspace, &command[range]);
+        justless_state::history::bypass(workspace, &command[range]);
     }
     plan.exclude(command, rules, &exclusions);
     if plan.wrap.is_empty() {
@@ -3185,7 +3184,7 @@ fn wrap_event(
         .map(|id| {
             format!(
                 " --session {}",
-                &crate::text::source_digest(id.as_bytes())[..24]
+                &justless_core::text::source_digest(id.as_bytes())[..24]
             )
         })
         .unwrap_or_default();
@@ -3231,7 +3230,7 @@ fn wrap_event(
         // `--merge` so stderr+stdout merge into the filter while Justless's footer
         // prints unclipped on stderr.
         let flags = match step {
-            Step::Run if crate::shell_form::merges(&command[replace.end..]) => " --merge",
+            Step::Run if justless_shell::shell_form::merges(&command[replace.end..]) => " --merge",
             Step::Run => "",
             Step::Window => " --window",
             Step::WindowMerged => " --window --merge",
@@ -3264,7 +3263,7 @@ fn root_option(workspace: &Workspace, directory: &Path) -> String {
         return String::new();
     };
     if !start.starts_with(&workspace.root)
-        || crate::workspace::marked_root(&start).is_none_or(|found| found == workspace.root)
+        || justless_core::workspace::marked_root(&start).is_none_or(|found| found == workspace.root)
     {
         return String::new();
     }
@@ -3278,7 +3277,7 @@ fn root_option(workspace: &Workspace, directory: &Path) -> String {
 
 /// A `justless read` command for a single-file `cat` of a large workspace text file
 /// whose outline covers its code.
-pub(crate) fn read_instead(workspace: &Workspace, cwd: &Path, file: &str) -> Option<String> {
+pub fn read_instead(workspace: &Workspace, cwd: &Path, file: &str) -> Option<String> {
     let path = cwd.join(file);
     let path = path.strip_prefix(&workspace.root).ok()?;
     if path
@@ -3289,7 +3288,7 @@ pub(crate) fn read_instead(workspace: &Workspace, cwd: &Path, file: &str) -> Opt
     }
     let file: PathBuf = path.components().collect();
     let file = file.to_str()?;
-    let mut snapshot = crate::source::Snapshot::open(workspace, file).ok()?;
+    let mut snapshot = justless_source::source::Snapshot::open(workspace, file).ok()?;
     let settings = workspace.settings().ok()?;
     if settings.lossless_only || snapshot.text.len() <= settings.context_budget {
         return None;
@@ -3330,8 +3329,8 @@ enum TopLevel {
 impl TopLevel {
     /// The language of `file`, which its parser reads as `grammar`, if it runs
     /// statements at the top level.
-    fn of(file: &str, grammar: crate::polyglot::Grammar) -> Option<Self> {
-        use crate::polyglot::Grammar;
+    fn of(file: &str, grammar: justless_syntax::polyglot::Grammar) -> Option<Self> {
+        use justless_syntax::polyglot::Grammar;
         let extension = Path::new(file)
             .extension()
             .and_then(|extension| extension.to_str())
@@ -3398,8 +3397,11 @@ impl TopLevel {
 /// bindings, export lists, re-exports and `module.exports` set to names, Python's
 /// `from __future__` imports and `if TYPE_CHECKING:`, and the `package` and
 /// `import` lines of Groovy and Kotlin and Scala scripts.
-pub(crate) fn uncovered_code(file: &str, source: &crate::source::Snapshot) -> Option<Vec<usize>> {
-    use crate::polyglot::Grammar;
+pub fn uncovered_code(
+    file: &str,
+    source: &justless_source::source::Snapshot,
+) -> Option<Vec<usize>> {
+    use justless_syntax::polyglot::Grammar;
     let Some(grammar) = Grammar::detect(file, &source.text) else {
         return Some(Vec::new());
     };
@@ -3409,7 +3411,7 @@ pub(crate) fn uncovered_code(file: &str, source: &crate::source::Snapshot) -> Op
     // Markup is blanked out of a component, line for line.
     let component = matches!(grammar, Grammar::Vue | Grammar::Svelte | Grammar::Astro);
     let code = if component {
-        crate::components::scripts(&source.text, grammar == Grammar::Astro).0
+        justless_core::components::scripts(&source.text, grammar == Grammar::Astro).0
     } else {
         String::new()
     };
@@ -3803,7 +3805,7 @@ fn keeps_tail(filter: &str) -> bool {
 fn can_join_merge(command: &str) -> bool {
     literal_command(command).is_some_and(|args| {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::merge::joins(true, crate::filters::profile(&words))
+        justless_shell::merge::joins(true, justless_shell::filters::profile(&words))
     })
 }
 
@@ -3815,25 +3817,29 @@ fn allows_tail(command: &str) -> bool {
         return false;
     };
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    if crate::search::route(&words).is_some() || crate::filters::json_output(&words) {
+    if justless_reports::search::route(&words).is_some()
+        || justless_shell::filters::json_output(&words)
+    {
         return false;
     }
-    match crate::filters::profile(&words) {
-        Some(crate::filters::Profile::Lint | crate::filters::Profile::JsTests) => return true,
+    match justless_shell::filters::profile(&words) {
+        Some(
+            justless_shell::filters::Profile::Lint | justless_shell::filters::Profile::JsTests,
+        ) => return true,
         Some(_) => return false,
         None => {}
     }
-    if crate::known::routes(&words) {
+    if justless_shell::known::routes(&words) {
         return true;
     }
-    if !crate::filters::legacy_hook(&words) {
+    if !justless_shell::filters::legacy_hook(&words) {
         return false;
     }
-    let Some(unwrapped) = crate::wrappers::hook_effective(&words) else {
+    let Some(unwrapped) = justless_shell::wrappers::hook_effective(&words) else {
         return false;
     };
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
-    crate::filters::unwrap_tool(&refs)
+    justless_shell::filters::unwrap_tool(&refs)
         .first()
         .is_some_and(|program| {
             let name = Path::new(program)
@@ -3911,7 +3917,7 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
     // The range of the words to wrap inside a supported command, after any
     // `NAME=value` assignments and before a final `2>&1`, which stay where they are.
     let supported = |segment: &str, json: bool| {
-        let form = crate::shell_form::parse(segment)?;
+        let form = justless_shell::shell_form::parse(segment)?;
         let words = &segment[form.command.clone()];
         // A client that approves a rewrite, or may not check it again, takes only
         // display settings with literal values. Mixed non-approving clients
@@ -3930,14 +3936,18 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
             && (!rules.approves && !rules.ask_safe
                 || literal_command(words).is_some_and(|words| {
                     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-                    crate::filters::approvable(&words)
+                    justless_shell::filters::approvable(&words)
                         || (rules.ask_safe
-                            && crate::wrappers::hook_effective(&words).is_some_and(|inner| {
-                                let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
-                                crate::filters::approvable(crate::filters::unwrap_tool(&inner))
-                                    || crate::filters::git_local_routed(&inner)
-                                    || crate::known::routes(&words)
-                            }))
+                            && justless_shell::wrappers::hook_effective(&words).is_some_and(
+                                |inner| {
+                                    let inner: Vec<&str> =
+                                        inner.iter().map(String::as_str).collect();
+                                    justless_shell::filters::approvable(
+                                        justless_shell::filters::unwrap_tool(&inner),
+                                    ) || justless_shell::filters::git_local_routed(&inner)
+                                        || justless_shell::known::routes(&words)
+                                },
+                            ))
                 })))
         .then_some(form.command)
     };
@@ -3957,7 +3967,7 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
         let words = supported(prod_str, false)?;
         let cmd_str = &prod_str[words.clone()];
         let rest = &prod_str[words.end..];
-        let has_merge = crate::shell_form::merges(rest);
+        let has_merge = justless_shell::shell_form::merges(rest);
         let filter_str = &segment[filter];
         let abs_words = within(range, within(&producer, words));
         if keeps_head(filter_str) {
@@ -4027,7 +4037,7 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
         // A command that changes `PATH` or another variable that steers Justless for
         // the commands after it, such as `PATH=/x;` or `export PATH=/x &&`, passes
         // the list through like a change of directory.
-        let change = if crate::shell_form::steers_justless(segment) {
+        let change = if justless_shell::shell_form::steers_justless(segment) {
             Some(None)
         } else {
             directory_change(segment)
@@ -4079,7 +4089,7 @@ const SHELL_BLANKS: [char; 2] = [' ', '\t'];
 /// `cd "$dir"`, `cd -P DIR`, `2>&1 cd DIR`, `builtin cd`, `pushd`, `popd`,
 /// `source`, `.`, `eval`, or a dynamic program word.
 fn directory_change(segment: &str) -> Option<Option<String>> {
-    let Some(stages) = crate::shell_form::pipe_stages(segment) else {
+    let Some(stages) = justless_shell::shell_form::pipe_stages(segment) else {
         return Some(None);
     };
     if stages.len() > 1 {
@@ -4092,13 +4102,13 @@ fn directory_change(segment: &str) -> Option<Option<String>> {
 }
 
 fn directory_change_stage(stage: &str) -> Option<Option<String>> {
-    if crate::shell_form::is_subshell(stage) {
+    if justless_shell::shell_form::is_subshell(stage) {
         return None;
     }
-    let Some(raw_words) = crate::shell_form::words(stage) else {
+    let Some(raw_words) = justless_shell::shell_form::words(stage) else {
         return Some(None);
     };
-    let raw_words = crate::shell_form::strip_stage_redirections(stage, &raw_words);
+    let raw_words = justless_shell::shell_form::strip_stage_redirections(stage, &raw_words);
     // Look past leading assignments, redirections, and words that run the next
     // command in this shell, such as `builtin cd`, `time cd` or `then cd`.
     let raw_program = raw_words
@@ -4123,7 +4133,7 @@ fn directory_change_stage(stage: &str) -> Option<Option<String>> {
                         | "do"
                 )
         })?;
-    if crate::shell_form::raw_word_is_dynamic(raw_program) {
+    if justless_shell::shell_form::raw_word_is_dynamic(raw_program) {
         return Some(None);
     }
     let program = match shlex::split(raw_program).as_deref() {
@@ -4186,18 +4196,18 @@ fn descends(directory: &str) -> bool {
 /// range of each command. Expansions, pipes, redirections other than `2>&1`,
 /// grouping, background jobs and comments return `None` so the whole command passes
 /// through unchanged.
-pub(crate) fn split_compound(command: &str) -> Option<Vec<Range<usize>>> {
+pub fn split_compound(command: &str) -> Option<Vec<Range<usize>>> {
     split_list(command, false, false)
 }
 
 /// The commands of a Codex or Antigravity CLI command line, as their hooks split
 /// them (see `split_list`).
-pub(crate) fn split_script(command: &str) -> Option<Vec<Range<usize>>> {
+pub fn split_script(command: &str) -> Option<Vec<Range<usize>>> {
     split_list(command, true, true)
 }
 
 /// The commands of `command` as `agent`'s command hook splits them.
-pub(crate) fn split_for_agent(agent: Agent, command: &str) -> Option<Vec<Range<usize>>> {
+pub fn split_for_agent(agent: Agent, command: &str) -> Option<Vec<Range<usize>>> {
     match agent {
         Agent::Codex => split_list(command, true, true),
         Agent::Agy => split_mixed_list(command, true),
@@ -4563,7 +4573,7 @@ fn claude_permission_segments(command: &str) -> Option<Vec<&str>> {
     for range in ranges {
         let seg = &command[range];
         segments.push(seg);
-        let stages = crate::shell_form::pipe_stages(seg)?;
+        let stages = justless_shell::shell_form::pipe_stages(seg)?;
         if stages.len() > 1 {
             for stage in stages {
                 segments.push(&seg[stage]);
@@ -4629,7 +4639,7 @@ fn split_list(command: &str, script: bool, pipes: bool) -> Option<Vec<Range<usiz
                     start = i + 1;
                 }
                 // `2>&1` stays with its command, which `plan` wraps before it.
-                b'>' if crate::shell_form::merge_at(bytes, i) => {
+                b'>' if justless_shell::shell_form::merge_at(bytes, i) => {
                     i += 3;
                     continue;
                 }
@@ -4702,7 +4712,7 @@ pub fn left_by_permissions(
 /// or `cat FILE` becomes a `justless read`, and because Codex runs a rewritten command
 /// without asking, a list is routed only when every command in it is supported
 /// and none is excluded.
-pub(crate) fn codex_would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -> bool {
+pub fn codex_would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -> bool {
     if exclusions.line(command).is_some() {
         return false;
     }
@@ -4732,7 +4742,7 @@ pub(crate) fn codex_would_route(command: &str, exclusions: &crate::rewrite::Excl
 /// Whether the Antigravity CLI hook would route `command`: either Tier 1
 /// (all approvable, `decision: "allow"`) or Tier 2 (mixed chains and
 /// non-auto-approvable routed commands, `decision: "ask"`).
-pub(crate) fn agy_would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -> bool {
+pub fn agy_would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -> bool {
     if codex_would_route(command, exclusions) {
         return true;
     }
@@ -4770,7 +4780,7 @@ pub fn command_label(command: &str) -> String {
                 let mut parts = Vec::with_capacity(ranges.len());
                 for r in ranges {
                     let seg = &command[r];
-                    if let Some(stages) = crate::shell_form::pipe_stages(seg) {
+                    if let Some(stages) = justless_shell::shell_form::pipe_stages(seg) {
                         parts.extend(stages.into_iter().map(|s| &seg[s]));
                     } else {
                         parts.push(seg);
@@ -4788,8 +4798,9 @@ pub fn command_label(command: &str) -> String {
         });
     let is_preamble = |s: &&str| s.split_whitespace().next() == Some("cd") || safe_shell_set(s);
     // Label `RUST_BACKTRACE=1 cargo test 2>&1` by the words a hook wraps.
-    let words_of =
-        |s: &str| crate::shell_form::parse(s).map_or(s.to_owned(), |f| s[f.command].to_owned());
+    let words_of = |s: &str| {
+        justless_shell::shell_form::parse(s).map_or(s.to_owned(), |f| s[f.command].to_owned())
+    };
     let first = segments
         .iter()
         .find(|s| !is_preamble(s) && supported_command(&words_of(s), false))
@@ -4805,7 +4816,7 @@ pub fn command_label(command: &str) -> String {
         .map(String::as_str)
         .skip_while(|w| w.contains('=') && !w.starts_with('-'))
         .collect();
-    crate::filters::tool_label_words(&words)
+    justless_shell::filters::tool_label_words(&words)
 }
 
 /// Whether a command runs plain `grep`, possibly behind a safe wrapper or package runner.
@@ -4814,11 +4825,11 @@ fn runs_grep(command: &str) -> bool {
         return false;
     };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let Some(unwrapped) = crate::wrappers::hook_effective(&words) else {
+    let Some(unwrapped) = justless_shell::wrappers::hook_effective(&words) else {
         return false;
     };
     let refs: Vec<&str> = unwrapped.iter().map(String::as_str).collect();
-    crate::filters::unwrap_tool(&refs)
+    justless_shell::filters::unwrap_tool(&refs)
         .first()
         .is_some_and(|program| {
             let name = Path::new(program).file_name().and_then(|n| n.to_str());
@@ -4838,21 +4849,21 @@ fn supported_command(command: &str, json: bool) -> bool {
         return false;
     };
     let words: Vec<_> = args.iter().map(String::as_str).collect();
-    let Some(unwrapped) = crate::wrappers::hook_effective(&words) else {
+    let Some(unwrapped) = justless_shell::wrappers::hook_effective(&words) else {
         return false;
     };
     let inner: Vec<_> = unwrapped.iter().map(String::as_str).collect();
     // Searches and listings accept only display options, so they skip the list below.
-    if let Some(route) = crate::search::route(&words) {
+    if let Some(route) = justless_reports::search::route(&words) {
         return route;
     }
     // JSON reads accept only their documented read options, so they skip it too.
-    if crate::filters::json_output(&words) {
+    if justless_shell::filters::json_output(&words) {
         return json;
     }
-    let supported = crate::filters::legacy_hook(&words)
-        || crate::filters::profile(&words).is_some()
-        || crate::known::routes(&words);
+    let supported = justless_shell::filters::legacy_hook(&words)
+        || justless_shell::filters::profile(&words).is_some()
+        || justless_shell::known::routes(&words);
     supported
         && !inner.iter().any(|word| {
             let flag = word.split_once('=').map_or(*word, |(flag, _)| flag);
@@ -4890,7 +4901,7 @@ fn supported_command(command: &str, json: bool) -> bool {
 /// command that already ran in another form, such as behind a pipe. Characters a
 /// literal command may not contain, such as `$` or `\` in a grep pattern, never
 /// decide whether a tool is supported, so they are replaced first.
-pub(crate) fn supported_words(words: &[&str]) -> bool {
+pub fn supported_words(words: &[&str]) -> bool {
     let words: Vec<String> = words
         .iter()
         .map(|word| {
@@ -4909,7 +4920,7 @@ pub(crate) fn supported_words(words: &[&str]) -> bool {
         .is_ok_and(|line| supported_command(&line, false))
 }
 
-pub(crate) fn literal_command(command: &str) -> Option<Vec<String>> {
+pub fn literal_command(command: &str) -> Option<Vec<String>> {
     let mut quote = None;
     let mut previous = None;
     let mut chars = command.chars().peekable();
@@ -4973,7 +4984,7 @@ fn appended(existing: &str, text: &str) -> String {
 // Read-only views of what `init` writes, for `justless doctor`.
 
 /// Every agent `init` configures, by its `--agent` name.
-pub(crate) const AGENTS: [(&str, Agent); 12] = [
+pub const AGENTS: [(&str, Agent); 12] = [
     ("claude", Agent::Claude),
     ("codex", Agent::Codex),
     ("cursor", Agent::Cursor),
@@ -4990,30 +5001,30 @@ pub(crate) const AGENTS: [(&str, Agent); 12] = [
 
 impl Agent {
     /// The hook file `init --hooks` writes, relative to the project root.
-    pub(crate) fn hook_file(self) -> PathBuf {
+    pub fn hook_file(self) -> PathBuf {
         let (directory, file) = self.config();
         Path::new(directory).join(file)
     }
 
     /// The instructions file the client loads, relative to the project root.
-    pub(crate) fn instructions_name(self) -> &'static str {
+    pub fn instructions_name(self) -> &'static str {
         self.instructions()
     }
 
     /// Whether setup counts a handler that runs `CMD || true` as running `CMD`.
-    pub(crate) fn loose_hook_commands(self) -> bool {
+    pub fn loose_hook_commands(self) -> bool {
         matches!(self, Self::Cursor | Self::Gemini | Self::Copilot)
     }
 }
 
 /// The instruction block `init` writes, and its start and end markers.
-pub(crate) fn instruction_block() -> (&'static str, &'static str, &'static str) {
+pub fn instruction_block() -> (&'static str, &'static str, &'static str) {
     (START, END, INSTRUCTIONS)
 }
 
 /// The file `init` edits for an instructions file, or `None` for a link that
 /// leaves the project, which `init` skips.
-pub(crate) fn instructions_target(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
+pub fn instructions_target(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
     instructions_file(root, path)
 }
 
@@ -5022,7 +5033,7 @@ pub(crate) fn instructions_target(root: &Path, path: &Path) -> Result<Option<Pat
 /// line that is exactly `@AGENTS.md`, outside fenced code, and `AGENTS.md` holds a
 /// block or `shared` says setup is writing one there. Claude Code expands the
 /// import in place, so a block in `CLAUDE.md` as well loads twice per request.
-pub(crate) fn imported_instructions(root: &Path, shared: bool) -> Option<(PathBuf, PathBuf)> {
+pub fn imported_instructions(root: &Path, shared: bool) -> Option<(PathBuf, PathBuf)> {
     let claude = instructions_file(root, &root.join("CLAUDE.md")).ok()??;
     let agents = instructions_file(root, &root.join("AGENTS.md")).ok()??;
     let mut fenced = false;
@@ -5039,12 +5050,12 @@ pub(crate) fn imported_instructions(root: &Path, shared: bool) -> Option<(PathBu
 
 /// What `init --hooks` would write to `agent`'s hook file in this project, or
 /// `None` when the file already has every entry. Reads only.
-pub(crate) fn pending_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<String>> {
+pub fn pending_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<String>> {
     Ok(prepare_hooks(workspace, agent)?.map(|(_, contents)| contents))
 }
 
 /// The hook file `init --hooks` writes for `agent` into a project that has none.
-pub(crate) fn fresh_hooks(agent: Agent) -> Result<String> {
+pub fn fresh_hooks(agent: Agent) -> Result<String> {
     // A missing directory reads as a project without hook files, so this runs the
     // same merge as setup and touches no file.
     let nonce = std::time::SystemTime::now()
@@ -5073,14 +5084,14 @@ pub(crate) fn fresh_hooks(agent: Agent) -> Result<String> {
 
 /// What a planned `init --dry-run` write would do to one path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlanAction {
+pub enum PlanAction {
     Create,
     Update,
     Unchanged,
 }
 
 impl PlanAction {
-    pub(crate) fn tag(self) -> &'static str {
+    pub fn tag(self) -> &'static str {
         match self {
             Self::Create => "create",
             Self::Update => "update",
@@ -5091,17 +5102,13 @@ impl PlanAction {
 
 /// Read-only preview of what `agents::init` would create, update, leave
 /// unchanged, or skip.
-pub(crate) struct DryRunPlan {
-    pub(crate) entries: BTreeMap<PathBuf, PlanAction>,
-    pub(crate) skipped: Vec<&'static str>,
+pub struct DryRunPlan {
+    pub entries: BTreeMap<PathBuf, PlanAction>,
+    pub skipped: Vec<&'static str>,
 }
 
 /// Plans `init` without touching the filesystem or creating `.justless/`.
-pub(crate) fn plan_dry_run(
-    workspace: &Workspace,
-    agents: &[Agent],
-    hooks: bool,
-) -> Result<DryRunPlan> {
+pub fn plan_dry_run(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Result<DryRunPlan> {
     let (changes, skipped) = planned_changes(workspace, agents, hooks)?;
     let mut entries = BTreeMap::new();
     for path in changes.into_keys() {
@@ -5143,11 +5150,7 @@ pub(crate) fn plan_dry_run(
 
 /// Why `init` for `agents` would stop before it writes anything, or `None` when
 /// its plan succeeds. Plans the run as `init` does and reads only.
-pub(crate) fn setup_error(
-    workspace: &Workspace,
-    agents: &[Agent],
-    hooks: bool,
-) -> Option<anyhow::Error> {
+pub fn setup_error(workspace: &Workspace, agents: &[Agent], hooks: bool) -> Option<anyhow::Error> {
     planned_changes(workspace, agents, hooks).err()
 }
 
@@ -5769,7 +5772,7 @@ mod tests {
             .unwrap()
             .working_in(&small_root);
         assert_eq!(startup(&small_ws), None);
-        crate::history::saw_range(&small_ws, "src/lib.rs", 1, 1, "d1".into(), false);
+        justless_state::history::saw_range(&small_ws, "src/lib.rs", 1, 1, "d1".into(), false);
         assert_eq!(
             startup(&small_ws).as_deref(),
             Some("`justless resume` lists earlier runs and reads.")
@@ -5795,7 +5798,7 @@ mod tests {
             .unwrap()
             .working_in(&big_root);
         assert_eq!(startup(&big_ws), None);
-        crate::history::saw_range(&big_ws, "src/lib.rs", 1, 10, "d2".into(), false);
+        justless_state::history::saw_range(&big_ws, "src/lib.rs", 1, 10, "d2".into(), false);
         let msg = startup(&big_ws).expect("startup message after activity");
         assert!(
             msg.starts_with("`justless resume` lists earlier runs and reads. Graph: "),
@@ -6126,7 +6129,7 @@ mod tests {
             src.push_str("});\n\n");
         }
         assert!(src.lines().count() >= 700);
-        let mut snap = crate::snapshot::Snapshot::from_text("src/calc.test.ts", src);
+        let mut snap = justless_syntax::snapshot::Snapshot::from_text("src/calc.test.ts", src);
         snap.index("src/calc.test.ts").unwrap();
         let uncovered = super::uncovered_code("src/calc.test.ts", &snap).unwrap();
         assert!(
@@ -6148,7 +6151,7 @@ mod tests {
             "end\n",
         );
         let mut rspec_snap =
-            crate::snapshot::Snapshot::from_text("spec/order_spec.rb", rspec.to_owned());
+            justless_syntax::snapshot::Snapshot::from_text("spec/order_spec.rb", rspec.to_owned());
         rspec_snap.index("spec/order_spec.rb").unwrap();
         let uncovered = super::uncovered_code("spec/order_spec.rb", &rspec_snap).unwrap();
         assert!(uncovered.is_empty(), "uncovered: {uncovered:?}");
@@ -6156,7 +6159,7 @@ mod tests {
 
     #[test]
     fn known_routed_commands_match_supported_words_and_reject_unsafe_ones() {
-        for (command, _) in crate::known::ROUTED {
+        for (command, _) in justless_shell::known::ROUTED {
             let line = command.join(" ");
             assert!(super::supported_words(command), "{line}");
         }

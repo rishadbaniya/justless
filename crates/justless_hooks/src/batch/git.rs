@@ -163,7 +163,11 @@ pub(super) struct Repository {
 }
 
 impl Repository {
-    pub fn open(ws: &crate::workspace::Workspace, cwd: &Path, deadline: Instant) -> Option<Self> {
+    pub fn open(
+        ws: &justless_core::workspace::Workspace,
+        cwd: &Path,
+        deadline: Instant,
+    ) -> Option<Self> {
         let root = PathBuf::from(query(cwd, &["rev-parse", "--show-toplevel"], deadline)?)
             .canonicalize()
             .ok()?;

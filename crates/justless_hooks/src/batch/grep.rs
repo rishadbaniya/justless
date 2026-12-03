@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::parse::{Filter, local, number};
 use super::reads;
 use crate::postroute::MAX_BYTES;
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
 
 /// The options Claude Code's `grep` function passes its ugrep before the agent's.
 const UGREP: &[&str] = &[
@@ -84,7 +84,7 @@ pub(super) fn parse(original: &[String], words: Vec<String>) -> Option<Grep> {
     };
     if original[..wrapper]
         .iter()
-        .any(|w| crate::wrappers::assignment(w))
+        .any(|w| justless_shell::wrappers::assignment(w))
     {
         return None;
     }
@@ -192,7 +192,7 @@ impl Grep {
     /// transcript: each is in `root`, or is an operand of a search that walks
     /// nothing and names a file outside it that a read list may reread.
     pub(super) fn reaches(&self, root: &Path, dir: &Path) -> bool {
-        let place = |file: &String| crate::find::lexical(&dir.join(file));
+        let place = |file: &String| justless_graph::find::lexical(&dir.join(file));
         self.patterns
             .iter()
             .all(|file| place(file).starts_with(root))
@@ -486,7 +486,7 @@ mod tests {
     fn grep(command: &str) -> Option<String> {
         let original = words(command);
         let refs: Vec<&str> = original.iter().map(String::as_str).collect();
-        let effective = crate::wrappers::effective(&refs)?;
+        let effective = justless_shell::wrappers::effective(&refs)?;
         let grep = parse(&original, effective)?;
         let flags = [
             (grep.recursive, "recursive"),

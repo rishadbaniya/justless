@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::{Workspace, write_json, write_text};
+use justless_core::workspace::{Workspace, write_json, write_text};
 
 pub const BEGIN: &str = "<!-- justless:learned:begin -->";
 pub const END: &str = "<!-- justless:learned:end -->";

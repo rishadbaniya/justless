@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, Agent};
 use crate::claude_permissions::{self, Answer, Sources, Verdict};
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
 
 /// The environment variable that turns every hook into a no-op.
 pub const DISABLE: &str = "JUSTLESS_DISABLE";
@@ -78,12 +78,12 @@ impl Exclusions {
             return None;
         }
         let text = segment.trim();
-        let words = crate::shell_form::parse(text).and_then(|form| text.get(form.command));
+        let words = justless_shell::shell_form::parse(text).and_then(|form| text.get(form.command));
         let unwrapped = words
             .and_then(crate::agents::literal_command)
             .and_then(|args| {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                crate::wrappers::hook_effective(&refs)
+                justless_shell::wrappers::hook_effective(&refs)
             })
             .map(|args| args.join(" "));
         self.0
@@ -262,9 +262,9 @@ fn label(agent: Agent) -> &'static str {
 
 /// Ask the hook without letting it record a pass-through.
 fn ask(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Value> {
-    crate::text::set_previewing(true);
+    justless_core::text::set_previewing(true);
     let answer = agents::preview_command(workspace, agent, input);
-    crate::text::set_previewing(false);
+    justless_core::text::set_previewing(false);
     answer
 }
 

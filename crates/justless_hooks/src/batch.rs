@@ -11,17 +11,17 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::capture::{self, Origin, RunPiece, SourceOutline};
 use crate::postroute::{MAX_BYTES, MAX_LINES, PREVIEW_CHARS};
-use crate::workspace::Workspace;
+use justless_core::workspace::Workspace;
+use justless_state::capture::{self, Origin, RunPiece, SourceOutline};
 use parse::{Join, Piece, Source};
 use serde_json::{Value, json};
 
-pub(crate) struct Batch<'a>(Vec<Piece<'a>>);
+pub struct Batch<'a>(Vec<Piece<'a>>);
 
 /// Output at or under this many bytes is kept whole unless Claude Code saved it to
 /// a file.
-pub(crate) const FLOOR: usize = 4096;
+pub const FLOOR: usize = 4096;
 
 /// The recheck only runs builtins with explicit arguments. Cap both its stdout
 /// and its lifetime, including children that close stdout before exiting.
@@ -141,7 +141,7 @@ fn quiet(binary: &Path, cwd: &Path) -> Command {
 /// the files it names in `cwd`, where the line starts (see [`parse::glob`]).
 /// Without `cwd`, for a line recorded in a transcript, a glob stands for one
 /// file. `None` when the line has neither.
-pub(crate) fn as_run(command: &str, cwd: Option<&Path>) -> Option<String> {
+pub fn as_run(command: &str, cwd: Option<&Path>) -> Option<String> {
     let filled = parse::expand(command);
     let globbed = parse::glob(filled.as_deref().unwrap_or(command), cwd);
     globbed.or(filled)
@@ -157,11 +157,11 @@ struct Verified<'a> {
 }
 
 impl<'a> Batch<'a> {
-    pub(crate) fn parse_list(command: &'a str) -> Option<Self> {
+    pub fn parse_list(command: &'a str) -> Option<Self> {
         parse::list(command).map(Self)
     }
 
-    pub(crate) fn parse(command: &'a str) -> Option<Self> {
+    pub fn parse(command: &'a str) -> Option<Self> {
         Self::parse_list(command).or_else(|| parse::single(command, false).map(Self))
     }
 
@@ -170,7 +170,7 @@ impl<'a> Batch<'a> {
     /// outside the workspace only the recheck of a list can show one.
     /// Whether every piece prints a file's lines or a literal, so the list
     /// stays as printed up to `read_outline_lines` lines.
-    pub(crate) fn files_only(&self) -> bool {
+    pub fn files_only(&self) -> bool {
         self.0.iter().all(|piece| {
             matches!(
                 piece.source,
@@ -179,7 +179,7 @@ impl<'a> Batch<'a> {
         })
     }
 
-    pub(crate) fn parse_read(command: &'a str) -> Option<Self> {
+    pub fn parse_read(command: &'a str) -> Option<Self> {
         parse::single(command, true)
             .filter(|pieces| matches!(pieces[0].source, Source::File { .. }))
             .map(Self)
@@ -187,7 +187,7 @@ impl<'a> Batch<'a> {
 
     /// Whether the command hook leaves the list as written for the post-run
     /// hook: every piece is a read. Other lists keep the command hook's route.
-    pub(crate) fn reads_only(&self) -> bool {
+    pub fn reads_only(&self) -> bool {
         parse::reads_only(&self.0)
     }
 
@@ -196,13 +196,17 @@ impl<'a> Batch<'a> {
     /// runs in `root`, except that a file read, and a `grep` that walks nothing,
     /// may name a file outside it that [`crate::agents::outside_file`] allows,
     /// and a literal prints anywhere.
-    pub(crate) fn reachable(&self, root: &Path, cwd: &Path) -> bool {
+    pub fn reachable(&self, root: &Path, cwd: &Path) -> bool {
         self.0.iter().all(|piece| {
-            let dir = crate::find::lexical(&cwd.join(piece.dir.as_deref().unwrap_or("")));
-            let within = |file: &String| crate::find::lexical(&dir.join(file)).starts_with(root);
+            let dir = justless_graph::find::lexical(&cwd.join(piece.dir.as_deref().unwrap_or("")));
+            let within =
+                |file: &String| justless_graph::find::lexical(&dir.join(file)).starts_with(root);
             let read = |file: &String| {
                 within(file)
-                    || crate::agents::outside_file(root, &crate::find::lexical(&dir.join(file)))
+                    || crate::agents::outside_file(
+                        root,
+                        &justless_graph::find::lexical(&dir.join(file)),
+                    )
             };
             match &piece.source {
                 Source::File { file, .. } => read(file),
@@ -217,7 +221,7 @@ impl<'a> Batch<'a> {
         })
     }
 
-    pub(crate) fn compact(&self, ws: &Workspace, input: &Value) -> Option<Value> {
+    pub fn compact(&self, ws: &Workspace, input: &Value) -> Option<Value> {
         let response = &input["tool_response"];
         // The note about a reset directory stays in `stderr` as it is.
         if !crate::postroute::no_stderr(response["stderr"].as_str()?) {
@@ -266,7 +270,7 @@ impl<'a> Batch<'a> {
         let mut start = cwd.clone();
         // `pwd` prints the directory as the shell names it, before links resolve.
         let mut logical =
-            crate::find::lexical(input["cwd"].as_str().map(Path::new).unwrap_or(&ws.cwd));
+            justless_graph::find::lexical(input["cwd"].as_str().map(Path::new).unwrap_or(&ws.cwd));
         if let Some(dir) = self.0.last().and_then(|piece| piece.dir.as_deref()) {
             let entered: PathBuf = Path::new(dir)
                 .components()
@@ -321,7 +325,8 @@ impl<'a> Batch<'a> {
             if !dir.is_dir() || !(leaves || dir.starts_with(&ws.root)) {
                 return None;
             }
-            let named = crate::find::lexical(&logical.join(piece.dir.as_deref().unwrap_or("")));
+            let named =
+                justless_graph::find::lexical(&logical.join(piece.dir.as_deref().unwrap_or("")));
             let place = (dir.as_path(), named.as_path());
             let mut outputs = Vec::new();
             match &piece.source {
@@ -389,8 +394,9 @@ impl<'a> Batch<'a> {
                     outputs.push((None, reads::filter(text.clone(), &piece.filters)?, None));
                 }
                 Source::Pwd => {
-                    let path =
-                        crate::find::lexical(&logical.join(piece.dir.as_deref().unwrap_or("")));
+                    let path = justless_graph::find::lexical(
+                        &logical.join(piece.dir.as_deref().unwrap_or("")),
+                    );
                     let text = format!("{}\n", path.to_str()?);
                     status = 0;
                     outputs.push((None, reads::filter(text, &piece.filters)?, None));
@@ -516,7 +522,7 @@ impl<'a> Batch<'a> {
             .filter(|s| !s.is_empty())
             .map(|s| capture::source_digest(s.as_bytes())[..24].to_owned());
         let ranges = verified.iter().map(|v| v.range.clone()).collect::<Vec<_>>();
-        let config = crate::redact::for_run(ws).ok()?;
+        let config = justless_core::redact::for_run(ws).ok()?;
         if config.is_some_and(|r| matches!(r.text(actual), std::borrow::Cow::Owned(_))) {
             return None;
         }
@@ -622,14 +628,14 @@ fn render(
                 }
                 Source::Search(words) | Source::Grep(grep::Grep { words, .. }) => {
                     let args = words.iter().map(String::as_str).collect::<Vec<_>>();
-                    let mut engine = crate::search::Search::new(&item.dir, &args);
+                    let mut engine = justless_reports::search::Search::new(&item.dir, &args);
                     for (n, line) in text.lines().enumerate() {
                         engine.observe(line, item.range.first_line? + n);
                     }
                     engine.finish(&words[0], limit, None, true).map(|(s, _)| s)
                 }
                 Source::Git(words) if matches!(words[1].as_str(), "show" | "diff") => {
-                    let mut engine = crate::summary::Parser::new("git diff", None);
+                    let mut engine = justless_reports::summary::Parser::new("git diff", None);
                     for (n, line) in text.lines().enumerate() {
                         engine.observe(line, item.range.first_line? + n);
                     }
@@ -827,7 +833,7 @@ mod tests {
         }
         fs::write(root.join("note.txt"), "ok\n").unwrap();
 
-        let ws = crate::workspace::Workspace {
+        let ws = justless_core::workspace::Workspace {
             state: root.join(".justless"),
             origin: root.clone(),
             cwd: root.clone(),
