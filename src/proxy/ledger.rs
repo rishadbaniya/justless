@@ -426,10 +426,18 @@ pub fn report(ws: &Workspace, since_ms: u64, recalled_bytes: u64) -> Result<Opti
         {
             continue;
         }
-        let text = fs::read_to_string(&path)?;
-        for record in text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Record>(line).ok())
+        // A named pipe or a device in a ledger's place is skipped rather than read
+        // forever, and a line that is not UTF-8 is skipped like any other bad line.
+        let mut file = match crate::history::open_regular(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::InvalidInput => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        for record in bytes
+            .split(|&b| b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
             .filter(|record| record.ts >= since_ms)
         {
             report.add(&record);
@@ -720,6 +728,52 @@ mod tests {
         fs::write(proxy.join("requests-2026-11.jsonl"), line(november)).unwrap();
         assert_eq!(report(&ws, november - 1, 0).unwrap().unwrap().requests, 1);
         assert_eq!(report(&ws, january - 1, 0).unwrap().unwrap().requests, 2);
+    }
+
+    #[test]
+    fn reports_skip_corrupt_lines_and_ledgers_that_are_not_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace {
+            root: dir.path().to_owned(),
+            cwd: dir.path().to_owned(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_owned(),
+        };
+        let proxy = ledger_dir(&ws);
+        fs::create_dir_all(&proxy).unwrap();
+        let november = 1_793_836_800_000;
+        let mut text = serde_json::to_vec(&Record {
+            ts: november,
+            path: "messages".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        // A torn line that is not UTF-8 costs that line, never the report.
+        let good = text.clone();
+        text.extend_from_slice(b"\n{\"ts\":\xe2\x80\n");
+        text.extend_from_slice(&good);
+        text.push(b'\n');
+        fs::write(proxy.join("requests-2026-11.jsonl"), text).unwrap();
+        #[cfg(unix)]
+        {
+            // A named pipe in a ledger's place is skipped, not read forever.
+            let made = std::process::Command::new("mkfifo")
+                .arg(proxy.join("requests-2026-12.jsonl"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let requests = report(&ws, november - 1, 0)
+                .map(|report| report.map(|report| report.requests))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(requests);
+        });
+        let requests = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the report blocked on a named pipe");
+        assert_eq!(requests, Ok(Some(2)));
     }
 
     #[test]

@@ -1414,6 +1414,27 @@ fn match_func_header(words: &[Word], index: usize) -> Option<(usize, &str)> {
         .map(|after| (index + 1, after))
 }
 
+/// Whether an archiver is given its password as an argument: `zip -P PASSWORD`,
+/// `zip --password PASSWORD` or `unzip -P PASSWORD`, `-P` also in a group such as
+/// `-rP`, and the glued `-pPASSWORD` or `-hpPASSWORD` of 7-Zip and RAR.
+fn archive_password(name: &str, args: &[Word]) -> bool {
+    args.iter().map(Word::as_str).any(|arg| match name {
+        "zip" | "unzip" => {
+            arg == "--password"
+                || arg.starts_with("--password=")
+                || (arg.len() > 1
+                    && arg.starts_with('-')
+                    && arg[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+                    && arg.contains('P'))
+        }
+        "7z" | "7za" | "7zr" | "7zz" => arg.len() > 2 && arg.starts_with("-p"),
+        "rar" | "unrar" => {
+            (arg.len() > 2 && arg.starts_with("-p")) || (arg.len() > 3 && arg.starts_with("-hp"))
+        }
+        _ => false,
+    })
+}
+
 fn network_at(words: &[Word], root: Option<&Path>, depth: usize) -> bool {
     if depth > MAX_SCREEN_DEPTH {
         return true;
@@ -1564,6 +1585,9 @@ fn network_at(words: &[Word], root: Option<&Path>, depth: usize) -> bool {
             {
                 return true;
             }
+            if archive_password(name, args) {
+                return true;
+            }
             // Drop kubectl invocations that read, write or configure secrets/credentials
             // or dump raw kubeconfig credentials via `kubectl config view --raw`.
             if name == "kubectl" {
@@ -1601,6 +1625,31 @@ fn network_at(words: &[Word], root: Option<&Path>, depth: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_archivers_given_a_password() {
+        let word = concat!("hun", "ter2");
+        for raw in [
+            format!("zip -P {word} out.zip f"),
+            format!("zip -rP {word} out.zip dir"),
+            format!("zip --password {word} out.zip f"),
+            format!("unzip -P {word} out.zip"),
+            format!("unzip -qP {word} out.zip"),
+            format!("7z a -p{word} out.7z f"),
+            format!("unrar x -p{word} a.rar"),
+        ] {
+            assert!(carries_credential(&raw, &[]), "{raw}");
+        }
+        for raw in [
+            "zip -r out.zip dir",
+            "unzip -p out.zip f",
+            "unzip -o out.zip",
+            "7z x out.7z",
+            "7z a -p out.7z f",
+        ] {
+            assert!(!carries_credential(raw, &[]), "{raw}");
+        }
+    }
 
     #[test]
     fn drops_commands_with_credentials() {

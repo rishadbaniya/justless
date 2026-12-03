@@ -975,12 +975,7 @@ impl Shared {
         let Some((key, boundary_id)) = planned.moved_boundary.take() else {
             return;
         };
-        let mut store = lock(&self.store);
-        store.update(&key, now, |c| {
-            if let Some(pos) = c.boundaries.iter().rposition(|id| id == &boundary_id) {
-                c.boundaries.remove(pos);
-            }
-        });
+        lock(&self.store).retract(&key, now, &boundary_id);
     }
 
     fn send_failed(&self, writer: &mut TcpStream, error: SendError) -> io::Result<u16> {
@@ -1198,7 +1193,9 @@ fn handle(
         record.observed = Some(observed.is_some());
     }
     finish(shared, record, planned, observed, candidate, started);
-    relayed.map(|()| keep_alive)
+    // `relay` answers an HTTP/1.0 request with `connection: close`, and without a
+    // length only the end of the connection ends its body.
+    relayed.map(|()| keep_alive && !head.http10)
 }
 
 /// Fills in the ledger record and hands it to the worker.
@@ -1474,5 +1471,58 @@ mod tests {
         assert!(planned.moved_boundary.is_none());
         let store = lock(&shared.store);
         assert_eq!(store.get("toolu_00").unwrap().boundaries, ["toolu_03"]);
+    }
+
+    #[test]
+    fn a_rollback_outlasts_a_save_made_while_the_request_was_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        let (jobs, _rx) = mpsc::channel();
+        let shared = Shared {
+            ws: Workspace {
+                root: dir.path().to_owned(),
+                cwd: dir.path().to_owned(),
+                state: dir.path().join(".justless"),
+                origin: dir.path().to_owned(),
+            },
+            options: plan::Options::default(),
+            archive: false,
+            verbose: false,
+            upstream: Upstream::new("http://127.0.0.1:9").unwrap(),
+            store: Mutex::new(state::Store::load(path.clone())),
+            refused: Mutex::new(HashSet::new()),
+            prefixes: Mutex::new(plan::PrefixTracker::default()),
+            jobs,
+            totals: Arc::new(Mutex::new(Totals::default())),
+            log: Log::open(dir.path().join("proxy.log")),
+            stopping: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        };
+        lock(&shared.store).update("toolu_00", 10, |c| {
+            c.boundaries.push("toolu_03".into());
+            c.boundaries.push("toolu_07".into());
+        });
+        // The state thread saves once a second, so a request that waits on the
+        // upstream usually has its move on disk before it is rolled back.
+        lock(&shared.store).save().unwrap();
+        let mut planned = Planned {
+            moved_boundary: Some(("toolu_00".into(), "toolu_07".into())),
+            ..Default::default()
+        };
+        shared.rollback_boundary(&mut planned, 20);
+        lock(&shared.store).save().unwrap();
+        assert_eq!(
+            lock(&shared.store).get("toolu_00").unwrap().boundaries,
+            ["toolu_03"]
+        );
+        let saved = state::Store::load(path);
+        assert_eq!(saved.get("toolu_00").unwrap().boundaries, ["toolu_03"]);
+        // A boundary pushed again after its rollback is kept.
+        lock(&shared.store).update("toolu_00", 30, |c| c.boundaries.push("toolu_07".into()));
+        lock(&shared.store).save().unwrap();
+        assert_eq!(
+            lock(&shared.store).get("toolu_00").unwrap().boundaries,
+            ["toolu_03", "toolu_07"]
+        );
     }
 }

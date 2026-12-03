@@ -36,6 +36,8 @@ pub struct Store {
     path: PathBuf,
     conversations: HashMap<String, Conversation>,
     calls: HashMap<String, Calls>,
+    /// Boundaries rolled back since the last save, which the file may still hold.
+    retracted: HashMap<String, HashSet<String>>,
     dirty: bool,
 }
 
@@ -50,6 +52,7 @@ impl Store {
             path,
             conversations,
             calls: HashMap::new(),
+            retracted: HashMap::new(),
             dirty: false,
         }
     }
@@ -65,6 +68,20 @@ impl Store {
         let excess = conversation.boundaries.len().saturating_sub(MAX_BOUNDARIES);
         conversation.boundaries.drain(..excess);
         self.dirty = true;
+    }
+
+    /// Takes back the latest push of boundary `id`, here and, at the next save, in
+    /// the file, where an earlier save may have written it.
+    pub fn retract(&mut self, key: &str, now_ms: u64, id: &str) {
+        self.update(key, now_ms, |c| {
+            if let Some(pos) = c.boundaries.iter().rposition(|b| b == id) {
+                c.boundaries.remove(pos);
+            }
+        });
+        self.retracted
+            .entry(key.to_owned())
+            .or_default()
+            .insert(id.to_owned());
     }
 
     pub fn calls(&mut self, key: &str) -> &mut Calls {
@@ -95,6 +112,11 @@ impl Store {
                     merged.boundaries.push(id.clone());
                 }
             }
+            if let Some(retracted) = self.retracted.get(key) {
+                merged
+                    .boundaries
+                    .retain(|id| !retracted.contains(id) || ours.boundaries.contains(id));
+            }
             let excess = merged.boundaries.len().saturating_sub(MAX_BOUNDARIES);
             merged.boundaries.drain(..excess);
             for (model, &start) in &ours.last_start {
@@ -117,6 +139,7 @@ impl Store {
         }
         write_json(&self.path, &saved)?;
         self.conversations = saved.conversations.into_iter().collect();
+        self.retracted.clear();
         self.dirty = false;
         Ok(())
     }
