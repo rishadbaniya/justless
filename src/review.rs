@@ -366,11 +366,92 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize, Option<S
     Some((old_start, old_count, new_start, new_count, context_hint))
 }
 
+/// Reads a path Git printed in double quotes with C-style escapes, as it does
+/// for any name holding a tab, newline, double quote, backslash or other control
+/// byte whatever `core.quotepath` says. Returns the name and the text after it.
+fn take_git_quoted(text: &str) -> Option<(String, &str)> {
+    let body = text.strip_prefix('"')?;
+    let mut bytes = Vec::new();
+    let mut chars = body.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                return Some((
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    &body[at + 1..],
+                ));
+            }
+            '\\' => {
+                let byte = match chars.next()?.1 {
+                    'a' => 0x07,
+                    'b' => 0x08,
+                    't' => b'\t',
+                    'n' => b'\n',
+                    'v' => 0x0b,
+                    'f' => 0x0c,
+                    'r' => b'\r',
+                    '"' => b'"',
+                    '\\' => b'\\',
+                    first @ '0'..='3' => {
+                        let mut value = first as u8 - b'0';
+                        for _ in 0..2 {
+                            let digit = chars.next()?.1;
+                            if !('0'..='7').contains(&digit) {
+                                return None;
+                            }
+                            value = value * 8 + (digit as u8 - b'0');
+                        }
+                        value
+                    }
+                    _ => return None,
+                };
+                bytes.push(byte);
+            }
+            _ => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    None
+}
+
+/// A path on a `rename from` or `rename to` line, unquoted when Git quoted it.
+fn git_header_path(text: &str) -> String {
+    match take_git_quoted(text) {
+        Some((path, "")) => path,
+        _ => text.to_owned(),
+    }
+}
+
 fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?;
-    let rest = rest.strip_prefix("a/")?;
-    let (old, new) = rest.rsplit_once(" b/")?;
-    Some((old.to_owned(), new.to_owned()))
+    let (old, new) = if rest.starts_with('"') {
+        let (old, tail) = take_git_quoted(rest)?;
+        (old, tail.strip_prefix(' ')?.to_owned())
+    } else if let Some(at) = rest.find(" \"") {
+        // An unquoted name holds no double quote, so the first one opens the new name.
+        (rest[..at].to_owned(), rest[at + 1..].to_owned())
+    } else {
+        // Both unquoted. The names are equal unless the file was renamed, and a
+        // rename's own lines name both, so split in the middle when that fits:
+        // a name may hold " b/" itself.
+        let names = rest.strip_prefix("a/")?;
+        let half = names.len().checked_sub(3)? / 2;
+        if let (Some(old), Some(tail)) = (names.get(..half), names.get(half..))
+            && tail.strip_prefix(" b/") == Some(old)
+        {
+            return Some((old.to_owned(), old.to_owned()));
+        }
+        let (old, new) = names.rsplit_once(" b/")?;
+        return Some((old.to_owned(), new.to_owned()));
+    };
+    let new = if new.starts_with('"') {
+        git_header_path(&new)
+    } else {
+        new
+    };
+    Some((
+        old.strip_prefix("a/")?.to_owned(),
+        new.strip_prefix("b/")?.to_owned(),
+    ))
 }
 
 fn collect_diff(workspace: &Workspace, since: &Since) -> Result<Vec<FileDiff>> {
@@ -382,6 +463,13 @@ fn collect_diff(workspace: &Workspace, since: &Since) -> Result<Vec<FileDiff>> {
         "--no-ext-diff",
         "--no-textconv",
         "--ignore-submodules=none",
+        // Plain headers with fixed prefixes and a submodule as one file, whatever
+        // `diff.noprefix`, `diff.mnemonicPrefix`, `color.diff` or `diff.submodule`
+        // say, so every changed file parses.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-color",
+        "--submodule=short",
         "-M",
         "--unified=0",
     ];
@@ -639,9 +727,9 @@ fn parse_unified_diff(patch: &str) -> Vec<FileDiff> {
                 file.similarity = pct.parse().ok();
             }
         } else if let Some(from) = line.strip_prefix("rename from ") {
-            file.old_path = Some(from.to_owned());
+            file.old_path = Some(git_header_path(from));
         } else if let Some(to) = line.strip_prefix("rename to ") {
-            file.path = to.to_owned();
+            file.path = git_header_path(to);
         } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
             file.binary = true;
         }

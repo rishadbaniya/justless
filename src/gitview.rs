@@ -998,10 +998,10 @@ impl Status {
         n: usize,
     ) {
         // A rename/copy names the old and the new path; keep `from` for zero loss.
+        // Any other name holding ` -> ` is the file's own.
         let (from, path) = match raw_path.rsplit_once(" -> ") {
             Some((old, new)) if matches!(kind, "renamed" | "copied") => (Some(old.to_owned()), new),
-            Some((_, new)) => (None, new),
-            None => (None, raw_path),
+            _ => (None, raw_path),
         };
         let idx = state.index();
         self.counts[idx] += 1;
@@ -1060,7 +1060,11 @@ impl Status {
                 }
                 if y != b' ' {
                     // If `x` was a rename (`RM old -> new`), the working-tree edit is on `new`.
-                    let dest = path.rsplit_once(" -> ").map_or(path, |(_, new)| new);
+                    let dest = if matches!(x, b'R' | b'C') {
+                        path.rsplit_once(" -> ").map_or(path, |(_, new)| new)
+                    } else {
+                        path
+                    };
                     self.add(State::Modified, dest, short_change_kind(y), None, n);
                 }
             }
@@ -3064,6 +3068,34 @@ mod tests {
             report.starts_with(
                 "## main...origin/main\n## stash: 3\n0 conflicted · 0 staged · 80 modified · 0 untracked\n"
             ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_status_keeps_whole_names_that_hold_an_arrow() {
+        let status = "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n\tmodified:   notes -> old.txt\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n";
+        let report = view("git status", status, 1024).unwrap();
+        assert!(
+            report.contains("./ 1: notes -> old.txt (modified) [stdout:4]"),
+            "{report}"
+        );
+
+        let mut status = String::from(" M \"notes -> old.txt\"\nRM a.txt -> b.txt\n");
+        for i in 0..40 {
+            status.push_str(&format!("?? scratch/file{i:02}.txt\n"));
+        }
+        let report = view("git status -s", &status, 1024).unwrap();
+        assert!(
+            report.contains("./ 1: \"notes -> old.txt\" (modified) [stdout:1]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("./ 1: b.txt (modified) [stdout:2]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("./ 1: b.txt (renamed from a.txt) [stdout:2]"),
             "{report}"
         );
     }

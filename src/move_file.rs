@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::polyglot::Grammar;
 use crate::syntax_check::{self, Change, Verdict};
-use crate::workspace::{Workspace, lock_state};
+use crate::workspace::{Workspace, display_path, lock_state};
 
 pub fn command() -> Command<'static> {
     Command::new("move")
@@ -4442,29 +4442,36 @@ pub fn render(plan: &MovePlan, revisions: Option<&BTreeMap<String, String>>) -> 
     let _ = writeln!(
         out,
         "[{tag}] {} -> {} ({} · {}, {}{})",
-        plan.old,
-        plan.new,
+        display_path(&plan.old),
+        display_path(&plan.new),
         plan.language,
         plural(plan.files.len(), "file", "files"),
         plural(total, "edit", "edits"),
         if revisions.is_some() { "" } else { " planned" }
     );
     for dir in &plan.created_dirs {
-        let _ = writeln!(out, "creates {dir}/");
+        let _ = writeln!(out, "creates {}/", display_path(dir));
     }
     for file in &plan.files {
         let name = plan.final_path(file);
         let moved = if file.moved { " (moved)" } else { "" };
+        let shown = display_path(name);
         match revisions.and_then(|revisions| revisions.get(name)) {
             Some(revision) => {
-                let _ = writeln!(out, "{name}{moved} · rev {revision}");
+                let _ = writeln!(out, "{shown}{moved} · rev {revision}");
             }
             None => {
-                let _ = writeln!(out, "{name}{moved}");
+                let _ = writeln!(out, "{shown}{moved}");
             }
         }
         for edit in &file.edits {
-            let _ = writeln!(out, "  L{}: {} → {}", edit.line, edit.old, edit.new);
+            let _ = writeln!(
+                out,
+                "  L{}: {} → {}",
+                edit.line,
+                display_path(&edit.old),
+                display_path(&edit.new)
+            );
         }
     }
     if !plan.review.is_empty() {
@@ -4473,12 +4480,15 @@ pub fn render(plan: &MovePlan, revisions: Option<&BTreeMap<String, String>>) -> 
             let _ = writeln!(
                 out,
                 "  {}:{} {}: {}",
-                item.file, item.line, item.specifier, item.reason
+                display_path(&item.file),
+                item.line,
+                display_path(&item.specifier),
+                display_path(&item.reason)
             );
         }
     }
     for note in &plan.notes {
-        let _ = writeln!(out, "note: {note}");
+        let _ = writeln!(out, "note: {}", display_path(note));
     }
     out
 }
