@@ -4145,6 +4145,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     let mut resolved = Vec::new();
     for edit in edits {
         let span = source.resolve(&edit.selector, args.value_of("revision"), true)?;
+        let after = matches!(edit.mode, Mode::After);
         let span = match edit.mode {
             Mode::Replace => span,
             Mode::Before => {
@@ -4157,19 +4158,35 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
             }
         };
         ensure!(!edit.replacement.contains('\0'), "replacement must be text");
-        resolved.push((span, edit.replacement));
+        resolved.push((span, edit.replacement, after));
     }
-    resolved.sort_by_key(|(range, _)| (range.start, range.end));
+    resolved.sort_by_key(|(range, _, _)| (range.start, range.end));
     for pair in resolved.windows(2) {
         ensure!(
             pair[0].0.end <= pair[1].0.start && pair[0].0.start != pair[1].0.start,
             "overlapping edits; batch rejected"
         );
     }
+    // A last line without a newline ends the file, so text inserted after it
+    // starts a line of its own, in the file's line ending, rather than joining
+    // it, unless the text already starts with a line ending.
+    let eol = match source.text.rfind('\n') {
+        Some(i) if source.text[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
     let mut edited = String::new();
     let mut offset = 0;
-    for (range, replacement) in &resolved {
+    for (range, replacement, after) in &mut resolved {
         edited.push_str(&source.text[offset..range.start]);
+        if *after
+            && range.start == source.text.len()
+            && !replacement.is_empty()
+            && !replacement.starts_with(['\n', '\r'])
+            && !edited.is_empty()
+            && !edited.ends_with('\n')
+        {
+            replacement.insert_str(0, eol);
+        }
         edited.push_str(replacement);
         offset = range.end;
     }
@@ -4181,7 +4198,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     let mut shift = 0isize;
     let changes: Vec<Change> = resolved
         .iter()
-        .map(|(range, replacement)| {
+        .map(|(range, replacement, _)| {
             let start = range.start.saturating_add_signed(shift);
             shift += replacement.len() as isize - range.len() as isize;
             Change {
