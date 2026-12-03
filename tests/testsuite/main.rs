@@ -2,6 +2,7 @@
 //! once and their tests run in parallel. `cargo test --test testsuite mcp::` runs one.
 
 mod affected_fixes;
+mod affected_polyglot;
 mod cargo_reports;
 mod codex;
 mod codex_lists;

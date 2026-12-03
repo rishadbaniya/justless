@@ -3166,6 +3166,761 @@ fn split_rspec_segments(path: &str) -> Vec<String> {
     segments
 }
 
+/// The languages whose test runners `test --affected` reaches through the
+/// names one file declares and another can see: Java and Kotlin, C#, PHP,
+/// Elixir and Swift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Family {
+    Jvm,
+    Dotnet,
+    Php,
+    Elixir,
+    Swift,
+}
+
+impl Family {
+    /// The family of a source file. A Swift package manifest is build
+    /// configuration, and so are Gradle's Kotlin scripts (`.kts`).
+    pub(crate) fn of(file: &str) -> Option<Self> {
+        let name = file_name(file);
+        if name == "Package.swift" || name.starts_with("Package@swift") {
+            return None;
+        }
+        match name.rsplit_once('.')?.1 {
+            "java" | "kt" => Some(Self::Jvm),
+            "cs" => Some(Self::Dotnet),
+            "php" => Some(Self::Php),
+            "ex" | "exs" => Some(Self::Elixir),
+            "swift" => Some(Self::Swift),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `file` holds tests or their support code by its language's
+/// conventions: a test file name, a `test`/`tests` directory, Maven and Gradle
+/// `src/test`, a .NET test project such as `App.Tests`, or SwiftPM `Tests`.
+pub(crate) fn is_polyglot_test_file(file: &str) -> bool {
+    let Some(family) = Family::of(file) else {
+        return false;
+    };
+    is_test_file(file)
+        || match family {
+            Family::Jvm => has_dir_segment(file, "src/test/"),
+            Family::Dotnet => file
+                .split('/')
+                .rev()
+                .skip(1)
+                .any(|dir| dir.ends_with("Tests") || dir.ends_with("Test")),
+            Family::Swift => has_dir_segment(file, "Tests/"),
+            Family::Php | Family::Elixir => false,
+        }
+}
+
+/// Framework markers that load a class by reflection or convention rather
+/// than through a name another file writes, such as a Spring `@Service` or an
+/// ASP.NET controller. Tests reach such code without naming it.
+const FRAMEWORK_MARKERS: &[(Family, &str)] = &[
+    (Family::Jvm, "@Component"),
+    (Family::Jvm, "@Service"),
+    (Family::Jvm, "@Repository"),
+    (Family::Jvm, "@Controller"),
+    (Family::Jvm, "@RestController"),
+    (Family::Jvm, "@ControllerAdvice"),
+    (Family::Jvm, "@RestControllerAdvice"),
+    (Family::Jvm, "@Configuration"),
+    (Family::Jvm, "@SpringBootApplication"),
+    (Family::Jvm, "@Named"),
+    (Family::Jvm, "@ApplicationScoped"),
+    (Family::Jvm, "@RequestScoped"),
+    (Family::Jvm, "@Singleton"),
+    (Family::Jvm, "@Path"),
+    (Family::Jvm, "@WebServlet"),
+    (Family::Jvm, "JpaRepository<"),
+    (Family::Jvm, "CrudRepository<"),
+    (Family::Dotnet, "[ApiController"),
+    (Family::Dotnet, ": ControllerBase"),
+    (Family::Dotnet, ": Controller"),
+    (Family::Dotnet, "IRequestHandler<"),
+    (Family::Dotnet, "INotificationHandler<"),
+    (Family::Dotnet, ": Hub"),
+    (Family::Dotnet, ": BackgroundService"),
+    (Family::Dotnet, "IHostedService"),
+    (Family::Dotnet, ": Profile"),
+    (Family::Dotnet, "AbstractValidator<"),
+    (Family::Php, "extends Controller"),
+    (Family::Php, "extends AbstractController"),
+    (Family::Php, "#[Route"),
+    (Family::Php, "@Route("),
+    (Family::Php, "Route::"),
+    (Family::Php, "extends ServiceProvider"),
+    (Family::Php, "implements EventSubscriberInterface"),
+    (Family::Php, "extends Command"),
+    (Family::Php, "#[AsCommand"),
+    (Family::Php, "#[AsEventListener"),
+    (Family::Php, "#[AsMessageHandler"),
+    (Family::Elixir, "use Application"),
+    (Family::Elixir, "Phoenix.Router"),
+    (Family::Elixir, "Phoenix.Endpoint"),
+    (Family::Elixir, ", :router"),
+];
+
+/// What one C#, Java, Kotlin, PHP, Elixir or Swift file declares and names.
+#[derive(Default)]
+struct SourceFacts {
+    /// The package, namespaces or SwiftPM target the file declares into.
+    scopes: Vec<String>,
+    /// Scopes whose names the file sees unqualified: imports with `*`,
+    /// `using` namespaces, Swift modules it imports.
+    visible: Vec<String>,
+    /// Identifier tokens, with the first line each appears on.
+    tokens: HashMap<String, usize>,
+    /// Each name written with a qualifier, such as `Tax` in `com.acme.Tax`
+    /// or `Acme\Money`: the qualifiers it appears with.
+    qualified: HashMap<String, Vec<String>>,
+    /// Names the text declares that the index may not record: Java records,
+    /// enums and annotations, C# extension methods, PHP enums, the protocol
+    /// and types an Elixir `defimpl` implements for.
+    declared: Vec<String>,
+    /// C# `global using` namespaces, which every file in the project sees.
+    global_usings: Vec<String>,
+    /// Elixir aliases: `alias Acme.Billing` makes `Billing` stand for it.
+    aliases: HashMap<String, String>,
+    /// A framework marker and its line.
+    dynamic: Option<(usize, &'static str)>,
+}
+
+/// Records the identifiers and qualified names on one line. `separator`
+/// joins path segments: `.` for most languages, `\` for PHP.
+fn scan_names(line: &str, line_no: usize, family: Family, facts: &mut SourceFacts) {
+    let separator = if family == Family::Php { b'\\' } else { b'.' };
+    let bytes = line.as_bytes();
+    let ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let mut at = 0;
+    while at < bytes.len() {
+        if !ident_start(bytes[at]) || (at > 0 && bytes[at - 1].is_ascii_digit()) {
+            at += 1;
+            continue;
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        loop {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            segments.push(&line[start..at]);
+            if at + 1 < bytes.len() && bytes[at] == separator && ident_start(bytes[at + 1]) {
+                at += 1;
+                continue;
+            }
+            break;
+        }
+        // Elixir module paths are their capitalized segments, and only the
+        // whole path names a module: `Acme.Calc.add` names `Acme.Calc`, not
+        // `Acme`. Its last segment is the token, qualified by the others.
+        if family == Family::Elixir {
+            let modules = segments
+                .iter()
+                .take_while(|segment| segment.starts_with(|c: char| c.is_ascii_uppercase()))
+                .count();
+            if modules == 0 {
+                continue;
+            }
+            let last = segments[modules - 1];
+            facts.tokens.entry(last.to_owned()).or_insert(line_no);
+            if modules > 1 {
+                let qualifier = segments[..modules - 1].join(".");
+                let list = facts.qualified.entry(last.to_owned()).or_default();
+                if !list.contains(&qualifier) {
+                    list.push(qualifier);
+                }
+            }
+            continue;
+        }
+        for (position, segment) in segments.iter().enumerate() {
+            facts.tokens.entry((*segment).to_owned()).or_insert(line_no);
+            if position > 0 {
+                let qualifier = segments[..position].join(".");
+                let list = facts.qualified.entry((*segment).to_owned()).or_default();
+                if !list.contains(&qualifier) {
+                    list.push(qualifier);
+                }
+            }
+        }
+    }
+    // Grouped imports name each member with the shared prefix:
+    // PHP `use Acme\{Tax, Fee as F};`, Elixir `alias Acme.{Tax, Fee}`.
+    let open = if family == Family::Php { "\\{" } else { ".{" };
+    if matches!(family, Family::Php | Family::Elixir)
+        && let Some((head, tail)) = line.split_once(open)
+    {
+        let prefix: String = head
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\\' || c == '.'))
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('\\')
+            .replace('\\', ".");
+        let inner = tail.split('}').next().unwrap_or("");
+        for member in inner.split(',') {
+            let name = member.split_whitespace().next().unwrap_or("");
+            let name = name.trim_start_matches('\\').replace('\\', ".");
+            if prefix.is_empty() || name.is_empty() {
+                continue;
+            }
+            let (qualifier, last) = match name.rsplit_once('.') {
+                Some((more, last)) => (format!("{prefix}.{more}"), last.to_owned()),
+                None => (prefix.clone(), name.clone()),
+            };
+            facts.tokens.entry(last.clone()).or_insert(line_no);
+            let list = facts.qualified.entry(last).or_default();
+            if !list.contains(&qualifier) {
+                list.push(qualifier);
+            }
+        }
+    }
+}
+
+/// Words that follow a declaration keyword without being the declared name,
+/// as in Kotlin `enum class Color` or C# `record struct Point`.
+const DECLARATION_WORDS: &[&str] = &[
+    "class",
+    "struct",
+    "interface",
+    "enum",
+    "record",
+    "object",
+    "trait",
+    "fun",
+    "data",
+    "sealed",
+    "abstract",
+    "open",
+    "static",
+    "final",
+    "readonly",
+    "partial",
+    "public",
+    "private",
+    "protected",
+    "internal",
+];
+
+/// The name after a whole-word `keyword` on a line, such as `Money` in
+/// `public final class Money implements Priced`.
+fn declared_after(line: &str, keyword: &str) -> Option<String> {
+    let mut words = line.split_whitespace();
+    while let Some(word) = words.next() {
+        if word != keyword {
+            continue;
+        }
+        let next = words.next()?;
+        let name: String = next
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        return (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && !DECLARATION_WORDS.contains(&name.as_str()))
+        .then_some(name);
+    }
+    None
+}
+
+/// A dotted or backslashed path at the start of `text`, as `a.b.C` (PHP
+/// namespaces are written with dots here).
+fn leading_path(text: &str) -> String {
+    text.trim_start()
+        .trim_start_matches('\\')
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '\\'))
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', '\\'])
+        .replace('\\', ".")
+}
+
+/// The SwiftPM target a file belongs to: the directory after `Sources` or
+/// `Tests`, or its own directory outside them.
+fn swift_target(file: &str) -> String {
+    let parts: Vec<&str> = file.split('/').collect();
+    for (at, part) in parts.iter().enumerate() {
+        if (*part == "Sources" || *part == "Tests") && at + 2 < parts.len() {
+            return parts[at + 1].to_owned();
+        }
+    }
+    file_dir(file).to_owned()
+}
+
+/// What a file declares and names, read from its text.
+fn source_facts(file: &str, family: Family, text: &str) -> SourceFacts {
+    let mut facts = SourceFacts::default();
+    let mut namespaces: Vec<String> = Vec::new();
+    for (offset, raw) in text.lines().enumerate() {
+        let line_no = offset + 1;
+        let line = raw.trim();
+        // A Swift `import` or a C# `using` of a namespace names a module or
+        // namespace, not a type, though a type may share its name, as the
+        // struct `Calc` in the module `Calc` does.
+        let directive = match family {
+            Family::Swift => {
+                let rest = line.strip_prefix("@testable ").unwrap_or(line);
+                let rest = rest.strip_prefix("@_exported ").unwrap_or(rest);
+                rest.starts_with("import ")
+            }
+            Family::Dotnet => {
+                let rest = line.strip_prefix("global ").unwrap_or(line);
+                rest.strip_prefix("using ").is_some_and(|rest| {
+                    !rest.starts_with("static ") && !rest.contains('=') && !rest.contains('(')
+                })
+            }
+            _ => false,
+        };
+        if !directive {
+            scan_names(raw, line_no, family, &mut facts);
+        }
+        if facts.dynamic.is_none()
+            && let Some((_, marker)) = FRAMEWORK_MARKERS.iter().find(|(owner, marker)| {
+                *owner == family
+                    && line.find(marker).is_some_and(|at| {
+                        // A marker word ends there: `@Service`, not `@ServiceLoader`.
+                        let after = line[at + marker.len()..].chars().next();
+                        marker.ends_with(['<', '(', '['])
+                            || after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    })
+            })
+        {
+            facts.dynamic = Some((line_no, marker));
+        }
+        match family {
+            Family::Jvm => {
+                if let Some(rest) = line.strip_prefix("package ") {
+                    facts.scopes.push(leading_path(rest));
+                } else if let Some(rest) = line.strip_prefix("import ") {
+                    let rest = rest.strip_prefix("static ").unwrap_or(rest).trim();
+                    if let Some(package) = rest.trim_end_matches(';').trim().strip_suffix(".*") {
+                        facts.visible.push(leading_path(package));
+                    }
+                }
+                for keyword in [
+                    "class",
+                    "interface",
+                    "enum",
+                    "record",
+                    "@interface",
+                    "object",
+                ] {
+                    if let Some(name) = declared_after(line, keyword) {
+                        facts.declared.push(name);
+                    }
+                }
+            }
+            Family::Dotnet => {
+                let directive = line.strip_prefix("global ").unwrap_or(line);
+                if let Some(rest) = directive.strip_prefix("using ")
+                    && rest.trim_end().ends_with(';')
+                    && !rest.starts_with("var ")
+                    && !rest.starts_with('(')
+                {
+                    let rest = rest.strip_prefix("static ").unwrap_or(rest);
+                    // `using Alias = Acme.Calculator;` names its target.
+                    let target = rest.split_once('=').map_or(rest, |(_, target)| target);
+                    let path = leading_path(target);
+                    if !path.is_empty() {
+                        if line.starts_with("global ") {
+                            facts.global_usings.push(path.clone());
+                        }
+                        facts.visible.push(path);
+                    }
+                } else if let Some(rest) = line.strip_prefix("namespace ") {
+                    let name = leading_path(rest);
+                    if !name.is_empty() {
+                        // Nested block namespaces join their parents; count
+                        // either reading, as braces are not followed here.
+                        for outer in &namespaces {
+                            facts.scopes.push(format!("{outer}.{name}"));
+                        }
+                        facts.scopes.push(name.clone());
+                        namespaces.push(name);
+                    }
+                }
+                for keyword in ["class", "struct", "interface", "enum", "record", "delegate"] {
+                    if let Some(name) = declared_after(line, keyword) {
+                        facts.declared.push(name);
+                    }
+                }
+                // Extension methods: callers name the method, never its class.
+                if line.contains("static ")
+                    && line.contains("(this ")
+                    && let Some((head, _)) = line.split_once("(this ")
+                    && let Some(name) = head.split_whitespace().last()
+                {
+                    facts
+                        .declared
+                        .push(name.split('<').next().unwrap_or(name).to_owned());
+                }
+            }
+            Family::Php => {
+                if let Some(rest) = line.strip_prefix("namespace ") {
+                    facts.scopes.push(leading_path(rest));
+                }
+                for keyword in ["class", "interface", "trait", "enum"] {
+                    if let Some(name) = declared_after(line, keyword) {
+                        facts.declared.push(name);
+                    }
+                }
+            }
+            Family::Elixir => {
+                if let Some(rest) = line.strip_prefix("alias ") {
+                    let path = leading_path(rest);
+                    if !rest.contains('{') && !path.is_empty() {
+                        let short = rest
+                            .split_once("as:")
+                            .map(|(_, alias)| leading_path(alias))
+                            .unwrap_or_else(|| path.rsplit('.').next().unwrap_or(&path).to_owned());
+                        facts.aliases.insert(short, path);
+                    } else if let Some((head, tail)) = rest.split_once(".{") {
+                        let prefix = leading_path(head);
+                        for member in tail.split('}').next().unwrap_or("").split(',') {
+                            let member = leading_path(member);
+                            if let Some(short) = member.rsplit('.').next()
+                                && !short.is_empty()
+                            {
+                                facts
+                                    .aliases
+                                    .insert(short.to_owned(), format!("{prefix}.{member}"));
+                            }
+                        }
+                    }
+                }
+                // `defimpl Proto, for: Type`: calls through the protocol, or
+                // with the type, reach the implementation.
+                if let Some(rest) = line.strip_prefix("defimpl ") {
+                    let head = rest.split(" do").next().unwrap_or(rest);
+                    for part in head.split([',', '[', ']']) {
+                        let part = part.trim().trim_start_matches("for:").trim();
+                        let path = leading_path(part);
+                        if path.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            facts.declared.push(path);
+                        }
+                    }
+                }
+            }
+            Family::Swift => {
+                let rest = line.strip_prefix("@testable ").unwrap_or(line);
+                let rest = rest.strip_prefix("@_exported ").unwrap_or(rest);
+                if let Some(rest) = rest.strip_prefix("import ") {
+                    // `import struct Calc.Box` imports from the module `Calc`.
+                    let words: Vec<&str> = rest.split_whitespace().collect();
+                    if let Some(module) = words.last() {
+                        let module = module.split('.').next().unwrap_or(module);
+                        facts.visible.push(module.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    match family {
+        Family::Swift => facts.scopes.push(swift_target(file)),
+        Family::Elixir => {}
+        _ if facts.scopes.is_empty() => facts.scopes.push(String::new()),
+        _ => {}
+    }
+    facts
+}
+
+/// Static references between C#, Java, Kotlin, PHP, Elixir and Swift files:
+/// a file links to another when it names a type, function or module the other
+/// declares and can see it, through its package, namespace, module or an
+/// import, or writes the name qualified.
+#[derive(Default)]
+pub(crate) struct TypeGraph {
+    /// `declaring file -> [files that name what it declares]`.
+    pub refs: BTreeMap<String, Vec<ModuleEdge>>,
+    /// Files a framework loads by reflection or convention, with the marker.
+    pub dynamic: Vec<(String, usize, &'static str)>,
+}
+
+impl TypeGraph {
+    pub(crate) fn build(workspace: &Workspace, index: &Index) -> Self {
+        let mut graph = Self::default();
+        let files: Vec<(&String, Family)> = index
+            .files
+            .keys()
+            .filter_map(|file| Some((file, Family::of(file)?)))
+            .collect();
+        // What the index records each file declaring, as names below the
+        // namespaces it also records: C# `Acme.App::Calculator` is
+        // `Calculator` in `Acme.App`.
+        let mut modules = HashMap::<&str, Vec<&str>>::new();
+        for definition in &index.definitions {
+            let file = definition.location.file.as_str();
+            if definition.kind == "module"
+                && matches!(Family::of(file), Some(Family::Dotnet | Family::Php))
+            {
+                modules.entry(file).or_default().push(name(definition));
+            }
+        }
+        let mut indexed = HashMap::<&str, Vec<String>>::new();
+        let mut namespaces = HashMap::<&str, Vec<String>>::new();
+        for definition in &index.definitions {
+            let file = definition.location.file.as_str();
+            let Some(family) = Family::of(file) else {
+                continue;
+            };
+            if matches!(definition.kind.as_str(), "file" | "import" | "imports") {
+                continue;
+            }
+            let qualified = name(definition);
+            if family == Family::Elixir {
+                if matches!(definition.kind.as_str(), "module" | "protocol") {
+                    indexed
+                        .entry(file)
+                        .or_default()
+                        .push(qualified.replace("::", "."));
+                }
+                continue;
+            }
+            if definition.kind == "module" {
+                namespaces
+                    .entry(file)
+                    .or_default()
+                    .push(qualified.replace("::", ".").replace('\\', "."));
+                continue;
+            }
+            let below = modules
+                .get(file)
+                .into_iter()
+                .flatten()
+                .filter_map(|module| {
+                    qualified
+                        .strip_prefix(*module)
+                        .and_then(|rest| rest.strip_prefix("::"))
+                })
+                .min_by_key(|rest| rest.len())
+                .unwrap_or(qualified);
+            indexed.entry(file).or_default().push(below.to_owned());
+        }
+        let mut facts: Vec<SourceFacts> = Vec::with_capacity(files.len());
+        let mut global_usings = BTreeSet::<String>::new();
+        for (file, family) in &files {
+            let text = read_source(workspace, file).unwrap_or_default();
+            let mut fact = source_facts(file, *family, &text);
+            if let Some(list) = namespaces.get(file.as_str()) {
+                for namespace in list {
+                    if !fact.scopes.contains(namespace) {
+                        fact.scopes.push(namespace.clone());
+                    }
+                }
+                fact.scopes.retain(|scope| !scope.is_empty());
+            }
+            global_usings.extend(fact.global_usings.iter().cloned());
+            if let Some((line, marker)) = fact.dynamic
+                && !is_polyglot_test_file(file)
+            {
+                graph.dynamic.push(((*file).clone(), line, marker));
+            }
+            facts.push(fact);
+        }
+        // Project files add global usings too: `<Using Include="Acme.Core" />`.
+        for file in index.files.keys().filter(|file| file.ends_with(".csproj")) {
+            let Some(text) = read_source(workspace, file) else {
+                continue;
+            };
+            for part in text.split("<Using ").skip(1) {
+                if let Some(rest) = part.split("Include=\"").nth(1)
+                    && let Some(value) = rest.split('"').next()
+                {
+                    global_usings.insert(value.to_owned());
+                }
+            }
+        }
+        // Declared names: (family, name) -> [(file index, scopes)].
+        let mut declared = HashMap::<(Family, String), Vec<usize>>::new();
+        for (at, (file, family)) in files.iter().enumerate() {
+            let mut names = BTreeSet::<String>::new();
+            let records = indexed.get(file.as_str()).map_or(&[][..], Vec::as_slice);
+            let types: HashSet<&str> = records
+                .iter()
+                .filter(|name| !name.contains("::"))
+                .map(String::as_str)
+                .collect();
+            for record in records {
+                if *family == Family::Elixir {
+                    names.insert(record.clone());
+                    continue;
+                }
+                let mut parts = record.split("::");
+                let first = parts.next().unwrap_or_default();
+                names.insert(first.to_owned());
+                // Swift extension members: callers name the member, not
+                // always the extended type, such as `mySum` on a Collection.
+                if *family == Family::Swift
+                    && !types.contains(first)
+                    && let Some(last) = record.rsplit("::").next()
+                {
+                    names.insert(last.to_owned());
+                }
+            }
+            if *family == Family::Jvm && file.ends_with(".kt") {
+                // Kotlin top-level functions compile into `<File>Kt` for Java callers.
+                let stem = file_name(file).trim_end_matches(".kt");
+                names.insert(format!("{stem}Kt"));
+            }
+            names.extend(facts[at].declared.iter().cloned());
+            for name in names {
+                if name.is_empty() {
+                    continue;
+                }
+                declared.entry((*family, name)).or_default().push(at);
+            }
+        }
+        for (from, (file, family)) in files.iter().enumerate() {
+            let fact = &facts[from];
+            let mut visible: HashSet<&str> = fact.visible.iter().map(String::as_str).collect();
+            match family {
+                Family::Dotnet => {
+                    visible.insert("");
+                    visible.extend(global_usings.iter().map(String::as_str));
+                    for scope in &fact.scopes {
+                        visible.insert(scope);
+                        // Code in `Acme.App.Tests` sees `Acme.App` and `Acme`.
+                        let mut rest = scope.as_str();
+                        while let Some((outer, _)) = rest.rsplit_once('.') {
+                            visible.insert(outer);
+                            rest = outer;
+                        }
+                    }
+                }
+                Family::Php | Family::Elixir => {
+                    visible.insert("");
+                    visible.extend(fact.scopes.iter().map(String::as_str));
+                }
+                Family::Jvm | Family::Swift => {
+                    visible.extend(fact.scopes.iter().map(String::as_str));
+                }
+            }
+            let mut seen = HashSet::<usize>::new();
+            let mut tokens: Vec<(&String, &usize)> = fact.tokens.iter().collect();
+            tokens.sort_by_key(|(token, line)| (**line, token.as_str()));
+            for (token, line) in tokens {
+                let Some(owners) = declared.get(&(*family, token.clone())) else {
+                    continue;
+                };
+                for &owner in owners {
+                    if owner == from || seen.contains(&owner) {
+                        continue;
+                    }
+                    let (owner_file, _) = files[owner];
+                    let owner_facts = &facts[owner];
+                    let (scopes, short) = if *family == Family::Elixir {
+                        // An Elixir module `Acme.Calc` is `Calc` under `Acme`.
+                        match token.rsplit_once('.') {
+                            Some((scope, short)) => (vec![scope.to_owned()], short),
+                            None => (vec![String::new()], token.as_str()),
+                        }
+                    } else {
+                        (owner_facts.scopes.clone(), token.as_str())
+                    };
+                    let qualifiers = fact.qualified.get(short);
+                    let bound = scopes.iter().any(|scope| {
+                        visible.contains(scope.as_str())
+                            || qualifiers.is_some_and(|list| {
+                                list.iter().any(|qualifier| {
+                                    scope == qualifier || scope.ends_with(&format!(".{qualifier}"))
+                                })
+                            })
+                    });
+                    if bound {
+                        seen.insert(owner);
+                        graph
+                            .refs
+                            .entry(owner_file.clone())
+                            .or_default()
+                            .push(ModuleEdge {
+                                from: (*file).clone(),
+                                line: *line,
+                                kind: "names",
+                            });
+                    }
+                }
+            }
+            // Elixir modules are named whole: `Acme.Calc.add` or, after
+            // `alias Acme.Calc`, `Calc.add`.
+            if *family == Family::Elixir {
+                let mut names = Vec::<(usize, String)>::new();
+                for (alias, target) in &fact.aliases {
+                    if let Some(&line) = fact.tokens.get(alias) {
+                        names.push((line, target.clone()));
+                    }
+                }
+                for (short, qualifiers) in &fact.qualified {
+                    let line = fact.tokens.get(short).copied().unwrap_or(1);
+                    for qualifier in qualifiers {
+                        let (head, rest) = match qualifier.split_once('.') {
+                            Some((head, rest)) => (head, Some(rest)),
+                            None => (qualifier.as_str(), None),
+                        };
+                        // `Billing.Invoice` after `alias Acme.Billing`.
+                        let full = match (fact.aliases.get(head), rest) {
+                            (Some(target), Some(rest)) => format!("{target}.{rest}.{short}"),
+                            (Some(target), None) => format!("{target}.{short}"),
+                            (None, _) => format!("{qualifier}.{short}"),
+                        };
+                        names.push((line, full));
+                    }
+                }
+                names.sort();
+                for (line, full) in names {
+                    for &owner in declared.get(&(*family, full)).into_iter().flatten() {
+                        if owner != from && seen.insert(owner) {
+                            graph.refs.entry(files[owner].0.clone()).or_default().push(
+                                ModuleEdge {
+                                    from: (*file).clone(),
+                                    line,
+                                    kind: "names",
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        graph
+    }
+
+    /// Test files reached from `starts` through names, and the other files on
+    /// the way. Unlike imports, a test file's names can be used by another
+    /// test file, such as a base class, so the walk continues through them.
+    pub(crate) fn reach_from(&self, starts: &[String]) -> ModuleReach {
+        let mut reach = ModuleReach::default();
+        let mut visited = HashSet::<&str>::with_capacity(starts.len().max(8));
+        let mut queue = VecDeque::<(&str, String)>::new();
+        for start in starts {
+            if visited.insert(start.as_str()) {
+                queue.push_back((start.as_str(), String::new()));
+            }
+        }
+        while let Some((current, prefix_why)) = queue.pop_front() {
+            for edge in self.refs.get(current).into_iter().flatten() {
+                if !visited.insert(edge.from.as_str()) {
+                    continue;
+                }
+                let why = join_why(
+                    &prefix_why,
+                    &format!("{} at {}:{} → {current}", edge.kind, edge.from, edge.line),
+                );
+                if is_polyglot_test_file(&edge.from) {
+                    reach
+                        .test_files
+                        .insert(edge.from.clone(), (edge.line, why.clone()));
+                } else {
+                    reach.reached_files.insert(edge.from.clone());
+                }
+                queue.push_back((edge.from.as_str(), why));
+            }
+        }
+        reach
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3385,5 +4140,83 @@ mod tests {
         );
         let (cmds, _) = commands(&workspace, &index, &found_tests, &found_files);
         assert_eq!(cmds, ["bundle exec rspec spec/billing/order_spec.rb"]);
+    }
+
+    #[test]
+    fn type_graph_links_files_by_the_types_and_modules_they_name() {
+        let (_dir, workspace, index) = write_repo(&[
+            // C#: a namespace directive names no type.
+            (
+                "src/Calc.cs",
+                "namespace Acme;\n\npublic class Calc\n{\n    public int Add(int a, int b) => a + b;\n}\n",
+            ),
+            (
+                "src/Fee.cs",
+                "namespace Acme;\n\npublic class Fee\n{\n    public int Flat() => 1;\n}\n",
+            ),
+            (
+                "tests/CalcTests.cs",
+                "using Xunit;\nusing Acme;\n\nnamespace Acme.Tests;\n\npublic class CalcTests\n{\n    [Fact]\n    public void Adds() => Assert.Equal(2, new Calc().Add(1, 1));\n}\n",
+            ),
+            // Swift: importing a module names none of its types.
+            (
+                "Sources/Calc/Calc.swift",
+                "public struct Calc {\n    public init() {}\n}\n",
+            ),
+            (
+                "Sources/Calc/Fee.swift",
+                "public struct Fee {\n    public init() {}\n}\n",
+            ),
+            (
+                "Tests/CalcTests/FeeTests.swift",
+                "import XCTest\n@testable import Calc\n\nfinal class FeeTests: XCTestCase {\n    func testFlat() {\n        _ = Fee()\n    }\n}\n",
+            ),
+            // Elixir: a module is named by its whole path, or by its alias.
+            (
+                "lib/calc.ex",
+                "defmodule Calc do\n  def add(a, b), do: a + b\nend\n",
+            ),
+            (
+                "lib/calc/fmt.ex",
+                "defmodule Calc.Fmt do\n  def show(x), do: to_string(x)\nend\n",
+            ),
+            (
+                "test/calc/fmt_test.exs",
+                "defmodule Calc.FmtTest do\n  use ExUnit.Case\n\n  test \"shows\" do\n    assert Calc.Fmt.show(1) == \"1\"\n  end\nend\n",
+            ),
+            (
+                "test/alias_test.exs",
+                "defmodule AliasTest do\n  use ExUnit.Case\n  alias Calc.Fmt\n\n  test \"shows\" do\n    assert Fmt.show(1) == \"1\"\n  end\nend\n",
+            ),
+        ]);
+        let graph = TypeGraph::build(&workspace, &index);
+        let from = |declaring: &str| -> Vec<&str> {
+            let mut files: Vec<&str> = graph
+                .refs
+                .get(declaring)
+                .into_iter()
+                .flatten()
+                .map(|edge| edge.from.as_str())
+                .collect();
+            files.sort_unstable();
+            files.dedup();
+            files
+        };
+        assert_eq!(from("src/Calc.cs"), ["tests/CalcTests.cs"]);
+        assert!(from("src/Fee.cs").is_empty(), "{:?}", from("src/Fee.cs"));
+        assert_eq!(
+            from("Sources/Calc/Fee.swift"),
+            ["Tests/CalcTests/FeeTests.swift"]
+        );
+        assert!(
+            from("Sources/Calc/Calc.swift").is_empty(),
+            "{:?}",
+            from("Sources/Calc/Calc.swift")
+        );
+        assert_eq!(
+            from("lib/calc/fmt.ex"),
+            ["test/alias_test.exs", "test/calc/fmt_test.exs"]
+        );
+        assert!(from("lib/calc.ex").is_empty(), "{:?}", from("lib/calc.ex"));
     }
 }

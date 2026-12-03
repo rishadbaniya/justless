@@ -213,7 +213,7 @@ fn units(count: usize, noun: &str) -> String {
     if count == 1 {
         noun.to_owned()
     } else {
-        format!("{noun}s")
+        selection::plural_noun(noun)
     }
 }
 
@@ -492,6 +492,13 @@ fn run_step(
     println!("Run: {echoed}");
     std::io::stdout().flush()?;
     let before = run_ids(workspace);
+    // Maven and Gradle write JUnit XML reports, which say what ran when the
+    // console does not, as Gradle's when every test passes.
+    let reports = runners::report_dir(plan.runner).map(|directory| {
+        let path = selection::runner_dir(workspace, &plan.cwd).join(directory);
+        let stamps = runners::report_stamps(&path);
+        (path, stamps)
+    });
     let started = Instant::now();
     let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
     let status = match capture::execute(
@@ -562,6 +569,9 @@ fn run_step(
             }
         }
         outcome.run = Some(id);
+    }
+    if let Some((path, stamps)) = &reports {
+        runners::merge_reports(&mut outcome.tally, path, stamps);
     }
     Ok(outcome)
 }
@@ -805,6 +815,72 @@ fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> 
     (outcome.status == 0 && tally.known) || tally.no_tests_matched
 }
 
+/// Why a filtered step of a C#, Java, Kotlin, PHP, Elixir or Swift runner
+/// says nothing about the tests it selected: the runner reported that the
+/// filter matched nothing, ran no test or left a selected class out, or it
+/// passed without a count Justless could read. A failing test or a build
+/// error is a result, and stands.
+fn polyglot_mismatch(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> Option<String> {
+    if step.kind != StepKind::Filtered
+        || outcome.unavailable.is_some()
+        || !runner.runner.is_polyglot()
+    {
+        return None;
+    }
+    let tally = &outcome.tally;
+    let label = runner.runner.label();
+    if !tally.failed.is_empty() || tally.errors > 0 {
+        return None;
+    }
+    if tally.no_tests_matched {
+        return Some(format!(
+            "{label} reported that no test matched the selection"
+        ));
+    }
+    if outcome.status != 0 {
+        return None;
+    }
+    if !tally.known {
+        return Some(format!(
+            "{label} passed without a test count Justless could read"
+        ));
+    }
+    if tally.ran == 0 && tally.ignored == 0 {
+        return Some(format!("{label} ran no tests for the selection"));
+    }
+    let reported: Vec<&String> = tally.names.get("*").into_iter().flatten().collect();
+    if reported.is_empty() {
+        return None;
+    }
+    let missing: Vec<&String> = step
+        .names
+        .get("*")
+        .into_iter()
+        .flatten()
+        .filter(|selected| {
+            !reported
+                .iter()
+                .any(|name| ran_as(runner.runner, name, selected))
+        })
+        .collect();
+    let first = missing.first()?;
+    Some(format!(
+        "{label} reported no result for {} of the selected classes, such as {first}",
+        missing.len()
+    ))
+}
+
+/// Whether a class a runner reported is the selected class or one nested in
+/// it: Java `Outer$Inner`, C# `Outer+Inner`. SwiftPM selects `Target.Type`,
+/// which XCTest on Linux reports as the type alone.
+fn ran_as(kind: Kind, reported: &str, selected: &str) -> bool {
+    reported == selected
+        || reported
+            .strip_prefix(selected)
+            .is_some_and(|rest| rest.starts_with(['.', '$', '+', '/']))
+        || (kind == Kind::Swift && selected.rsplit('.').next() == Some(reported))
+}
+
 /// A passing filtered Jest, Vitest or Bun step that reported running fewer test
 /// files than it was given, as `(ran, selected)`: a selected file did not run,
 /// so the step's pass says nothing about it.
@@ -930,6 +1006,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                 file_runner_missed(runner, step, &outcome)
             };
             let not_found = outcome.tally.not_found.len();
+            let mismatch = polyglot_mismatch(runner, step, &outcome);
             result.record(
                 outcome,
                 &kind,
@@ -938,8 +1015,37 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
                     || collected_none
                     || nextest_rejected
                     || file_zero_ran
-                    || file_missed.is_some()),
+                    || file_missed.is_some()
+                    || mismatch.is_some()),
             );
+            if let Some(message) = mismatch {
+                // The full suite replaces the subset: its status and counts
+                // are the result, and no later subset step needs to run.
+                result.note(format!(
+                    "runner-mismatch: {message}; running the full suite"
+                ));
+                result.mode = Mode::Full;
+                result.reasons.push(Reason {
+                    code: "runner-mismatch",
+                    message,
+                });
+                result.status = 0;
+                result.ran = 0;
+                result.known = false;
+                result.failed.clear();
+                result.failures.clear();
+                let argv = runner.base.clone();
+                let outcome = run_step(
+                    workspace,
+                    runner,
+                    Mode::Full,
+                    &argv,
+                    &echoed(&argv),
+                    options,
+                )?;
+                result.record(outcome, "full", &argv, true);
+                break;
+            }
             if let Some((count, argv)) = widen {
                 result.note(format!(
                     "widened: {} reported no result under their test names; running their {} in full",
@@ -1832,6 +1938,169 @@ mod tests {
             0,
             "00:01 +3: All tests passed!\n",
             ""
+        ));
+    }
+
+    #[test]
+    fn polyglot_subsets_widen_unless_a_test_failed_or_the_build_broke() {
+        let check = |kind: Kind, status: i32, out: &str, names: &[&str]| {
+            let plan = runner_plan(kind, &[kind.label()]);
+            let step = filtered(&[("*", names)], &[kind.label(), "selected"]);
+            let outcome = Outcome {
+                status,
+                run: None,
+                tally: runners::tally(kind, out, ""),
+                elapsed_ms: 0,
+                shown: 0,
+                raw: 0,
+                unavailable: None,
+            };
+            polyglot_mismatch(&plan, &step, &outcome)
+        };
+        // A filter the runner says matched nothing widens, whatever its
+        // status, and so does a run that counted no test.
+        for (kind, status, out) in [
+            (
+                Kind::Maven,
+                1,
+                "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test (default-test) on project billing: No tests matching pattern \"com.acme.TaxTest\" were executed! (Set -Dsurefire.failIfNoSpecifiedTests=false to ignore this error.) -> [Help 1]\n",
+            ),
+            (
+                Kind::Gradle,
+                1,
+                "Execution failed for task ':test'.\n> No tests found for given includes: [com.acme.TaxTest](--tests filter)\n",
+            ),
+            (
+                Kind::Dotnet,
+                0,
+                "No test matches the given testcase filter `FullyQualifiedName~Acme.CalcTests` in /r/bin/App.Tests.dll\n",
+            ),
+            (Kind::Phpunit, 0, "No tests executed!\n"),
+            (Kind::Mix, 0, "There are no tests to run\n"),
+            (Kind::Swift, 0, "warning: No matching test cases were run\n"),
+            (
+                Kind::Mix,
+                0,
+                "Finished in 0.01 seconds\n0 tests, 0 failures\n",
+            ),
+            (
+                Kind::Swift,
+                0,
+                "\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds\n",
+            ),
+            (
+                Kind::Dotnet,
+                0,
+                "Passed!  - Failed:     0, Passed:     0, Skipped:     0, Total:     0, Duration: 1 ms - App.Tests.dll (net8.0)\n",
+            ),
+        ] {
+            let why = check(kind, status, out, &[]);
+            assert_eq!(
+                why,
+                Some(format!(
+                    "{} reported that no test matched the selection",
+                    kind.label()
+                )),
+                "{out}"
+            );
+        }
+        // A pass Justless cannot count says nothing about the selection.
+        assert_eq!(
+            check(Kind::Gradle, 0, "BUILD SUCCESSFUL in 1s\n", &[]).as_deref(),
+            Some("gradle passed without a test count Justless could read")
+        );
+        // A selected class with no reported result widens; a nested class
+        // reports for the class that holds it.
+        let maven = "[INFO] Running com.acme.TaxTest$Inner\n[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.01 s -- in com.acme.TaxTest$Inner\n[INFO] Results:\n[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0\n";
+        assert_eq!(check(Kind::Maven, 0, maven, &["com.acme.TaxTest"]), None);
+        assert_eq!(
+            check(
+                Kind::Maven,
+                0,
+                maven,
+                &["com.acme.TaxTest", "com.acme.FeeTest"]
+            )
+            .as_deref(),
+            Some(
+                "maven reported no result for 1 of the selected classes, such as com.acme.FeeTest"
+            )
+        );
+        let dotnet = "  Passed Acme.Tests.CalcTests+Nested.Adds [1 ms]\nPassed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 1 ms - App.Tests.dll (net8.0)\n";
+        assert_eq!(
+            check(Kind::Dotnet, 0, dotnet, &["Acme.Tests.CalcTests"]),
+            None
+        );
+        assert!(check(Kind::Dotnet, 0, dotnet, &["Acme.Tests.Calc"]).is_some());
+        // At the console logger's default verbosity only skipped and failed
+        // tests are listed: the classes it names are not all that ran.
+        let quiet = "  Skipped Acme.Tests.FeeTests.Slow [1 ms]\nPassed!  - Failed:     0, Passed:     1, Skipped:     1, Total:     2, Duration: 1 ms - App.Tests.dll (net8.0)\n";
+        assert_eq!(
+            check(
+                Kind::Dotnet,
+                0,
+                quiet,
+                &["Acme.Tests.CalcTests", "Acme.Tests.FeeTests"]
+            ),
+            None
+        );
+        // Failing tests and build errors are the runner's result: no widening.
+        assert_eq!(
+            check(
+                Kind::Mix,
+                2,
+                "  1) test adds (CalcTest)\n\n1 test, 1 failure\n",
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                Kind::Maven,
+                1,
+                "[ERROR] COMPILATION ERROR : \n[ERROR] Tax.java:[3,1] cannot find symbol\n",
+                &[]
+            ),
+            None
+        );
+        // A failing status with tests counted stands as the runner's result.
+        assert_eq!(
+            check(Kind::Phpunit, 1, "OK (2 tests, 2 assertions)\n", &[]),
+            None
+        );
+        // Unfiltered steps and other runners are left to their own checks.
+        let plan = runner_plan(Kind::Mix, &["mix", "test"]);
+        let mut full = filtered(&[], &["mix", "test"]);
+        full.kind = StepKind::Full;
+        let outcome = Outcome {
+            status: 0,
+            run: None,
+            tally: runners::tally(Kind::Mix, "There are no tests to run\n", ""),
+            elapsed_ms: 0,
+            shown: 0,
+            raw: 0,
+            unavailable: None,
+        };
+        assert_eq!(polyglot_mismatch(&plan, &full, &outcome), None);
+        let pytest = runner_plan(Kind::Pytest, &["pytest"]);
+        let step = filtered(&[], &["pytest", "tests/test_a.py"]);
+        assert_eq!(polyglot_mismatch(&pytest, &step, &outcome), None);
+
+        assert!(ran_as(Kind::Swift, "CalcTests", "CalcTests.CalcTests"));
+        assert!(!ran_as(Kind::Maven, "TaxTest", "com.acme.TaxTest"));
+        assert!(ran_as(
+            Kind::Gradle,
+            "com.acme.TaxTest$Inner",
+            "com.acme.TaxTest"
+        ));
+        assert!(ran_as(
+            Kind::Gradle,
+            "com.acme.TaxTest.Nested",
+            "com.acme.TaxTest"
+        ));
+        assert!(!ran_as(
+            Kind::Gradle,
+            "com.acme.TaxTestOther",
+            "com.acme.TaxTest"
         ));
     }
 }

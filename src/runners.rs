@@ -32,11 +32,17 @@ pub(crate) enum Kind {
     DartTest,
     Rspec,
     Go,
+    Dotnet,
+    Maven,
+    Gradle,
+    Phpunit,
+    Mix,
+    Swift,
     Command,
 }
 
 impl Kind {
-    const META: [(Self, &'static str, &'static str); 13] = [
+    const META: [(Self, &'static str, &'static str); 19] = [
         (Self::Cargo, "cargo", "cargo test"),
         (Self::Nextest, "cargo nextest", "cargo nextest"),
         (Self::Pytest, "pytest", "pytest"),
@@ -49,6 +55,12 @@ impl Kind {
         (Self::DartTest, "dart test", "dart test"),
         (Self::Rspec, "rspec", "rspec"),
         (Self::Go, "go", "go test"),
+        (Self::Dotnet, "dotnet test", "dotnet test"),
+        (Self::Maven, "maven", "mvn test"),
+        (Self::Gradle, "gradle", "gradle test"),
+        (Self::Phpunit, "phpunit", "phpunit"),
+        (Self::Mix, "mix test", "mix test"),
+        (Self::Swift, "swift test", "swift test"),
         (Self::Command, "command", ""),
     ];
 
@@ -63,10 +75,12 @@ impl Kind {
 
     /// What one selected unit is for this runner.
     pub fn unit(self) -> &'static str {
-        if self.is_js() || self == Self::DartTest {
+        if self.is_js() || matches!(self, Self::DartTest | Self::Phpunit | Self::Mix) {
             "test file"
         } else if self == Self::Rspec {
             "spec file"
+        } else if self.selects_classes() {
+            "test class"
         } else {
             "test"
         }
@@ -74,6 +88,23 @@ impl Kind {
 
     pub fn is_cargo(self) -> bool {
         matches!(self, Self::Cargo | Self::Nextest)
+    }
+
+    /// The runners for C#, Java, Kotlin, PHP, Elixir and Swift, whose subsets
+    /// are checked against the counts the runner prints.
+    pub fn is_polyglot(self) -> bool {
+        matches!(
+            self,
+            Self::Dotnet | Self::Maven | Self::Gradle | Self::Phpunit | Self::Mix | Self::Swift
+        )
+    }
+
+    /// Runners that select whole test classes by name rather than files.
+    pub fn selects_classes(self) -> bool {
+        matches!(
+            self,
+            Self::Dotnet | Self::Maven | Self::Gradle | Self::Swift
+        )
     }
 
     pub fn is_js(self) -> bool {
@@ -109,6 +140,30 @@ pub(crate) struct Runner {
     pub python_files: Vec<String>,
     /// pytest's `testpaths`, as workspace-relative directories.
     pub testpaths: Vec<String>,
+    /// Where the C#, Java, Kotlin, PHP, Elixir and Swift runners find tests.
+    pub discovery: Discovery,
+}
+
+/// What a runner's project files say about where its full suite finds tests,
+/// and what Justless does not follow there.
+#[derive(Debug, Default)]
+pub(crate) struct Discovery {
+    /// Directories that hold the suite: .NET test projects, PHPUnit test
+    /// suite directories. Empty for the runner's own conventions.
+    pub dirs: Vec<String>,
+    /// File name endings collected in `dirs`, such as PHPUnit's `Test.php`.
+    pub suffixes: Vec<String>,
+    /// Single test files a configuration lists.
+    pub files: Vec<String>,
+    /// Configuration that changes which tests the base command discovers in a
+    /// way a subset cannot follow, such as Surefire includes or Mix `test_paths`.
+    pub custom: Option<String>,
+    /// Why one filter cannot address the base command's modules, such as a
+    /// Maven reactor where `-Dtest` fails in modules without the classes.
+    pub modules: Option<String>,
+    /// Why a filter that names a class may leave out the test classes nested
+    /// in it, such as Surefire before 3.0.0-M6 with JUnit 5 `@Nested`.
+    pub nested: Option<String>,
 }
 
 impl Runner {
@@ -124,6 +179,7 @@ impl Runner {
             cwd: None,
             python_files: Vec::new(),
             testpaths: Vec::new(),
+            discovery: Discovery::default(),
         }
     }
 
@@ -1163,6 +1219,7 @@ pub(crate) fn detect(
         }
     }
     // A Go module directory may hold no indexed go.mod if it is ignored; nothing to do.
+    detect_polyglot(workspace, index, &mut runners)?;
     if runners.is_empty() {
         bail!(
             "no test runner detected; pass one after --, e.g. {} test --affected -- cargo test",
@@ -1179,6 +1236,1784 @@ fn words(list: &[&str]) -> Vec<String> {
 
 fn contains(workspace: &Workspace, file: &str, needle: &str) -> bool {
     fs::read_to_string(workspace.root.join(file)).is_ok_and(|text| text.contains(needle))
+}
+
+/// Directories holding a file whose name `named` accepts, leaving out those
+/// inside another such directory.
+fn top_dirs(index: &Index, named: impl Fn(&str) -> bool) -> Vec<String> {
+    let dirs: BTreeSet<String> = index
+        .files
+        .keys()
+        .filter(|file| named(basename(file)))
+        .map(|file| parent(file).to_owned())
+        .collect();
+    dirs.iter()
+        .filter(|dir| {
+            !dirs
+                .iter()
+                .any(|outer| outer.len() < dir.len() && under(dir, outer))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The definitions the index records in `file`, outermost first.
+fn file_definitions(index: &Index, file: &str) -> Vec<usize> {
+    let mut ids = index.at(&crate::workspace::Location {
+        file: file.to_owned(),
+        start: 0,
+        end: usize::MAX,
+    });
+    ids.sort_by_key(|&id| index.definitions[id].location.start);
+    ids
+}
+
+/// A repository-local wrapper such as `./mvnw`, when it is a regular file the
+/// user can execute.
+fn local_wrapper(workspace: &Workspace, root: &str, name: &str) -> Option<String> {
+    let path = workspace.root.join(join_rel(root, name));
+    let metadata = fs::metadata(&path).ok()?;
+    (metadata.is_file() && executable(&metadata)).then(|| format!("./{name}"))
+}
+
+#[cfg(unix)]
+fn executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &fs::Metadata) -> bool {
+    true
+}
+
+/// Whether `file` is Java or Kotlin under `src/test/java` or `src/test/kotlin`
+/// of the project at `root`, where Maven and Gradle compile tests by default.
+pub(crate) fn jvm_test_source(root: &str, file: &str) -> bool {
+    (file.ends_with(".java") || file.ends_with(".kt")) && under(file, root) && {
+        let relative = rel_to(file, root);
+        relative.starts_with("src/test/java/") || relative.starts_with("src/test/kotlin/")
+    }
+}
+
+/// Surefire's default includes: `Test*`, `*Test`, `*Tests` and `*TestCase`.
+pub(crate) fn surefire_class(name: &str) -> bool {
+    name.starts_with("Test")
+        || name.ends_with("Test")
+        || name.ends_with("Tests")
+        || name.ends_with("TestCase")
+}
+
+/// Kinds of definitions that are types a test runner can select by name.
+fn type_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class" | "struct" | "enum" | "record" | "object" | "actor" | "interface"
+    )
+}
+
+/// The test classes in `file` the runner's full suite runs, by the names the
+/// index records: outermost types that hold an indexed test (for Maven, whose
+/// names Surefire includes), or, without indexed tests, whose names follow a
+/// test convention. `Err` names a test the runner cannot select by class,
+/// such as a Swift `@Test` function outside any type.
+pub(crate) fn test_classes(
+    index: &Index,
+    runner: &Runner,
+    file: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let (types, loose) = file_types(index, file);
+    if let Some(name) = loose
+        && runner.kind == Kind::Swift
+    {
+        return Err(format!(
+            "{file} has the test {name} outside any type, which a filter by class leaves out"
+        ));
+    }
+    let classes = types
+        .into_iter()
+        .filter(|(name, facts)| match runner.kind {
+            Kind::Maven => surefire_class(name),
+            Kind::Gradle => {
+                facts.tested
+                    || surefire_class(name)
+                    || name.ends_with("Spec")
+                    || name.ends_with("IT")
+            }
+            Kind::Dotnet => facts.tested || name.ends_with("Test") || name.ends_with("Tests"),
+            _ => facts.tested,
+        })
+        .map(|(name, _)| name)
+        .collect();
+    Ok(classes)
+}
+
+/// The outermost types in `file` with tests in types nested in them, such
+/// as JUnit 5 `@Nested` classes.
+pub(crate) fn nested_test_holders(index: &Index, file: &str) -> BTreeSet<String> {
+    file_types(index, file)
+        .0
+        .into_iter()
+        .filter(|(_, facts)| facts.nested)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Whether the index records a test in a type of `file`.
+pub(crate) fn holds_indexed_test(index: &Index, file: &str) -> bool {
+    file_types(index, file).0.values().any(|facts| facts.tested)
+}
+
+/// What the index records about one outermost type.
+#[derive(Clone, Copy, Default)]
+struct TypeFacts {
+    /// It holds an indexed test, directly or in a nested type.
+    tested: bool,
+    /// A type nested in it holds an indexed test.
+    nested: bool,
+}
+
+/// The outermost types in `file`, below the namespaces the index records,
+/// and the first indexed test outside any type.
+fn file_types(index: &Index, file: &str) -> (BTreeMap<String, TypeFacts>, Option<String>) {
+    let definitions = &index.definitions;
+    let ids = file_definitions(index, file);
+    let namespaces: Vec<&str> = ids
+        .iter()
+        .map(|&id| &definitions[id])
+        .filter(|definition| definition.kind == "module")
+        .map(crate::map::name)
+        .collect();
+    // A name below the namespaces the index records: C# `Acme::Calc::Add` is
+    // `Calc::Add`.
+    let local = |qualified: &'_ str| -> String {
+        namespaces
+            .iter()
+            .filter_map(|namespace| {
+                qualified
+                    .strip_prefix(namespace)
+                    .and_then(|rest| rest.strip_prefix("::"))
+            })
+            .min_by_key(|rest| rest.len())
+            .unwrap_or(qualified)
+            .to_owned()
+    };
+    let mut types = BTreeMap::<String, TypeFacts>::new();
+    let mut loose = None;
+    for &id in &ids {
+        let definition = &definitions[id];
+        if matches!(
+            definition.kind.as_str(),
+            "module" | "file" | "import" | "imports"
+        ) {
+            continue;
+        }
+        let name = local(crate::map::name(definition));
+        let depth = name.matches("::").count();
+        let outer = name.split("::").next().unwrap_or_default().to_owned();
+        if depth == 0 && type_kind(&definition.kind) {
+            types.entry(outer.clone()).or_default();
+        }
+        if definition.test {
+            if depth > 0 {
+                let facts = types.entry(outer).or_default();
+                facts.tested = true;
+                // `Outer::Inner::test`
+                facts.nested |= depth > 1;
+            } else if loose.is_none() {
+                loose = Some(name);
+            }
+        }
+    }
+    (types, loose)
+}
+
+/// Whether the runner's full suite runs tests in `file`, for the C#, Java,
+/// Kotlin, PHP, Elixir and Swift runners.
+pub(crate) fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> bool {
+    if !runner.contains(file) {
+        return false;
+    }
+    match runner.kind {
+        Kind::Maven | Kind::Gradle => {
+            jvm_test_source(&runner.root, file)
+                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+        }
+        Kind::Dotnet => {
+            file.ends_with(".cs")
+                && runner
+                    .discovery
+                    .dirs
+                    .iter()
+                    .any(|directory| under(file, directory))
+                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+        }
+        Kind::Swift => {
+            file.ends_with(".swift")
+                && rel_to(file, &runner.root).starts_with("Tests/")
+                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+        }
+        Kind::Phpunit => phpunit_collects(&runner.discovery, file),
+        Kind::Mix => file.ends_with("_test.exs") && rel_to(file, &runner.root).starts_with("test/"),
+        _ => false,
+    }
+}
+
+/// Whether `file` lies where the runner keeps its tests and their support
+/// code: `src/test` for Maven and Gradle, the .NET test projects, PHPUnit's
+/// suite directories, ExUnit's `test` and SwiftPM's `Tests` directory.
+pub(crate) fn in_test_tree(runner: &Runner, file: &str) -> bool {
+    if !runner.contains(file) {
+        return false;
+    }
+    let relative = rel_to(file, &runner.root);
+    match runner.kind {
+        Kind::Maven | Kind::Gradle => relative.starts_with("src/test/"),
+        Kind::Dotnet | Kind::Phpunit => runner
+            .discovery
+            .dirs
+            .iter()
+            .any(|directory| under(file, directory)),
+        Kind::Mix => relative.starts_with("test/"),
+        Kind::Swift => relative.starts_with("Tests/"),
+        _ => false,
+    }
+}
+
+/// Whether PHPUnit's configured test suites run `file`: a listed file, or a
+/// file with a configured suffix in a suite directory and outside its
+/// excludes.
+fn phpunit_collects(discovery: &Discovery, file: &str) -> bool {
+    if !file.ends_with(".php") {
+        return false;
+    }
+    discovery.files.iter().any(|listed| listed == file)
+        || discovery
+            .dirs
+            .iter()
+            .zip(discovery.suffixes.iter())
+            .any(|(directory, suffix)| under(file, directory) && file.ends_with(suffix.as_str()))
+}
+
+/// Test runners for C#, Java, Kotlin, PHP, Elixir and Swift, found from their
+/// project files. Each needs a test file its full suite would run.
+fn detect_polyglot(workspace: &Workspace, index: &Index, runners: &mut Vec<Runner>) -> Result<()> {
+    let has_jvm_tests = |root: &str| {
+        index.files.keys().any(|file| {
+            under(file, root)
+                && (file.ends_with(".java") || file.ends_with(".kt"))
+                && has_test_dir(rel_to(file, root))
+        })
+    };
+    // Maven: the outermost `pom.xml`, with tests under some `src/test`.
+    let maven_roots = top_dirs(index, |name| name == "pom.xml");
+    for root in &maven_roots {
+        if !has_jvm_tests(root) {
+            continue;
+        }
+        let program = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+        let program = local_wrapper(workspace, root, program).unwrap_or_else(|| "mvn".into());
+        let mut runner = Runner::new(Kind::Maven, root.clone(), vec![program, "test".into()]);
+        maven_facts(workspace, &mut runner);
+        runners.push(runner);
+    }
+    // Gradle: the outermost settings or build script, with tests under some `src/test`.
+    let gradle_roots = top_dirs(index, |name| {
+        matches!(
+            name,
+            "settings.gradle" | "settings.gradle.kts" | "build.gradle" | "build.gradle.kts"
+        )
+    });
+    for root in &gradle_roots {
+        if !has_jvm_tests(root) {
+            continue;
+        }
+        if maven_roots.contains(root) {
+            bail!(
+                "{} has both a Maven pom.xml and a Gradle build; pass the runner after --, e.g. {} test --affected -- ./gradlew test",
+                if root.is_empty() { "." } else { root },
+                workspace.justless()
+            );
+        }
+        let program = if cfg!(windows) {
+            "gradlew.bat"
+        } else {
+            "gradlew"
+        };
+        let program = local_wrapper(workspace, root, program).unwrap_or_else(|| "gradle".into());
+        let mut runner = Runner::new(Kind::Gradle, root.clone(), vec![program, "test".into()]);
+        gradle_facts(workspace, &mut runner);
+        runners.push(runner);
+    }
+    detect_dotnet(workspace, index, runners)?;
+    // PHPUnit: each configuration file whose suites hold a test file.
+    let configs = top_dirs(index, |name| PHPUNIT_CONFIGS.contains(&name));
+    for root in configs {
+        let program = if cfg!(windows) {
+            "vendor/bin/phpunit.bat"
+        } else {
+            "vendor/bin/phpunit"
+        };
+        let program = local_wrapper(workspace, &root, program).unwrap_or_else(|| "phpunit".into());
+        let mut runner = Runner::new(Kind::Phpunit, root, vec![program]);
+        phpunit_facts(workspace, None, &mut runner);
+        if runner.error.is_some()
+            || index
+                .files
+                .keys()
+                .any(|file| phpunit_collects(&runner.discovery, file))
+        {
+            runners.push(runner);
+        }
+    }
+    // Mix: the outermost `mix.exs` with a `test/**/*_test.exs`.
+    for root in top_dirs(index, |name| name == "mix.exs") {
+        let mut runner = Runner::new(Kind::Mix, root, words(&["mix", "test"]));
+        let umbrella_tests =
+            |file: &str| file.ends_with("_test.exs") && has_test_dir(rel_to(file, &runner.root));
+        if index
+            .files
+            .keys()
+            .any(|file| runner.contains(file) && umbrella_tests(file))
+        {
+            mix_facts(workspace, &mut runner);
+            runners.push(runner);
+        }
+    }
+    // Swift: each `Package.swift` with Swift sources under `Tests/`.
+    for file in index.files.keys() {
+        if basename(file) != "Package.swift" {
+            continue;
+        }
+        let root = parent(file).to_owned();
+        if index.files.keys().any(|other| {
+            other.ends_with(".swift")
+                && under(other, &root)
+                && rel_to(other, &root).starts_with("Tests/")
+        }) {
+            let mut runner = Runner::new(Kind::Swift, root, words(&["swift", "test"]));
+            swift_facts(workspace, &mut runner);
+            runners.push(runner);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a relative path runs through a `test` or `tests` directory, as
+/// Maven's `src/test` or a Mix umbrella's `apps/core/test`.
+fn has_test_dir(relative: &str) -> bool {
+    relative
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|part| part == "test" || part == "tests")
+}
+
+/// What the `pom.xml` at the runner root says: a reactor of modules, and
+/// Surefire configuration that changes which classes run.
+fn maven_facts(workspace: &Workspace, runner: &mut Runner) {
+    let pom = join_rel(&runner.root, "pom.xml");
+    let Ok(text) = fs::read_to_string(workspace.root.join(&pom)) else {
+        runner.error = Some(format!("{pom} could not be read"));
+        return;
+    };
+    if text.contains("<modules>") {
+        runner.discovery.modules = Some(format!(
+            "{pom} lists modules, and -Dtest fails in each module without a selected class"
+        ));
+    }
+    // A parent POM in the repository can configure Surefire for this one.
+    let mut texts = vec![(pom.clone(), text)];
+    if let Some(parent_pom) = parent_pom(&texts[0].1, &runner.root)
+        && let Ok(parent_text) = fs::read_to_string(workspace.root.join(&parent_pom))
+    {
+        texts.push((parent_pom, parent_text));
+    }
+    for (file, text) in &texts {
+        if let Some(setting) = surefire_setting(text) {
+            runner.discovery.custom = Some(format!(
+                "{file} configures Surefire's {setting}, which -Dtest overrides"
+            ));
+            break;
+        }
+    }
+    if !surefire_runs_nested(&texts) {
+        runner.discovery.nested = Some(format!(
+            "{pom} does not pin maven-surefire-plugin 3.0.0-M6 or later, the first to run the @Nested classes of a class -Dtest names"
+        ));
+    }
+    // `.mvn/maven.config` adds its options to every command line.
+    let config = join_rel(&runner.root, ".mvn/maven.config");
+    if runner.selects.is_none()
+        && let Ok(text) = fs::read_to_string(workspace.root.join(&config))
+    {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let joined = joined_properties(&words, &["-D"]);
+        let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+        let scan = strict_scan(&words, &MAVEN_OPTIONS, &maven_property);
+        runner.selects = scan
+            .selects
+            .or(scan.unknown)
+            .map(|word| format!("{word} in {config}"));
+    }
+    if runner.selects.is_none()
+        && let Ok(text) = std::env::var("MAVEN_ARGS")
+    {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let joined = joined_properties(&words, &["-D"]);
+        let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+        let scan = strict_scan(&words, &MAVEN_OPTIONS, &maven_property);
+        runner.selects = scan
+            .selects
+            .or(scan.unknown)
+            .map(|word| format!("{word} in MAVEN_ARGS"));
+    }
+}
+
+/// The repository path of a POM's `<parent>`, from `<relativePath>` or the
+/// default `../pom.xml`.
+fn parent_pom(text: &str, root: &str) -> Option<String> {
+    let parent = text.split("<parent>").nth(1)?.split("</parent>").next()?;
+    let relative = parent
+        .split("<relativePath>")
+        .nth(1)
+        .and_then(|rest| rest.split("</relativePath>").next())
+        .map_or("../pom.xml", str::trim);
+    if relative.is_empty() {
+        return None;
+    }
+    let joined = join_rel(root, relative);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    let path = parts.join("/");
+    Some(if path.ends_with(".xml") {
+        path
+    } else {
+        join_rel(&path, "pom.xml")
+    })
+}
+
+/// A Surefire setting in a POM that changes which test classes run.
+/// Whether the POMs pin maven-surefire-plugin at 3.0.0-M6 or later. Earlier
+/// versions filter JUnit Platform tests by the class -Dtest names, which
+/// drops the tests of its `@Nested` classes.
+fn surefire_runs_nested(texts: &[(String, String)]) -> bool {
+    let property = |name: &str| {
+        texts.iter().find_map(|(_, text)| {
+            let open = format!("<{name}>");
+            let rest = &text[text.find(&open)? + open.len()..];
+            Some(rest[..rest.find('<')?].trim().to_owned())
+        })
+    };
+    for (_, text) in texts {
+        for (at, _) in text.match_indices("<artifactId>maven-surefire-plugin</artifactId>") {
+            let start = text[..at].rfind("<plugin>").unwrap_or(at);
+            let end = text[at..]
+                .find("</plugin>")
+                .map_or(text.len(), |end| at + end);
+            let block = &text[start..end];
+            let Some(version) = block
+                .split_once("<version>")
+                .and_then(|(_, rest)| rest.split_once('<'))
+                .map(|(version, _)| version.trim())
+            else {
+                continue;
+            };
+            let version = match version
+                .strip_prefix("${")
+                .and_then(|name| name.strip_suffix('}'))
+            {
+                Some(name) => property(name).unwrap_or_default(),
+                None => version.to_owned(),
+            };
+            return surefire_version_runs_nested(&version);
+        }
+    }
+    false
+}
+
+/// `3.0.0-M6` and later: `3.0.0`, `3.1.2`, `4.0.0-M1`.
+fn surefire_version_runs_nested(version: &str) -> bool {
+    let (number, qualifier) = version.split_once('-').unwrap_or((version, ""));
+    let parts: Vec<u32> = number
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+    match parts.as_slice() {
+        [major, ..] if *major > 3 => true,
+        [3, minor, ..] if *minor > 0 => true,
+        [3, 0, patch, ..] if *patch > 0 => true,
+        [3, 0, 0] | [3, 0] | [3] => {
+            qualifier.is_empty()
+                || qualifier
+                    .strip_prefix('M')
+                    .and_then(|milestone| milestone.parse::<u32>().ok())
+                    .is_some_and(|milestone| milestone >= 6)
+        }
+        _ => false,
+    }
+}
+
+fn surefire_setting(text: &str) -> Option<&'static str> {
+    if text.contains("<testSourceDirectory>") {
+        return Some("testSourceDirectory");
+    }
+    for block in text
+        .split("<artifactId>maven-surefire-plugin</artifactId>")
+        .skip(1)
+    {
+        let block = block.split("</plugin>").next().unwrap_or(block);
+        for (tag, setting) in [
+            ("<includes>", "includes"),
+            ("<excludes>", "excludes"),
+            ("<includesFile>", "includesFile"),
+            ("<excludesFile>", "excludesFile"),
+            ("<test>", "test"),
+            ("<groups>", "groups"),
+            ("<excludedGroups>", "excludedGroups"),
+            ("<skipTests>", "skipTests"),
+            ("<skip>", "skip"),
+            ("<failIfNoSpecifiedTests>", "failIfNoSpecifiedTests"),
+            ("<testClassesDirectory>", "testClassesDirectory"),
+            ("<dependenciesToScan>", "dependenciesToScan"),
+        ] {
+            if block.contains(tag) {
+                return Some(setting);
+            }
+        }
+    }
+    None
+}
+
+/// What the Gradle build at the runner root says: other projects it
+/// includes, and test filters or source sets a subset could not follow.
+fn gradle_facts(workspace: &Workspace, runner: &mut Runner) {
+    for name in ["settings.gradle", "settings.gradle.kts"] {
+        let file = join_rel(&runner.root, name);
+        let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+            continue;
+        };
+        let includes = text.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with("include") || line.contains("includeBuild")
+        });
+        if includes {
+            runner.discovery.modules = Some(format!(
+                "{file} includes other projects, and --tests fails in each project without a selected class"
+            ));
+        }
+    }
+    for name in ["build.gradle", "build.gradle.kts"] {
+        let file = join_rel(&runner.root, name);
+        let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+            continue;
+        };
+        let custom = [
+            "includeTestsMatching",
+            "excludeTestsMatching",
+            "failOnNoMatchingTests",
+            "isFailOnNoMatchingTests",
+            "testClassesDirs",
+            "sourceSets",
+            "srcDir",
+            "filter {",
+            "filter{",
+        ]
+        .into_iter()
+        .find(|needle| text.contains(needle));
+        if let Some(needle) = custom {
+            runner.discovery.custom = Some(format!(
+                "{file} configures test discovery ({}), which --tests cannot follow",
+                needle.trim_end_matches(['{', ' '])
+            ));
+            break;
+        }
+    }
+}
+
+/// .NET runners: each outermost directory with a solution, or the test
+/// project when a repository has one and no solution.
+fn detect_dotnet(workspace: &Workspace, index: &Index, runners: &mut Vec<Runner>) -> Result<()> {
+    let solution = |name: &str| name.ends_with(".sln") || name.ends_with(".slnx");
+    let roots = top_dirs(index, solution);
+    for root in &roots {
+        let solutions: Vec<&String> = index
+            .files
+            .keys()
+            .filter(|file| parent(file) == root && solution(basename(file)))
+            .collect();
+        if solutions.len() > 1 {
+            bail!(
+                "{} holds several .NET solutions; pass the one to test after --, e.g. {} test --affected -- dotnet test {}",
+                if root.is_empty() { "." } else { root },
+                workspace.justless(),
+                basename(solutions[0])
+            );
+        }
+        let projects_here = index
+            .files
+            .keys()
+            .any(|file| parent(file) == root && project_file(basename(file)));
+        let mut base = words(&["dotnet", "test"]);
+        if projects_here {
+            base.push(basename(solutions[0]).to_owned());
+        }
+        let mut runner = Runner::new(Kind::Dotnet, root.clone(), base);
+        dotnet_target(workspace, index, solutions[0], &mut runner);
+        if !runner.discovery.dirs.is_empty() || runner.error.is_some() {
+            runners.push(runner);
+        }
+    }
+    if !roots.is_empty() {
+        return Ok(());
+    }
+    let tests: Vec<&String> = index
+        .files
+        .keys()
+        .filter(|file| basename(file).ends_with(".csproj") && test_project(workspace, file))
+        .collect();
+    match tests.as_slice() {
+        [] => {}
+        [project] => {
+            // The runner root holds every project, so a change to the code
+            // under test is in scope.
+            let projects: Vec<&String> = index
+                .files
+                .keys()
+                .filter(|file| project_file(basename(file)))
+                .collect();
+            let mut root = parent(project).to_owned();
+            for other in projects {
+                while !under(other, &root) {
+                    root = parent(&root).to_owned();
+                }
+            }
+            let base = vec![
+                "dotnet".into(),
+                "test".into(),
+                rel_to(project, &root).to_owned(),
+            ];
+            let mut runner = Runner::new(Kind::Dotnet, root, base);
+            dotnet_target(workspace, index, project, &mut runner);
+            runners.push(runner);
+        }
+        [first, ..] => bail!(
+            "several .NET test projects and no solution; pass the one to test after --, e.g. {} test --affected -- dotnet test {first}",
+            workspace.justless()
+        ),
+    }
+    Ok(())
+}
+
+fn project_file(name: &str) -> bool {
+    name.ends_with(".csproj") || name.ends_with(".fsproj") || name.ends_with(".vbproj")
+}
+
+/// Whether a project file builds a test project: it references the test SDK
+/// or a test framework, or says so.
+fn test_project(workspace: &Workspace, project: &str) -> bool {
+    let Ok(text) = fs::read_to_string(workspace.root.join(project)) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    !lower.contains("<istestproject>false")
+        && [
+            "microsoft.net.test.sdk",
+            "<istestproject>true",
+            "mstest.sdk",
+            "xunit.v3",
+            "tunit",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Whether a project or build file runs tests on Microsoft.Testing.Platform
+/// rather than VSTest. Its frameworks read `--filter` differently, or not
+/// at all, and it fails a run that matched no test.
+fn testing_platform(workspace: &Workspace, file: &str) -> bool {
+    let Ok(text) = fs::read_to_string(workspace.root.join(file)) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    [
+        "tunit",
+        "microsoft.testing.platform",
+        "<enablemstestrunner>true",
+        "<enablenunitrunner>true",
+        "<usemicrosofttestingplatformrunner>true",
+        "<testingplatformdotnettestsupport>true",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (lower.contains("mstest.sdk") && !lower.contains("<usevstest>true"))
+}
+
+/// The test projects a `dotnet test` target runs: a solution's test projects
+/// or one project, as directories in `runner.discovery.dirs`.
+fn dotnet_target(workspace: &Workspace, index: &Index, target: &str, runner: &mut Runner) {
+    let projects: Vec<String> = if target.ends_with(".sln") || target.ends_with(".slnx") {
+        let Ok(text) = fs::read_to_string(workspace.root.join(target)) else {
+            runner.error = Some(format!("{target} could not be read"));
+            return;
+        };
+        solution_projects(&text)
+            .into_iter()
+            .map(|path| join_rel(parent(target), &path))
+            .collect()
+    } else {
+        vec![target.to_owned()]
+    };
+    for project in &projects {
+        if !index.files.contains_key(project) {
+            continue;
+        }
+        if !project.ends_with(".csproj") {
+            if test_project(workspace, project) {
+                runner.discovery.custom = Some(format!(
+                    "{project} is an F# or Visual Basic test project, which Justless does not index"
+                ));
+            }
+            continue;
+        }
+        if test_project(workspace, project) {
+            runner.discovery.dirs.push(parent(project).to_owned());
+            if testing_platform(workspace, project) {
+                runner.discovery.custom = Some(format!(
+                    "{project} runs its tests on Microsoft.Testing.Platform, whose filter options depend on the test framework"
+                ));
+            }
+        }
+    }
+    // Directory-wide build files can turn projects into test projects.
+    for file in index.files.keys() {
+        let name = basename(file);
+        if (name == "Directory.Build.props" || name == "Directory.Build.targets")
+            && under(file, &runner.root)
+        {
+            if contains(workspace, file, "IsTestProject")
+                || contains(workspace, file, "Microsoft.NET.Test.Sdk")
+            {
+                runner.discovery.custom = Some(format!(
+                    "{file} sets up test projects, which Justless does not follow"
+                ));
+            } else if testing_platform(workspace, file) {
+                runner.discovery.custom = Some(format!(
+                    "{file} runs tests on Microsoft.Testing.Platform, whose filter options depend on the test framework"
+                ));
+            }
+        }
+    }
+    // Microsoft.Testing.Platform passes --filter to each framework, whose
+    // filter languages differ.
+    for name in ["global.json", "dotnet.config"] {
+        let file = join_rel(&runner.root, name);
+        if contains(workspace, &file, "Microsoft.Testing.Platform") {
+            runner.discovery.custom = Some(format!(
+                "{file} selects Microsoft.Testing.Platform, whose filter options depend on the test framework"
+            ));
+        }
+    }
+}
+
+/// Project paths a `.sln` or `.slnx` lists, with `/` separators.
+fn solution_projects(text: &str) -> Vec<String> {
+    let mut projects = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        // `.sln`: Project("{GUID}") = "Name", "path\Name.csproj", "{GUID}"
+        if line.starts_with("Project(") {
+            if let Some(path) = line.split('"').nth(5) {
+                projects.push(path.replace('\\', "/"));
+            }
+        } else if line.starts_with("<Project ")
+            && let Some(rest) = line.split("Path=\"").nth(1)
+            && let Some(path) = rest.split('"').next()
+        {
+            // `.slnx`: <Project Path="path/Name.csproj" />
+            projects.push(path.replace('\\', "/"));
+        }
+    }
+    projects.retain(|path| project_file(basename(path)));
+    projects
+}
+
+/// PHPUnit's configuration files, in the order it looks for them.
+const PHPUNIT_CONFIGS: &[&str] = &["phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml"];
+
+/// Reads PHPUnit's configuration: the test suites it runs, as directories with
+/// a suffix and single files. A suite PHPUnit filters in ways Justless does not
+/// follow, such as glob patterns or PHP versions, is custom configuration.
+fn phpunit_facts(workspace: &Workspace, config: Option<&str>, runner: &mut Runner) {
+    let file = match config {
+        Some(config) => join_rel(&runner.root, config),
+        None => match PHPUNIT_CONFIGS
+            .iter()
+            .map(|name| join_rel(&runner.root, name))
+            .find(|file| workspace.root.join(file).is_file())
+        {
+            Some(file) => file,
+            None => {
+                runner.error = Some(format!(
+                    "no phpunit.xml or phpunit.xml.dist in {}",
+                    if runner.root.is_empty() {
+                        "."
+                    } else {
+                        &runner.root
+                    }
+                ));
+                return;
+            }
+        },
+    };
+    let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+        runner.error = Some(format!("{file} could not be read"));
+        return;
+    };
+    let directory = parent(&file).to_owned();
+    let default_suite = xml_attribute(&text, "phpunit", "defaultTestSuite");
+    let Some(suites) = text
+        .split("<testsuites>")
+        .nth(1)
+        .and_then(|rest| rest.split("</testsuites>").next())
+    else {
+        runner.error = Some(format!("{file} configures no <testsuites>"));
+        return;
+    };
+    for suite in suites.split("<testsuite").skip(1) {
+        let (open, body) = suite.split_once('>').unwrap_or((suite, ""));
+        let body = body.split("</testsuite>").next().unwrap_or(body);
+        if let Some(default) = &default_suite {
+            let name = attribute(open, "name").unwrap_or_default();
+            if !default.split(',').any(|wanted| wanted.trim() == name) {
+                continue;
+            }
+        }
+        if body.contains("<exclude") {
+            runner.discovery.custom = Some(format!("{file} excludes paths from a test suite"));
+        }
+        for element in body.split('<').skip(1) {
+            let Some((tag, rest)) = element.split_once(['>', ' ']) else {
+                continue;
+            };
+            if !matches!(tag, "directory" | "file") {
+                continue;
+            }
+            let (attributes, value) = rest.split_once('>').unwrap_or(("", rest));
+            let attributes = if element.starts_with(&format!("{tag}>")) {
+                ""
+            } else {
+                attributes
+            };
+            let value = if element.starts_with(&format!("{tag}>")) {
+                rest
+            } else {
+                value
+            };
+            let value = value.trim().trim_start_matches("./").trim_end_matches('/');
+            if value.contains(['*', '?', '[', '{'])
+                || attributes.contains("phpVersion")
+                || attribute(attributes, "prefix").is_some_and(|prefix| !prefix.is_empty())
+            {
+                runner.discovery.custom = Some(format!(
+                    "{file} selects suite files by pattern or PHP version"
+                ));
+                continue;
+            }
+            let path = join_rel(&directory, value);
+            if tag == "file" {
+                runner.discovery.files.push(path);
+            } else {
+                let suffix = attribute(attributes, "suffix").unwrap_or_else(|| "Test.php".into());
+                runner.discovery.dirs.push(path);
+                runner.discovery.suffixes.push(suffix);
+            }
+        }
+    }
+    if runner.discovery.dirs.is_empty() && runner.discovery.files.is_empty() {
+        runner.error = Some(format!("{file} lists no test directory or file"));
+    }
+}
+
+/// An attribute of the first `<element ...>` in an XML text.
+fn xml_attribute(text: &str, element: &str, name: &str) -> Option<String> {
+    let open = text.split(&format!("<{element}")).nth(1)?;
+    let open = open.split('>').next()?;
+    attribute(open, name)
+}
+
+/// An attribute in the text of an opening tag.
+fn attribute(open: &str, name: &str) -> Option<String> {
+    let mut rest = open;
+    while let Some(at) = rest.find(name) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + name.len()..];
+        if before.is_none_or(char::is_whitespace)
+            && let Some(value) = after.trim_start().strip_prefix('=')
+        {
+            let value = value.trim_start();
+            let quote = value.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                return value[1..].split(quote).next().map(str::to_owned);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// What `mix.exs` says: an umbrella of apps, and test paths or patterns
+/// other than ExUnit's `test/**/*_test.exs`.
+fn mix_facts(workspace: &Workspace, runner: &mut Runner) {
+    let file = join_rel(&runner.root, "mix.exs");
+    let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+        runner.error = Some(format!("{file} could not be read"));
+        return;
+    };
+    if text.contains("apps_path") {
+        runner.discovery.modules = Some(format!(
+            "{file} is an umbrella project, whose apps run their own tests"
+        ));
+    }
+    if let Some(setting) = [
+        "test_paths",
+        "test_pattern",
+        "test_load_filters",
+        "test_ignore_filters",
+        "test_elixirc_options",
+    ]
+    .into_iter()
+    .find(|setting| text.contains(setting))
+    {
+        runner.discovery.custom = Some(format!("{file} sets {setting}"));
+    }
+}
+
+/// What `Package.swift` says: test targets with sources other than
+/// `Tests/<Target>`.
+fn swift_facts(workspace: &Workspace, runner: &mut Runner) {
+    let file = join_rel(&runner.root, "Package.swift");
+    let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
+        runner.error = Some(format!("{file} could not be read"));
+        return;
+    };
+    // Local package dependencies also say `path:`; target layout is what counts.
+    let targets = text.replace(".package(path:", ".package(");
+    if let Some(setting) = ["path:", "sources:", "exclude:"]
+        .into_iter()
+        .find(|setting| targets.contains(setting))
+    {
+        runner.discovery.custom = Some(format!(
+            "{file} sets a target's {}, so its tests may not live under Tests/<Target>",
+            setting.trim_end_matches(':')
+        ));
+    }
+}
+
+/// How a strict command-line scan counts each option.
+struct Options {
+    /// Options that do not change which tests run.
+    plain: &'static [&'static str],
+    /// Options that take a value, separately or after `=`, and do not change
+    /// which tests run.
+    values: &'static [&'static str],
+    /// Options that select tests and take a value. Any other option
+    /// Justless does not list counts as selecting tests.
+    select_values: &'static [&'static str],
+    /// Modes that run no tests, or none a subset can follow.
+    unknown: &'static [&'static str],
+}
+
+/// What a strict scan found.
+#[derive(Default)]
+struct Scan<'a> {
+    /// The first word that selects tests, or an option Justless does not know.
+    selects: Option<String>,
+    /// A mode that runs no tests, or none a subset can follow.
+    unknown: Option<String>,
+    /// Words that are neither options nor their values, in order.
+    positional: Vec<&'a str>,
+}
+
+/// How a runner-specific rule counts an option, before the lists do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Plain,
+    Value,
+    Selects,
+    Unknown,
+}
+
+/// Scans a polyglot runner's options strictly: an option Justless does not
+/// know counts as selecting, so the command runs as written.
+fn strict_scan<'a>(
+    tail: &[&'a str],
+    options: &Options,
+    special: &dyn Fn(&str) -> Option<Word>,
+) -> Scan<'a> {
+    let mut scan = Scan::default();
+    let mut words = tail.iter();
+    while let Some(&word) = words.next() {
+        if word == "--" {
+            if words.len() > 0 && scan.selects.is_none() {
+                scan.selects = Some("--".into());
+            }
+            break;
+        }
+        let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+        let inline = word.contains('=');
+        let verdict = special(word).unwrap_or_else(|| {
+            if !word.starts_with('-') || word == "-" || options.plain.contains(&flag) {
+                Word::Plain
+            } else if options.values.contains(&flag) {
+                Word::Value
+            } else if options.unknown.contains(&flag) {
+                Word::Unknown
+            } else if options.select_values.contains(&flag) {
+                if !inline {
+                    words.next();
+                }
+                Word::Selects
+            } else {
+                Word::Selects
+            }
+        });
+        match verdict {
+            Word::Plain if !word.starts_with('-') || word == "-" => scan.positional.push(word),
+            Word::Plain => {}
+            Word::Value => {
+                if !inline {
+                    words.next();
+                }
+            }
+            Word::Selects => {
+                if scan.selects.is_none() {
+                    scan.selects = Some(word.to_owned());
+                }
+            }
+            Word::Unknown => {
+                if scan.unknown.is_none() {
+                    scan.unknown = Some(flag.to_owned());
+                }
+            }
+        }
+    }
+    scan
+}
+
+const DOTNET_OPTIONS: Options = Options {
+    plain: &[
+        "--no-build",
+        "--no-restore",
+        "--nologo",
+        "--blame",
+        "--blame-crash",
+        "--blame-crash-collect-always",
+        "--blame-hang",
+        "--interactive",
+        "--no-dependencies",
+        "--force",
+        "--disable-build-servers",
+        "--ucr",
+        "--use-current-runtime",
+        "--tl",
+        "-tl",
+    ],
+    values: &[
+        "-c",
+        "--configuration",
+        "-f",
+        "--framework",
+        "-r",
+        "--runtime",
+        "-a",
+        "--arch",
+        "--os",
+        "-o",
+        "--output",
+        "-d",
+        "--diag",
+        "--results-directory",
+        "--collect",
+        "-v",
+        "--verbosity",
+        "-l",
+        "--logger",
+        "--blame-crash-dump-type",
+        "--blame-hang-dump-type",
+        "--blame-hang-timeout",
+        "--test-adapter-path",
+        "-e",
+        "--environment",
+        "--artifacts-path",
+    ],
+    select_values: &["--filter", "-s", "--settings"],
+    unknown: &["-t", "--list-tests", "-h", "--help", "-?"],
+};
+
+/// `dotnet test`: options before `--`, one project, solution or directory.
+fn dotnet_command(
+    workspace: &Workspace,
+    index: &Index,
+    cwd: &str,
+    base: Vec<String>,
+    tail: &[&str],
+) -> Runner {
+    let scan = strict_scan(tail, &DOTNET_OPTIONS, &|word| {
+        // MSBuild properties can carry `VSTestTestCaseFilter`, so a property
+        // narrows the suite as far as Justless knows.
+        (word.starts_with("-p:") || word.starts_with("--property:") || word.starts_with("/p:"))
+            .then_some(Word::Selects)
+    });
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("dotnet test {mode}"));
+    }
+    let mut selects = scan.selects;
+    let target = match scan.positional.as_slice() {
+        [] => None,
+        [one] => Some(*one),
+        [_, second, ..] => {
+            selects.get_or_insert_with(|| (*second).to_owned());
+            None
+        }
+    };
+    if let Some(target) = target
+        && (target.ends_with(".dll") || target.ends_with(".exe"))
+    {
+        selects.get_or_insert_with(|| target.to_owned());
+    }
+    let mut runner = Runner::with_selects(Kind::Dotnet, cwd, base, selects);
+    if runner.selects.is_some() {
+        return runner;
+    }
+    let target = target.map(|target| join_rel(cwd, target.trim_end_matches(['/', '\\'])));
+    // `dotnet test` finds the one project or solution in its directory.
+    let file = match target {
+        Some(target)
+            if project_file(basename(&target))
+                || target.ends_with(".sln")
+                || target.ends_with(".slnx") =>
+        {
+            Some(target)
+        }
+        directory => {
+            let directory = directory.unwrap_or_else(|| cwd.to_owned());
+            let found: Vec<&String> = index
+                .files
+                .keys()
+                .filter(|file| {
+                    parent(file) == directory
+                        && (project_file(basename(file))
+                            || basename(file).ends_with(".sln")
+                            || basename(file).ends_with(".slnx"))
+                })
+                .collect();
+            match found.as_slice() {
+                [one] => Some((*one).clone()),
+                [] => {
+                    runner.error = Some(format!(
+                        "no project or solution file in {}",
+                        if directory.is_empty() {
+                            "."
+                        } else {
+                            &directory
+                        }
+                    ));
+                    None
+                }
+                _ => {
+                    runner.error = Some(format!(
+                        "{} holds several project or solution files",
+                        if directory.is_empty() {
+                            "."
+                        } else {
+                            &directory
+                        }
+                    ));
+                    None
+                }
+            }
+        }
+    };
+    if let Some(file) = file {
+        dotnet_target(workspace, index, &file, &mut runner);
+    }
+    runner
+}
+
+const MAVEN_OPTIONS: Options = Options {
+    plain: &[
+        "-B",
+        "--batch-mode",
+        "-q",
+        "--quiet",
+        "-e",
+        "--errors",
+        "-X",
+        "--debug",
+        "-o",
+        "--offline",
+        "-U",
+        "--update-snapshots",
+        "-nsu",
+        "--no-snapshot-updates",
+        "-ntp",
+        "--no-transfer-progress",
+        "-C",
+        "--strict-checksums",
+        "-c",
+        "--lax-checksums",
+        "-fae",
+        "--fail-at-end",
+        "-ff",
+        "--fail-fast",
+        "-fn",
+        "--fail-never",
+        "-V",
+        "--show-version",
+    ],
+    values: &[
+        "-s",
+        "--settings",
+        "-gs",
+        "--global-settings",
+        "-t",
+        "--toolchains",
+        "-gt",
+        "--global-toolchains",
+        "-T",
+        "--threads",
+        "-b",
+        "--builder",
+        "-P",
+        "--activate-profiles",
+        "--color",
+    ],
+    select_values: &["-pl", "--projects", "-rf", "--resume-from", "-f", "--file"],
+    unknown: &[
+        "-v",
+        "--version",
+        "-h",
+        "--help",
+        "-l",
+        "--log-file",
+        "-emp",
+        "--encrypt-master-password",
+        "-ep",
+        "--encrypt-password",
+    ],
+};
+
+/// Maven `-D` properties: those of Surefire and test selection narrow the
+/// suite; others, such as `-Dmaven.repo.local=…`, do not.
+/// `-D name=value` as the one word `-Dname=value`, so the property is judged
+/// by its name.
+fn joined_properties(tail: &[&str], flags: &[&str]) -> Vec<String> {
+    let mut words = Vec::with_capacity(tail.len());
+    let mut iter = tail.iter().peekable();
+    while let Some(&word) = iter.next() {
+        match iter.peek() {
+            Some(next) if flags.contains(&word) && !next.starts_with('-') => {
+                words.push(format!("{word}{next}"));
+                iter.next();
+            }
+            _ => words.push(word.to_owned()),
+        }
+    }
+    words
+}
+fn maven_property(word: &str) -> Option<Word> {
+    // `-Pci` and `-T4` carry their value in the same word.
+    if word.len() > 2 && (word.starts_with("-P") || word.starts_with("-T")) {
+        return Some(Word::Plain);
+    }
+    let property = word.strip_prefix("-D")?;
+    if property.is_empty() {
+        // `-D name=value`: the value is the next word.
+        return Some(Word::Value);
+    }
+    let name = property.split_once('=').map_or(property, |(name, _)| name);
+    let selects = matches!(
+        name,
+        "test"
+            | "it.test"
+            | "groups"
+            | "excludedGroups"
+            | "skipTests"
+            | "skip"
+            | "failIfNoTests"
+            | "failIfNoSpecifiedTests"
+    ) || ["surefire.", "failsafe.", "maven.test.", "junit."]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    Some(if selects { Word::Selects } else { Word::Plain })
+}
+
+/// `mvn` or `./mvnw`: the `test` phase, alone or after `clean`.
+fn maven_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let joined = joined_properties(tail, &["-D"]);
+    let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+    let scan = strict_scan(&words, &MAVEN_OPTIONS, &maven_property);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("mvn {mode}"));
+    }
+    let goals = scan.positional;
+    if goals.last() != Some(&"test") || goals.iter().any(|goal| !matches!(*goal, "clean" | "test"))
+    {
+        let goals = if goals.is_empty() {
+            "without the test phase".to_owned()
+        } else {
+            goals.join(" ")
+        };
+        return Runner::unknown(cwd, base, format!("mvn {goals}"));
+    }
+    let mut runner = Runner::with_selects(Kind::Maven, cwd, base, scan.selects);
+    if runner.selects.is_none() {
+        maven_facts(workspace, &mut runner);
+    }
+    runner
+}
+
+const GRADLE_OPTIONS: Options = Options {
+    plain: &[
+        "-q",
+        "--quiet",
+        "-w",
+        "--warn",
+        "-i",
+        "--info",
+        "-d",
+        "--debug",
+        "-s",
+        "--stacktrace",
+        "-S",
+        "--full-stacktrace",
+        "--scan",
+        "--no-scan",
+        "--build-cache",
+        "--no-build-cache",
+        "--configuration-cache",
+        "--no-configuration-cache",
+        "--configure-on-demand",
+        "--no-configure-on-demand",
+        "--parallel",
+        "--no-parallel",
+        "--daemon",
+        "--no-daemon",
+        "--offline",
+        "--refresh-dependencies",
+        "--rerun-tasks",
+        "--continue",
+        "--watch-fs",
+        "--no-watch-fs",
+        "--profile",
+        "--fail-fast",
+        "--rerun",
+        "-a",
+        "--no-rebuild",
+    ],
+    values: &[
+        "--max-workers",
+        "-g",
+        "--gradle-user-home",
+        "--project-cache-dir",
+        "--console",
+        "--warning-mode",
+        "--priority",
+        "--dependency-verification",
+    ],
+    select_values: &[
+        "--tests",
+        "-x",
+        "--exclude-task",
+        "-p",
+        "--project-dir",
+        "-b",
+        "--build-file",
+        "-c",
+        "--settings-file",
+        "-I",
+        "--init-script",
+        "--include-build",
+    ],
+    unknown: &[
+        "-t",
+        "--continuous",
+        "-m",
+        "--dry-run",
+        "--status",
+        "--stop",
+        "-h",
+        "--help",
+        "-?",
+        "-v",
+        "--version",
+        "--debug-jvm",
+        "--write-locks",
+        "--update-locks",
+        "-M",
+        "--write-verification-metadata",
+        "--export-keys",
+    ],
+};
+
+/// Gradle `-D` and `-P` properties change no test selection, except the old
+/// `-Dtest.single`.
+fn gradle_property(word: &str) -> Option<Word> {
+    let property = word
+        .strip_prefix("-D")
+        .or_else(|| word.strip_prefix("-P"))?;
+    if property.is_empty() {
+        return Some(Word::Value);
+    }
+    Some(if property.starts_with("test.") {
+        Word::Selects
+    } else {
+        Word::Plain
+    })
+}
+
+/// `gradle` or `./gradlew`: the `test` task, alone or after `clean`.
+fn gradle_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let joined = joined_properties(tail, &["-D", "-P"]);
+    let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+    let scan = strict_scan(&words, &GRADLE_OPTIONS, &gradle_property);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("gradle {mode}"));
+    }
+    let tasks = scan.positional;
+    let mut selects = scan.selects;
+    if let Some(path) = tasks.iter().find(|task| task.contains(':')) {
+        // A task path such as `:app:test` runs one project's tests.
+        selects.get_or_insert_with(|| (*path).to_owned());
+    } else if tasks.iter().filter(|task| **task == "test").count() != 1
+        || tasks
+            .iter()
+            .any(|task| !matches!(*task, "clean" | "cleanTest" | "test"))
+    {
+        let tasks = if tasks.is_empty() {
+            "without the test task".to_owned()
+        } else {
+            tasks.join(" ")
+        };
+        return Runner::unknown(cwd, base, format!("gradle {tasks}"));
+    }
+    let mut runner = Runner::with_selects(Kind::Gradle, cwd, base, selects);
+    if runner.selects.is_none() {
+        gradle_facts(workspace, &mut runner);
+    }
+    runner
+}
+
+const PHPUNIT_OPTIONS: Options = Options {
+    plain: &[
+        "--no-coverage",
+        "--no-logging",
+        "--no-extensions",
+        "--no-progress",
+        "--testdox",
+        "--testdox-summary",
+        "--debug",
+        "--colors",
+        "--coverage-text",
+        "--stop-on-defect",
+        "--stop-on-error",
+        "--stop-on-failure",
+        "--stop-on-warning",
+        "--stop-on-risky",
+        "--stop-on-skipped",
+        "--stop-on-incomplete",
+        "--stop-on-deprecation",
+        "--stop-on-notice",
+        "--fail-on-warning",
+        "--fail-on-risky",
+        "--fail-on-deprecation",
+        "--fail-on-phpunit-deprecation",
+        "--fail-on-notice",
+        "--fail-on-skipped",
+        "--fail-on-incomplete",
+        "--fail-on-empty-test-suite",
+        "--disallow-test-output",
+        "--enforce-time-limit",
+        "--strict-coverage",
+        "--strict-global-state",
+        "--display-incomplete",
+        "--display-skipped",
+        "--display-deprecations",
+        "--display-phpunit-deprecations",
+        "--display-errors",
+        "--display-notices",
+        "--display-warnings",
+        "--display-all-issues",
+        "--do-not-cache-result",
+        "--cache-result",
+        "--process-isolation",
+        "--globals-backup",
+        "--static-backup",
+        "--reverse-list",
+        "--random-order",
+        "--resolve-dependencies",
+        "--ignore-dependencies",
+        "--path-coverage",
+        "--disable-coverage-ignore",
+        "--ignore-baseline",
+        "--no-interaction",
+        "-v",
+        "--verbose",
+        "--dont-report-useless-tests",
+    ],
+    values: &[
+        "--bootstrap",
+        "--cache-directory",
+        "--cache-result-file",
+        "--coverage-clover",
+        "--coverage-cobertura",
+        "--coverage-crap4j",
+        "--coverage-html",
+        "--coverage-php",
+        "--coverage-xml",
+        "--coverage-filter",
+        "--log-junit",
+        "--log-teamcity",
+        "--log-events-text",
+        "--log-events-verbose-text",
+        "--testdox-html",
+        "--testdox-text",
+        "--columns",
+        "--order-by",
+        "--random-order-seed",
+        "--include-path",
+        "-d",
+        "--default-time-limit",
+        "--use-baseline",
+    ],
+    select_values: &[
+        "--filter",
+        "--testsuite",
+        "--exclude-testsuite",
+        "--group",
+        "--exclude-group",
+        "--covers",
+        "--uses",
+        "--test-suffix",
+        "--exclude-filter",
+    ],
+    unknown: &[
+        "--list-groups",
+        "--list-suites",
+        "--list-tests",
+        "--list-tests-xml",
+        "--list-test-files",
+        "--version",
+        "--help",
+        "-h",
+        "--check-version",
+        "--generate-configuration",
+        "--migrate-configuration",
+        "--atleast-version",
+        "--generate-baseline",
+        "--warm-coverage-cache",
+        "--teamcity",
+        "--no-output",
+        "--no-results",
+    ],
+};
+
+/// `phpunit`, `./vendor/bin/phpunit` or `php vendor/bin/phpunit`. A path on
+/// the command line selects; `-c` names the configuration to read.
+fn phpunit_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let mut config = None;
+    let mut words = tail.iter().peekable();
+    let mut rest = Vec::new();
+    while let Some(&word) = words.next() {
+        if word == "-c" || word == "--configuration" {
+            config = words.next().map(|value| (*value).to_owned());
+        } else if let Some(value) = word.strip_prefix("--configuration=") {
+            config = Some(value.to_owned());
+        } else {
+            rest.push(word);
+        }
+    }
+    let scan = strict_scan(&rest, &PHPUNIT_OPTIONS, &|_| None);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("phpunit {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| scan.positional.first().map(|path| (*path).to_owned()));
+    let mut runner = Runner::with_selects(Kind::Phpunit, cwd, base, selects);
+    if runner.selects.is_none() {
+        // A configuration given as a directory holds the usual file names.
+        let config = config.map(|config| {
+            let joined = join_rel(cwd, &config);
+            if workspace.root.join(&joined).is_dir() {
+                PHPUNIT_CONFIGS
+                    .iter()
+                    .map(|name| join_rel(&config, name))
+                    .find(|file| workspace.root.join(join_rel(cwd, file)).is_file())
+                    .unwrap_or(config)
+            } else {
+                config
+            }
+        });
+        phpunit_facts(workspace, config.as_deref(), &mut runner);
+    }
+    runner
+}
+
+const MIX_OPTIONS: Options = Options {
+    plain: &[
+        "--color",
+        "--no-color",
+        "--cover",
+        "--force",
+        "--no-archives-check",
+        "--no-compile",
+        "--no-deps-check",
+        "--no-elixir-version-check",
+        "--preload-modules",
+        "--raise",
+        "--trace",
+        "--warnings-as-errors",
+        "--all-warnings",
+    ],
+    values: &[
+        "--seed",
+        "--timeout",
+        "--max-cases",
+        "--max-failures",
+        "--max-requires",
+        "--slowest",
+        "--slowest-modules",
+        "--export-coverage",
+        "--repeat-until-failure",
+        "--exit-status",
+        "--profile-require",
+    ],
+    select_values: &[
+        "--only",
+        "--exclude",
+        "--include",
+        "--partitions",
+        "--name-pattern",
+    ],
+    unknown: &[
+        "--listen-on-stdin",
+        "--dry-run",
+        "--breakpoints",
+        "--formatter",
+        "--help",
+    ],
+};
+
+/// `mix test`: a path on the command line selects.
+fn mix_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let scan = strict_scan(tail, &MIX_OPTIONS, &|_| None);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("mix test {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| scan.positional.first().map(|path| (*path).to_owned()));
+    let mut runner = Runner::with_selects(Kind::Mix, cwd, base, selects);
+    if runner.selects.is_none() {
+        mix_facts(workspace, &mut runner);
+    }
+    runner
+}
+
+const SWIFT_OPTIONS: Options = Options {
+    plain: &[
+        "--skip-build",
+        "-v",
+        "--verbose",
+        "--very-verbose",
+        "-vv",
+        "-q",
+        "--quiet",
+        "--parallel",
+        "--no-parallel",
+        "--enable-code-coverage",
+        "--disable-code-coverage",
+        "--enable-testable-imports",
+        "--disable-testable-imports",
+        "--enable-xctest",
+        "--disable-xctest",
+        "--enable-swift-testing",
+        "--disable-swift-testing",
+        "--disable-sandbox",
+        "--disable-automatic-resolution",
+        "--only-use-versions-from-resolved-file",
+        "--force-resolved-versions",
+        "--skip-update",
+        "--disable-dependency-cache",
+        "--enable-dependency-cache",
+        "--disable-package-manifest-caching",
+        "--enable-index-store",
+        "--disable-index-store",
+        "--static-swift-stdlib",
+        "--no-static-swift-stdlib",
+    ],
+    values: &[
+        "-c",
+        "--configuration",
+        "--build-path",
+        "--scratch-path",
+        "-j",
+        "--jobs",
+        "--num-workers",
+        "--xunit-output",
+        "--sanitize",
+        "-Xswiftc",
+        "-Xcc",
+        "-Xlinker",
+        "-Xcxx",
+        "--triple",
+        "--sdk",
+        "--toolchain",
+        "--swift-sdk",
+        "--swift-sdks-path",
+        "--cache-path",
+        "--config-path",
+        "--security-path",
+        "--manifest-cache",
+        "--pkg-config-path",
+        "--attachments-path",
+    ],
+    select_values: &["--filter", "--skip", "--test-product", "--package-path"],
+    unknown: &[
+        "-l",
+        "--list-tests",
+        "--show-codecov-path",
+        "--show-code-coverage-path",
+        "-h",
+        "--help",
+        "--version",
+    ],
+};
+
+/// `swift test`.
+fn swift_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let scan = strict_scan(tail, &SWIFT_OPTIONS, &|_| None);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("swift test {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| scan.positional.first().map(|word| (*word).to_owned()));
+    let mut runner = Runner::with_selects(Kind::Swift, cwd, base, selects);
+    if runner.selects.is_none() {
+        swift_facts(workspace, &mut runner);
+    }
+    runner
 }
 
 fn js_test_stem(file: &str) -> Option<&str> {
@@ -1378,6 +3213,15 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
         ("go", ["test", tail @ ..]) => {
             Runner::with_selects(Kind::Go, cwd, base, scan_selects(tail, &GO_SPEC))
         }
+        ("dotnet", ["test", tail @ ..]) => dotnet_command(workspace, index, cwd, base, tail),
+        ("mvn" | "mvnw" | "mvnd", tail) => maven_command(workspace, cwd, base, tail),
+        ("gradle" | "gradlew", tail) => gradle_command(workspace, cwd, base, tail),
+        ("phpunit", tail) => phpunit_command(workspace, cwd, base, tail),
+        ("php", [script, tail @ ..]) if basename(script) == "phpunit" => {
+            phpunit_command(workspace, cwd, base, tail)
+        }
+        ("mix", ["test", tail @ ..]) => mix_command(workspace, cwd, base, tail),
+        ("swift", ["test", tail @ ..]) => swift_command(workspace, cwd, base, tail),
         ("npm" | "pnpm" | "yarn", ["test"] | ["run", "test"] | ["t"])
         | ("bun", ["run", "test"] | ["t"]) => script_runner(workspace, cwd, program, base),
         _ => {
@@ -2274,9 +4118,15 @@ pub(crate) fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
         Kind::DartTest => dart_tally(&combined()),
         Kind::Rspec => rspec_tally(&combined()),
         Kind::Go => go_tally(stdout),
+        Kind::Dotnet => dotnet_tally(&combined()),
+        Kind::Maven => maven_tally(&combined()),
+        Kind::Gradle => gradle_tally(&combined()),
+        Kind::Phpunit => phpunit_tally(&combined()),
+        Kind::Mix => mix_tally(&combined()),
+        Kind::Swift => swift_tally(&combined()),
         Kind::Command => {
             let both = combined();
-            let parsers: [&dyn Fn() -> Tally; 11] = [
+            let parsers: [&dyn Fn() -> Tally; 17] = [
                 &|| cargo_tally(stdout, stderr),
                 &|| nextest_tally(stdout, stderr),
                 &|| pytest_tally(stdout),
@@ -2287,6 +4137,12 @@ pub(crate) fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
                 &|| deno_tally(&both),
                 &|| dart_tally(&both),
                 &|| rspec_tally(&both),
+                &|| dotnet_tally(&both),
+                &|| maven_tally(&both),
+                &|| gradle_tally(&both),
+                &|| phpunit_tally(&both),
+                &|| mix_tally(&both),
+                &|| swift_tally(&both),
                 &|| go_tally(stdout),
             ];
             let mut last = Tally::default();
@@ -3202,6 +5058,574 @@ fn go_tally(stdout: &str) -> Tally {
     tally
 }
 
+/// The numbers after each `label:` in a summary line such as Surefire's
+/// `Tests run: 3, Failures: 0, Errors: 0, Skipped: 1`.
+fn labeled_counts(line: &str) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for part in line.split([',', '.', '-', '|']) {
+        if let Some((label, value)) = part.split_once(':') {
+            let digits: String = value
+                .trim()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(count) = digits.parse() {
+                counts.insert(label.trim().to_ascii_lowercase(), count);
+            }
+        }
+    }
+    counts
+}
+
+/// How a failure reads when the output counted it without a name.
+const UNNAMED: &str = "unnamed failure #";
+
+/// Adds unnamed failures until the tally holds as many as a summary counted.
+fn count_failures(tally: &mut Tally, count: usize) {
+    for at in tally.failed.len()..count {
+        tally.failed.push(format!("{UNNAMED}{}", at + 1));
+    }
+}
+
+/// A test name, once per name, under the `*` key that says which classes ran.
+fn ran_class(tally: &mut Tally, class: &str) {
+    if !class.is_empty() {
+        tally
+            .names
+            .entry("*".into())
+            .or_default()
+            .insert(class.to_owned());
+    }
+}
+
+/// `dotnet test`: VSTest's `Passed!`/`Failed!` line per assembly, the older
+/// `Total tests:` block, or Microsoft.Testing.Platform's run summary.
+/// `Passed`/`Failed` lines name tests when the logger prints them.
+fn dotnet_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let (mut summaries, mut ran, mut ignored, mut failures) = (0, 0, 0, 0);
+    let mut legacy: Option<BTreeMap<String, usize>> = None;
+    let mut platform: Option<BTreeMap<String, usize>> = None;
+    let mut no_match = false;
+    // Result lines that named their class.
+    let mut classified = 0;
+    for raw in text.lines() {
+        let line = crate::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        if (trimmed.starts_with("Passed!")
+            || trimmed.starts_with("Failed!")
+            || trimmed.starts_with("Skipped!"))
+            && trimmed.contains("Total:")
+        {
+            let counts = labeled_counts(trimmed);
+            summaries += 1;
+            let failed = counts.get("failed").copied().unwrap_or(0);
+            ran += counts.get("passed").copied().unwrap_or(0) + failed;
+            ignored += counts.get("skipped").copied().unwrap_or(0);
+            failures += failed;
+        } else if let Some(rest) = trimmed.strip_prefix("Total tests:") {
+            let block = legacy.get_or_insert_with(BTreeMap::new);
+            block.extend(labeled_counts(&format!("total: {rest}")));
+        } else if trimmed.starts_with("Test run summary:") {
+            platform = Some(BTreeMap::new());
+        } else if let Some(block) = platform.as_mut().or(legacy.as_mut())
+            && let Some((label, value)) = trimmed.split_once(':')
+            && matches!(
+                label.trim().to_ascii_lowercase().as_str(),
+                "passed" | "failed" | "skipped" | "succeeded" | "total" | "error"
+            )
+            && let Ok(count) = value.split_whitespace().next().unwrap_or("").parse()
+        {
+            block.insert(label.trim().to_ascii_lowercase(), count);
+        }
+        if trimmed.starts_with("No test matches the given testcase filter")
+            || trimmed.starts_with("No test is available in")
+            || trimmed.contains("Zero tests ran")
+        {
+            no_match = true;
+        }
+        // `  Failed Acme.Tests.CalcTests.Adds [12 ms]`
+        for (prefix, failing) in [("Failed ", true), ("Passed ", false), ("Skipped ", false)] {
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && trimmed.ends_with(']')
+                && let Some((name, _)) = rest.rsplit_once(" [")
+            {
+                let name = name.trim();
+                if failing {
+                    tally.push_failed(name);
+                }
+                // `Ns.Class.Method(args)`: the class is before the method.
+                let plain = name.split('(').next().unwrap_or(name);
+                if let Some((class, _)) = plain.rsplit_once('.') {
+                    ran_class(&mut tally, class);
+                    classified += 1;
+                }
+            }
+        }
+        if trimmed.contains("Build FAILED") || trimmed.contains(": error CS") {
+            tally.errors += 1;
+        }
+    }
+    if summaries > 0 {
+        tally.known = true;
+        tally.ran = ran;
+        tally.ignored = ignored;
+        count_failures(&mut tally, failures);
+    } else if let Some(block) = platform.or(legacy) {
+        let total = block.get("total").copied().unwrap_or(0);
+        let skipped = block.get("skipped").copied().unwrap_or(0);
+        let failed = block.get("failed").copied().unwrap_or(0);
+        tally.known = block.contains_key("total");
+        tally.ran = total.saturating_sub(skipped);
+        tally.ignored = skipped;
+        count_failures(&mut tally, failed);
+    }
+    if no_match && tally.ran == 0 && tally.failed.is_empty() {
+        tally.known = true;
+        tally.no_tests_matched = true;
+    }
+    // The console logger lists passing tests only above its default
+    // verbosity, and frameworks other than xUnit name a test by its method
+    // alone. Classes from a partial list cannot show what did not run.
+    if classified < tally.ran + tally.ignored {
+        tally.names.remove("*");
+    }
+    tally.mark_empty_if_zero();
+    tally
+}
+
+/// Maven Surefire: `Tests run:` per class (`… in com.acme.TaxTest`) and in
+/// the `Results:` summary, `Running` lines that name each class, and the
+/// messages for a run that matched no test.
+fn maven_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut classes = (0, 0, 0, false);
+    let mut summary = (0, 0, 0, false);
+    for raw in text.lines() {
+        let line = crate::view_util::strip_ansi_cow(raw);
+        let mut body = line.trim();
+        for level in ["[INFO]", "[ERROR]", "[WARNING]", "[WARN]", "[DEBUG]"] {
+            if let Some(rest) = body.strip_prefix(level) {
+                body = rest.trim();
+                break;
+            }
+        }
+        if let Some(class) = body.strip_prefix("Running ") {
+            ran_class(&mut tally, class.split_whitespace().next().unwrap_or(class));
+        }
+        if body.starts_with("Tests run:") {
+            let counts = labeled_counts(body);
+            let run = counts.get("tests run").copied().unwrap_or(0);
+            let skipped = counts.get("skipped").copied().unwrap_or(0);
+            let failed = counts.get("failures").copied().unwrap_or(0)
+                + counts.get("errors").copied().unwrap_or(0);
+            let target = if body.contains("Time elapsed") {
+                // `… -- in com.acme.TaxTest` (3.x) or `… - in com.acme.TaxTest` (2.x).
+                if let Some((_, class)) = body.rsplit_once(" in ") {
+                    ran_class(&mut tally, class.trim());
+                }
+                &mut classes
+            } else {
+                &mut summary
+            };
+            target.0 += run - skipped.min(run);
+            target.1 += skipped;
+            target.2 += failed;
+            target.3 = true;
+        } else if (body.contains("<<< FAILURE!") || body.contains("<<< ERROR!"))
+            && !body.contains("Tests run:")
+        {
+            // `com.acme.TaxTest.adds -- Time elapsed: …` (3.x) or
+            // `adds(com.acme.TaxTest)  Time elapsed: …` (2.x).
+            let name = body
+                .split(" -- ")
+                .next()
+                .unwrap_or(body)
+                .split("  Time elapsed")
+                .next()
+                .unwrap_or(body)
+                .trim();
+            tally.push_failed(name);
+        }
+        if body.contains("No tests matching pattern")
+            || body.contains("No tests were executed")
+            || body == "No tests to run."
+        {
+            tally.known = true;
+            tally.no_tests_matched = true;
+        }
+        if body.contains("COMPILATION ERROR") {
+            tally.errors += 1;
+        }
+    }
+    let (ran, ignored, failed, seen) = if summary.3 { summary } else { classes };
+    if seen {
+        tally.known = true;
+        tally.ran = ran;
+        tally.ignored = ignored;
+        count_failures(&mut tally, failed);
+    }
+    tally.mark_empty_if_zero();
+    tally
+}
+
+/// Gradle: `N tests completed, M failed`, test events such as
+/// `com.acme.TaxTest > adds() FAILED`, and the failure for filters that
+/// matched nothing. Gradle prints no count when every test passes; the
+/// JUnit XML reports supply it.
+fn gradle_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut summary = None;
+    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+    for raw in text.lines() {
+        let line = crate::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        if trimmed.contains("No tests found for given includes") {
+            tally.known = true;
+            tally.no_tests_matched = true;
+        }
+        // `3 tests completed, 1 failed, 1 skipped`
+        if trimmed.contains(" completed")
+            && let Some(total) = count_before_any(trimmed, &["tests", "test"])
+        {
+            let failures = count_before(trimmed, "failed").unwrap_or(0);
+            let skips = count_before(trimmed, "skipped").unwrap_or(0);
+            summary = Some((total, failures, skips));
+        }
+        if let Some((class, rest)) = trimmed.split_once(" > ") {
+            let outcome = rest.rsplit(' ').next().unwrap_or("");
+            if matches!(outcome, "PASSED" | "FAILED" | "SKIPPED") && !class.contains(' ') {
+                ran_class(&mut tally, class);
+                match outcome {
+                    "PASSED" => passed += 1,
+                    "FAILED" => {
+                        failed += 1;
+                        let test = rest.trim_end_matches("FAILED").trim();
+                        tally.push_failed(&format!("{class}.{test}"));
+                    }
+                    _ => skipped += 1,
+                }
+            }
+        }
+        if trimmed.starts_with("Execution failed for task")
+            && (trimmed.contains("compile") || trimmed.contains("Compile"))
+        {
+            tally.errors += 1;
+        }
+    }
+    if let Some((total, failures, skips)) = summary {
+        tally.known = true;
+        tally.ran = total.saturating_sub(skips);
+        tally.ignored = skips;
+        count_failures(&mut tally, failures);
+    } else if passed + failed + skipped > 0 {
+        tally.known = true;
+        tally.ran = passed + failed;
+        tally.ignored = skipped;
+    }
+    tally
+}
+
+/// PHPUnit: `OK (3 tests, 5 assertions)`, the `Tests: 3, Assertions: 5, …`
+/// line after failures or issues, `No tests executed!`, and the numbered
+/// failures such as `1) Acme\Tests\MoneyTest::testAdd`.
+fn phpunit_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut listing = false;
+    for raw in text.lines() {
+        let line = crate::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        if trimmed.starts_with("There was ") || trimmed.starts_with("There were ") {
+            listing = trimmed.contains("failure") || trimmed.contains("error");
+            continue;
+        }
+        if listing
+            && let Some((number, name)) = trimmed.split_once(") ")
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            tally.push_failed(name.trim());
+        }
+        if let Some(rest) = trimmed.strip_prefix("OK (")
+            && let Some(tests) = count_before_any(rest, &["tests", "test"])
+        {
+            tally.known = true;
+            tally.ran = tests;
+        } else if trimmed.starts_with("Tests: ") && trimmed.contains("Assertions:") {
+            let counts = labeled_counts(trimmed);
+            let tests = counts.get("tests").copied().unwrap_or(0);
+            let skipped = counts.get("skipped").copied().unwrap_or(0)
+                + counts.get("incomplete").copied().unwrap_or(0);
+            let failures = counts.get("failures").copied().unwrap_or(0)
+                + counts.get("errors").copied().unwrap_or(0);
+            tally.known = true;
+            tally.ran = tests.saturating_sub(skipped);
+            tally.ignored = skipped;
+            count_failures(&mut tally, failures);
+        }
+        if trimmed.starts_with("No tests executed!") {
+            tally.known = true;
+            tally.no_tests_matched = true;
+        }
+        if trimmed.starts_with("PHP Parse error") || trimmed.starts_with("PHP Fatal error") {
+            tally.errors += 1;
+        }
+    }
+    tally.mark_empty_if_zero();
+    tally
+}
+
+/// ExUnit through `mix test`: `1 doctest, 3 tests, 1 failure, 2 excluded`
+/// (Elixir 1.19 puts `(2 excluded)` last and leaves them out of the count;
+/// 1.20 prints `Result: 3/4 passed` and `Failed: 1 test`), the messages for
+/// paths or filters that matched nothing, and numbered failures such as
+/// `1) test adds (CalcTest)`.
+fn mix_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut failed_line = 0;
+    for raw in text.lines() {
+        let line = crate::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        let summary = trimmed.starts_with(|c: char| c.is_ascii_digit())
+            && trimmed.contains(" failure")
+            && (trimmed.contains(" test") || trimmed.contains(" doctest"));
+        // Before 1.19 a run of no test prints `0 failures` alone.
+        if trimmed == "0 failures" || trimmed.starts_with("0 failures,") {
+            tally.known = true;
+            tally.ran = 0;
+        } else if let Some(rest) = trimmed.strip_prefix("Result: ") {
+            // `Result: 3 passed`, `Result: 447/455 passed (…)`, `Result: 0 tests`,
+            // each followed by `, N invalid`, `, N skipped` or `, N excluded`.
+            let head = rest.split([',', '(']).next().unwrap_or_default();
+            let total = match head.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [count, "passed"] => count
+                    .split_once('/')
+                    .map_or(*count, |(_, total)| total)
+                    .parse::<usize>()
+                    .ok(),
+                ["0", "tests" | "test"] => Some(0),
+                _ => None,
+            };
+            if let Some(total) = total {
+                tally.known = true;
+                tally.ran = total;
+                tally.ignored = count_before(rest, "skipped").unwrap_or(0);
+                tally.errors += count_before(rest, "invalid").unwrap_or(0);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Failed: ") {
+            // `Failed: 8 tests, 1 property`
+            failed_line += rest
+                .split(',')
+                .filter_map(|part| part.split_whitespace().next()?.parse::<usize>().ok())
+                .sum::<usize>();
+        }
+        if summary {
+            let tests = count_before_any(trimmed, &["tests", "test"]).unwrap_or(0);
+            let doctests = count_before_any(trimmed, &["doctests", "doctest"]).unwrap_or(0);
+            let excluded = count_before(trimmed, "excluded").unwrap_or(0);
+            let skipped = count_before(trimmed, "skipped").unwrap_or(0);
+            let invalid = count_before(trimmed, "invalid").unwrap_or(0);
+            let failures = count_before_any(trimmed, &["failures", "failure"]).unwrap_or(0);
+            tally.known = true;
+            tally.doctests = doctests;
+            tally.ran = (tests + doctests).saturating_sub(excluded + skipped);
+            tally.ignored = skipped;
+            tally.errors += invalid;
+            count_failures(&mut tally, failures);
+        } else if let Some((number, rest)) = trimmed.split_once(") test ")
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            tally.push_failed(rest.trim());
+        }
+        if trimmed.starts_with("There are no tests to run")
+            || trimmed.starts_with("Paths given to `mix test` did not match")
+            || trimmed.starts_with("Paths given to \"mix test\" did not match")
+        {
+            tally.known = true;
+            tally.no_tests_matched = true;
+        }
+        if trimmed.starts_with("== Compilation error") || trimmed.starts_with("** (CompileError)") {
+            tally.errors += 1;
+        }
+    }
+    count_failures(&mut tally, failed_line);
+    tally.mark_empty_if_zero();
+    tally
+}
+
+/// `swift test`: XCTest's outermost `Executed N tests, with M failures`,
+/// which closes its run, and Swift Testing's `Test run with N tests`.
+fn swift_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut xctest = None;
+    let mut testing: Option<(usize, usize)> = None;
+    for raw in text.lines() {
+        let line = crate::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        // Nested suites print their own line; the last one is the whole run.
+        if let Some(rest) = trimmed.strip_prefix("Executed ")
+            && let Some(tests) = count_before_any(rest, &["tests", "test"])
+        {
+            // `Executed 5 tests, with 1 test skipped and 0 failures (0 unexpected)`
+            let skipped = rest
+                .split_once(" skipped")
+                .and_then(|(head, _)| head.split_whitespace().rev().nth(1)?.parse().ok())
+                .unwrap_or(0);
+            let failures = count_before_any(rest, &["failures", "failure"]).unwrap_or(0);
+            xctest = Some((tests, skipped, failures));
+        }
+        // `✔ Test run with 3 tests in 1 suite passed after 0.001 seconds.`
+        if let Some(at) = trimmed.find("Test run with ") {
+            let rest = &trimmed[at + "Test run with ".len()..];
+            if let Some(tests) = rest.split_whitespace().next().and_then(|n| n.parse().ok()) {
+                let issues = if rest.contains(" failed ") {
+                    count_before_any(rest.trim_end_matches('.'), &["issues", "issue"]).unwrap_or(1)
+                } else {
+                    0
+                };
+                testing = Some((tests, issues));
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("Test Case '")
+            && let Some((name, outcome)) = rest.split_once("' ")
+            && outcome.starts_with("failed")
+        {
+            tally.push_failed(name);
+        }
+        // `✘ Test "halves" failed after …`, but not the run's own summary.
+        if trimmed.starts_with("✘ Test ")
+            && !trimmed.starts_with("✘ Test run with ")
+            && let Some((name, _)) = trimmed["✘ Test ".len()..].split_once(" failed after")
+        {
+            tally.push_failed(name.trim_matches('"'));
+        }
+        // `warning: No matching test cases were run`
+        if trimmed.contains("No matching test cases were run") {
+            tally.known = true;
+            tally.no_tests_matched = true;
+        }
+        if trimmed.starts_with("error: ") && !trimmed.contains("XCT") {
+            tally.errors += 1;
+        }
+    }
+    let mut counted = 0;
+    if let Some((tests, skipped, failures)) = xctest {
+        tally.known = true;
+        tally.ran += tests.saturating_sub(skipped);
+        tally.ignored += skipped;
+        counted += failures;
+    }
+    if let Some((tests, issues)) = testing {
+        tally.known = true;
+        tally.ran += tests;
+        if issues > 0 {
+            counted = counted.max(tally.failed.len()).max(1);
+        }
+    }
+    count_failures(&mut tally, counted);
+    tally.mark_empty_if_zero();
+    tally
+}
+
+/// Where Maven and Gradle write JUnit XML reports, below the project.
+pub(crate) fn report_dir(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Maven => Some("target/surefire-reports"),
+        Kind::Gradle => Some("build/test-results/test"),
+        _ => None,
+    }
+}
+
+/// The JUnit XML reports in a directory, with their modification times.
+pub(crate) fn report_stamps(
+    directory: &Path,
+) -> BTreeMap<std::path::PathBuf, std::time::SystemTime> {
+    let mut stamps = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return stamps;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("TEST-")
+            && name.ends_with(".xml")
+            && let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified())
+        {
+            stamps.insert(path, modified);
+        }
+    }
+    stamps
+}
+
+/// Counts from the JUnit XML reports a step wrote, which say which classes ran
+/// even when the console printed nothing, as Gradle does when tests pass and
+/// Maven under `-q`. Reports that were there before the step and did not
+/// change are left out.
+pub(crate) fn merge_reports(
+    tally: &mut Tally,
+    directory: &Path,
+    before: &BTreeMap<std::path::PathBuf, std::time::SystemTime>,
+) {
+    let after = report_stamps(directory);
+    let (mut ran, mut ignored, mut failed) = (0, 0, Vec::new());
+    let mut classes = Vec::new();
+    for (path, modified) in &after {
+        if before.get(path) == Some(modified) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(open) = text
+            .split("<testsuite")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+        else {
+            continue;
+        };
+        let count = |name: &str| {
+            attribute(open, name)
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let tests = count("tests");
+        let skipped = count("skipped");
+        ran += tests.saturating_sub(skipped);
+        ignored += skipped;
+        if let Some(name) = attribute(open, "name") {
+            classes.push(name);
+        }
+        // `<testcase name="adds" classname="com.acme.TaxTest">` with a
+        // `<failure>` or `<error>` before the next test case.
+        for case in text.split("<testcase").skip(1) {
+            let case = case.split("</testcase>").next().unwrap_or(case);
+            if case.contains("<failure") || case.contains("<error") {
+                let head = case.split('>').next().unwrap_or(case);
+                let class = attribute(head, "classname").unwrap_or_default();
+                let name = attribute(head, "name").unwrap_or_default();
+                failed.push(format!("{class}.{name}"));
+            }
+        }
+    }
+    if classes.is_empty() {
+        return;
+    }
+    tally.known = true;
+    tally.ran = ran;
+    tally.ignored = ignored;
+    if tally.failed.iter().all(|name| name.starts_with(UNNAMED)) {
+        tally.failed = failed;
+    }
+    for class in classes {
+        ran_class(tally, &class);
+    }
+    if ran > 0 || ignored > 0 {
+        tally.no_tests_matched = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3759,5 +6183,513 @@ mod tests {
             scan_selects(&["--format", "documentation"], &RSPEC_SPEC),
             None
         );
+    }
+
+    /// `(selects, unknown, positional)` from a strict scan.
+    fn strict(
+        tail: &[&str],
+        options: &Options,
+        special: &dyn Fn(&str) -> Option<Word>,
+    ) -> (Option<String>, Option<String>, Vec<String>) {
+        let scan = strict_scan(tail, options, special);
+        let positional = scan
+            .positional
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect();
+        (scan.selects, scan.unknown, positional)
+    }
+
+    #[test]
+    fn polyglot_commands_keep_plain_options_and_mark_any_other_as_selecting() {
+        let none = |_: &str| None;
+        let plain = |tail: &[&str], options: &Options, special: &dyn Fn(&str) -> Option<Word>| {
+            let (selects, unknown, _) = strict(tail, options, special);
+            assert_eq!((selects, unknown), (None, None), "{tail:?}");
+        };
+        let selects = |tail: &[&str], options: &Options, special: &dyn Fn(&str) -> Option<Word>| {
+            strict(tail, options, special).0
+        };
+        let unknown = |tail: &[&str], options: &Options, special: &dyn Fn(&str) -> Option<Word>| {
+            strict(tail, options, special).1
+        };
+
+        // dotnet test
+        plain(
+            &["--no-build", "-c", "Release", "--nologo"],
+            &DOTNET_OPTIONS,
+            &none,
+        );
+        plain(
+            &["--logger", "trx", "--verbosity=minimal"],
+            &DOTNET_OPTIONS,
+            &none,
+        );
+        assert_eq!(
+            strict(&["App.sln", "-f", "net8.0"], &DOTNET_OPTIONS, &none).2,
+            ["App.sln"]
+        );
+        assert_eq!(
+            selects(&["--filter", "Category=Unit"], &DOTNET_OPTIONS, &none).as_deref(),
+            Some("--filter")
+        );
+        assert_eq!(
+            selects(&["--settings", "ci.runsettings"], &DOTNET_OPTIONS, &none).as_deref(),
+            Some("--settings")
+        );
+        // RunSettings arguments after `--` can filter too.
+        assert_eq!(
+            selects(&["--", "NUnit.Where=cat==Fast"], &DOTNET_OPTIONS, &none).as_deref(),
+            Some("--")
+        );
+        assert_eq!(
+            selects(&["--unheard-of"], &DOTNET_OPTIONS, &none).as_deref(),
+            Some("--unheard-of")
+        );
+        assert_eq!(
+            unknown(&["--list-tests"], &DOTNET_OPTIONS, &none).as_deref(),
+            Some("--list-tests")
+        );
+
+        // Maven: `-D` properties are judged by name, attached or not.
+        plain(
+            &[
+                "-B",
+                "-q",
+                "-Pci",
+                "-T4",
+                "-Dmaven.repo.local=/m2",
+                "clean",
+                "test",
+            ],
+            &MAVEN_OPTIONS,
+            &maven_property,
+        );
+        assert_eq!(
+            strict(
+                &["-P", "ci", "clean", "test"],
+                &MAVEN_OPTIONS,
+                &maven_property
+            )
+            .2,
+            ["clean", "test"]
+        );
+        for tail in [
+            &["-Dtest=FeeTest", "test"][..],
+            &["-Dit.test=FeeIT", "verify"],
+            &["-Dsurefire.rerunFailingTestsCount=2", "test"],
+            &["-DskipTests", "test"],
+            &["-Dgroups=fast", "test"],
+        ] {
+            assert_eq!(
+                selects(tail, &MAVEN_OPTIONS, &maven_property).as_deref(),
+                Some(tail[0]),
+                "{tail:?}"
+            );
+        }
+        let joined = joined_properties(&["-D", "test=FeeTest", "-D", "-q", "test"], &["-D"]);
+        assert_eq!(joined, ["-Dtest=FeeTest", "-D", "-q", "test"]);
+        let words: Vec<&str> = joined.iter().map(String::as_str).collect();
+        assert_eq!(
+            selects(&words, &MAVEN_OPTIONS, &maven_property).as_deref(),
+            Some("-Dtest=FeeTest")
+        );
+        assert_eq!(
+            strict(&["-pl", "core", "test"], &MAVEN_OPTIONS, &maven_property),
+            (Some("-pl".into()), None, vec!["test".to_owned()])
+        );
+        assert_eq!(
+            unknown(&["--version"], &MAVEN_OPTIONS, &maven_property).as_deref(),
+            Some("--version")
+        );
+
+        // Gradle
+        plain(
+            &[
+                "test",
+                "--info",
+                "--offline",
+                "-Porg.gradle.caching=true",
+                "--max-workers",
+                "2",
+            ],
+            &GRADLE_OPTIONS,
+            &gradle_property,
+        );
+        assert_eq!(
+            selects(
+                &["test", "--tests", "com.acme.TaxTest"],
+                &GRADLE_OPTIONS,
+                &gradle_property
+            )
+            .as_deref(),
+            Some("--tests")
+        );
+        assert_eq!(
+            selects(
+                &["-Dtest.single=TaxTest", "test"],
+                &GRADLE_OPTIONS,
+                &gradle_property
+            )
+            .as_deref(),
+            Some("-Dtest.single=TaxTest")
+        );
+        assert_eq!(
+            selects(
+                &["test", "-x", "integrationTest"],
+                &GRADLE_OPTIONS,
+                &gradle_property
+            )
+            .as_deref(),
+            Some("-x")
+        );
+        assert_eq!(
+            unknown(&["test", "--continuous"], &GRADLE_OPTIONS, &gradle_property).as_deref(),
+            Some("--continuous")
+        );
+
+        // PHPUnit: a path names the tests to run.
+        plain(
+            &["--colors=always", "--no-coverage", "--order-by", "random"],
+            &PHPUNIT_OPTIONS,
+            &none,
+        );
+        assert_eq!(
+            strict(
+                &["--testdox", "tests/MoneyTest.php"],
+                &PHPUNIT_OPTIONS,
+                &none
+            )
+            .2,
+            ["tests/MoneyTest.php"]
+        );
+        assert_eq!(
+            selects(&["--filter", "testAdds"], &PHPUNIT_OPTIONS, &none).as_deref(),
+            Some("--filter")
+        );
+        assert_eq!(
+            selects(&["--group=slow"], &PHPUNIT_OPTIONS, &none).as_deref(),
+            Some("--group=slow")
+        );
+        assert_eq!(
+            unknown(&["--list-tests"], &PHPUNIT_OPTIONS, &none).as_deref(),
+            Some("--list-tests")
+        );
+
+        // mix test
+        plain(
+            &["--trace", "--seed", "0", "--max-failures", "1"],
+            &MIX_OPTIONS,
+            &none,
+        );
+        assert_eq!(
+            strict(&["test/calc_test.exs:12"], &MIX_OPTIONS, &none).2,
+            ["test/calc_test.exs:12"]
+        );
+        for flag in ["--only", "--exclude", "--failed", "--stale"] {
+            assert_eq!(
+                selects(&[flag, "slow"], &MIX_OPTIONS, &none).as_deref(),
+                Some(flag)
+            );
+        }
+        assert_eq!(
+            unknown(&["--listen-on-stdin"], &MIX_OPTIONS, &none).as_deref(),
+            Some("--listen-on-stdin")
+        );
+
+        // swift test
+        plain(
+            &[
+                "-c",
+                "release",
+                "--parallel",
+                "--num-workers",
+                "2",
+                "-Xswiftc",
+                "-DCI",
+            ],
+            &SWIFT_OPTIONS,
+            &none,
+        );
+        for flag in ["--filter", "--skip"] {
+            assert_eq!(
+                selects(&[flag, "CalcTests"], &SWIFT_OPTIONS, &none).as_deref(),
+                Some(flag)
+            );
+        }
+        assert_eq!(
+            unknown(&["--list-tests"], &SWIFT_OPTIONS, &none).as_deref(),
+            Some("--list-tests")
+        );
+        assert!(surefire_class("TaxTest"));
+        assert!(surefire_class("TestTax"));
+        assert!(surefire_class("TaxTests"));
+        assert!(surefire_class("TaxTestCase"));
+        assert!(!surefire_class("TaxIT"));
+        assert!(!surefire_class("TaxSpec"));
+    }
+
+    #[test]
+    fn polyglot_tallies_count_results_name_failures_and_flag_empty_selections() {
+        // dotnet test: one summary per test assembly.
+        let dotnet = tally(
+            Kind::Dotnet,
+            "  Failed Acme.Tests.CalcTests.Adds(a: 1) [3 ms]\n  Error Message:\n   Assert.Equal() Failure\nFailed!  - Failed:     1, Passed:     2, Skipped:     1, Total:     4, Duration: 9 ms - App.Tests.dll (net8.0)\nPassed!  - Failed:     0, Passed:     3, Skipped:     0, Total:     3, Duration: 2 ms - Lib.Tests.dll (net8.0)\n",
+            "",
+        );
+        assert!(dotnet.known);
+        assert_eq!((dotnet.ran, dotnet.ignored), (6, 1));
+        assert_eq!(dotnet.failed, ["Acme.Tests.CalcTests.Adds(a: 1)"]);
+        // One of seven results named its class: no class list.
+        assert!(!dotnet.names.contains_key("*"));
+        let legacy = tally(
+            Kind::Dotnet,
+            "Total tests: 3\n     Passed: 2\n     Failed: 1\n Total time: 1.2 Seconds\n",
+            "",
+        );
+        assert_eq!((legacy.ran, legacy.failed.len()), (3, 1));
+        let platform = tally(
+            Kind::Dotnet,
+            "Test run summary: Passed!\n  total: 2\n  failed: 0\n  succeeded: 2\n  skipped: 0\n  duration: 1s 120ms\n",
+            "",
+        );
+        assert!(platform.known && platform.failed.is_empty());
+        assert_eq!(platform.ran, 2);
+        let build = tally(
+            Kind::Dotnet,
+            "/r/CalcTests.cs(3,1): error CS1002: ; expected\nBuild FAILED.\n",
+            "",
+        );
+        assert!(build.errors > 0 && !build.no_tests_matched);
+
+        // Maven Surefire: the Results summary wins over the per-class lines.
+        let maven = tally(
+            Kind::Maven,
+            "[INFO] Running com.acme.TaxTest\n[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 1, Time elapsed: 0.03 s <<< FAILURE! -- in com.acme.TaxTest\n[ERROR] com.acme.TaxTest.adds -- Time elapsed: 0.01 s <<< FAILURE!\n[INFO] Running com.acme.FeeTest\n[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.01 s -- in com.acme.FeeTest\n[INFO] Results:\n[ERROR] Failures: \n[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 1\n",
+            "",
+        );
+        assert_eq!((maven.ran, maven.ignored), (2, 1));
+        assert_eq!(maven.failed, ["com.acme.TaxTest.adds"]);
+        assert_eq!(
+            maven.names["*"].iter().collect::<Vec<_>>(),
+            ["com.acme.FeeTest", "com.acme.TaxTest"]
+        );
+        let none = tally(
+            Kind::Maven,
+            "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test (default-test) on project billing: No tests matching pattern \"com.acme.TaxTest\" were executed! (Set -Dsurefire.failIfNoSpecifiedTests=false to ignore this error.)\n",
+            "",
+        );
+        assert!(none.no_tests_matched && none.failed.is_empty());
+        assert!(tally(Kind::Maven, "[ERROR] COMPILATION ERROR : \n", "").errors > 0);
+
+        // Gradle: counts appear only when a test failed.
+        let gradle = tally(
+            Kind::Gradle,
+            "com.acme.TaxTest > adds() FAILED\n    org.opentest4j.AssertionFailedError at TaxTest.kt:9\n\n3 tests completed, 1 failed, 1 skipped\n",
+            "",
+        );
+        assert_eq!((gradle.ran, gradle.ignored), (2, 1));
+        assert_eq!(gradle.failed, ["com.acme.TaxTest.adds()"]);
+        let quiet = tally(Kind::Gradle, "> Task :test\n\nBUILD SUCCESSFUL in 1s\n", "");
+        assert!(!quiet.known);
+        let empty = tally(
+            Kind::Gradle,
+            "",
+            "Execution failed for task ':test'.\n> No tests found for given includes: [com.acme.TaxTest](--tests filter)\n",
+        );
+        assert!(empty.no_tests_matched && empty.errors == 0);
+        assert!(
+            tally(
+                Kind::Gradle,
+                "",
+                "Execution failed for task ':compileTestKotlin'.\n"
+            )
+            .errors
+                > 0
+        );
+
+        // PHPUnit
+        let ok = tally(Kind::Phpunit, "OK (3 tests, 5 assertions)\n", "");
+        assert_eq!((ok.known, ok.ran), (true, 3));
+        let failing = tally(
+            Kind::Phpunit,
+            "There was 1 failure:\n\n1) Acme\\Tests\\MoneyTest::testAdds\nFailed asserting that 2 is identical to 3.\n\nFAILURES!\nTests: 4, Assertions: 4, Failures: 1, Skipped: 1.\n",
+            "",
+        );
+        assert_eq!((failing.ran, failing.ignored), (3, 1));
+        assert_eq!(failing.failed, ["Acme\\Tests\\MoneyTest::testAdds"]);
+        assert!(tally(Kind::Phpunit, "No tests executed!\n", "").no_tests_matched);
+        assert!(
+            tally(
+                Kind::Phpunit,
+                "PHP Parse error: syntax error in tests/ATest.php\n",
+                ""
+            )
+            .errors
+                > 0
+        );
+
+        // mix test: excluded tests are in the count but did not run.
+        let mix = tally(
+            Kind::Mix,
+            "  1) test adds (CalcTest)\n     test/calc_test.exs:4\n\nFinished in 0.03 seconds\n1 doctest, 4 tests, 1 failure, 1 excluded, 1 skipped\n",
+            "",
+        );
+        assert_eq!((mix.ran, mix.ignored, mix.doctests), (3, 1, 1));
+        assert_eq!(mix.failed, ["adds (CalcTest)"]);
+        let excluded = tally(Kind::Mix, "2 tests, 0 failures, 2 excluded\n", "");
+        assert!(excluded.no_tests_matched);
+        assert!(tally(Kind::Mix, "There are no tests to run\n", "").no_tests_matched);
+        assert!(
+            tally(
+                Kind::Mix,
+                "== Compilation error in file lib/calc.ex ==\n",
+                ""
+            )
+            .errors
+                > 0
+        );
+
+        // swift test: XCTest's last summary covers nested suites; Swift
+        // Testing reports its own run.
+        let swift = tally(
+            Kind::Swift,
+            "Test Case 'CalcTests.testAdds' failed (0.002 seconds)\n\t Executed 2 tests, with 1 failure (0 unexpected) in 0.002 (0.002) seconds\n\t Executed 3 tests, with 1 test skipped and 1 failure (0 unexpected) in 0.003 (0.003) seconds\n✘ Test \"halves\" failed after 0.001 seconds with 1 issue.\n✘ Test run with 2 tests in 1 suite failed after 0.001 seconds with 1 issue.\n",
+            "",
+        );
+        assert_eq!((swift.ran, swift.ignored), (4, 1));
+        assert_eq!(swift.failed, ["CalcTests.testAdds", "halves"]);
+        assert!(
+            tally(
+                Kind::Swift,
+                "",
+                "warning: No matching test cases were run\n"
+            )
+            .no_tests_matched
+        );
+        assert!(
+            tally(
+                Kind::Swift,
+                "error: emit-module command failed with exit code 1\n",
+                ""
+            )
+            .errors
+                > 0
+        );
+
+        // dotnet test: an assembly whose tests were all skipped.
+        let skipped = tally(
+            Kind::Dotnet,
+            "Skipped! - Failed:     0, Passed:     0, Skipped:     2, Total:     2, Duration: 1 ms - Slow.Tests.dll (net8.0)\n",
+            "",
+        );
+        assert_eq!((skipped.known, skipped.ran, skipped.ignored), (true, 0, 2));
+        assert!(!skipped.no_tests_matched);
+
+        // Elixir 1.19 keeps excluded tests out of the count, in parentheses.
+        let mix = tally(
+            Kind::Mix,
+            "3 tests, 1 failure, 1 skipped (2 excluded)\n",
+            "",
+        );
+        assert_eq!((mix.ran, mix.ignored, mix.failed.len()), (2, 1, 1));
+        // Before 1.19 a run of no test prints only its failure count.
+        assert!(tally(Kind::Mix, "Finished in 0.0 seconds\n0 failures\n", "").no_tests_matched);
+        // Elixir 1.20 prints a result line, and the failures below it.
+        let passed = tally(Kind::Mix, "\nResult: 3 passed\n", "");
+        assert_eq!(
+            (passed.known, passed.ran, passed.failed.len()),
+            (true, 3, 0)
+        );
+        let failing = tally(
+            Kind::Mix,
+            "  1) test adds (CalcTest)\n     test/calc_test.exs:4\n\nResult: 447/455 passed (53/54 doctests, 393/403 tests), 2 skipped\nFailed: 7 tests, 1 doctest\n",
+            "",
+        );
+        assert_eq!((failing.ran, failing.ignored), (455, 2));
+        assert_eq!(failing.failed.len(), 8);
+        assert_eq!(failing.failed[0], "adds (CalcTest)");
+        assert!(tally(Kind::Mix, "\nResult: 0 tests, 2 excluded\n", "").no_tests_matched);
+    }
+
+    #[test]
+    fn surefire_runs_nested_classes_of_a_selected_class_from_3_0_0_m6() {
+        for (version, nested) in [
+            ("3.0.0-M6", true),
+            ("3.0.0", true),
+            ("3.2.5", true),
+            ("4.0.0-M1", true),
+            ("3.0.0-M5", false),
+            ("2.22.2", false),
+            ("", false),
+        ] {
+            assert_eq!(surefire_version_runs_nested(version), nested, "{version}");
+        }
+        let pom = |plugin: &str| {
+            vec![(
+                "pom.xml".to_owned(),
+                format!(
+                    "<project>\n  <properties>\n    <surefire.version>3.2.5</surefire.version>\n  </properties>\n  <build><plugins>\n{plugin}\n  </plugins></build>\n</project>\n"
+                ),
+            )]
+        };
+        assert!(surefire_runs_nested(&pom(
+            "<plugin><artifactId>maven-surefire-plugin</artifactId><version>3.1.2</version></plugin>"
+        )));
+        assert!(surefire_runs_nested(&pom(
+            "<plugin><groupId>org.apache.maven.plugins</groupId><version>${surefire.version}</version><artifactId>maven-surefire-plugin</artifactId></plugin>"
+        )));
+        assert!(!surefire_runs_nested(&pom(
+            "<plugin><artifactId>maven-surefire-plugin</artifactId><version>2.22.2</version></plugin>"
+        )));
+        // A version Maven picks is not pinned here.
+        assert!(!surefire_runs_nested(&pom(
+            "<plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>"
+        )));
+    }
+
+    #[test]
+    fn junit_reports_written_by_a_step_count_its_tests() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = dir.path().join("TEST-com.acme.OldTest.xml");
+        fs::write(
+            &old,
+            "<testsuite name=\"com.acme.OldTest\" tests=\"9\" skipped=\"0\"></testsuite>\n",
+        )
+        .unwrap();
+        let before = report_stamps(dir.path());
+        fs::write(
+            dir.path().join("TEST-com.acme.TaxTest.xml"),
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<testsuite name=\"com.acme.TaxTest\" tests=\"3\" skipped=\"1\" failures=\"1\" errors=\"0\">\n",
+                "  <testcase name=\"adds()\" classname=\"com.acme.TaxTest\" time=\"0.01\"/>\n",
+                "  <testcase name=\"halves()\" classname=\"com.acme.TaxTest\" time=\"0.01\">\n",
+                "    <failure message=\"expected: 1\" type=\"AssertionFailedError\">trace</failure>\n",
+                "  </testcase>\n",
+                "  <testcase name=\"slow()\" classname=\"com.acme.TaxTest\"><skipped/></testcase>\n",
+                "</testsuite>\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join("notes.xml"), "<testsuite tests=\"5\"/>").unwrap();
+        let mut gradle = tally(Kind::Gradle, "> Task :test FAILED\n", "");
+        assert!(!gradle.known);
+        merge_reports(&mut gradle, dir.path(), &before);
+        assert!(gradle.known);
+        // The report written before the step is not this step's.
+        assert_eq!((gradle.ran, gradle.ignored), (2, 1));
+        assert_eq!(gradle.failed, ["com.acme.TaxTest.halves()"]);
+        assert_eq!(
+            gradle.names["*"].iter().collect::<Vec<_>>(),
+            ["com.acme.TaxTest"]
+        );
+        // A step that wrote no report leaves the tally as the console had it.
+        let mut quiet = tally(Kind::Gradle, "BUILD SUCCESSFUL\n", "");
+        let now = report_stamps(dir.path());
+        merge_reports(&mut quiet, dir.path(), &now);
+        assert!(!quiet.known);
+        assert_eq!(report_dir(Kind::Maven), Some("target/surefire-reports"));
+        assert_eq!(report_dir(Kind::Mix), None);
     }
 }

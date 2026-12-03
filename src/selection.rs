@@ -15,19 +15,20 @@ use serde::{Deserialize, Serialize};
 use crate::context::{Change, Since, changes, relationship};
 use crate::doctests::{Docs, Group, doc_like, markdown_examples, may_hold_examples, spans_lines};
 use crate::impact::{
-    DartGraph, Dependent, JsGraph, ModuleReach, RubyGraph, Walk, config_reference,
-    dart_convention_tests, defs_at_line, deno_convention_tests, file_dir, file_name,
-    has_dir_segment, has_word, is_any_test_file, is_ident, is_js_file, is_shared_dart_helper,
-    is_shared_js_config_or_setup, is_shared_ruby_helper, join_rel, resolve_relative_path,
-    rspec_subject_tests, walk,
+    DartGraph, Dependent, Family, JsGraph, ModuleReach, RubyGraph, TypeGraph, Walk,
+    config_reference, dart_convention_tests, defs_at_line, deno_convention_tests, file_dir,
+    file_name, has_dir_segment, has_word, is_any_test_file, is_ident, is_js_file,
+    is_polyglot_test_file, is_shared_dart_helper, is_shared_js_config_or_setup,
+    is_shared_ruby_helper, join_rel, resolve_relative_path, rspec_subject_tests, walk,
 };
 use crate::index::{Definition, Fingerprint, Index};
 use crate::map::{is_test_file, name};
 use crate::polyglot::Grammar;
 use crate::runners::{
-    Cargo, Kind, Package, Runner, Target, cargo_user_args, enabled_features, is_bun_test_file,
-    is_dart_test_file, is_dart_test_path, is_deno_test_file, is_dot_test_or_spec_file,
-    is_node_test_file, under,
+    Cargo, Kind, Package, Runner, Target, cargo_user_args, enabled_features, holds_indexed_test,
+    in_test_tree, is_bun_test_file, is_dart_test_file, is_dart_test_path, is_deno_test_file,
+    is_dot_test_or_spec_file, is_node_test_file, nested_test_holders, polyglot_collects,
+    test_classes, under,
 };
 use crate::workspace::Workspace;
 
@@ -104,6 +105,15 @@ const GENERIC_NAMES: &[&str] = &[
     "deno.json",
     "deno.jsonc",
     "import_map.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "composer.json",
+    "phpunit.xml",
+    "mix.exs",
+    "Package.swift",
 ];
 
 const LOCKFILES: &[&str] = &[
@@ -120,6 +130,11 @@ const LOCKFILES: &[&str] = &[
     "pubspec.lock",
     "Gemfile.lock",
     "go.sum",
+    "composer.lock",
+    "mix.lock",
+    "Package.resolved",
+    "packages.lock.json",
+    "gradle.lockfile",
 ];
 
 #[derive(Default, Deserialize)]
@@ -796,8 +811,8 @@ fn comment_only(line: &str) -> bool {
 }
 
 /// Whether a file is code in a language some runner tests: Rust, Python,
-/// JavaScript, TypeScript and their components, Dart, Ruby, or Go. Anything
-/// else changes tests only as data.
+/// JavaScript, TypeScript and their components, Dart, Ruby, Go, C#, Java,
+/// Kotlin, PHP, Elixir or Swift. Anything else changes tests only as data.
 fn runner_language(file: &str) -> bool {
     file.ends_with(".rs")
         || file.ends_with(".py")
@@ -805,6 +820,7 @@ fn runner_language(file: &str) -> bool {
         || file.ends_with(".rb")
         || file.ends_with(".dart")
         || is_js_file(file)
+        || Family::of(file).is_some()
 }
 
 /// Whether a Rust line is documentation, whose examples run as doctests.
@@ -1136,10 +1152,42 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
             kind == Kind::DenoTest
         }
         "go.sum" | "go.mod" | "go.work" => kind == Kind::Go,
+        "pom.xml" | "mvnw" | "mvnw.cmd" => kind == Kind::Maven,
+        "build.gradle"
+        | "build.gradle.kts"
+        | "settings.gradle"
+        | "settings.gradle.kts"
+        | "gradle.properties"
+        | "gradle.lockfile"
+        | "gradlew"
+        | "gradlew.bat" => kind == Kind::Gradle,
+        "junit-platform.properties" => matches!(kind, Kind::Maven | Kind::Gradle),
+        "composer.json" | "composer.lock" | "phpunit.xml" | "phpunit.xml.dist"
+        | "phpunit.dist.xml" => kind == Kind::Phpunit,
+        "mix.exs" | "mix.lock" | "test_helper.exs" => kind == Kind::Mix,
+        "Package.swift" | "Package.resolved" => kind == Kind::Swift,
+        _ if dotnet_build_file(name)
+            || dotnet_test_config(name)
+            || name == "packages.lock.json" =>
+        {
+            kind == Kind::Dotnet
+        }
+        _ if has_dir_segment(file, ".mvn") => kind == Kind::Maven,
+        _ if has_dir_segment(file, "gradle/wrapper")
+            || has_dir_segment(file, "buildSrc")
+            || name.ends_with(".gradle")
+            || name.ends_with(".gradle.kts")
+            || (name.ends_with(".versions.toml") && has_dir_segment(file, "gradle")) =>
+        {
+            kind == Kind::Gradle
+        }
+        _ if name.starts_with("Package@swift") => kind == Kind::Swift,
+        _ if name.ends_with(".exs") && has_dir_segment(file, "config") => kind == Kind::Mix,
         _ if name.starts_with("requirements") && name.ends_with(".txt") => kind == Kind::Pytest,
         _ if has_dir_segment(file, ".cargo/config") => kind.is_cargo(),
         _ if is_shared_dart_helper(file) => kind == Kind::DartTest,
-        _ if is_shared_ruby_helper(file)
+        // Elixir and PHP keep helpers under `test/support` too.
+        _ if (is_shared_ruby_helper(file) && Family::of(file).is_none())
             || name == ".ruby-version"
             || name.ends_with(".gemspec") =>
         {
@@ -1263,7 +1311,153 @@ fn file_trigger(
             ));
         }
     }
+    if runner.kind.is_polyglot() {
+        return polyglot_trigger(workspace, index, runner, file);
+    }
     None
+}
+
+/// MSBuild project, solution and directory-wide build files, and the SDK and
+/// package settings every .NET project reads.
+fn dotnet_build_file(name: &str) -> bool {
+    [
+        ".csproj", ".fsproj", ".vbproj", ".sln", ".slnx", ".props", ".targets",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "global.json" | "nuget.config"
+        )
+}
+
+/// .NET test runner settings.
+fn dotnet_test_config(name: &str) -> bool {
+    name.ends_with(".runsettings")
+        || name.ends_with(".testconfig.json")
+        || matches!(
+            name,
+            "xunit.runner.json" | "dotnet.config" | "testconfig.json"
+        )
+}
+
+/// Build and runner configuration of the C#, Java, Kotlin, PHP, Elixir and
+/// Swift runners, and changed test code their subsets cannot trace: helpers
+/// and base classes in the test tree that the suite does not run as tests.
+fn polyglot_trigger(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    file: &str,
+) -> Option<Reason> {
+    let name = file_name(file);
+    let relative = if runner.contains(file) {
+        runner.relative(file)
+    } else {
+        file
+    };
+    let build = match runner.kind {
+        Kind::Maven => {
+            matches!(name, "pom.xml" | "mvnw" | "mvnw.cmd") || has_dir_segment(file, ".mvn")
+        }
+        Kind::Gradle => {
+            matches!(name, "gradle.properties" | "gradlew" | "gradlew.bat")
+                || name.ends_with(".gradle")
+                || name.ends_with(".gradle.kts")
+                || has_dir_segment(file, "gradle/wrapper")
+                || has_dir_segment(file, "buildSrc")
+                || (name.ends_with(".versions.toml") && has_dir_segment(file, "gradle"))
+        }
+        Kind::Dotnet => dotnet_build_file(name),
+        Kind::Phpunit => name == "composer.json",
+        Kind::Mix => {
+            name == "mix.exs" || (name.ends_with(".exs") && relative.starts_with("config/"))
+        }
+        Kind::Swift => name == "Package.swift" || name.starts_with("Package@swift"),
+        _ => false,
+    };
+    if build {
+        return Some(Reason::new(
+            "workspace-config",
+            format!("{file} changed: build configuration can affect every test"),
+        ));
+    }
+    let config = match runner.kind {
+        Kind::Maven | Kind::Gradle => name == "junit-platform.properties",
+        Kind::Dotnet => dotnet_test_config(name),
+        Kind::Phpunit => matches!(
+            name,
+            "phpunit.xml" | "phpunit.xml.dist" | "phpunit.dist.xml"
+        ),
+        Kind::Mix => name == "test_helper.exs",
+        _ => false,
+    };
+    if config {
+        return Some(Reason::new(
+            "test-config",
+            format!("{file} changed: runner configuration"),
+        ));
+    }
+    // Code in the test tree that the suite does not run as a test file, such
+    // as a helper or a base class, can change any test.
+    if index.files.contains_key(file)
+        && in_scope_language(runner, file)
+        && in_test_tree(runner, file)
+    {
+        if let Err(why) = test_classes(index, runner, file) {
+            return Some(Reason::new("ambiguous-filter", why));
+        }
+        if !polyglot_collects(index, runner, file) {
+            return Some(Reason::new(
+                "test-config",
+                format!("{file} changed: shared test code the suite runs no tests from"),
+            ));
+        }
+        // Surefire, Gradle and `dotnet test` filters take a class by its
+        // name, which a helper such as `TestSupport` can share.
+        if runner.kind.selects_classes() && !holds_indexed_test(index, file) {
+            return Some(Reason::new(
+                "test-config",
+                format!(
+                    "{file} changed: test code named like a test class that holds no test Justless finds, such as a helper"
+                ),
+            ));
+        }
+        let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+        if let Some(base) = abstract_types(&text).into_iter().next() {
+            return Some(Reason::new(
+                "test-config",
+                format!(
+                    "{file} changed: base test class {base} can change the tests that extend it"
+                ),
+            ));
+        }
+    }
+    None
+}
+
+/// Types a C#, Java, Kotlin or PHP text declares `abstract`, which test
+/// frameworks do not run themselves.
+fn abstract_types(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if !words.contains(&"abstract") {
+            continue;
+        }
+        if let Some(at) = words.iter().position(|word| *word == "class")
+            && let Some(next) = words.get(at + 1)
+        {
+            let name: String = next
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// The selection pipeline's shared, runner-independent facts.
@@ -1304,6 +1498,11 @@ struct Analysis {
     dart_graph: Option<DartGraph>,
     /// Lazily constructed Ruby require & dynamic-loader graph (when `.rb` files changed).
     ruby_graph: Option<RubyGraph>,
+    /// The C#, Java, Kotlin, PHP, Elixir and Swift name graph (when such files changed).
+    type_graph: Option<TypeGraph>,
+    /// Changed C#, Java, Kotlin, PHP, Elixir and Swift files and the files
+    /// that name them, directly or through others.
+    type_reach: BTreeSet<String>,
 }
 
 impl Analysis {
@@ -1383,14 +1582,17 @@ pub(crate) fn plan(
     // Code in a language no runner here runs, such as SQL or shell, reaches
     // tests only through what names it or links to it; otherwise it is data.
     // A link to a test counts when Justless has a runner for the test's
-    // language, run here or not. Tests no runner knows, such as Elixir's ExUnit
-    // tests, vouch for nothing, so the code falls back.
+    // language, run here or not. A C#, Java, Kotlin, PHP, Elixir or Swift
+    // test counts only when its runner runs here, as nothing runs it without
+    // the project file that runner needs. Tests no runner knows vouch for
+    // nothing, so the code falls back.
     for file in std::mem::take(&mut analysis.unmentioned_code) {
         let runnable = runners
             .iter()
             .any(|runner| in_scope_language(runner, &file));
         let run = |test: &str| {
-            runner_language(test) || runners.iter().any(|runner| in_scope(runner, test))
+            (runner_language(test) && Family::of(test).is_none())
+                || runners.iter().any(|runner| in_scope(runner, test))
         };
         let linked = analysis.seeds.iter().any(|seed| {
             index.definitions[seed.id].location.file == file
@@ -2193,6 +2395,54 @@ fn analyze(
             }
         }
         analysis.ruby_graph = Some(ruby_graph);
+    }
+
+    // C#, Java, Kotlin, PHP, Elixir and Swift: test files that name what a
+    // changed file declares, or name a file that does, through a package,
+    // namespace, module or import. Calls between these languages are only
+    // inferred, so these name links are what vouch for a subset.
+    if analysis
+        .files
+        .iter()
+        .any(|(file, _)| Family::of(file).is_some())
+    {
+        let graph = TypeGraph::build(workspace, index);
+        for seed in &mut analysis.seeds {
+            let file = &definitions[seed.id].location.file;
+            if Family::of(file).is_none() {
+                continue;
+            }
+            if is_polyglot_test_file(file) {
+                seed.files
+                    .entry(file.clone())
+                    .or_insert_with(|| Hit::direct("changed test".into()));
+            }
+            record_module_hits(
+                &mut seed.files,
+                graph.reach_from(std::slice::from_ref(file)),
+            );
+        }
+        let changed: Vec<String> = analysis
+            .files
+            .iter()
+            .filter(|(file, _)| Family::of(file).is_some() && !analysis.deleted.contains(file))
+            .map(|(file, _)| file.clone())
+            .collect();
+        let reach = graph.reach_from(&changed);
+        analysis.type_reach.extend(changed.iter().cloned());
+        analysis
+            .type_reach
+            .extend(reach.reached_files.iter().cloned());
+        for file in &changed {
+            if is_polyglot_test_file(file) {
+                analysis
+                    .mentioned_files
+                    .entry(file.clone())
+                    .or_insert_with(|| Hit::direct("changed test".into()));
+            }
+        }
+        record_module_hits(&mut analysis.mentioned_files, reach);
+        analysis.type_graph = Some(graph);
     }
 
     // An example exercises a change only through a name on the way to it, such
@@ -3048,6 +3298,36 @@ fn plan_runner(
             format!("{cfg} configures custom Deno test include/exclude rules"),
         ));
     }
+    // C#, Java, Kotlin, PHP, Elixir and Swift runners: projects that each run
+    // their own tests, test discovery configured past what Justless reads,
+    // and code a framework loads without naming it.
+    let polyglot_change = runner.kind.is_polyglot()
+        && analysis
+            .files
+            .iter()
+            .any(|(file, _)| runner.contains(file) && in_scope_language(runner, file));
+    if polyglot_change {
+        if let Some(why) = &runner.discovery.modules {
+            reasons.push(Reason::new("multi-module", why.clone()));
+        }
+        if let Some(why) = &runner.discovery.custom {
+            reasons.push(Reason::new("test-config", why.clone()));
+        }
+        if let Some(graph) = &analysis.type_graph
+            && let Some((site, line, marker)) = graph.dynamic.iter().find(|(site, _, _)| {
+                runner.contains(site)
+                    && in_scope_language(runner, site)
+                    && analysis.type_reach.contains(site)
+            })
+        {
+            reasons.push(Reason::new(
+                "dynamic-import",
+                format!(
+                    "{marker} at {site}:{line}: its framework loads the class without naming it"
+                ),
+            ));
+        }
+    }
 
     let mut plan = match runner.kind {
         Kind::Cargo | Kind::Nextest => cargo_plan(
@@ -3068,6 +3348,18 @@ fn plan_runner(
         | Kind::DartTest
         | Kind::Rspec => file_plan(workspace, index, runner, analysis, false, &deno_extra_files),
         Kind::Go => go_plan(workspace, index, runner, analysis),
+        Kind::Phpunit | Kind::Mix => {
+            file_plan(workspace, index, runner, analysis, false, &deno_extra_files)
+        }
+        Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Swift => {
+            match class_plan(workspace, index, runner, analysis) {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    reasons.push(reason);
+                    full_plan(runner, Vec::new())
+                }
+            }
+        }
         Kind::Command => full_plan(runner, Vec::new()),
     };
     // Package scope is a subset reason, not a fallback; say why it widened.
@@ -3081,8 +3373,8 @@ fn plan_runner(
             reasons.push(Reason::new(
                 "too-broad",
                 format!(
-                    "the subset reaches {share}% of indexed {}s",
-                    runner.kind.unit()
+                    "the subset reaches {share}% of indexed {}",
+                    plural_noun(runner.kind.unit())
                 ),
             ));
         }
@@ -3105,6 +3397,11 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
         Kind::DartTest => file.ends_with(".dart"),
         Kind::Rspec => file.ends_with(".rb"),
         Kind::Go => file.ends_with(".go"),
+        Kind::Dotnet => Family::of(file) == Some(Family::Dotnet),
+        Kind::Maven | Kind::Gradle => Family::of(file) == Some(Family::Jvm),
+        Kind::Phpunit => Family::of(file) == Some(Family::Php),
+        Kind::Mix => Family::of(file) == Some(Family::Elixir),
+        Kind::Swift => Family::of(file) == Some(Family::Swift),
         Kind::Command => false,
     }
 }
@@ -4065,6 +4362,9 @@ fn collects(index: &Index, runner: &Runner, file: &str) -> bool {
             Kind::DartTest => is_dart_test_file(&runner.root, file),
             Kind::Rspec => file.ends_with("_spec.rb"),
             Kind::Go => go_collects(index, runner, file),
+            Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Phpunit | Kind::Mix | Kind::Swift => {
+                polyglot_collects(index, runner, file)
+            }
             Kind::Cargo | Kind::Nextest | Kind::Command => true,
         }
 }
@@ -4322,7 +4622,15 @@ fn file_plan(
         }
         _ => {}
     }
-    if !ids.is_empty() {
+    if !ids.is_empty() && runner.kind == Kind::Phpunit {
+        // PHPUnit before 10 reads a second path as the file of a class named
+        // by the first, so each file runs in a step of its own.
+        for id in &ids {
+            let mut argv = runner.base.clone();
+            argv.push(id.clone());
+            plan.steps.push(Step::new(StepKind::Filtered, argv));
+        }
+    } else if !ids.is_empty() {
         let mut argv = runner.base.clone();
         if runner.kind == Kind::DenoTest
             && let Some(sep) = argv.iter().position(|word| word == "--")
@@ -4341,6 +4649,262 @@ fn file_plan(
     plan.selected = count;
     plan.tests = units.into_values().collect();
     plan
+}
+
+/// The plural of a unit of selection: `test files`, `test classes`.
+pub(crate) fn plural_noun(noun: &str) -> String {
+    if noun.ends_with('s') {
+        format!("{noun}es")
+    } else {
+        format!("{noun}s")
+    }
+}
+
+/// Maven, Gradle, `dotnet test` and `swift test`: one step that selects the
+/// test classes of every test file reached, by the filter the runner takes.
+/// A class name Justless cannot write as a filter that matches exactly that
+/// class, or a filter too long to pass, runs the full suite instead.
+fn class_plan(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    analysis: &Analysis,
+) -> Result<RunnerPlan, Reason> {
+    let definitions = &index.definitions;
+    let mut plan = full_plan(runner, Vec::new());
+    plan.mode = Mode::Subset;
+    plan.steps.clear();
+    let (tests, files) = gather(index, runner, analysis);
+    // A reached test the runner cannot select by class, such as a Swift
+    // `@Test` function outside any type, would be left out of the subset.
+    for file in tests
+        .keys()
+        .map(|&id| &definitions[id].location.file)
+        .chain(files.keys())
+    {
+        if in_scope_language(runner, file)
+            && in_test_tree(runner, file)
+            && let Err(why) = test_classes(index, runner, file)
+        {
+            return Err(Reason::new("ambiguous-filter", why));
+        }
+    }
+    // The strongest evidence for each test file reached.
+    let mut chosen = BTreeMap::<String, &Hit>::new();
+    for (&id, hit) in &tests {
+        let file = &definitions[id].location.file;
+        if collects(index, runner, file) {
+            insert_better_hit_ref(&mut chosen, file.clone(), hit);
+        }
+    }
+    for (file, hit) in &files {
+        if collects(index, runner, file) {
+            insert_better_hit_ref(&mut chosen, file.clone(), hit);
+        }
+    }
+    // Every test class the suite runs, by its simple name.
+    let mut holders = BTreeSet::new();
+    let mut indexed = 0;
+    for file in index.files.keys() {
+        if collects(index, runner, file) {
+            let classes = test_classes(index, runner, file).unwrap_or_default();
+            indexed += classes.len();
+            holders.extend(classes);
+        }
+    }
+    // Gradle's JUnit Platform, the .NET frameworks and XCTest also run a
+    // class whose tests it inherits, whatever its name. Code in the test tree
+    // that names a test class and runs no test of its own may be such a
+    // class, which a filter by the reached classes would leave out.
+    if matches!(runner.kind, Kind::Gradle | Kind::Dotnet | Kind::Swift) {
+        for file in files.keys() {
+            if !index.files.contains_key(file)
+                || !in_scope_language(runner, file)
+                || !in_test_tree(runner, file)
+                || collects(index, runner, file)
+            {
+                continue;
+            }
+            let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+            if let Some(class) = holders.iter().find(|class| {
+                text.lines()
+                    .any(|line| crate::impact::has_word(line, class))
+            }) {
+                return Err(Reason::new(
+                    "ambiguous-filter",
+                    format!(
+                        "{file} names the test class {class} and runs no test Justless can select by class, so it may inherit tests"
+                    ),
+                ));
+            }
+        }
+    }
+    let mut units = BTreeMap::<String, Selected>::new();
+    for (file, hit) in &chosen {
+        let classes = test_classes(index, runner, file)
+            .map_err(|why| Reason::new("ambiguous-filter", why))?;
+        let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+        let bases = abstract_types(&text);
+        // Classes whose nested classes hold tests a class filter may drop.
+        let nested = match (runner.kind, &runner.discovery.nested) {
+            (Kind::Maven, Some(why)) => Some(why.clone()),
+            (Kind::Swift, _) => Some(
+                "XCTest may name a nested test class apart from the class that holds it".to_owned(),
+            ),
+            _ => None,
+        };
+        if let Some(why) = nested
+            && let Some(class) = nested_test_holders(index, file).into_iter().next()
+        {
+            return Err(Reason::new(
+                "ambiguous-filter",
+                format!("{file}: {class} holds nested test classes, and {why}"),
+            ));
+        }
+        for class in classes {
+            if bases.contains(&class) {
+                continue;
+            }
+            let Some(unit) = class_filter_name(runner, file, &text, &class) else {
+                return Err(Reason::new(
+                    "ambiguous-filter",
+                    format!(
+                        "{file}: Justless cannot write {class} as a {} filter that selects only it",
+                        runner.kind.label()
+                    ),
+                ));
+            };
+            units.entry(unit.clone()).or_insert(Selected {
+                id: unit,
+                target: runner.relative(file).to_owned(),
+                confidence: confidence(hit),
+                why: hit.why.clone(),
+            });
+        }
+    }
+    let names: Vec<String> = units.keys().cloned().collect();
+    plan.indexed = indexed;
+    plan.selected = names.len();
+    plan.tests = units.into_values().collect();
+    if names.is_empty() {
+        plan.mode = Mode::Nothing;
+        return Ok(plan);
+    }
+    let argv = class_argv(runner, &names);
+    if names.len() > MAX_NAMES || argv_bytes(&argv) > MAX_ARGV_BYTES {
+        return Err(Reason::new(
+            "long-filter",
+            format!(
+                "{} selected test classes make a filter too long to pass to {}",
+                names.len(),
+                runner.kind.label()
+            ),
+        ));
+    }
+    let mut step = Step::new(StepKind::Filtered, argv);
+    step.names.insert("*".into(), names);
+    plan.steps.push(step);
+    Ok(plan)
+}
+
+/// The name a runner's filter selects a test class by: Java and Kotlin's
+/// fully qualified class name, C#'s namespace and class, or SwiftPM's
+/// `Target.Type`. `None` when the text does not settle it, such as a C# file
+/// with several namespaces, or the name holds characters a filter reads
+/// otherwise.
+fn class_filter_name(runner: &Runner, file: &str, text: &str, class: &str) -> Option<String> {
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !identifier(class) {
+        return None;
+    }
+    let path_ok = |path: &str| path.split('.').all(identifier);
+    let prefixed = |scope: Option<String>| match scope {
+        Some(scope) if !scope.is_empty() => path_ok(&scope).then(|| format!("{scope}.{class}")),
+        _ => Some(class.to_owned()),
+    };
+    match runner.kind {
+        Kind::Maven | Kind::Gradle => {
+            let package = text.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("package ")?;
+                Some(rest.trim().trim_end_matches(';').trim().to_owned())
+            });
+            prefixed(package)
+        }
+        Kind::Dotnet => {
+            let namespaces: Vec<String> = text
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim().strip_prefix("namespace ")?;
+                    Some(
+                        rest.split(|c: char| c == ';' || c == '{' || c.is_whitespace())
+                            .next()
+                            .unwrap_or("")
+                            .to_owned(),
+                    )
+                })
+                .collect();
+            match namespaces.as_slice() {
+                [] => Some(class.to_owned()),
+                [one] => prefixed(Some(one.clone())),
+                _ => None,
+            }
+        }
+        Kind::Swift => {
+            let relative = runner.relative(file);
+            let target = relative.strip_prefix("Tests/")?.split('/').next()?;
+            // The file must sit in a target directory, not in `Tests` itself.
+            (relative.matches('/').count() >= 2 && identifier(target))
+                .then(|| format!("{target}.{class}"))
+        }
+        _ => None,
+    }
+}
+
+/// The base command with a filter that runs exactly the named classes:
+/// Surefire's `-Dtest`, Gradle's `--tests` after the `test` task, VSTest's
+/// `--filter` with `FullyQualifiedName~`, or SwiftPM's `--filter` regular
+/// expression, which `/` ends at the class.
+fn class_argv(runner: &Runner, names: &[String]) -> Vec<String> {
+    let mut argv = runner.base.clone();
+    match runner.kind {
+        Kind::Maven => argv.push(format!("-Dtest={}", names.join(","))),
+        Kind::Gradle => {
+            let at = argv
+                .iter()
+                .position(|word| word == "test")
+                .map_or(argv.len(), |at| at + 1);
+            let filters = names
+                .iter()
+                .flat_map(|name| ["--tests".to_owned(), name.clone()]);
+            argv.splice(at..at, filters);
+        }
+        Kind::Dotnet => {
+            argv.push("--filter".into());
+            argv.push(
+                names
+                    .iter()
+                    .map(|name| format!("FullyQualifiedName~{name}"))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            );
+        }
+        Kind::Swift => {
+            argv.push("--filter".into());
+            argv.push(
+                names
+                    .iter()
+                    .map(|name| format!("{}/", regex_escaped(name)))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            );
+        }
+        _ => {}
+    }
+    argv
 }
 
 /// Characters a glob pattern gives meaning to.
@@ -5842,5 +6406,212 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The plan for one change to a committed repository: `(mode, steps,
+    /// reasons)` of its first runner.
+    fn plan_change(
+        files: &[(&str, &str)],
+        change: (&str, &str, &str),
+        command: Option<&[&str]>,
+    ) -> (Mode, Vec<String>, Vec<String>) {
+        let (dir, workspace) = git_repo(files);
+        let (file, from, to) = change;
+        let path = dir.path().join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{file} lacks {from}");
+        fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        let plan = plan_for(&workspace, command, false);
+        let runner = &plan.runners[0];
+        (runner.mode, step_lines(runner), reason_lines(runner))
+    }
+
+    #[test]
+    fn class_filters_fall_back_where_a_class_could_run_tests_they_miss() {
+        const POM: &str = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>billing</artifactId>\n  <version>1</version>\n</project>\n";
+        let tax = "package com.acme;\n\npublic class Tax {\n    public int vat(int cents) {\n        return cents / 5;\n    }\n}\n";
+        let nested = "package com.acme;\n\nimport org.junit.jupiter.api.Nested;\nimport org.junit.jupiter.api.Test;\n\nclass TaxTest {\n    @Test\n    void works() {\n        new Tax().vat(0);\n    }\n\n    @Nested\n    class Rounding {\n        @Test\n        void rounds() {\n            new Tax().vat(1);\n        }\n    }\n}\n";
+        let plain = |name: &str| {
+            format!(
+                "package com.acme;\n\nimport org.junit.jupiter.api.Test;\n\nclass {name} {{\n    @Test\n    void works() {{}}\n}}\n"
+            )
+        };
+        let (a, b) = (plain("ATest"), plain("BTest"));
+        let maven = |pom: &str| -> Vec<(String, String)> {
+            [
+                ("pom.xml", pom),
+                ("src/main/java/com/acme/Tax.java", tax),
+                ("src/test/java/com/acme/TaxTest.java", nested),
+                ("src/test/java/com/acme/ATest.java", a.as_str()),
+                ("src/test/java/com/acme/BTest.java", b.as_str()),
+            ]
+            .iter()
+            .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+            .collect()
+        };
+        let run = |files: Vec<(String, String)>, change: (&str, &str, &str)| {
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, body)| (path.as_str(), body.as_str()))
+                .collect();
+            plan_change(&files, change, None)
+        };
+        let tax_change = (
+            "src/main/java/com/acme/Tax.java",
+            "cents / 5",
+            "cents / 5 + 0",
+        );
+
+        // Surefire before 3.0.0-M6 drops @Nested classes from `-Dtest=Outer`;
+        // Maven picks the version when the POM does not pin it.
+        let (mode, _, reasons) = run(maven(POM), tax_change);
+        assert_eq!(mode, Mode::Full);
+        assert_eq!(
+            reasons,
+            [
+                "ambiguous-filter: src/test/java/com/acme/TaxTest.java: TaxTest holds nested test classes, and pom.xml does not pin maven-surefire-plugin 3.0.0-M6 or later, the first to run the @Nested classes of a class -Dtest names"
+            ]
+        );
+        let pinned = POM.replace(
+            "</project>",
+            "  <build><plugins><plugin>\n    <artifactId>maven-surefire-plugin</artifactId>\n    <version>3.2.5</version>\n  </plugin></plugins></build>\n</project>",
+        );
+        let (mode, steps, _) = run(maven(&pinned), tax_change);
+        assert_eq!(mode, Mode::Subset);
+        assert_eq!(steps, ["mvn test -Dtest=com.acme.TaxTest"]);
+        // `-Dtest` overrides the POM's own includes and excludes.
+        let excluding = pinned.replace(
+            "<version>3.2.5</version>",
+            "<version>3.2.5</version>\n    <configuration><excludes><exclude>**/BTest.java</exclude></excludes></configuration>",
+        );
+        let (mode, _, reasons) = run(maven(&excluding), tax_change);
+        assert_eq!(mode, Mode::Full);
+        assert_eq!(
+            reasons,
+            ["test-config: pom.xml configures Surefire's excludes, which -Dtest overrides"]
+        );
+
+        // Gradle runs a class whose tests it inherits, whatever its name.
+        let kotlin_base = "package com.acme\n\nimport kotlin.test.Test\n\nopen class BaseChecks {\n    @Test\n    fun works() {\n        Tax().vat(0)\n    }\n}\n";
+        let kotlin_test = |name: &str| {
+            format!(
+                "package com.acme\n\nimport kotlin.test.Test\n\nclass {name} {{\n    @Test\n    fun works() {{}}\n}}\n"
+            )
+        };
+        let (c, d) = (kotlin_test("CTest"), kotlin_test("DTest"));
+        let gradle = vec![
+            (
+                "settings.gradle.kts".to_owned(),
+                "rootProject.name = \"billing\"\n".to_owned(),
+            ),
+            (
+                "build.gradle.kts".to_owned(),
+                "plugins { kotlin(\"jvm\") version \"2.0.0\" }\n".to_owned(),
+            ),
+            (
+                "src/main/kotlin/com/acme/Tax.kt".to_owned(),
+                "package com.acme\n\nclass Tax {\n    fun vat(cents: Int): Int = cents / 5\n}\n"
+                    .to_owned(),
+            ),
+            (
+                "src/test/kotlin/com/acme/BaseChecks.kt".to_owned(),
+                kotlin_base.to_owned(),
+            ),
+            (
+                "src/test/kotlin/com/acme/TaxBehaviour.kt".to_owned(),
+                "package com.acme\n\nclass TaxBehaviour : BaseChecks()\n".to_owned(),
+            ),
+            ("src/test/kotlin/com/acme/CTest.kt".to_owned(), c),
+            ("src/test/kotlin/com/acme/DTest.kt".to_owned(), d),
+        ];
+        let (mode, _, reasons) = run(
+            gradle,
+            (
+                "src/main/kotlin/com/acme/Tax.kt",
+                "cents / 5",
+                "cents / 5 + 0",
+            ),
+        );
+        assert_eq!(mode, Mode::Full);
+        assert_eq!(
+            reasons,
+            [
+                "ambiguous-filter: src/test/kotlin/com/acme/TaxBehaviour.kt names the test class BaseChecks and runs no test Justless can select by class, so it may inherit tests"
+            ]
+        );
+
+        // A C# file with two namespaces does not say which one a class is in.
+        let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.8.0\" />\n    <PackageReference Include=\"xunit\" Version=\"2.6.0\" />\n  </ItemGroup>\n</Project>\n";
+        let fact = |namespace: &str, class: &str| {
+            format!(
+                "using Xunit;\n\nnamespace {namespace};\n\npublic class {class}\n{{\n    [Fact]\n    public void Works() {{ }}\n}}\n"
+            )
+        };
+        let two_namespaces = "using Xunit;\n\nnamespace Acme.One\n{\n    public class CalcTests\n    {\n        [Fact]\n        public void Adds() { Assert.Equal(2, new Acme.Calc().Add(1, 1)); }\n    }\n}\n\nnamespace Acme.Two\n{\n    public class Helper { }\n}\n";
+        let one_namespace = "using Xunit;\nusing Acme;\n\nnamespace Acme.Tests;\n\npublic class CalcTests\n{\n    [Fact]\n    public void Adds() { Assert.Equal(2, new Calc().Add(1, 1)); }\n}\n";
+        let dotnet = |project: &str, calc_tests: &str| {
+            vec![
+                ("src/App/App.csproj".to_owned(), "<Project Sdk=\"Microsoft.NET.Sdk\">\n</Project>\n".to_owned()),
+                ("src/App/Calc.cs".to_owned(), "namespace Acme;\n\npublic class Calc\n{\n    public int Add(int a, int b) => a + b;\n}\n".to_owned()),
+                ("tests/App.Tests/App.Tests.csproj".to_owned(), project.to_owned()),
+                ("tests/App.Tests/CalcTests.cs".to_owned(), calc_tests.to_owned()),
+                ("tests/App.Tests/ATests.cs".to_owned(), fact("Acme.Tests", "ATests")),
+                ("tests/App.Tests/BTests.cs".to_owned(), fact("Acme.Tests", "BTests")),
+            ]
+        };
+        let calc_change = ("src/App/Calc.cs", "a + b", "b + a");
+        let (mode, steps, _) = run(dotnet(csproj, one_namespace), calc_change);
+        assert_eq!(mode, Mode::Subset);
+        assert_eq!(
+            steps,
+            [
+                "dotnet test tests/App.Tests/App.Tests.csproj --filter FullyQualifiedName~Acme.Tests.CalcTests"
+            ]
+        );
+        let (mode, _, reasons) = run(dotnet(csproj, two_namespaces), calc_change);
+        assert_eq!(mode, Mode::Full);
+        assert_eq!(
+            reasons,
+            [
+                "ambiguous-filter: tests/App.Tests/CalcTests.cs: Justless cannot write CalcTests as a dotnet test filter that selects only it"
+            ]
+        );
+        // Microsoft.Testing.Platform reads `--filter` by framework, or not at all.
+        let platform = csproj.replace(
+            "<ItemGroup>",
+            "<PropertyGroup><EnableMSTestRunner>true</EnableMSTestRunner></PropertyGroup>\n  <ItemGroup>",
+        );
+        let (mode, _, reasons) = run(dotnet(&platform, one_namespace), calc_change);
+        assert_eq!(mode, Mode::Full);
+        assert_eq!(
+            reasons,
+            [
+                "test-config: tests/App.Tests/App.Tests.csproj runs its tests on Microsoft.Testing.Platform, whose filter options depend on the test framework"
+            ]
+        );
+    }
+
+    #[test]
+    fn class_filters_escape_their_names_and_name_files_they_select() {
+        assert_eq!(regex_escaped("Calc.Tests"), r"Calc\.Tests");
+        assert_eq!(
+            regex_escaped("a+b(c)|[d]{e}^$*?\\"),
+            r"a\+b\(c\)\|\[d\]\{e\}\^\$\*\?\\"
+        );
+        assert_eq!(plural_noun("test class"), "test classes");
+        assert_eq!(plural_noun("test file"), "test files");
+        assert_eq!(
+            abstract_types(
+                "public abstract class BaseTest {\n}\nabstract class Shared<T> : Base\nclass Plain {}\n"
+            ),
+            ["BaseTest", "Shared"]
+        );
+        assert!(dotnet_build_file("App.csproj"));
+        assert!(dotnet_build_file("Directory.Packages.props"));
+        assert!(dotnet_build_file("NuGet.Config"));
+        assert!(!dotnet_build_file("Calc.cs"));
+        assert!(dotnet_test_config("ci.runsettings"));
+        assert!(dotnet_test_config("xunit.runner.json"));
+        assert!(!dotnet_test_config("appsettings.json"));
     }
 }
