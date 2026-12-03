@@ -5,6 +5,7 @@ use justless_analytics::{discover, learn, stats};
 use justless_core::{cli_args, redact, text, workspace};
 use justless_graph::{context, find, impact, index, lookup, map, pack, review};
 use justless_hooks::{agents, global, mcp, rewrite, shellread, uninstall};
+#[cfg(feature = "proxy")]
 use justless_proxy::proxy;
 use justless_source::{move_file, source};
 use justless_state::{adaptive, capture, exec, history, observations, seen, statusline};
@@ -405,7 +406,7 @@ fn cli() -> Command<'static> {
         .subcommand(move_file::command())
         .subcommands(source::commands())
         .subcommands(observations::commands())
-        .subcommands(proxy::commands())
+        .subcommands(proxy_commands())
         .subcommand(
             Command::new("drain")
                 .hide(true)
@@ -653,7 +654,14 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         ("affected", sub) => impact::run(&workspace, sub)?,
         ("review", sub) => review::run(&workspace, sub)?,
         ("lookup", sub) => lookup::run(&workspace, sub)?,
+        #[cfg(feature = "proxy")]
         (name @ ("proxy" | "wrap"), sub) => return proxy::run(&workspace, name, sub),
+        #[cfg(not(feature = "proxy"))]
+        (name @ ("proxy" | "wrap"), _) => {
+            anyhow::bail!(
+                "`justless {name}` requires the `proxy` Cargo feature (enabled by default)"
+            )
+        }
         ("test", sub) => return testrun::run(&workspace, sub),
         ("run", sub) => {
             let command: Vec<OsString> = sub
@@ -1173,6 +1181,25 @@ fn init_global_dry_run(sub: &ArgMatches) -> Result<()> {
         println!("  [{}] {}", action.tag(), path.display());
     }
     Ok(())
+}
+
+#[cfg(feature = "proxy")]
+fn proxy_commands() -> Vec<Command<'static>> {
+    proxy::commands()
+}
+
+#[cfg(not(feature = "proxy"))]
+fn proxy_commands() -> Vec<Command<'static>> {
+    ["proxy", "wrap"]
+        .into_iter()
+        .map(|name| {
+            Command::new(name)
+                .about("Requires the `proxy` Cargo feature (enabled by default)")
+                .trailing_var_arg(true)
+                .allow_hyphen_values(true)
+                .arg(Arg::new("args").multiple_values(true))
+        })
+        .collect()
 }
 
 fn main() -> ExitCode {

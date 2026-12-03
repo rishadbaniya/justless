@@ -91,15 +91,19 @@ categories = ["command-line-utilities", "development-tools"]
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["proxy"]
+proxy = ["dep:justless_proxy", "justless_analytics/proxy"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 justless_affected.workspace = true
-justless_analytics.workspace = true
+justless_analytics = { workspace = true, default-features = false }
 justless_core.workspace = true
 justless_graph.workspace = true
 justless_hooks.workspace = true
-justless_proxy.workspace = true
+justless_proxy = { workspace = true, optional = true }
 justless_reports.workspace = true
 justless_shell.workspace = true
 justless_source.workspace = true

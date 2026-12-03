@@ -6,12 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["proxy"]
+proxy = ["dep:justless_proxy"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 justless_core.workspace = true
 justless_hooks.workspace = true
-justless_proxy.workspace = true
+justless_proxy = { workspace = true, optional = true }
 justless_reports.workspace = true
 justless_shell.workspace = true
 justless_state.workspace = true

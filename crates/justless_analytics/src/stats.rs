@@ -25,8 +25,8 @@ use justless_core::workspace::Workspace;
 use justless_state::history::{
     Activity, ArchiveRecalls, DeltasSummary, GraphUsage, ObservationsSummary, OutlinesSummary,
     Recalls, Replayed, Summary, SummaryKind, Totals, add_run_estimate, archive_recalls,
-    deltas_summary, get, get_or_warn, net_bytes, observations_summary, outlines_summary, skipped,
-    summary, valid_run_id,
+    deltas_summary, get, get_or_warn, observations_summary, outlines_summary, skipped, summary,
+    valid_run_id,
 };
 
 #[derive(Default, Serialize)]
@@ -539,7 +539,13 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
     let including =
         (!linked.is_empty()).then(|| format!(" (including {} linked worktree(s))", linked.len()));
     let recalls = archive_recalls(&workspace.state, since);
+    #[cfg(feature = "proxy")]
     let proxy = justless_proxy::proxy::report(workspace, since, recalls.proxy_bytes)?;
+    #[cfg(feature = "proxy")]
+    let proxy_json = proxy.as_ref().map(|p| p.json());
+    #[cfg(not(feature = "proxy"))]
+    let proxy_json = None;
+    let has_proxy_report = proxy_json.is_some();
     let codex = crate::rollouts::stats(workspace, since);
     let agy = crate::agy_sessions::stats(workspace, since);
     let usage = sessions
@@ -554,7 +560,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
             data,
             &activity,
             &recalls,
-            proxy.as_ref().map(|p| p.json()),
+            proxy_json,
             codex.as_ref().map(|codex| &codex.json),
             agy.as_ref().map(|agy| &agy.json),
             sessions.then(|| crate::tokens::sessions_json(usage.as_ref(), days)),
@@ -767,7 +773,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
         &activity.graph,
         &observations,
         &recalls,
-        proxy.is_some(),
+        has_proxy_report,
     ) {
         println!("{line}");
     }
@@ -789,6 +795,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
     if let Some(agy) = &agy {
         println!("{}", agy.line);
     }
+    #[cfg(feature = "proxy")]
     if let Some(proxy) = &proxy {
         proxy.print(days, &workspace.justless());
     }
@@ -803,6 +810,40 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
         crate::tokens::print_sessions(usage.as_ref(), days);
     }
     Ok(())
+}
+
+#[cfg(feature = "proxy")]
+fn proxy_has_requests(project: &Workspace, since: u64) -> bool {
+    justless_proxy::proxy::report(project, since, 0)
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.json()["requests"].as_u64().unwrap_or(0) > 0)
+}
+
+#[cfg(not(feature = "proxy"))]
+fn proxy_has_requests(_project: &Workspace, _since: u64) -> bool {
+    false
+}
+
+#[cfg(feature = "proxy")]
+fn accumulate_proxy_report(
+    proxy_all: &mut ProxyAllSummary,
+    project: &Workspace,
+    since: u64,
+    proxy_bytes: u64,
+) {
+    if let Ok(Some(report)) = justless_proxy::proxy::report(project, since, proxy_bytes) {
+        proxy_all.add_report(&report.json());
+    }
+}
+
+#[cfg(not(feature = "proxy"))]
+fn accumulate_proxy_report(
+    _proxy_all: &mut ProxyAllSummary,
+    _project: &Workspace,
+    _since: u64,
+    _proxy_bytes: u64,
+) {
 }
 
 fn has_project_state(root: &Path) -> bool {
@@ -833,6 +874,7 @@ struct ProxyAllSummary {
 }
 
 impl ProxyAllSummary {
+    #[cfg(any(feature = "proxy", test))]
     fn add_report(&mut self, report: &serde_json::Value) {
         let requests = report["requests"].as_u64().unwrap_or(0);
         if requests == 0 {
@@ -846,7 +888,8 @@ impl ProxyAllSummary {
         self.newly_cleared_est_tokens +=
             report["newly_cleared"]["est_tokens"].as_u64().unwrap_or(0);
         self.recalled_bytes += report["recalled_bytes"].as_u64().unwrap_or(0);
-        self.net_cleared_bytes = net_bytes(self.newly_cleared_bytes, 0, self.recalled_bytes);
+        self.net_cleared_bytes =
+            justless_state::history::net_bytes(self.newly_cleared_bytes, 0, self.recalled_bytes);
         self.tokens_not_sent += report["tokens_not_sent"].as_u64().unwrap_or(0);
         self.archived_results += report["archived_results"].as_u64().unwrap_or(0);
         self.archived_bytes += report["archived_bytes"].as_u64().unwrap_or(0);
@@ -936,10 +979,7 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
                         outlines_summary(&project).views > 0
                             || deltas_summary(&project).views > 0
                             || observations_summary(&project).archived_results > 0
-                            || justless_proxy::proxy::report(&project, since, 0)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|r| r.json()["requests"].as_u64().unwrap_or(0) > 0)
+                            || proxy_has_requests(&project, since)
                     })
             {
                 skipped += 1;
@@ -963,11 +1003,8 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
             ArchiveRecalls::default()
         };
         recalls.add(&project_recalls);
-        if has_proxy
-            && let Ok(Some(report)) =
-                justless_proxy::proxy::report(&project, since, project_recalls.proxy_bytes)
-        {
-            proxy_all.add_report(&report.json());
+        if has_proxy {
+            accumulate_proxy_report(&mut proxy_all, &project, since, project_recalls.proxy_bytes);
         }
         if !has_runs {
             continue;
