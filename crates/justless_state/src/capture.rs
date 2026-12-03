@@ -1979,9 +1979,10 @@ impl Capture<'_> {
             }
         } else if (!merged || whole)
             && (!plan_fits || previous.is_some())
-            && let Some(summary) = run.summary.render(
+            && let Some(summary) = run.summary.render_with_budget(
                 previous.as_ref().map(|r| (r.id.as_str(), &r.summary)),
                 run.status,
+                max_bytes,
             )
             && (covers_stderr && !fit_whole[1]
                 || !stdout_fits

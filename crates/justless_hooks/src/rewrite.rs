@@ -127,6 +127,66 @@ impl Exclusions {
     }
 }
 
+/// The project's opt-in `route_commands`, which route additional commands through
+/// `justless run` in non-auto-approving hook paths (never auto-approved).
+#[derive(Default)]
+pub struct Routes(Vec<String>);
+
+impl Routes {
+    pub fn of(workspace: &Workspace) -> Result<Self> {
+        Ok(Self(workspace.settings()?.route_commands))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The entry that matches one command, refusing `justless` itself (to avoid
+    /// recursive wrapping) and shell state-changing builtins even if a broad
+    /// regex such as `^` is configured.
+    pub fn matching(&self, segment: &str) -> Option<&str> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let text = segment.trim();
+        let words = justless_shell::shell_form::parse(text).and_then(|form| text.get(form.command));
+        let raw_args = words.and_then(crate::agents::literal_command)?;
+        let raw_program = raw_args
+            .first()
+            .and_then(|word| std::path::Path::new(word).file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let unwrapped_vec = {
+            let refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+            justless_shell::wrappers::hook_effective(&refs)
+        };
+        let eff_program = unwrapped_vec
+            .as_deref()
+            .and_then(|args| args.first())
+            .and_then(|word| std::path::Path::new(word).file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or(raw_program);
+        const DISALLOWED: &[&str] = &[
+            "justless", "cd", "pushd", "popd", "export", "unset", "set", "source", ".", "eval",
+            "exec", "exit", "return", "alias", "unalias", "hash", "builtin", "shift", "trap",
+            "umask",
+        ];
+        if DISALLOWED.contains(&raw_program) || DISALLOWED.contains(&eff_program) {
+            return None;
+        }
+        let unwrapped = unwrapped_vec.map(|args| args.join(" "));
+        self.0
+            .iter()
+            .find(|entry| {
+                [Some(text), words, unwrapped.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|candidate| matches(entry, candidate))
+            })
+            .map(String::as_str)
+    }
+}
+
 fn matches(entry: &str, text: &str) -> bool {
     if entry.starts_with('^') {
         return Regex::new(entry).is_ok_and(|pattern| pattern.is_match(text));

@@ -145,17 +145,23 @@ pub struct TestSettings {
     pub ignore: Vec<String>,
 }
 
-/// Reject an `exclude_commands` entry that is empty or an invalid expression.
-pub fn check_exclusion(entry: &str) -> Result<()> {
+/// Reject an `exclude_commands` or `route_commands` entry that is empty or an
+/// invalid expression.
+pub fn check_command_rule(setting: &str, entry: &str) -> Result<()> {
     ensure!(
         !entry.trim().is_empty(),
-        "exclude_commands entries must not be empty"
+        "{setting} entries must not be empty"
     );
     if entry.starts_with('^') {
         Regex::new(entry)
-            .map_err(|error| anyhow::anyhow!("invalid exclude_commands regex {entry}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("invalid {setting} regex {entry}: {error}"))?;
     }
     Ok(())
+}
+
+/// Reject an `exclude_commands` entry that is empty or an invalid expression.
+pub fn check_exclusion(entry: &str) -> Result<()> {
+    check_command_rule("exclude_commands", entry)
 }
 
 #[derive(Deserialize)]
@@ -198,6 +204,10 @@ pub struct Settings {
     /// Commands every hook leaves alone: the first words of a command, or a
     /// regular expression when the entry starts with `^`. See `crate::rewrite`.
     pub exclude_commands: Vec<String>,
+    /// Additional commands to route through `justless run` in non-auto-approving
+    /// hook paths (Claude Code, Gemini CLI, and Antigravity CLI Tier 2 `ask`),
+    /// using the same prefix or `^regex` syntax as `exclude_commands`.
+    pub route_commands: Vec<String>,
     /// Whether the user-level hooks `init --global` installs work in this project.
     pub global_hooks: bool,
     /// Restrict output replacement strictly to bijective/lossless views.
@@ -222,7 +232,7 @@ impl Default for Settings {
             agy_read_outline: true,
             max_output_bytes: 4096,
             max_file_bytes: 2 * 1024 * 1024,
-            max_runs: 200,
+            max_runs: 500,
             max_archive_bytes: 256 * 1024 * 1024,
             max_run_bytes: 256 * 1024 * 1024,
             redact: true,
@@ -233,6 +243,7 @@ impl Default for Settings {
             adaptive_floor_bytes: None,
             json_grouping: false,
             exclude_commands: Vec::new(),
+            route_commands: Vec::new(),
             global_hooks: true,
             lossless_only: false,
             share_worktree_index: true,
@@ -756,6 +767,9 @@ impl Workspace {
         );
         for entry in &settings.exclude_commands {
             check_exclusion(entry)?;
+        }
+        for entry in &settings.route_commands {
+            check_command_rule("route_commands", entry)?;
         }
         Ok(settings)
     }

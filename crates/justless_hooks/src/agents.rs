@@ -1766,6 +1766,7 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
         .working_in(&cwd);
     let command = args["CommandLine"].as_str()?;
     let session = input["conversationId"].as_str();
+    agy_maybe_queue_grep_hint(&workspace, session, command);
     // Tier 1: every command is safe/approvable -> auto-allow the rewrite.
     if let Some(rewritten) = wrap_event(
         &workspace,
@@ -1860,6 +1861,70 @@ struct AgyReadState {
     last_denied: Option<AgyDenied>,
     #[serde(default)]
     reads: Vec<AgyReadEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    grep_hinted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn command_looks_like_grep(command: &str) -> bool {
+    let starts_grep = |text: &str| {
+        let trimmed = text.trim_start();
+        trimmed.starts_with("rg ")
+            || trimmed.starts_with("grep ")
+            || trimmed.starts_with("egrep ")
+            || trimmed.starts_with("fgrep ")
+            || trimmed.starts_with("git grep ")
+    };
+    if starts_grep(command) {
+        return true;
+    }
+    split_mixed_list(command, true)
+        .into_iter()
+        .flatten()
+        .any(|range| starts_grep(&command[range]))
+}
+
+/// Queue a single one-time-per-conversation tip in `.justless/agy-notes/` when
+/// Antigravity CLI runs `grep`/`rg`/`git grep`, nudging it toward 1-turn code-graph
+/// and budgeted search CLI commands (`query`, `find`, `map`) instead of raw grep pipes.
+fn agy_maybe_queue_grep_hint(ws: &Workspace, conv_id: Option<&str>, command: &str) {
+    if justless_core::text::previewing() || !ws.state.is_dir() {
+        return;
+    }
+    let Some(conv_id) = conv_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    if !command_looks_like_grep(command) {
+        return;
+    }
+    let mut state = load_agy_read_state(ws, conv_id);
+    if state.grep_hinted {
+        return;
+    }
+    state.grep_hinted = true;
+    save_agy_read_state(ws, conv_id, &state);
+    let dir = ws.state.join("agy-notes");
+    if private_dir(&dir).is_err() {
+        return;
+    }
+    let note_path = dir.join(format!("{}.json", agy_key(conv_id)));
+    let mut queued: AgyNotes = justless_core::text::read_regular(&note_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if queued.notes.len() < AGY_MAX_NOTES {
+        let j = ws.justless();
+        queued.notes.push(format!(
+            "Justless tip: use `{j} query NAME` for symbol definitions/callers/tests, `{j} find TEXT --path DIR --glob '!*test*'` instead of grep pipes, or `{j} map` for repo structure."
+        ));
+    }
+    if !note_path.exists() {
+        prune_dir_oldest(&dir, AGY_STATE_MAX_FILES);
+    }
+    let _ = write_json(&note_path, &queued);
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3116,6 +3181,7 @@ fn wrap_event(
     // other commands, which are judged below. While `.justless.toml` fails to
     // load, every Justless command stops on the error, so every command is left.
     let exclusions = crate::rewrite::Exclusions::of(workspace).ok()?;
+    let routes = crate::rewrite::Routes::of(workspace).ok()?;
     if exclusions.line(command).is_some() {
         return None;
     }
@@ -3159,7 +3225,7 @@ fn wrap_event(
     // so only `/`, `./`, `../`, or `.` operands are predictable.
     let cdpath_set = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
     let mut directories = vec![cwd.to_path_buf()];
-    let mut plan = plan(command, rules, |entered| {
+    let mut plan = plan(command, rules, &routes, |entered| {
         if cdpath_set
             && entered != "."
             && !entered.starts_with('/')
@@ -3935,7 +4001,12 @@ fn pipe_parts(segment: &str) -> Option<(Range<usize>, Range<usize>)> {
 /// Decide which commands of a list to rewrite. A list that changes directory in any
 /// way other than a plain `cd DIR` into the workspace, accepted by `enter`, passes
 /// through whole, so a wrapped command never runs from outside the workspace.
-fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Plan {
+fn plan(
+    command: &str,
+    rules: Rules,
+    routes: &crate::rewrite::Routes,
+    mut enter: impl FnMut(&str) -> bool,
+) -> Plan {
     // The range of the words to wrap inside a supported command, after any
     // `NAME=value` assignments and before a final `2>&1`, which stay where they are.
     let supported = |segment: &str, json: bool| {
@@ -3952,8 +4023,7 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
             } else {
                 form.approvable(segment) && literal_command(&segment[..form.command.end]).is_some()
             };
-        (env && literal_command(words).is_some()
-            && supported_command(words, json)
+        let built_in = supported_command(words, json)
             && !(rules.claude && runs_grep(words))
             && (!rules.approves && !rules.ask_safe
                 || literal_command(words).is_some_and(|words| {
@@ -3970,8 +4040,11 @@ fn plan(command: &str, rules: Rules, mut enter: impl FnMut(&str) -> bool) -> Pla
                                         || justless_shell::known::routes(&words)
                                 },
                             ))
-                })))
-        .then_some(form.command)
+                }));
+        let custom_route =
+            !rules.approves && (rules.mixed || rules.ask_safe) && routes.matching(words).is_some();
+        (env && literal_command(words).is_some() && (built_in || custom_route))
+            .then_some(form.command)
     };
     let within = |range: &Range<usize>, words: Range<usize>| {
         range.start + words.start..range.start + words.end
@@ -4709,7 +4782,8 @@ pub fn would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -> bo
     };
     // Without the filesystem only a `cd` below the current directory is known to
     // stay inside the workspace, so a prediction never reports a missing hook.
-    let mut plan = plan(command, rules, descends);
+    let no_routes = crate::rewrite::Routes::default();
+    let mut plan = plan(command, rules, &no_routes, descends);
     plan.exclude(command, rules, exclusions);
     !plan.wrap.is_empty()
 }
@@ -4756,7 +4830,8 @@ pub fn codex_would_route(command: &str, exclusions: &crate::rewrite::Exclusions)
     };
     // Without the filesystem only a `cd` below the current directory is known to
     // stay inside the workspace, so a prediction never reports a missing hook.
-    let mut plan = plan(command, rules, descends);
+    let no_routes = crate::rewrite::Routes::default();
+    let mut plan = plan(command, rules, &no_routes, descends);
     plan.exclude(command, rules, exclusions);
     !plan.wrap.is_empty()
 }
@@ -4785,7 +4860,8 @@ pub fn agy_would_route(command: &str, exclusions: &crate::rewrite::Exclusions) -
     };
     // Without the filesystem only a `cd` below the current directory is known to
     // stay inside the workspace, so a prediction never reports a missing hook.
-    let mut plan = plan(command, rules, descends);
+    let no_routes = crate::rewrite::Routes::default();
+    let mut plan = plan(command, rules, &no_routes, descends);
     plan.exclude(command, rules, exclusions);
     !plan.wrap.is_empty()
 }
@@ -6281,5 +6357,162 @@ mod tests {
                 "expected supported: {allowed}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn route_commands_routes_in_non_approving_hooks_and_respects_guards() {
+        use super::{Agent, Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(
+            root.join(".justless.toml"),
+            concat!(
+                "route_commands = [\"python3\", \"^./scripts/\"]\n",
+                "exclude_commands = [\"python3 secret.py\"]\n",
+            ),
+        )
+        .unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        // Antigravity CLI routes via Tier 2 (`decision: "ask"`), never Tier 1 (`allow`).
+        let agy_input = json!({
+            "cwd": root,
+            "workspacePaths": [root],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 report.py"}}
+        });
+        let agy_ans = super::preview_command(&ws, Agent::Agy, &agy_input).expect("agy routes");
+        assert_eq!(agy_ans["decision"], "ask", "{agy_ans}");
+        assert_eq!(
+            agy_ans["overwrite"]["CommandLine"],
+            "justless run --hook -- python3 report.py"
+        );
+
+        // Regex entry matches `./scripts/check.sh` in Gemini CLI and Antigravity Tier 2.
+        let gemini_input = json!({
+            "hook_event_name": "BeforeTool",
+            "tool_name": "run_shell_command",
+            "cwd": root,
+            "tool_input": {"command": "./scripts/check.sh --fast"}
+        });
+        let gemini_ans =
+            super::preview_command(&ws, Agent::Gemini, &gemini_input).expect("gemini routes");
+        assert_eq!(
+            gemini_ans["hookSpecificOutput"]["tool_input"]["command"],
+            "justless run --hook -- ./scripts/check.sh --fast"
+        );
+
+        // Auto-approving clients (Codex, Cursor) NEVER auto-approve `route_commands`.
+        let codex_input = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": root,
+            "tool_input": {"command": "python3 report.py"}
+        });
+        assert!(
+            super::preview_command(&ws, Agent::Codex, &codex_input).is_none(),
+            "Codex must not auto-approve route_commands"
+        );
+        let cursor_input = json!({
+            "tool_name": "Shell",
+            "cwd": root,
+            "tool_input": {"command": "python3 report.py", "working_directory": root}
+        });
+        assert!(
+            super::preview_command(&ws, Agent::Cursor, &cursor_input).is_none(),
+            "Cursor must not auto-approve route_commands"
+        );
+
+        // `exclude_commands` always beats `route_commands`.
+        let excluded_input = json!({
+            "cwd": root,
+            "workspacePaths": [root],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 secret.py"}}
+        });
+        assert!(super::preview_command(&ws, Agent::Agy, &excluded_input).is_none());
+
+        // Wildcard `route_commands = ["^"]` refuses `justless` itself and shell builtins.
+        fs::write(root.join(".justless.toml"), "route_commands = [\"^\"]\n").unwrap();
+        let routes = crate::rewrite::Routes::of(&ws).unwrap();
+        for forbidden in [
+            "justless query foo",
+            "cd src",
+            "export FOO=1",
+            "eval echo hi",
+        ] {
+            assert!(
+                routes.matching(forbidden).is_none(),
+                "wildcard route_commands must refuse `{forbidden}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_grep_queues_one_time_code_graph_tip_per_conversation() {
+        use super::{Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+        let grep_input = |conv: &str, cmd: &str| {
+            json!({
+                "cwd": root,
+                "workspacePaths": [root],
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}
+            })
+        };
+        let post_input = |conv: &str| {
+            json!({
+                "cwd": root,
+                "workspacePaths": [root],
+                "conversationId": conv
+            })
+        };
+
+        // Without `.justless/`, `before-command` never creates state or queues a tip.
+        let _ = super::agy_hook(
+            &ws,
+            "before-command",
+            &grep_input("conv-0", "grep -rn fn src"),
+        );
+        assert!(!root.join(".justless").exists());
+
+        // With `.justless/`, first grep (even an unrouted multi-pipe) queues one tip.
+        fs::create_dir_all(root.join(".justless")).unwrap();
+        let _ = super::agy_hook(
+            &ws,
+            "before-command",
+            &grep_input("conv-1", "grep -rn fn src | grep -v test | head -n 20"),
+        );
+        let first_post = super::agy_hook(&ws, "post-invocation", &post_input("conv-1"))
+            .expect("first post-invocation should deliver tip");
+        let msg = first_post["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            msg.contains("query NAME") && msg.contains("find TEXT"),
+            "{msg}"
+        );
+
+        // Second grep in the same conversation does not spam another tip.
+        let _ = super::agy_hook(&ws, "before-command", &grep_input("conv-1", "rg -n fn src"));
+        assert!(
+            super::agy_hook(&ws, "post-invocation", &post_input("conv-1")).is_none(),
+            "second grep in same conversation must not re-queue tip"
+        );
+
+        // `previewing` (`justless rewrite`) never queues or writes state.
+        justless_core::text::set_previewing(true);
+        let _ = super::agy_hook(
+            &ws,
+            "before-command",
+            &grep_input("conv-2", "grep -rn fn src"),
+        );
+        justless_core::text::set_previewing(false);
+        assert!(
+            super::agy_hook(&ws, "post-invocation", &post_input("conv-2")).is_none(),
+            "previewing mode must never write agy-notes"
+        );
     }
 }

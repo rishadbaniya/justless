@@ -494,7 +494,7 @@ read_outline_lines = 600
 agy_read_outline = true
 max_output_bytes = 4096
 max_file_bytes = 2097152
-max_runs = 200
+max_runs = 500
 max_archive_bytes = 268435456
 max_run_bytes = 268435456
 adaptive_previews = true
@@ -503,6 +503,7 @@ adaptive_cap_bytes = 16384
 adaptive_floor_bytes = 2048
 json_grouping = false
 exclude_commands = []
+route_commands = []
 global_hooks = true
 # Restrict output replacement strictly to bijective/lossless views.
 lossless_only = false
@@ -528,6 +529,12 @@ An empty prefix, an invalid expression or one that matches empty text stops the 
 
 ```toml
 exclude_commands = ["cargo bench", "npm run dev", "^git (log|show)"]
+```
+
+`route_commands` uses the same prefix and `^regex` syntax to opt additional commands (such as `python3` scripts or project-specific runners) into `justless run` capture in non-auto-approving hook paths (Claude Code, Gemini CLI, and Antigravity CLI confirmation mode). Entries in `route_commands` are never auto-approved on Codex, Cursor or Antigravity Tier 1, never wrap `justless` itself or shell builtins, and always yield to `exclude_commands`.
+
+```toml
+route_commands = ["python3", "^./scripts/"]
 ```
 
 `[test]` tunes `justless test --affected`. Both lists take gitignore-style patterns and are empty by default. `full_suite_on` names files whose change runs every runner's full suite. `ignore` names changed files that have no test impact, which otherwise count as unlinked data and run the full suite.

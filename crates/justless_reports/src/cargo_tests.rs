@@ -997,7 +997,13 @@ impl Scan {
         }
     }
 
-    fn push_stream_notes(&self, stream: Stream, include_nextest: bool, notes: &mut Vec<String>) {
+    fn push_stream_notes(
+        &self,
+        stream: Stream,
+        include_nextest: bool,
+        all_passed: bool,
+        notes: &mut Vec<String>,
+    ) {
         let idx = stream as usize;
         let name = stream.name();
         let grouped_diag = self.diag[idx].has_grouped_warnings();
@@ -1025,7 +1031,12 @@ impl Scan {
         } else {
             &self.other[idx]
         };
-        other.push_notes(stream, notes, false, true);
+        // On an all-green run whose stderr was NOT merged into stdout, bulky test-case
+        // stdout (often fixture strings containing fake errors) collapses to its line-range
+        // pointer so the passing summary stays clean and scannable.
+        let compact =
+            all_passed && stream == Stream::Stdout && status.count == 0 && other.range.count > 20;
+        other.push_notes(stream, notes, compact, true);
     }
 
     fn finish_nextest(mut self) -> Option<Totals> {
@@ -1033,13 +1044,14 @@ impl Scan {
             diag.close();
         }
         let summary = self.nextest.summary.clone()?;
+        let all_passed = self.nextest.failures.is_empty() && !summary.contains("failed");
         let mut notes = Vec::new();
         let stderr = self.stderr_covered();
         for stream in Stream::BOTH {
             if stream == Stream::Stderr && !stderr {
                 continue;
             }
-            self.push_stream_notes(stream, true, &mut notes);
+            self.push_stream_notes(stream, true, all_passed, &mut notes);
         }
         let nextest_failures: Vec<String> = self
             .nextest
@@ -1086,13 +1098,14 @@ impl Scan {
             binary.name = name;
             binaries.push(binary);
         }
+        let all_passed = binaries.iter().all(|b| b.failed == 0) && self.cargo_failures.is_empty();
         let mut notes = Vec::new();
         let stderr = self.stderr_covered();
         for stream in Stream::BOTH {
             if stream == Stream::Stderr && !stderr {
                 continue;
             }
-            self.push_stream_notes(stream, false, &mut notes);
+            self.push_stream_notes(stream, false, all_passed, &mut notes);
         }
         let (grouped_failures, failure_count, nextest_summary) =
             match group_cargo_failures(&self.cargo_failures) {
@@ -2333,5 +2346,28 @@ error: test run failed
         assert!(!rendered.contains("tests::ok"), "{rendered}");
         assert!(rendered.contains("tests::always"), "{rendered}");
         assert!(rendered.contains("always broken"), "{rendered}");
+    }
+
+    #[test]
+    fn passing_cargo_test_collapses_bulky_unmerged_stdout_noise() {
+        let mut out = String::from(OUT);
+        for i in 0..30 {
+            if i == 15 {
+                out.push_str("ERROR fixture deadlock simulated\n");
+            } else {
+                out.push_str(&format!("fixture log line {i}\n"));
+            }
+        }
+        let rendered = totals(&[(&out, Stream::Stdout), (ERR, Stream::Stderr)])
+            .unwrap()
+            .render();
+        assert!(
+            rendered.contains("stdout: 30 other line(s) [stdout:"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ERROR fixture deadlock simulated"),
+            "passing test stdout noise should collapse:\n{rendered}"
+        );
     }
 }

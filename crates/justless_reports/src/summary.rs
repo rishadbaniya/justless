@@ -4336,6 +4336,15 @@ impl Summary {
     }
 
     pub fn render(&self, previous: Option<(&str, &Summary)>, status: i32) -> Option<String> {
+        self.render_with_budget(previous, status, COMPACT_DIFF_BUDGET)
+    }
+
+    pub fn render_with_budget(
+        &self,
+        previous: Option<(&str, &Summary)>,
+        status: i32,
+        diff_budget: usize,
+    ) -> Option<String> {
         if self.kind.is_empty()
             || (self.items.is_empty()
                 && self.outcomes.is_empty()
@@ -4416,7 +4425,10 @@ impl Summary {
                 }
             }
         }
-        let previous = previous.filter(|(_, s)| s.kind == self.kind);
+        let previous = previous.filter(|(_, s)| {
+            s.kind == self.kind
+                && !(self.kind == "tests" && self.items.is_empty() && s.items.is_empty())
+        });
         let mut remaining = Vec::new();
         if let Some((id, old)) = previous {
             // Compare as multisets so identical hunks are matched one for one.
@@ -4502,7 +4514,7 @@ impl Summary {
                 }
             }
         } else if self.kind == "diff" {
-            return Some(self.render_diff_with(COMPACT_DIFF_BUDGET, "", |_, _, _, _| None));
+            return Some(self.render_diff_with(diff_budget, "", |_, _, _, _| None));
         } else if self.kind == "plan" {
             if let Some(plan) = &self.plan {
                 if let Some(header) = &plan.header {
@@ -6992,6 +7004,51 @@ Tests: 9, Assertions: 14, Failures: 1.
         assert!(
             report.contains("** TEST FAILED ** [stdout:17-17]"),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn empty_items_test_rerun_omits_indexed_items_unchanged_and_diff_honors_budget() {
+        let passing = parse(
+            "cargo test",
+            "running 2 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        );
+        let prior_compile_err = Summary {
+            kind: "tests".to_owned(),
+            ..Summary::default()
+        };
+        let rendered = passing
+            .render(Some(("run-prev", &prior_compile_err)), 0)
+            .expect("passing summary");
+        assert!(
+            !rendered.contains("Indexed items unchanged"),
+            "empty-items test rerun should not say Indexed items unchanged:\n{rendered}"
+        );
+        assert!(!rendered.contains("Compared with run-prev:"), "{rendered}");
+
+        // Diff compact tier scales with `diff_budget` (respecting `--max-bytes` and adaptive budget).
+        let mut big_show = String::from(
+            "commit abcdef1234567890abcdef1234567890abcdef12\nAuthor: Dev <d@example.com>\nDate: Mon Jan 1 00:00:00 2026 +0000\n\n    demo\n\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,90 @@\n",
+        );
+        for i in 0..85 {
+            big_show.push_str(&format!(
+                "+pub fn helper_{i:02}(value: usize) -> usize {{ value + {i} }}\n"
+            ));
+        }
+        let show_summary = parse("git show", &big_show);
+        let tight = show_summary
+            .render_with_budget(None, 0, 4096)
+            .expect("tight diff");
+        let wide = show_summary
+            .render_with_budget(None, 0, 8192)
+            .expect("wide diff");
+        assert!(
+            !tight.contains("+pub fn helper_84("),
+            "4096 budget should fall back to hunk index:\n{tight}"
+        );
+        assert!(
+            wide.contains("+pub fn helper_84("),
+            "8192 budget should keep compact diff inline:\n{wide}"
         );
     }
 }
