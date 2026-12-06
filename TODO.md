@@ -25,24 +25,24 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
 2. **Hook overhead.**
    - **Problem.** 95% of pre-command hook calls change nothing. In the transcripts the hook took 233 s in total, with lock waits up to 6.1 s. Wrapping `cargo fmt`, `git add`, `cp` or `sed -i` saves nothing.
    - **Fix.** Answer a no-op without the activity lock, and leave alone commands that change files or print nothing.
-3. **Subagent briefing and hints.**
-   - **Problem.** Subagents made 72% of the Bash calls and account for 87% of the Read bytes, yet almost never used `read`, `expand` or `query`. They page through large files instead: 655 Reads took a range of a file over 600 lines, and 6 returned more than 600 lines.
-   - **Fix.** Add a SubagentStart brief of at most 1 KB. Give one hint per agent, with the exact command, on its first symbol-shaped grep. Also limit the "To trace a symbol" tip to that case: it converted 0 of 17 times, 8 of them on JSON or logs.
-   - **Measure first.** Before adding a hint for ranged reads, price paging against an outline plus `expand` on the corpus.
-4. **Budgets that learn from targeted recoveries.**
+3. **Ranged Reads of large files.**
+   - **Problem.** Reads of files over 600 lines returned 5.3 MB in the corpus, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges, 655 of them by subagents (4.5 MB).
+   - **Measure first.** Price paging against an outline plus `expand` on the corpus. Subagents that had the Justless block in context barely used it ([decisions](docs/decisions.md#closed)), so whatever is built should work without the agent choosing it.
+4. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
+5. **Budgets that learn from targeted recoveries.**
    - **Problem.** Agents recover clipped previews with `log --from/--to` or `search` on the next call, but budgets grow only on full reopenings.
    - **Fix.** Count targeted replays too. Keep whole hunks for `git show`, and give per-file counts for grep.
-5. **Honest `stats`.**
+6. **Honest `stats`.**
    - Add `--session` and `--since`.
    - Label temporary `--root` runs, and show referenced file sizes as sizes.
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
-6. **Pipe capture** (competitor gap, tokf).
+7. **Pipe capture** (competitor gap, tokf).
    - Agents cut output with `| head` in 1,312 commands, 407 of them at their limit, and what the cut dropped was never archived.
    - Run allowlisted producers that finish under capture, feed the pipe unchanged, and archive what it dropped.
-7. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
-8. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-9. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
-10. **Later.**
+8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
+9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
+10. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
+11. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.

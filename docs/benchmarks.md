@@ -700,6 +700,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 0 | 2026-12-06 | Baseline: the installed `d56b317` against HEAD `3194746` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
 | 1 | 2026-12-07 | Claude Code `auto` mode: the command hook leaves every command as written | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
 | 2 | 2026-12-07 | A command routed inside a Claude Code subagent compares only with that subagent's runs | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
+| 3 | 2026-12-07 | Competitor gap: a SubagentStart brief, closed on a corpus probe with no code change | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -713,6 +714,14 @@ Round 2 fixed a correctness bug:
 - **The review.** A first version gave subagents a `--session` of their own. The review found that this broke two readers of a run's session. The status line no longer listed a project that only a subagent had worked in, and `learn` no longer matched a subagent's run to its transcript. Its version of per-agent outline-note counts also let six subagents evict the parent's count. So the run keeps the session's name, and `--subagent` keys only the rerun comparison. The review's own probes then passed: a worktree run is listed for the session, and the run is matched to its transcript.
 - **The gate.** It reads +0.0 KB. The post-run hooks did not change, and the replay cannot see the `--subagent` that a routed command gains.
 - **Reading the row.** The old build reads 74.1 KB here, against 74.3 KB in Round 1, because each run replays against a clone of the current commit, whose files have changed since. Only the two columns of one row compare.
+
+Round 3 took a competitor gap, a brief that a SubagentStart hook gives each subagent, and closed it on a corpus probe:
+- **Exposure.** Claude Code's built-in Explore and Plan agents set `omitClaudeMd`, so they run without CLAUDE.md, while general-purpose agents load it. The transcripts agree: all 22 general-purpose subagents had the Justless block in an `instructions` attachment before their first tool call, and none of the 5 Explore subagents did.
+- **Use.** Agents with the block typed 6 navigation commands (`read`, `expand`, `query`, `pack`, `context`, `map`, `find` or `lookup`), in 5 of their 4,653 calls. The Explore agents typed 1 in 289 calls, and the main session 78 in 1,626. In this repository typed commands also test Justless, so these are upper bounds, and 6 commands against 1 are too few to compare rates.
+- **What the probe leaves open.** A brief would newly reach only agents without CLAUDE.md, and the corpus cannot show how they would respond to the block. The brief is closed because the block barely moved the agents that had it, not because a brief was tested.
+- **Hints.** The outline note fired once, to an Explore agent 5 calls before it finished, and none of those 5 calls typed a Justless command. The "To trace a symbol" tip fired 17 times in the corpus and 23 times across all local transcripts, 15 of them in main sessions. No `query`, `map`, `pack` or `context` followed within 10 calls, but only 3 of the 23 greps were symbol searches in source, so the queue narrows the tip rather than closing hints.
+- **Where the bytes are.** Reads of files over 600 lines returned 5.3 MB, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges (the count in the diagnostics below), 655 of them by subagents (4.5 MB). The queue prices paging against an outline plus `expand` before anything is built.
+- **The gate** was not rerun, since no hook, capture or view code changed.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 
