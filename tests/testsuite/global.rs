@@ -292,6 +292,23 @@ fn kill_switches_leave_commands_alone_and_rewrite_explains_the_hook() {
         &report,
         "allow rules cover every command in it in acceptEdits mode, so the hook allows the rewrite",
     );
+    // Auto mode leaves even an allowed command, since it refuses a call whose input
+    // a hook changed.
+    let report = rewrite(&["cargo test", "--mode", "auto"]);
+    has(
+        &report,
+        "unchanged\nWhy: The hook leaves every command as written in auto mode",
+    );
+    has(
+        &report,
+        "Permission: allow rules cover every command in it in auto mode, but the hook leaves every command as written there, since auto mode refuses a call whose input a hook changed",
+    );
+    let report = rewrite(&["cargo build", "--mode", "auto"]);
+    has(&report, "unchanged\nWhy: The hook leaves every command");
+    has(
+        &report,
+        "Permission: no rule allows it in auto mode, but the hook leaves every command as written there",
+    );
     assert!(!root.join(".justless/activity.json").exists());
 
     // An invalid expression is a settings error, not a silent pass.
@@ -710,6 +727,12 @@ fn claude_permission_checks_never_block_on_a_settings_pipe_and_never_approve() {
         &[],
     );
     assert_eq!(decision(&answer), "allow", "{answer}");
+    // In auto mode the user-level hook leaves even an allowed command as written,
+    // since auto mode refuses a call whose input a hook changed.
+    let input = bash(&plain, "cargo test", Some("auto"));
+    let answer = lab.hook(&lab.base, &args, &input, &[]);
+    assert_eq!(routed(&answer), None, "{answer}");
+    lacks(&answer, "allow");
     // A project settings file that is a named pipe cannot be read, so it might
     // deny anything: the command stays as written in every mode, at once.
     let piped = lab.project("piped", "");

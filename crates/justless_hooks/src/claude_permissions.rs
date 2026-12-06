@@ -40,8 +40,10 @@
 //! narrow form that Claude Code certainly honors, while ask and deny rules match
 //! loosely, and a settings file that exists but cannot be read or parsed counts as
 //! one that might deny. A command that a rule might deny or ask about is left for
-//! Claude Code to judge, as is, in most modes, a command no rule allows; the
-//! post-run hook still compacts its successful output.
+//! Claude Code to judge, as is, in most modes, a command no rule allows, and in
+//! `auto` mode every command, since Claude Code refuses a call whose input a hook
+//! changed after its classifier reviewed it. The post-run hook still compacts
+//! long successful output.
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -790,30 +792,30 @@ pub fn mode(input: &Value) -> Option<&str> {
 
 /// The hook's answer in a permission mode. A rule that might deny or ask leaves
 /// the command in every mode. An allowed command is approved where Claude Code
-/// would run it without asking, except in `auto`, where Claude Code drops broad
-/// allow rules and lets its classifier review the call instead. A command no rule
-/// allows is rewritten only in `bypassPermissions` and `auto`, where Claude Code
-/// would not ask about the rewrite.
+/// would run it without asking, and a command no rule allows is rewritten only in
+/// `bypassPermissions`, where Claude Code would not ask about the rewrite. In
+/// `auto` the hook leaves every command: Claude Code's classifier reviews a call
+/// before the hook runs and refuses one whose input a hook changed, together with
+/// the other calls of the same response, so a rewrite there costs the agent calls
+/// instead of context. The post-run hook still compacts long successful output.
 pub fn answer(mode: &str, verdict: Verdict) -> Answer {
     match (verdict, mode) {
-        (Verdict::Deny | Verdict::Ask, _) => Answer::Leave,
         (Verdict::Allow, "default" | "acceptEdits" | "dontAsk" | "bypassPermissions") => {
             Answer::Approve
         }
-        (Verdict::Allow | Verdict::Unknown, "auto") | (Verdict::Unknown, "bypassPermissions") => {
-            Answer::Rewrite
-        }
+        (Verdict::Unknown, "bypassPermissions") => Answer::Rewrite,
         _ => Answer::Leave,
     }
 }
 
 /// The answer for a hook call whose input reports `mode`.
 pub fn decide(root: &Path, mode: &str, segments: &[&str]) -> Answer {
-    // Deny and ask leave the command in every mode, and an unknown mode leaves
-    // whatever the verdict, so only a known mode reads the settings.
+    // Deny and ask leave the command in every mode, and `auto` and any mode the
+    // hook does not know leave it whatever the verdict, so only a mode where the
+    // verdict matters reads the settings.
     if !matches!(
         mode,
-        "default" | "acceptEdits" | "dontAsk" | "bypassPermissions" | "auto"
+        "default" | "acceptEdits" | "dontAsk" | "bypassPermissions"
     ) {
         return Answer::Leave;
     }
@@ -1032,16 +1034,18 @@ mod tests {
             "plan",
             "",
         ];
+        // Auto mode leaves every command: Claude Code refuses a call whose input a
+        // hook changed after its classifier reviewed the call.
         let table = [
             (Verdict::Deny, [Leave; 7]),
             (Verdict::Ask, [Leave; 7]),
             (
                 Verdict::Allow,
-                [Approve, Approve, Approve, Approve, Rewrite, Leave, Leave],
+                [Approve, Approve, Approve, Approve, Leave, Leave, Leave],
             ),
             (
                 Verdict::Unknown,
-                [Leave, Leave, Leave, Rewrite, Rewrite, Leave, Leave],
+                [Leave, Leave, Leave, Rewrite, Leave, Leave, Leave],
             ),
         ];
         for (verdict, answers) in table {

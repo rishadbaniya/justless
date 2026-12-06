@@ -1152,17 +1152,18 @@ fn claude_hook_keeps_the_permission_rules_of_the_original_command() {
     ];
     // Each command's answer in each mode above. Without a mode the hook rewrites
     // as it always has. Deny and ask rules leave the command in every mode; an
-    // allowed one is approved, except in auto mode, where Claude Code's classifier
-    // reviews it; one that no rule allows is rewritten only where Claude Code
-    // would not ask about the rewrite.
+    // allowed one is approved; one that no rule allows is rewritten only in
+    // bypassPermissions mode, where Claude Code would not ask about the rewrite.
+    // Auto mode leaves every command, since Claude Code refuses a call whose input
+    // a hook changed after its classifier reviewed the call.
     let allowed = [
-        "rewrite", "approve", "approve", "approve", "approve", "rewrite", "leave",
+        "rewrite", "approve", "approve", "approve", "approve", "leave", "leave",
     ];
     let held = [
         "rewrite", "leave", "leave", "leave", "leave", "leave", "leave",
     ];
     let unknown = [
-        "rewrite", "leave", "leave", "leave", "rewrite", "rewrite", "leave",
+        "rewrite", "leave", "leave", "leave", "rewrite", "leave", "leave",
     ];
     for (command, answers) in [
         // Allowed by a user rule.
@@ -1306,6 +1307,24 @@ fn doctor_warns_about_allow_rules_that_let_justless_run_anything() {
     fs::write(&user, bypass).unwrap();
     let (_, text) = doctor_text(root, tools.path());
     assert_all_in(&text, &["here yet. Start a new Claude Code session"]);
+    // In auto mode the hook leaves every command by design, so the note informs
+    // and names no fix, as no command could clear it.
+    fs::write(&user, r#"{"permissions":{"defaultMode":"auto"}}"#).unwrap();
+    let (status, text) = doctor_text(root, tools.path());
+    assert_eq!(status, Some(0), "{text}");
+    assert_all_in(
+        &text,
+        &[
+            "· Claude Code has not routed a command through Justless here yet. In `auto` permission mode the command hook leaves every command as written",
+        ],
+    );
+    assert_none_in(
+        &text,
+        &[
+            "! Claude Code has not routed",
+            "Start a new Claude Code session",
+        ],
+    );
     // A settings file the hook cannot use stops it from routing in every mode.
     fs::write(&user, "{").unwrap();
     let (_, text) = doctor_text(root, tools.path());
@@ -2946,6 +2965,15 @@ fn discover_separates_commands_left_to_claude_code_permissions() {
     let calls = [("c", "cargo build", 300)];
     transcript("s1/subagents/agent-1.jsonl", None, &calls);
     transcript("s2.jsonl", None, &[("d", "cargo test", 20)]);
+    // In auto mode the hook leaves every command, even one an allow rule covers,
+    // and its subagent's, so allow rules are no advice there.
+    let calls = [("e", "cargo clippy", 600), ("f", "git status", 40)];
+    transcript("s3.jsonl", Some("auto"), &calls);
+    transcript(
+        "s3/subagents/agent-2.jsonl",
+        None,
+        &[("g", "cargo clippy", 200)],
+    );
     let discover = |args: &str| claude_config_success(&root, &config, &argv(args));
     let report = discover("discover --json --plan");
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
@@ -2957,13 +2985,23 @@ fn discover_separates_commands_left_to_claude_code_permissions() {
     let rows = report["plan"].as_array().unwrap();
     let row = rows.iter().find(|r| r["label"] == "cargo test").unwrap();
     assert_eq!(row["left_by_permissions_bytes"], 1000);
+    assert_eq!(row["left_in_auto_mode_bytes"], 0);
     assert_eq!(row["compactable_now_bytes"], 20);
+    assert_eq!(route("left_in_auto_mode")["commands"], 3);
+    assert_eq!(route("left_in_auto_mode")["output_bytes"], 840);
+    let row = rows.iter().find(|r| r["label"] == "cargo clippy").unwrap();
+    assert_eq!(row["left_in_auto_mode_bytes"], 800);
+    assert_eq!(row["left_by_permissions_bytes"], 0);
+    assert_eq!(row["compactable_now_bytes"], 0);
     assert_all_in(
         &discover("discover --plan"),
         &[
             "Supported, left to Claude Code's permission rules: 2 command(s)",
             "cargo test ×2 (1020 B) · 20 B would compact now with a hook or `run --` · 1000 B left to permission rules",
             "Allow the commands you run, such as Bash(cargo test *)",
+            "Supported, left as written in auto mode: 3 command(s)",
+            "cargo clippy ×2 (800 B) · 800 B left in auto mode",
+            "In auto mode the command hook leaves every command as written, since auto mode refuses a call whose input a hook changed",
         ],
     );
 }
@@ -6197,10 +6235,25 @@ fn doctor_accepts_every_agent_that_init_sets_up() {
     }
     let (_, text) = doctor_text(root, tools.path());
     assert!(text.contains(
-        "! Claude Code has not routed a command through Justless here yet. Its command hook left 3 commands as written for the permission rules: 2 in `dontAsk` mode, 1 in `acceptEdits` mode. In `dontAsk` mode the hook routes only commands that allow rules cover."
+        "! Claude Code has not routed a command through Justless here yet. Its command hook left 3 commands as written for Claude Code to judge: 2 in `dontAsk` mode, 1 in `acceptEdits` mode. In `dontAsk` mode the hook routes only commands that allow rules cover."
     ), "{text}");
     // Any hook that ran counts for every client.
     assert!(!text.contains("In Codex, review and trust"), "{text}");
+    // In auto mode the hook leaves every command, since auto mode refuses a call
+    // whose input a hook changed. That is no problem to fix, so the note informs.
+    for _ in 0..3 {
+        let call = serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"Bash",
+            "cwd":root,"permission_mode":"auto","tool_input":{"command":"cargo test"}});
+        assert_eq!(
+            agent_hook(root, "hook-claude", "before-command", call),
+            serde_json::json!({})
+        );
+    }
+    let (_, text) = doctor_text(root, tools.path());
+    assert!(text.contains(
+        "· Claude Code has not routed a command through Justless here yet. Its command hook left 6 commands as written for Claude Code to judge: 3 in `auto` mode, 2 in `dontAsk` mode, 1 in `acceptEdits` mode. In `auto` permission mode the command hook leaves every command as written, since auto mode refuses a call whose input a hook changed. The post-run hook compacts long successful output instead, and a command typed as `justless run -- CMD` is compacted whether it passes or fails."
+    ), "{text}");
+    assert!(!text.contains("! Claude Code has not routed"), "{text}");
 
     success(root, &argv("run --hook -- ls -la"));
     let bin = tools.path().join("bin");
@@ -6215,7 +6268,7 @@ fn doctor_accepts_every_agent_that_init_sets_up() {
     assert_eq!(report["state"]["last_hook_routed_label"], "ls");
     assert_eq!(
         report["state"]["hook_left_by_permissions"],
-        serde_json::json!({"acceptEdits": 1, "dontAsk": 2})
+        serde_json::json!({"acceptEdits": 1, "auto": 3, "dontAsk": 2})
     );
     let agents = report["agents"].as_array().unwrap();
     assert_eq!(agents.len(), 12);

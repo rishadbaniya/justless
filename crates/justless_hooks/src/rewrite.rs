@@ -521,11 +521,12 @@ fn left_alone(
         let mut free = input(workspace, agent, mode, command);
         free["permission_mode"] = Value::Null;
         if ask(workspace, agent, &free).is_some() {
-            return (
+            let why = if mode == "auto" {
+                "The hook leaves every command as written in auto mode (see below)."
+            } else {
                 "Claude Code's permission rules leave it to be judged as written (see below)."
-                    .into(),
-                true,
-            );
+            };
+            return (why.into(), true);
         }
     }
     let segments = agents::split_for_agent(agent, command).unwrap_or_default();
@@ -597,6 +598,9 @@ fn permission(workspace: &Workspace, mode: &str, command: &str, answer: Option<&
     let approved =
         answer.is_some_and(|answer| answer["hookSpecificOutput"]["permissionDecision"] == "allow");
     let outcome = match claude_permissions::answer(mode, verdict) {
+        Answer::Leave if mode == "auto" && matches!(verdict, Verdict::Allow | Verdict::Unknown) => {
+            "but the hook leaves every command as written there, since auto mode refuses a call whose input a hook changed; the after-bash hook compacts long successful output"
+        }
         _ if answer.is_none() => "so Claude Code judges the command as written",
         Answer::Approve if approved => "so the hook allows the rewrite without a prompt",
         Answer::Leave => "so the hook leaves it for Claude Code to judge as written",

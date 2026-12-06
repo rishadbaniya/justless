@@ -13,14 +13,10 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
-1. **Auto mode bounces every rewritten command.**
-   - **Problem.** In Claude Code's `auto` permission mode, the classifier refuses to review a command that a PreToolUse hook rewrote. The agent must then send the rewritten command again, so every routed command costs an extra call. `claude_permissions::answer` returns `Rewrite` in `auto` on the assumption that Claude Code would not ask about the rewrite.
-   - **Fix.** In `auto`, leave the command as written and let the post-run hook compact the output.
-   - **Measure.** `dogfood.py live` counts the bounces.
-2. **Per-agent session keys.**
+1. **Per-agent session keys.**
    - **Problem.** The writers in `postroute.rs`, `batch.rs`, `shellread.rs` and `wrap_event` key runs on `session_id` alone, so subagents share their parent's "unchanged since" and repeated-read baselines. `seen_session_digest` in `agents.rs` already adds `agent_id`.
    - **Constraint.** The status line and the compaction handoff still need the session-wide key, so the run record carries both keys.
-3. **Re-verify the open review bugs at HEAD and fix those that reproduce.**
+2. **Re-verify the open review bugs at HEAD and fix those that reproduce.**
    - Secrets in `context --at .env:1`, in `lookup`, in the plain-text outline fallback and in Terraform locals.
    - The named-pipe `record.json` hang, and the giant `lookup` buffer.
    - Proxy paths without a leading `/`.
@@ -29,32 +25,36 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
    - Labels for quoted diff names.
    - `find --glob ./X`.
    - `wrap gemini` reads `GEMINI_CLI_HOME` where `init --global` uses `GEMINI_CONFIG_DIR`.
-4. **Hook overhead.**
+3. **Hook overhead.**
    - **Problem.** 95% of pre-command hook calls change nothing. In the transcripts the hook took 233 s in total, with lock waits up to 6.1 s. Wrapping `cargo fmt`, `git add`, `cp` or `sed -i` saves nothing.
    - **Fix.** Answer a no-op without the activity lock, and leave alone commands that change files or print nothing.
-5. **Subagent briefing and hints.**
+4. **Subagent briefing and hints.**
    - **Problem.** Subagents made 72% of the Bash calls and account for 87% of the Read bytes, yet almost never used `read`, `expand` or `query`. They page through large files instead: 655 Reads took a range of a file over 600 lines, and 6 returned more than 600 lines.
    - **Fix.** Add a SubagentStart brief of at most 1 KB. Give one hint per agent, with the exact command, on its first symbol-shaped grep. Also limit the "To trace a symbol" tip to that case: it converted 0 of 17 times, 8 of them on JSON or logs.
    - **Measure first.** Before adding a hint for ranged reads, price paging against an outline plus `expand` on the corpus.
-6. **Budgets that learn from targeted recoveries.**
+5. **Budgets that learn from targeted recoveries.**
    - **Problem.** Agents recover clipped previews with `log --from/--to` or `search` on the next call, but budgets grow only on full reopenings.
    - **Fix.** Count targeted replays too. Keep whole hunks for `git show`, and give per-file counts for grep.
-7. **Honest `stats`.**
+6. **Honest `stats`.**
    - Add `--session` and `--since`.
    - Label temporary `--root` runs, and show referenced file sizes as sizes.
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
-8. **Pipe capture** (competitor gap, tokf).
+7. **Pipe capture** (competitor gap, tokf).
    - Agents cut output with `| head` in 1,312 commands, 407 of them at their limit, and what the cut dropped was never archived.
    - Run allowlisted producers that finish under capture, feed the pipe unchanged, and archive what it dropped.
-9. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
-10. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-11. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
-12. **Later.**
+8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
+9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
+10. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
+11. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.
     - `map --cycles` combined with `--html`.
     - Error messages from Justless in commands agents typed: 21 in the corpus, 11 of them symbol lookups that found no symbol (6) or several (5). Check that each names the command to try next. Accept `--view def` as `definition`.
+      - `expand FILE L585-612` on a 606-line file fails with "line range outside file", where `sed -n` prints to the end of the file. Clamp the range, or name the last line.
+      - `expand --help` lists no selector forms, and `expand FILE:771-835` fails with only "unknown symbol or selector".
+    - `justless rewrite "justless context …"` never shows the `--session` the hook adds, in any mode, since its input carries no `session_id`.
+    - Typed `justless` reads in `auto` mode. The command hook no longer adds `--session` there, so a view read again prints whole. The post-run hook could replace it with the unchanged-since note, keyed on the `session_id` and `agent_id` of the PostToolUse payload.
     - More clients.
 
 ## Needs owner

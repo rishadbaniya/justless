@@ -1573,28 +1573,29 @@ fn mixed_chains_with_vars_route_safely_execute_and_respect_permissions() {
         }
     }
     // Safe mixed `$var` chain with NO denied/asked segment routes in `bypassPermissions`
-    // and `auto` (without `permissionDecision: "allow"`), and stays left in `default`.
+    // (without `permissionDecision: "allow"`), and stays left in `default`, and in
+    // `auto`, which refuses a call whose input a hook changed.
     let safe_var_chain =
         r#"tmp=/var/tmp/x && mkdir -p "$tmp" && TMPDIR="$tmp" cargo test --locked"#;
-    for mode in ["bypassPermissions", "auto"] {
-        let ans = project.claude(mode, safe_var_chain);
-        let cmd = routed(&ans).unwrap_or_else(|| panic!("claude {mode}: {ans}"));
-        assert!(
-            cmd.contains(r#"TMPDIR="$tmp" justless run --hook --session "#),
-            "claude {mode}: {cmd}"
-        );
-        assert!(
-            ans["hookSpecificOutput"]
-                .get("permissionDecision")
-                .is_none(),
-            "claude {mode} must not auto-allow dynamic var chain: {ans}"
+    let ans = project.claude("bypassPermissions", safe_var_chain);
+    let cmd = routed(&ans).unwrap_or_else(|| panic!("claude bypassPermissions: {ans}"));
+    assert!(
+        cmd.contains(r#"TMPDIR="$tmp" justless run --hook --session "#),
+        "claude bypassPermissions: {cmd}"
+    );
+    assert!(
+        ans["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "claude bypassPermissions must not auto-allow dynamic var chain: {ans}"
+    );
+    for mode in ["default", "auto"] {
+        assert_eq!(
+            routed(&project.claude(mode, safe_var_chain)),
+            None,
+            "claude {mode} mode must leave uncovered mixed var chain as written"
         );
     }
-    assert_eq!(
-        routed(&project.claude("default", safe_var_chain)),
-        None,
-        "claude default mode must leave uncovered mixed var chain to prompt user"
-    );
 
     // 5. Antigravity Tier 1 (`decision: "allow"`) still works unchanged for plain
     // approvable commands while dynamic env assignments never get Tier 1 `allow`.

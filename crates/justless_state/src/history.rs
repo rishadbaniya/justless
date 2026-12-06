@@ -503,8 +503,9 @@ pub struct Activity {
     /// `pack`, `review`) and their measured bytes vs. referenced files.
     #[serde(default, skip_serializing_if = "GraphUsage::is_empty")]
     pub graph: GraphUsage,
-    /// Commands the Claude Code command hook left as written for the permission
-    /// rules, by the permission mode the session reported. See `left_by_permissions`.
+    /// Commands the Claude Code command hook left as written for Claude Code to
+    /// judge, for a permission rule or in `auto` mode, by the permission mode the
+    /// session reported. See `left_by_permissions`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     permission_leaves: BTreeMap<String, u64>,
     /// The distinct range reads of each file by each session, newest session
@@ -1366,9 +1367,9 @@ pub fn bypass(workspace: &Workspace, command: &str) {
 }
 
 /// Counts a command the Claude Code command hook left as written because of the
-/// permission rules in the permission mode `mode` that the session reported, so
-/// `doctor` sees a mode no settings file shows, such as one from
-/// `--permission-mode`, `--settings` or a switch during the session. Only a count
+/// permission rules, or of `auto` mode, in the permission mode `mode` that the
+/// session reported, so `doctor` sees a mode no settings file shows, such as one
+/// from `--permission-mode`, `--settings` or a switch during the session. Only a count
 /// per mode is kept, never the command: a mode Claude Code documents by name, and
 /// any other as `other`.
 pub fn left_by_permissions(workspace: &Workspace, mode: &str) {

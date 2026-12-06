@@ -32,6 +32,9 @@ pub enum Route {
     /// A supported command that the Claude Code hook leaves as written under the
     /// current permission rules and the session's mode.
     LeftByPermissions,
+    /// A supported command that the Claude Code hook leaves as written because its
+    /// session ran in `auto` mode, which refuses a call whose input a hook changed.
+    LeftInAutoMode,
     /// A supported command that the project's `exclude_commands` keeps from the
     /// hooks, or for Claude Code a supported tool in a pass-through form or a
     /// read, which it keeps from the post-run hook.
@@ -52,6 +55,7 @@ impl Route {
             Self::ThroughJustless => "Through Justless",
             Self::SupportedNotRouted => "Supported, not routed",
             Self::LeftByPermissions => "Supported, left to Claude Code's permission rules",
+            Self::LeftInAutoMode => "Supported, left as written in auto mode",
             Self::Excluded => "Supported, excluded by exclude_commands",
             Self::CompactedAfterRunning => "Compacted after running",
             Self::PassedThrough => "Supported, passed through whole",
@@ -423,7 +427,10 @@ fn after_running(
     // A failed command fires PostToolUseFailure, which cannot rewrite a result.
     if !matches!(
         route,
-        Route::LeftByPermissions | Route::PassedThrough | Route::NotSupported
+        Route::LeftByPermissions
+            | Route::LeftInAutoMode
+            | Route::PassedThrough
+            | Route::NotSupported
     ) || part["is_error"] == true
     {
         return route;
@@ -1308,6 +1315,8 @@ struct PlanEntry {
     now_bytes: u64,
     left_commands: u64,
     left_bytes: u64,
+    auto_commands: u64,
+    auto_bytes: u64,
     after_commands: u64,
     after_bytes: u64,
 }
@@ -3000,10 +3009,11 @@ fn scan_claude_file(
                                     rules,
                                 )
                             });
-                        let route = if left {
-                            Route::LeftByPermissions
-                        } else {
-                            route
+                        // In auto mode the hook leaves every command, whatever the rules.
+                        let route = match call.mode.as_deref() {
+                            _ if !left => route,
+                            Some("auto") => Route::LeftInAutoMode,
+                            _ => Route::LeftByPermissions,
                         };
                         after_running(
                             route,
@@ -3023,6 +3033,10 @@ fn scan_claude_file(
                         if route == Route::LeftByPermissions {
                             entry.left_commands += 1;
                             entry.left_bytes += bytes;
+                        }
+                        if route == Route::LeftInAutoMode {
+                            entry.auto_commands += 1;
+                            entry.auto_bytes += bytes;
                         }
                         if route == Route::CompactedAfterRunning {
                             entry.after_commands += 1;
@@ -3104,6 +3118,8 @@ impl DiscoverReport {
                     "compacted_after_running_bytes": e.after_bytes,
                     "left_by_permissions_commands": e.left_commands,
                     "left_by_permissions_bytes": e.left_bytes,
+                    "left_in_auto_mode_commands": e.auto_commands,
+                    "left_in_auto_mode_bytes": e.auto_bytes,
                 })).collect::<Vec<_>>()
             }),
             "groups": groups_json(&self.claude_groups),
@@ -3161,7 +3177,7 @@ impl DiscoverReport {
                     } else {
                         String::new()
                     };
-                    let left = if entry.left_bytes > 0 {
+                    let mut left = if entry.left_bytes > 0 {
                         format!(
                             " · {} left to permission rules",
                             human_bytes(entry.left_bytes)
@@ -3169,6 +3185,13 @@ impl DiscoverReport {
                     } else {
                         String::new()
                     };
+                    if entry.auto_bytes > 0 {
+                        let _ = write!(
+                            left,
+                            " · {} left in auto mode",
+                            human_bytes(entry.auto_bytes)
+                        );
+                    }
                     let now = if entry.now_bytes > 0 {
                         format!(
                             " · {} would compact now with a hook or `run --`{after}",
@@ -3205,6 +3228,13 @@ impl DiscoverReport {
                     } else {
                         ""
                     }
+                );
+            }
+            if self.claude_groups.contains_key(&Route::LeftInAutoMode) {
+                let _ = writeln!(
+                    out,
+                    "\nIn auto mode the command hook leaves every command as written, since auto mode refuses a call whose input a hook changed, together with the other calls of the same response. The post-run hook compacts long successful output instead, and a build or test typed as `{} run -- CMD` is compacted whether it passes or fails.",
+                    workspace.justless()
                 );
             }
         }

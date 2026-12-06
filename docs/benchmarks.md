@@ -698,6 +698,14 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | Round | Date | Change | Compared | Shortened | Kept out | Expected fetch-back | Net, old → new |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | 0 | 2026-12-06 | Baseline: the installed `d56b317` against HEAD `3194746` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
+| 1 | 2026-12-07 | Claude Code `auto` mode: the command hook leaves every command as written | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
+
+Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
+- **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
+- **The probe.** A before/after probe of the hook shows the new build leaves all four auto-mode cases as written: a command no rule covers, an allowed one, a subagent's, and a typed `justless context`.
+- **What still works.** Both builds route the same command in `bypassPermissions` and `default` modes, and the post-run hook compacts a 43,540-byte test log to 118 bytes in auto mode.
+- **What it gives up.** Claude Code reports a failing command through PostToolUseFailure, which cannot replace a result, so in auto mode a failing command's output now arrives whole. On these sessions that costs little: 108 commands that ran as written failed, with 56.8 KB of output between them, and none printed more than 4 KB. Typed `justless context`, `read`, `expand` and `pack` no longer get a per-agent `--session` in auto mode, and the "To trace a symbol" tip no longer appears there. `TODO.md` queues a post-run replacement for the first.
+- **What to watch.** `dogfood.py live --since 2026-12-07` will show whether bounces stop.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 
@@ -716,7 +724,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | Output cut with `\| head` (cuts that hit their limit) | 350 (118) | 962 (289) |
 | Recoveries of a preview (`log`, `search`, `context --run`, `recall`) | 11 | 10 |
 | Identical reruns with no edit between | 3 | 34 |
-| Commands auto mode bounced after a hook rewrote them | 4 | 5 |
+| Calls auto mode refused after a hook rewrote a call of the same response | 4 | 5 |
 | Error messages from Justless in commands agents typed | 17 | 4 |
 | Failed edits | 0 | 8 |
 
@@ -726,10 +734,10 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 - **The larger gaps are elsewhere:**
   - 730 symbol-shaped greps, against 9 `query` calls;
   - 1,312 `| head` cuts, 407 of them at their limit, whose output is never archived;
-  - 9 commands auto mode sent back after a hook rewrote them;
+  - 9 calls auto mode refused because a hook rewrote 3 of them;
   - 11 symbol lookups that found no symbol (6) or several (5), of 21 error messages from Justless in commands agents typed.
 
-  `TODO.md` ranks them.
+  `TODO.md` ranks them. Round 1 removed the refusals.
 
 ```sh
 python3 scripts/dogfood.py --corpus CORPUS net --archive CORPUS-runs --old PREVIOUS_BUILD --new ./target/release/justless

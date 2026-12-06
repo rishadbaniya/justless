@@ -487,11 +487,12 @@ fn the_claude_hook_names_the_session_and_subagent() {
             .unwrap_or_else(|| panic!("{answer}"))
             .to_owned()
     };
-    let auto = json!({"permission_mode":"auto"});
-    let parent = rewritten(&claude_command_hook(root, read, auto.clone(), None));
+    let bypass = json!({"permission_mode":"bypassPermissions"});
+    let parent = rewritten(&claude_command_hook(root, read, bypass.clone(), None));
     let digest = parent.rsplit(' ').next().unwrap().to_owned();
     assert_eq!(parent, format!("{read} --session {digest}"));
-    let subagent = json!({"permission_mode":"auto","agent_id":"a41c","agent_type":"Explore"});
+    let subagent =
+        json!({"permission_mode":"bypassPermissions","agent_id":"a41c","agent_type":"Explore"});
     let child = rewritten(&claude_command_hook(root, read, subagent, None));
     assert_ne!(child, parent, "a subagent gets its own session");
     let pack = "justless --root . pack \"what is long_function\"";
@@ -499,11 +500,19 @@ fn the_claude_hook_names_the_session_and_subagent() {
         rewritten(&claude_command_hook(
             root,
             &format!("{pack} 2>&1"),
-            auto.clone(),
+            bypass.clone(),
             None
         )),
         format!("{pack} --session {digest} 2>&1")
     );
+    // Auto mode leaves every command, a subagent's too, since Claude Code refuses a
+    // call whose input a hook changed after its classifier reviewed the call.
+    for input in [
+        json!({"permission_mode":"auto"}),
+        json!({"permission_mode":"auto","agent_id":"a41c","agent_type":"Explore"}),
+    ] {
+        assert_eq!(claude_command_hook(root, read, input, None), json!({}));
+    }
     // The parent's read does not stand for the subagent's, nor the reverse.
     let run = |line: &str| ok(root, line.split_once(' ').unwrap().1);
     let plain = ok(root, PLAIN);
@@ -522,7 +531,7 @@ fn the_claude_hook_names_the_session_and_subagent() {
         "justless pack -- what",
         "cargo-justless context --symbol long_function",
     ] {
-        let answer = claude_command_hook(root, command, auto.clone(), None);
+        let answer = claude_command_hook(root, command, bypass.clone(), None);
         assert_eq!(answer, json!({}), "{command}");
     }
     // The original command is judged against the permission rules first.
@@ -534,7 +543,10 @@ fn the_claude_hook_names_the_session_and_subagent() {
     assert_eq!(rewritten(&allowed), parent);
     assert_eq!(allowed["hookSpecificOutput"]["permissionDecision"], "allow");
     let deny = r#"{"permissions":{"deny":["Bash(justless context:*)"]}}"#;
-    assert_eq!(claude_command_hook(root, read, auto, Some(deny)), json!({}));
+    assert_eq!(
+        claude_command_hook(root, read, bypass, Some(deny)),
+        json!({})
+    );
 }
 
 #[test]

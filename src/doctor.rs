@@ -2040,6 +2040,11 @@ fn retention(settings: &Settings) -> Option<(usize, u64)> {
     Some((settings.max_runs, settings.max_archive_bytes))
 }
 
+/// Why Claude Code routes no command in `auto` mode: the command hook leaves every
+/// command as written there (see `claude_permissions::answer`). Nothing needs a
+/// fix, so the note is information rather than a warning.
+const AUTO_NOTE: &str = "In `auto` permission mode the command hook leaves every command as written, since auto mode refuses a call whose input a hook changed. The post-run hook compacts long successful output instead, and a command typed as `justless run -- CMD` is compacted whether it passes or fails.";
+
 /// The note for a configured client when no hook has routed a command yet. Runs
 /// do not record which client routed them, so any hook-routed run, or a command a
 /// hook passed through or left, counts for every client. For Claude Code, `rules`
@@ -2064,19 +2069,20 @@ fn routing_note(
         " here".into()
     };
     let label = profile.label;
-    let advice = match rules.map(|rules| (rules.broken().is_empty(), rules.default_mode())) {
-        Some((false, _)) => "While a Claude Code settings file cannot be used, the command hook leaves every command as written; see Permissions below.".to_owned(),
+    let (status, advice) = match rules.map(|rules| (rules.broken().is_empty(), rules.default_mode())) {
+        Some((false, _)) => (Status::Warn, "While a Claude Code settings file cannot be used, the command hook leaves every command as written; see Permissions below.".to_owned()),
         _ if left => left_advice(&facts.left, label),
-        Some((true, mode)) if answer(mode, Verdict::Allow) == Answer::Leave => format!(
+        Some((true, "auto")) => (Status::Info, AUTO_NOTE.to_owned()),
+        Some((true, mode)) if answer(mode, Verdict::Allow) == Answer::Leave => (Status::Warn, format!(
             "Your settings start sessions in `{mode}` permission mode, where the command hook leaves every command as written. Start a session in another mode, then run a build or test."
-        ),
-        Some((true, mode)) if answer(mode, Verdict::Unknown) == Answer::Leave => format!(
+        )),
+        Some((true, mode)) if answer(mode, Verdict::Unknown) == Answer::Leave => (Status::Warn, format!(
             "Your settings start sessions in `{mode}` permission mode, where the command hook routes only commands that allow rules cover and leaves the rest for {label} to ask about. Allow the builds and tests you run, such as Bash(cargo test *), or answer \"Yes, and don't ask again\" when {label} asks, then run one; `justless discover` counts the commands the hook left."
-        ),
-        _ => format!("Start a new {label} session in this project and run a build or test."),
+        )),
+        _ => (Status::Warn, format!("Start a new {label} session in this project and run a build or test.")),
     };
     Some(Check::new(
-        Status::Warn,
+        status,
         format!(
             "{label} has not routed a command through Justless{scope} yet. {advice}{}",
             profile.trust
@@ -2086,8 +2092,9 @@ fn routing_note(
 
 /// What the commands the Claude Code command hook left say: how many, by the
 /// permission mode their sessions reported, and what to do about the most common
-/// mode, judged as the hook judges it.
-fn left_advice(left: &BTreeMap<String, u64>, label: &str) -> String {
+/// mode, judged as the hook judges it. In `auto` mode there is nothing to do, so
+/// the note is information there.
+fn left_advice(left: &BTreeMap<String, u64>, label: &str) -> (Status, String) {
     use claude_permissions::{Answer, Verdict, answer};
     let mut modes: Vec<(&str, u64)> = left.iter().map(|(mode, &n)| (mode.as_str(), n)).collect();
     modes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -2100,27 +2107,39 @@ fn left_advice(left: &BTreeMap<String, u64>, label: &str) -> String {
         .map(|&(mode, n)| format!("{n} in {}", name(mode)))
         .collect();
     let mode = modes[0].0;
-    let what = if answer(mode, Verdict::Allow) == Answer::Leave {
-        format!(
-            "In {} the hook leaves every command; start a session in another mode, then run a build or test.",
-            name(mode)
+    let (status, what) = if mode == "auto" {
+        (Status::Info, AUTO_NOTE.to_owned())
+    } else if answer(mode, Verdict::Allow) == Answer::Leave {
+        (
+            Status::Warn,
+            format!(
+                "In {} the hook leaves every command; start a session in another mode, then run a build or test.",
+                name(mode)
+            ),
         )
     } else if answer(mode, Verdict::Unknown) == Answer::Leave {
-        format!(
-            "In {} the hook routes only commands that allow rules cover. Allow the builds and tests you run, such as Bash(cargo test *), or answer \"Yes, and don't ask again\" when {label} asks, then run one.",
-            name(mode)
+        (
+            Status::Warn,
+            format!(
+                "In {} the hook routes only commands that allow rules cover. Allow the builds and tests you run, such as Bash(cargo test *), or answer \"Yes, and don't ask again\" when {label} asks, then run one.",
+                name(mode)
+            ),
         )
     } else {
-        format!(
-            "In {} the hook leaves only commands that a deny or ask rule might match.",
-            name(mode)
+        (
+            Status::Warn,
+            format!(
+                "In {} the hook leaves only commands that a deny or ask rule might match.",
+                name(mode)
+            ),
         )
     };
-    format!(
-        "Its command hook left {} as written for the permission rules: {}. {what} `justless discover` counts the commands the hook left.",
+    let message = format!(
+        "Its command hook left {} as written for {label} to judge: {}. {what} `justless discover` counts the commands the hook left.",
         plural(left.values().sum::<u64>() as usize, "command"),
         counts.join(", ")
-    )
+    );
+    (status, message)
 }
 
 /// The `--agent` names of the clients found on PATH, in setup order. OpenCode is
