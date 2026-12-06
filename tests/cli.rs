@@ -8090,9 +8090,10 @@ fn statusline_keeps_counting_a_nested_repository_after_the_session_leaves_it() {
     );
     assert!(outer.join(".justless/runs").is_dir());
     assert!(!nested.join(".justless/runs").exists());
-    // Then the agent works inside it: a large run recorded in the nested
-    // repository itself, and a replaced Read.
-    let args = format!("run --hook --session {digest} -- seq 1 30000");
+    // Then a subagent works inside it: a large run recorded in the nested
+    // repository itself, and a replaced Read. The subagent's run keeps the
+    // session's name, so it lists the repository for the session too.
+    let args = format!("run --hook --session {digest} --subagent 5e1f -- seq 1 30000");
     let run = Command::new(env!("CARGO_BIN_EXE_justless"))
         .args(argv(&args))
         .current_dir(&nested)

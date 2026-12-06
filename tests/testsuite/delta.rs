@@ -549,6 +549,67 @@ fn the_claude_hook_names_the_session_and_subagent() {
     );
 }
 
+/// A subagent shares its parent's `session_id` but none of its context, so a
+/// routed command it repeats after its parent shows the output, not "unchanged
+/// since" a run only the parent saw. Each agent's own rerun still compares. The
+/// runs keep the session's name, which the status line and `learn` go by, and
+/// the subagent's runs compare by the digest its typed reads carry.
+#[test]
+fn a_subagent_rerun_shows_the_output_only_its_parent_saw() {
+    let dir = project(10);
+    let root = dir.path();
+    let main = json!({"permission_mode":"bypassPermissions"});
+    let subagent =
+        json!({"permission_mode":"bypassPermissions","agent_id":"a41c","agent_type":"Explore"});
+    let rewritten = |command: &str, extra: &Value| {
+        let answer = claude_command_hook(root, command, extra.clone(), None);
+        answer["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{command}: {answer}"))
+            .to_owned()
+    };
+    let flag = |line: &str, name: &str| {
+        let (_, after) = line.split_once(&format!(" --{name} "))?;
+        Some(after.split(' ').next().unwrap().to_owned())
+    };
+    let parent = rewritten("ls -la src", &main);
+    let child = rewritten("ls -la src", &subagent);
+    let session = flag(&parent, "session").unwrap();
+    assert_eq!(flag(&child, "session").as_ref(), Some(&session));
+    assert_eq!(flag(&parent, "subagent"), None);
+    let read = "justless context --symbol long_function";
+    assert_eq!(
+        flag(&rewritten(read, &main), "session"),
+        Some(session.clone())
+    );
+    let own = flag(&rewritten(read, &subagent), "session").unwrap();
+    assert_ne!(own, session);
+    assert_eq!(flag(&child, "subagent"), Some(own));
+
+    let run = |line: &str| ok(root, line.split_once(' ').unwrap().1);
+    let first = run(&parent);
+    has(&first, "lib.rs");
+    assert_eq!(
+        run(&child),
+        first,
+        "the subagent never saw the parent's run"
+    );
+    has(&run(&parent), "Output unchanged since run-");
+    has(&run(&child), "Output unchanged since run-");
+    // Every run, the subagent's too, is recorded under the session's name.
+    let runs = fs::read_dir(root.join(".justless/runs")).unwrap();
+    let mut recorded = 0;
+    for entry in runs {
+        let record = fs::read_to_string(entry.unwrap().path().join("record.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        if record["hook"] == true {
+            assert_eq!(record["session"], session.as_str(), "{record}");
+            recorded += 1;
+        }
+    }
+    assert_eq!(recorded, 4);
+}
+
 #[test]
 fn stats_count_the_bytes_deltas_kept_out() {
     let dir = project(30);

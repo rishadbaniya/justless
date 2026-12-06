@@ -699,6 +699,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | 0 | 2026-12-06 | Baseline: the installed `d56b317` against HEAD `3194746` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
 | 1 | 2026-12-07 | Claude Code `auto` mode: the command hook leaves every command as written | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
+| 2 | 2026-12-07 | A command routed inside a Claude Code subagent compares only with that subagent's runs | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -706,6 +707,12 @@ Round 1 changed pre-command routing, which the replay cannot see, so the gate re
 - **What still works.** Both builds route the same command in `bypassPermissions` and `default` modes, and the post-run hook compacts a 43,540-byte test log to 118 bytes in auto mode.
 - **What it gives up.** Claude Code reports a failing command through PostToolUseFailure, which cannot replace a result, so in auto mode a failing command's output now arrives whole. On these sessions that costs little: 108 commands that ran as written failed, with 56.8 KB of output between them, and none printed more than 4 KB. Typed `justless context`, `read`, `expand` and `pack` no longer get a per-agent `--session` in auto mode, and the "To trace a symbol" tip no longer appears there. `TODO.md` queues a post-run replacement for the first.
 - **What to watch.** `dogfood.py live --since 2026-12-07` will show whether bounces stop.
+
+Round 2 fixed a correctness bug:
+- **The probe.** The command hook routed `ls -la src` for a parent and then for its subagent, in one session. With the old build both got the same `--session`, and the subagent read "Output unchanged since run-…" (41 B) about a run it never saw. With the new build the subagent's command also carries `--subagent`, the digest its typed reads already used, and the subagent got the 156-byte listing. Both builds give the parent the same command.
+- **The review.** A first version gave subagents a `--session` of their own. The review found that this broke two readers of a run's session. The status line no longer listed a project that only a subagent had worked in, and `learn` no longer matched a subagent's run to its transcript. Its version of per-agent outline-note counts also let six subagents evict the parent's count. So the run keeps the session's name, and `--subagent` keys only the rerun comparison. The review's own probes then passed: a worktree run is listed for the session, and the run is matched to its transcript.
+- **The gate.** It reads +0.0 KB. The post-run hooks did not change, and the replay cannot see the `--subagent` that a routed command gains.
+- **Reading the row.** The old build reads 74.1 KB here, against 74.3 KB in Round 1, because each run replays against a clone of the current commit, whose files have changed since. Only the two columns of one row compare.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 

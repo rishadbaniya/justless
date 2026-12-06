@@ -850,7 +850,7 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
         script: false,
         pipes: true,
     };
-    let rewritten = match wrap_event(workspace, &cwd, &command, session, rules) {
+    let rewritten = match wrap_event(workspace, &cwd, &command, (session, None), rules) {
         Some(rewritten) => rewritten,
         None if !cfg!(windows)
             && (agent == Agent::Gemini || vouches_for_session(&command))
@@ -1772,7 +1772,7 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
         &workspace,
         &cwd,
         command,
-        session,
+        (session, None),
         Rules {
             mixed: false,
             claude: false,
@@ -1795,7 +1795,7 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
         &workspace,
         &cwd,
         command,
-        session,
+        (session, None),
         Rules {
             mixed: true,
             claude: false,
@@ -2883,11 +2883,17 @@ fn bash_hook(workspace: &Workspace, agent: Agent, input: &Value, record: bool) -
         return None;
     }
     let mut updated = args.clone();
+    // Inside a subagent, which shares its parent's `session_id` but none of its
+    // context, the digest that `--session` gives typed reads keys its reruns.
+    let subagent = input["agent_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .and_then(|_| seen_session(input));
     let routed = wrap_event(
         workspace,
         &cwd,
         command,
-        input["session_id"].as_str(),
+        (input["session_id"].as_str(), subagent.as_deref()),
         Rules {
             mixed: agent != Agent::Codex,
             claude: agent == Agent::Claude,
@@ -3161,7 +3167,7 @@ fn wrap_event(
     workspace: &Workspace,
     cwd: &Path,
     command: &str,
-    session: Option<&str>,
+    (session, subagent): (Option<&str>, Option<&str>),
     rules: Rules,
 ) -> Option<String> {
     // Commands `exclude_commands` names are left as written. A list keeps its
@@ -3254,11 +3260,15 @@ fn wrap_event(
     if plan.wrap.is_empty() {
         return None;
     }
+    // A subagent's runs keep the session's name, which the status line and `learn`
+    // go by, and compare only with that subagent's own runs.
     let session = session
         .filter(|id| !id.is_empty())
         .map(|id| {
+            let subagent =
+                subagent.map_or_else(String::new, |digest| format!(" --subagent {digest}"));
             format!(
-                " --session {}",
+                " --session {}{subagent}",
                 &justless_core::text::source_digest(id.as_bytes())[..24]
             )
         })

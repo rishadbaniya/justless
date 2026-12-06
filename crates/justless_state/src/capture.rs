@@ -284,6 +284,10 @@ pub struct Shape<'a> {
     pub max_bytes: usize,
     pub raw: bool,
     pub session: &'a str,
+    /// The subagent within `session` whose hook routed the run. Its reruns are
+    /// compared only with its own, as it never saw its parent's, while the run
+    /// stays the session's for the status line and `learn`.
+    pub subagent: Option<&'a str>,
     pub fresh: bool,
     /// `run --window`: a filter after the command shows the agent only part of
     /// the report, so the run is never compared with another, in either direction.
@@ -318,7 +322,7 @@ pub fn execute(
     args: &[OsString],
     max_bytes: usize,
     raw: bool,
-    session: &str,
+    (session, subagent): (&str, Option<&str>),
     (fresh, window): (bool, bool),
     hook: bool,
     merge: bool,
@@ -330,6 +334,7 @@ pub fn execute(
             max_bytes,
             raw,
             session,
+            subagent,
             fresh,
             window,
             hook,
@@ -347,6 +352,7 @@ pub fn execute_shaped(workspace: &Workspace, args: &[OsString], shape: Shape<'_>
         max_bytes,
         raw,
         session,
+        subagent,
         fresh,
         window,
         hook,
@@ -411,6 +417,7 @@ pub fn execute_shaped(workspace: &Workspace, args: &[OsString], shape: Shape<'_>
         max_bytes,
         explicit_budget,
         session,
+        subagent,
         fresh: fresh || window,
         window,
         hook,
@@ -596,6 +603,7 @@ pub fn record_cut(
         max_bytes,
         explicit_budget,
         session,
+        subagent: None,
         fresh: true,
         window: false,
         hook: true,
@@ -1442,6 +1450,8 @@ struct Capture<'a> {
     /// `max_bytes` was supplied explicitly rather than chosen by `adaptive`.
     explicit_budget: bool,
     session: &'a str,
+    /// See `Shape::subagent`.
+    subagent: Option<&'a str>,
     fresh: bool,
     /// Keep no baseline for a later run to compare with (see `Shape::window`).
     window: bool,
@@ -1500,6 +1510,7 @@ impl Capture<'_> {
             max_bytes,
             explicit_budget,
             session,
+            subagent,
             fresh,
             window,
             hook,
@@ -1654,7 +1665,7 @@ impl Capture<'_> {
             key.update(field);
         }
         run.command_key = format!("{:x}", key.clone().finalize());
-        key.update(session.as_bytes());
+        key.update(subagent.unwrap_or(session).as_bytes());
         key.update(max_bytes.to_le_bytes());
         let baselines = workspace.state.join("baselines");
         let baseline = baselines.join(format!("{:x}", key.finalize()));
@@ -4735,6 +4746,7 @@ done"#,
             max_bytes: budget,
             explicit_budget,
             session: "merged-log-test",
+            subagent: None,
             fresh: true,
             window: false,
             hook: true,
@@ -4837,7 +4849,7 @@ done"#,
                 &noisy_args,
                 advised,
                 false,
-                "s",
+                ("s", None),
                 (true, false),
                 true,
                 false
@@ -4857,7 +4869,7 @@ done"#,
                 &noisy_args,
                 3500,
                 false,
-                "s",
+                ("s", None),
                 (true, false),
                 true,
                 false
@@ -4893,7 +4905,7 @@ done"#,
                 &json_args,
                 budget,
                 false,
-                "s",
+                ("s", None),
                 (true, false),
                 true,
                 false
@@ -4929,7 +4941,7 @@ done"#,
                 &jest_args,
                 budget,
                 false,
-                "s",
+                ("s", None),
                 (true, false),
                 true,
                 false
@@ -5139,6 +5151,7 @@ done"#,
                 max_bytes: 8192,
                 explicit_budget: true,
                 session,
+                subagent: None,
                 fresh: true,
                 window: false,
                 hook: true,
@@ -5286,6 +5299,7 @@ done"#,
                 max_bytes,
                 explicit_budget: true,
                 session,
+                subagent: None,
                 fresh: true,
                 window: false,
                 hook: true,

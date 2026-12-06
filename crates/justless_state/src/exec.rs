@@ -355,6 +355,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
             max_bytes,
             raw: false,
             session: &session,
+            subagent: None,
             // The output is the answer the script was written for, so it is never
             // collapsed into a notice that it matches an earlier run.
             fresh: true,

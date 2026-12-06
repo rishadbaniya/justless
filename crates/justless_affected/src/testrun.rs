@@ -519,7 +519,7 @@ fn run_step(
         &args,
         options.max_bytes,
         false,
-        &options.session,
+        (&options.session, None),
         (options.fresh, false),
         false,
         false,

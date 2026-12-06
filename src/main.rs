@@ -89,6 +89,14 @@ fn cli() -> Command<'static> {
                         .help("Scope repeat comparisons to this session"),
                 )
                 .arg(
+                    Arg::new("subagent")
+                        .long("subagent")
+                        .takes_value(true)
+                        .requires("session")
+                        .hide(true)
+                        .help("Compare only with this subagent's runs within the session, which stays the session's"),
+                )
+                .arg(
                     Arg::new("fresh")
                         .long("fresh")
                         .help("Show a fresh preview without comparing a previous run"),
@@ -691,7 +699,10 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
                 &command,
                 max_bytes,
                 raw,
-                sub.value_of("session").unwrap_or(&default_session),
+                (
+                    sub.value_of("session").unwrap_or(&default_session),
+                    sub.value_of("subagent"),
+                ),
                 (sub.is_present("fresh"), sub.is_present("window")),
                 sub.is_present("hook"),
                 sub.is_present("merge"),
