@@ -12,6 +12,7 @@
 - [Index latency, Tree-sitter caching and live-zone proxy compaction](#index-latency-tree-sitter-caching-and-live-zone-proxy-compaction) — binary `index.bin` + CSR graph speedups, `map --html` sizes, query caching and multi-provider `--compact-live`
 - [Token estimates](#token-estimates) — calibrated byte-to-token ratios
 - [Where the prompt tokens go](#where-the-prompt-tokens-go) — session spend breakdown and a replay of `wrap claude`'s clearing
+- [Dogfood rounds](#dogfood-rounds) — each change replayed on a frozen copy of this repository's own sessions
 
 ## Agent benchmark (four arms)
 
@@ -649,4 +650,88 @@ So in this session the best setting tried saved 2.9% of the spend, against 10.8%
 ```sh
 python3 scripts/context_spend.py --keep 6,12 --payback 12,25,50,100 --idle-from start,end
 python3 scripts/context_spend.py --session SESSION_ID   # one session and its subagents
+```
+
+## Dogfood rounds
+
+Justless is developed through itself. The hooks of this repository run the build the last round installed. A round's change ships only when it keeps out no less context, net of fetch-backs, on a frozen copy of real sessions.
+
+`python3 scripts/dogfood.py net --old OLD --new NEW` replays the copy through the post-run hooks of both builds (`after-bash`, `after-read`, `after-search`).
+- Each build runs in its own clone, with fresh `.justless/` state and its own HOME and XDG folders. Results go through in timestamp order.
+- Paths are mapped onto the clone, and a result whose folder would fall outside the clone is skipped.
+- The builds are compared on the results both replayed.
+
+**Net kept out** is the bytes the hooks kept out, minus the bytes agents are expected to fetch back because a result was shortened.
+- **A fetch-back** is a call within 10 calls of a result, and before any edit, that does one of these:
+  - retrieves the result's run;
+  - runs the same command in the same folder again;
+  - reads, searches or diffs a file whose content the result showed.
+- **Only the excess counts.** Agents make such calls after unchanged results too, so the gate charges each command family's rate after live previews and outlines minus its rate after unchanged results. That difference is pulled toward the excess pooled over all families, as if the family had 10 more results at that rate, and never goes below 0.
+- **The price:** each expected fetch-back costs the bytes such fetches returned, at most the result's own size, plus 3,584 B for the extra call.
+- **When the gate fails:** it exits 1 when nothing replays, when the new build fails on a result the old one replayed, or when the new build keeps out less.
+- **Checks of the gate itself:**
+  - the same build replayed against itself gives the same bytes;
+  - a stub whose hooks change nothing fails;
+  - so does a build whose Read hook crashes, or an empty corpus;
+  - a stub that empties every result passes, by 5,818.8 KB.
+
+  The last check shows the gate's main limit. The price of a fetch-back is learned from live previews that kept the useful part of a result, so it does not grow with how much a result lost. `net` therefore lists the results where the new build shows less than the old one as extrapolated. A gain from new or deeper cuts counts only once a later corpus shows how often agents fetch them back.
+
+`python3 scripts/dogfood.py live` prints usage diagnostics. Each live session is a different task, so they show trends, not proof.
+
+The corpus of 2026-12-06 is this repository's Claude Code transcripts: one main session and its subagents, with 5,598 Bash, Read, Grep and Glob results.
+- A copy of the run archive comes with it.
+- It restores 28 results that a live hook had shortened. Results the hook would have left as a file preview get that shape back.
+
+The replay leaves out:
+- 268 `justless` commands the agents typed;
+- 93 results shortened or outlined live whose original is no longer archived.
+
+It also cannot see:
+- pre-command routing;
+- read outlines or grouped search output, on this corpus: every result the replay shortens is a Bash result, so the gate does not guard the `after-read` and `after-search` hooks yet. Only 28 of the 121 live-shortened results could be rebuilt from the archive;
+- files as they were when read, since the clone holds the replayed commit;
+- how an agent would have acted on a different result.
+
+Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,209 unchanged results (22%). The pooled excess is 21.5%. Shortened results are larger than unchanged ones, which can move that estimate either way.
+
+| Round | Date | Change | Compared | Shortened | Kept out | Expected fetch-back | Net, old → new |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 0 | 2026-12-06 | Baseline: the installed `d56b317` against HEAD `3194746` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
+
+**Diagnostics.** Baseline over the whole corpus, main session / subagents:
+
+| Signal | Main | Subagents |
+| --- | ---: | ---: |
+| Bash calls | 1,365 | 3,518 |
+| … touched by Justless | 237 | 282 |
+| Read calls | 91 | 775 |
+| … outlined by the hook | 1 | 11 |
+| … that returned over 600 lines | 1 | 6 |
+| … of a range of a file over 600 lines | 76 | 655 |
+| Shell reads (`sed -n`, `cat`, `head`, `tail`) of a range of a file over 600 lines | 57 | 31 |
+| … shortened by the hook | 3 | 0 |
+| Symbol-shaped greps over source | 212 | 518 |
+| `justless query` typed | 7 | 2 |
+| Output cut with `\| head` (cuts that hit their limit) | 350 (118) | 962 (289) |
+| Recoveries of a preview (`log`, `search`, `context --run`, `recall`) | 11 | 10 |
+| Identical reruns with no edit between | 3 | 34 |
+| Commands auto mode bounced after a hook rewrote them | 4 | 5 |
+| Error messages from Justless in commands agents typed | 17 | 4 |
+| Failed edits | 0 | 8 |
+
+**What this shows.**
+- **Few results are shortened.** On these sessions the post-run hooks shorten 19 of 5,237 results. They keep out 109.2 KB, of which an expected 34.8 KB comes back through fetch-backs. A build whose hooks shorten nothing would lose those 74.3 KB.
+- **Large files are read in ranges.** 731 Reads took a range of a file over 600 lines, and 7 returned more than 600 lines. Whether an outline plus `expand` would cost less than paging is not measured yet.
+- **The larger gaps are elsewhere:**
+  - 730 symbol-shaped greps, against 9 `query` calls;
+  - 1,312 `| head` cuts, 407 of them at their limit, whose output is never archived;
+  - 9 commands auto mode sent back after a hook rewrote them;
+  - 11 symbol lookups that found no symbol (6) or several (5), of 21 error messages from Justless in commands agents typed.
+
+  `TODO.md` ranks them.
+
+```sh
+python3 scripts/dogfood.py --corpus CORPUS net --archive CORPUS-runs --old PREVIOUS_BUILD --new ./target/release/justless
+python3 scripts/dogfood.py live --since 2026-12-06
 ```
