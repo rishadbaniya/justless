@@ -17,10 +17,20 @@ same transcripts: Claude Code clips a command's output itself. A result counts
 for the hooks only when it ends in the marker of a hook-routed run and is as
 long as that marker says, which leaves out a marker a test of the tool printed.
 A command that runs `justless` itself is not counted for the hooks either.
+
+Last, it replays the clearing `justless wrap claude` asks the API for, as
+`plan::decide` in crates/justless_proxy/src/proxy/plan.rs decides it, with the
+proxy's defaults or the values given, and prices each clear against the usage
+the requests reported. A replay is an estimate: it cannot see what an agent
+would have recalled, nor how a smaller prompt would have moved Claude Code's
+own summaries, and it does not apply to sessions that already ran through the
+proxy, whose transcripts still hold every result.
 """
 
 import argparse
+import datetime
 import glob
+import itertools
 import json
 import os
 import re
@@ -56,9 +66,19 @@ BUCKETS = [(4000, "under 4 KB"), (16000, "4 to 16 KB"), (None, "16 KB or more")]
 UNIT = {"B": 1, "KB": 1000, "MB": 1000000, "GB": 1000000000}
 # How far a rounded size in a marker can be from the bytes it stands for.
 ROUNDING = {"B": 1, "KB": 60, "MB": 60000, "GB": 60000000}
-LISTS = ("break even", "sizes", "shortened items")
+LISTS = ("break even", "sizes", "shortened items", "lives")
 ADVICE = "advice the advisor returned"
 OTHER = "reminders, attachments and framing"
+# What `justless wrap claude` clears with by default: `plan::Options::default`.
+# `floor` and `clear-at-least` count the proxy's estimate, UTF-8 bytes / 4, and
+# an empty `cold-after` stands for the cache's lifetime plus 15 seconds.
+CLEARING = {"keep": "12", "floor": "100000", "clear-at-least": "20000", "payback": "12", "cold-after": ""}
+# Where the proxy's idle clock starts: at the previous request's start, as
+# `Conversation::last_start` records it, or at the end of its response.
+IDLE_FROM = ("start", "end")
+MIN_BOUNDARY = 4
+PLACEHOLDER_TOKENS = 10
+IMAGE_TOKENS = 1600
 
 
 def size(content):
@@ -90,7 +110,60 @@ def tokens_of(usage):
         "written": fresh + short + hour,
         "write cost": fresh + short * 1.25 + hour * 2,
         "out": usage.get("output_tokens", 0),
+        "one hour": hour > 0,
     }
+
+
+def seconds(stamp):
+    """Unix seconds of a transcript timestamp, or None."""
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def estimate(content):
+    """The proxy's estimate of a result, as `plan::estimate` makes it: its JSON
+    bytes / 4, with an image counted as 1,600 tokens. Also the number of images."""
+    encoded = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+    images = [
+        part
+        for part in (content if isinstance(content, list) else [])
+        if isinstance(part, dict) and part.get("type") == "image"
+    ]
+    bytes_ = encoded(content) - sum(encoded(image) for image in images)
+    return -(-bytes_ // 4) + IMAGE_TOKENS * len(images), len(images)
+
+
+def read_ratio(model):
+    """Cache reads as a fraction of the input price: `plan::read_ratio`."""
+    if model.startswith(("claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2")):
+        return 0.025
+    if model.startswith(("claude-opus-5-5", "claude-sonnet-5-5")):
+        return 0.05
+    return 0.10
+
+
+def payback_ratio(model, one_hour, requests):
+    """The smallest ratio of newly cleared tokens to the messages left after a
+    move that repays its cache rewrite within `requests` warm requests:
+    `plan::payback_ratio`."""
+    write, read = (2.0 if one_hour else 1.25), read_ratio(model)
+    return (write - read) / (read * requests) if requests else float("inf")
+
+
+# The table of `payback_ratios_match_the_pricing_table` in plan.rs, so that the
+# replay prices a move as the proxy does.
+for _model, _five, _hour in [
+    ("claude-fable-5-2", 4.083, 6.583),
+    ("claude-mythos-5-1-preview", 4.083, 6.583),
+    ("claude-opus-5-5", 2.0, 3.25),
+    ("claude-sonnet-5-5", 2.0, 3.25),
+    ("claude-haiku-5-5", 0.958, 1.583),
+    ("claude-opus-4-8", 0.958, 1.583),
+]:
+    if abs(payback_ratio(_model, False, 12) - _five) > 0.001 or abs(payback_ratio(_model, True, 12) - _hour) > 0.001:
+        raise SystemExit(f"payback_ratio for {_model} no longer matches plan.rs")
 
 
 def runs_tool(command):
@@ -110,6 +183,7 @@ def result(name, call, content):
     shortened, what it stood for: the bytes a run printed, or the lines an
     outline replaced. `settle` turns those into bytes kept out."""
     item = {"kind": name or "other tool", "bytes": size(content), "saved": 0, "over": 0, "how": None}
+    item["est"], item["images"] = estimate(content)
     if name not in ("Bash", "Read"):
         return item
     text = text_of(content)
@@ -163,8 +237,11 @@ def settle(sessions):
 
 def load(path, seen, days):
     """The requests of one transcript in order, each with what it sent and the
-    results and messages that followed it. Adds each request's UTC day to `days`."""
-    requests, calls, ids, outlined, runs, position = [], {}, {}, {}, {}, 0
+    results and messages that followed it. Adds each request's UTC day to `days`.
+    The first request also holds the bytes of the messages before it. A request
+    starts when the last message it carries was written, and ends with its last
+    entry."""
+    requests, calls, ids, outlined, runs, position, head, sent_at = [], {}, {}, {}, {}, 0, 0, None
     with open(path, encoding="utf-8", errors="ignore") as handle:
         for line in handle:
             if '"message"' not in line:
@@ -177,6 +254,9 @@ def load(path, seen, days):
             if not isinstance(message, dict):
                 continue
             parts = message.get("content")
+            stamp = seconds(entry.get("timestamp"))
+            if entry.get("type") == "user" and stamp is not None:
+                sent_at = stamp
             if entry.get("type") == "assistant":
                 usage = message.get("usage")
                 if not usage or message.get("model") == "<synthetic>":
@@ -188,8 +268,21 @@ def load(path, seen, days):
                     seen.add(key)
                     days.add(str(entry.get("timestamp") or "")[:10])
                     ids[key] = len(requests)
-                    requests.append({"model": message.get("model"), "calls": 0, "extra": 0.0, "after": []})
+                    start = sent_at if sent_at is not None else stamp
+                    requests.append(
+                        {
+                            "model": message.get("model"),
+                            "calls": 0,
+                            "extra": 0.0,
+                            "after": [],
+                            "at": start,
+                            "end": start,
+                        }
+                    )
+                    sent_at = None
                 request = requests[ids[key]]
+                if stamp is not None:
+                    request["end"] = max(request["end"] or stamp, stamp)
                 if usage.get("output_tokens", 0) >= request.get("out", 0):
                     # A request that consults the advisor runs the model twice
                     # over the prompt, and the advisor reads the conversation too.
@@ -197,6 +290,7 @@ def load(path, seen, days):
                     own = [one for one in passes if one.get("type") == "message"] or [usage]
                     request.update(tokens_of(usage))
                     request["prompt"] = tokens_of(own[0])["read"] + tokens_of(own[0])["written"]
+                    request["first written"] = tokens_of(own[0])["written"]
                     request["passes"] = len(own)
                     request["advisor"] = [
                         (one.get("model"), tokens_of(one)) for one in passes if one.get("type") == "advisor_message"
@@ -240,6 +334,10 @@ def load(path, seen, days):
                         item["again"] = True
                         item["source"] = source if again else None
                     requests[-1]["after"].append(item)
+            elif entry.get("type") == "user":
+                head += size(parts)
+    if requests:
+        requests[0]["head"] = head
     return requests
 
 
@@ -258,7 +356,7 @@ def fit(sessions):
             if len(items) == 1 and items[0]["kind"] in ("Bash", "Read") and items[0]["bytes"] > 6000:
                 if before["passes"] == 1 and not shrank(before, after):
                     ratios.append((after["prompt"] - before["prompt"] - before["out"]) / items[0]["bytes"])
-    return statistics.median(ratios), len(ratios)
+    return (statistics.median(ratios) if ratios else None), len(ratios)
 
 
 def account(requests, per_byte, totals):
@@ -306,6 +404,9 @@ def account(requests, per_byte, totals):
             one_call = request["prompt"] * read_price
             for item in before["after"]:
                 tokens = item["bytes"] * per_byte
+                if item["kind"] != "user":
+                    # How many later requests read it again.
+                    totals["lives"].append((item["bytes"], ends[at] - at))
                 if item["kind"] in ("Bash", "Read"):
                     totals["results"] += 1
                     totals["result dollars"] += tokens * life
@@ -362,7 +463,129 @@ def account(requests, per_byte, totals):
         before = request
 
 
-def report(name, files, totals):
+def replay(requests, per_byte, policy, tally):
+    """Replay `plan::decide` over one transcript's requests with one policy, and
+    price what the clearing would have changed against the usage each request
+    reported: the cleared tokens no longer read or written, and the rest of the
+    messages written to the cache again by a move on a warm cache."""
+    one_hour = any(request.get("one hour") for request in requests)
+    cold_after = policy["cold-after"]
+    if cold_after is None:
+        cold_after = (3600 if one_hour else 300) + 15
+    # The proxy estimates UTF-8 bytes / 4, and a token here held 1 / per_byte bytes.
+    scale = 1 / (4 * per_byte)
+    # The system prompt and tools: the first prompt less the messages before it.
+    static = max(0.0, requests[0]["prompt"] - requests[0].get("head", 0) * per_byte)
+    uses, boundary, cleared, starts, before = [], 0, 0.0, {}, None
+    for request in requests:
+        if before is None or shrank(before, request):
+            # A summary changes the conversation's first tool call, which keys
+            # the proxy's state, so the boundary starts again.
+            uses, boundary, cleared, starts = [], 0, 0.0, {}
+        else:
+            uses += [
+                (item["est"], item["bytes"] * per_byte + item["images"] * IMAGE_TOKENS, item["bytes"])
+                for item in before["after"]
+                if item["kind"] != "user"
+            ]
+        before = request
+        model, now = request["model"] or "", request["at"]
+        est_prompt = request["prompt"] * scale
+        tally["requests"] += 1
+        tally["over floor"] += est_prompt >= policy["floor"]
+        # Each model's cache counts as warm within the cold window of its last
+        # request; with none known, the request's own model is assumed warm.
+        warm = [m for m, start in starts.items() if now is None or cold_after == 0 or now - start <= cold_after]
+        cold = cold_after > 0 and bool(starts) and not warm
+        target = len(uses) - policy["keep"]
+        moved = False
+        if target > boundary and target >= MIN_BOUNDARY:
+            newly = uses[boundary:target]
+            tokens = sum(est for est, _, _ in newly)
+            rewrite = max(0.0, (request["prompt"] - static) * scale - sum(est for est, _, _ in uses[:target]))
+            rewrite += PLACEHOLDER_TOKENS * target
+            threshold = max(payback_ratio(m, one_hour, policy["payback"]) for m in (warm or [model]))
+            pays_back = policy["payback"] > 0 and tokens / max(1.0, rewrite) >= threshold
+            if est_prompt >= policy["floor"] and tokens >= policy["clear-at-least"] and (cold or pays_back):
+                moved, boundary = True, target
+                cleared += sum(real for _, real, _ in newly) - PLACEHOLDER_TOKENS * len(newly)
+                tally["expired" if cold else "warm"] += 1
+                tally["results"] += len(newly)
+                tally["bytes"] += sum(size for _, _, size in newly)
+                tally["estimated"] += tokens
+        clock = request["end"] if policy["idle-from"] == "end" else now
+        if clock is not None:
+            starts[model] = clock
+        rate = RATES.get(model)
+        if rate is None:
+            tally["unpriced"] += 1
+            continue
+        price, read_price = rate[0] / 1e6, rate[2] / 1e6
+        # A token of the old prompt cost a write if the request wrote most of its
+        # prompt to the cache, a read otherwise, and a read on each later pass.
+        rewrote = request["first written"] > request["prompt"] / 2
+        # A clear the proxy took for one on an expired cache, which the request's
+        # own usage shows read most of its prompt from the cache.
+        tally["still warm"] += moved and cold and not rewrote
+        held = price * request["write cost"] / request["written"] if rewrote and request["written"] else read_price
+        held += (request["passes"] - 1) * read_price
+        tally["bound"] += held * sum(real for _, real, _ in uses[: max(0, len(uses) - policy["keep"])])
+        tally["not sent"] += cleared * request["passes"]
+        tally["saved"] += cleared * held
+        if moved and not rewrote:
+            rest = max(0.0, request["prompt"] - static - cleared - request["first written"])
+            tally["rewritten"] += rest
+            tally["rewrite cost"] += rest * (price * (2.0 if one_hour else 1.25) - read_price)
+
+
+def thousands(number):
+    """100000 as 100K."""
+    return f"{number // 1000}K" if number >= 1000 and number % 1000 == 0 else str(number)
+
+
+def report_clearing(totals, clearing):
+    spent = totals["dollars"]
+    print("  clearing old tool results, replayed as `justless wrap claude` would have asked the API to")
+    if totals["lives"]:
+        weight = sum(size for size, _ in totals["lives"])
+        mean = sum(size * life for size, life in totals["lives"]) / weight if weight else 0.0
+        median = statistics.median(life for _, life in totals["lives"])
+        print(
+            f"    a tool result was read again by a median of {median:.0f} later requests, {mean:.0f} weighted by "
+            "bytes, before its session ended or was summarized"
+        )
+    keeps, floors = {}, {}
+    for policy, tally in clearing:
+        keeps.setdefault(policy["keep"], tally["bound"])
+        floors.setdefault(policy["floor"], (tally["over floor"], tally["requests"]))
+    for keep, bound in keeps.items():
+        print(
+            f"    results more than {keep} tool calls old cost ${bound:.0f} to keep, {100 * bound / spent:.1f}% "
+            f"of the spend: the most clearing that keeps the newest {keep} can save"
+        )
+    for floor, (over, requests) in floors.items():
+        print(
+            f"    the prompt held at least {thousands(floor)} estimated tokens (UTF-8 bytes / 4) on "
+            f"{100 * over / max(1, requests):.0f}% of requests"
+        )
+    print(
+        "    keep    floor  at least  payback  cold after  idle from | clears  expired (still warm)  warm |"
+        " results    MB | not sent  rewritten |  saved  rewrites     net  of spend"
+    )
+    for policy, tally in clearing:
+        net = tally["saved"] - tally["rewrite cost"]
+        after = "TTL + 15s" if policy["cold-after"] is None else f"{policy['cold-after']}s"
+        print(
+            f"    {policy['keep']:4}  {thousands(policy['floor']):>7}  {thousands(policy['clear-at-least']):>8}  "
+            f"{policy['payback']:7}  {after:>10}  {policy['idle-from']:>9} | {tally['expired'] + tally['warm']:6}  "
+            f"{tally['expired']:7} {'(' + str(tally['still warm']) + ')':>12}  {tally['warm']:4} | "
+            f"{tally['results']:7}  {tally['bytes'] / 1e6:4.1f} | {tally['not sent'] / 1e6:7.1f}M  "
+            f"{tally['rewritten'] / 1e6:8.1f}M | ${tally['saved']:5.0f}  ${tally['rewrite cost']:7.0f}  ${net:5.0f}  "
+            f"{100 * net / spent:7.1f}%"
+        )
+
+
+def report(name, files, totals, clearing=()):
     requests, spent = totals["requests"], totals["dollars"]
     print()
     print(
@@ -446,13 +669,59 @@ def report(name, files, totals):
             f"output kept to the end of the session (median); {100 * totals['worth a call'] / totals['large']:.0f}% "
             "of those large results hold more than that past the clip size"
         )
+    if clearing:
+        report_clearing(totals, clearing)
+
+
+def numbers(text):
+    """Whole numbers separated by commas; none stands for the proxy's default."""
+    try:
+        values = [int(part) for part in text.split(",") if part.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected whole numbers separated by commas, not {text!r}") from None
+    if any(value < 0 for value in values):
+        raise argparse.ArgumentTypeError(f"expected numbers of 0 or more, not {text!r}")
+    return values or [None]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", default=os.getcwd(), help="the project whose transcripts to read")
     parser.add_argument("--days", type=int, default=30)
+    parser.add_argument(
+        "--session",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="read only this session and its subagents; repeatable",
+    )
+    group = parser.add_argument_group(
+        "clearing replay",
+        "the settings of `justless wrap claude`; each takes a list, and every combination is replayed",
+    )
+    for key, value in CLEARING.items():
+        group.add_argument(
+            f"--{key}",
+            type=numbers,
+            default=value,
+            metavar="N[,N...]",
+            help=f"default {value or 'the cache lifetime plus 15 seconds'}",
+        )
+    group.add_argument(
+        "--idle-from",
+        default="start",
+        metavar="start[,end]",
+        help="where the idle clock starts: the previous request's start, as the proxy measures it (default), "
+        "or the end of its response",
+    )
     options = parser.parse_args()
+    lists = [getattr(options, key.replace("-", "_")) for key in CLEARING]
+    if any(None in values for key, values in zip(CLEARING, lists) if key != "cold-after"):
+        parser.error("--keep, --floor, --clear-at-least and --payback each need a number")
+    lists.append([part.strip() for part in options.idle_from.split(",") if part.strip()])
+    if not lists[-1] or any(part not in IDLE_FROM for part in lists[-1]):
+        parser.error("--idle-from takes start, end or both")
+    policies = [dict(zip([*CLEARING, "idle-from"], values)) for values in itertools.product(*lists)]
 
     slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(options.root))
     base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
@@ -462,15 +731,21 @@ def main():
     since = time.time() - options.days * 86400
     seen, days, sessions = set(), set(), {"main": [], "agents": []}
     for path in sorted(glob.glob(os.path.join(project, "**", "*.jsonl"), recursive=True)):
-        if os.path.getmtime(path) >= since and "/memory/" not in path:
+        wanted = not options.session or any(
+            os.path.basename(path) == f"{session}.jsonl" or f"/{session}/" in path for session in options.session
+        )
+        if wanted and os.path.getmtime(path) >= since and "/memory/" not in path:
             requests = [request for request in load(path, seen, days) if "prompt" in request]
             if requests:
                 sessions["agents" if "/subagents/" in path else "main"].append(requests)
-    per_byte, steps = fit(sessions["main"] + sessions["agents"])
-    density, largest = settle(sessions["main"] + sessions["agents"])
     days.discard("")
     if not days:
-        parser.error(f"no requests in the last {options.days} days for {slug}")
+        chosen = f" in session {', '.join(options.session)}" if options.session else ""
+        parser.error(f"no requests in the last {options.days} days for {slug}{chosen}")
+    per_byte, steps = fit(sessions["main"] + sessions["agents"])
+    if not steps:
+        parser.error("no request added one large Bash or Read result, so tokens per byte cannot be measured")
+    density, largest = settle(sessions["main"] + sessions["agents"])
     print(f"{slug}: requests on {len(days)} day(s) from {min(days)} to {max(days)} (UTC)")
     print(
         f"A byte of tool result adds {per_byte:.3f} tokens to every later prompt "
@@ -483,6 +758,7 @@ def main():
     everything = Counter()
     for key in LISTS:
         everything[key] = []
+    combined = [Counter() for _ in policies]
     for group, name in [("main", "Main sessions"), ("agents", "Subagents")]:
         totals = Counter()
         for key in LISTS:
@@ -491,13 +767,19 @@ def main():
             account(requests, per_byte, totals)
         if not totals["requests"]:
             continue
-        report(name, len(sessions[group]), totals)
+        replays = [Counter() for _ in policies]
+        for requests in sessions[group]:
+            for policy, tally in zip(policies, replays):
+                replay(requests, per_byte, policy, tally)
+        report(name, len(sessions[group]), totals, list(zip(policies, replays)))
+        for whole, part in zip(combined, replays):
+            whole.update(part)
         for key, value in totals.items():
             if isinstance(value, list):
                 everything[key].extend(value)
             else:
                 everything[key] += value
-    report("All sessions", len(sessions["main"]) + len(sessions["agents"]), everything)
+    report("All sessions", len(sessions["main"]) + len(sessions["agents"]), everything, list(zip(policies, combined)))
     print()
     print(
         "Dollars are API list prices and compare parts of the spend; a subscription is billed "
@@ -507,6 +789,23 @@ def main():
         "as fetching again only `justless` lookups and Reads of a file within 20 results of "
         "its outline. The rows by kind charge a fetch to a result only when the call names "
         "its run or reads its file, so they hold fewer fetches than the line above them."
+    )
+    print()
+    print(
+        "The clearing replay follows `plan::decide` request by request: the boundary only moves "
+        "forward, starts again after a summary, and moves when the cache has expired or the "
+        "cleared tokens repay rewriting the rest of the messages within --payback requests. The "
+        "proxy's byte estimates come from the reported prompt tokens at the bytes per token "
+        "above. Saved is what the cleared results would have cost to read, or to write where "
+        "the request rewrote its prompt anyway, from the clear to the session's end or summary; "
+        "rewrites is the rest of the messages written instead of read on a warm move. A clear "
+        "the proxy takes for one on an expired cache is still warm when the request's own usage "
+        "shows it read most of its prompt from the cache, and then pays the rewrite too. It "
+        "counts no recall of a cleared result and keeps Claude Code's summaries where they were, "
+        "though a smaller prompt would have moved them later. It cannot see whether Claude Code "
+        "cleared tool results itself, which makes the proxy leave a conversation alone, nor the "
+        "requests a transcript does not record, which also restart the proxy's idle clock, and "
+        "it leaves the advisor's reads of the conversation as they were."
     )
 
 

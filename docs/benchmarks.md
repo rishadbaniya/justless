@@ -11,7 +11,7 @@
 - [Code questions](#code-questions) — `justless query` vs grep + Read
 - [Index latency, Tree-sitter caching and live-zone proxy compaction](#index-latency-tree-sitter-caching-and-live-zone-proxy-compaction) — binary `index.bin` + CSR graph speedups, `map --html` sizes, query caching and multi-provider `--compact-live`
 - [Token estimates](#token-estimates) — calibrated byte-to-token ratios
-- [Where the prompt tokens go](#where-the-prompt-tokens-go) — session spend breakdown
+- [Where the prompt tokens go](#where-the-prompt-tokens-go) — session spend breakdown and a replay of `wrap claude`'s clearing
 
 ## Agent benchmark (four arms)
 
@@ -625,3 +625,28 @@ In prediction_market_workspace the first shortened result is from 2026-11-19, af
 A shortened result counts for what Claude Code would have shown without the hooks. That is never more than the largest whole result of the tool in the same transcripts: 29.9 KB for Bash, where Claude Code clips output itself, and 102.3 KB for Read. A result counts for the hooks only when it ends in the marker of a hook-routed run and is as long as that marker says, and its command does not run `justless` itself. That leaves out the markers that tests of the tool print, here on made-up output of up to 200 MB, and 58 results of commands an agent ran through `justless` by name, 0.66 MB by the same rule. Before these rules, the same transcripts appeared to hold 897 MB kept out.
 
 So in these sessions the hooks can reach the 18% to 25% of the spend that Bash and Read results make up, and have kept out about 1% of the spend so far. The larger parts are the advisor, the model's own writing, and how long sessions and subagents run. Those are settings and habits of the client, not output a hook can shorten.
+
+### Clearing old tool results
+
+`justless wrap claude` asks the API to clear the oldest tool results, keeps the newest 12 calls, and archives each result for `justless recall --tool-use`. A clear is not free: the request writes the messages that remain to the prompt cache again, at 1.25 times the input price for a five-minute cache and twice for a one-hour cache, where reading them costs 0.05 times on Opus and Sonnet 5.5. So the proxy clears only when the cache has expired anyway, or when the cleared tokens repay that write within `--payback` requests, 12 by default. On a warm one-hour Opus 5.5 cache, that means clearing 3.25 times what is left, 76% of the messages.
+
+`context_spend.py` replays the proxy's decision, `plan::decide`, request by request over the transcripts of sessions that did not run through the proxy, and prices each clear against the usage the requests reported. Each setting takes a list, and every combination is replayed. On 2026-12-04 it read one session of this repository from 2026-12-02 to 03: a main session on a one-hour cache and 24 subagents on five-minute caches, 5,648 requests and $596 at list prices. A tool result was read again by a median of 53 later requests, 68 weighted by bytes, before its session ended or was summarized. Results more than 12 calls old cost $65 to keep, 10.8% of the spend: the most that any clearing that keeps the newest 12 can save.
+
+| Settings | Clears on an expired cache (found warm) + on a warm cache | Input tokens not sent | Written to the cache again | Net at list prices |
+| --- | ---: | ---: | ---: | ---: |
+| Defaults: keep 12, payback 12 | 16 (12) + 3 | 56.0M | 2.1M | $5, 0.8% |
+| Defaults, with idle time measured from the end of the previous response | 2 (0) + 3 | 19.7M | 0.2M | $6, 1.0% |
+| Keep 12, payback 25, idle time from the end | 2 (0) + 18 | 73.3M | 1.1M | $12, 2.1% |
+| Keep 6, payback 50, idle time from the end | 2 (0) + 41 | 141.8M | 3.0M | $17, 2.9% |
+| Keep 12, payback 100 | 4 (3) + 73 | 186.5M | 7.9M | −$2, −0.3% |
+
+- The main session cleared nothing with the defaults or with payback 25. At payback 100 its 11 clears lost $5, since a one-hour cache costs twice the input price to write.
+- The proxy counts a cache as expired 15 seconds past its lifetime, measured from the start of the conversation's previous request. With the defaults, the replay predicts that 12 of the 16 clears it would take on an expired cache would find the cache warm: those requests' own usage shows they read most of their prompt from the cache, so each clear would pay for the write after all. Measured from the end of the previous response instead (`--idle-from end`, which the proxy does not do), 2 clears count as expired, and both of those requests had written their prompt to the cache again. The proxy also restarts its clock on requests that a transcript does not record, so the ledger of a real run in `justless stats` is the check.
+- The replay counts no recall of a cleared result, so its savings are an upper bound in that respect. It keeps Claude Code's summaries where they happened, though a smaller prompt would have delayed them. The tokens not sent, 2% to 17% of the 1,114M prompt tokens in the rows above, are what would have delayed them, and the replay does not price that. It cannot see whether Claude Code cleared tool results itself, which makes the proxy leave a conversation alone, and it leaves the advisor's reads of the conversation, 20.9% of the spend here, as they were.
+
+So in this session the best setting tried saved 2.9% of the spend, against 10.8% that old results cost to keep, and the proxy's defaults saved 0.8%. A session that ran through `wrap claude` reports its own clears in `justless stats`. Its transcripts still hold every result, so the replay does not apply to it.
+
+```sh
+python3 scripts/context_spend.py --keep 6,12 --payback 12,25,50,100 --idle-from start,end
+python3 scripts/context_spend.py --session SESSION_ID   # one session and its subagents
+```
