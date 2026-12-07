@@ -1275,8 +1275,8 @@ MCP tools run the same commands, so their results are redacted too, and the serv
 A hook-routed command whose output was shown in full still ends with a footer when something was redacted, such as `[justless run-8Kq2xZ · 2 secrets redacted]`, so the agent knows Justless wrote the markers and which run holds the originals. A run reported as unchanged carries no count.
 
 Source views are not redacted:
-- `read`, `expand`, `code`, `find`, `query`, `context --at`, source lines in `pack`, and Claude Code's Read, Grep and Glob results show workspace files that the agent can also open with its own tools.
-- They leave text out instead: `find` and `pack`, which hooks may run without asking, skip credentials files, and `pack` also skips a line the redactor would hide; an outline of a config file, such as YAML, JSON, HCL, Nix, a Makefile or XML, keeps the name and lines of an entry whose value could be a credential but not its signature.
+- `read`, `expand`, `code`, `find`, `query`, `context`, source lines in `pack` and `lookup`, and Claude Code's Read, Grep and Glob results show workspace files that the agent can also open with its own tools.
+- They leave text out instead. `find`, `pack` and `lookup`, which hooks and MCP clients may run without asking, skip credentials files, and `pack` and `lookup` also skip a line the redactor would hide and every line of a private key. A `lookup` result named by a heading that holds a secret is named by its file instead. An outline of a config file, such as YAML, JSON, HCL (Terraform `locals` included), Nix, a Makefile or XML, keeps the name and lines of an entry whose value could be a credential but not its signature. A plain-text outline, as of `.env`, `.conf` or `.txt` files, leaves out a page's first line when it could show one or falls inside a private key.
 - `edit` relies on `expand` returning the exact bytes a replacement will overwrite.
 - `recall` returns archived tool results exactly, since they came from the agent's client.
 

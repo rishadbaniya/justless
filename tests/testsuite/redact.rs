@@ -303,6 +303,60 @@ fn search_history_and_lookup_match_redacted_text() {
     assert!(hidden(&shown, &secret), "{shown}");
 }
 
+/// `lookup` can run without approval, through hooks or MCP, so like `find` and
+/// `pack` it skips credentials files and never quotes a line the redactor would
+/// hide.
+#[test]
+fn lookup_skips_credentials_files_and_secret_lines() {
+    let project = Project::new();
+    let token = github("lookup-env");
+    let secret = value("lookup-conf");
+    fs::write(project.root().join(".env"), format!("API_TOKEN={token}\n")).unwrap();
+    fs::write(
+        project.root().join("billing.conf"),
+        format!("api_token={secret}\napi_timeout=30\n"),
+    )
+    .unwrap();
+    // A private key's body is as secret as its `BEGIN` line, and a heading that
+    // holds a token gives way to the file name.
+    let body = base62("lookup-key", 64);
+    let key = format!(
+        "DEPLOY_TOKEN={secret}\n{}\n{body}\n{body}\n-----END RSA PRIVATE KEY-----\n",
+        concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
+    );
+    fs::write(project.root().join("deploy.txt"), key).unwrap();
+    fs::write(
+        project.root().join("NOTES.md"),
+        format!(
+            "# Notes\n\n## Staging token {token}\n\nRotate the staging deploy token monthly.\n"
+        ),
+    )
+    .unwrap();
+    let shown = text(&project.ok(&["lookup", "api token timeout"]).stdout);
+    has(&shown, "billing.conf");
+    has(&shown, "api_timeout=30");
+    lacks(&shown, ".env");
+    assert!(hidden(&shown, &token), "{shown}");
+    assert!(hidden(&shown, &secret), "{shown}");
+    for question in ["deploy token", "staging token rotate"] {
+        let shown = text(&project.ok(&["lookup", question, "--json"]).stdout);
+        assert!(hidden(&shown, &body), "{shown}");
+        assert!(hidden(&shown, &token), "{shown}");
+    }
+
+    // Log lines went through the project's own redactor, so with redaction off
+    // `lookup --logs` still quotes them.
+    project.config("redact = false\n");
+    let script = format!("echo 'upload failed for bucket assets'; echo TOKEN={secret}");
+    project.ok(&["run", "--", "sh", "-c", &script]);
+    let shown = text(
+        &project
+            .ok(&["lookup", "upload failed token", "--logs"])
+            .stdout,
+    );
+    has(&shown, &format!("TOKEN={secret}"));
+}
+
 #[test]
 fn clipped_previews_never_show_part_of_a_secret() {
     let project = Project::new();

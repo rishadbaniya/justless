@@ -1414,16 +1414,30 @@ impl Parsers {
                 None
             };
             def_spans.push((node.start_byte(), node.end_byte()));
+            let mut header_end = header_end.unwrap_or_else(|| {
+                body.or_else(|| extent.child_by_field_name("body"))
+                    .or_else(|| header_boundary(grammar, extent))
+                    .map(|boundary| boundary.start_byte())
+                    .or_else(|| value_initializer_end(*node, *name_node, extent, kind, source))
+                    .unwrap_or(extent.end_byte())
+            });
+            // An HCL local whose value could be a credential keeps its name and lines
+            // but not its signature, as in a config outline of HCL.
+            if grammar == Grammar::Hcl
+                && kind == "local"
+                && crate::config_outline::hcl_assignment_is_sensitive(
+                    source.get(name_node.byte_range()).unwrap_or_default(),
+                    source
+                        .get(extent.start_byte()..header_end)
+                        .unwrap_or_default(),
+                )
+            {
+                header_end = name_node.end_byte();
+            }
             facts.definitions.push(Definition {
                 bytes: decorated_start(extent)..extent.end_byte(),
                 signature_start: extent.start_byte(),
-                header_end: header_end.unwrap_or_else(|| {
-                    body.or_else(|| extent.child_by_field_name("body"))
-                        .or_else(|| header_boundary(grammar, extent))
-                        .map(|boundary| boundary.start_byte())
-                        .or_else(|| value_initializer_end(*node, *name_node, extent, kind, source))
-                        .unwrap_or(extent.end_byte())
-                }),
+                header_end,
                 name,
                 path,
                 kind: kind.to_owned(),

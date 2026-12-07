@@ -2159,6 +2159,26 @@ pub fn finds_secret(text: &str) -> bool {
     })
 }
 
+/// For each of `lines`, whether it belongs to a private key block, from its
+/// `BEGIN` line through its `END` line. [`finds_secret`] judges one line at a time,
+/// so it flags only a key's `BEGIN` line, while a run hides the whole block.
+pub fn private_key_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<bool> {
+    let mut in_key = false;
+    lines
+        .into_iter()
+        .map(|line| {
+            if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+                in_key = true;
+            }
+            let inside = in_key;
+            if in_key && line.contains("-----END") {
+                in_key = false;
+            }
+            inside
+        })
+        .collect()
+}
+
 /// The redactor for a new capture. A bad configuration stops the run before the
 /// command starts.
 pub fn for_run(workspace: &Workspace) -> Result<Option<&'static Redactor>> {

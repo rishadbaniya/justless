@@ -890,10 +890,47 @@ fn yaml_value_is_sensitive(value: &str) -> bool {
     yaml_text_names_credential(&lower) || yaml_env_assignment_is_sensitive(value)
 }
 
+/// Whether a line of plain text taken as a label could show a credential: a run's
+/// redaction would find one, it holds a token shape or a URL with a password, or
+/// it assigns a value to a one-word key that names a credential, as in
+/// `API_TOKEN=…` or `password: …`. Prose that only mentions a token keeps its label.
+pub(crate) fn line_may_show_credential(line: &str) -> bool {
+    if justless_core::redact::finds_secret(line)
+        || YAML_SECRET_TOKEN.is_match(line)
+        || yaml_has_credential_url(line)
+    {
+        return true;
+    }
+    let clean = line.trim();
+    let clean = clean.strip_prefix("export ").unwrap_or(clean).trim_start();
+    let Some(at) = clean.find(['=', ':']) else {
+        return false;
+    };
+    let key = clean[..at].trim().trim_matches(['"', '\'']);
+    let value = clean[at + 1..].trim();
+    !key.is_empty()
+        && !value.is_empty()
+        && !key.contains(char::is_whitespace)
+        && yaml_key_names_credential(key)
+}
+
 /// Whether the signature `sig` of an assignment to `key` in JSON, HCL or Nix could
 /// show a credential, by the rules that hide YAML mapping values.
-fn assignment_is_sensitive(key: &str, sig: &str) -> bool {
+pub(crate) fn assignment_is_sensitive(key: &str, sig: &str) -> bool {
     yaml_key_names_credential(key) || yaml_value_is_sensitive(sig)
+}
+
+/// Whether an HCL assignment's signature could show a credential: by its own key
+/// and text, as [`assignment_is_sensitive`] judges them, or by a key inside an
+/// inline object, as in `conn = { url = "…", pw = "…" }`.
+pub(crate) fn hcl_assignment_is_sensitive(key: &str, sig: &str) -> bool {
+    static NESTED_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[=:]"#).expect("valid pattern")
+    });
+    assignment_is_sensitive(key, sig)
+        || NESTED_KEY
+            .captures_iter(sig)
+            .any(|found| yaml_key_names_credential(&found[1]))
 }
 
 /// Drop the signatures, such as a Makefile variable line or an XML start tag with
@@ -7758,8 +7795,11 @@ fn emit_hcl_block(
                     _ => None,
                 })
                 .collect();
+            // A lone local shows on the block's line unless it could be a credential.
             let sig = if attrs.len() == 1 {
-                hcl_single_line_attr_sig(text, attrs[0], 90, &bytes)
+                hcl_single_line_attr_sig(text, attrs[0], 90, &bytes).filter(|&(start, end)| {
+                    !hcl_assignment_is_sensitive(attrs[0].name, &text[start..end])
+                })
             } else {
                 None
             };
@@ -10257,12 +10297,23 @@ mod tests {
         let json = format!(
             "{{\n  \"password\": \"{pass}\",\n  \"release\": \"{token}\",\n  \"region\": \"us-east-1\"\n}}\n"
         );
+        let inline = format!(
+            "locals {{\n  conn = {{ url = \"x\", pw = \"{pass}\" }}\n  tags = {{ env = \"prod\" }}\n}}\n"
+        );
+        let lone = format!(
+            "locals {{ release = \"{token}\" }}\n\ninclude \"root\" {{\n  path = find_in_parent_folders()\n}}\n"
+        );
         let nix = format!(
             "{{\n  password = \"{pass}\";\n  release = \"{token}\";\n  region = \"us-east-1\";\n}}\n"
         );
         for (file, text, kept) in [
             ("prod.tfvars", &tfvars, "us-east-1"),
             ("terragrunt.hcl", &tf, "\"logs\""),
+            // `.tf` takes the Tree-sitter outline, which follows the same rule, also
+            // for a key inside an inline object.
+            ("main.tf", &tf, "\"logs\""),
+            ("main.tf", &inline, "env = \"prod\""),
+            ("terragrunt.hcl", &lone, "find_in_parent_folders()"),
             ("settings.json", &json, "us-east-1"),
             ("default.nix", &nix, "us-east-1"),
         ] {
@@ -10271,6 +10322,43 @@ mod tests {
             assert!(!page.contains(token), "{file} shows a token:\n{page}");
             assert!(page.contains(kept), "{file} hides a plain value:\n{page}");
         }
+    }
+
+    #[test]
+    fn plain_text_pages_drop_a_first_line_that_could_show_a_credential() {
+        let token = concat!("gh", "p_", "mYbMOCjhPQfIpGuLh", "bJrKCdAVItnFFNRPFVw");
+        let pass = concat!("Zq9xK2", "mW7pL4");
+        for (file, text) in [
+            (".env", format!("API_TOKEN={token}\nREGION=us\n")),
+            ("server.conf", format!("db_password={pass}\nport=8080\n")),
+            ("notes.txt", format!("release {token}\nmore\n")),
+        ] {
+            let page = outline_page(file, &text);
+            assert!(page.contains("lines-1"), "{file}:\n{page}");
+            assert!(
+                !page.contains(token) && !page.contains(pass),
+                "{file}:\n{page}"
+            );
+        }
+        // Prose that only mentions a credential keeps its label.
+        for label in [
+            "Deploy checklist",
+            "Tokenizer benchmark notes",
+            "Password reset flow: steps",
+        ] {
+            let page = outline_page("notes.txt", &format!("{label}\nmore\n"));
+            assert!(page.contains(label), "{page}");
+        }
+        // A page that starts inside a private key leaves its first line out too.
+        let body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+        let key = format!(
+            "{}\n{}\n-----END RSA PRIVATE KEY-----\n",
+            concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
+            [body; 4].join("\n"),
+        );
+        let text = format!("{}{key}", "note\n".repeat(79));
+        let page = outline_page("handover.txt", &text);
+        assert!(page.contains("lines-81") && !page.contains(body), "{page}");
     }
 
     #[test]

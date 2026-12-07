@@ -701,6 +701,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 1 | 2026-12-07 | Claude Code `auto` mode: the command hook leaves every command as written | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.3 KB → 74.3 KB |
 | 2 | 2026-12-07 | A command routed inside a Claude Code subagent compares only with that subagent's runs | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 3 | 2026-12-07 | Competitor gap: a SubagentStart brief, closed on a corpus probe with no code change | — | — | — | — | not rerun |
+| 4 | 2026-12-07 | Secret values kept out of `lookup` and of HCL and plain-text outlines | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -722,6 +723,12 @@ Round 3 took a competitor gap, a brief that a SubagentStart hook gives each suba
 - **Hints.** The outline note fired once, to an Explore agent 5 calls before it finished, and none of those 5 calls typed a Justless command. The "To trace a symbol" tip fired 17 times in the corpus and 23 times across all local transcripts, 15 of them in main sessions. No `query`, `map`, `pack` or `context` followed within 10 calls, but only 3 of the 23 greps were symbol searches in source, so the queue narrows the tip rather than closing hints.
 - **Where the bytes are.** Reads of files over 600 lines returned 5.3 MB, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges (the count in the diagnostics below), 655 of them by subagents (4.5 MB). The queue prices paging against an outline plus `expand` before anything is built.
 - **The gate** was not rerun, since no hook, capture or view code changed.
+
+Round 4 re-verified the twelve open review bugs at HEAD and fixed the secret leaks among them:
+- **What reproduced.** Of seven security items, five still reproduced, and a named pipe at `record.json` and proxy targets without a leading `/` were already fixed. All five correctness items still reproduced; they lead the queue with their code locations.
+- **The fix.** `lookup` quoted lines from `.env`, `.tfvars` and other files, and outlines showed Terraform `locals` values and the first line of a plain-text page. The review of the first version found three more paths: a private key's body after its `BEGIN` line, a Markdown heading used as a result's name, and keys inside an inline HCL object. It also found that the first version hid prose labels such as "Tokenizer benchmark notes" and dropped log lines when redaction was off. Each case has a test.
+- **Left as documented.** `context --at .env:1` and code constants in outlines are source views, which are not redacted.
+- **The gate** reads +0.0 KB: no replayed result was a Terraform local, a plain-text page holding a secret, or a `lookup`.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 

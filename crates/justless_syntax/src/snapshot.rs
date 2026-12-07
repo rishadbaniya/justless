@@ -214,6 +214,7 @@ impl Snapshot {
             });
         }
         if needs_pages {
+            let keys = justless_core::redact::private_key_lines(self.text.lines());
             for (page, chunk) in self.lines.chunks(80).enumerate() {
                 let begin = chunk[0];
                 let end = self
@@ -221,12 +222,22 @@ impl Snapshot {
                     .get((page + 1) * 80)
                     .copied()
                     .unwrap_or(self.text.len());
+                let first_line_end = self.lines.get(page * 80 + 1).copied().unwrap_or(end);
+                // A page's first line is its label, unless it could show a credential.
+                let label = self.text.get(begin..first_line_end).unwrap_or_default();
+                let in_key = keys.get(page * 80) == Some(&true);
+                let header_end = if in_key || crate::config_outline::line_may_show_credential(label)
+                {
+                    begin
+                } else {
+                    first_line_end
+                };
                 self.entries.push(Entry {
                     name: format!("lines-{}", page * 80 + 1),
                     kind: "text".into(),
                     signature_start: begin,
                     bytes: begin..end,
-                    header_end: self.lines.get(page * 80 + 1).copied().unwrap_or(end),
+                    header_end,
                 });
             }
         }

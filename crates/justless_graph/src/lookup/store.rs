@@ -470,6 +470,11 @@ impl Store<'_> {
         let mut files = BTreeMap::new();
         let mut jobs = Vec::new();
         for file in candidates {
+            // `lookup` can run without approval, so credentials files never reach it,
+            // as for `find`.
+            if justless_core::text::secret_path(std::path::Path::new(&file)) {
+                continue;
+            }
             // lstat rather than a canonical path check: canonicalizing every file
             // costs far more. Files that are read are checked in full.
             let Ok(metadata) = fs::symlink_metadata(self.workspace.root.join(&file)) else {

@@ -425,7 +425,13 @@ fn hit<'s>(
         run: None,
         status: None,
         kind,
-        name: segment.name(&row).to_owned(),
+        // A heading or section title that holds a secret gives way to the file name.
+        name: match segment.name(&row) {
+            name if class != Class::Log && justless_core::redact::finds_secret(name) => {
+                file.rsplit('/').next().unwrap_or(file).to_owned()
+            }
+            name => name.to_owned(),
+        },
         score: candidate.score,
         lines: Vec::new(),
         bytes: None,
@@ -533,9 +539,21 @@ fn hit<'s>(
         );
         (text.lines().collect(), indexed)
     };
+    // A workspace line the redactor would hide is never quoted, as in `pack`. Log
+    // lines have already passed through the project's own redactor.
+    let keys = if class == Class::Log {
+        Vec::new()
+    } else {
+        justless_core::redact::private_key_lines(all_lines.iter().copied())
+    };
     let lines = candidates
         .iter()
         .filter_map(|&number| Some((number, *all_lines.get(number.checked_sub(1)?)?)))
+        .filter(|&(number, line)| {
+            class == Class::Log
+                || !(keys.get(number - 1) == Some(&true)
+                    || justless_core::redact::finds_secret(line))
+        })
         .collect::<Vec<_>>();
     // Words the header already shows count as shown.
     let header = format!("{} {} {}", hit.location.file, hit.kind, hit.name);
@@ -558,6 +576,7 @@ fn hit<'s>(
             && candidates.contains(&declaration)
             && non_blank(declaration)
             && !excluded_numbers.contains(&declaration)
+            && lines.iter().any(|(number, _)| *number == declaration)
         {
             Some(declaration)
         } else {

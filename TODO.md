@@ -13,36 +13,40 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
-1. **Re-verify the open review bugs at HEAD and fix those that reproduce.**
-   - Secrets in `context --at .env:1`, in `lookup`, in the plain-text outline fallback and in Terraform locals.
-   - The named-pipe `record.json` hang, and the giant `lookup` buffer.
-   - Proxy paths without a leading `/`.
-   - nextest, pytest `--tb=line` and Vitest summaries.
-   - Mixed lockfile changes.
-   - Labels for quoted diff names.
-   - `find --glob ./X`.
-   - `wrap gemini` reads `GEMINI_CLI_HOME` where `init --global` uses `GEMINI_CONFIG_DIR`.
-2. **Hook overhead.**
+1. **Bounded reads and pipes** (security, re-verified 2026-12-07). Probe them under a memory cap: an uncapped 300 MB probe once exhausted the machine's memory.
+   - `lookup` reads its manifest whole (`lookup/store.rs:411`), `lookup --logs` loads a large `record.json` whole (`capture::load` → `read_regular`), and a 10 MB `.justlessignore` takes about 400 MB in `GitignoreBuilder` (`index.rs:1495`). `lookup`'s `hit()` and `context`'s source cache read files again with no size cap.
+   - A named pipe at a run's `stdout` hangs `log`, `search`, `history TEXT` and `lookup --logs`, which use `File::open` (`capture.rs:4123`, `capture.rs:4474`, `lookup/logs.rs:59`) where `record.json` already uses `open_regular`.
+   - The redactor misses `API_TOKEN=sk-live-` followed by 32 letters and no digit.
+   - `text::secret_path` misses names like `app.env`, whose weak values the redactor passes, so `find`, `pack` and `lookup` quote them, while it skips `.env.example`.
+2. **Wrong summaries from the review** (re-verified 2026-12-07).
+   - pytest `--tb=line` reports each failure twice, once by crash location and once by node ID (`polyglot_tests.rs:1434`, reconciled at 1526).
+   - nextest `SIGABRT`, `ABORT`, leak and `TRY N FAIL` statuses are not failures (`cargo_tests.rs:1318`, `runners.rs:4298`).
+   - Vitest: several `FAIL` headers above one error block leave the first without its error, and a failed suite counts as a test (`js_tests.rs:1059`).
+   - `git diff -C` is read as `git -C DIR` (`lockdiff.rs:94`), and a lockfile over `LOCKFILE_BUFFER_CAP` with no description drops every file's compact tier (`summary.rs:4572`).
+   - Quoted diff names (`"a/caf\303\251.rs"`, a `plan b/` folder) are mislabelled (`summary.rs:3857`, `lockdiff.rs:219`). `review.rs` already parses them.
+   - `find --glob ./X` matches nothing, and `--glob '!./X'` excludes nothing (`find.rs:116`, `find.rs:133`).
+   - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Confirm which variable Gemini CLI documents.
+3. **Hook overhead.**
    - **Problem.** 95% of pre-command hook calls change nothing. In the transcripts the hook took 233 s in total, with lock waits up to 6.1 s. Wrapping `cargo fmt`, `git add`, `cp` or `sed -i` saves nothing.
    - **Fix.** Answer a no-op without the activity lock, and leave alone commands that change files or print nothing.
-3. **Ranged Reads of large files.**
+4. **Ranged Reads of large files.**
    - **Problem.** Reads of files over 600 lines returned 5.3 MB in the corpus, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges, 655 of them by subagents (4.5 MB).
    - **Measure first.** Price paging against an outline plus `expand` on the corpus. Subagents that had the Justless block in context barely used it ([decisions](docs/decisions.md#closed)), so whatever is built should work without the agent choosing it.
-4. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
-5. **Budgets that learn from targeted recoveries.**
+5. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
+6. **Budgets that learn from targeted recoveries.**
    - **Problem.** Agents recover clipped previews with `log --from/--to` or `search` on the next call, but budgets grow only on full reopenings.
    - **Fix.** Count targeted replays too. Keep whole hunks for `git show`, and give per-file counts for grep.
-6. **Honest `stats`.**
+7. **Honest `stats`.**
    - Add `--session` and `--since`.
    - Label temporary `--root` runs, and show referenced file sizes as sizes.
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
-7. **Pipe capture** (competitor gap, tokf).
+8. **Pipe capture** (competitor gap, tokf).
    - Agents cut output with `| head` in 1,312 commands, 407 of them at their limit, and what the cut dropped was never archived.
    - Run allowlisted producers that finish under capture, feed the pipe unchanged, and archive what it dropped.
-8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
-9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-10. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
-11. **Later.**
+9. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
+10. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
+11. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
+12. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.
