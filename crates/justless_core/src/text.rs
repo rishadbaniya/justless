@@ -157,7 +157,7 @@ impl Shebang {
     }
 }
 
-/// Whether a path names a file that commonly holds credentials (`.env`, `.env.*`,
+/// Whether a path names a file that commonly holds credentials (`.env`, `.env.*`, `*.env`,
 /// private keys, `.npmrc`, `.git-credentials`), or anything under `.ssh/`,
 /// `.gnupg/`, `.aws/`, `.docker/`, `.kube/` or `.git/`.
 pub fn secret_path(path: &Path) -> bool {
@@ -194,6 +194,7 @@ pub fn secret_path(path: &Path) -> bool {
         .any(|folder| FOLDERS.contains(&folder.as_str()))
         || name == ".env"
         || name.starts_with(".env.")
+        || (name.len() > ".env".len() && name.ends_with(".env"))
         || NAMES.contains(&name.as_str())
         || name
             .rsplit_once('.')
@@ -231,6 +232,24 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
 pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_regular(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read a regular file of at most `cap` bytes, without blocking on a named pipe.
+/// A larger file, or one that grows past `cap` while it is read, is an
+/// `InvalidData` error, so a state file Justless did not write cannot make it
+/// hold an unbounded buffer.
+pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(ErrorKind::InvalidData, format!("over {cap} bytes"));
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > cap {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
@@ -427,5 +446,37 @@ impl Report {
             .lock()
             .write_all(self.into_string().as_bytes())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_reads_refuse_a_file_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(read_regular_capped(&path, 10).unwrap(), b"0123456789");
+        let error = read_regular_capped(&path, 9).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "over 9 bytes");
+    }
+
+    #[test]
+    fn env_files_by_any_name_hold_credentials() {
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.example",
+            "app.env",
+            "config/prod.env",
+        ] {
+            assert!(secret_path(Path::new(name)), "{name}");
+        }
+        for name in ["env.rs", "src/environment.ts", "venv/lib.py", "env"] {
+            assert!(!secret_path(Path::new(name)), "{name}");
+        }
     }
 }

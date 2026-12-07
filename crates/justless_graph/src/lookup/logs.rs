@@ -2,7 +2,6 @@
 //! is given `--logs`.
 
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::{BufRead, Read};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -56,7 +55,7 @@ pub fn parse_key(key: &str) -> Option<(&str, Stream)> {
 /// Up to `limit` lines of a captured stream as text without terminal escapes, with
 /// secrets replaced as in `log`.
 pub fn read_lines(path: &Path, limit: usize) -> Vec<String> {
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = justless_core::text::open_regular(path) else {
         return Vec::new();
     };
     let redactor = path.parent().and_then(justless_core::redact::for_archive);

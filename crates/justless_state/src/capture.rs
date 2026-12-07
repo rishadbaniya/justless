@@ -47,7 +47,7 @@ static RUST_GUTTER: LazyLock<Regex> =
 const SCAN_LINE_LIMIT: usize = 256 * 1024;
 
 pub fn diagnostic_excerpt(directory: &Path, diagnostic: &Diagnostic) -> Result<Vec<String>> {
-    let file = File::open(directory.join(diagnostic.stream.name()))?;
+    let file = justless_core::text::open_regular(&directory.join(diagnostic.stream.name()))?;
     let start = diagnostic.log_line.saturating_sub(2).max(1);
     let end = diagnostic.log_line.saturating_add(2);
     let mut excerpt = Vec::new();
@@ -1215,7 +1215,7 @@ fn lock_active(path: &Path) -> Option<File> {
 /// `None` means the run has no lock file, from a Justless that could not lock it
 /// or that did not create one, or because its directory was created a moment ago.
 pub fn recording(directory: &Path) -> Option<bool> {
-    let file = File::open(directory.join(ACTIVE_LOCK)).ok()?;
+    let file = justless_core::text::open_regular(&directory.join(ACTIVE_LOCK)).ok()?;
     match file.try_lock() {
         Ok(()) => Some(false),
         Err(fs::TryLockError::WouldBlock) => Some(true),
@@ -4036,12 +4036,24 @@ pub fn load(workspace: &Workspace, id: &str) -> Result<(PathBuf, Run)> {
     Ok((directory, run))
 }
 
+/// The largest run record Justless reads. Records it writes are a few kilobytes,
+/// and tens of megabytes for a build with thousands of errors.
+const MAX_RECORD_BYTES: u64 = 128 << 20;
+
 /// Decode a run record in one read. A run directory with streams but no record
 /// belongs to a run that Justless could not finish, and stays replayable.
 fn read_record(directory: &Path, id: &str) -> Result<Run> {
-    match justless_core::text::read_regular(&directory.join("record.json")) {
+    match justless_core::text::read_regular_capped(&directory.join("record.json"), MAX_RECORD_BYTES)
+    {
         Ok(bytes) => serde_json::from_slice(&bytes).context("decode run record"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        // A record too large to read leaves the run's streams replayable, as when
+        // it is missing.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
             let started = fs::metadata(directory.join("stdout"))
                 .and_then(|meta| meta.modified())
                 .with_context(|| format!("open recorded run {id}"))?;
@@ -4072,7 +4084,7 @@ pub fn log(directory: &Path, streams: &[Stream], from: usize, to: usize) -> Resu
     let Lengths {
         stream_bytes: recorded,
         produced_bytes: produced,
-    } = justless_core::text::read_regular(&directory.join("record.json"))
+    } = justless_core::text::read_regular_capped(&directory.join("record.json"), MAX_RECORD_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Lengths>(&bytes).ok())
         .unwrap_or_default();
@@ -4120,7 +4132,8 @@ pub fn log(directory: &Path, streams: &[Stream], from: usize, to: usize) -> Resu
 /// byte printed and how many bytes were printed.
 fn replay_file(path: &Path, stream: Stream, from: usize, to: usize) -> Result<(Option<u8>, u64)> {
     let redactor = path.parent().and_then(justless_core::redact::for_archive);
-    let mut file = justless_core::redact::Reader::new(File::open(path)?, redactor);
+    let mut file =
+        justless_core::redact::Reader::new(justless_core::text::open_regular(path)?, redactor);
     if from == 1 && to == usize::MAX {
         return Ok(copy_out(&mut file, stream)?);
     }
@@ -4471,7 +4484,7 @@ pub fn matches(
 ) -> Result<()> {
     for &stream in streams {
         let mut file = justless_core::redact::Reader::new(
-            File::open(directory.join(stream.name()))?,
+            justless_core::text::open_regular(&directory.join(stream.name()))?,
             justless_core::redact::for_archive(directory),
         );
         let mut window = Vec::new();
@@ -4519,6 +4532,22 @@ pub fn matches(
 mod tests {
     use super::*;
     use Stream::{Stderr, Stdout};
+
+    #[test]
+    fn a_record_over_the_cap_leaves_the_streams_replayable() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("stdout"), b"upload failed\n").unwrap();
+        // Sparse, so the test writes no data; the size alone refuses the read.
+        File::create(dir.path().join("record.json"))
+            .unwrap()
+            .set_len(MAX_RECORD_BYTES + 1)
+            .unwrap();
+        let run = read_record(dir.path(), "run-big").unwrap();
+        assert_eq!(
+            (run.id.as_str(), run.family.as_str()),
+            ("run-big", "unknown")
+        );
+    }
 
     fn found(failed: bool, lines: &[(Stream, usize, &str)]) -> Found {
         let mut found = Found {

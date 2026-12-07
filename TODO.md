@@ -13,11 +13,11 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
-1. **Bounded reads and pipes** (security, re-verified 2026-12-07). Probe them under a memory cap: an uncapped 300 MB probe once exhausted the machine's memory.
-   - `lookup` reads its manifest whole (`lookup/store.rs:411`), `lookup --logs` loads a large `record.json` whole (`capture::load` → `read_regular`), and a 10 MB `.justlessignore` takes about 400 MB in `GitignoreBuilder` (`index.rs:1495`). `lookup`'s `hit()` and `context`'s source cache read files again with no size cap.
-   - A named pipe at a run's `stdout` hangs `log`, `search`, `history TEXT` and `lookup --logs`, which use `File::open` (`capture.rs:4123`, `capture.rs:4474`, `lookup/logs.rs:59`) where `record.json` already uses `open_regular`.
-   - The redactor misses `API_TOKEN=sk-live-` followed by 32 letters and no digit.
-   - `text::secret_path` misses names like `app.env`, whose weak values the redactor passes, so `find`, `pack` and `lookup` quote them, while it skips `.env.example`.
+1. **Bounded reads, the rest** (security, re-verified 2026-12-07). Probe under a memory cap.
+   - `lookup`'s `hit()` and `context`'s source cache read a file again after the scan with no size cap, so a file that grows in between is read whole.
+   - The redactor misses `API_TOKEN=sk-live-` followed by 32 letters and no digit. Check what a rule for letter-only values would also catch in real run output before changing it.
+   - A `cargo test` summary keeps every compiler error line in the run's notes (`crates/justless_reports/src/cargo_tests.rs` `push_notes`), so 8,000 errors make a 21 MB `record.json`. `log` reads records up to 128 MiB, but the history summary, the adaptive refresh, `stats` and the status line read each record whole. Bound the notes when they are written.
+   - `justless test` and `test --affected` stop with exit 2 when the index cannot open, for example on an ignore file over 64 KiB (`crates/justless_affected/src/testrun.rs` `Index::open`). Consider running the base command with a stated reason instead.
 2. **Wrong summaries from the review** (re-verified 2026-12-07).
    - pytest `--tb=line` reports each failure twice, once by crash location and once by node ID (`polyglot_tests.rs:1434`, reconciled at 1526).
    - nextest `SIGABRT`, `ABORT`, leak and `TRY N FAIL` statuses are not failures (`cargo_tests.rs:1318`, `runners.rs:4298`).

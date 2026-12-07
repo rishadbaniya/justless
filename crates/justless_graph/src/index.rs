@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use justless_core::text::source_digest;
@@ -1488,11 +1488,46 @@ fn import_target<'a>(
     }
 }
 
+/// The largest ignore file Justless lets a parser read. Real ones are a few
+/// kilobytes, and parsing takes about 400 times a file's size in memory.
+const MAX_IGNORE_FILE_BYTES: u64 = 64 << 10;
+
+/// The ignore files a walk outside Git reads in each folder.
+const IGNORE_FILES: [&str; 3] = [".gitignore", ".ignore", ".justlessignore"];
+
+/// Why one of the ignore files `names` in `folder` cannot be parsed safely: it is
+/// a named pipe, socket or device, which could block the read, or a file over
+/// [`MAX_IGNORE_FILE_BYTES`]. A folder by that name fails to read at once, so it
+/// passes.
+fn unsafe_ignore_file(folder: &Path, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        let path = folder.join(name);
+        // A file it cannot inspect, such as one in a folder it cannot read, is left
+        // to the walker, which reports the folder.
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            Some(format!("{name} is not a regular file"))
+        } else if metadata.len() > MAX_IGNORE_FILE_BYTES {
+            Some(format!(
+                "{name} is {} bytes, over the {MAX_IGNORE_FILE_BYTES}-byte limit",
+                metadata.len()
+            ))
+        } else {
+            None
+        }
+    })
+}
+
 pub fn inputs(
     workspace: &Workspace,
     skipped: &mut BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>> {
     let mut patterns = ignore::gitignore::GitignoreBuilder::new(&workspace.root);
+    // A checked-in `.justlessignore` is bounded, and must be a regular file, before
+    // a parser reads it. In a Git checkout, Git reads `.gitignore` itself.
+    if let Some(problem) = unsafe_ignore_file(&workspace.root, &[".justlessignore"]) {
+        bail!("{problem}");
+    }
     let project_ignores = workspace.root.join(".justlessignore");
     if project_ignores.is_file()
         && let Some(error) = patterns.add(&project_ignores)
@@ -1535,15 +1570,33 @@ pub fn inputs(
             .map(str::to_owned)
             .collect());
     }
+    if let Some(problem) = unsafe_ignore_file(&workspace.root, &IGNORE_FILES) {
+        bail!("{problem}");
+    }
     let mut files = BTreeSet::new();
+    // The walker reads each folder's ignore files as it enters the folder, so a
+    // folder whose ignore file could block or exhaust memory is left out, and
+    // reported with the unreadable ones.
+    let left_out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = std::sync::Arc::clone(&left_out);
     for entry in ignore::WalkBuilder::new(&workspace.root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".justlessignore")
-        .filter_entry(|entry| {
-            entry.depth() == 0
-                || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || !excluded(&entry.file_name().to_string_lossy())
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                return true;
+            }
+            if excluded(&entry.file_name().to_string_lossy()) {
+                return false;
+            }
+            let Some(problem) = unsafe_ignore_file(entry.path(), &IGNORE_FILES) else {
+                return true;
+            };
+            if let Ok(mut noted) = noted.lock() {
+                noted.push((entry.path().to_path_buf(), problem));
+            }
+            false
         })
         .build()
     {
@@ -1575,6 +1628,17 @@ pub fn inputs(
             && is_input(file, false)
         {
             files.insert(file.to_owned());
+        }
+    }
+    if let Ok(left_out) = left_out.lock() {
+        for (folder, problem) in left_out.iter() {
+            if let Some(folder) = folder
+                .strip_prefix(&workspace.root)
+                .ok()
+                .and_then(Path::to_str)
+            {
+                skipped.insert(folder.to_owned(), problem.clone());
+            }
         }
     }
     Ok(files)
@@ -2562,7 +2626,7 @@ fn read_bin_if_active(bin_path: &Path, json_path: &Path) -> Result<Option<Vec<u8
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("open source index"),
     }
-    match fs::read(bin_path) {
+    match justless_core::text::read_regular(bin_path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("open source index"),
@@ -2743,7 +2807,7 @@ fn load_raw_cache(bin_bytes: Option<&[u8]>, json_path: &Path) -> Result<(Cache, 
     {
         return Ok((cache, false));
     }
-    let cache = match fs::read(json_path) {
+    let cache = match justless_core::text::read_regular(json_path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(error) if error.kind() == ErrorKind::NotFound => Cache::default(),
         Err(error) => return Err(error).context("open source index"),

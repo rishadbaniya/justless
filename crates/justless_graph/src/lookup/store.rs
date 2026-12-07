@@ -29,6 +29,9 @@ use justless_core::workspace::{Workspace, lock_state, private_dir};
 use justless_syntax::polyglot::Parsers;
 
 const MANIFEST: &str = "manifest.bin";
+/// The largest manifest Justless reads. One it writes takes about 150 bytes a
+/// file, so this allows well over a million files.
+const MAX_MANIFEST_BYTES: u64 = 256 << 20;
 const MAGIC: &[u8; 4] = b"JLM1";
 const PARALLEL_ABOVE: usize = 64;
 const ANNOUNCE_ABOVE: usize = 2_000;
@@ -408,7 +411,9 @@ impl Store<'_> {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         }
-        let bytes = fs::read(path)?;
+        // An oversized manifest counts as corrupt, so the store is rebuilt.
+        let bytes = justless_core::text::read_regular_capped(&path, MAX_MANIFEST_BYTES)
+            .map_err(|error| corrupt(&format!("manifest: {error}")))?;
         let manifest = Manifest::decode(&bytes)?;
         let open = |kind: &str, generation: u64| -> Result<Option<Segment>> {
             if generation == 0 {

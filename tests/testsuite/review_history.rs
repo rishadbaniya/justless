@@ -189,3 +189,89 @@ fn recall_and_hooks_skip_session_and_tool_use_named_pipes() {
     );
     assert!(output.status.success(), "{}", text(&output.stderr));
 }
+
+#[test]
+fn stream_readers_refuse_a_run_stdout_that_is_a_named_pipe() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    let ran = bounded(
+        root,
+        &["run", "--", "sh", "-c", "echo upload failed"],
+        b"",
+        "first run",
+    );
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let runs = root.join(".justless/runs");
+    let id = fs::read_dir(&runs)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.starts_with("run-"))
+        .unwrap();
+    let stdout = runs.join(&id).join("stdout");
+    fs::remove_file(&stdout).unwrap();
+    mkfifo(&stdout);
+    // `log` and `search` name the one run, so they fail; `history` and `lookup
+    // --logs` read every run and pass over this one.
+    for (args, succeeds) in [
+        (vec!["log", id.as_str()], false),
+        (vec!["search", id.as_str(), "upload"], false),
+        (vec!["history", "upload"], true),
+        (vec!["lookup", "upload", "--logs"], true),
+    ] {
+        let output = bounded(root, &args, b"", &format!("{args:?} on runs/RUN/stdout"));
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn index_lock_and_ignore_files_that_are_named_pipes_never_block() {
+    let base = TempDir::new().unwrap();
+    let root = base.path();
+    fs::create_dir_all(root.join("src/held")).unwrap();
+    fs::write(
+        root.join("src/app.py"),
+        "def retry_upload():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/held/h.py"), "def held_fn():\n    return 2\n").unwrap();
+    let ran = bounded(root, &["query", "retry_upload"], b"", "first query");
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    // `index::read_bin_if_active` read the source index whole.
+    let bin = root.join(".justless/index.bin");
+    fs::remove_file(&bin).unwrap();
+    mkfifo(&bin);
+    let output = bounded(root, &["query", "retry_upload"], b"", ".justless/index.bin");
+    assert!(!output.status.success());
+    fs::remove_file(&bin).unwrap();
+    // `history::prune` checked each run's lock through `capture::recording`.
+    let run = root.join(".justless/runs/run-fifo");
+    fs::create_dir_all(&run).unwrap();
+    mkfifo(&run.join("active.lock"));
+    let output = bounded(
+        root,
+        &["run", "--", "echo", "hi"],
+        b"",
+        "runs/RUN/active.lock",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // Outside Git, the walker read each folder's ignore files.
+    mkfifo(&root.join("src/held/.gitignore"));
+    let output = bounded(root, &["query", "retry_upload"], b"", "src/held/.gitignore");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = bounded(root, &["query", "held_fn"], b"", "src/held/.gitignore");
+    assert!(
+        !output.status.success(),
+        "a folder with a piped ignore file is left out"
+    );
+    mkfifo(&root.join(".gitignore"));
+    let output = bounded(root, &["query", "retry_upload"], b"", ".gitignore");
+    assert_eq!(
+        text(&output.stderr),
+        "justless: .gitignore is not a regular file\n"
+    );
+}

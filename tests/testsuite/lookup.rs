@@ -424,6 +424,26 @@ fn a_large_first_build_is_announced_once() {
 }
 
 #[test]
+fn a_manifest_over_the_cap_is_rebuilt_without_being_read() {
+    let root = fixture();
+    let root = root.path();
+    lookup(root, &["RetryPolicy"]);
+    let manifest = store(root).join("manifest.bin");
+    // Sparse, so the test writes no data; the size alone refuses the read.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_len((256 << 20) + 1)
+        .unwrap();
+    starts(
+        &lookup(root, &["RetryPolicy"]),
+        "src/net/retry.rs:5-9 struct RetryPolicy",
+    );
+    assert!(fs::metadata(&manifest).unwrap().len() < 1 << 20);
+}
+
+#[test]
 fn ignored_large_binary_and_linked_files_are_skipped() {
     let root = fixture();
     let root = root.path();
@@ -432,6 +452,32 @@ fn ignored_large_binary_and_linked_files_are_skipped() {
         lookup(root, &["rollback"]),
         "No ranked matches for: rollback. Use justless find TEXT for exact text.\n"
     );
+    // An ignore file past 64 KiB is refused before it is parsed, since parsing
+    // takes about 400 times its size. At the root that is an error; in a folder,
+    // outside Git, the folder is left out.
+    write(root, ".justlessignore", &"a".repeat((64 << 10) + 1));
+    let refused = cli(root, &["lookup", "rollback"]);
+    assert!(!refused.status.success());
+    assert_eq!(
+        text(&refused.stderr),
+        "justless: .justlessignore is 65537 bytes, over the 65536-byte limit\n"
+    );
+    write(root, ".justlessignore", "docs/\n");
+    write(root, "src/net/.gitignore", &"a".repeat((64 << 10) + 1));
+    lacks(&lookup(root, &["RetryPolicy"]), "src/net/retry.rs");
+    let index = cli(root, &["index"]);
+    has(
+        &text(&index.stderr),
+        "src/net: not indexed, .gitignore is 65537 bytes, over the 65536-byte limit",
+    );
+    fs::remove_file(root.join("src/net/.gitignore")).unwrap();
+    // A folder named like an ignore file is read as nothing.
+    fs::create_dir_all(root.join("src/net/.ignore")).unwrap();
+    starts(
+        &lookup(root, &["RetryPolicy"]),
+        "src/net/retry.rs:5-9 struct RetryPolicy",
+    );
+    fs::remove_dir(root.join("src/net/.ignore")).unwrap();
 
     write(root, ".justless.toml", "max_file_bytes = 300\n");
     lacks(&lookup(root, &["RetryPolicy"]), "src/net/retry.rs");

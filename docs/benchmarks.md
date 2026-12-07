@@ -702,6 +702,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 2 | 2026-12-07 | A command routed inside a Claude Code subagent compares only with that subagent's runs | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 3 | 2026-12-07 | Competitor gap: a SubagentStart brief, closed on a corpus probe with no code change | — | — | — | — | not rerun |
 | 4 | 2026-12-07 | Secret values kept out of `lookup` and of HCL and plain-text outlines | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
+| 5 | 2026-12-07 | Named pipes and oversized state and ignore files no longer hang Justless or exhaust its memory | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -729,6 +730,16 @@ Round 4 re-verified the twelve open review bugs at HEAD and fixed the secret lea
 - **The fix.** `lookup` quoted lines from `.env`, `.tfvars` and other files, and outlines showed Terraform `locals` values and the first line of a plain-text page. The review of the first version found three more paths: a private key's body after its `BEGIN` line, a Markdown heading used as a result's name, and keys inside an inline HCL object. It also found that the first version hid prose labels such as "Tokenizer benchmark notes" and dropped log lines when redaction was off. Each case has a test.
 - **Left as documented.** `context --at .env:1` and code constants in outlines are source views, which are not redacted.
 - **The gate** reads +0.0 KB: no replayed result was a Terraform local, a plain-text page holding a secret, or a `lookup`.
+
+Round 5 bounded what Justless reads from `.justless/` and from ignore files:
+- **The probes**, each under a memory limit and a 10- or 30-second timeout, against the previous build:
+  - A named pipe at a run's `stdout` held `log`, `search`, `history` and `lookup --logs` until the timeout. Now `log` and `search` fail at once and the other two skip the run.
+  - A 300 MB lookup manifest took 312 MiB to read. Now it is rebuilt without being read, at 14 MiB. One under the 256 MiB cap is still read whole: 80 MB takes 86 MiB on both builds.
+  - A 130 MB run record made `log` fail at 142 MiB. Now `log` replays the run's streams, at 11 MiB.
+  - A 3 MB `.justlessignore` took 123 MiB to parse. Now it is refused in 0.01 s.
+- **The review** found that Justless writes run records over the first version's 16 MiB cap itself, from a `cargo test` with thousands of errors, and that parsing takes about 400 times a file's size, not 40. So records get 128 MiB and a fallback that replays the run's streams, and ignore files get 64 KiB. It also found three hangs older than this round, now fixed and tested: named pipes at a run's `active.lock`, at `.justless/index.bin`, and at an ignore file outside Git.
+- **Diagnostics since 2026-12-07,** main session / subagents: 33 / 46 commands cut with `| head`, 21 / 17 of them at their limit, and 23 / 42 ranged shell reads of files over 600 lines. Pipe capture, the next competitor gap, targets the first.
+- **The gate** reads +0.0 KB: no replayed result touched these paths.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 
