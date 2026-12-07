@@ -8491,6 +8491,98 @@ fn inferred_method_calls_stay_within_reachable_crates() {
 }
 
 #[test]
+fn method_calls_on_wrapped_or_generic_receivers_link_by_name_after_their_own_impls() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    write_files(
+        root,
+        &[
+            ("Cargo.toml", &edition_2021_manifest("fx")),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub struct Widget;\n",
+                    "impl Widget {\n",
+                    "    pub fn launch(&self) -> u8 {\n",
+                    "        1\n",
+                    "    }\n",
+                    "}\n",
+                    "pub fn boxed(w: &Box<Widget>) -> u8 {\n",
+                    "    w.launch()\n",
+                    "}\n",
+                    "pub fn shared(w: std::sync::Arc<Widget>) -> u8 {\n",
+                    "    w.launch()\n",
+                    "}\n",
+                    "pub fn generic<T: std::ops::Deref<Target = Widget>>(w: T) -> u8 {\n",
+                    "    w.launch()\n",
+                    "}\n",
+                    "pub fn listed(v: Vec<u8>) -> u8 {\n",
+                    "    v.launch()\n",
+                    "}\n",
+                    "pub trait Encode {\n",
+                    "    fn encode(&self) -> u8;\n",
+                    "    fn size(&self) -> u8;\n",
+                    "}\n",
+                    "impl Encode for String {\n",
+                    "    fn encode(&self) -> u8 {\n",
+                    "        self.size()\n",
+                    "    }\n",
+                    "    fn size(&self) -> u8 {\n",
+                    "        1\n",
+                    "    }\n",
+                    "}\n",
+                    "pub fn use_string(s: &String) -> u8 {\n",
+                    "    s.encode()\n",
+                    "}\n",
+                    "impl Encode for Box<Widget> {\n",
+                    "    fn encode(&self) -> u8 {\n",
+                    "        0\n",
+                    "    }\n",
+                    "    fn size(&self) -> u8 {\n",
+                    "        0\n",
+                    "    }\n",
+                    "}\n",
+                    "pub fn use_box(b: Box<Widget>) -> u8 {\n",
+                    "    b.encode()\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    // `Box`, `Arc` and a generic `T` deref to `Widget`, so their calls are
+    // possible calls by name; a `Vec` cannot reach `Widget::launch`.
+    let launch = success(root, &["query", "fx::Widget::launch", "--view", "callers"]);
+    assert!(
+        launch.contains("possible call from fx::boxed at src/lib.rs:8")
+            && launch.contains("possible call from fx::shared at src/lib.rs:11")
+            && launch.contains("possible call from fx::generic at src/lib.rs:14"),
+        "{launch}"
+    );
+    assert!(!launch.contains("fx::listed"), "{launch}");
+    // Impls on `String` and `Box<Widget>` still resolve by their own path.
+    let encode = success(root, &["query", "fx::String::encode", "--view", "callers"]);
+    assert!(
+        encode.contains("call from fx::use_string at src/lib.rs:32"),
+        "{encode}"
+    );
+    assert!(
+        !encode.contains("possible call from fx::use_string"),
+        "{encode}"
+    );
+    let size = success(root, &["query", "fx::String::size", "--view", "callers"]);
+    assert!(
+        size.contains("call from fx::String::encode at src/lib.rs:25"),
+        "{size}"
+    );
+    let boxed = success(root, &["query", "fx::Box::encode", "--view", "callers"]);
+    assert!(
+        boxed.contains("call from fx::use_box at src/lib.rs:43"),
+        "{boxed}"
+    );
+    assert!(!boxed.contains("possible call from fx::use_box"), "{boxed}");
+}
+
+#[test]
 fn inferred_method_calls_follow_workspace_and_platform_dependencies() {
     let repo = TempDir::new().unwrap();
     let root = repo.path();

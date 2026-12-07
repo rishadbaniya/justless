@@ -14,12 +14,21 @@ use justless_core::workspace::{Location, Workspace, display_path, lock_state};
 use justless_syntax::polyglot::{self, Grammar, Parsers};
 use justless_syntax::rust_syntax::{self, Import, Kind, Reference, Syntax};
 
+/// Bumped whenever the extracted facts or the way they resolve change.
+const FACTS_VERSION: u32 = 16;
+
+/// The cache version. A build with only some grammars keeps caches of its own:
+/// the top bit marks it, and the rest mixes the facts version with the 28-bit
+/// grammar mask, since a 4-bit version field beside the mask ran out at 15.
 pub const VERSION: u32 = if justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
     == justless_syntax::polyglot::ALL_GRAMMARS_MASK
 {
-    15
+    FACTS_VERSION
 } else {
-    (15 << 28) | justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
+    0x8000_0000
+        | ((FACTS_VERSION.wrapping_mul(0x9E37_79B9)
+            ^ justless_syntax::polyglot::ENABLED_GRAMMARS_MASK)
+            & 0x7FFF_FFFF)
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -2162,28 +2171,8 @@ impl<'a> Resolver<'a> {
         resolved.clear();
         let path = &reference.path;
         if reference.inferred_receiver {
-            let Some(name) = path.first() else { return };
-            // Ubiquitous Rust standard-library method names on untyped receivers
-            // (such as `Iterator::next`, `len`, `get`, `push`) almost always call
-            // stdlib rather than a local method that happens to share the name.
-            // Calls with a known receiver type (`self.next()`, `req.next()`) have
-            // `inferred_receiver == false` and still resolve normally.
-            if is_std_inferred_method(name) {
-                return;
-            }
-            let candidates = self
-                .by_name
-                .get(name.as_str())
-                .copied()
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&id| self.definitions[id].kind == "method" && self.reaches(unit, id));
-            // A method that calls its own name on a value of unknown type most
-            // often forwards to another type, as `alloc` does with
-            // `System.alloc(layout)`. A call through `self` already resolved.
-            if let Some(id) = unique(candidates).filter(|&id| Some(id) != from) {
-                resolved.push((id, reference.kind, true));
+            if let Some(name) = path.first() {
+                self.resolve_by_method_name(unit, from, reference, name, resolved);
             }
             return;
         }
@@ -2239,6 +2228,53 @@ impl<'a> Resolver<'a> {
                     })
                     .map(|&id| (id, kind, inferred)),
             );
+        }
+        // A method on a declared `Box<Widget>`, `Rc<Widget>`, `Arc<Widget>` or
+        // generic `T` that resolved to nothing can deref to a workspace type, so
+        // it is matched by name as a call on an untyped receiver is. Any other
+        // type outside the index, such as `String` or `syn::Ident`, reaches a
+        // workspace method only through an impl that resolved above.
+        if resolved.is_empty()
+            && reference.kind == Kind::Method
+            && let [.., owner, name] = path.as_slice()
+            && !self.by_name.contains_key(owner.as_str())
+            && may_deref_to_workspace_type(owner)
+        {
+            self.resolve_by_method_name(unit, from, reference, name, resolved);
+        }
+    }
+
+    /// Links a method call whose receiver type is unknown to the one reachable
+    /// method of that name, as a possible call.
+    fn resolve_by_method_name(
+        &self,
+        unit: &'a Unit,
+        from: Option<usize>,
+        reference: &'a Reference,
+        name: &str,
+        resolved: &mut Vec<(usize, Kind, bool)>,
+    ) {
+        // Ubiquitous Rust standard-library method names on untyped receivers
+        // (such as `Iterator::next`, `len`, `get`, `push`) almost always call
+        // stdlib rather than a local method that happens to share the name.
+        // Calls with a known receiver type (`self.next()`, `req.next()`) have
+        // `inferred_receiver == false` and still resolve normally.
+        if is_std_inferred_method(name) {
+            return;
+        }
+        let candidates = self
+            .by_name
+            .get(name)
+            .copied()
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&id| self.definitions[id].kind == "method" && self.reaches(unit, id));
+        // A method that calls its own name on a value of unknown type most
+        // often forwards to another type, as `alloc` does with
+        // `System.alloc(layout)`. A call through `self` already resolved.
+        if let Some(id) = unique(candidates).filter(|&id| Some(id) != from) {
+            resolved.push((id, reference.kind, true));
         }
     }
 
@@ -2413,6 +2449,16 @@ impl<'a> Resolver<'a> {
                 }
             })
     }
+}
+
+/// A declared receiver type that can deref to a workspace type: a smart
+/// pointer, or a generic parameter, named by convention with one capital letter
+/// and optional digits.
+fn may_deref_to_workspace_type(owner: &str) -> bool {
+    let mut chars = owner.chars();
+    matches!(owner, "Box" | "Rc" | "Arc")
+        || (chars.next().is_some_and(|c| c.is_ascii_uppercase())
+            && chars.all(|c| c.is_ascii_digit()))
 }
 
 /// The module of the same crate that an import path starting with `crate`,

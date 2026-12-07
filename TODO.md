@@ -14,14 +14,14 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
 1. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7, the diff and glob ones in Round 8).
-   - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Confirm which variable Gemini CLI documents.
+   - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Gemini CLI reads `GEMINI_CLI_HOME`, the folder that holds `.gemini` (its `paths.ts` and `storage.ts` and the configuration reference, checked in Round 20); `GEMINI_CONFIG_DIR` appears only in its own test setup. So the readers are right, and `init --global` should stop preferring `GEMINI_CONFIG_DIR`, which writes hooks where Gemini CLI never looks.
    - Left by the Round 8 review, minor:
      - `find --glob ./` alone becomes `/`, where `query --exclude ./` is an error.
      - `.\` on Windows is not anchored.
      - Headers written with `--no-prefix` or `diff.mnemonicPrefix` (`i/`, `w/`) are still split at the last ` b/`.
      - The lockfile reader (`lockdiff::diff_section_path`) does not take the `rename to` correction, so a lockfile renamed inside a folder named like `plan b/` gets no description. This fails safe.
 2. **Rust links that syntax can still resolve** (measured against rust-analyzer in Round 18; [decisions](docs/decisions.md#closed), SCIP import). Check cache invalidation when the extracted facts change.
-   - Correctness, as it can leave a test out of `test --affected`: a method call on a parameter whose declared type wraps the receiver, such as `w: &Box<Widget>`, `w: Arc<Widget>` or a generic `w: &T`, resolves to the wrapper and links to nothing, not even as possible (Round 19 review, reproduced at HEAD). Look through `Box`, `Rc`, `Arc` and references, or fall back to the name-based possible match when the declared type resolves to no indexed type. Closure parameters stay untyped for this reason.
+   - Calls that still link to nothing (Round 20 review): a method of a trait bound, `fn f<T: Launch>(w: &T) { w.fire() }`, as the trait's declaration and its impl make two candidates; and a receiver declared through a type alias, `type Handle = Arc<Widget>`, as the alias is indexed and so not matched by name.
    - A method call on a local bound by `let x = Owner::f(..)`: 1,651 of the 3,163 missed method-call sites. Link it as certain where `f`'s indexed signature returns `Self` or `Owner`, and as inferred otherwise; `Type { .. }` bindings already link.
    - A function called through a module that re-exports it (`short`, `human_bytes`) or through a renamed import (`plural`): 345 of the 613 missed function sites.
    - Precision: 72% of the 1,161 unconfirmed possible links go to `Index::path`, `Group::code` and `Project::success`, named like standard-library methods, which can widen `test --affected` subsets. (Same-named locals, the other source of wrong links, were scoped in Round 19.)
@@ -43,6 +43,12 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
 9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
 10. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
     - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
+    - From the Round 20 refresh (each source checked on 2026-12-07):
+      - **Output replacement after the run for Gemini CLI and Copilot CLI.** Both hooks can now replace a tool's result (Gemini's AfterTool `tailToolCallRequest`, Copilot's postToolUse `modifiedResult`), where Justless only rewrites their commands. As with Claude Code's `updatedToolOutput`, this would reach reads, searches and piped commands. Needs recorded payloads, since the clients cannot run here.
+      - **Repeats across calls as pointers** (tilth, Probe, OpenCode DCP): a definition or search result already shown in the session comes back as a reference to it. Justless marks unchanged reads; measure how often expanded ranges and identical searches repeat in the corpus first.
+      - **Whole functions as search results within a budget** (Probe), and one call that gives a symbol's signature, callers, callees and tests (tilth). Compare with `query` and `pack` on the corpus's symbol-shaped greps.
+      - Claude Code's experimental Code Mode runs tools from a `REPL` tool, which hooks that match only Bash and Read do not see.
+      - Not taken: narsil-mcp's neural search and GitNexus's wiki and chat, which need embeddings or an LLM.
     - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).
 11. **Later.**
     - `query --deps`, for symbols in installed dependencies.

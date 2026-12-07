@@ -717,6 +717,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 17 | 2026-12-07 | `test` redacts failing names and messages from the logs; `cargo test` error counts leave out closing lines | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 18 | 2026-12-07 | Competitor gap: SCIP import, closed on a probe against rust-analyzer with native fixes queued | — | — | — | — | not rerun |
 | 19 | 2026-12-07 | Rust links: locals bound by closures, loops, match arms and `if let` no longer link to same-named functions | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 20 | 2026-12-07 | Rust method calls on a `Box`, `Rc`, `Arc` or generic receiver match by name when their path resolves to nothing; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -803,6 +804,23 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 20 took the correctness bullet that Round 19's review left in TODO item 2, and refreshed the competitor research, as every tenth round does:
+- **The bug.** A method call on a value declared as `&Box<Widget>`, `Arc<Widget>` or a generic `T` resolved as `Box::launch`, `Arc::launch` or `T::launch`, found nothing and linked nothing, not even as possible. So `query` showed no caller, and `test --affected` could leave that caller's tests out.
+- **The fix.** Such a call first resolves by its path as before, so impls on `String`, `u32` or `Box<Widget>` and a workspace type named `Box` keep their certain links. Only when nothing resolves and the declared type is `Box`, `Rc`, `Arc` or a one-letter generic is it matched by method name, as a call on an untyped receiver is, and marked possible.
+- **The index version.** It moved to 16, and its encoding changed. The version and the 28-bit grammar mask shared one `u32`, which left 4 bits for the version, so 16 would have wrapped to 0 in builds with only some grammars; clippy caught it. A build with every grammar uses the plain number, and the others set the top bit and mix the two.
+- **Measured.** On this repository the change moves no site rust-analyzer lists and adds no link, as no call here goes through these wrappers to a uniquely named workspace method. The new CLI test covers the shapes it fixes.
+- **Review, in two passes, each confirmed by runs:**
+  - The first version looked through `Box`, `Rc` and `Arc` in the extractor, and matched any declared type outside the index by name before resolving its path. That dropped certain links to trait impls on `String`, `u32`, `Vec<u8>` and blanket impls, and `test --affected` then left out a test that reached the change. It also lost links to a workspace `Box` type and to impls on `Box<Widget>`, and invented a certain `Widget::clone` for `Rc::clone`.
+  - The second version resolved first but still matched any type outside the index. The review and the comparison each found the same 11 new possible links, all wrong (`syn::Ident`, `TcpListener`, `io::Error`, `BufReader`, `TempDir`). Limiting the match to the wrappers and generics removed them.
+  - Two gaps outside the change are queued: a method of a trait bound, and a receiver declared through a type alias.
+- **Research refresh.** A web survey covered tools not yet tracked and the clients' own features from 2026; TODO items 1 and 10 hold the results.
+  - Gemini CLI reads `GEMINI_CLI_HOME`, which settles TODO item 1's question against `init --global`.
+  - Gemini CLI and Copilot CLI hooks can now replace a tool's result after it runs, which Justless does only for Claude Code.
+  - tilth, Probe and OpenCode DCP return repeats as pointers, and Probe returns whole functions within a budget.
+  - `docs/comparison.md` is unchanged, as its tools were checked earlier the same day.
+- **Diagnostics since Round 19,** main session / subagents: 48 / 89 Bash calls, 8 / 21 through Justless; 12 / 32 cut with `| head`, 3 / 16 at the limit; 6 / 7 ranged shell reads of files over 600 lines; 2 / 12 symbol-shaped greps. Most subagent calls were the two reviews' probes; the research agent read 82.8 KB of fetched pages and 54.5 KB of search results.
+- **The gate** passed unchanged.
 
 Round 19 took the precision half of TODO item 2, which Round 18 measured:
 - **The bug.** The Rust extractor treated a name as a local only after `let` or as a function parameter. A closure parameter, a `for` variable, a `match` arm binding or an `if let` binding named like a function, such as `|text| text.len()` beside a test helper `text()`, became a certain reference to that function, and so a reason for `test --affected` to select its callers' tests.
