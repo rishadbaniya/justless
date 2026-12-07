@@ -4,7 +4,7 @@
 //! Setup merges the same hooks `init --hooks` writes into the user's own hook file,
 //! `settings.json` in `CLAUDE_CONFIG_DIR` or `~/.claude`, `hooks.json` in
 //! `CODEX_HOME` or `~/.codex`, `hooks.json` in `~/.gemini/config`, `hooks.json` in
-//! `~/.cursor`, and `settings.json` in `GEMINI_CONFIG_DIR` or `~/.gemini`, with every
+//! `~/.cursor`, and `settings.json` in `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`, with every
 //! other key kept. Each handler runs `justless hook-CLIENT MODE --global`, which
 //! finds the project per call from the folder the hook input names (see
 //! `agents::hook_cwd`) and answers with the client's no-op when there is none to
@@ -74,14 +74,13 @@ fn label(agent: Agent) -> &'static str {
 
 /// A client's user-level config directory: `CLAUDE_CONFIG_DIR` or `~/.claude`,
 /// `CODEX_HOME` or `~/.codex`, `~/.gemini/config` for Antigravity CLI, `~/.cursor`
-/// for Cursor, and `GEMINI_CONFIG_DIR`, `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`
-/// for Gemini CLI. Tests override the last three with
+/// for Cursor, and `$GEMINI_CLI_HOME/.gemini` or `~/.gemini` for Gemini CLI, which
+/// reads no `GEMINI_CONFIG_DIR`. Tests override the last three with
 /// `JUSTLESS_TEST_AGY_CONFIG_DIR`, `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and
 /// `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
 pub fn config_dir(agent: Agent) -> Option<PathBuf> {
     if agent == Agent::Gemini {
         return variable("JUSTLESS_TEST_GEMINI_CONFIG_DIR")
-            .or_else(|| variable("GEMINI_CONFIG_DIR"))
             .or_else(|| variable("GEMINI_CLI_HOME").map(|dir| dir.join(".gemini")))
             .or_else(|| home().map(|home| home.join(".gemini")));
     }
@@ -189,6 +188,31 @@ fn remember(agent: Agent, path: &Path, contents: &str) {
         },
     );
     let _ = save(&record);
+}
+
+/// The files removal cleans for `agent`: its hook file, and for Gemini CLI the
+/// `settings.json` in `GEMINI_CONFIG_DIR` when the record shows an earlier setup
+/// wrote it there, as setup read that variable before Gemini CLI was found to
+/// ignore it.
+fn removal_files(agent: Agent, record: &Record) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = hook_file(agent).into_iter().collect();
+    if agent == Agent::Gemini
+        && let Some(earlier) = variable("GEMINI_CONFIG_DIR").map(|dir| dir.join("settings.json"))
+        && record.files.contains_key(&earlier)
+        && !files.iter().any(|file| same_file(file, &earlier))
+    {
+        files.push(earlier);
+    }
+    files
+}
+
+/// Whether two paths name one file, as through a link, or the same text when
+/// either cannot be resolved.
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 /// The clients `--agent` names, which must have user-level hooks. Without it,
@@ -299,10 +323,11 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
     };
     let mut record = load();
     let mut changes: Vec<(PathBuf, String, Option<String>)> = Vec::new();
-    for agent in selected {
-        let Some(path) = hook_file(agent) else {
-            continue;
-        };
+    for (agent, path) in selected.into_iter().flat_map(|agent| {
+        removal_files(agent, &record)
+            .into_iter()
+            .map(move |path| (agent, path))
+    }) {
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
@@ -443,7 +468,9 @@ pub enum Skip {
 }
 
 /// Whether `root` is the filesystem root, the home folder or inside a client's
-/// configuration folder, whose settings are the user's own.
+/// configuration folder, whose settings are the user's own. That includes the
+/// folder `GEMINI_CONFIG_DIR` names, where an earlier setup wrote Gemini CLI's
+/// hooks, which `doctor --fix` leaves alone too.
 pub fn outside(root: &Path) -> bool {
     let canonical = |path: Option<PathBuf>| path.and_then(|path| path.canonicalize().ok());
     root.parent().is_none()
@@ -451,6 +478,7 @@ pub fn outside(root: &Path) -> bool {
         || CLIENTS
             .into_iter()
             .filter_map(|client| canonical(config_dir(client)))
+            .chain(canonical(variable("GEMINI_CONFIG_DIR")))
             .any(|directory| root.starts_with(directory))
 }
 

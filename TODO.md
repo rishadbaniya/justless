@@ -14,7 +14,6 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
 1. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7, the diff and glob ones in Round 8).
-   - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Gemini CLI reads `GEMINI_CLI_HOME`, the folder that holds `.gemini` (its `paths.ts` and `storage.ts` and the configuration reference, checked in Round 20); `GEMINI_CONFIG_DIR` appears only in its own test setup. So the readers are right, and `init --global` should stop preferring `GEMINI_CONFIG_DIR`, which writes hooks where Gemini CLI never looks.
    - Left by the Round 8 review, minor:
      - `find --glob ./` alone becomes `/`, where `query --exclude ./` is an error.
      - `.\` on Windows is not anchored.
@@ -51,6 +50,7 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
     - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).
 11. **Later.**
     - `query --deps`, for symbols in installed dependencies.
+    - `init --remove --global` finds a client's hook file from the client's variables at removal time, so a file written while `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME` or the old `GEMINI_CONFIG_DIR` named another folder stays. Record which client wrote each file so removal can clean it from the record (Round 22 review).
     - SCIP import for the languages other than Rust, unmeasured: no indexer for them is installed here (Round 18).
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.

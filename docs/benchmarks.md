@@ -719,6 +719,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 19 | 2026-12-07 | Rust links: locals bound by closures, loops, match arms and `if let` no longer link to same-named functions | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 20 | 2026-12-07 | Rust method calls on a `Box`, `Rc`, `Arc` or generic receiver match by name when their path resolves to nothing; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 21 | 2026-12-07 | Competitor gap: repeated output returned as a pointer, closed on a probe of the transcripts | — | — | — | — | not rerun |
+| 22 | 2026-12-07 | `init --global` writes Gemini CLI's hooks under `GEMINI_CLI_HOME`, not `GEMINI_CONFIG_DIR`, and removal cleans hooks set up there before | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -805,6 +806,14 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 22 took the Gemini item from TODO item 1, which the Round 20 research settled:
+- **The bug.** `init --global` wrote Gemini CLI's hooks to `$GEMINI_CONFIG_DIR/settings.json` whenever that variable was set. Gemini CLI's source reads `GEMINI_CLI_HOME`, the folder that holds `.gemini`, and sets `GEMINI_CONFIG_DIR` only in its own test setup, so those hooks never ran. `wrap gemini`, `doctor` and `discover` already read `GEMINI_CLI_HOME`.
+- **The fix.** Setup now writes where Gemini CLI reads. `init --remove --global` also cleans the `settings.json` in `GEMINI_CONFIG_DIR` when the setup record shows Justless wrote it there, comparing files rather than path text, so a link from one location to the other is cleaned once. That folder stays among those `doctor --fix` never writes in and those the global hooks leave alone, as before.
+- **Review.** It confirmed by runs that the first version deleted a file reached through both variables twice and failed partway, and that a project inside the old folder became served by the global hooks while `doctor --fix` still skipped it. Both are fixed and covered by tests.
+  - Still open, now under Later: removal finds a hook file from the client's variables at removal time, so a file written while a variable named another folder stays. That holds for every client, as the record does not say which client wrote a file.
+- **Diagnostics since Round 21,** main session / subagents: 21 / 29 Bash calls, 5 / 5 through Justless; 4 / 7 cut with `| head`; 8 / 6 ranged shell reads of files over 600 lines; 5 / 4 symbol-shaped greps.
+- **The gate** passed unchanged.
 
 Round 21 closed returning repeated output as a pointer ([decisions](decisions.md#closed)), a gap from the Round 20 refresh:
 - **Why this gap.** Of the queued gaps, gRPC and GraphQL links cannot be measured on this project's transcripts, which hold no such code. Output replacement after the run for Gemini CLI and Copilot CLI needs payloads from clients that cannot run here. Repeats can be measured directly.

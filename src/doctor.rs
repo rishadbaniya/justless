@@ -149,8 +149,9 @@ impl Skipped {
 
 /// The user's own client configuration folders, which `doctor --fix` never
 /// writes in: `~/.claude`, `~/.codex` and `~/.gemini`, the folders
-/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_CLI_HOME` name instead, and the
-/// folder of each client `init --global` sets up, such as `~/.cursor`.
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_CLI_HOME` name instead, the one
+/// `GEMINI_CONFIG_DIR` names, where an earlier `init --global` wrote Gemini CLI's
+/// hooks, and the folder of each client `init --global` sets up, such as `~/.cursor`.
 fn user_config_dirs() -> Vec<PathBuf> {
     let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     let mut dirs = Vec::new();
@@ -159,7 +160,7 @@ fn user_config_dirs() -> Vec<PathBuf> {
         dirs.extend([".claude", ".codex", ".gemini"].map(|folder| home.join(folder)));
     }
     dirs.extend(
-        ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+        ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR"]
             .iter()
             .filter_map(|name| variable(name).map(PathBuf::from)),
     );

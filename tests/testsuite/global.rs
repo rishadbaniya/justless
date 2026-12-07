@@ -1986,6 +1986,106 @@ fn global_gemini_respects_gemini_cli_home() {
 }
 
 #[test]
+fn global_gemini_ignores_gemini_config_dir_and_removes_hooks_set_up_there_before() {
+    let lab = Lab::new();
+    let original = "{\"theme\": \"Dracula\"}\n";
+    let earlier = lab.base.join("earlier-gemini");
+    let earlier_file = earlier.join("settings.json");
+    fs::create_dir_all(&earlier).unwrap();
+    fs::write(&earlier_file, original).unwrap();
+    let gemini_home = lab.base.join("gemini-home");
+    let gemini = gemini_home.join(".gemini/settings.json");
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    fs::write(&gemini, original).unwrap();
+
+    // An earlier setup wrote Gemini CLI's hooks into `GEMINI_CONFIG_DIR`, as the
+    // test override still can.
+    let before = [("JUSTLESS_TEST_GEMINI_CONFIG_DIR", earlier.to_str().unwrap())];
+    let setup = lab.output(
+        &lab.base,
+        &["init", "--global", "--agent", "gemini"],
+        None,
+        &before,
+    );
+    assert!(setup.status.success(), "{}", text(&setup.stderr));
+    assert_ne!(fs::read_to_string(&earlier_file).unwrap(), original);
+
+    // Gemini CLI reads `GEMINI_CLI_HOME`, so setup now writes there.
+    let env = [
+        ("GEMINI_CONFIG_DIR", earlier.to_str().unwrap()),
+        ("GEMINI_CLI_HOME", gemini_home.to_str().unwrap()),
+    ];
+    let setup = lab.output(
+        &lab.base,
+        &["init", "--global", "--agent", "gemini"],
+        None,
+        &env,
+    );
+    assert!(setup.status.success(), "{}", text(&setup.stderr));
+    has(
+        &text(&setup.stdout),
+        &format!("Updated {}", gemini.display()),
+    );
+    assert_ne!(fs::read_to_string(&gemini).unwrap(), original);
+
+    // The global hooks still leave a project in that folder alone, as
+    // `doctor --fix` does.
+    let inside = project_in(&earlier.join("proj"));
+    let answer = lab.hook(
+        &lab.base,
+        &["hook-gemini", "before-command", "--global"],
+        &gemini_shell(&inside, json!({"command": "cargo test"})),
+        &env,
+    );
+    assert_eq!(answer.trim(), "{}", "{answer}");
+
+    // Removal restores both files byte for byte, the earlier one from the record.
+    let removed = lab.output(&lab.base, &["init", "--remove", "--global"], None, &env);
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert_eq!(fs::read_to_string(&gemini).unwrap(), original);
+    assert_eq!(fs::read_to_string(&earlier_file).unwrap(), original);
+
+    // A `settings.json` there that no setup wrote is not Justless's to change.
+    let foreign = r#"{"hooks": {"BeforeTool": [{"hooks": [{"type": "command", "command": "justless hook-gemini before-command --global"}]}]}}"#;
+    fs::write(&earlier_file, foreign).unwrap();
+    let removed = lab.output(&lab.base, &["init", "--remove", "--global"], None, &env);
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert_eq!(fs::read_to_string(&earlier_file).unwrap(), foreign);
+}
+
+#[cfg(unix)]
+#[test]
+fn global_gemini_removal_cleans_a_file_reached_through_both_variables_once() {
+    let lab = Lab::new();
+    let gemini_home = lab.base.join("gemini-home");
+    fs::create_dir_all(gemini_home.join(".gemini")).unwrap();
+    let alias = lab.base.join("alias");
+    std::os::unix::fs::symlink(gemini_home.join(".gemini"), &alias).unwrap();
+
+    // An earlier setup wrote through the link that `GEMINI_CONFIG_DIR` names.
+    let before = [("JUSTLESS_TEST_GEMINI_CONFIG_DIR", alias.to_str().unwrap())];
+    let setup = lab.output(
+        &lab.base,
+        &["init", "--global", "--agent", "gemini"],
+        None,
+        &before,
+    );
+    assert!(setup.status.success(), "{}", text(&setup.stderr));
+    let gemini = gemini_home.join(".gemini/settings.json");
+    assert!(gemini.is_file());
+
+    let env = [
+        ("GEMINI_CONFIG_DIR", alias.to_str().unwrap()),
+        ("GEMINI_CLI_HOME", gemini_home.to_str().unwrap()),
+    ];
+    let removed = lab.output(&lab.base, &["init", "--remove", "--global"], None, &env);
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert!(!gemini.exists());
+    let again = lab.output(&lab.base, &["init", "--remove", "--global"], None, &env);
+    assert!(again.status.success(), "{}", text(&again.stderr));
+}
+
+#[test]
 fn cursor_hooks_resolve_relative_working_directory() {
     let lab = Lab::new();
     let plain = lab.project("plain", "");
