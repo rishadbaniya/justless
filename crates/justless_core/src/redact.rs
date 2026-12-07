@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::workspace::Workspace;
 
 /// Bump whenever a built-in rule changes, so archives scanned clean are scanned again.
-const RULES_VERSION: &str = "4";
+const RULES_VERSION: &str = "5";
 const READ_SIZE: usize = 64 * 1024;
 /// Lines longer than this are redacted in windows instead of being held whole.
 const WINDOW: usize = 1024 * 1024;
@@ -792,6 +792,7 @@ struct Context<'a> {
 /// A value after a keyword: high entropy with a letter and a digit, two symbols such
 /// as `@` or `$` as in a generated password, or a long run of mixed-case letters that
 /// is not CamelCase, and not code, a template, a checksum, a URL, a path or a name.
+/// A key with a short prefix, such as `sk-live-` and such a run, is not a name.
 fn generic(value: &[u8], minimum: f64, context: Context) -> bool {
     let symbols = value
         .iter()
@@ -820,12 +821,37 @@ fn generic(value: &[u8], minimum: f64, context: Context) -> bool {
         && !(value.len() == 42
             && value.starts_with(b"0x")
             && value[2..].iter().all(u8::is_ascii_hexdigit))
-        && !TEMPLATE.is_match(value)
-        && !TEMPLATE.is_match(context.untrimmed)
+        // A key such as `sk-beta-z…` holds `a-z` but no template.
+        && (key_prefixed(value)
+            || !TEMPLATE.is_match(value) && !TEMPLATE.is_match(context.untrimmed))
         && !path_shaped(value)
-        && !identifier_chain(value)
+        && !(identifier_chain(value) && !key_prefixed(value))
         && (context.quoted || !CODE.is_match(context.untrimmed) && !CODE.is_match(value))
         && !(context.colon && !context.quoted && type_name(value))
+}
+
+/// A key with a prefix of short lowercase words joined by `-` or `_`, such as
+/// `sk-live-`, then at least 20 mixed-case letters and digits that are not CamelCase
+/// and have the entropy of random text. Code joins names with `.`, `::` or `->`.
+fn key_prefixed(value: &[u8]) -> bool {
+    let mut parts = value.split(|byte| matches!(byte, b'-' | b'_'));
+    let Some(key) = parts.next_back() else {
+        return false;
+    };
+    let mut prefix = 0;
+    for part in parts {
+        if part.is_empty() || part.len() > 8 || !part.iter().all(u8::is_ascii_lowercase) {
+            return false;
+        }
+        prefix += 1;
+    }
+    prefix > 0
+        && key.len() >= 20
+        && key.iter().all(u8::is_ascii_alphanumeric)
+        && key.iter().any(u8::is_ascii_uppercase)
+        && key.iter().any(u8::is_ascii_lowercase)
+        && entropy(key) >= 4.0
+        && !word_like(key)
 }
 
 /// A path such as `config/secrets/prod-2024`, `~/keys/ci_ed25519.pem` or
@@ -2008,8 +2034,12 @@ fn hits(redactor: &Redactor, hay: &[u8], from: usize, open_end: bool) -> Vec<Hit
     hits
 }
 
-/// Accepted secrets of matches that start before `limit`. On overlap the earlier
-/// rule wins.
+/// Accepted secrets of matches that start before `limit`. On overlap the earlier rule
+/// wins, so a key a specific rule found keeps its exact bounds. Values found after a
+/// keyword end where a guess puts them, so those merge instead: a key inside a flag's
+/// value, as in `--password VALUE,token=KEY`, never leaves the rest of the value
+/// visible. A merged secret takes the rule of the one that reaches furthest, the
+/// earlier rule on a tie.
 fn resolve(hits: &[Hit], limit: usize) -> Vec<(Range<usize>, usize)> {
     let mut accepted = hits.iter().filter(|hit| hit.ok && hit.start < limit);
     let Some(first) = accepted.next() else {
@@ -2020,14 +2050,32 @@ fn resolve(hits: &[Hit], limit: usize) -> Vec<(Range<usize>, usize)> {
     };
     let mut taken: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     taken.insert(first.secret.start, (first.secret.end, first.rule));
+    let guessed = |rule: usize| matches!(SPECS[rule].check, Check::Generic(_));
     for hit in std::iter::once(second).chain(accepted) {
-        let overlaps = taken
+        // Taken secrets never overlap one another, so those this one overlaps are
+        // the last that start before it ends.
+        let overlapped: Vec<usize> = taken
             .range(..hit.secret.end)
-            .next_back()
-            .is_some_and(|(_, (end, _))| *end > hit.secret.start);
-        if !overlaps {
-            taken.insert(hit.secret.start, (hit.secret.end, hit.rule));
+            .rev()
+            .take_while(|(_, (end, _))| *end > hit.secret.start)
+            .map(|(&start, _)| start)
+            .collect();
+        if !overlapped.is_empty()
+            && (!guessed(hit.rule) || overlapped.iter().any(|start| !guessed(taken[start].1)))
+        {
+            continue;
         }
+        let (mut start, mut end, mut rule) = (hit.secret.start, hit.secret.end, hit.rule);
+        for other in overlapped {
+            let (other_end, other_rule) = taken.remove(&other).expect("taken");
+            // Hits come in rule order, so a taken secret's rule is the earlier one.
+            if other_end >= end {
+                rule = other_rule;
+            }
+            start = start.min(other);
+            end = end.max(other_end);
+        }
+        taken.insert(start, (end, rule));
     }
     taken
         .into_iter()
@@ -2516,6 +2564,52 @@ mod tests {
             );
             assert!(output.contains("[redacted:"), "{output}");
         }
+    }
+
+    #[test]
+    fn random_letters_after_a_dashed_prefix_are_a_secret_like_bare_ones() {
+        let random = letters("prefixed", 32);
+        let prefix = format!("{}{}", "sk-l", "ive-");
+        let redactor = redactor();
+        for case in [
+            format!("API_TOKEN={prefix}{random}"),
+            format!("API_TOKEN={random}"),
+            format!("token: acme_{random}"),
+            format!("token: sk-beta-z{random}"),
+        ] {
+            let (output, count) = redact(&redactor, case.as_bytes());
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(count, 1, "{case:?} -> {output}");
+            assert!(!output.contains(&random), "{output}");
+        }
+        // Names made of words, and short or CamelCase parts, stay as they are.
+        for case in [
+            "token: tokio_util.sync.CancellationToken",
+            "secret = self.XMLHttpRequestEventTargetHandlers.get",
+            "secret = self.XMLHttpRequestEventTargetHandlers",
+            "token: production_XMLHttpRequestEventTargetHandlers",
+            "token: acme_CamelCaseIdentifierWithManyDistinctLettersQuxZip2",
+            "token: auth_GoogleOAuthProviderV2",
+            "token: kcf_string_TokenizerAttributeLatinTranscription",
+            "api_key: ML_KEM_512_SHARED_SECRET_LENGTH",
+            "password: hashed_password.verify_against_stored",
+        ] {
+            let (output, count) = redact(&redactor, case.as_bytes());
+            assert_eq!(count, 0, "{case:?} -> {}", String::from_utf8_lossy(&output));
+        }
+        // A key inside a flag's value hides the whole value, not only the key.
+        let case = format!(
+            "deploy --{} hunter2Abc,token={prefix}{random} --yes",
+            "password"
+        );
+        let (output, count) = redact(&redactor, case.as_bytes());
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(count, 1, "{output}");
+        assert!(
+            output.starts_with("deploy --password [redacted:secret:")
+                && output.ends_with("] --yes"),
+            "{output}"
+        );
     }
 
     #[test]
@@ -3092,7 +3186,7 @@ mod tests {
         assert_eq!(redact(&allowed, line.as_bytes()).1, 0);
         assert_eq!(redact(&redactor(), line.as_bytes()).1, 1);
         assert_ne!(allowed.fingerprint(), redactor().fingerprint());
-        assert!(redactor().fingerprint().starts_with("r4-"));
+        assert!(redactor().fingerprint().starts_with("r5-"));
 
         let error = Redactor::build(&["[".to_owned()], KeySource::Fixed(None))
             .err()
