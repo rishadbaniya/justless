@@ -720,6 +720,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 20 | 2026-12-07 | Rust method calls on a `Box`, `Rc`, `Arc` or generic receiver match by name when their path resolves to nothing; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 21 | 2026-12-07 | Competitor gap: repeated output returned as a pointer, closed on a probe of the transcripts | — | — | — | — | not rerun |
 | 22 | 2026-12-07 | `init --global` writes Gemini CLI's hooks under `GEMINI_CLI_HOME`, not `GEMINI_CONFIG_DIR`, and removal cleans hooks set up there before | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 23 | 2026-12-07 | Rust calls through a module's re-export link to the definition | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -806,6 +807,28 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 23 took the largest function-call gap in TODO item 2, calls through a re-export:
+- **The bug.** A Rust path was looked up through the imports of the module where it started, never those of a module it went through. So `history::human_bytes`, where `history` holds `pub use justless_core::text::human_bytes;`, linked to nothing, whether written in full or imported. A test that reached such a function only through those callers could be left out of `test --affected`.
+- **The fix.** A path through a module also follows that module's imports of the name. A named import is followed even when no hops are left, as Rust refuses named imports in a cycle. A glob spends a hop, so globs that import each other stop.
+- **Against rust-analyzer,** with the Round 18 method on the same commit:
+  - function call sites missed fell from 613 to 234 (2.4% to 0.9%);
+  - certain links rose from 27,675 to 28,054, with the same 24 that rust-analyzer does not confirm;
+  - no site moved the other way.
+- **Index build.** A cold index build of this repository took about 4.9 s with either build, over 3 runs each.
+- **Review.** It confirmed by runs:
+  - The first version linked a call as certain through the crate's own module where a block import of another crate's module of that name shadowed it.
+  - Globs that import each other in a cycle took 2.1–3.4 s to index instead of 0.01–0.02 s.
+
+  - A follow-up review found that same-named `#[cfg]` twin re-exports nested 10 levels deep took up to 37.7 s for 2,000 calls.
+
+  All three are fixed and covered by tests or timings:
+  - Spending a hop on every re-export instead gave back 248 of the 379 gained sites, uses inside the re-exporting crate, so only globs spend hops.
+  - Identical imports are followed once, and a module that imports the name from two paths is not entered, so each step follows at most one named import.
+  - The cycle and twin fixtures now index in 0.013–0.041 s, against 0.009–0.027 s before the change.
+- **Still open,** under TODO item 2: associated functions of a re-exported type, module re-exports and `#[cfg]` twin re-exports.
+- **Diagnostics since Round 22,** main session / subagents: 29 / 45 Bash calls, 11 / 1 through Justless; 8 / 14 cut with `| head`; 1 / 6 ranged shell reads of files over 600 lines; 4 / 9 symbol-shaped greps.
+- **The gate** passed unchanged.
 
 Round 22 took the Gemini item from TODO item 1, which the Round 20 research settled:
 - **The bug.** `init --global` wrote Gemini CLI's hooks to `$GEMINI_CONFIG_DIR/settings.json` whenever that variable was set. Gemini CLI's source reads `GEMINI_CLI_HOME`, the folder that holds `.gemini`, and sets `GEMINI_CONFIG_DIR` only in its own test setup, so those hooks never ran. `wrap gemini`, `doctor` and `discover` already read `GEMINI_CLI_HOME`.

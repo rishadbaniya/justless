@@ -15,7 +15,7 @@ use justless_syntax::polyglot::{self, Grammar, Parsers};
 use justless_syntax::rust_syntax::{self, Import, Kind, Reference, Syntax};
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 16;
+const FACTS_VERSION: u32 = 17;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -2361,39 +2361,39 @@ impl<'a> Resolver<'a> {
             return Some(ids);
         }
         if hops > 0
-            && let Some(bindings) = self
-                .imports
-                .get(&namespace)
-                .and_then(|table| table.get(module))
+            && let Some(ids) = self.through_imports(namespace, module, from, path, hops, depth)
         {
-            let mut found: Option<&[usize]> = None;
-            let mut ambiguous = false;
-            for binding in bindings
-                .iter()
-                .filter(|binding| binding.from.is_none() || binding.from == from)
-            {
-                let (expanded, hops) = match &binding.import.alias {
-                    Some(alias) if alias == first => (joined_slices(&binding.import.path, rest), 0),
-                    None => (joined_slices(&binding.import.path, path), hops - 1),
-                    _ => continue,
-                };
-                if let Some(ids) =
-                    self.resolve_path(namespace, module, from, &expanded, hops, depth + 1)
-                {
-                    match found {
-                        Some(previous) if previous != ids => ambiguous = true,
-                        _ => found = Some(ids),
-                    }
-                }
-            }
-            if !ambiguous && let Some(ids) = found {
-                return Some(ids);
-            }
+            return Some(ids);
         }
         // An import that binds the first segment shadows any crate of that name,
         // as `use upstream_ctrlc as ctrlc;` does for the local `ctrlc` crate.
         if hops > 0 && self.binds(namespace, module, from, first, hops) {
             return None;
+        }
+        // A path through a module reaches what that module imports, as
+        // `pub use base::text::human_bytes;` in `history` makes
+        // `history::human_bytes` name it. A named import there is followed even
+        // with no hops left, as Rust refuses named imports in a cycle. Entering
+        // the module spends a hop for globs, and each glob one more, so globs
+        // that import each other stop. A module that imports the name from two
+        // paths, as `#[cfg]` twins do, is not entered, so each step follows at
+        // most one named import.
+        if let Some((last, prefix)) = path.split_last()
+            && !prefix.is_empty()
+        {
+            let inner: Vec<&'a str> = module.iter().chain(prefix).copied().collect();
+            if self.imports_once(namespace, &inner, last)
+                && let Some(ids) = self.through_imports(
+                    namespace,
+                    &inner,
+                    None,
+                    std::slice::from_ref(last),
+                    hops.saturating_sub(1),
+                    depth,
+                )
+            {
+                return Some(ids);
+            }
         }
         let target = self.targets.get(namespace)?;
         let library = match target.dependencies.get(first) {
@@ -2415,6 +2415,72 @@ impl<'a> Resolver<'a> {
             }
         };
         self.resolve_path(library, &[], None, rest, IMPORT_HOPS, depth + 1)
+    }
+
+    /// Resolves `path` through the imports of `module` that a reference in
+    /// `from` sees: a named import or rename of its first segment, which spends
+    /// every hop left, or, while hops remain, a glob, which spends one. Nothing
+    /// when two imports reach different definitions.
+    fn through_imports(
+        &self,
+        namespace: usize,
+        module: &[&'a str],
+        from: Option<usize>,
+        path: &[&'a str],
+        hops: u8,
+        depth: usize,
+    ) -> Option<&[usize]> {
+        let (&first, rest) = path.split_first()?;
+        let bindings = self
+            .imports
+            .get(&namespace)
+            .and_then(|table| table.get(module))?;
+        let mut found: Option<&[usize]> = None;
+        // `#[cfg]` twins that import the same path are followed once.
+        let mut tried: Vec<(&Option<String>, &[String])> = Vec::new();
+        for binding in bindings
+            .iter()
+            .filter(|binding| binding.from.is_none() || binding.from == from)
+        {
+            let (expanded, hops) = match &binding.import.alias {
+                Some(alias) if alias == first => (joined_slices(&binding.import.path, rest), 0),
+                None if hops > 0 => (joined_slices(&binding.import.path, path), hops - 1),
+                _ => continue,
+            };
+            let key = (&binding.import.alias, binding.import.path.as_slice());
+            if tried.contains(&key) {
+                continue;
+            }
+            tried.push(key);
+            if let Some(ids) =
+                self.resolve_path(namespace, module, from, &expanded, hops, depth + 1)
+            {
+                match found {
+                    Some(previous) if previous != ids => return None,
+                    _ => found = Some(ids),
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `module` imports `name`, if at all, from one path only.
+    fn imports_once(&self, namespace: usize, module: &[&'a str], name: &str) -> bool {
+        let Some(bindings) = self
+            .imports
+            .get(&namespace)
+            .and_then(|table| table.get(module))
+        else {
+            return true;
+        };
+        let mut paths = bindings
+            .iter()
+            .filter(|binding| {
+                binding.from.is_none() && binding.import.alias.as_deref() == Some(name)
+            })
+            .map(|binding| &binding.import.path);
+        let first = paths.next();
+        paths.all(|path| Some(path) == first)
     }
 
     /// Whether an import in `module` binds `name`: a named import or rename, or

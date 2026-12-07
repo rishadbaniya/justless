@@ -8583,6 +8583,76 @@ fn method_calls_on_wrapped_or_generic_receivers_link_by_name_after_their_own_imp
 }
 
 #[test]
+fn calls_through_a_re_export_in_another_crate_link_to_the_definition() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    write_files(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"base\", \"mid\", \"app\"]\n",
+            ),
+            ("base/Cargo.toml", &edition_2021_manifest("base")),
+            (
+                "base/src/lib.rs",
+                "pub mod text {\n    pub fn human_bytes(n: u64) -> String {\n        n.to_string()\n    }\n    pub fn plural_s(n: u64) -> &'static str {\n        if n == 1 { \"\" } else { \"s\" }\n    }\n}\n",
+            ),
+            (
+                "mid/Cargo.toml",
+                "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
+            ),
+            // `history` re-exports `human_bytes`, and `search` renames `plural_s`.
+            (
+                "mid/src/lib.rs",
+                "pub mod history {\n    pub use base::text::human_bytes;\n}\npub mod search {\n    pub use base::text::plural_s as plural;\n}\npub mod user {\n    use crate::history::human_bytes;\n    pub fn inside() -> String {\n        human_bytes(4)\n    }\n}\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmid = { path = \"../mid\" }\nexternal_crate = \"1\"\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "use mid::history::human_bytes;\nuse mid::search::plural;\n\npub fn show() -> String {\n    human_bytes(1)\n}\n\npub fn qualified() -> String {\n    mid::history::human_bytes(3)\n}\n\npub fn count(n: u64) -> &'static str {\n    plural(n)\n}\n\npub mod history {\n    pub use crate::local::human_bytes;\n}\npub mod local {\n    pub fn human_bytes(n: u64) -> String {\n        n.to_string()\n    }\n}\n\npub fn shadowed() -> String {\n    use external_crate::history;\n    history::human_bytes(5)\n}\n\npub fn unshadowed() -> String {\n    history::human_bytes(6)\n}\n",
+            ),
+        ],
+    );
+    let bytes = success(
+        root,
+        &["query", "base::text::human_bytes", "--view", "callers"],
+    );
+    assert!(
+        bytes.contains("call from app::show at app/src/lib.rs:5")
+            && bytes.contains("call from app::qualified at app/src/lib.rs:9"),
+        "{bytes}"
+    );
+    // An import of the re-export inside its own crate follows it on.
+    assert!(
+        bytes.contains("call from mid::user::inside at mid/src/lib.rs:10"),
+        "{bytes}"
+    );
+    assert!(!bytes.contains("possible call"), "{bytes}");
+    let plural = success(
+        root,
+        &["query", "base::text::plural_s", "--view", "callers"],
+    );
+    assert!(
+        plural.contains("call from app::count at app/src/lib.rs:13"),
+        "{plural}"
+    );
+    // A block import of another crate's `history` shadows this crate's module.
+    let local = success(
+        root,
+        &["query", "app::local::human_bytes", "--view", "callers"],
+    );
+    assert!(
+        !local.contains("app::shadowed")
+            && local.contains("call from app::unshadowed at app/src/lib.rs:31"),
+        "{local}"
+    );
+}
+
+#[test]
 fn inferred_method_calls_follow_workspace_and_platform_dependencies() {
     let repo = TempDir::new().unwrap();
     let root = repo.path();
