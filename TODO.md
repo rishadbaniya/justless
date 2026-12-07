@@ -45,7 +45,6 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
     - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
     - From the Round 20 refresh (each source checked on 2026-12-07):
       - **Output replacement after the run for Gemini CLI and Copilot CLI.** Both hooks can now replace a tool's result (Gemini's AfterTool `tailToolCallRequest`, Copilot's postToolUse `modifiedResult`), where Justless only rewrites their commands. As with Claude Code's `updatedToolOutput`, this would reach reads, searches and piped commands. Needs recorded payloads, since the clients cannot run here.
-      - **Repeats across calls as pointers** (tilth, Probe, OpenCode DCP): a definition or search result already shown in the session comes back as a reference to it. Justless marks unchanged reads; measure how often expanded ranges and identical searches repeat in the corpus first.
       - **Whole functions as search results within a budget** (Probe), and one call that gives a symbol's signature, callers, callees and tests (tilth). Compare with `query` and `pack` on the corpus's symbol-shaped greps.
       - Claude Code's experimental Code Mode runs tools from a `REPL` tool, which hooks that match only Bash and Read do not see.
       - Not taken: narsil-mcp's neural search and GitNexus's wiki and chat, which need embeddings or an LLM.

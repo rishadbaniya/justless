@@ -718,6 +718,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 18 | 2026-12-07 | Competitor gap: SCIP import, closed on a probe against rust-analyzer with native fixes queued | — | — | — | — | not rerun |
 | 19 | 2026-12-07 | Rust links: locals bound by closures, loops, match arms and `if let` no longer link to same-named functions | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 20 | 2026-12-07 | Rust method calls on a `Box`, `Rc`, `Arc` or generic receiver match by name when their path resolves to nothing; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 21 | 2026-12-07 | Competitor gap: repeated output returned as a pointer, closed on a probe of the transcripts | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -803,6 +804,17 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **The recount.** A second agent recounted every figure from the definitions alone, on live data. It agreed on every share and size, and corrected three counts: one more subagent, two more listed skills (one is always written with an alias, which the first parser missed), and one more bundled skill.
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
+- **The gate** was not rerun, since no code changed.
+
+Round 21 closed returning repeated output as a pointer ([decisions](decisions.md#closed)), a gap from the Round 20 refresh:
+- **Why this gap.** Of the queued gaps, gRPC and GraphQL links cannot be measured on this project's transcripts, which hold no such code. Output replacement after the run for Gemini CLI and Copilot CLI needs payloads from clients that cannot run here. Repeats can be measured directly.
+- **The probe.** Each transcript counts as one agent's context, emptied at each compaction. A repeat is a result of at least 256 bytes identical to an earlier one, or a run of at least 8 lines shown before.
+  - Of 21.2 MB of results, exact repeats were 23.5 KB and repeated runs 137.4 KB, 0.76% in all, while the gate's net from all Bash compaction is 74.4 KB of 12.8 MB.
+  - Read output, 39% of the bytes, had no exact repeats.
+  - The repeats sit in subagents' `sed`, `grep` and script output and in fetched pages.
+- **Why it closed.** At 776 bytes repeated per affected result, a pointer pays only below an 18% fetch-back rate, while 44% of shortened results were fetched back here.
+- **The recount.** A second agent wrote its own count from the definitions. It matched exact repeats to the byte and repeated runs within 0.2%; the transcript in progress grew between the runs.
+- **Diagnostics since Round 20,** main session / subagents: 8 / 12 Bash calls, 1 / 0 through Justless; 2 / 1 cut with `| head`; 2 / 0 ranged shell reads of files over 600 lines.
 - **The gate** was not rerun, since no code changed.
 
 Round 20 took the correctness bullet that Round 19's review left in TODO item 2, and refreshed the competitor research, as every tenth round does:
