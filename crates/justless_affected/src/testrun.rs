@@ -1208,7 +1208,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
             first_run = result.runs.first().cloned();
         }
         // Archive the plan and verdict with every run this runner made.
-        let verdict = verdict(runner, &result, options.affected);
+        let verdict = verdict(workspace, runner, &result, options.affected);
         let archived = archive(workspace, plan, runner, &result, &verdict);
         for id in &result.runs {
             if let Ok((directory, _)) = capture::load(workspace, id)
@@ -1251,6 +1251,25 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
     Ok(status)
 }
 
+/// `text` with the secrets a replay of the run hides. `test` takes test names and
+/// failure messages from the raw logs, so whatever it prints or records from them
+/// passes through the project's redaction first, before any cut.
+pub(super) fn hide(workspace: &Workspace, text: &str) -> String {
+    justless_core::redact::for_workspace(workspace).map_or_else(
+        || text.to_owned(),
+        |redactor| redactor.text(text).into_owned(),
+    )
+}
+
+/// [`hide`] for each string of a JSON array.
+fn hide_strings(workspace: &Workspace, list: &mut Value) {
+    for item in list.as_array_mut().into_iter().flatten() {
+        if let Some(text) = item.as_str() {
+            *item = Value::String(hide(workspace, text));
+        }
+    }
+}
+
 fn seconds(ms: u64) -> String {
     format!("{:.1} s", ms as f64 / 1000.0)
 }
@@ -1268,7 +1287,12 @@ fn all_codes(plan: &RunnerPlan, result: &RunnerResult) -> String {
 }
 
 /// The closing lines for one runner. A subset says so; it never claims the suite passed.
-fn verdict(plan: &RunnerPlan, result: &RunnerResult, affected: bool) -> String {
+fn verdict(
+    workspace: &Workspace,
+    plan: &RunnerPlan,
+    result: &RunnerResult,
+    affected: bool,
+) -> String {
     let who = plan.runner.label();
     let time = seconds(result.elapsed_ms);
     let status = result.status;
@@ -1366,13 +1390,15 @@ fn verdict(plan: &RunnerPlan, result: &RunnerResult, affected: bool) -> String {
                 let mut failing: Vec<&String> = result.failed.iter().collect();
                 failing.sort_by(|a, b| (rank(a), *a).cmp(&(rank(b), *b)));
                 for name in failing.into_iter().take(EVIDENCE) {
+                    // Hidden before the cut below, which would leave a key's prefix.
+                    let shown = hide(workspace, name);
                     let evidence = selected(name)
                         .map(|test| {
                             // The first link says how it was chosen; --why has the chain.
                             let first = test.why.split(" · ").next().unwrap_or(&test.why);
-                            format!("  {name} · {} · {first}", test.confidence)
+                            format!("  {shown} · {} · {first}", test.confidence)
                         })
-                        .unwrap_or_else(|| format!("  {name}"));
+                        .unwrap_or_else(|| format!("  {shown}"));
                     let end = evidence.floor_char_boundary(evidence.len().min(EVIDENCE_BYTES));
                     lines.push(evidence[..end].to_owned());
                 }
@@ -1452,6 +1478,11 @@ fn archive(
             "text": verdict,
         },
     });
+    // Failing names come from the raw logs; record them as a replay shows them.
+    hide_strings(workspace, &mut value["verdict"]["failed"]);
+    for step in value["steps"].as_array_mut().into_iter().flatten() {
+        hide_strings(workspace, &mut step["failed"]);
+    }
     // A fallback found while running is what the runner ran as.
     if result.mode != runner.mode {
         value["runner"]["mode"] = json!(result.mode);
@@ -1491,7 +1522,33 @@ fn why(workspace: &Workspace, id: &str, filter: Option<&str>, budget: usize) -> 
         record["base"].as_str().unwrap_or_default()
     ));
     if let Some(text) = record["verdict"]["text"].as_str() {
-        lines.extend(text.lines().map(str::to_owned));
+        // Records written before names were hidden hold them as the logs printed
+        // them, each failing name's line cut at EVIDENCE_BYTES. A key cut there no
+        // longer matches its rule, so such a line shows the whole name hidden.
+        let failed: Vec<&str> = record["verdict"]["failed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for line in text.lines() {
+            let cut = line
+                .strip_prefix("  ")
+                .filter(|start| !start.is_empty())
+                .and_then(|start| {
+                    failed
+                        .iter()
+                        .find(|name| name.len() > start.len() && name.starts_with(start))
+                });
+            lines.push(match cut {
+                Some(name) => {
+                    let shown = format!("  {}", hide(workspace, name));
+                    let end = shown.floor_char_boundary(shown.len().min(EVIDENCE_BYTES));
+                    shown[..end].to_owned()
+                }
+                None => hide(workspace, line),
+            });
+        }
     }
     for reason in runner["reasons"].as_array().into_iter().flatten() {
         lines.push(format!(

@@ -3069,6 +3069,15 @@ mod tests {
         let generic = base62("generic-window", 30);
         let symbols = format!("{}$(x)@y,", base62("symbols-window", 20));
         let url = format!("redis://u:{}@h", base62("url-window", 12));
+        // A flag's value holding a prefixed key: two keyword matches that merge
+        // into one marker (Round 14), wherever the window cuts them.
+        let merged = format!(
+            "hunter2Abc,token={}{}{}",
+            "sk-l",
+            "ive-",
+            letters("merged-window", 32)
+        );
+        let flag = format!(" --{} ", "password");
         // Sweep across both the hold-back cut and the window end.
         for offset in (window - hold - 300..window + 300).step_by(7) {
             for (value, prefix) in [
@@ -3076,6 +3085,7 @@ mod tests {
                 (&generic, " api_key="),
                 (&symbols, " password="),
                 (&url, " "),
+                (&merged, flag.as_str()),
             ] {
                 let mut line = filler[..offset].to_owned();
                 line.push_str(prefix);
@@ -3083,8 +3093,9 @@ mod tests {
                 line.push(' ');
                 line.push_str(&filler[offset..]);
                 line.push('\n');
-                let expected = redact(&redactor, line.as_bytes()).0;
+                let (expected, count) = redact(&redactor, line.as_bytes());
                 assert_ne!(expected, line.as_bytes());
+                assert_eq!(count, 1, "offset {offset}");
                 assert_eq!(
                     windowed(&redactor, line.as_bytes(), window, hold),
                     expected,

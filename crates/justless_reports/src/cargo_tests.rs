@@ -171,6 +171,9 @@ struct PendingDiag {
     /// and the first of them.
     omitted_lines: usize,
     omitted_first: usize,
+    /// A line that closes a build or test run, such as `error: aborting due to 3
+    /// previous errors`: kept whole, but not an error of its own.
+    closing: bool,
 }
 
 struct CompilerWarning {
@@ -188,6 +191,20 @@ struct CompilerError {
     lines: Vec<String>,
     omitted_lines: usize,
     omitted_first: usize,
+    /// See [`PendingDiag::closing`].
+    closing: bool,
+}
+
+/// Whether an `error:` message closes a build or a test run and states its totals,
+/// as rustc's `aborting due to 3 previous errors`, Cargo's `could not compile …`,
+/// `test failed, to rerun pass …` and `2 targets failed:` do.
+fn closes_run(message: &str) -> bool {
+    static TARGETS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d+ targets? failed:?$").expect("failed targets pattern"));
+    message.starts_with("aborting due to")
+        || message.starts_with("could not compile")
+        || message.contains("failed, to rerun pass")
+        || TARGETS.is_match(message)
 }
 
 /// Streaming parser for rustc/Cargo `warning:` and `error:` / `error[E...]:` blocks.
@@ -232,6 +249,7 @@ impl CompilerDiag {
                     lines: pending.lines,
                     omitted_lines: pending.omitted_lines,
                     omitted_first: pending.omitted_first,
+                    closing: pending.closing,
                 });
             }
         }
@@ -253,10 +271,10 @@ impl CompilerDiag {
             };
             let rule = cap.get(2).map(|m| m.as_str().to_owned());
             let message = short(cap[3].trim(), 240);
-            // `error: aborting due to N previous errors` and `error: could not
-            // compile …` close a build and give its totals, so they are always kept.
-            let closing =
-                cap[3].starts_with("aborting due to") || cap[3].starts_with("could not compile");
+            // `error: aborting due to N previous errors`, `error: could not compile …`
+            // and `error: test failed, to rerun pass …` close a build or a test run
+            // and give its totals, so they are always kept and never counted.
+            let closing = closes_run(&cap[3]);
             let lines =
                 if kind == DiagKind::Error && (closing || self.noted_bytes < NOTED_ERROR_BYTES) {
                     self.noted_bytes += line.len() + 1;
@@ -275,6 +293,7 @@ impl CompilerDiag {
                 lines,
                 omitted_lines: 0,
                 omitted_first: 0,
+                closing,
             });
             return true;
         }
@@ -319,11 +338,16 @@ impl CompilerDiag {
     fn push_notes(&self, stream: Stream, notes: &mut Vec<String>) {
         let name = stream.name();
         if !self.errors.is_empty() {
-            notes.push(format!(
-                "{name}: {} error(s) {}",
-                self.errors.len(),
-                StreamRangeTag(name, self.error_span.first, self.error_span.last)
-            ));
+            let range = StreamRangeTag(name, self.error_span.first, self.error_span.last);
+            let errors = self.errors.iter().filter(|err| !err.closing).count();
+            if errors > 0 {
+                notes.push(format!("{name}: {errors} error(s) {range}"));
+            } else {
+                notes.push(format!(
+                    "{name}: {} closing line(s) {range}",
+                    self.errors.len()
+                ));
+            }
             let multiple = self.errors.len() > 1;
             let mut index = 0;
             while let Some(err) = self.errors.get(index) {
@@ -1752,6 +1776,53 @@ mod tests {
         );
         let bytes: usize = notes.iter().map(|note| note.len() + 1).sum();
         assert!(bytes < NOTED_ERROR_BYTES + 8 * 1024, "{bytes}");
+    }
+
+    #[test]
+    fn closing_lines_are_kept_but_not_counted_as_errors() {
+        let mut diag = CompilerDiag::default();
+        let mut n = 0;
+        let mut feed = |diag: &mut CompilerDiag, line: &str| {
+            n += 1;
+            diag.observe(line, n);
+        };
+        for i in 1..=3 {
+            feed(
+                &mut diag,
+                &format!("error[E0425]: cannot find value `x{i}` in this scope"),
+            );
+            feed(&mut diag, &format!(" --> src/lib.rs:{i}:5"));
+            feed(&mut diag, "");
+        }
+        feed(&mut diag, "error: aborting due to 3 previous errors");
+        feed(
+            &mut diag,
+            "error: could not compile `demo` (lib test) due to 3 previous errors",
+        );
+        feed(&mut diag, "error: 1 target failed:");
+        diag.close();
+        let mut notes = Vec::new();
+        diag.push_notes(Stream::Stderr, &mut notes);
+        assert!(
+            notes[0].starts_with("stderr: 3 error(s) [stderr:1-"),
+            "{notes:#?}"
+        );
+        for closing in [
+            "  error: aborting due to 3 previous errors",
+            "  error: could not compile `demo` (lib test) due to 3 previous errors",
+            "  error: 1 target failed:",
+        ] {
+            assert!(notes.iter().any(|note| note == closing), "{notes:#?}");
+        }
+
+        // A test run that failed closes with Cargo's line alone, which is no
+        // compiler error.
+        let mut diag = CompilerDiag::default();
+        diag.observe("error: test failed, to rerun pass `--lib`", 7);
+        diag.close();
+        let mut notes = Vec::new();
+        diag.push_notes(Stream::Stderr, &mut notes);
+        assert_eq!(notes[0], "stderr: 1 closing line(s) [stderr:7]");
     }
 
     #[test]

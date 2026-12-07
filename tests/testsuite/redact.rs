@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::common::{BIN, has, lacks, mcp_session, piped, run_id, starts, text, words};
+use crate::common::{BIN, git, has, lacks, mcp_session, piped, run_id, starts, text, words};
 
 fn base62(seed: &str, length: usize) -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -502,6 +502,154 @@ fn records_from_before_redaction_are_redacted_when_shown() {
     let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
     has(&shown, "test_auth[[redacted:github-token:");
     assert!(hidden(&shown, &token), "{shown}");
+}
+
+/// The first `[redacted:…]` marker in `text`.
+fn first_marker(text: &str) -> &str {
+    let start = text.find("[redacted:").expect("a marker");
+    let end = start + text[start..].find(']').unwrap() + 1;
+    &text[start..end]
+}
+
+#[cfg(unix)]
+#[test]
+fn test_prints_and_records_failing_names_and_messages_redacted() {
+    let project = Project::new();
+    let root = project.root();
+    let token = github("test-name");
+    // A key with a run of `0x` and hex digits, which `--compare` rewrites when it
+    // normalizes a message.
+    let key = format!(
+        "{}{}Qm3{}{}",
+        "gh", "p_", "0xdeadbe", "GhJkLmNpQrStUvWxYzGhJkLmN"
+    );
+    let calls = TempDir::new().unwrap();
+    let log = calls.path().join("args.log");
+    // A parametrized case whose ID and message hold a token; the message differs
+    // at the base, so `--compare` quotes both.
+    let pytest = project.tool(
+        "pytest",
+        &format!(
+            "echo \"$@\" >> '{}'\n\
+             if grep -q '[*] 2' app.py; then why=rejected; else why=expired; fi\n\
+             echo 'tests/test_api.py::test_ok PASSED'\n\
+             echo 'FAILED tests/test_api.py::test_auth[{token}] - AssertionError: token {key} '\"$why\"\n\
+             echo '1 failed, 1 passed in 0.01s'\nexit 1\n",
+            log.display()
+        ),
+    );
+    fs::write(root.join("app.py"), "def auth(token):\n    return token\n").unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/test_api.py"),
+        "import pytest\nfrom app import auth\n\n\ndef test_ok():\n    assert auth(1)\n\n\n\
+         @pytest.mark.parametrize(\"token\", [\"x\"])\ndef test_auth(token):\n    assert auth(token) == 2\n",
+    )
+    .unwrap();
+    for n in 1..=4 {
+        fs::write(
+            root.join(format!("lib{n}.py")),
+            format!("def helper{n}():\n    return {n}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("tests/test_other{n}.py")),
+            format!("from lib{n} import helper{n}\n\n\ndef test_other{n}():\n    assert helper{n}() == {n}\n"),
+        )
+        .unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "base"]);
+    fs::write(
+        root.join("app.py"),
+        "def auth(token):\n    return token * 2\n",
+    )
+    .unwrap();
+
+    // The subset verdict names the failing test as the run's preview does.
+    let output = project.cli(&["test", "--affected", "--", &pytest]);
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    has(&err, "Subset failed (pytest)");
+    has(
+        &err,
+        "  tests/test_api.py::test_auth[[redacted:github-token:",
+    );
+    assert!(
+        hidden(&err, &token) && hidden(&text(&output.stdout), &token),
+        "{err}"
+    );
+    let id = err
+        .split("test --why ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("a --why pointer")
+        .to_owned();
+    let selection = project.run_dir(&id).join("selection.json");
+    let stored = fs::read_to_string(&selection).unwrap();
+    assert!(hidden(&stored, &token), "{stored}");
+    let why = project.stdout(&format!("test --why {id}"));
+    has(&why, "[redacted:github-token:");
+    assert!(hidden(&why, &token), "{why}");
+    // A record written before names were hidden still prints them hidden.
+    fs::write(&selection, stored.replace(first_marker(&stored), &token)).unwrap();
+    assert!(!hidden(&fs::read_to_string(&selection).unwrap(), &token));
+    let why = project.stdout(&format!("test --why {id}"));
+    has(&why, "[redacted:github-token:");
+    assert!(hidden(&why, &token), "{why}");
+    // It cut each name's line at 160 bytes first, where a cut key no longer
+    // matches its rule.
+    let long = format!("tests/test_api.py::test_auth[{}-{token}]", "a".repeat(108));
+    let line = format!("  {long}");
+    let mut record: Value = serde_json::from_str(&stored).unwrap();
+    record["verdict"]["failed"] = json!([long]);
+    record["verdict"]["text"] = json!(format!("Subset failed (pytest)\n{}", &line[..160]));
+    fs::write(&selection, record.to_string()).unwrap();
+    let why = project.stdout(&format!("test --why {id}"));
+    has(
+        &why,
+        &format!("test_auth[{}-[redacted:github", "a".repeat(108)),
+    );
+    assert!(hidden(&why, &token), "{why}");
+
+    // The comparison hides names and both messages, and its record does too; the
+    // base still reran the test by its real name.
+    let output = project.cli(&["test", "--affected", "--compare", "HEAD", "--", &pytest]);
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    has(
+        &err,
+        "· here: AssertionError: token [redacted:github-token:",
+    );
+    has(
+        &err,
+        "· base: AssertionError: token [redacted:github-token:",
+    );
+    for secret in [&token, &key] {
+        assert!(
+            hidden(&err, secret) && hidden(&text(&output.stdout), secret),
+            "{err}"
+        );
+    }
+    let mut records = 0;
+    for entry in fs::read_dir(root.join(".justless/runs")).unwrap() {
+        let path = entry.unwrap().path().join("compare.json");
+        if let Ok(stored) = fs::read_to_string(&path) {
+            records += 1;
+            has(&stored, "[redacted:github-token:");
+            assert!(hidden(&stored, &token) && hidden(&stored, &key), "{stored}");
+        }
+    }
+    assert_eq!(records, 1);
+    let args = fs::read_to_string(&log).unwrap();
+    assert!(
+        args.lines()
+            .last()
+            .unwrap()
+            .ends_with(&format!("tests/test_api.py::test_auth[{token}]")),
+        "{args}"
+    );
 }
 
 #[test]

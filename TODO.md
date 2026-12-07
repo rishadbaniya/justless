@@ -13,38 +13,34 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
-1. **Bounded reads, the rest** (security, re-verified 2026-12-07; source rereads and compiler-error notes bounded in Round 10; named pipes and devices refused in `review`, `map` and `test --affected` in Round 11, runner configurations that cannot be read running the whole suite since Round 13, keys behind a short prefix redacted in Round 14, and `test` running the given command when the index cannot open since Round 16, and `review` found to escape control bytes in names). Probe under a memory cap.
-   - The compiler-error count in `cargo test` notes includes rustc's `aborting due to N previous errors` and Cargo's `could not compile` lines, so 1,000 errors read `1001 error(s)` (predates Round 10).
-   - Add a whole-versus-chunked parity case with a `--password VALUE,token=KEY` line, whose two keyword matches merge since Round 14; the window sweep of the Round 14 review predates the merge.
-   - Summaries stored in a run's `record.json` under older redaction rules are not scanned again after a rules bump. `resume` redacts its headline again (`crates/justless_state/src/history.rs`); audit the other readers, such as a lint comparison against an earlier run (Round 14 review, not reproduced).
-2. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7, the diff and glob ones in Round 8).
+1. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7, the diff and glob ones in Round 8).
    - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Confirm which variable Gemini CLI documents.
    - Left by the Round 8 review, minor:
      - `find --glob ./` alone becomes `/`, where `query --exclude ./` is an error.
      - `.\` on Windows is not anchored.
      - Headers written with `--no-prefix` or `diff.mnemonicPrefix` (`i/`, `w/`) are still split at the last ` b/`.
      - The lockfile reader (`lockdiff::diff_section_path`) does not take the `rename to` correction, so a lockfile renamed inside a folder named like `plan b/` gets no description. This fails safe.
-3. **Hook overhead.**
+2. **Hook overhead.**
    - **Problem.** 95% of pre-command hook calls change nothing. In the transcripts the hook took 233 s in total, with lock waits up to 6.1 s. Wrapping `cargo fmt`, `git add`, `cp` or `sed -i` saves nothing.
    - **Fix.** Answer a no-op without the activity lock, and leave alone commands that change files or print nothing.
-4. **Ranged Reads of large files.**
+3. **Ranged Reads of large files.**
    - **Problem.** Reads of files over 600 lines returned 5.3 MB in the corpus, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges, 655 of them by subagents (4.5 MB).
    - **Measure first.** Price paging against an outline plus `expand` on the corpus. Subagents that had the Justless block in context barely used it ([decisions](docs/decisions.md#closed)), so whatever is built should work without the agent choosing it.
-5. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
-6. **Budgets that learn from targeted recoveries.**
+4. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
+5. **Budgets that learn from targeted recoveries.**
    - **Problem.** Agents recover clipped previews with `log --from/--to` or `search` on the next call, but budgets grow only on full reopenings.
    - **Fix.** Count targeted replays too. Keep whole hunks for `git show`, and give per-file counts for grep.
-7. **Honest `stats`.**
+6. **Honest `stats`.**
    - Add `--session` and `--since`.
    - Label temporary `--root` runs, and show referenced file sizes as sizes.
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
-8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
-9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-10. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
+7. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
+8. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
+9. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
     - **SCIP import** (jCodeMunch): compiler-verified references where Justless marks a link "possible".
     - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
-    - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).
-11. **Later.**
+    - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 8 is the opt-in version).
+10. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.
@@ -52,6 +48,7 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
     - Error messages from Justless in commands agents typed: 21 in the corpus, 11 of them symbol lookups that found no symbol (6) or several (5). Check that each names the command to try next. Accept `--view def` as `definition`.
       - `expand FILE L585-612` on a 606-line file fails with "line range outside file", where `sed -n` prints to the end of the file. Clamp the range, or name the last line.
       - `expand --help` lists no selector forms, and `expand FILE:771-835` fails with only "unknown symbol or selector".
+    - A command line that carries a credential, such as `test -- pytest --api-key=VALUE`, is withheld from `record.json` (`privacy::withhold_command`) but kept in `selection.json` (`runner.base`, step `argv`) and echoed by `test`'s `Run:` line. It is the agent's own input, so this only matters for the archive; pick one policy for `test`'s records (Round 17 review).
     - `justless rewrite "justless context …"` never shows the `--session` the hook adds, in any mode, since its input carries no `session_id`.
     - The outline note counts a session's range reads together with its subagents', so a subagent can earn its parent the note, or get one for reads it never made. Keying the count by agent needs an eviction that keeps the parent: `HINT_SESSIONS` keeps the 6 newest sessions, and six subagents with one range read each push the parent out, so it hears the note again.
     - Typed `justless` reads in `auto` mode. The command hook no longer adds `--session` there, so a view read again prints whole. The post-run hook could replace it with the unchanged-since note, keyed on the `session_id` and `agent_id` of the PostToolUse payload.

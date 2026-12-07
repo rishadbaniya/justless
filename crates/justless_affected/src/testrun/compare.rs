@@ -257,10 +257,12 @@ impl Group {
 
 struct Compared<'a> {
     here: &'a Failure,
+    /// The test's name as a replay of the run shows it, secrets hidden.
+    name: String,
     group: Group,
     /// Failed at the base too.
     failed_at_base: bool,
-    /// The normalized messages, here and at the base.
+    /// The normalized messages, here and at the base, secrets hidden.
     now: String,
     then: String,
 }
@@ -670,6 +672,7 @@ pub(super) fn runner(
         .into_iter()
         .map(|here| Compared {
             here,
+            name: super::hide(workspace, &here.name),
             group: Group::Skipped,
             failed_at_base: false,
             now: String::new(),
@@ -746,7 +749,12 @@ pub(super) fn runner(
             .lines()
             .map(str::trim)
             .find(|line| line.starts_with("error"))
-            .map(|line| format!(" ({})", one_line(line, MESSAGE_BYTES)))
+            .map(|line| {
+                format!(
+                    " ({})",
+                    one_line(&super::hide(workspace, line), MESSAGE_BYTES)
+                )
+            })
             .unwrap_or_default();
         return format!(
             "{head}: the base run reported no test result, exit {}{reason}; failures are not grouped.",
@@ -762,6 +770,11 @@ pub(super) fn runner(
             .find(|base| base.name == here.name && same_target(&here.target, &base.target));
         let now = normalize(&here.message, &roots.here);
         let then = at_base.map_or_else(String::new, |base| normalize(&base.message, &roots.base));
+        // Hidden before normalizing, which can rewrite part of a key, such as a
+        // run of `0x` and hex digits, so that no rule finds it.
+        let shown = |message: &str, roots: &[(String, &'static str)]| {
+            normalize(&super::hide(workspace, message), roots)
+        };
         let group = match at_base {
             Some(_) if now.is_empty() && then.is_empty() => Group::Unclear,
             Some(_) if now == then => Group::Already,
@@ -777,10 +790,11 @@ pub(super) fn runner(
         };
         compared.push(Compared {
             here,
+            name: super::hide(workspace, &here.name),
             group,
             failed_at_base: at_base.is_some(),
-            now,
-            then,
+            now: shown(&here.message, &roots.here),
+            then: at_base.map_or_else(String::new, |base| shown(&base.message, &roots.base)),
         });
     }
     let text = render(&head, run.as_ref(), &compared);
@@ -820,10 +834,7 @@ fn render(head: &str, run: Option<&BaseRun>, compared: &[Compared]) -> String {
             continue;
         }
         members.sort_by(|a, b| a.here.name.cmp(&b.here.name));
-        let names: Vec<&str> = members
-            .iter()
-            .map(|entry| entry.here.name.as_str())
-            .collect();
+        let names: Vec<&str> = members.iter().map(|entry| entry.name.as_str()).collect();
         let shown = names.len().min(NAMES);
         let mut line = format!(
             "  {} ({}): {}",
@@ -839,12 +850,12 @@ fn render(head: &str, run: Option<&BaseRun>, compared: &[Compared]) -> String {
             for entry in members.iter().take(CHANGED) {
                 lines.push(format!(
                     "    {} · here: {}",
-                    entry.here.name,
+                    entry.name,
                     one_line(&entry.now, MESSAGE_BYTES)
                 ));
                 lines.push(format!(
                     "    {} · base: {}",
-                    entry.here.name,
+                    entry.name,
                     one_line(&entry.then, MESSAGE_BYTES)
                 ));
             }
@@ -870,7 +881,7 @@ fn record(
         .iter()
         .map(|entry| {
             json!({
-                "name": entry.here.name,
+                "name": entry.name,
                 "target": entry.here.target,
                 "group": entry.group.code(),
                 "here": clip(&entry.now),
@@ -883,7 +894,19 @@ fn record(
         "ref": base.name,
         "merge_base": base.commit,
         "cwd": plan.cwd,
-        "argv": run.map(|run| &run.argv),
+        // The failing names it reran come from the logs; the command as given.
+        "argv": run.map(|run| {
+            run.argv
+                .iter()
+                .map(|arg| {
+                    if compared.iter().any(|entry| entry.here.name == *arg) {
+                        super::hide(workspace, arg)
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        }),
         "status": run.map(|run| run.status),
         "elapsed_ms": run.map(|run| run.elapsed_ms),
         "tests": tests,
