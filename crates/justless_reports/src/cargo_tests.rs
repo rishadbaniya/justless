@@ -393,7 +393,7 @@ impl CargoFailure {
 }
 
 struct NextestFailure {
-    kind: &'static str,
+    kind: String,
     name: String,
     stream: Stream,
     first: usize,
@@ -863,7 +863,7 @@ impl Scan {
             }
             let pos = failed.unwrap_or_else(|| {
                 self.nextest.failures.push(NextestFailure {
-                    kind: "FAIL",
+                    kind: "FAIL".to_owned(),
                     name: short(name, 200),
                     stream,
                     first: n,
@@ -886,13 +886,23 @@ impl Scan {
             self.nextest.current = Some((pos, stream));
             return;
         }
-        if let Some((kind, name)) = nextest_failure(trimmed) {
+        if let Some(outcome) = nextest_status(trimmed) {
             self.diag[index].close();
             self.nextest.in_output = false;
             self.nextest.current = None;
+            let name = outcome.target;
+            if !outcome.failed {
+                self.nextest.progress[index].add(n);
+                // A retry that passed makes the earlier failed attempts flaky.
+                self.nextest.failures.retain(|f| f.name != name);
+                if !outcome.skipped {
+                    self.nextest.passed.insert(name.to_owned());
+                }
+                return;
+            }
             if !self.nextest.failures.iter().any(|f| f.name == name) {
                 self.nextest.failures.push(NextestFailure {
-                    kind,
+                    kind: outcome.status.to_owned(),
                     name: short(name, 200),
                     stream,
                     first: n,
@@ -907,9 +917,8 @@ impl Scan {
             }
             return;
         }
-        if trimmed.starts_with("PASS [")
-            || trimmed.starts_with("SKIP [")
-            || trimmed.starts_with("SLOW [")
+        if trimmed.starts_with("SLOW [")
+            || trimmed.starts_with("TERMINATING [")
             || trimmed.starts_with("RETRY ")
             || trimmed.starts_with("Starting ")
             || trimmed.starts_with("Cancelling ")
@@ -920,13 +929,6 @@ impl Scan {
             self.nextest.in_output = false;
             self.nextest.current = None;
             self.nextest.progress[index].add(n);
-            if let Some(name) = trimmed
-                .strip_prefix("PASS [")
-                .and_then(|rest| rest.split_once("] "))
-                .map(|(_, name)| name.trim())
-            {
-                self.nextest.passed.insert(name.to_owned());
-            }
             return;
         }
         if self.nextest.in_output && self.nextest.passing_output {
@@ -1315,28 +1317,109 @@ fn group_nextest_failures(failures: &[NextestFailure]) -> Vec<String> {
     rendered
 }
 
-pub fn nextest_failure(trimmed: &str) -> Option<(&'static str, &str)> {
-    let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("FAIL [") {
-        ("FAIL", rest)
-    } else {
-        let rest = trimmed.strip_prefix("TIMEOUT [")?;
-        ("TIMEOUT", rest)
+/// One per-test status line of cargo-nextest, such as `FAIL [   0.005s] crate test`,
+/// `TRY 2 PASS [   0.002s] crate test`, `SIGSEGV [   0.010s] crate test`,
+/// `LEAK-FAIL [   0.104s] crate test` or `FLAKY 2/3 [   0.002s] crate test`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextestStatus<'a> {
+    /// The status as printed, without a retry's `TRY N` prefix.
+    pub status: &'a str,
+    /// Whether this attempt failed: `FAIL`, `TIMEOUT`, `LEAK-FAIL`, a signal such
+    /// as `SIGSEGV`, or `ABORT` on Windows. A retried test's last attempt decides it.
+    pub failed: bool,
+    /// Whether the test was skipped.
+    pub skipped: bool,
+    /// The binary and test name, without an `(attempt/total)` prefix.
+    pub target: &'a str,
+}
+
+pub fn nextest_status(trimmed: &str) -> Option<NextestStatus<'_>> {
+    let (head, tail) = trimmed.split_once(" [")?;
+    let (duration, target) = tail.split_once("] ")?;
+    // A duration, `> 60.000s` for a slow test or blank for a skipped one, so a log
+    // line such as `SIGHUP [server] reloading` is not a test.
+    let duration = duration.trim();
+    let duration = duration.strip_prefix('>').map_or(duration, str::trim_start);
+    if !duration.is_empty()
+        && !duration.strip_suffix('s').is_some_and(|seconds| {
+            !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+    {
+        return None;
+    }
+    let (retried, status) = match head.strip_prefix("TRY ") {
+        Some(rest) => {
+            let (attempt, status) = rest.split_once(' ')?;
+            if attempt.is_empty() || !attempt.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (true, status)
+        }
+        None => (false, head),
     };
-    let (_, tail) = rest.split_once("] ")?;
-    let name = tail.trim_start();
-    let name = name
+    let failed = match status {
+        // `XFAIL` is a test that could not start; `TMT`, `FL+LK` and `LKFAIL` are
+        // the short forms a retried attempt prints.
+        "FAIL" | "TIMEOUT" | "LEAK-FAIL" | "FAIL + LEAK" | "ABORT" | "XFAIL" | "TMT" | "FL+LK"
+        | "LKFAIL" => true,
+        "PASS" | "LEAK" | "TMPASS" | "SKIP" => false,
+        _ if status
+            .strip_prefix("ABORT SIG ")
+            .is_some_and(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            true
+        }
+        _ if status
+            .strip_prefix("SIG")
+            .is_some_and(|name| SIGNALS.contains(&name)) =>
+        {
+            true
+        }
+        // A retried attempt names the signal without `SIG`, such as `TRY 2 SEGV`.
+        _ if retried && SIGNALS.contains(&status) => true,
+        _ if status
+            .strip_prefix("FLAKY")
+            .is_some_and(|rest| rest.is_empty() || attempts(rest.trim_start())) =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    let target = target.trim_start();
+    let target = target
         .strip_prefix('(')
         .and_then(|s| s.split_once(") "))
-        .filter(|(tries, _)| {
-            tries.split_once('/').is_some_and(|(a, b)| {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.bytes().all(|c| c.is_ascii_digit())
-                    && b.bytes().all(|c| c.is_ascii_digit())
-            })
-        })
-        .map_or(name, |(_, rest)| rest.trim_start());
-    (!name.is_empty()).then_some((kind, name))
+        .filter(|(tries, _)| attempts(tries))
+        .map_or(target, |(_, rest)| rest.trim_start());
+    (!target.is_empty()).then_some(NextestStatus {
+        status,
+        failed,
+        skipped: status == "SKIP",
+        target,
+    })
+}
+
+/// The Unix signals that end a process, named as nextest names them after `SIG`.
+const SIGNALS: &[&str] = &[
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "XCPU", "XFSZ", "VTALRM", "PROF", "SYS", "EMT", "IOT",
+];
+
+/// Whether `text` is nextest's `attempt/total`, such as `2/3`.
+fn attempts(text: &str) -> bool {
+    text.split_once('/').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// The status and target of a nextest line that reports a failed attempt.
+pub fn nextest_failure(trimmed: &str) -> Option<(&str, &str)> {
+    nextest_status(trimmed)
+        .filter(|outcome| outcome.failed)
+        .map(|outcome| (outcome.status, outcome.target))
 }
 
 impl Totals {
@@ -2310,6 +2393,69 @@ test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; 
             !grouped.contains("RUST_BACKTRACE=1"),
             "backtrace hint must still be excluded:\n{grouped}"
         );
+    }
+
+    #[test]
+    fn nextest_signals_aborts_leaks_and_retries_are_judged_by_the_last_attempt() {
+        assert_eq!(
+            nextest_status("TRY 2 PASS [   0.002s] demo tests::flaky"),
+            Some(NextestStatus {
+                status: "PASS",
+                failed: false,
+                skipped: false,
+                target: "demo tests::flaky"
+            })
+        );
+        assert_eq!(
+            nextest_failure("SIGABRT [   0.004s] (2/2) demo tests::broken"),
+            Some(("SIGABRT", "demo tests::broken"))
+        );
+        assert!(
+            nextest_status("TRY 2 SEGV [   0.004s] demo tests::crash").is_some_and(|s| s.failed)
+        );
+        assert!(nextest_status("SKIP [         ] demo tests::ignored").is_some_and(|s| s.skipped));
+        for line in [
+            "SIGHUP [server] reloading config",
+            "ABORT [main] shutting down",
+            "SLOW [> 60.000s] demo tests::slow",
+            "TERMINATING [>  2.000s] demo tests::slow",
+            "Summary [   0.120s] 7 tests run: 3 passed",
+            "SIG [   0.1s] demo tests::x",
+            "ERROR [main] connection refused",
+        ] {
+            assert_eq!(nextest_status(line), None, "{line}");
+        }
+        let err = "    Starting 7 tests across 1 binary
+        PASS [   0.003s] demo tests::ok
+     SIGSEGV [   0.010s] demo tests::segfault
+       ABORT [   0.011s] demo tests::aborts
+   LEAK-FAIL [   0.104s] demo tests::leaky
+        LEAK [   0.103s] demo tests::leaks_but_passes
+  TRY 1 FAIL [   0.003s] demo tests::flaky
+  TRY 2 PASS [   0.002s] demo tests::flaky
+  TRY 1 FAIL [   0.004s] demo tests::broken
+     SIGABRT [   0.004s] (2/2) demo tests::broken
+------------
+     Summary [   0.120s] 7 tests run: 3 passed (1 flaky, 1 leaky), 4 failed, 0 skipped
+     SIGSEGV [   0.010s] demo tests::segfault
+       ABORT [   0.011s] demo tests::aborts
+   LEAK-FAIL [   0.104s] demo tests::leaky
+     SIGABRT [   0.004s] (2/2) demo tests::broken
+error: test run failed
+";
+        let rendered = nextest_totals(&[(err, Stream::Stderr)]).unwrap().render();
+        for failed in [
+            "tests::segfault",
+            "tests::aborts",
+            "tests::leaky",
+            "tests::broken",
+        ] {
+            assert!(rendered.contains(failed), "{failed}: {rendered}");
+        }
+        for passed in ["tests::ok", "tests::flaky", "tests::leaks_but_passes"] {
+            assert!(!rendered.contains(passed), "{passed}: {rendered}");
+        }
+        assert!(rendered.contains("SIGSEGV"), "{rendered}");
     }
 
     #[test]

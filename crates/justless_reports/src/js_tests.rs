@@ -128,6 +128,10 @@ pub struct Failure {
     pub stderr: bool,
     pub first: usize,
     pub last: usize,
+    /// A suite or test file that failed as a whole, such as one that did not
+    /// import, which the runner counts apart from tests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suite: bool,
 }
 
 impl Failure {
@@ -141,6 +145,7 @@ impl Failure {
             stderr: stream == Stream::Stderr,
             first: line,
             last: line,
+            suite: false,
         }
     }
 
@@ -248,15 +253,27 @@ impl Report {
     pub fn render(&self) -> String {
         let mut out = String::new();
         if !self.failures.is_empty() {
-            out.push_str(&format!(
-                "{} reported failing test(s)\n",
-                self.failures.len()
-            ));
+            let suites = self.failures.iter().filter(|f| f.suite).count();
+            let tests = self.failures.len() - suites;
+            let mut counts = Vec::new();
+            if tests > 0 {
+                counts.push(format!("{tests} reported failing test(s)"));
+            }
+            if suites > 0 {
+                counts.push(format!("{suites} failing suite(s)"));
+            }
+            out.push_str(&counts.join(", "));
+            out.push('\n');
             let groups = group_failures(&self.failures);
             for group in groups {
+                let unit = if group.iter().all(|f| f.suite) {
+                    "suite(s)"
+                } else {
+                    "test(s)"
+                };
                 if group.len() == 1 || group[0].root_cause.is_empty() {
                     for failure in group {
-                        out.push_str("1 test(s): ");
+                        let _ = write!(out, "1 {unit}: ");
                         out.push_str(&failure.name);
                         if let Some(loc) = &failure.location
                             && !failure.name.contains(loc.as_str())
@@ -278,7 +295,7 @@ impl Report {
                     }
                 } else {
                     let head = group[0];
-                    out.push_str(&format!("{} test(s): ", group.len()));
+                    out.push_str(&format!("{} {unit}: ", group.len()));
                     if !head.error.is_empty() {
                         out.push_str(&head.error);
                     } else {
@@ -964,6 +981,12 @@ struct VitestScan {
     open: Option<OpenFailure>,
     open_fallback: Option<(usize, Stream)>,
     in_failed_section: bool,
+    /// Inside `Failed Suites`, which lasts across the `[1/2]` dividers between
+    /// its error blocks.
+    in_failed_suites: bool,
+    /// Failure headers that share the error block of a later header: Vitest
+    /// prints each failing test with the same error, then the error once.
+    shares: Vec<(usize, usize)>,
     in_unhandled: bool,
     saw_marker: bool,
     saw_totals: bool,
@@ -993,6 +1016,7 @@ impl VitestScan {
         // Vitest banner: `RUN  v2.1.8 /repo`.
         if trimmed.starts_with("RUN  v") || trimmed.starts_with("DEV  v") {
             self.saw_marker = true;
+            self.in_failed_suites = false;
             self.status[idx].add(n);
             return;
         }
@@ -1010,6 +1034,11 @@ impl VitestScan {
             self.in_unhandled = trimmed.contains("Unhandled Error");
             self.in_failed_section =
                 trimmed.contains("Failed Tests") || trimmed.contains("Failed Suites");
+            if trimmed.contains("Failed Suites") {
+                self.in_failed_suites = true;
+            } else if trimmed.contains("Failed Tests") || self.in_unhandled {
+                self.in_failed_suites = false;
+            }
             if stream == Stream::Stderr {
                 self.has_test_stderr = true;
             }
@@ -1022,6 +1051,7 @@ impl VitestScan {
             self.open = None;
             self.open_fallback = None;
             self.in_failed_section = false;
+            self.in_failed_suites = false;
             self.in_unhandled = false;
             self.saw_totals = true;
             if FAILED_COUNT.is_match(trimmed) {
@@ -1034,6 +1064,7 @@ impl VitestScan {
             self.open = None;
             self.open_fallback = None;
             self.in_failed_section = false;
+            self.in_failed_suites = false;
             self.in_unhandled = false;
             if cap[1].parse::<usize>().unwrap_or(0) > 0 {
                 self.reported_failed = true;
@@ -1045,6 +1076,7 @@ impl VitestScan {
             self.open = None;
             self.open_fallback = None;
             self.in_failed_section = false;
+            self.in_failed_suites = false;
             self.totals.push(short(trimmed, 220));
             return;
         }
@@ -1060,6 +1092,16 @@ impl VitestScan {
             && (rest.contains(" > ") || rest.contains(" [ ") || self.in_failed_section)
             && !rest.trim().is_empty()
         {
+            // A header right after another, before any error line, shares the
+            // error block that follows the last of them.
+            let shares_block = self.open.as_ref().and_then(|open| {
+                let previous = &self.failures[open.index];
+                (open.stream == stream
+                    && !open.saw_stack
+                    && previous.error.is_empty()
+                    && previous.last == previous.first)
+                    .then_some(open.index)
+            });
             self.open = None;
             self.open_fallback = None;
             self.in_unhandled = false;
@@ -1073,7 +1115,11 @@ impl VitestScan {
             let name = strip_trailing_timing(rest.trim());
             let mut failure = Failure::new(name, stream, n);
             failure.location = extract_location(name).map(|(loc, _)| loc);
+            failure.suite = self.in_failed_suites;
             let failure_idx = self.failures.len();
+            if let Some(previous) = shares_block {
+                self.shares.push((previous, failure_idx));
+            }
             self.failures.push(failure);
             self.open = Some(OpenFailure::new(failure_idx, stream));
             return;
@@ -1198,6 +1244,25 @@ impl VitestScan {
         };
         if self.reported_failed && failures.is_empty() {
             return None;
+        }
+        // Later shares first, so a header two above the block gets it through
+        // the one between.
+        for &(from, to) in self.shares.iter().rev() {
+            if let [Some(shared), Some(block)] = [failures.get(from), failures.get(to)]
+                && shared.error.is_empty()
+            {
+                let (error, location, excerpt, last) = (
+                    block.error.clone(),
+                    block.location.clone(),
+                    block.excerpt.clone(),
+                    block.last,
+                );
+                let shared = &mut failures[from];
+                shared.error = error;
+                shared.location = shared.location.take().or(location);
+                shared.excerpt = excerpt;
+                shared.last = last;
+            }
         }
         for f in &mut failures {
             f.finalize();
@@ -1364,6 +1429,7 @@ impl BunScan {
                     stderr: stream == Stream::Stderr,
                     first: pending.first.min(n),
                     last: n,
+                    suite: false,
                 });
             } else {
                 let failure_idx = self.failures.len();
@@ -1526,6 +1592,7 @@ impl BunScan {
                 stderr: pending.stream == Stream::Stderr,
                 first: pending.first,
                 last: pending.last,
+                suite: false,
             });
         }
     }
@@ -2413,6 +2480,69 @@ Ran all test suites.
             "{rendered}"
         );
         assert!(rendered.contains("Pool exhausted on shard-3"), "{rendered}");
+    }
+
+    #[test]
+    fn vitest_tests_sharing_one_error_block_and_failed_suites_are_counted_apart() {
+        let out = " RUN  v2.1.8 /repo/web\n\n ✓ src/ok.test.ts (4 tests) 5ms\n\n Test Files  2 failed | 1 passed (3)\n      Tests  2 failed | 4 passed (6)\n   Start at  19:40:12\n   Duration  1.12s\n";
+        let err = "\
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/broken.test.ts [ src/broken.test.ts ]
+Error: Cannot find module './missing' imported from /repo/web/src/broken.test.ts
+ ❯ src/broken.test.ts:1:1
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/math.test.ts > math > adds
+ FAIL  src/math.test.ts > math > adds again
+AssertionError: expected 3 to be 4 // Object.is equality
+ ❯ src/math.test.ts:5:17
+      3|   const sum = add(1, 2);
+      4|   test('adds', () => {
+      5|     expect(sum).toBe(4);
+       |                 ^
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+";
+        let report = scan(&[(out, Stream::Stdout), (err, Stream::Stderr)]).unwrap();
+        assert_eq!(report.failures.len(), 3);
+        let suites: Vec<bool> = report.failures.iter().map(|f| f.suite).collect();
+        assert_eq!(suites, [true, false, false]);
+        for failure in &report.failures[1..] {
+            assert_eq!(
+                failure.error, "AssertionError: expected 3 to be 4 // Object.is equality",
+                "{}",
+                failure.name
+            );
+            assert_eq!(failure.location.as_deref(), Some("src/math.test.ts:5:17"));
+        }
+        let rendered = report.render();
+        assert!(
+            rendered.starts_with("2 reported failing test(s), 1 failing suite(s)\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "2 test(s): AssertionError: expected 3 to be 4 // Object.is equality · src/math.test.ts:5:17"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("1 suite(s): src/broken.test.ts [ src/broken.test.ts ]"),
+            "{rendered}"
+        );
+        // The shared header's range runs to the end of the block it shares.
+        let lines: Vec<&str> = err.lines().collect();
+        let adds = &report.failures[1];
+        assert!(lines[adds.first - 1].contains("math > adds"));
+        assert!(
+            lines[adds.last - 1].contains("^"),
+            "{}",
+            lines[adds.last - 1]
+        );
     }
 
     #[test]

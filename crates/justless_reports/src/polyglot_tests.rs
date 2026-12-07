@@ -1255,6 +1255,12 @@ struct PytestScan {
     totals: Vec<String>,
     other: [Other; 2],
     overflowed: bool,
+    /// Failures read from `--tb=line` crash lines, which name a location rather
+    /// than a test, that no short-summary line has named yet: failures, then
+    /// errors, each in the order pytest printed them.
+    crash_lines: [Vec<usize>; 2],
+    /// Failures a short-summary line has already named, which no other may claim.
+    named: HashSet<usize>,
 }
 
 impl PytestScan {
@@ -1398,7 +1404,9 @@ impl PytestScan {
             let mut f = RawFailure::new(loc.clone(), stream, n);
             f.location = Some(loc);
             f.error = short(cap[3].trim(), 220);
-            push_failure_bounded(&mut self.failures, &mut self.overflowed, f);
+            if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
+                self.crash_lines[0].push(index);
+            }
             return;
         }
         self.other[idx].observe(line, n);
@@ -1439,7 +1447,10 @@ impl PytestScan {
             let mut f = RawFailure::new(loc.clone(), stream, n);
             f.location = Some(loc);
             f.error = short(cap[3].trim(), 220);
-            push_failure_bounded(&mut self.failures, &mut self.overflowed, f);
+            if let Some(index) = push_failure_bounded(&mut self.failures, &mut self.overflowed, f) {
+                let kind = usize::from(self.section == PytestSection::Errors);
+                self.crash_lines[kind].push(index);
+            }
             return;
         }
 
@@ -1522,15 +1533,34 @@ impl PytestScan {
             return;
         }
         // Reconcile against an existing FAILURES/ERRORS block so we get the full nodeid
-        // without double-counting.
-        if let Some(existing) = self
-            .failures
-            .iter_mut()
-            .find(|f| f.detailed && pytest_nodeid_matches_header(nodeid, &f.test, is_error))
-        {
+        // without double-counting. A test that fails and then errors in teardown
+        // has a line of each kind, and each names its own block.
+        if let Some((index, existing)) = self.failures.iter_mut().enumerate().find(|(index, f)| {
+            f.detailed
+                && !self.named.contains(index)
+                && pytest_nodeid_matches_header(nodeid, &f.test, is_error)
+        }) {
+            self.named.insert(index);
             existing.test = short(nodeid, 260);
             if existing.error.is_empty() && !msg.is_empty() {
                 existing.error = short(msg, 220);
+            }
+            return;
+        }
+        // `--tb=line` crash lines name no test. pytest prints them in the same
+        // order as the short summary, so this test's is the first unnamed one with
+        // the same message, which a long summary line ends early with `...`.
+        let kind = usize::from(is_error);
+        if let Some(position) = self.crash_lines[kind]
+            .iter()
+            .position(|&index| same_first_line(msg, &self.failures[index].error))
+        {
+            let index = self.crash_lines[kind].remove(position);
+            self.named.insert(index);
+            let crash = &mut self.failures[index];
+            crash.test = short(nodeid, 260);
+            if crash.error.is_empty() && !msg.is_empty() {
+                crash.error = short(msg, 220);
             }
             return;
         }
@@ -1627,6 +1657,19 @@ fn is_python_exception_name(text: &str) -> bool {
 
 fn is_python_exception_or_assert(text: &str) -> bool {
     text.starts_with("assert ") || is_python_exception_name(text)
+}
+
+/// Whether a short-summary message and a crash line's error start alike. An empty
+/// message, from a pytest before 7 or `--tb=line` with `-rN`-style options, pairs
+/// by order alone.
+fn same_first_line(message: &str, error: &str) -> bool {
+    let message = message.trim_end_matches("...").trim_end();
+    let error = error
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim_end();
+    message.is_empty()
+        || (!error.is_empty() && (error.starts_with(message) || message.starts_with(error)))
 }
 
 fn pytest_nodeid_matches_header(nodeid: &str, header: &str, is_error: bool) -> bool {
@@ -4419,6 +4462,101 @@ mod tests {
             report.text.len(),
             out.len()
         );
+    }
+
+    #[test]
+    fn pytest_line_tracebacks_count_each_failure_once() {
+        // `--tb=line` prints one crash line per failure, with an absolute path that
+        // may be outside the test file, then the short summary names each test.
+        let out = "============================= test session starts ==============================\n\
+             platform linux -- Python 3.12.3, pytest-8.2.0, pluggy-1.5.0\n\
+             rootdir: /repo\n\
+             collected 3 items\n\n\
+             tests/test_orders.py FF.                                                 [100%]\n\n\
+             =================================== FAILURES ===================================\n\
+             /repo/tests/test_orders.py:5: assert 1 == 2\n\
+             /repo/src/orders.py:12: ZeroDivisionError: division by zero\n\
+             =========================== short test summary info ============================\n\
+             FAILED tests/test_orders.py::test_total - assert 1 == 2\n\
+             FAILED tests/test_orders.py::test_split - ZeroDivisionError: division by zero\n\
+             ========================= 2 failed, 1 passed in 0.03s ==========================\n";
+        let report = format(Runner::Pytest, out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        let tests: Vec<&str> = report.items.iter().map(|item| item.test.as_str()).collect();
+        assert_eq!(
+            tests,
+            [
+                "tests/test_orders.py::test_total",
+                "tests/test_orders.py::test_split"
+            ],
+            "{}",
+            report.text
+        );
+        assert_valid_pointers(&report, out, "");
+        assert!(
+            report.text.contains("/repo/src/orders.py:12"),
+            "{}",
+            report.text
+        );
+    }
+
+    #[test]
+    fn pytest_line_tracebacks_pair_by_message_and_a_block_is_named_once() {
+        // `-ra` lists a teardown ERROR before the same test's FAILED line.
+        let out = "============================= test session starts ==============================
+collected 3 items
+
+tests/test_t.py FEF.                                                     [100%]
+
+==================================== ERRORS ====================================
+_________________________ ERROR at teardown of test_a __________________________
+E   RuntimeError: teardown boom
+=================================== FAILURES ===================================
+/repo/tests/test_t.py:10: assert 1 == 2
+/repo/tests/test_t.py:14: ValueError: b
+=========================== short test summary info ============================
+ERROR tests/test_t.py::test_a - RuntimeError: teardown boom
+FAILED tests/test_t.py::test_a - assert 1 == 2
+FAILED tests/test_t.py::test_b - ValueError: b
+==================== 2 failed, 1 passed, 1 error in 0.05s =====================
+";
+        let report = format(Runner::Pytest, out, "", Some(1), DEFAULT_BUDGET).unwrap();
+        // Each test is named on its own crash line: `test_a` fails on line 10 and
+        // `test_b` on line 11.
+        let named: Vec<(&str, usize)> = report
+            .items
+            .iter()
+            .map(|item| (item.test.as_str(), item.start))
+            .collect();
+        assert!(
+            named.contains(&("tests/test_t.py::test_a", 10)),
+            "{}",
+            report.text
+        );
+        assert!(
+            named.contains(&("tests/test_t.py::test_b", 11)),
+            "{}",
+            report.text
+        );
+        assert_eq!(report.items.len(), 3, "{}", report.text);
+
+        // A crash line no summary message matches is left as it is, not given to
+        // the next test.
+        let shifted = "============================= test session starts ==============================\n\
+             collected 2 items\n\n\
+             tests/test_s.py FF                                                       [100%]\n\n\
+             =================================== FAILURES ===================================\n\
+             /repo/tests/test_s.py:9: KeyError: 'id'\n\
+             =========================== short test summary info ============================\n\
+             FAILED tests/test_s.py::test_strict - [XPASS(strict)] should fail\n\
+             FAILED tests/test_s.py::test_key - KeyError: 'id'\n\
+             ========================= 2 failed in 0.02s ==========================\n";
+        let report = format(Runner::Pytest, shifted, "", Some(1), DEFAULT_BUDGET).unwrap();
+        let key = report
+            .items
+            .iter()
+            .find(|item| item.test == "tests/test_s.py::test_key")
+            .expect("test_key is named");
+        assert_eq!(key.start, 7, "{}", report.text);
     }
 
     #[test]

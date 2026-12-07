@@ -18,10 +18,7 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
    - The redactor misses `API_TOKEN=sk-live-` followed by 32 letters and no digit. Check what a rule for letter-only values would also catch in real run output before changing it.
    - A `cargo test` summary keeps every compiler error line in the run's notes (`crates/justless_reports/src/cargo_tests.rs` `push_notes`), so 8,000 errors make a 21 MB `record.json`. `log` reads records up to 128 MiB, but the history summary, the adaptive refresh, `stats` and the status line read each record whole. Bound the notes when they are written.
    - `justless test` and `test --affected` stop with exit 2 when the index cannot open, for example on an ignore file over 64 KiB (`crates/justless_affected/src/testrun.rs` `Index::open`). Consider running the base command with a stated reason instead.
-2. **Wrong summaries from the review** (re-verified 2026-12-07).
-   - pytest `--tb=line` reports each failure twice, once by crash location and once by node ID (`polyglot_tests.rs:1434`, reconciled at 1526).
-   - nextest `SIGABRT`, `ABORT`, leak and `TRY N FAIL` statuses are not failures (`cargo_tests.rs:1318`, `runners.rs:4298`).
-   - Vitest: several `FAIL` headers above one error block leave the first without its error, and a failed suite counts as a test (`js_tests.rs:1059`).
+2. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7).
    - `git diff -C` is read as `git -C DIR` (`lockdiff.rs:94`), and a lockfile over `LOCKFILE_BUFFER_CAP` with no description drops every file's compact tier (`summary.rs:4572`).
    - Quoted diff names (`"a/caf\303\251.rs"`, a `plan b/` folder) are mislabelled (`summary.rs:3857`, `lockdiff.rs:219`). `review.rs` already parses them.
    - `find --glob ./X` matches nothing, and `--glob '!./X'` excludes nothing (`find.rs:116`, `find.rs:133`).

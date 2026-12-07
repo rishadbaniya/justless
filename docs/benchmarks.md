@@ -704,6 +704,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 4 | 2026-12-07 | Secret values kept out of `lookup` and of HCL and plain-text outlines | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 5 | 2026-12-07 | Named pipes and oversized state and ignore files no longer hang Justless or exhaust its memory | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 6 | 2026-12-07 | Competitor gap: pipe capture, closed on a corpus probe with no code change | — | — | — | — | not rerun |
+| 7 | 2026-12-07 | Test reports count failures as nextest, pytest `--tb=line` and Vitest do | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -748,6 +749,13 @@ Round 6 took a competitor gap, tokf's capture of output that a trailing pipe dro
 - **The trade.** A marker naming the archived run on each cut at its limit, about 75 B, would cost about 37 KB in this corpus. The loosest definition the review would defend, any later run of the same program, finds 16.9 KB of repeated lines after cuts at their limit. Reading a file that a `grep` listed is something an archive cannot serve.
 - **The review** recomputed every number with its own scan. The first count missed 47 cuts, most of them with a quoted `|` such as `grep -E "a|b"`, and reported 3.9 KB of repeated lines where the overlap is 6.7 KB. The conclusion did not change.
 - **The gate** was not rerun, since no code changed.
+
+Round 7 fixed three test reports that miscounted failures:
+- **The fixes.** pytest `--tb=line` counted each failure twice: 2 failures read as 4 at HEAD. nextest tests killed by a signal, aborted on Windows or failed by a leak were not failures, while a flaky test's failed attempt would have been one. Vitest gave only the last of several tests sharing one error block its error, and counted a failed suite as a test.
+- **The review** confirmed four more problems in the first version, all fixed and tested. Pairing pytest crash lines by order alone could give a test another test's crash line under `-ra`. With merged streams the generic summary still listed a flaky nextest test as failing. Any `WORD [x] y` log line such as `SIGHUP [server] reloading` parsed as a nextest result, so a status now needs a duration in its brackets. Retried attempts print short statuses such as `TRY 2 SEGV`.
+- **Inputs.** pytest and nextest are not installed here, and nothing was downloaded. The nextest statuses come from its documentation and its reporter's status names. The pytest and Vitest fixtures follow the formats of the repository's existing ones.
+- **Diagnostics** since 2026-12-07T05:00, main session / subagents: 87 / 123 Bash calls, 28 / 10 touched by Justless. The one auto-mode bounce was a subagent reading `scripts/dogfood.py`, which contains the marker text, so the count now requires an error result.
+- **The gate** reads +0.0 KB, and `scripts/affected_benchmark.py` misses no failure.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 

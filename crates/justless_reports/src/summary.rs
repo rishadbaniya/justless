@@ -1321,8 +1321,12 @@ impl Parser {
             .and_then(|s| s.strip_suffix(" ... FAILED"))
         {
             Some((name, ""))
-        } else if let Some((_, name)) = crate::cargo_tests::nextest_failure(line) {
-            Some((name, ""))
+        } else if let Some(outcome) = crate::cargo_tests::nextest_status(line) {
+            if !outcome.failed {
+                // A retry that passed makes the earlier failed attempts flaky.
+                self.failures.remove(&short(outcome.target, 240));
+            }
+            outcome.failed.then_some((outcome.target, ""))
         } else if self.cargo.is_none()
             && !self.go_tests
             && let Some(entry) = line
@@ -5154,6 +5158,29 @@ mode 100644,100644..100755
             test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n";
         let rendered = parse("cargo test", panicked).render(None, 100).unwrap();
         assert!(rendered.contains("[stdout:9-12]"), "{rendered}");
+    }
+
+    #[test]
+    fn a_flaky_nextest_test_is_not_a_failure_when_streams_are_merged() {
+        let merged = "    Starting 2 tests across 1 binary
+        PASS [   0.003s] demo tests::ok
+  TRY 1 FAIL [   0.003s] demo tests::flaky
+   RETRY 2/2 [         ] demo tests::flaky
+  TRY 2 PASS [   0.002s] demo tests::flaky
+------------
+     Summary [   0.020s] 2 tests run: 2 passed (1 flaky), 0 skipped
+   FLAKY 2/2 [   0.002s] demo tests::flaky
+";
+        let summary = parse("cargo nextest", merged);
+        let rendered = summary.render(None, 100).unwrap_or_default();
+        assert!(!rendered.contains("reported failing"), "{rendered}");
+        assert!(
+            summary
+                .items
+                .iter()
+                .all(|item| !item.name.contains("flaky")),
+            "{rendered}"
+        );
     }
 
     #[test]

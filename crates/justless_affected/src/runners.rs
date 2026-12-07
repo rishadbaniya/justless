@@ -4191,18 +4191,12 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
 /// when merged), and repeats `FAIL` lines after `Summary`, so outcomes are
 /// deduplicated per `(binary_id, test_name)`.
 fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
-    const BOUNDARIES: &[&str] = &[
-        "Summary [",
-        "--- STDOUT:",
-        "--- STDERR:",
-        "PASS [",
-        "FAIL [",
-        "TIMEOUT [",
-        "SKIP [",
-        "FLAKY ",
-    ];
+    const BOUNDARIES: &[&str] = &["Summary [", "--- STDOUT:", "--- STDERR:"];
     let mut tally = Tally::default();
     let mut seen = BTreeSet::<(String, String)>::new();
+    // Each test's latest outcome, with the order it first appeared in: a retried
+    // test's last attempt decides it, and the run's closing list repeats it.
+    let mut latest = BTreeMap::<(String, String), (usize, bool)>::new();
     let mut summary_run = 0usize;
     let mut summary_skipped = 0usize;
     let mut saw_summary = false;
@@ -4225,7 +4219,9 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
         finish_output(&mut tally, &mut output);
         for line in text.lines() {
             let trimmed = line.trim();
+            let outcome = justless_reports::cargo_tests::nextest_status(trimmed);
             if BOUNDARIES.iter().any(|p| trimmed.starts_with(p))
+                || outcome.is_some()
                 || (trimmed.len() >= 6 && trimmed.bytes().all(|b| b == b'-'))
             {
                 finish_output(&mut tally, &mut output);
@@ -4266,63 +4262,54 @@ fn nextest_tally(stdout: &str, stderr: &str) -> Tally {
                 tally.no_tests_matched = true;
                 continue;
             }
-            if let Some((status, binary, name)) = parse_nextest_outcome(trimmed) {
+            if let Some(outcome) = outcome
+                && let Some((binary, name)) = split_nextest_target_name(outcome.target)
+            {
                 tally.known = true;
-                if seen.insert((binary.to_owned(), name.to_owned())) {
-                    if status == "SKIP" {
+                let key = (binary.to_owned(), name.to_owned());
+                if outcome.skipped {
+                    if seen.insert(key) {
                         tally.ignored += 1;
-                    } else {
-                        tally.ran += 1;
-                        if matches!(status, "FAIL" | "TIMEOUT") {
-                            tally.failed.push(name.to_owned());
-                            tally.failure(binary, name);
-                        }
-                        tally
-                            .names
-                            .entry(binary.to_owned())
-                            .or_default()
-                            .insert(name.to_owned());
                     }
+                    continue;
                 }
+                if seen.insert(key.clone()) {
+                    tally.ran += 1;
+                    tally
+                        .names
+                        .entry(binary.to_owned())
+                        .or_default()
+                        .insert(name.to_owned());
+                }
+                let order = latest.len();
+                latest.entry(key).or_insert((order, false)).1 = outcome.failed;
             }
         }
         finish_output(&mut tally, &mut output);
     }
+    let mut failed: Vec<_> = latest.iter().filter(|(_, (_, failed))| *failed).collect();
+    failed.sort_by_key(|(_, (order, _))| *order);
+    for ((binary, name), _) in failed {
+        tally.failed.push(name.clone());
+        tally.failure(binary, name);
+    }
+    // The output of a test that ended passing, such as a flaky one's failed
+    // attempt, is not a failure.
+    tally.failures.retain(|failure| {
+        latest
+            .get(&(failure.target.clone(), failure.name.clone()))
+            .is_none_or(|(_, failed)| *failed)
+    });
+    tally.failures.sort_by_key(|failure| {
+        latest
+            .get(&(failure.target.clone(), failure.name.clone()))
+            .map_or(usize::MAX, |(order, _)| *order)
+    });
     if saw_summary {
         tally.ran = tally.ran.max(summary_run);
         tally.ignored = tally.ignored.max(summary_skipped);
     }
     tally
-}
-
-fn parse_nextest_outcome(trimmed: &str) -> Option<(&'static str, &str, &str)> {
-    let (status, after_bracket) = ["PASS", "FAIL", "TIMEOUT", "SKIP"]
-        .into_iter()
-        .find_map(|status| {
-            let rest = trimmed.strip_prefix(status)?.strip_prefix(" [")?;
-            Some((status, rest.split_once("] ")?.1))
-        })
-        .or_else(|| {
-            let (_, rest) = trimmed.strip_prefix("FLAKY ")?.split_once('[')?;
-            Some(("FLAKY", rest.split_once("] ")?.1))
-        })?;
-    let tail = strip_nextest_retry_prefix(after_bracket.trim_start());
-    let (binary, name) = split_nextest_target_name(tail)?;
-    Some((status, binary, name))
-}
-
-fn strip_nextest_retry_prefix(tail: &str) -> &str {
-    tail.strip_prefix('(')
-        .and_then(|s| s.split_once(") "))
-        .filter(|(tries, _)| {
-            tries.split_once('/').is_some_and(|(a, b)| {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.bytes().all(|c| c.is_ascii_digit())
-                    && b.bytes().all(|c| c.is_ascii_digit())
-            })
-        })
-        .map_or(tail, |(_, rest)| rest.trim_start())
 }
 
 fn split_nextest_target_name(text: &str) -> Option<(&str, &str)> {
@@ -5922,6 +5909,57 @@ mod tests {
         assert!(empty_t.known);
         assert_eq!(empty_t.ran, 0);
         assert!(empty_t.no_tests_matched);
+    }
+
+    #[test]
+    fn nextest_tally_counts_signals_aborts_and_leaks_and_judges_retries_by_the_last_attempt() {
+        let stderr = "    Starting 7 tests across 1 binary
+        PASS [   0.003s] demo tests::ok
+     SIGSEGV [   0.010s] demo tests::segfault
+       ABORT [   0.011s] demo tests::aborts
+   LEAK-FAIL [   0.104s] demo tests::leaky
+        LEAK [   0.103s] demo tests::leaks_but_passes
+  TRY 1 FAIL [   0.003s] demo tests::flaky
+  TRY 2 PASS [   0.002s] demo tests::flaky
+  TRY 1 FAIL [   0.004s] demo tests::broken
+     SIGABRT [   0.004s] (2/2) demo tests::broken
+------------
+     Summary [   0.120s] 7 tests run: 3 passed (1 flaky, 1 leaky), 4 failed, 0 skipped
+     SIGSEGV [   0.010s] demo tests::segfault
+       ABORT [   0.011s] demo tests::aborts
+   LEAK-FAIL [   0.104s] demo tests::leaky
+     SIGABRT [   0.004s] (2/2) demo tests::broken
+error: test run failed
+";
+        let t = tally(Kind::Nextest, "", stderr);
+        assert!(t.known);
+        assert_eq!(t.ran, 7);
+        assert_eq!(
+            t.failed,
+            [
+                "tests::segfault",
+                "tests::aborts",
+                "tests::leaky",
+                "tests::broken"
+            ]
+        );
+        assert!(t.names["demo"].contains("tests::flaky"));
+        let failures: Vec<&str> = t
+            .failures
+            .iter()
+            .map(|failure| failure.name.as_str())
+            .collect();
+        assert_eq!(failures, t.failed);
+        assert!(
+            t.failures
+                .iter()
+                .all(|failure| failure.name != "tests::flaky"),
+            "{:?}",
+            t.failures
+                .iter()
+                .map(|failure| &failure.name)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

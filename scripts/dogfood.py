@@ -860,7 +860,7 @@ def command_live(options):
             name, command = call["name"], call["command"]
             body = text(call["content"])
             counts[f"bytes {name or 'other tool'}"] += nbytes(body)
-            if BOUNCE in body:
+            if call["error"] and BOUNCE in body:
                 counts["auto-mode bounces after a hook rewrite"] += 1
             if name in EDITS:
                 seen.clear()
