@@ -706,6 +706,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 6 | 2026-12-07 | Competitor gap: pipe capture, closed on a corpus probe with no code change | — | — | — | — | not rerun |
 | 7 | 2026-12-07 | Test reports count failures as nextest, pytest `--tb=line` and Vitest do | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 8 | 2026-12-07 | Diff labels for quoted and ` b/` names, oversized lockfiles, `git diff -C`, `find --glob ./X` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 9 | 2026-12-07 | Competitor gap: transcript search after compaction, closed on a probe with no code change | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -750,6 +751,15 @@ Round 6 took a competitor gap, tokf's capture of output that a trailing pipe dro
 - **The trade.** A marker naming the archived run on each cut at its limit, about 75 B, would cost about 37 KB in this corpus. The loosest definition the review would defend, any later run of the same program, finds 16.9 KB of repeated lines after cuts at their limit. Reading a file that a `grep` listed is something an archive cannot serve.
 - **The review** recomputed every number with its own scan. The first count missed 47 cuts, most of them with a quoted `|` such as `grep -E "a|b"`, and reported 3.9 KB of repeated lines where the overlap is 6.7 KB. The conclusion did not change.
 - **The gate** was not rerun, since no code changed.
+
+Round 9 closed transcript search after compaction ([decisions](decisions.md#closed)):
+- **Scope.** The frozen corpus holds one compacted session, this loop's own. So the probe read every Claude Code transcript on the machine, across all of its projects, and printed totals only: 388 transcripts once this loop's two sessions and the job logs that share the `.jsonl` extension were left out.
+- **What failed.** The first probe asked for results byte-identical to earlier ones and found none, even in control windows, because run IDs and edited files change every result. It counted by question instead: the same file not edited since, the same command, the same search.
+- **Agents in their own transcript.** The second probe counted agents opening their own transcript and was too broad: the scratchpad path holds the session ID, so every scratch file matched. Keying on the path each compaction summary names fixed it.
+- **The recount.** A second agent recounted every figure from the definitions alone. A first attempt stalled when auto mode's safety check could not judge its long inline commands. The recount corrected the transcript count (389 to 388: job logs named `journal.jsonl` had been folded into one file), a KB figure (169,015 bytes is 165.1 KB, not 169 KB), and the lookups typed after compaction, which are 3, 2 and 2 across three windows.
+- **The decision rests on two numbers:**
+  - About 34 KB kept out at the assumed price, all time.
+  - 16 of 2,344 calls (0.7%) repeated an earlier fetch after a compaction, against 19 of 3,100 (0.6%) in control windows, which is no difference. A repeat is judged against the most recent earlier call asking the same question; counting any earlier one gives 33 of 2,344 (1.4%, 234.3 KB) against 26 of 3,100 (0.8%), about 10 more repeats than the control rate across 49 compactions.
 
 Round 8 fixed the diff and glob bugs left in TODO item 2:
 - **The fixes.**

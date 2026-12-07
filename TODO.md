@@ -42,8 +42,7 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
 8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
 9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-10. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
-11. **Later.**
+10. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.
