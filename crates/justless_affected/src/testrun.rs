@@ -556,8 +556,10 @@ fn run_step(
     if let Some((_, id)) = fresh.pop()
         && let Ok((directory, mut run)) = capture::load(workspace, &id)
     {
-        let stdout = fs::read(directory.join("stdout")).unwrap_or_default();
-        let stderr = fs::read(directory.join("stderr")).unwrap_or_default();
+        let stdout =
+            justless_core::text::read_regular(&directory.join("stdout")).unwrap_or_default();
+        let stderr =
+            justless_core::text::read_regular(&directory.join("stderr")).unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr);
         outcome.tally = runners::tally(plan.runner, &String::from_utf8_lossy(&stdout), &stderr);
         outcome.unavailable = unavailable(plan.runner, program, status, &stderr);
@@ -1400,7 +1402,7 @@ fn archive(
             let path = workspace.source_path(&note.subject).ok()?;
             Some((
                 note.subject.as_str(),
-                capture::source_digest(&fs::read(path).ok()?),
+                capture::source_digest(&justless_core::text::read_regular(&path).ok()?),
             ))
         })
         .collect();
@@ -1451,8 +1453,8 @@ fn why(workspace: &Workspace, id: &str, filter: Option<&str>, budget: usize) -> 
     if !path.is_file() {
         bail!("{id} was not run by justless test; it has no selection record");
     }
-    let record: Value =
-        serde_json::from_slice(&fs::read(&path)?).context("read selection record")?;
+    let record: Value = serde_json::from_slice(&justless_core::text::read_regular(&path)?)
+        .context("read selection record")?;
     let runner = &record["runner"];
     let mut lines = Vec::new();
     lines.push(format!(
@@ -1482,7 +1484,7 @@ fn why(workspace: &Workspace, id: &str, filter: Option<&str>, budget: usize) -> 
                 workspace
                     .source_path(file)
                     .ok()
-                    .and_then(|path| fs::read(path).ok())
+                    .and_then(|path| justless_core::text::read_regular(&path).ok())
                     .is_none_or(|bytes| capture::source_digest(&bytes) != old)
             });
         lines.push(format!(

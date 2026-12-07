@@ -2,7 +2,6 @@
 //! changes to the code that depends on it, followed by the tests that reach it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -49,7 +48,8 @@ pub fn is_dart_test_path(file: &str) -> bool {
 
 /// Whether a `pubspec.yaml` declares a Flutter SDK dependency (`sdk: flutter`).
 pub fn is_flutter_pubspec(workspace: &Workspace, pubspec: &str) -> bool {
-    let Ok(text) = fs::read_to_string(workspace.root.join(pubspec)) else {
+    let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(pubspec))
+    else {
         return false;
     };
     text.lines().any(|raw| {
@@ -480,7 +480,9 @@ fn removals(workspace: &Workspace, index: &Index, changes: &[(String, Change)]) 
     let texts: Vec<(&str, String)> = rust
         .into_iter()
         .filter_map(|file| {
-            let text = fs::read_to_string(workspace.source_path(file).ok()?).ok()?;
+            let text =
+                justless_core::text::read_regular_to_string(&workspace.source_path(file).ok()?)
+                    .ok()?;
             Some((file.as_str(), text))
         })
         .collect();
@@ -1046,7 +1048,7 @@ pub fn has_dir_segment(file: &str, dir_slash: &str) -> bool {
 
 #[inline]
 fn read_source(workspace: &Workspace, file: &str) -> Option<String> {
-    fs::read_to_string(workspace.source_path(file).ok()?).ok()
+    justless_core::text::read_regular_to_string(&workspace.source_path(file).ok()?).ok()
 }
 
 /// Lines a name search stops at.
@@ -1708,7 +1710,8 @@ fn js_command(workspace: &Workspace, index: &Index, file: &str) -> Option<(Strin
         let has = |name: &str| index.files.contains_key(&join_rel(dir, name));
         let pkg_rel = join_rel(dir, "package.json");
         if index.files.contains_key(&pkg_rel)
-            && let Ok(text) = fs::read_to_string(workspace.root.join(&pkg_rel))
+            && let Ok(text) =
+                justless_core::text::read_regular_to_string(&workspace.root.join(&pkg_rel))
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
         {
             let listed = |tool: &str| {
@@ -3956,6 +3959,7 @@ impl TypeGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     fn write_repo(files: &[(&str, &str)]) -> (TempDir, Workspace, Index) {

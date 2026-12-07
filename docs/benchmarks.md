@@ -708,6 +708,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 8 | 2026-12-07 | Diff labels for quoted and ` b/` names, oversized lockfiles, `git diff -C`, `find --glob ./X` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 9 | 2026-12-07 | Competitor gap: transcript search after compaction, closed on a probe with no code change | — | — | — | — | not rerun |
 | 10 | 2026-12-07 | Source reads within `max_file_bytes`; `cargo test` records keep 64 KiB of compiler errors; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 11 | 2026-12-07 | `review`, `map` and `test --affected` refuse named pipes and devices; `review` streams untracked files | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -772,6 +773,17 @@ Round 10 bounded two more reads from TODO item 1 and refreshed the competitor re
   - Its ranged shell reads of files over 600 lines fell from 21 to 4, while its `| head` cuts went from 33 to 28.
   - A counter labelled "auto-mode bounces after a hook rewrite" counted 14 in subagents. It counted every "classifier gave no verdict" error, and the hook leaves commands as written in auto mode, so it now reads "auto-mode classifier no-verdict errors".
 - **The gate** reads +0.0 KB.
+
+Round 11 took the reads the Round 10 review left without a guard, in `review`, `map` and `test --affected`:
+- **Hangs.** At HEAD, `test --affected --dry-run` waited until its 20-second timeout when an untracked `pytest.ini`, `deno.json` or `dart_test.yaml` was a named pipe. `review` did the same for an untracked symlink to a named pipe, since Git lists symlinks and `fs::read` followed them. Now all 31 reads of project files on these paths refuse a pipe or a device at once, and each probe finishes in under 0.2 s.
+- **Memory.** `review` read an untracked file whole and stored a number for every line: a 100 MB log of 50 million lines peaked at 490 MB, and a symlink to `/dev/zero` at 2 GB, until the probe's 3 GB address-space limit stopped it. It now counts lines in 64 KiB reads and treats a symlink as one line, as Git shows it, at 16 MB and 14 MB. The output for the 100 MB log is byte-identical.
+- **Selection.** A Dart, Deno, Gradle or .NET test configuration, or `.mvn/maven.config`, that exists but cannot be read now runs the whole suite with that reason, instead of a subset that assumes the file holds no rules. Other runner configuration, such as `pytest.ini`, still reads as absent, queued in TODO item 1. Regular files are read whole, with the same bytes, and every selection that changes grows:
+  - A configuration with text that is not UTF-8, or a directory of that name, now gives the full suite where it gave a subset.
+  - A `pytest.ini` symlinked to `/dev/null` now reads as absent, so the `addopts` of `pyproject.toml` apply and the command runs as given.
+  - `scripts/affected_benchmark.py` reports 0 missed failures, and `docs/decisions.md` records why no size cap applies here.
+- **Diagnostics since Round 10,** main session / subagents: 16 / 8 commands cut with `| head`, 7 / 2 of them at the limit; 2 / 3 ranged shell reads and 0 / 8 ranged Reads of files over 600 lines; 13 / 0 preview recoveries.
+- **The review** probed the first version and found that five Maven, Gradle and .NET reads gave a subset with no reason where they had hung. They now fall back like Dart and Deno. It also fuzzed the new untracked-file count against the old one on 200,000 inputs, with no difference.
+- **The gate** reads +0.0 KB: no replayed result touched these paths.
 
 Round 9 closed transcript search after compaction ([decisions](decisions.md#closed)):
 - **Scope.** The frozen corpus holds one compacted session, this loop's own. So the probe read every Claude Code transcript on the machine, across all of its projects, and printed totals only: 388 transcripts once this loop's two sessions and the job logs that share the `.jsonl` extension were left out.

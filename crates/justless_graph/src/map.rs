@@ -4296,7 +4296,7 @@ fn package_links(
     let facts = workspace
         .source_path(module)
         .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|path| justless_core::text::read_regular_to_string(&path).ok())
         .and_then(|source| parsers.parse(Grammar::Python, &source).ok());
     let mut found = Vec::new();
     for &(package, line) in imports {

@@ -301,7 +301,9 @@ struct PytestConfig {
 /// pytest's `python_files`, `testpaths` and `addopts` from the configuration in
 /// `directory`, checked in pytest's order, with testpaths made workspace-relative.
 fn pytest_options(workspace: &Workspace, directory: &str) -> Option<PytestConfig> {
-    let read = |name: &str| fs::read_to_string(workspace.root.join(directory).join(name)).ok();
+    let read = |name: &str| {
+        justless_core::text::read_regular_to_string(&workspace.root.join(directory).join(name)).ok()
+    };
     let ini = |name: &'static str, section: &str| {
         let text = read(name)?;
         let (files, paths) = ini_options(&text, section)?;
@@ -758,7 +760,7 @@ fn cargo_facts(
         let manifest = relative(package["manifest_path"].as_str().unwrap_or_default())
             .context("a Cargo package lies outside the Justless workspace")?;
         let dir = parent(&manifest).to_owned();
-        let document = fs::read_to_string(workspace.root.join(&manifest))
+        let document = justless_core::text::read_regular_to_string(&workspace.root.join(&manifest))
             .ok()
             .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
         let rust_package = package_index_name(&name);
@@ -1056,7 +1058,8 @@ pub fn detect(
             continue;
         }
         let directory = parent(file).to_owned();
-        let Ok(text) = fs::read_to_string(workspace.root.join(file)) else {
+        let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+        else {
             continue;
         };
         let Ok(json) = serde_json::from_str::<Value>(&text) else {
@@ -1229,8 +1232,23 @@ fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|word| (*word).to_owned()).collect()
 }
 
+/// Reads a test runner's configuration as a regular file. A file that does not
+/// exist is `Ok(None)`. Any other failure, such as a named pipe, a device or
+/// text that is not UTF-8, is the reason to run the whole suite, since the
+/// rules the file may hold are unknown.
+pub(crate) fn read_config(workspace: &Workspace, rel: &str) -> Result<Option<String>, String> {
+    match justless_core::text::read_regular_to_string(&workspace.root.join(rel)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "{rel} could not be read ({error}), so its test rules are unknown"
+        )),
+    }
+}
+
 fn contains(workspace: &Workspace, file: &str, needle: &str) -> bool {
-    fs::read_to_string(workspace.root.join(file)).is_ok_and(|text| text.contains(needle))
+    justless_core::text::read_regular_to_string(&workspace.root.join(file))
+        .is_ok_and(|text| text.contains(needle))
 }
 
 /// Directories holding a file whose name `named` accepts, leaving out those
@@ -1608,7 +1626,7 @@ fn has_test_dir(relative: &str) -> bool {
 /// Surefire configuration that changes which classes run.
 fn maven_facts(workspace: &Workspace, runner: &mut Runner) {
     let pom = join_rel(&runner.root, "pom.xml");
-    let Ok(text) = fs::read_to_string(workspace.root.join(&pom)) else {
+    let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(&pom)) else {
         runner.error = Some(format!("{pom} could not be read"));
         return;
     };
@@ -1620,7 +1638,8 @@ fn maven_facts(workspace: &Workspace, runner: &mut Runner) {
     // A parent POM in the repository can configure Surefire for this one.
     let mut texts = vec![(pom.clone(), text)];
     if let Some(parent_pom) = parent_pom(&texts[0].1, &runner.root)
-        && let Ok(parent_text) = fs::read_to_string(workspace.root.join(&parent_pom))
+        && let Ok(parent_text) =
+            justless_core::text::read_regular_to_string(&workspace.root.join(&parent_pom))
     {
         texts.push((parent_pom, parent_text));
     }
@@ -1639,9 +1658,15 @@ fn maven_facts(workspace: &Workspace, runner: &mut Runner) {
     }
     // `.mvn/maven.config` adds its options to every command line.
     let config = join_rel(&runner.root, ".mvn/maven.config");
-    if runner.selects.is_none()
-        && let Ok(text) = fs::read_to_string(workspace.root.join(&config))
-    {
+    let text = if runner.selects.is_none() {
+        read_config(workspace, &config).unwrap_or_else(|why| {
+            runner.selects = Some(why);
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(text) = text {
         let words: Vec<&str> = text.split_whitespace().collect();
         let joined = joined_properties(&words, &["-D"]);
         let words: Vec<&str> = joined.iter().map(String::as_str).collect();
@@ -1793,8 +1818,13 @@ fn surefire_setting(text: &str) -> Option<&'static str> {
 fn gradle_facts(workspace: &Workspace, runner: &mut Runner) {
     for name in ["settings.gradle", "settings.gradle.kts"] {
         let file = join_rel(&runner.root, name);
-        let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
-            continue;
+        let text = match read_config(workspace, &file) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(why) => {
+                runner.discovery.custom = Some(why);
+                continue;
+            }
         };
         let includes = text.lines().any(|line| {
             let line = line.trim();
@@ -1808,8 +1838,13 @@ fn gradle_facts(workspace: &Workspace, runner: &mut Runner) {
     }
     for name in ["build.gradle", "build.gradle.kts"] {
         let file = join_rel(&runner.root, name);
-        let Ok(text) = fs::read_to_string(workspace.root.join(&file)) else {
-            continue;
+        let text = match read_config(workspace, &file) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(why) => {
+                runner.discovery.custom = Some(why);
+                break;
+            }
         };
         let custom = [
             "includeTestsMatching",
@@ -1915,7 +1950,8 @@ fn project_file(name: &str) -> bool {
 /// Whether a project file builds a test project: it references the test SDK
 /// or a test framework, or says so.
 fn test_project(workspace: &Workspace, project: &str) -> bool {
-    let Ok(text) = fs::read_to_string(workspace.root.join(project)) else {
+    let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(project))
+    else {
         return false;
     };
     let lower = text.to_ascii_lowercase();
@@ -1935,7 +1971,7 @@ fn test_project(workspace: &Workspace, project: &str) -> bool {
 /// rather than VSTest. Its frameworks read `--filter` differently, or not
 /// at all, and it fails a run that matched no test.
 fn testing_platform(workspace: &Workspace, file: &str) -> bool {
-    let Ok(text) = fs::read_to_string(workspace.root.join(file)) else {
+    let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(file)) else {
         return false;
     };
     let lower = text.to_ascii_lowercase();
@@ -1956,7 +1992,8 @@ fn testing_platform(workspace: &Workspace, file: &str) -> bool {
 /// or one project, as directories in `runner.discovery.dirs`.
 fn dotnet_target(workspace: &Workspace, index: &Index, target: &str, runner: &mut Runner) {
     let projects: Vec<String> = if target.ends_with(".sln") || target.ends_with(".slnx") {
-        let Ok(text) = fs::read_to_string(workspace.root.join(target)) else {
+        let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(target))
+        else {
             runner.error = Some(format!("{target} could not be read"));
             return;
         };
@@ -2011,10 +2048,14 @@ fn dotnet_target(workspace: &Workspace, index: &Index, target: &str, runner: &mu
     // filter languages differ.
     for name in ["global.json", "dotnet.config"] {
         let file = join_rel(&runner.root, name);
-        if contains(workspace, &file, "Microsoft.Testing.Platform") {
-            runner.discovery.custom = Some(format!(
-                "{file} selects Microsoft.Testing.Platform, whose filter options depend on the test framework"
-            ));
+        match read_config(workspace, &file) {
+            Ok(Some(text)) if text.contains("Microsoft.Testing.Platform") => {
+                runner.discovery.custom = Some(format!(
+                    "{file} selects Microsoft.Testing.Platform, whose filter options depend on the test framework"
+                ));
+            }
+            Ok(_) => {}
+            Err(why) => runner.discovery.custom = Some(why),
         }
     }
 }
@@ -3431,10 +3472,11 @@ fn resolve_script(
 /// or `playwright test` script is resolved directly with its flags; anything
 /// else is run unchanged.
 fn script_runner(workspace: &Workspace, cwd: &str, program: &str, base: Vec<String>) -> Runner {
-    let script = fs::read_to_string(workspace.root.join(cwd).join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|json| json["scripts"]["test"].as_str().map(str::to_owned));
+    let script =
+        justless_core::text::read_regular_to_string(&workspace.root.join(cwd).join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|json| json["scripts"]["test"].as_str().map(str::to_owned));
     if let Some(script) = script.as_deref() {
         match resolve_script(cwd, script, true) {
             Ok(Some(runner)) => return runner,
@@ -5653,6 +5695,43 @@ pub fn merge_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_config_reads_as_absent_only_when_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = Workspace {
+            root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_path_buf(),
+        };
+        fs::write(dir.path().join("plain.ini"), "[pytest]\n").unwrap();
+        fs::write(dir.path().join("latin1.ini"), b"caf\xe9\n").unwrap();
+        fs::create_dir(dir.path().join("folder.json")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe.json"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(read_config(&workspace, "missing.ini"), Ok(None));
+        assert_eq!(
+            read_config(&workspace, "plain.ini"),
+            Ok(Some("[pytest]\n".to_owned()))
+        );
+        for (rel, error) in [
+            ("pipe.json", "not a regular file"),
+            ("folder.json", "not a regular file"),
+            ("latin1.ini", "stream did not contain valid UTF-8"),
+        ] {
+            assert_eq!(
+                read_config(&workspace, rel),
+                Err(format!(
+                    "{rel} could not be read ({error}), so its test rules are unknown"
+                )),
+            );
+        }
+    }
 
     #[test]
     fn cargo_names_pair_with_their_binaries() {

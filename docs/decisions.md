@@ -29,6 +29,7 @@ LLM summarization or retrieval, telemetry, client-side rewriting of earlier requ
 
 | Idea | Reason |
 | --- | --- |
+| A size cap on the files `test --affected` and `review` read | Round 11 (2026-12-07) made these reads refuse named pipes and devices, which hung or grew without bound, and left regular files read whole. A cap at `max_file_bytes` would change which tests run: a refused configuration or source file reads as absent at most call sites, so a larger file could narrow the selection. A regular file is bounded by the disk, and `review` counts an untracked file's lines in a stream, so the case that grew memory fastest (8 bytes per line of a large untracked log) is bounded already. |
 | Compacting failed or stderr-bearing results | Claude Code's `PostToolUseFailure` accepts only `additionalContext`, so a failed result cannot be replaced; failed Bash results are about 1% of Bash bytes. |
 | Rerun delta | 60 repeats, 0.11 MB of 14.6 MB; routed runs already print `Output unchanged since`. |
 | Session excerpt dedupe in pack, lookup and context | Superseded by changed-since-last-read; all their output is 0.56 MB. |

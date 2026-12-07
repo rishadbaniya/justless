@@ -505,7 +505,7 @@ impl<'a> Texts<'a> {
                 .workspace
                 .source_path(file)
                 .ok()
-                .and_then(|path| fs::read_to_string(path).ok());
+                .and_then(|path| justless_core::text::read_regular_to_string(&path).ok());
             self.cache.insert(file.to_owned(), text);
         }
         self.cache[file].as_deref()
@@ -1294,7 +1294,8 @@ fn file_trigger(
             .cargo
             .as_ref()
             .is_some_and(|cargo| cargo.root_manifest == file);
-        let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+        let text = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+            .unwrap_or_default();
         let single = runner
             .cargo
             .as_ref()
@@ -1418,7 +1419,8 @@ fn polyglot_trigger(
                 ),
             ));
         }
-        let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+        let text = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+            .unwrap_or_default();
         if let Some(base) = abstract_types(&text).into_iter().next() {
             return Some(Reason::new(
                 "test-config",
@@ -3278,20 +3280,14 @@ fn plan_runner(
     // configuration (`dart_test.yaml` or `deno.json`/`deno.jsonc`) would exclude
     // or miss custom-matched test paths.
     if runner.kind == Kind::DartTest
-        && let Some(cfg) = dart_custom_test_config(workspace, runner)
+        && let Some(why) = dart_custom_test_config(workspace, runner)
     {
-        reasons.push(Reason::new(
-            "test-config",
-            format!("{cfg} configures custom Dart test discovery or tag filters"),
-        ));
+        reasons.push(Reason::new("test-config", why));
     }
     if runner.kind == Kind::DenoTest
-        && let Some(cfg) = deno_custom_test_config(workspace, index, runner)
+        && let Some(why) = deno_custom_test_config(workspace, index, runner)
     {
-        reasons.push(Reason::new(
-            "test-config",
-            format!("{cfg} configures custom Deno test include/exclude rules"),
-        ));
+        reasons.push(Reason::new("test-config", why));
     }
     // C#, Java, Kotlin, PHP, Elixir and Swift runners: projects that each run
     // their own tests, test discovery configured past what Justless reads,
@@ -3402,10 +3398,14 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
 }
 
 /// Checks if `<runner.root>/dart_test.yaml` defines custom test paths, filename
-/// globs, or tag inclusion/exclusion rules that change what `dart test` runs.
+/// globs, or tag inclusion/exclusion rules that change what `dart test` runs,
+/// and returns the reason to run the whole suite.
 fn dart_custom_test_config(workspace: &Workspace, runner: &Runner) -> Option<String> {
     let rel = join_rel(&runner.root, "dart_test.yaml");
-    let text = fs::read_to_string(workspace.root.join(&rel)).ok()?;
+    let text = match crate::runners::read_config(workspace, &rel) {
+        Ok(text) => text?,
+        Err(why) => return Some(why),
+    };
     let custom = text.lines().any(|raw| {
         if raw.starts_with([' ', '\t', '#']) {
             return false;
@@ -3416,12 +3416,13 @@ fn dart_custom_test_config(workspace: &Workspace, runner: &Runner) -> Option<Str
             || line.starts_with("include_tags:")
             || line.starts_with("exclude_tags:")
     });
-    custom.then_some(rel)
+    custom.then(|| format!("{rel} configures custom Dart test discovery or tag filters"))
 }
 
 /// Checks if `<runner.root>/deno.json` or `deno.jsonc` configures custom test
 /// `include`/`exclude` rules (or a top-level `exclude` matching indexed Deno
-/// test files) that change what `deno test` discovers.
+/// test files) that change what `deno test` discovers, and returns the reason to
+/// run the whole suite.
 fn deno_custom_test_config(
     workspace: &Workspace,
     index: &Index,
@@ -3429,8 +3430,10 @@ fn deno_custom_test_config(
 ) -> Option<String> {
     for name in ["deno.json", "deno.jsonc"] {
         let rel = join_rel(&runner.root, name);
-        let Ok(text) = fs::read_to_string(workspace.root.join(&rel)) else {
-            continue;
+        let text = match crate::runners::read_config(workspace, &rel) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(why) => return Some(why),
         };
         let cleaned = strip_jsonc(&text);
         let Ok(json) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
@@ -3441,7 +3444,9 @@ fn deno_custom_test_config(
             .and_then(serde_json::Value::as_object)
             .is_some_and(|test| test.contains_key("include") || test.contains_key("exclude"))
         {
-            return Some(rel);
+            return Some(format!(
+                "{rel} configures custom Deno test include/exclude rules"
+            ));
         }
         if let Some(excludes) = json.get("exclude").and_then(serde_json::Value::as_array) {
             let matches_test = excludes.iter().filter_map(|v| v.as_str()).any(|entry| {
@@ -3461,7 +3466,9 @@ fn deno_custom_test_config(
                 })
             });
             if matches_test {
-                return Some(rel);
+                return Some(format!(
+                    "{rel} configures custom Deno test include/exclude rules"
+                ));
             }
         }
     }
@@ -4727,7 +4734,8 @@ fn class_plan(
             {
                 continue;
             }
-            let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+            let text = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+                .unwrap_or_default();
             if let Some(class) = holders.iter().find(|class| {
                 text.lines()
                     .any(|line| justless_graph::impact::has_word(line, class))
@@ -4745,7 +4753,8 @@ fn class_plan(
     for (file, hit) in &chosen {
         let classes = test_classes(index, runner, file)
             .map_err(|why| Reason::new("ambiguous-filter", why))?;
-        let text = fs::read_to_string(workspace.root.join(file)).unwrap_or_default();
+        let text = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+            .unwrap_or_default();
         let bases = abstract_types(&text);
         // Classes whose nested classes hold tests a class filter may drop.
         let nested = match (runner.kind, &runner.discovery.nested) {
@@ -5693,6 +5702,144 @@ mod tests {
             fr.steps[0].argv,
             ["flutter", "test", "test/counter_test.dart"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_config_that_cannot_be_read_runs_the_whole_suite_without_blocking() {
+        // Files, the configuration made a named pipe, the changed file, a label.
+        type Project<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
+        let projects: [Project; 4] = [
+            (
+                &[
+                    ("deno.json", "{ \"tasks\": {} }\n"),
+                    (
+                        "src/calc.ts",
+                        "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+                    ),
+                    (
+                        "src/calc_test.ts",
+                        "import { add } from './calc.ts';\nDeno.test('add', () => {\n  add(1, 2);\n});\n",
+                    ),
+                    ("src/other_test.ts", "Deno.test('other', () => {});\n"),
+                ],
+                "deno.jsonc",
+                "src/calc.ts",
+                "deno",
+            ),
+            (
+                &[
+                    (
+                        "pubspec.yaml",
+                        "name: demo\ndev_dependencies:\n  test: any\n",
+                    ),
+                    (
+                        "lib/calc.dart",
+                        "int add(int a, int b) {\n  return a + b;\n}\n",
+                    ),
+                    (
+                        "test/calc_test.dart",
+                        "import 'package:demo/calc.dart';\nvoid main() {\n  test('add', () {\n    add(1, 2);\n  });\n}\n",
+                    ),
+                    (
+                        "test/other_test.dart",
+                        "void main() {\n  test('other', () {});\n}\n",
+                    ),
+                ],
+                "dart_test.yaml",
+                "lib/calc.dart",
+                "dart",
+            ),
+            (
+                &[
+                    (
+                        "pom.xml",
+                        "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>calc</artifactId>\n  <version>1</version>\n</project>\n",
+                    ),
+                    (
+                        "src/main/java/com/acme/Calc.java",
+                        "package com.acme;\n\npublic class Calc {\n    public int add(int a, int b) {\n        return a + b;\n    }\n}\n",
+                    ),
+                    (
+                        "src/test/java/com/acme/CalcTest.java",
+                        "package com.acme;\n\nimport org.junit.jupiter.api.Test;\n\nclass CalcTest {\n    @Test\n    void adds() {\n        new Calc().add(1, 2);\n    }\n}\n",
+                    ),
+                    (
+                        "src/test/java/com/acme/OtherTest.java",
+                        "package com.acme;\n\nimport org.junit.jupiter.api.Test;\n\nclass OtherTest {\n    @Test\n    void works() {}\n}\n",
+                    ),
+                ],
+                ".mvn/maven.config",
+                "src/main/java/com/acme/Calc.java",
+                "maven",
+            ),
+            (
+                &[
+                    ("build.gradle", "plugins {\n    id 'java'\n}\n"),
+                    (
+                        "src/main/java/com/acme/Calc.java",
+                        "package com.acme;\n\npublic class Calc {\n    public int add(int a, int b) {\n        return a + b;\n    }\n}\n",
+                    ),
+                    (
+                        "src/test/java/com/acme/CalcTest.java",
+                        "package com.acme;\n\nimport org.junit.jupiter.api.Test;\n\nclass CalcTest {\n    @Test\n    void adds() {\n        new Calc().add(1, 2);\n    }\n}\n",
+                    ),
+                    (
+                        "src/test/java/com/acme/OtherTest.java",
+                        "package com.acme;\n\nimport org.junit.jupiter.api.Test;\n\nclass OtherTest {\n    @Test\n    void works() {}\n}\n",
+                    ),
+                ],
+                "settings.gradle",
+                "src/main/java/com/acme/Calc.java",
+                "gradle",
+            ),
+        ];
+        for (files, config, changed, label) in projects {
+            let (dir, workspace) = git_repo(files);
+            let source = dir.path().join(changed);
+            let text = fs::read_to_string(&source).unwrap();
+            fs::write(&source, text.replace("a + b", "b + a")).unwrap();
+            let pipe = dir.path().join(config);
+            fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let plan = plan_for(&workspace, None, false);
+                let runner = &plan.runners[0];
+                let reasons = runner
+                    .reasons
+                    .iter()
+                    .map(|reason| reason.message.clone())
+                    .collect::<Vec<_>>();
+                let _ = tx.send((runner.mode, reasons));
+                drop(dir);
+            });
+            let (mode, reasons) = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(result) => result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("{label}: selection blocked on a named pipe")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("{label}: selection panicked")
+                }
+            };
+            // The whole suite runs, as the base command would run it.
+            assert!(
+                matches!(mode, Mode::Full | Mode::Command),
+                "{label}: {mode:?} {reasons:?}"
+            );
+            let why = format!(
+                "{config} could not be read (not a regular file), so its test rules are unknown"
+            );
+            assert!(
+                reasons.iter().any(|reason| reason.contains(&why)),
+                "{label}: {reasons:?}"
+            );
+        }
     }
 
     #[test]

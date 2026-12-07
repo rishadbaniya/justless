@@ -351,6 +351,7 @@ fn collect_diff(workspace: &Workspace, since: &Since) -> Result<Vec<FileDiff>> {
     // and untracked files. For normal Head / Base, pick up untracked files.
     if !matches!(since, Since::Staged) {
         let mut seen: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+        let max_file_bytes = workspace.settings()?.max_file_bytes;
         let ls = workspace.git(&[
             "ls-files",
             "--others",
@@ -368,16 +369,13 @@ fn collect_diff(workspace: &Workspace, since: &Since) -> Result<Vec<FileDiff>> {
             if !seen.insert(rel.to_owned()) {
                 continue;
             }
-            let full = workspace.root.join(rel);
-            let Ok(bytes) = fs::read(&full) else {
+            let Some(Untracked {
+                binary,
+                lines: line_count,
+                bytes,
+            }) = untracked_shape(&workspace.root.join(rel))
+            else {
                 continue;
-            };
-            let binary = bytes.iter().take(8192).any(|&b| b == 0);
-            let line_count = if binary || bytes.is_empty() {
-                0
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                text.lines().count()
             };
             let hunks = if !binary && line_count > 0 {
                 vec![ParsedHunk {
@@ -386,7 +384,13 @@ fn collect_diff(workspace: &Workspace, since: &Since) -> Result<Vec<FileDiff>> {
                     new_start: 1,
                     new_count: line_count,
                     deleted: 0,
-                    added_lines: (1..=line_count).collect(),
+                    // Lines map to indexed symbols, and the index holds no file
+                    // over `max_file_bytes`, so a larger file keeps only its count.
+                    added_lines: if bytes <= max_file_bytes {
+                        (1..=line_count).collect()
+                    } else {
+                        Vec::new()
+                    },
                     rem_lines: Vec::new(),
                     has_block_comment_open: false,
                     deleted_after: 0,
@@ -417,6 +421,61 @@ fn collect_diff(workspace: &Workspace, since: &Since) -> Result<Vec<FileDiff>> {
 
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// What Git's diff shows for an untracked path.
+struct Untracked {
+    binary: bool,
+    lines: usize,
+    bytes: u64,
+}
+
+/// Reads an untracked path in bounded memory and without following a symlink.
+/// A symlink is one line, its target, as Git stores it. A regular file is
+/// binary when its first 8 KiB hold a NUL byte; otherwise its lines are counted
+/// as `str::lines` counts them, within the length it had when opened. Anything
+/// else, such as a named pipe, is left out.
+fn untracked_shape(path: &Path) -> Option<Untracked> {
+    use std::io::{BufRead, Read};
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        return Some(Untracked {
+            binary: false,
+            lines: 1,
+            bytes: target.as_os_str().len() as u64,
+        });
+    }
+    let file = justless_core::text::open_regular_nofollow(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let mut reader = io::BufReader::with_capacity(64 << 10, file.take(bytes));
+    let (mut lines, mut seen, mut last) = (0, 0usize, b'\n');
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let Some(&end) = chunk.last() else {
+            break;
+        };
+        if seen < 8192 && chunk[..chunk.len().min(8192 - seen)].contains(&0) {
+            return Some(Untracked {
+                binary: true,
+                lines: 0,
+                bytes,
+            });
+        }
+        lines += chunk.iter().filter(|&&byte| byte == b'\n').count();
+        (seen, last) = (seen.saturating_add(chunk.len()), end);
+        let used = chunk.len();
+        reader.consume(used);
+    }
+    Some(Untracked {
+        binary: false,
+        lines: lines + usize::from(last != b'\n'),
+        bytes,
+    })
 }
 
 fn parse_unified_diff(patch: &str) -> Vec<FileDiff> {
@@ -1001,7 +1060,8 @@ fn js_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, S
         };
         let pkg_rel = rel_path("package.json");
         if index.files.contains_key(&pkg_rel)
-            && let Ok(text) = fs::read_to_string(workspace.root.join(&pkg_rel))
+            && let Ok(text) =
+                justless_core::text::read_regular_to_string(&workspace.root.join(&pkg_rel))
             && let Ok(pkg) = serde_json::from_str::<Value>(&text)
         {
             let listed = |tool: &str| {
@@ -3100,6 +3160,48 @@ mod tests {
         git(root, &["add", "."]);
         git(root, &["commit", "-m", "initial"]);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_paths_are_read_as_git_shows_them_without_following_links() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let shape = |name: &str| untracked_shape(&at(name)).map(|u| (u.binary, u.lines));
+        let mut late_nul = vec![b'x'; 8192];
+        late_nul.extend(b"\0\n");
+        let texts: [(&str, Vec<u8>); 6] = [
+            ("empty", Vec::new()),
+            ("crlf", b"a\r\nb".to_vec()),
+            ("blank_end", b"a\n\n".to_vec()),
+            ("late_nul", late_nul),
+            // Longer than one 64 KiB read, so lines are counted across reads.
+            ("long", "line\n".repeat(20_000).into_bytes()),
+            (
+                "no_end",
+                format!("{}tail", "x\n".repeat(40_000)).into_bytes(),
+            ),
+        ];
+        for (name, bytes) in &texts {
+            fs::write(at(name), bytes).unwrap();
+            let lines = String::from_utf8_lossy(bytes).lines().count();
+            assert_eq!(shape(name), Some((false, lines)), "{name}");
+        }
+        fs::write(at("early_nul"), b"a\n\0b\n").unwrap();
+        assert_eq!(shape("early_nul"), Some((true, 0)));
+        let made = std::process::Command::new("mkfifo")
+            .arg(at("pipe"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(shape("pipe"), None);
+        // A symlink is one line, its target, and is never followed.
+        std::os::unix::fs::symlink(at("pipe"), at("to_pipe")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", at("to_zero")).unwrap();
+        std::os::unix::fs::symlink(at("long"), at("to_long")).unwrap();
+        for link in ["to_pipe", "to_zero", "to_long"] {
+            assert_eq!(shape(link), Some((false, 1)), "{link}");
+        }
     }
 
     #[test]
