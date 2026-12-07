@@ -721,6 +721,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 21 | 2026-12-07 | Competitor gap: repeated output returned as a pointer, closed on a probe of the transcripts | — | — | — | — | not rerun |
 | 22 | 2026-12-07 | `init --global` writes Gemini CLI's hooks under `GEMINI_CLI_HOME`, not `GEMINI_CONFIG_DIR`, and removal cleans hooks set up there before | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 23 | 2026-12-07 | Rust calls through a module's re-export link to the definition | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 24 | 2026-12-07 | Closed whole functions as search results (Probe) and the one-call symbol card (tilth) on a transcript probe; no code changed | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -807,6 +808,15 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 24 was a competitor-gap round. It probed the two gaps from Probe and tilth on the frozen corpus and closed both ([decisions](decisions.md#closed)):
+- **The probe.** It looked at what symbol-shaped searches followed by a read cost, against one call that returns the symbol's definitions.
+- **Already shipped.** 95 of the 106 searches whose reads opened the defining file already named that file, where `expand FILE SYMBOL` returns the definition in one call. A new command would gain at most about 38 KB, 0.3%.
+- **The adoption gap.** Those 106 chains cost 761 KB in 264 calls, against 220 KB in 106 calls of `expand`. That is now in TODO item 5, which is about agents choosing Justless's commands.
+- **The probe's own fix.** A first version counted only files named in a search's output, so a grep of one file, which prints no names, could never be followed by a read of it. It found 40 such chains, against 106 once the command's own paths count.
+- **Claude Code's `REPL` tool** appears in none of about 10,200 tool calls here, so it stays open until transcripts show it.
+- **Diagnostics since Round 23,** main session only: 14 Bash calls, 5 through Justless; 3 cut with `| head`; 1 symbol-shaped grep.
+- **The gate** is unchanged, as no code changed.
 
 Round 23 took the largest function-call gap in TODO item 2, calls through a re-export:
 - **The bug.** A Rust path was looked up through the imports of the module where it started, never those of a module it went through. So `history::human_bytes`, where `history` holds `pub use justless_core::text::human_bytes;`, linked to nothing, whether written in full or imported. A test that reached such a function only through those callers could be left out of `test --affected`.

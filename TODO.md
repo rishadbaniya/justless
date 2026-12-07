@@ -30,7 +30,7 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
 4. **Ranged Reads of large files.**
    - **Problem.** Reads of files over 600 lines returned 5.3 MB in the corpus, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges, 655 of them by subagents (4.5 MB).
    - **Measure first.** Price paging against an outline plus `expand` on the corpus. Subagents that had the Justless block in context barely used it ([decisions](docs/decisions.md#closed)), so whatever is built should work without the agent choosing it.
-5. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
+5. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike. What it could reach (Round 24, frozen corpus): 106 symbol-shaped searches were followed by reads of the file that defines the symbol, 761 KB in 264 calls, where `expand FILE SYMBOL` would have returned the definitions, 220 KB in 106 calls; 95 of those searches already named the file.
 6. **Budgets that learn from targeted recoveries.**
    - **Problem.** Agents recover clipped previews with `log --from/--to` or `search` on the next call, but budgets grow only on full reopenings.
    - **Fix.** Count targeted replays too. Keep whole hunks for `git show`, and give per-file counts for grep.
@@ -44,8 +44,7 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
     - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
     - From the Round 20 refresh (each source checked on 2026-12-07):
       - **Output replacement after the run for Gemini CLI and Copilot CLI.** Both hooks can now replace a tool's result (Gemini's AfterTool `tailToolCallRequest`, Copilot's postToolUse `modifiedResult`), where Justless only rewrites their commands. As with Claude Code's `updatedToolOutput`, this would reach reads, searches and piped commands. Needs recorded payloads, since the clients cannot run here.
-      - **Whole functions as search results within a budget** (Probe), and one call that gives a symbol's signature, callers, callees and tests (tilth). Compare with `query` and `pack` on the corpus's symbol-shaped greps.
-      - Claude Code's experimental Code Mode runs tools from a `REPL` tool, which hooks that match only Bash and Read do not see.
+      - Claude Code's experimental Code Mode runs tools from a `REPL` tool, which hooks that match only Bash and Read do not see. None of about 10,200 tool calls in this project's transcripts used it (Round 24), so it cannot be measured here; revisit when transcripts show it.
       - Not taken: narsil-mcp's neural search and GitNexus's wiki and chat, which need embeddings or an LLM.
     - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).
 11. **Later.**
