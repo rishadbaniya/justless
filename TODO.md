@@ -20,28 +20,32 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
      - `.\` on Windows is not anchored.
      - Headers written with `--no-prefix` or `diff.mnemonicPrefix` (`i/`, `w/`) are still split at the last ` b/`.
      - The lockfile reader (`lockdiff::diff_section_path`) does not take the `rename to` correction, so a lockfile renamed inside a folder named like `plan b/` gets no description. This fails safe.
-2. **Hook overhead.**
+2. **Rust links that syntax can still resolve** (measured against rust-analyzer in Round 18; [decisions](docs/decisions.md#closed), SCIP import). Check cache invalidation when the extracted facts change.
+   - A method call on a local bound by `let x = Owner::f(..)`: 1,651 of the 3,163 missed method-call sites. Link it as certain where `f`'s indexed signature returns `Self` or `Owner`, and as inferred otherwise; `Type { .. }` bindings already link.
+   - A function called through a module that re-exports it (`short`, `human_bytes`) or through a renamed import (`plural`): 345 of the 613 missed function sites.
+   - Precision: 563 of 887 certain `reference` links are local variables or parameters named like the function, and 72% of the 1,161 unconfirmed possible links go to `Index::path`, `Group::code` and `Project::success`, named like standard-library methods. Both can widen `test --affected` subsets.
+3. **Hook overhead.**
    - **Problem.** 95% of pre-command hook calls change nothing. In the transcripts the hook took 233 s in total, with lock waits up to 6.1 s. Wrapping `cargo fmt`, `git add`, `cp` or `sed -i` saves nothing.
    - **Fix.** Answer a no-op without the activity lock, and leave alone commands that change files or print nothing.
-3. **Ranged Reads of large files.**
+4. **Ranged Reads of large files.**
    - **Problem.** Reads of files over 600 lines returned 5.3 MB in the corpus, 37% of all tool-result bytes. The Read hook passed 731 of those 749 Reads through whole as ranges, 655 of them by subagents (4.5 MB).
    - **Measure first.** Price paging against an outline plus `expand` on the corpus. Subagents that had the Justless block in context barely used it ([decisions](docs/decisions.md#closed)), so whatever is built should work without the agent choosing it.
-4. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
-5. **Budgets that learn from targeted recoveries.**
+5. **Narrow the "To trace a symbol" tip.** It fired 23 times in the local transcripts and was never followed by `query`, `map`, `pack` or `context` within 10 calls. 20 of the 23 greps were not symbol searches in source. Add it only to symbol-shaped greps of source, without per-agent state and with a test, and treat `agy_maybe_queue_grep_hint` alike.
+6. **Budgets that learn from targeted recoveries.**
    - **Problem.** Agents recover clipped previews with `log --from/--to` or `search` on the next call, but budgets grow only on full reopenings.
    - **Fix.** Count targeted replays too. Keep whole hunks for `git show`, and give per-file counts for grep.
-6. **Honest `stats`.**
+7. **Honest `stats`.**
    - Add `--session` and `--since`.
    - Label temporary `--root` runs, and show referenced file sizes as sizes.
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
-7. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
-8. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-9. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
-    - **SCIP import** (jCodeMunch): compiler-verified references where Justless marks a link "possible".
+8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
+9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
+10. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
     - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
-    - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 8 is the opt-in version).
-10. **Later.**
+    - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).
+11. **Later.**
     - `query --deps`, for symbols in installed dependencies.
+    - SCIP import for the languages other than Rust, unmeasured: no indexer for them is installed here (Round 18).
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.
     - `map --cycles` combined with `--html`.

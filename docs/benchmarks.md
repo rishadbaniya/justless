@@ -715,6 +715,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 15 | 2026-12-07 | Competitor gap: budgets tied to context-window fill, closed on a probe with no code change | — | — | — | — | not rerun |
 | 16 | 2026-12-07 | `test` runs the given command as the full suite when the code index cannot open | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 17 | 2026-12-07 | `test` redacts failing names and messages from the logs; `cargo test` error counts leave out closing lines | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 18 | 2026-12-07 | Competitor gap: SCIP import, closed on a probe against rust-analyzer with native fixes queued | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -800,6 +801,15 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **The recount.** A second agent recounted every figure from the definitions alone, on live data. It agreed on every share and size, and corrected three counts: one more subagent, two more listed skills (one is always written with an alias, which the first parser missed), and one more bundled skill.
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
+- **The gate** was not rerun, since no code changed.
+
+Round 18 closed SCIP import ([decisions](decisions.md#closed)), the top gap from the Round 10 refresh:
+- **Scope.** This repository's Rust, with rust-analyzer's LSIF export, made locally in 70 s, as ground truth: each workspace function or method it finds referenced, its reference sites outside `use` declarations, against the incoming links `query` prints, by file and line.
+- **What it found.** Of 33,341 sites, Justless found 82.9% as certain and 5.7% as possible and missed 11.3%: 2.4% of function sites and 41% of method sites. 97.9% of certain links and 62% of possible links are real. Half the missed method calls are on a local bound by `let x = Owner::f(..)`, and most missed function sites go through a re-export or a renamed import. 563 of 887 certain `reference` links are locals named like the function.
+- **Use.** Agents here typed `query` 21 times against 1,097 symbol-shaped greps; 8 of the 21 were followed by a grep for the same name within 5 calls. In a disposable clone, editing a method whose direct test callers Justless misses still selected those tests through possible name links, so the misses cost precision of `test --affected`, not missed tests, in that probe.
+- **The recount.** A second agent wrote its own comparison from the definitions alone and ran it on all 6,166 symbols, which gave the figures above. The first count, a sample of 400, read 6.4% missed and 29% of method sites: it skipped names whose list of definitions `query` cut short, which are the shared method names, so it was biased toward unique names. Its first runs also counted parameters declared on a function's signature line as the function, and treated ambiguous names as missing; both were fixed before the recount.
+- **Why it closed.** SCIP needs an indexer per language, rebuilt after each edit, for gaps that syntax can mostly close: the three fixes are queued as TODO item 2. Languages other than Rust are unmeasured here.
+- **Diagnostics since Round 17,** main session / subagents: 52 / 30 Bash calls, 8 / 8 through Justless; 14 / 0 cut with `| head`, 6 at the limit; 6 / 0 ranged shell reads of files over 600 lines; 23 `query` calls, 13 / 10, from the probe itself.
 - **The gate** was not rerun, since no code changed.
 
 Round 17 finished the security item left from the Round 10 and Round 14 reviews:
