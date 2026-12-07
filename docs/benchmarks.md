@@ -709,6 +709,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 9 | 2026-12-07 | Competitor gap: transcript search after compaction, closed on a probe with no code change | — | — | — | — | not rerun |
 | 10 | 2026-12-07 | Source reads within `max_file_bytes`; `cargo test` records keep 64 KiB of compiler errors; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 11 | 2026-12-07 | `review`, `map` and `test --affected` refuse named pipes and devices; `review` streams untracked files | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 12 | 2026-12-07 | Competitor gap: an audit of what every request carries, closed on a probe with no code change | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -784,6 +785,17 @@ Round 11 took the reads the Round 10 review left without a guard, in `review`, `
 - **Diagnostics since Round 10,** main session / subagents: 16 / 8 commands cut with `| head`, 7 / 2 of them at the limit; 2 / 3 ranged shell reads and 0 / 8 ranged Reads of files over 600 lines; 13 / 0 preview recoveries.
 - **The review** probed the first version and found that five Maven, Gradle and .NET reads gave a subset with no reason where they had hung. They now fall back like Dart and Deno. It also fuzzed the new untracked-file count against the old one on 200,000 inputs, with no difference.
 - **The gate** reads +0.0 KB: no replayed result touched these paths.
+
+Round 12 closed the audit of what every request carries ([decisions](decisions.md#closed)), the top gap from the Round 10 refresh:
+- **Scope.** Claude Code records what a session starts with as attachments before the first request: the skill listing, instruction files, MCP server instructions, the agent listing and session context. The probe read all 435 transcripts on the machine, across all of its projects, and printed totals only. A component's weight is its estimated tokens, at Justless's prose ratio, times the session's requests, against the prompt tokens the API reported. It is a share of prompt tokens, not of spend.
+- **What it found:**
+  - The skill listing is 18–19 KB, 1.9–3.9% of prompt tokens, in all 14 main sessions and 411 of 418 subagents. The few subagents without one started 14,000–32,000 tokens smaller, so the listing reaches them too.
+  - Project instructions are 0.1–1.9%, and Justless's block, 0.4 KB, is 0.03–0.08% where it is installed.
+  - 34 of 36 listed skills were never invoked, 97% of the listing's bytes. The latest listing splits into 14 plugin skills (10.0 KB), 17 bundled ones (8.4 KB) and 1 user skill (0.4 KB).
+- **The recount.** A second agent recounted every figure from the definitions alone, on live data. It agreed on every share and size, and corrected three counts: one more subagent, two more listed skills (one is always written with an alias, which the first parser missed), and one more bundled skill.
+- **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
+- **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
+- **The gate** was not rerun, since no code changed.
 
 Round 9 closed transcript search after compaction ([decisions](decisions.md#closed)):
 - **Scope.** The frozen corpus holds one compacted session, this loop's own. So the probe read every Claude Code transcript on the machine, across all of its projects, and printed totals only: 388 transcripts once this loop's two sessions and the job logs that share the `.jsonl` extension were left out.
