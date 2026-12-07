@@ -251,8 +251,9 @@ A Maven, Gradle, `dotnet test`, PHPUnit, `mix test` or `swift test` subset runs 
 | `unknown-runner` | The command is not one Justless can narrow, such as `make test` |
 | `runner-facts` | `cargo metadata` failed, a detected runner is not installed, or a project file it needs cannot be read, such as a PHPUnit configuration with no test suites |
 | `no-git` | The project is not a Git checkout |
+| `index` | The code index cannot open, for example because `.justlessignore` is over 64 KiB, so no subset can be chosen; the header reads `no code index, so the full suite runs` instead of counting changes, and `--base` is still checked. Plain `test` runs the given command too, with this reason. Without a command, `test` stops with the index error, since it finds runners in the index |
 
-Each reason is printed with its message on the runner line and in `--dry-run`. `--no-fallback` keeps the subset instead and labels it `low-confidence subset (CODES)`, or `build only, low confidence (CODES)` when no test reaches the change. Documentation, `README*`, `CHANGELOG*`, `LICENSE*`, `.gitignore`, `.github/` and agent instruction files that no code mentions have no test impact, and a change to them alone runs nothing.
+Each reason is printed with its message on the runner line and in `--dry-run`. `--no-fallback` keeps the subset instead and labels it `low-confidence subset (CODES)`, or `build only, low confidence (CODES)` when no test reaches the change. Where no subset exists, under `index`, `no-git`, `unknown-runner` or `runner-facts`, the full suite runs anyway. Documentation, `README*`, `CHANGELOG*`, `LICENSE*`, `.gitignore`, `.github/` and agent instruction files that no code mentions have no test impact, and a change to them alone runs nothing.
 
 ### Output, exit status and records
 

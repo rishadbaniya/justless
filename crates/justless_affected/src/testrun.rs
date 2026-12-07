@@ -132,10 +132,36 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
         .map(|reference| compare::resolve(workspace, reference))
         .transpose()?;
     let settings = workspace.settings()?;
-    let index = Index::open(workspace)?;
-    let runners = runners::detect(workspace, &index, command.as_deref())?;
     let affected = matches.is_present("affected");
-    let plan = if affected {
+    // Without the index no subset can be chosen and no runner found, but a command
+    // that was given still runs, as the full suite with the reason.
+    let (index, unavailable) = match Index::open(workspace) {
+        Ok(index) => (index, None),
+        Err(error) if command.is_some() => {
+            let why = format!(
+                "the code index could not open ({})",
+                compare::one_line(&format!("{error:#}"), 300)
+            );
+            (Index::empty(workspace), Some(why))
+        }
+        Err(error) => {
+            return Err(error.context(format!(
+                "the code index could not open, so Justless cannot find the test runners; \
+                 give the command after --, as in `{} test{} -- cargo test`",
+                workspace.justless(),
+                if affected { " --affected" } else { "" }
+            )));
+        }
+    };
+    let runners = runners::detect(workspace, &index, command.as_deref())?;
+    let plan = if let Some(why) = &unavailable {
+        selection::without_index(
+            workspace,
+            &runners,
+            why,
+            affected.then(|| matches.value_of("base")).flatten(),
+        )?
+    } else if affected {
         selection::plan(
             workspace,
             &index,
@@ -222,7 +248,7 @@ fn codes(plan: &RunnerPlan) -> String {
 }
 
 /// One line per runner: what runs and why.
-fn runner_line(plan: &RunnerPlan, affected: bool) -> String {
+fn runner_line(plan: &RunnerPlan) -> String {
     let who = if plan.root.is_empty() {
         plan.runner.label().to_owned()
     } else {
@@ -265,7 +291,7 @@ fn runner_line(plan: &RunnerPlan, affected: bool) -> String {
         ),
         Mode::Nothing => format!("{who} · nothing to run · no change reaches its tests"),
         Mode::Command => format!("{who} · command as given · {}", first_reason()),
-        Mode::Full if affected && !plan.reasons.is_empty() => {
+        Mode::Full if !plan.reasons.is_empty() => {
             let extra = plan.reasons.len() - 1;
             format!(
                 "{who} · full suite · {}{}",
@@ -277,10 +303,7 @@ fn runner_line(plan: &RunnerPlan, affected: bool) -> String {
                 }
             )
         }
-        Mode::Full => match plan.reasons.first() {
-            Some(reason) => format!("{who} · full suite · {}", reason.message),
-            None => format!("{who} · full suite"),
-        },
+        Mode::Full => format!("{who} · full suite"),
     }
 }
 
@@ -328,6 +351,9 @@ fn header(plan: &Plan, affected: bool) -> String {
     if !affected {
         return "Tests · full suite".into();
     }
+    if plan.base == selection::NO_INDEX {
+        return "Affected tests · no code index, so the full suite runs".into();
+    }
     let symbols = plan
         .seeds
         .iter()
@@ -357,7 +383,7 @@ fn render(plan: &Plan, affected: bool, budget: usize) -> String {
     }
     let mut runner_blocks = Vec::new();
     for runner in &plan.runners {
-        let mut block = vec![runner_line(runner, affected)];
+        let mut block = vec![runner_line(runner)];
         for reason in &runner.reasons {
             block.push(format!("  {}: {}", reason.code, reason.message));
         }
@@ -983,7 +1009,7 @@ fn execute(workspace: &Workspace, plan: &Plan, options: &Options) -> Result<i32>
     let mut modes = Vec::new();
     let mut results = Vec::new();
     for runner in &plan.runners {
-        println!("{}", runner_line(runner, options.affected));
+        println!("{}", runner_line(runner));
         let mut result = RunnerResult::new(runner.mode);
         for step in &runner.steps {
             let outcome = run_step(

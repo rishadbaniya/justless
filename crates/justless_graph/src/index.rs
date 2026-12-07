@@ -208,6 +208,25 @@ impl Overlay {
 }
 
 impl Index {
+    /// An index of no files, for a command that runs without one, as `test` runs
+    /// the command it was given when the index cannot open.
+    pub fn empty(workspace: &Workspace) -> Self {
+        Self {
+            definitions: Vec::new(),
+            edges: Vec::new(),
+            errors: BTreeMap::new(),
+            refresh: Refresh::default(),
+            files: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
+            justless: workspace.justless(),
+            by_file: BTreeMap::new(),
+            by_name: BTreeMap::new(),
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            source: None,
+        }
+    }
+
     pub fn open(workspace: &Workspace) -> Result<Self> {
         workspace.prepare_state()?;
         let json_path = workspace.state.join("index.json");

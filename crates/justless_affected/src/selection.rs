@@ -5108,6 +5108,34 @@ pub fn full_suite(runners: &[Runner]) -> Plan {
     }
 }
 
+/// The full suite of each runner, with `why` the code index could not open: no
+/// subset can be chosen, so the command runs as given. A `--base` is still checked,
+/// so a mistyped one is reported as it is with an index.
+pub fn without_index(
+    workspace: &Workspace,
+    runners: &[Runner],
+    why: &str,
+    base: Option<&str>,
+) -> Result<Plan> {
+    if base.is_some() {
+        let inside = git_text(workspace, &["rev-parse", "--is-inside-work-tree"]);
+        anyhow::ensure!(
+            inside.as_deref() == Some("true"),
+            "--base needs a Git repository"
+        );
+        Since::resolve(workspace, false, base)?;
+    }
+    let mut plan = full_suite(runners);
+    plan.base = NO_INDEX.into();
+    for runner in &mut plan.runners {
+        runner.reasons.push(Reason::new("index", why));
+    }
+    Ok(plan)
+}
+
+/// The base of a plan made without the code index.
+pub const NO_INDEX: &str = "no code index";
+
 /// A runner's directory on disk.
 pub fn runner_dir(workspace: &Workspace, relative: &str) -> std::path::PathBuf {
     if relative.is_empty() {

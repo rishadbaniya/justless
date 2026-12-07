@@ -405,7 +405,7 @@ fn panic_line(line: &str) -> Option<Option<String>> {
     )
 }
 
-fn one_line(message: &str, limit: usize) -> String {
+pub(super) fn one_line(message: &str, limit: usize) -> String {
     let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return "(no message)".into();

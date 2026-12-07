@@ -713,6 +713,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 13 | 2026-12-07 | `test --affected` runs the whole suite when a pytest configuration cannot be read | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 14 | 2026-12-07 | Secret redaction hides a generated key behind a short prefix such as `sk-live-` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 15 | 2026-12-07 | Competitor gap: budgets tied to context-window fill, closed on a probe with no code change | — | — | — | — | not rerun |
+| 16 | 2026-12-07 | `test` runs the given command as the full suite when the code index cannot open | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -799,6 +800,13 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 16 took the `test` fallback queued in Round 14:
+- **The gap.** With a `.justlessignore` over 64 KiB, `justless test`, `test --affected` and `--dry-run` stopped with exit 2 and ran nothing. The index is needed to choose a subset and to find runners, not to run a command that was given. Now that command is classified against an empty index, which only labels its runner, and runs as the full suite with an `index` reason. Without a command, `test` keeps the index error and says to give one.
+- **The review** confirmed the command runs once, in the user's directory, with the runner's exit status, and that every `Index::open` error concerns the index or its state folder. It found the `--affected` header counting 0 changed files against a base of "full suite", a mistyped `--base` accepted, a multi-line index error breaking the runner line, plain `test` hiding a second reason, advice that dropped `--root` and `--affected`, and `no-git` missing from the `--no-fallback` list. Each is fixed.
+- **Checks.** A CLI test covers the full suite and its reason, the header, `--no-fallback`, a mistyped `--base`, a command that selects tests staying as given, the runner's exit status from plain `test` and `--affected`, and the error without a command; it fails at its first step on the old build. `scripts/affected_benchmark.py` reports 0 missed failures.
+- **Diagnostics since Round 15,** main session / subagents: 18 / 14 Bash calls, 8 / 1 through Justless; 3 / 4 cut with `| head`; 1 / 5 ranged shell reads and 0 / 9 ranged Reads of files over 600 lines, the subagents' from this round's review.
+- **The gate** reads +0.0 KB: no replayed result runs `test`.
 
 Round 15 closed budgets tied to context-window fill ([decisions](decisions.md#closed)), the top gap from the Round 10 refresh:
 - **Scope.** This project's Claude Code transcripts, main sessions and subagents, read with the request loader of `scripts/context_spend.py` and printed as totals. Each Bash or Read result was bucketed by the prompt size of the request it arrived with, and counted by the requests that read it again before the next summary.
