@@ -66,6 +66,37 @@ impl Section {
     }
 }
 
+/// Whether a `git` in `words` names another repository with an option before its
+/// subcommand: `-C DIR`, `--git-dir` or `--work-tree`. After the subcommand, `-C`
+/// is `git diff`'s copy detection.
+fn names_other_repository(words: &[&str]) -> bool {
+    let mut rest = words;
+    while let Some(position) = rest.iter().position(|word| {
+        Path::new(word)
+            .file_name()
+            .is_some_and(|name| name == "git")
+    }) {
+        let mut options = &rest[position + 1..];
+        while let Some((first, tail)) = options.split_first() {
+            if first.starts_with("-C")
+                || first.starts_with("--git-dir")
+                || first.starts_with("--work-tree")
+            {
+                return true;
+            }
+            if !first.starts_with('-') {
+                break;
+            }
+            options = match *first {
+                "-c" | "--namespace" | "--config-env" => tail.get(1..).unwrap_or_default(),
+                _ => tail,
+            };
+        }
+        rest = options;
+    }
+    false
+}
+
 /// Whether `words` run `git diff`, `git show`, `git log -p`, `gh pr diff` or
 /// `glab mr diff`, whose output may hold a patch, and do not print a file's
 /// content, as `git show REV:PATH` does.
@@ -91,11 +122,7 @@ pub fn applies(words: &[&str]) -> bool {
         "git" => {
             // Options such as `-C DIR` or `--git-dir` read another repository, where
             // these blob ids would not resolve, and wrappers drop them.
-            if raw_words.iter().any(|word| {
-                word.starts_with("-C")
-                    || word.starts_with("--git-dir")
-                    || word.starts_with("--work-tree")
-            }) {
+            if names_other_repository(raw_words) {
                 return false;
             }
             while let Some((first, tail)) = rest.split_first() {
@@ -216,21 +243,29 @@ pub fn is_svg_path(path: &str) -> bool {
         .is_some_and(|name| name.ends_with(".svg") || name.ends_with(".SVG"))
 }
 
-fn diff_section_path(line: &str) -> Option<&str> {
+/// The path a `diff --git`, `diff --cc` or `diff --combined` line names, unquoted.
+fn diff_section_path(line: &str) -> Option<String> {
     if !line.starts_with("diff --") {
         return None;
     }
     if let Some(names) = line.strip_prefix("diff --git ") {
-        names
-            .rsplit_once(" b/")
-            .map(|(_, path)| path)
-            .filter(|path| !path.starts_with('"'))
+        justless_core::git_paths::diff_git_paths(line)
+            .map(|(_, new)| new)
+            .filter(|new| justless_core::git_paths::printable(new))
+            .or_else(|| {
+                names
+                    .rsplit_once(" b/")
+                    .map(|(_, path)| path)
+                    .filter(|path| !path.starts_with('"'))
+                    .map(str::to_owned)
+            })
     } else if let Some(path) = line
         .strip_prefix("diff --cc ")
         .or_else(|| line.strip_prefix("diff --combined "))
     {
         let path = path.trim();
-        (!path.is_empty() && !path.starts_with('"')).then_some(path)
+        Some(justless_core::git_paths::git_header_path(path))
+            .filter(|path| !path.is_empty() && justless_core::git_paths::printable(path))
     } else {
         None
     }
@@ -399,9 +434,9 @@ pub fn sections_with_redactor(
         }
         if let Some(path) = diff_section_path(line) {
             finish(current.take(), &mut found);
-            current = if let Some(format) = LockFormat::of_path(path) {
+            current = if let Some(format) = LockFormat::of_path(&path) {
                 Some(ActiveSection {
-                    path: path.to_owned(),
+                    path: path.clone(),
                     first: number,
                     last: number,
                     hunks: false,
@@ -414,9 +449,9 @@ pub fn sections_with_redactor(
                         hunk_lines: Vec::new(),
                     },
                 })
-            } else if is_generated_path(path) || is_svg_path(path) {
+            } else if is_generated_path(&path) || is_svg_path(&path) {
                 Some(ActiveSection {
-                    path: path.to_owned(),
+                    path: path.clone(),
                     first: number,
                     last: number,
                     hunks: false,
@@ -424,7 +459,7 @@ pub fn sections_with_redactor(
                         added: 0,
                         deleted: 0,
                         parents: 0,
-                        svg: !is_generated_path(path),
+                        svg: !is_generated_path(&path),
                     },
                 })
             } else {
@@ -5037,6 +5072,16 @@ mod tests {
             (&["git", "log", "--oneline"][..], false),
             (&["git", "log", "--", "-p"][..], false),
             (&["git", "-C", "elsewhere", "diff"][..], false),
+            (&["git", "-Celsewhere", "diff"][..], false),
+            (&["git", "-c", "x=y", "--git-dir=.git2", "diff"][..], false),
+            (
+                &["env", "LC_ALL=C", "git", "-C", "elsewhere", "show"][..],
+                false,
+            ),
+            // After the subcommand, `-C` is copy detection.
+            (&["git", "diff", "-C", "HEAD~1"][..], true),
+            (&["git", "diff", "-C50%"][..], true),
+            (&["git", "log", "-p", "-C"][..], true),
             (&["git", "show", "HEAD:Cargo.lock"][..], false),
             (&["gh", "pr", "view", "42"][..], false),
             (&["glab", "mr", "view", "17"][..], false),

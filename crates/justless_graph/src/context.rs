@@ -468,7 +468,7 @@ impl Exclude {
 
 /// `glob` with a leading `./` spelled as `.gitignore` syntax spells the workspace
 /// root, a leading `/`, since a glob that starts with `.` matches no path there.
-fn from_root(glob: &str) -> Cow<'_, str> {
+pub(crate) fn from_root(glob: &str) -> Cow<'_, str> {
     let Some(mut rest) = glob.strip_prefix("./") else {
         return Cow::Borrowed(glob);
     };

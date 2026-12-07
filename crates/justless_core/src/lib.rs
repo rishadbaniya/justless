@@ -5,6 +5,7 @@
 pub mod cli_args;
 pub mod components;
 pub mod focus;
+pub mod git_paths;
 pub mod json_edit;
 pub mod markdown;
 pub mod privacy;

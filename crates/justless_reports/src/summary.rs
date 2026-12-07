@@ -1,4 +1,5 @@
 //! Compact records point back to inclusive line ranges in the original stdout.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -148,6 +149,8 @@ pub struct DiffFile {
     pure_rename: Option<(String, String)>,
     /// First stdout line number of each hunk confirmed to be whitespace/indent only.
     whitespace_hunk_firsts: Vec<usize>,
+    /// A lockfile, whose hunks stop being kept past [`LOCKFILE_BUFFER_CAP`].
+    lockfile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -889,6 +892,7 @@ impl Parser {
             generated_folded: file.generated_folded,
             pure_rename,
             whitespace_hunk_firsts: file.whitespace_hunk_firsts,
+            lockfile: file.is_lockfile,
         }));
     }
 
@@ -990,7 +994,7 @@ impl Parser {
         self.count_hunk(line);
         if let Some(path) = diff_header_path(line) {
             self.finish_diff_file();
-            self.file = path.to_owned();
+            self.file = path.into_owned();
             let items_start = self.summary.items.len();
             let is_generated = crate::lockdiff::is_generated_path(&self.file);
             let is_svg = !is_generated && crate::lockdiff::is_svg_path(&self.file);
@@ -1186,9 +1190,23 @@ impl Parser {
                     if line == "similarity index 100%" {
                         file.saw_sim_100 = true;
                     } else if let Some(old) = line.strip_prefix("rename from ") {
-                        file.rename_from = Some(old.to_owned());
+                        file.rename_from = Some(justless_core::git_paths::shown_path(old));
                     } else if let Some(new) = line.strip_prefix("rename to ") {
-                        file.rename_to = Some(new.to_owned());
+                        let new = justless_core::git_paths::shown_path(new);
+                        // The `diff --git` line splits a name holding ` b/` at a
+                        // guess, where this line names the file exactly.
+                        if new != file.path {
+                            file.path.clone_from(&new);
+                            self.file.clone_from(&new);
+                            if let Some(item) = self
+                                .pending
+                                .as_mut()
+                                .filter(|item| item.detail == "file metadata")
+                            {
+                                item.name.clone_from(&new);
+                            }
+                        }
+                        file.rename_to = Some(new);
                     } else if line.starts_with("old mode ")
                         || line.starts_with("new mode ")
                         || line.starts_with("deleted file mode ")
@@ -1200,6 +1218,20 @@ impl Parser {
                         || line.starts_with("copy to ")
                     {
                         file.saw_non_rename_meta = true;
+                        if let Some(new) = line.strip_prefix("copy to ") {
+                            let new = justless_core::git_paths::shown_path(new);
+                            if new != file.path {
+                                file.path.clone_from(&new);
+                                self.file.clone_from(&new);
+                                if let Some(item) = self
+                                    .pending
+                                    .as_mut()
+                                    .filter(|item| item.detail == "file metadata")
+                                {
+                                    item.name.clone_from(&new);
+                                }
+                            }
+                        }
                     }
                     if is_preserved_meta_header(line, file.saw_mode_header) {
                         if line.starts_with("new file mode ")
@@ -3858,15 +3890,30 @@ fn is_hunk_header(line: &str) -> bool {
 
 /// The path named by a `diff --git a/... b/...`, `diff --cc ...` or
 /// `diff --combined ...` header line.
-fn diff_header_path(line: &str) -> Option<&str> {
+/// A quoted name is unquoted unless it holds a control byte, and a name holding
+/// ` b/`, such as a `plan b/` folder, keeps it.
+fn diff_header_path(line: &str) -> Option<Cow<'_, str>> {
     if let Some(names) = line.strip_prefix("diff --git ") {
-        Some(names.rsplit_once(" b/").map_or(names, |(_, new)| new))
+        if let Some((_, new)) = justless_core::git_paths::diff_git_paths(line)
+            && justless_core::git_paths::printable(&new)
+        {
+            return Some(Cow::Owned(new));
+        }
+        Some(Cow::Borrowed(
+            names.rsplit_once(" b/").map_or(names, |(_, new)| new),
+        ))
     } else if let Some(path) = line
         .strip_prefix("diff --cc ")
         .or_else(|| line.strip_prefix("diff --combined "))
     {
         let path = path.trim();
-        (!path.is_empty()).then_some(path)
+        (!path.is_empty()).then(|| {
+            if path.starts_with('"') {
+                Cow::Owned(justless_core::git_paths::shown_path(path))
+            } else {
+                Cow::Borrowed(path)
+            }
+        })
     } else {
         None
     }
@@ -4573,6 +4620,12 @@ impl Summary {
                         default.as_ref().map(String::len),
                     ) {
                         Some(replaced) => replaced,
+                        // A lockfile too large to keep, with no description of its
+                        // changes, gets its hunk index, which names its metadata and
+                        // every hunk, so the other files stay compact.
+                        None if default.is_none() && file.lockfile => {
+                            file.render_hunk_group(&self.items)
+                        }
                         None => default?,
                     };
                     out.push_str(&chosen);
@@ -5179,6 +5232,120 @@ mode 100644,100644..100755
                 .items
                 .iter()
                 .all(|item| !item.name.contains("flaky")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn quoted_and_spaced_diff_names_label_their_files() {
+        let diff = "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n\
+             index 1111111..2222222 100644\n\
+             --- \"a/caf\\303\\251.rs\"\n\
+             +++ \"b/caf\\303\\251.rs\"\n\
+             @@ -1 +1 @@\n\
+             -pub fn a() {}\n\
+             +pub fn a() -> u8 { 1 }\n\
+             diff --git a/plan b/x.md b/plan b/x.md\n\
+             index 3333333..4444444 100644\n\
+             --- a/plan b/x.md\n\
+             +++ b/plan b/x.md\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +new\n";
+        let summary = parse("git diff", diff);
+        let rendered = summary.render_diff_with(64 * 1024, "", |_, _, _, _| None);
+        assert!(
+            rendered.contains("=== café.rs (+1 -1) [stdout:1-7]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("=== plan b/x.md (+1 -1) [stdout:8-14]"),
+            "{rendered}"
+        );
+        let index = summary.render_diff_with(10, "", |_, _, _, _| None);
+        assert!(
+            index.contains("café.rs @@ -1 +1 @@ [stdout:5-7]"),
+            "{index}"
+        );
+        assert!(
+            index.contains("plan b/x.md @@ -1 +1 @@ [stdout:12-14]"),
+            "{index}"
+        );
+
+        // A name with a control byte stays as Git quoted it, so it cannot forge a line.
+        let evil = "diff --git \"a/evil\\n=== fake.rs\" \"b/evil\\n=== fake.rs\"\n\
+             index 1111111..2222222 100644\n\
+             --- \"a/evil\\n=== fake.rs\"\n\
+             +++ \"b/evil\\n=== fake.rs\"\n\
+             @@ -1 +1 @@\n\
+             -a\n\
+             +b\n";
+        let rendered = parse("git diff", evil).render_diff_with(64 * 1024, "", |_, _, _, _| None);
+        assert!(!rendered.contains("\n=== fake.rs"), "{rendered}");
+        assert!(rendered.contains("evil\\n=== fake.rs"), "{rendered}");
+
+        // A rename inside a `plan b/` folder takes its name from `rename to`.
+        let renamed = "diff --git a/plan b/x.md b/plan b/y.md\n\
+             similarity index 50%\n\
+             rename from plan b/x.md\n\
+             rename to plan b/y.md\n\
+             index 1111111..2222222 100644\n\
+             --- a/plan b/x.md\n\
+             +++ b/plan b/y.md\n\
+             @@ -1 +1 @@\n\
+             -a\n\
+             +b\n";
+        let summary = parse("git diff", renamed);
+        let rendered = summary.render_diff_with(64 * 1024, "", |_, _, _, _| None);
+        assert!(rendered.contains("=== plan b/y.md (+1 -1)"), "{rendered}");
+        let index = summary.render_diff_with(10, "", |_, _, _, _| None);
+        assert!(
+            index.contains("plan b/y.md (+1 -1, 1 hunk) [stdout:1-10]"),
+            "{index}"
+        );
+        assert!(!index.contains("\ny.md"), "{index}");
+    }
+
+    #[test]
+    fn an_oversized_lockfile_with_no_description_keeps_the_other_files_compact() {
+        let mut diff = String::from(
+            "diff --git a/src/lib.rs b/src/lib.rs\n\
+             index 1111111..2222222 100644\n\
+             --- a/src/lib.rs\n\
+             +++ b/src/lib.rs\n\
+             @@ -1,3 +1,3 @@\n\
+              pub fn a() {}\n\
+             -pub fn b() {}\n\
+             +pub fn b() -> u8 { 1 }\n\
+              pub fn c() {}\n\
+             diff --git a/Cargo.lock b/sub/Cargo.lock\n\
+             similarity index 90%\n\
+             rename from Cargo.lock\n\
+             rename to sub/Cargo.lock\n\
+             index 3333333..4444444 100644\n\
+             --- a/Cargo.lock\n\
+             +++ b/sub/Cargo.lock\n\
+             @@ -1,1 +1,400 @@\n\
+              version = 4\n",
+        );
+        for i in 0..400 {
+            diff.push_str(&format!(
+                "+name = \"crate-number-{i:04}-with-a-long-name\"\n"
+            ));
+        }
+        let summary = parse("git diff", &diff);
+        let rendered = summary.render_diff_with(64 * 1024, "", |_, _, _, _| None);
+        assert!(
+            rendered.contains("+pub fn b() -> u8 { 1 }"),
+            "the source file keeps its compact hunk: {rendered}"
+        );
+        // The lockfile keeps its hunk index, rename included.
+        assert!(
+            rendered.contains(
+                "sub/Cargo.lock (+400 -0, 1 hunk) [stdout:10-418]\n  \
+                 rename from Cargo.lock [stdout:10-16]\n  \
+                 @@ -1,1 +1,400 @@ (+400 -0) [stdout:17-418]\n"
+            ),
             "{rendered}"
         );
     }

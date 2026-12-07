@@ -358,6 +358,28 @@ fn query_exclude_narrows_a_name_to_the_files_left_in_and_refuses_bad_globs() {
 }
 
 #[test]
+fn find_globs_that_start_with_dot_slash_are_anchored_at_the_root() {
+    let repo = mixed_fixture();
+    let root = repo.path();
+    for (glob, kept, left_out) in [
+        ("./backend/*", "backend/orders.py:8", "db/schema.sql"),
+        ("././backend/*", "backend/orders.py:8", "db/schema.sql"),
+        ("!./backend/*", "db/schema.sql:1", "backend/orders.py"),
+    ] {
+        let hits = success(root, &["find", "purchase_orders", "--glob", glob]);
+        assert!(hits.contains(kept), "{glob}: {hits}");
+        assert!(!hits.contains(left_out), "{glob}: {hits}");
+        assert!(!hits.contains("matches no indexed file"), "{glob}: {hits}");
+    }
+    // A glob that names only a folder keeps no file, and says so.
+    for glob in ["./backend", "backend"] {
+        let hits = success(root, &["find", "purchase_orders", "--glob", glob]);
+        let note = format!("[--glob {glob} matches no indexed file]");
+        assert!(hits.contains(&note), "{glob}: {hits}");
+    }
+}
+
+#[test]
 fn mixed_repo_paths_and_exact_text_refresh_after_edits() {
     let repo = mixed_fixture();
     let root = repo.path();

@@ -705,6 +705,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 5 | 2026-12-07 | Named pipes and oversized state and ignore files no longer hang Justless or exhaust its memory | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 6 | 2026-12-07 | Competitor gap: pipe capture, closed on a corpus probe with no code change | — | — | — | — | not rerun |
 | 7 | 2026-12-07 | Test reports count failures as nextest, pytest `--tb=line` and Vitest do | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
+| 8 | 2026-12-07 | Diff labels for quoted and ` b/` names, oversized lockfiles, `git diff -C`, `find --glob ./X` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -749,6 +750,20 @@ Round 6 took a competitor gap, tokf's capture of output that a trailing pipe dro
 - **The trade.** A marker naming the archived run on each cut at its limit, about 75 B, would cost about 37 KB in this corpus. The loosest definition the review would defend, any later run of the same program, finds 16.9 KB of repeated lines after cuts at their limit. Reading a file that a `grep` listed is something an archive cannot serve.
 - **The review** recomputed every number with its own scan. The first count missed 47 cuts, most of them with a quoted `|` such as `grep -E "a|b"`, and reported 3.9 KB of repeated lines where the overlap is 6.7 KB. The conclusion did not change.
 - **The gate** was not rerun, since no code changed.
+
+Round 8 fixed the diff and glob bugs left in TODO item 2:
+- **The fixes.**
+  - `find --glob './src/*'` matched nothing and `'!./src/*'` excluded nothing; a leading `./` now anchors at the root.
+  - `git diff -C` (copy detection) lost lockfile descriptions as if it were `git -C DIR`.
+  - A lockfile too large to keep, with no description, sent the whole diff to the coarser hunk index; now only that file gets it.
+  - Names Git quotes, or that hold ` b/`, were mislabelled. The diff summary, the lockfile reader and `review` now share one parser in `justless_core::git_paths`.
+- **The review** confirmed two regressions in the first version, both fixed and tested.
+  - Unquoting let a file name holding a newline or an escape sequence forge a summary line or color the terminal. Such a name now stays as Git quoted it.
+  - The first fallback showed only the lockfile's header line, hiding a rename and the hunk ranges.
+
+  It also fixed two older bugs: a rename inside a `plan b/` folder kept the wrong label, and `--glob DIR`, which keeps no file, printed no note. The rest is parked in TODO item 2.
+- **Diagnostics** since Round 7 shipped, main session / subagents: 75 / 65 Bash calls, 19 / 23 touched by Justless. The main session cut 33 outputs with `| head` and read files over 600 lines with `sed -n` 21 times, where `read --outline` and `expand` serve; the loop's own habits are the next thing to fix.
+- **The gate** reads +0.0 KB. Both builds read 74.4 KB here, up from 74.1 KB in Round 7, because each replay clones the current commit. `scripts/context_benchmark.py` is unchanged.
 
 Round 7 fixed three test reports that miscounted failures:
 - **The fixes.** pytest `--tb=line` counted each failure twice: 2 failures read as 4 at HEAD. nextest tests killed by a signal, aborted on Windows or failed by a leak were not failures, while a flaky test's failed attempt would have been one. Vitest gave only the last of several tests sharing one error block its error, and counted a failed suite as a test.

@@ -17,12 +17,15 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
    - `lookup`'s `hit()` and `context`'s source cache read a file again after the scan with no size cap, so a file that grows in between is read whole.
    - The redactor misses `API_TOKEN=sk-live-` followed by 32 letters and no digit. Check what a rule for letter-only values would also catch in real run output before changing it.
    - A `cargo test` summary keeps every compiler error line in the run's notes (`crates/justless_reports/src/cargo_tests.rs` `push_notes`), so 8,000 errors make a 21 MB `record.json`. `log` reads records up to 128 MiB, but the history summary, the adaptive refresh, `stats` and the status line read each record whole. Bound the notes when they are written.
+   - `review` unquotes the file names Git quotes with no check for control bytes (`justless_core::git_paths`, which the diff summary gates with `printable`). Probe whether a name holding a newline or an escape sequence reaches its output raw.
    - `justless test` and `test --affected` stop with exit 2 when the index cannot open, for example on an ignore file over 64 KiB (`crates/justless_affected/src/testrun.rs` `Index::open`). Consider running the base command with a stated reason instead.
-2. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7).
-   - `git diff -C` is read as `git -C DIR` (`lockdiff.rs:94`), and a lockfile over `LOCKFILE_BUFFER_CAP` with no description drops every file's compact tier (`summary.rs:4572`).
-   - Quoted diff names (`"a/caf\303\251.rs"`, a `plan b/` folder) are mislabelled (`summary.rs:3857`, `lockdiff.rs:219`). `review.rs` already parses them.
-   - `find --glob ./X` matches nothing, and `--glob '!./X'` excludes nothing (`find.rs:116`, `find.rs:133`).
+2. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7, the diff and glob ones in Round 8).
    - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Confirm which variable Gemini CLI documents.
+   - Left by the Round 8 review, minor:
+     - `find --glob ./` alone becomes `/`, where `query --exclude ./` is an error.
+     - `.\` on Windows is not anchored.
+     - Headers written with `--no-prefix` or `diff.mnemonicPrefix` (`i/`, `w/`) are still split at the last ` b/`.
+     - The lockfile reader (`lockdiff::diff_section_path`) does not take the `rename to` correction, so a lockfile renamed inside a folder named like `plan b/` gets no description. This fails safe.
 3. **Hook overhead.**
    - **Problem.** 95% of pre-command hook calls change nothing. In the transcripts the hook took 233 s in total, with lock waits up to 6.1 s. Wrapping `cargo fmt`, `git add`, `cp` or `sed -i` saves nothing.
    - **Fix.** Answer a no-op without the activity lock, and leave alone commands that change files or print nothing.

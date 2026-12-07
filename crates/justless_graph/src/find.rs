@@ -115,7 +115,7 @@ impl Scope {
             let mut builder = OverrideBuilder::new(&workspace.root);
             for glob in globs {
                 builder
-                    .add(glob)
+                    .add(&from_root_glob(glob))
                     .with_context(|| format!("--glob {glob}"))?;
             }
             Some(builder.build().context("--glob")?)
@@ -130,16 +130,25 @@ impl Scope {
             }
         }
         for glob in globs {
-            let pattern = glob.strip_prefix('!').unwrap_or(glob);
+            let pattern = crate::context::from_root(glob.strip_prefix('!').unwrap_or(glob));
             let single = OverrideBuilder::new(&workspace.root)
-                .add(pattern)
+                .add(&pattern)
                 .and_then(|builder| builder.build())
                 .with_context(|| format!("--glob {glob}"))?;
-            if !index
-                .files
-                .keys()
-                .any(|file| touches(&single, file, |found| found.is_whitelist()))
-            {
+            // An exclusion counts when it reaches a file or one of its folders; an
+            // inclusion only when a file itself passes, as the filter needs.
+            let matched = if glob.starts_with('!') {
+                index
+                    .files
+                    .keys()
+                    .any(|file| touches(&single, file, |found| found.is_whitelist()))
+            } else {
+                index
+                    .files
+                    .keys()
+                    .any(|file| !touches(&single, file, |found| found.is_ignore()))
+            };
+            if !matched {
                 notes.push(format!("[--glob {glob} matches no indexed file]"));
             }
         }
@@ -1609,6 +1618,14 @@ fn render_body(hits: &[Hit]) -> String {
         }
     }
     plain
+}
+
+/// A `--glob` with a leading `./`, after any `!`, anchored at the workspace root.
+fn from_root_glob(glob: &str) -> String {
+    match glob.strip_prefix('!') {
+        Some(rest) => format!("!{}", crate::context::from_root(rest)),
+        None => crate::context::from_root(glob).into_owned(),
+    }
 }
 
 #[cfg(test)]
