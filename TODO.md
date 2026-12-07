@@ -42,7 +42,6 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
 8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
 9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
 10. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
-    - **Budgets tied to context-window fill** (squeez): cut harder as the window fills. Justless adapts a family's budget only from how often its output was replayed.
     - **SCIP import** (jCodeMunch): compiler-verified references where Justless marks a link "possible".
     - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
     - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).

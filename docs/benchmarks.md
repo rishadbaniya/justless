@@ -712,6 +712,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 12 | 2026-12-07 | Competitor gap: an audit of what every request carries, closed on a probe with no code change | — | — | — | — | not rerun |
 | 13 | 2026-12-07 | `test --affected` runs the whole suite when a pytest configuration cannot be read | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 14 | 2026-12-07 | Secret redaction hides a generated key behind a short prefix such as `sk-live-` | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
+| 15 | 2026-12-07 | Competitor gap: budgets tied to context-window fill, closed on a probe with no code change | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -798,6 +799,13 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 15 closed budgets tied to context-window fill ([decisions](decisions.md#closed)), the top gap from the Round 10 refresh:
+- **Scope.** This project's Claude Code transcripts, main sessions and subagents, read with the request loader of `scripts/context_spend.py` and printed as totals. Each Bash or Read result was bucketed by the prompt size of the request it arrived with, and counted by the requests that read it again before the next summary.
+- **What it found.** Summaries came at about 365K prompt tokens. Past 200K tokens a result is read again by a median of 42 later requests in main sessions and 31 in subagents, against about 100 and 52 at 100–200K, and one extra call there costs as much as 17–21 KB kept out, against 1–7 KB earlier. Agents fetched back 5 of 28 clipped previews past 200K, against 32 of 128 earlier.
+- **The recount.** A second agent wrote its own reader from the definitions alone. It found the same 22 and 17 summaries at the same prompt sizes, identical subagent figures, and the same prices of an extra call (3.4, 3.7 and 16.6 KB in main sessions). The only difference was what counts as shortened: counting every Justless footer that shows part of a run, 9 of 118 late results were fetched back against 48 of 263 earlier, the same direction.
+- **Why it closed.** Cutting harder late keeps out the bytes worth least, at the highest fetch-back price; a byte kept out anywhere before a summary delays it alike.
+- **Diagnostics since Round 14,** main session / subagents: 11 / 3 Bash calls, 1 / 0 through Justless; 2 / 1 cut with `| head`; 1 / 0 ranged shell reads of files over 600 lines. The probe ran as saved scripts, which keeps `| head` out of the round.
 
 Round 14 took the redactor item queued by the Round 4 review:
 - **The gap.** `API_TOKEN=sk-live-` and 32 random letters stayed visible whatever their case. Mixed-case letters alone were already hidden; behind the prefix they were taken for a name such as `ML_KEM_512_SHARED_SECRET_LENGTH`, whose `-`- or `_`-joined parts are letters. A key after short lowercase words joined by `-` or `_` is now a secret, and the rules version is 5.
