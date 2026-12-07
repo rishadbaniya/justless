@@ -3276,6 +3276,11 @@ fn plan_runner(
         ));
     }
 
+    // A configuration the base command reads but Justless could not may select
+    // any tests, so the change falls back as a custom configuration does.
+    if let Some(why) = &runner.unreadable {
+        reasons.push(Reason::new("test-config", why.clone()));
+    }
     // Conservative discovery guards: never select a test file that custom runner
     // configuration (`dart_test.yaml` or `deno.json`/`deno.jsonc`) would exclude
     // or miss custom-matched test paths.
@@ -5094,6 +5099,9 @@ pub fn full_suite(runners: &[Runner]) -> Plan {
                         format!("the command already selects tests ({flag})"),
                     ));
                 }
+                if let Some(why) = &runner.unreadable {
+                    plan.reasons.push(Reason::new("test-config", why.clone()));
+                }
                 plan
             })
             .collect(),
@@ -5709,7 +5717,25 @@ mod tests {
     fn a_runner_config_that_cannot_be_read_runs_the_whole_suite_without_blocking() {
         // Files, the configuration made a named pipe, the changed file, a label.
         type Project<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
-        let projects: [Project; 4] = [
+        let projects: [Project; 5] = [
+            (
+                &[
+                    ("pyproject.toml", "[project]\nname = \"calc\"\n"),
+                    ("calc/__init__.py", ""),
+                    ("calc/ops.py", "def add(a, b):\n    return a + b\n"),
+                    (
+                        "tests/test_ops.py",
+                        "from calc.ops import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+                    ),
+                    (
+                        "tests/test_other.py",
+                        "def test_other():\n    assert True\n",
+                    ),
+                ],
+                "pytest.ini",
+                "calc/ops.py",
+                "pytest",
+            ),
             (
                 &[
                     ("deno.json", "{ \"tasks\": {} }\n"),
@@ -5827,19 +5853,60 @@ mod tests {
                     panic!("{label}: selection panicked")
                 }
             };
-            // The whole suite runs, as the base command would run it.
-            assert!(
-                matches!(mode, Mode::Full | Mode::Command),
-                "{label}: {mode:?} {reasons:?}"
-            );
+            assert_eq!(mode, Mode::Full, "{label}: {reasons:?}");
             let why = format!(
                 "{config} could not be read (not a regular file), so its test rules are unknown"
             );
-            assert!(
-                reasons.iter().any(|reason| reason.contains(&why)),
-                "{label}: {reasons:?}"
-            );
+            assert!(reasons.contains(&why), "{label}: {reasons:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_pytest_config_falls_back_like_any_custom_configuration() {
+        let files: &[(&str, &str)] = &[
+            ("calc/__init__.py", ""),
+            ("calc/ops.py", "def add(a, b):\n    return a + b\n"),
+            (
+                "tests/test_ops.py",
+                "from calc.ops import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+            ),
+            (
+                "tests/test_other.py",
+                "def test_other():\n    assert True\n",
+            ),
+        ];
+        let (dir, workspace) = git_repo(files);
+        // pytest reads tox.ini when neither pytest.ini nor pyproject.toml exists.
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("tox.ini"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let why = "tox.ini could not be read (not a regular file), so its test rules are unknown";
+        let summary = |command: Option<&[&str]>, no_fallback: bool| {
+            let plan = plan_for(&workspace, command, no_fallback);
+            let runner = &plan.runners[0];
+            let reasons = runner
+                .reasons
+                .iter()
+                .map(|reason| reason.message.clone())
+                .collect::<Vec<_>>();
+            (runner.mode, reasons)
+        };
+        // Nothing changed, so nothing runs, as with any other configuration.
+        assert_eq!(summary(Some(&["pytest"]), false).0, Mode::Nothing);
+        let source = dir.path().join("calc/ops.py");
+        let text = fs::read_to_string(&source).unwrap();
+        fs::write(&source, text.replace("a + b", "b + a")).unwrap();
+        let (mode, reasons) = summary(Some(&["pytest"]), false);
+        assert_eq!(mode, Mode::Full, "{reasons:?}");
+        assert!(reasons.iter().any(|reason| reason == why), "{reasons:?}");
+        // A command that already selects tests still runs as given.
+        let (mode, reasons) = summary(Some(&["pytest", "-k", "add"]), false);
+        assert_eq!(mode, Mode::Command, "{reasons:?}");
+        // --no-fallback keeps the subset, labeled as low confidence.
+        assert_eq!(summary(Some(&["pytest"]), true).0, Mode::LowConfidence);
     }
 
     #[test]

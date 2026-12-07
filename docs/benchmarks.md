@@ -710,6 +710,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 10 | 2026-12-07 | Source reads within `max_file_bytes`; `cargo test` records keep 64 KiB of compiler errors; competitor refresh | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 11 | 2026-12-07 | `review`, `map` and `test --affected` refuse named pipes and devices; `review` streams untracked files | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 | 12 | 2026-12-07 | Competitor gap: an audit of what every request carries, closed on a probe with no code change | — | — | — | — | not rerun |
+| 13 | 2026-12-07 | `test --affected` runs the whole suite when a pytest configuration cannot be read | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.4 KB → 74.4 KB |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -796,6 +797,14 @@ Round 12 closed the audit of what every request carries ([decisions](decisions.m
 - **Why it closed.** Claude Code's documentation shows the client already reports the listing per skill (`/skill-doctor`) and trims it (`skillOverrides`, `disableBundledSkills`, disabling a plugin, and a listing budget that drops the least-invoked descriptions first).
 - **Diagnostics since Round 11,** main session / subagents: 31 / 4 Bash calls, 2 / 0 of them through Justless; 9 / 1 cut with `| head`, 6 / 0 at the limit; 5 / 1 ranged shell reads of files over 600 lines. This loop's own main session still reaches for `| head` and `sed -n` during probe work.
 - **The gate** was not rerun, since no code changed.
+
+Round 13 finished the runner configuration reads queued by the Round 11 review:
+- **The gap.** A `pytest.ini` that was a named pipe no longer hung after Round 11, but `pytest_options` read it as absent, so a two-file probe got a subset. Now the first configuration pytest would read that exists but cannot be read gives the full suite with that file named. The other reads the TODO named take their files from the index or already run the command as given when they cannot read them.
+- **Wording.** Round 11 reported an unreadable `.mvn/maven.config` as "the command already selects tests". Both cases now carry their own `test-config` reason.
+- **The review** found that the first version checked the unreadable file before everything else, so `pytest -k add` was labeled a full suite instead of the command as given, a clean tree ran everything, and `--no-fallback` was ignored. It is now one more `test-config` reason beside the Dart and Deno ones, and a test pins all four cases. Readable configurations gave identical plans in old and new builds across four layouts.
+- **Checks.** The regression test covers Deno, Dart, Maven, Gradle and pytest, and its pytest case fails with the old reading. `scripts/affected_benchmark.py` reports 0 missed failures.
+- **Diagnostics since Round 12,** main session / subagents: 19 / 14 Bash calls, 10 / 0 through Justless (2 of 31 in the main session the round before); 2 / 5 cut with `| head`; 1 / 5 ranged shell reads of files over 600 lines.
+- **The gate** reads +0.0 KB: no replayed result touched these paths.
 
 Round 9 closed transcript search after compaction ([decisions](decisions.md#closed)):
 - **Scope.** The frozen corpus holds one compacted session, this loop's own. So the probe read every Claude Code transcript on the machine, across all of its projects, and printed totals only: 388 transcripts once this loop's two sessions and the job logs that share the `.jsonl` extension were left out.

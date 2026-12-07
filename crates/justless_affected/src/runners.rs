@@ -129,6 +129,9 @@ pub struct Runner {
     pub base: Vec<String>,
     /// Why the command cannot be narrowed: it already selects tests.
     pub selects: Option<String>,
+    /// A configuration file the base command reads that Justless could not, so
+    /// which tests it runs is unknown and the whole suite runs.
+    pub unreadable: Option<String>,
     /// A command Justless does not know how to narrow.
     pub unknown: Option<String>,
     /// Why the runner's facts could not be read; the full suite runs instead.
@@ -173,6 +176,7 @@ impl Runner {
             root,
             base,
             selects: None,
+            unreadable: None,
             unknown: None,
             error: None,
             cargo: None,
@@ -300,22 +304,19 @@ struct PytestConfig {
 
 /// pytest's `python_files`, `testpaths` and `addopts` from the configuration in
 /// `directory`, checked in pytest's order, with testpaths made workspace-relative.
-fn pytest_options(workspace: &Workspace, directory: &str) -> Option<PytestConfig> {
-    let read = |name: &str| {
-        justless_core::text::read_regular_to_string(&workspace.root.join(directory).join(name)).ok()
-    };
-    let ini = |name: &'static str, section: &str| {
-        let text = read(name)?;
-        let (files, paths) = ini_options(&text, section)?;
-        let addopts = match ini_value(&text, section, "addopts") {
+/// A configuration file that exists but cannot be read is an error naming it,
+/// since the options it may hold are unknown.
+fn pytest_options(workspace: &Workspace, directory: &str) -> Result<Option<PytestConfig>, String> {
+    let read = |name: &str| read_config(workspace, &join_rel(directory, name));
+    let ini = |name: &'static str, text: &str, section: &str| {
+        let (files, paths) = ini_options(text, section)?;
+        let addopts = match ini_value(text, section, "addopts") {
             Some(raw) => shlex::split(&raw),
             None => Some(Vec::new()),
         };
         Some((name, files, paths, addopts))
     };
-    let (name, files, paths, addopts) = if read("pytest.ini").is_some() {
-        ini("pytest.ini", "pytest")?
-    } else if let Some(options) = read("pyproject.toml").and_then(|text| {
+    let pyproject = |text: String| {
         let document = text.parse::<toml_edit::DocumentMut>().ok()?;
         let section = document.get("tool")?.get("pytest")?.get("ini_options")?;
         let list = |key: &str| -> Vec<String> {
@@ -352,12 +353,19 @@ fn pytest_options(workspace: &Workspace, directory: &str) -> Option<PytestConfig
             list("testpaths"),
             addopts,
         ))
-    }) {
-        options
-    } else if let Some(options) = ini("tox.ini", "pytest") {
-        options
+    };
+    let found = if let Some(text) = read("pytest.ini")? {
+        ini("pytest.ini", &text, "pytest")
+    } else if let Some(options) = read("pyproject.toml")?.and_then(pyproject) {
+        Some(options)
+    } else if let Some(options) = read("tox.ini")?.and_then(|text| ini("tox.ini", &text, "pytest"))
+    {
+        Some(options)
     } else {
-        ini("setup.cfg", "tool:pytest")?
+        read("setup.cfg")?.and_then(|text| ini("setup.cfg", &text, "tool:pytest"))
+    };
+    let Some((name, files, paths, addopts)) = found else {
+        return Ok(None);
     };
     let paths = paths
         .iter()
@@ -368,12 +376,12 @@ fn pytest_options(workspace: &Workspace, directory: &str) -> Option<PytestConfig
             )
         })
         .collect();
-    Some(PytestConfig {
+    Ok(Some(PytestConfig {
         files,
         paths,
         addopts,
         source: join_rel(directory, name),
-    })
+    }))
 }
 
 /// Each key's text in an ini file's section, continuation lines joined with
@@ -1660,7 +1668,7 @@ fn maven_facts(workspace: &Workspace, runner: &mut Runner) {
     let config = join_rel(&runner.root, ".mvn/maven.config");
     let text = if runner.selects.is_none() {
         read_config(workspace, &config).unwrap_or_else(|why| {
-            runner.selects = Some(why);
+            runner.unreadable = Some(why);
             None
         })
     } else {
@@ -3318,20 +3326,29 @@ fn has_flag(tail: &[&str], flags: &[&str]) -> bool {
 
 /// Reads pytest's options from the nearest configuration at or above the root.
 /// `addopts` there or in `PYTEST_ADDOPTS` joins the command line, so an option
-/// in it that narrows the suite keeps the command as given.
+/// in it that narrows the suite keeps the command as given. A configuration
+/// file that cannot be read runs the whole suite.
 fn pytest_configure(workspace: &Workspace, runner: &mut Runner) {
     let mut directory = runner.root.clone();
     loop {
-        if let Some(config) = pytest_options(workspace, &directory) {
-            runner.python_files = config.files;
-            runner.testpaths = config.paths;
-            if runner.selects.is_none() {
-                runner.selects = addopts_selects(
-                    config.addopts.as_deref(),
-                    &format!("{} addopts", config.source),
-                );
+        match pytest_options(workspace, &directory) {
+            Ok(Some(config)) => {
+                runner.python_files = config.files;
+                runner.testpaths = config.paths;
+                if runner.selects.is_none() {
+                    runner.selects = addopts_selects(
+                        config.addopts.as_deref(),
+                        &format!("{} addopts", config.source),
+                    );
+                }
+                break;
             }
-            break;
+            Ok(None) => {}
+            // Options pytest would read are unknown, so the whole suite runs.
+            Err(why) => {
+                runner.unreadable.get_or_insert(why);
+                break;
+            }
         }
         if directory.is_empty() {
             break;
