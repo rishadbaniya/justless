@@ -703,6 +703,7 @@ Fetch-backs followed 53 of 121 live previews and outlines (44%), and 1,154 of 5,
 | 3 | 2026-12-07 | Competitor gap: a SubagentStart brief, closed on a corpus probe with no code change | — | — | — | — | not rerun |
 | 4 | 2026-12-07 | Secret values kept out of `lookup` and of HCL and plain-text outlines | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
 | 5 | 2026-12-07 | Named pipes and oversized state and ignore files no longer hang Justless or exhaust its memory | 5,237 | 19 | 109.2 KB of 12,838.7 KB | 34.8 KB | 74.1 KB → 74.1 KB |
+| 6 | 2026-12-07 | Competitor gap: pipe capture, closed on a corpus probe with no code change | — | — | — | — | not rerun |
 
 Round 1 changed pre-command routing, which the replay cannot see, so the gate reads +0.0 by construction. Its own measure:
 - **The cost it removes.** In this repository's sessions, auto mode refused all 3 calls that the hook had rewritten, each a `justless run --hook` routing, and 6 other calls of the same responses with them. No rewritten call ran without a refusal.
@@ -740,6 +741,13 @@ Round 5 bounded what Justless reads from `.justless/` and from ignore files:
 - **The review** found that Justless writes run records over the first version's 16 MiB cap itself, from a `cargo test` with thousands of errors, and that parsing takes about 400 times a file's size, not 40. So records get 128 MiB and a fallback that replays the run's streams, and ignore files get 64 KiB. It also found three hangs older than this round, now fixed and tested: named pipes at a run's `active.lock`, at `.justless/index.bin`, and at an ignore file outside Git.
 - **Diagnostics since 2026-12-07,** main session / subagents: 33 / 46 commands cut with `| head`, 21 / 17 of them at their limit, and 23 / 42 ranged shell reads of files over 600 lines. Pipe capture, the next competitor gap, targets the first.
 - **The gate** reads +0.0 KB: no replayed result touched these paths.
+
+Round 6 took a competitor gap, tokf's capture of output that a trailing pipe drops, and closed it on a corpus probe:
+- **Cuts.** 1,828 commands in the corpus ended in `| head`, `| tail` or `| grep`, 491 of them at their limit. `grep` produced 831 of the 1,535 cuts that were not file reads, then `python3` 127, `git` 98 and `cargo` 59.
+- **What an archive would have served.** When an agent outgrows a cut, the same producer runs again soon after. Within 10 calls, ignoring `cd`, `2>&1` and `timeout`, that happened after 30 cuts, all in subagents: 25 `grep`, 3 `cargo` and 2 `jq`. Those reruns returned 13.3 KB. 6.7 KB of it repeated lines the cut had shown, 4.2 KB after the 14 cuts at their limit. 14 reruns returned the same output as their cut, and 26 came from two subagents repeating one pipeline, so most were repeated checks rather than cuts the agent outgrew. The sessions since 2026-12-07 had 130 cuts and no such rerun.
+- **The trade.** A marker naming the archived run on each cut at its limit, about 75 B, would cost about 37 KB in this corpus. The loosest definition the review would defend, any later run of the same program, finds 16.9 KB of repeated lines after cuts at their limit. Reading a file that a `grep` listed is something an archive cannot serve.
+- **The review** recomputed every number with its own scan. The first count missed 47 cuts, most of them with a quoted `|` such as `grep -E "a|b"`, and reported 3.9 KB of repeated lines where the overlap is 6.7 KB. The conclusion did not change.
+- **The gate** was not rerun, since no code changed.
 
 **Diagnostics.** Baseline over the whole corpus, main session / subagents:
 

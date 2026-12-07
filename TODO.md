@@ -40,13 +40,10 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
    - Add `--session` and `--since`.
    - Label temporary `--root` runs, and show referenced file sizes as sizes.
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
-8. **Pipe capture** (competitor gap, tokf).
-   - Agents cut output with `| head` in 1,312 commands, 407 of them at their limit, and what the cut dropped was never archived.
-   - Run allowlisted producers that finish under capture, feed the pipe unchanged, and archive what it dropped.
-9. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
-10. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-11. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
-12. **Later.**
+8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
+9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
+10. **Transcript search after compaction** (competitor gap). A CLI that runs bounded, redacted search over the client's own transcript, reusing the transcript readers in `discover.rs`.
+11. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.
