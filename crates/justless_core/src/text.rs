@@ -237,10 +237,10 @@ pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Read a regular file of at most `cap` bytes, without blocking on a named pipe.
 /// A larger file, or one that grows past `cap` while it is read, is an
-/// `InvalidData` error, so a state file Justless did not write cannot make it
-/// hold an unbounded buffer.
+/// `InvalidData` error holding [`OverCap`], so a file Justless did not write
+/// cannot make it hold an unbounded buffer.
 pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
-    let too_large = || io::Error::new(ErrorKind::InvalidData, format!("over {cap} bytes"));
+    let too_large = || io::Error::new(ErrorKind::InvalidData, OverCap(cap));
     let file = open_regular(path)?;
     if file.metadata()?.len() > cap {
         return Err(too_large());
@@ -251,6 +251,31 @@ pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
         return Err(too_large());
     }
     Ok(bytes)
+}
+
+/// The error of a capped read for a file over its cap of this many bytes.
+#[derive(Debug)]
+pub struct OverCap(pub u64);
+
+impl std::fmt::Display for OverCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "over {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for OverCap {}
+
+/// Whether `error` is a capped read's [`OverCap`].
+pub fn is_over_cap(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<OverCap>())
+}
+
+/// Read a regular UTF-8 text file of at most `cap` bytes, as
+/// [`read_regular_capped`] does. Text that is not UTF-8 is an `InvalidData` error
+/// worded as `fs::read_to_string` words it.
+pub fn read_regular_text_capped(path: &Path, cap: u64) -> io::Result<String> {
+    String::from_utf8(read_regular_capped(path, cap)?)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
 }
 
 /// Read a regular file to UTF-8 text without blocking on a named pipe.
@@ -462,6 +487,15 @@ mod tests {
         let error = read_regular_capped(&path, 9).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "over 9 bytes");
+        assert_eq!(read_regular_text_capped(&path, 10).unwrap(), "0123456789");
+        let error = read_regular_text_capped(&path, 9).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(is_over_cap(&error));
+        fs::write(&path, b"\xff\xfe").unwrap();
+        let error = read_regular_text_capped(&path, 10).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(!is_over_cap(&error));
+        assert_eq!(error.to_string(), "stream did not contain valid UTF-8");
     }
 
     #[test]

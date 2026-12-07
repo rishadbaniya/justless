@@ -94,14 +94,27 @@ fn build_line_starts(text: &str) -> Vec<usize> {
 pub struct SourceCache {
     entries: HashMap<String, Option<CachedSource>>,
     reads: usize,
+    /// `max_file_bytes`, read from the settings at the first read.
+    max_bytes: Option<u64>,
 }
 
 impl SourceCache {
     pub fn get_or_read(&mut self, workspace: &Workspace, file: &str) -> Result<&mut CachedSource> {
         if !matches!(self.entries.get(file), Some(Some(_))) {
             let path = workspace.source_path(file)?;
+            let cap = self.max_bytes(workspace)?;
             self.reads += 1;
-            let text = fs::read_to_string(path)?;
+            // Within `max_file_bytes`, as `read` and the index take a file, so a
+            // larger file, one that grew since the scan, or a named pipe, is never
+            // read whole.
+            let text =
+                justless_core::text::read_regular_text_capped(&path, cap).map_err(|error| {
+                    if justless_core::text::is_over_cap(&error) {
+                        anyhow::anyhow!("{file} is over max_file_bytes ({cap} bytes)")
+                    } else {
+                        anyhow::Error::new(error).context(format!("read {file}"))
+                    }
+                })?;
             self.entries
                 .insert(file.to_owned(), Some(CachedSource::new(text)));
         }
@@ -118,13 +131,29 @@ impl SourceCache {
         file: &str,
     ) -> Option<&mut CachedSource> {
         if !self.entries.contains_key(file) {
-            let loaded = workspace.source_path(file).ok().and_then(|path| {
-                self.reads += 1;
-                fs::read_to_string(path).ok().map(CachedSource::new)
-            });
+            let cap = self.max_bytes(workspace).ok();
+            let loaded = workspace
+                .source_path(file)
+                .ok()
+                .zip(cap)
+                .and_then(|(path, cap)| {
+                    self.reads += 1;
+                    justless_core::text::read_regular_text_capped(&path, cap)
+                        .ok()
+                        .map(CachedSource::new)
+                });
             self.entries.insert(file.to_owned(), loaded);
         }
         self.entries.get_mut(file).and_then(Option::as_mut)
+    }
+
+    fn max_bytes(&mut self, workspace: &Workspace) -> Result<u64> {
+        if let Some(cap) = self.max_bytes {
+            return Ok(cap);
+        }
+        let cap = workspace.settings()?.max_file_bytes;
+        self.max_bytes = Some(cap);
+        Ok(cap)
     }
 
     #[cfg(test)]

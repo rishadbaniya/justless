@@ -17,7 +17,6 @@ mod tokens;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, Write};
 
 use anyhow::{Result, anyhow};
@@ -320,7 +319,10 @@ fn rank_in(
         chosen.extend(picked);
     }
     let mut seen_snippets = HashMap::<String, (HashSet<usize>, HashSet<String>)>::new();
-    let mut file_cache = HashMap::<&str, Option<String>>::new();
+    let mut file_cache = FileCache {
+        max_bytes: workspace.settings()?.max_file_bytes,
+        texts: HashMap::new(),
+    };
     let empty_nums = HashSet::new();
     let empty_texts = HashSet::new();
     let hits = chosen
@@ -393,6 +395,12 @@ fn rank_in(
         logs,
     })
 }
+/// Source text by file for a lookup's hits, read within `max_file_bytes` as the
+/// index read it, so a file that grew since, or a named pipe, is not read whole.
+struct FileCache<'s> {
+    max_bytes: u64,
+    texts: HashMap<&'s str, Option<String>>,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn hit<'s>(
@@ -404,7 +412,7 @@ fn hit<'s>(
     idf: &[f64],
     excluded_numbers: &HashSet<usize>,
     excluded_texts: &HashSet<String>,
-    file_cache: &mut HashMap<&'s str, Option<String>>,
+    file_cache: &mut FileCache<'s>,
 ) -> Hit {
     let row = segment.row(candidate.chunk);
     let class = row.class();
@@ -461,13 +469,14 @@ fn hit<'s>(
             (start..=end).collect(),
         )
     } else {
+        let max_bytes = file_cache.max_bytes;
         let Some(text) = file_cache
+            .texts
             .entry(file.as_str())
             .or_insert_with(|| {
-                workspace
-                    .source_path(file)
-                    .ok()
-                    .and_then(|path| fs::read_to_string(path).ok())
+                workspace.source_path(file).ok().and_then(|path| {
+                    justless_core::text::read_regular_text_capped(&path, max_bytes).ok()
+                })
             })
             .as_deref()
         else {
@@ -1143,6 +1152,7 @@ fn note_log_windows(workspace: &Workspace, ranking: &Ranking, output: &str, json
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn hit(file: &str, start: usize, end: usize, lines: &[(usize, &str)]) -> Hit {
         Hit {

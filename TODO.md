@@ -13,12 +13,11 @@ A pass means no loss, not a gain. Where the new build shows less than the old on
 
 Every third round takes the top competitor gap. Rounds are logged in [docs/benchmarks.md](docs/benchmarks.md#dogfood-rounds).
 
-1. **Bounded reads, the rest** (security, re-verified 2026-12-07). Probe under a memory cap.
-   - `lookup`'s `hit()` and `context`'s source cache read a file again after the scan with no size cap, so a file that grows in between is read whole.
+1. **Bounded reads, the rest** (security, re-verified 2026-12-07; source rereads and compiler-error notes bounded in Round 10, and `review` found to escape control bytes in names). Probe under a memory cap.
+   - Source reads still without a cap, found in the Round 10 review: `map.rs` (around line 4299), `impact.rs` (around 483 and 1049, used by `review` and `test --affected`), `selection.rs` (around 508) and `review.rs` (around 372). Switch them to `read_regular_text_capped` with `max_file_bytes`. The test-selection ones need `scripts/affected_benchmark.py`.
+   - The compiler-error count in `cargo test` notes includes rustc's `aborting due to N previous errors` and Cargo's `could not compile` lines, so 1,000 errors read `1001 error(s)` (predates Round 10).
    - The redactor misses `API_TOKEN=sk-live-` followed by 32 letters and no digit. Check what a rule for letter-only values would also catch in real run output before changing it.
-   - A `cargo test` summary keeps every compiler error line in the run's notes (`crates/justless_reports/src/cargo_tests.rs` `push_notes`), so 8,000 errors make a 21 MB `record.json`. `log` reads records up to 128 MiB, but the history summary, the adaptive refresh, `stats` and the status line read each record whole. Bound the notes when they are written.
-   - `review` unquotes the file names Git quotes with no check for control bytes (`justless_core::git_paths`, which the diff summary gates with `printable`). Probe whether a name holding a newline or an escape sequence reaches its output raw.
-   - `justless test` and `test --affected` stop with exit 2 when the index cannot open, for example on an ignore file over 64 KiB (`crates/justless_affected/src/testrun.rs` `Index::open`). Consider running the base command with a stated reason instead.
+   - `justless test` and `test --affected` stop with exit 2 when the index cannot open, for example on an ignore file over 64 KiB (`crates/justless_affected/src/testrun.rs` `Index::open`). Consider running the base command with a stated reason instead. Runner detection reads the index too (`runners::detect`, `classify`), so the fallback needs an empty-index path, then `scripts/affected_benchmark.py`.
 2. **Wrong summaries from the review** (re-verified 2026-12-07; the test-runner ones were fixed in Round 7, the diff and glob ones in Round 8).
    - `wrap gemini`, `doctor` and `discover` read only `GEMINI_CLI_HOME`, where `init --global` prefers `GEMINI_CONFIG_DIR` (`global.rs:81`, `wrap.rs:382`, `doctor.rs:166`, `discover.rs:1550`). Confirm which variable Gemini CLI documents.
    - Left by the Round 8 review, minor:
@@ -42,7 +41,13 @@ Every third round takes the top competitor gap. Rounds are logged in [docs/bench
    - Add the spend split from the usage the provider reports (competitor gap: spend audit).
 8. **Tests for custom filters** (competitor gap, tokf and squeez): `justless filters test`, with fixture expectations and a run-twice determinism check.
 9. **Opt-in terse-prose instruction block** (competitor gap, Caveman and the Headroom output shaper). It stays off by default.
-10. **Later.**
+10. **Competitor gaps from the 2026-12-07 refresh** (see `docs/comparison.md`), ranked by the context they could save. Measure each on the corpus first.
+    - **Always-loaded context audit** (token-optimizer, tokless): size what every request carries, such as CLAUDE.md, memory, skills and MCP tool schemas, per component. Justless's own instruction block and hook context count too. Fits the spend audit in item 7.
+    - **Budgets tied to context-window fill** (squeez): cut harder as the window fills. Justless adapts a family's budget only from how often its output was replayed.
+    - **SCIP import** (jCodeMunch): compiler-verified references where Justless marks a link "possible".
+    - **gRPC, GraphQL and pub-sub call links** (codebase-memory-mcp): Justless links HTTP routes and SQL, and only outlines Proto and GraphQL schemas.
+    - Not taken: Caveman's shorter replies, which change how the agent writes and sit outside Justless's scope (item 9 is the opt-in version).
+11. **Later.**
     - `query --deps`, for symbols in installed dependencies.
     - Capture of background commands.
     - Run IDs given without the `run-` prefix.

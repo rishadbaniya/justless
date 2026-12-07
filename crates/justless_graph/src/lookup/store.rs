@@ -588,12 +588,9 @@ impl Store<'_> {
         let mut builder = Builder::default();
         let mut outcomes = Vec::with_capacity(jobs.len());
         for job in jobs {
-            let Some(bytes) = self
-                .workspace
-                .source_path(&job.file)
-                .ok()
-                .and_then(|path| fs::read(path).ok())
-            else {
+            let Some(bytes) = self.workspace.source_path(&job.file).ok().and_then(|path| {
+                justless_core::text::read_regular_capped(&path, self.max_bytes).ok()
+            }) else {
                 outcomes.push(Outcome::Skip);
                 continue;
             };
@@ -982,6 +979,41 @@ mod tests {
             "{:?}",
             parsed.iter().map(|chunk| &chunk.name).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_file_that_grew_past_the_limit_after_the_scan_is_skipped() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/small.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("src/grown.rs"), "pub fn b() {}\n".repeat(100)).unwrap();
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let store = Store {
+            workspace: &workspace,
+            directory: workspace.state.join("lookup"),
+            max_bytes: 64,
+            logs: false,
+            workers: Some(1),
+        };
+        let job = |file: &str| Job {
+            file: file.to_owned(),
+            stamp: None,
+            previous: None,
+        };
+        let slice = store
+            .process(
+                &[job("src/small.rs"), job("src/grown.rs")],
+                &mut Parsers::default(),
+            )
+            .unwrap();
+        assert!(matches!(slice.outcomes[0], Outcome::Changed(_)));
+        assert!(matches!(slice.outcomes[1], Outcome::Skip));
     }
 
     #[test]

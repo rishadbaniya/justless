@@ -861,7 +861,7 @@ def command_live(options):
             body = text(call["content"])
             counts[f"bytes {name or 'other tool'}"] += nbytes(body)
             if call["error"] and BOUNCE in body:
-                counts["auto-mode bounces after a hook rewrite"] += 1
+                counts["auto-mode classifier no-verdict errors"] += 1
             if name in EDITS:
                 seen.clear()
                 if call["error"]:

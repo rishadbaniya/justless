@@ -83,6 +83,11 @@ const KEPT_DIAGNOSTICS: usize = 8;
 const NAMED_IDLE: usize = 4;
 /// Locations shown inline per grouped compiler warning before `+N more`.
 const SHOWN_WARNING_LOCS: usize = 4;
+/// Bytes of compiler-error lines a stream's notes keep, more than any default
+/// preview shows. Past them, lines and whole errors are counted with their ranges,
+/// so a build with thousands of errors keeps a small run record while `log` still
+/// replays every line. Cargo's and rustc's closing summaries are always kept.
+const NOTED_ERROR_BYTES: usize = 64 << 10;
 /// Maximum panic/assertion lines collected after `panicked at ...:`.
 const MAX_PANIC_LINES: usize = 5;
 
@@ -162,6 +167,10 @@ struct PendingDiag {
     saw_blank: bool,
     /// Verbatim lines retained for `error:` / `error[E...]:` blocks.
     lines: Vec<String>,
+    /// Lines of an error block past [`NOTED_ERROR_BYTES`], counted but not kept,
+    /// and the first of them.
+    omitted_lines: usize,
+    omitted_first: usize,
 }
 
 struct CompilerWarning {
@@ -175,7 +184,10 @@ struct CompilerWarning {
 struct CompilerError {
     first: usize,
     last: usize,
+    /// The error's lines, empty for an error past [`NOTED_ERROR_BYTES`].
     lines: Vec<String>,
+    omitted_lines: usize,
+    omitted_first: usize,
 }
 
 /// Streaming parser for rustc/Cargo `warning:` and `error:` / `error[E...]:` blocks.
@@ -186,6 +198,8 @@ struct CompilerDiag {
     errors: Vec<CompilerError>,
     warning_span: LineRange,
     error_span: LineRange,
+    /// Bytes of error lines kept so far, against [`NOTED_ERROR_BYTES`].
+    noted_bytes: usize,
 }
 
 impl CompilerDiag {
@@ -216,6 +230,8 @@ impl CompilerDiag {
                     first: pending.first,
                     last: pending.last,
                     lines: pending.lines,
+                    omitted_lines: pending.omitted_lines,
+                    omitted_first: pending.omitted_first,
                 });
             }
         }
@@ -237,11 +253,17 @@ impl CompilerDiag {
             };
             let rule = cap.get(2).map(|m| m.as_str().to_owned());
             let message = short(cap[3].trim(), 240);
-            let lines = if kind == DiagKind::Error {
-                vec![line.trim_end().to_owned()]
-            } else {
-                Vec::new()
-            };
+            // `error: aborting due to N previous errors` and `error: could not
+            // compile …` close a build and give its totals, so they are always kept.
+            let closing =
+                cap[3].starts_with("aborting due to") || cap[3].starts_with("could not compile");
+            let lines =
+                if kind == DiagKind::Error && (closing || self.noted_bytes < NOTED_ERROR_BYTES) {
+                    self.noted_bytes += line.len() + 1;
+                    vec![line.trim_end().to_owned()]
+                } else {
+                    Vec::new()
+                };
             self.pending = Some(PendingDiag {
                 kind,
                 rule,
@@ -251,6 +273,8 @@ impl CompilerDiag {
                 last: n,
                 saw_blank: false,
                 lines,
+                omitted_lines: 0,
+                omitted_first: 0,
             });
             return true;
         }
@@ -259,7 +283,15 @@ impl CompilerDiag {
                 pending.last = n;
                 pending.saw_blank = false;
                 if pending.kind == DiagKind::Error {
-                    pending.lines.push(line.trim_end().to_owned());
+                    if !pending.lines.is_empty() && self.noted_bytes < NOTED_ERROR_BYTES {
+                        self.noted_bytes += line.len() + 1;
+                        pending.lines.push(line.trim_end().to_owned());
+                    } else {
+                        if pending.omitted_lines == 0 {
+                            pending.omitted_first = n;
+                        }
+                        pending.omitted_lines += 1;
+                    }
                 } else {
                     if pending.location.is_none()
                         && let Some(cap) = RUST_ARROW.captures(line)
@@ -293,13 +325,37 @@ impl CompilerDiag {
                 StreamRangeTag(name, self.error_span.first, self.error_span.last)
             ));
             let multiple = self.errors.len() > 1;
-            for err in &self.errors {
+            let mut index = 0;
+            while let Some(err) = self.errors.get(index) {
+                if err.lines.is_empty() {
+                    // Errors past the budget, counted with their range as one line.
+                    let end = self.errors[index..]
+                        .iter()
+                        .position(|err| !err.lines.is_empty())
+                        .map_or(self.errors.len(), |offset| index + offset);
+                    let run = &self.errors[index..end];
+                    notes.push(format!(
+                        "  +{} more error(s) {}",
+                        run.len(),
+                        StreamRangeTag(name, run[0].first, run[run.len() - 1].last)
+                    ));
+                    index = end;
+                    continue;
+                }
                 if multiple {
                     notes.push(format!("  {}", StreamRangeTag(name, err.first, err.last)));
                 }
                 for line in &err.lines {
                     notes.push(format!("  {line}"));
                 }
+                if err.omitted_lines > 0 {
+                    notes.push(format!(
+                        "  … {} more line(s) {}",
+                        err.omitted_lines,
+                        StreamRangeTag(name, err.omitted_first, err.last)
+                    ));
+                }
+                index += 1;
             }
         }
         if !self.warnings.is_empty() {
@@ -1614,6 +1670,88 @@ mod tests {
             text.push_str(line);
         }
         text + &rest
+    }
+
+    #[test]
+    fn compiler_error_notes_keep_a_byte_budget_of_lines_and_count_the_rest() {
+        let mut diag = CompilerDiag::default();
+        let mut n = 0;
+        let mut feed = |diag: &mut CompilerDiag, line: &str| {
+            n += 1;
+            diag.observe(line, n);
+        };
+        for name in ["a", "b"] {
+            feed(&mut diag, &format!("warning: unused variable: `{name}`"));
+            feed(&mut diag, " --> src/main.rs:1:9");
+            feed(&mut diag, "");
+        }
+        // Each error holds 1 + 60 lines of about 100 bytes, so the budget runs out
+        // partway through the 11th.
+        let errors = 40;
+        for i in 0..errors {
+            feed(
+                &mut diag,
+                &format!("error[E0277]: `Rc<u8>` cannot be sent between threads safely {i}"),
+            );
+            for line in 0..60 {
+                feed(
+                    &mut diag,
+                    &format!("   = note: required because it appears within `L{line:<52}`"),
+                );
+            }
+            feed(&mut diag, "");
+        }
+        feed(
+            &mut diag,
+            &format!("error: aborting due to {errors} previous errors"),
+        );
+        diag.close();
+        let mut notes = Vec::new();
+        diag.push_notes(Stream::Stderr, &mut notes);
+        // A long error is kept whole while the budget lasts.
+        let first = notes
+            .iter()
+            .position(|note| note.contains("safely 0"))
+            .unwrap();
+        assert!(
+            notes[first + 60].contains("`L59"),
+            "{:#?}",
+            &notes[first..first + 62]
+        );
+        // The error that crosses the budget names the range of the lines it leaves out.
+        let cut: Vec<&String> = notes
+            .iter()
+            .filter(|note| note.starts_with("  … "))
+            .collect();
+        assert_eq!(cut.len(), 1, "{cut:#?}");
+        assert!(cut[0].contains(" more line(s) [stderr:"), "{}", cut[0]);
+        let kept = notes
+            .iter()
+            .filter(|note| note.starts_with("  error[E0277]"))
+            .count();
+        let rest = notes.iter().find(|note| note.starts_with("  +")).unwrap();
+        assert_eq!(
+            rest,
+            &format!(
+                "  +{} more error(s) {}",
+                errors - kept,
+                rest.rsplit_once(' ').unwrap().1
+            )
+        );
+        // The closing summary stays, after the count of the errors left out.
+        let plus = notes
+            .iter()
+            .position(|note| note.starts_with("  +"))
+            .unwrap();
+        let closing = format!("  error: aborting due to {errors} previous errors");
+        assert_eq!(
+            notes.iter().position(|note| *note == closing),
+            Some(plus + 2),
+            "{:#?}",
+            &notes[plus..]
+        );
+        let bytes: usize = notes.iter().map(|note| note.len() + 1).sum();
+        assert!(bytes < NOTED_ERROR_BYTES + 8 * 1024, "{bytes}");
     }
 
     #[test]

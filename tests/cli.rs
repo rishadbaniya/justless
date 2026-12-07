@@ -358,6 +358,28 @@ fn query_exclude_narrows_a_name_to_the_files_left_in_and_refuses_bad_globs() {
 }
 
 #[test]
+fn context_reads_a_file_only_within_max_file_bytes() {
+    let repo = mixed_fixture();
+    let root = repo.path();
+    fs::write(root.join(".justless.toml"), "max_file_bytes = 4096\n").unwrap();
+    success(root, &["index"]);
+    let at = success(root, &["context", "--at", "backend/orders.py:1"]);
+    assert!(at.contains("backend/orders.py"), "{at}");
+    // A file over the limit is refused, as `read` refuses it. The index skips it
+    // too, so the error is the same whether it grew after the scan or before.
+    let mut grown = fs::read_to_string(root.join("backend/orders.py")).unwrap();
+    grown.push_str(&"# pad\n".repeat(1000));
+    fs::write(root.join("backend/orders.py"), grown).unwrap();
+    let refused = cli(root, &["context", "--at", "backend/orders.py:1"]);
+    assert!(!refused.status.success());
+    let message = stderr(&refused);
+    assert!(
+        message.contains("backend/orders.py is over max_file_bytes (4096 bytes)"),
+        "{message}"
+    );
+}
+
+#[test]
 fn find_globs_that_start_with_dot_slash_are_anchored_at_the_root() {
     let repo = mixed_fixture();
     let root = repo.path();
