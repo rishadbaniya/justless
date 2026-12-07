@@ -253,6 +253,8 @@ struct Extractor {
     scratch: String,
     /// Whether to read the body of any macro call, not only the standard ones.
     every_macro: bool,
+    /// Whether the pattern being bound may fail to match, as in a `match` arm.
+    refutable: bool,
 }
 
 impl Extractor {
@@ -402,6 +404,17 @@ impl Extractor {
     fn bind(&mut self, pattern: &Pat, ty: Option<Vec<String>>) {
         match pattern {
             Pat::Ident(binding) => {
+                // A plain uppercase name in a pattern that may fail to match is a
+                // constant, unit struct or variant to compare with, not a binding.
+                if self.refutable
+                    && binding.by_ref.is_none()
+                    && binding.mutability.is_none()
+                    && binding.subpat.is_none()
+                    && ident_str(&binding.ident, &mut self.scratch)
+                        .starts_with(|c: char| c.is_ascii_uppercase())
+                {
+                    return;
+                }
                 if !self.scope_starts.is_empty() {
                     let name = identifier(&binding.ident);
                     if let Some((_, subpat)) = &binding.subpat {
@@ -430,6 +443,12 @@ impl Extractor {
             Pat::Paren(paren) => self.bind(&paren.pat, ty),
             _ => {}
         }
+    }
+
+    fn bind_refutable(&mut self, pattern: &Pat) {
+        self.refutable = true;
+        self.bind(pattern, None);
+        self.refutable = false;
     }
 
     fn signature(&mut self, signature: &syn::Signature, walk: impl FnOnce(&mut Self)) {
@@ -671,6 +690,72 @@ impl<'ast> Visit<'ast> for Extractor {
         self.bind(&local.pat, inferred);
     }
 
+    // Closure parameters, `for` patterns, `match` arms and `if let`/`while let`
+    // bind locals for their body only, so a binding named like an item there is
+    // no reference to the item, and a use after the body still is.
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        self.push_scope();
+        for input in &closure.inputs {
+            self.visit_pat(input);
+            // An annotation such as `&Box<Widget>` can name a wrapper rather than
+            // the type whose methods the body calls, so the parameter stays untyped.
+            let pattern = match input {
+                Pat::Type(annotated) => annotated.pat.as_ref(),
+                other => other,
+            };
+            self.bind(pattern, None);
+        }
+        if let syn::ReturnType::Type(_, ty) = &closure.output {
+            self.visit_type(ty);
+        }
+        self.visit_expr(&closure.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_for_loop(&mut self, looped: &'ast syn::ExprForLoop) {
+        self.visit_expr(&looped.expr);
+        self.push_scope();
+        self.visit_pat(&looped.pat);
+        self.bind(&looped.pat, None);
+        self.visit_block(&looped.body);
+        self.pop_scope();
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.push_scope();
+        self.visit_pat(&arm.pat);
+        self.bind_refutable(&arm.pat);
+        if let Some((_, guard)) = &arm.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&arm.body);
+        self.pop_scope();
+    }
+
+    /// Binds into the scope of the enclosing `if` or `while`.
+    fn visit_expr_let(&mut self, value: &'ast syn::ExprLet) {
+        self.visit_expr(&value.expr);
+        self.visit_pat(&value.pat);
+        self.bind_refutable(&value.pat);
+    }
+
+    fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
+        self.push_scope();
+        self.visit_expr(&branch.cond);
+        self.visit_block(&branch.then_branch);
+        self.pop_scope();
+        if let Some((_, other)) = &branch.else_branch {
+            self.visit_expr(other);
+        }
+    }
+
+    fn visit_expr_while(&mut self, looped: &'ast syn::ExprWhile) {
+        self.push_scope();
+        self.visit_expr(&looped.cond);
+        self.visit_block(&looped.body);
+        self.pop_scope();
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let Expr::Path(path) = call.func.as_ref()
             && path.qself.is_none()
@@ -822,7 +907,7 @@ impl<'ast> Visit<'ast> for Extractor {
                 self.visit_expr(&expr);
                 self.push_scope();
                 self.visit_pat(&pat);
-                self.bind(&pat, None);
+                self.bind_refutable(&pat);
                 if let Some(guard) = &guard {
                     self.visit_expr(guard);
                 }
@@ -1088,6 +1173,62 @@ mod tests {
             .map(|r| (r.from, r.kind))
             .collect();
         assert_eq!(calls, [(Some(inner_idx), Kind::Call)]);
+    }
+
+    #[test]
+    fn bindings_of_closures_loops_arms_and_if_let_are_not_references() {
+        let src = concat!(
+            "fn text() -> u8 { 0 }\n",
+            "fn outer(items: Vec<u8>, value: Option<u8>) {\n",
+            "    items.iter().map(|text| text + 1).count();\n",
+            "    items.iter().map(|text: u8| text).count();\n",
+            "    for text in items.iter() { let _ = text; }\n",
+            "    match value { Some(text) => { let _ = text; } None => {} }\n",
+            "    if let Some(text) = value { let _ = text; }\n",
+            "    while let Some(text) = value { let _ = text; break; }\n",
+            "    assert!(items.iter().any(|text| *text == 2));\n",
+            "    let after = text();\n",
+            "    let limit = match 1u8 { LIMIT => LIMIT, _ => 0 };\n",
+            "    items.iter().map(|w: &Box<Widget>| w.launch()).count();\n",
+            "    let N = 3; let _ = N;\n",
+            "}\n",
+            "const LIMIT: u8 = 1;\n",
+            "fn twice(N: u8) -> u8 { N * 2 }\n",
+            "struct N;\n",
+        );
+        let syntax = parse(src).unwrap();
+        let lines: Vec<usize> = syntax
+            .references
+            .iter()
+            .filter(|r| r.path == ["text"])
+            .map(|r| r.line)
+            .collect();
+        // Only the call after every binding's scope ended links to `text`.
+        assert_eq!(lines, [10]);
+        let constant: Vec<usize> = syntax
+            .references
+            .iter()
+            .filter(|r| r.path == ["LIMIT"])
+            .map(|r| r.line)
+            .collect();
+        assert_eq!(constant, [11]);
+        // A typed closure parameter keeps its receiver untyped, as `Box` would
+        // otherwise hide `Widget::launch`.
+        let launch: Vec<_> = syntax
+            .references
+            .iter()
+            .filter(|r| r.path.last().is_some_and(|name| name == "launch"))
+            .map(|r| (r.path.clone(), r.inferred_receiver))
+            .collect();
+        assert_eq!(launch, [(vec!["launch".to_owned()], true)]);
+        // `let` and parameters bind even an uppercase name.
+        let shadowed: Vec<usize> = syntax
+            .references
+            .iter()
+            .filter(|r| r.path == ["N"])
+            .map(|r| r.line)
+            .collect();
+        assert!(shadowed.is_empty(), "{shadowed:?}");
     }
 
     #[test]

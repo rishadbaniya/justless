@@ -17,9 +17,9 @@ use justless_syntax::rust_syntax::{self, Import, Kind, Reference, Syntax};
 pub const VERSION: u32 = if justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
     == justless_syntax::polyglot::ALL_GRAMMARS_MASK
 {
-    14
+    15
 } else {
-    (14 << 28) | justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
+    (15 << 28) | justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
 };
 
 #[derive(Default, Serialize, Deserialize)]
