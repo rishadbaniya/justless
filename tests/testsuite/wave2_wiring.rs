@@ -938,23 +938,44 @@ fn opencode_plugin_retires_in_window_duplicates_and_forwards_session_id() {
     let plugin_url = format!("file://{}", plugin_path.display());
 
     // Part A: Only 2 tool calls total (both inside keep-3) with identical >1 KiB output.
-    // The plugin must invoke real `justless mask --model openai/gpt-5.5` so the earlier
-    // duplicate is retired to `[justless recall ...]` while the latest stays verbatim.
+    // Both v1 (`server`) and v2 (`setup`) invoke `justless hook-opencode mask` so
+    // the earlier duplicate is retired to `[justless recall ...]` while the latest stays verbatim.
     let dup_script = r#"
-        const { Justless } = await import(process.env.PLUGIN);
-        const hooks = await Justless({ directory: process.env.PROJECT });
+        const plugin = (await import(process.env.PLUGIN)).default;
         const body = "duplicate tool output line for recall verification\n".repeat(40);
-        const messages = [
+        const hooks = await plugin.server({ directory: process.env.PROJECT });
+        const v1Messages = [
           { info: { role: "user", model: { providerID: "openai", modelID: "gpt-5.5" } }, parts: [] },
           { info: { role: "assistant" }, parts: [
             { type: "tool", callID: "call-1", tool: "read", state: { status: "completed", output: body } },
             { type: "tool", callID: "call-2", tool: "read", state: { status: "completed", output: body } },
           ] },
         ];
-        await hooks["experimental.chat.messages.transform"]({}, { messages });
+        await hooks["experimental.chat.messages.transform"]({}, { messages: v1Messages });
+
+        let contextHook;
+        await plugin.setup({
+          location: { directory: process.env.PROJECT },
+          tool: { hook: async () => {}, transform: async () => {} },
+          session: { hook: async (name, cb) => { if (name === "context") contextHook = cb; } },
+        });
+        const v2Messages = [
+          { role: "assistant", content: [
+            { type: "tool-call", id: "v2-1", name: "read", input: { path: "src/app.rs" } },
+            { type: "tool-call", id: "v2-2", name: "read", input: { path: "src/app.rs" } },
+          ] },
+          { role: "tool", content: [
+            { type: "tool-result", id: "v2-1", name: "read", result: { type: "text", value: body } },
+            { type: "tool-result", id: "v2-2", name: "read", result: { type: "text", value: body } },
+          ] },
+        ];
+        await contextHook({ model: { providerID: "openai", id: "gpt-5.5" }, messages: v2Messages });
+
         console.log(JSON.stringify({
-          first: messages[1].parts[0].state.output,
-          second: messages[1].parts[1].state.output,
+          first: v1Messages[1].parts[0].state.output,
+          second: v1Messages[1].parts[1].state.output,
+          v2First: v2Messages[1].content[0].result.value,
+          v2Second: v2Messages[1].content[1].result.value,
           body,
         }));
     "#;
@@ -972,13 +993,20 @@ fn opencode_plugin_retires_in_window_duplicates_and_forwards_session_id() {
     let res: Value = serde_json::from_slice(&out.stdout).unwrap();
     let first = res["first"].as_str().unwrap();
     let second = res["second"].as_str().unwrap();
+    let v2_first = res["v2First"].as_str().unwrap();
+    let v2_second = res["v2Second"].as_str().unwrap();
     let body = res["body"].as_str().unwrap();
 
     assert!(
         first.starts_with("[justless recall "),
-        "earlier duplicate should be retired: {first}"
+        "v1 earlier duplicate should be retired: {first}"
     );
-    assert_eq!(second, body, "latest duplicate must stay verbatim");
+    assert_eq!(second, body, "v1 latest duplicate must stay verbatim");
+    assert!(
+        v2_first.starts_with("[justless recall "),
+        "v2 earlier duplicate should be retired: {v2_first}"
+    );
+    assert_eq!(v2_second, body, "v2 latest duplicate must stay verbatim");
 
     // Verify exact lossless recall of the retired duplicate through the real CLI.
     let id_start = "[justless recall ".len();
@@ -994,19 +1022,19 @@ fn opencode_plugin_retires_in_window_duplicates_and_forwards_session_id() {
     assert!(recalled.status.success(), "{}", text(&recalled.stderr));
     assert_eq!(text(&recalled.stdout), body);
 
-    // Part B: `tool.execute.after` forwards `input.sessionID` as `session_id` to
-    // `hook-claude after-bash`.
+    // Part B: `tool.execute.after` (v1) and `ctx.tool.hook("execute.after")` (v2)
+    // forward `session_id` to `hook-opencode after-tool`.
     let captured_stdin = sb.base.join("after_bash_stdin.json");
     let fake_bin = sb.base.join("fake-justless-session");
     let wrapper = format!(
-        "#!/bin/sh\ncat > '{}'\nprintf '{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"stdout\":\"compacted-ok\"}}}}}}'\n",
+        "#!/bin/sh\ncat > '{}'\nprintf '{{\"output\":\"compacted-ok\"}}'\n",
         captured_stdin.display()
     );
     executable(&fake_bin, &wrapper);
 
     let bash_script = r#"
-        const { Justless } = await import(process.env.PLUGIN);
-        const hooks = await Justless({ directory: process.env.PROJECT });
+        const plugin = (await import(process.env.PLUGIN)).default;
+        const hooks = await plugin.server({ directory: process.env.PROJECT });
         const output = { output: "row\n".repeat(1500), metadata: { exit: 0 } };
         await hooks["tool.execute.after"](
           { tool: "bash", sessionID: "oc-sess-42", args: { command: "rg needle src" } },
@@ -1028,7 +1056,7 @@ fn opencode_plugin_retires_in_window_duplicates_and_forwards_session_id() {
     let payload: Value =
         serde_json::from_str(&fs::read_to_string(&captured_stdin).unwrap()).unwrap();
     assert_eq!(payload["session_id"], "oc-sess-42", "{payload}");
-    assert_eq!(payload["hook_event_name"], "PostToolUse", "{payload}");
+    assert_eq!(payload["tool"], "bash", "{payload}");
 }
 
 #[cfg(unix)]

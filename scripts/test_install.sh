@@ -123,6 +123,19 @@ unset run_path
 check auto-windsurf '[ "$status" -eq 0 ]'
 check auto-windsurf 'grep -qx "init --hooks --agent windsurf" "$work/auto-windsurf/fake.log"'
 
+# Auto-detect OpenCode v2 (`opencode v2.x` version output) on PATH.
+mkdir -p "$work/opencode-v2-bin"
+ln -s "$work/stub/cargo" "$work/opencode-v2-bin/cargo"
+ln -s "$(command -v mkdir)" "$work/opencode-v2-bin/mkdir"
+ln -s "$(command -v chmod)" "$work/opencode-v2-bin/chmod"
+printf '#!/bin/sh\necho "opencode v2.5.1"\n' > "$work/opencode-v2-bin/opencode"
+chmod 755 "$work/opencode-v2-bin/opencode"
+run_path="$work/opencode-v2-bin"
+run auto-opencode-v2 ""
+unset run_path
+check auto-opencode-v2 '[ "$status" -eq 0 ]'
+check auto-opencode-v2 'grep -qx "init --hooks --agent opencode" "$work/auto-opencode-v2/fake.log"'
+
 # From the home directory, install the CLI but configure no hooks.
 run_home="$work/home/project"
 run home "" claude

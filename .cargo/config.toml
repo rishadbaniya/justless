@@ -9,3 +9,4 @@ JUSTLESS_TEST_AGY_CONFIG_DIR = { value = "target/test-home/agy", relative = true
 JUSTLESS_TEST_AGY_HOME = { value = "target/test-home/agy-cli", relative = true, force = true }
 JUSTLESS_TEST_CURSOR_CONFIG_DIR = { value = "target/test-home/cursor", relative = true, force = true }
 JUSTLESS_TEST_GEMINI_CONFIG_DIR = { value = "target/test-home/gemini", relative = true, force = true }
+OPENCODE_CONFIG_DIR = { value = "target/test-home/opencode", relative = true, force = true }

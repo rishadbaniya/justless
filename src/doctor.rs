@@ -398,19 +398,9 @@ fn profiles() -> Vec<Profile> {
 }
 
 impl Profile {
-    /// A version requirement that finding the CLI on PATH does not show. The
-    /// installer runs `opencode --version`; doctor runs no agent CLI.
-    fn requirement(&self) -> &'static str {
-        if self.agent == Agent::OpenCode {
-            " (the plugin needs OpenCode v1)"
-        } else {
-            ""
-        }
-    }
-
     /// The client's CLI line, such as `Claude Code: /usr/local/bin/claude`.
     fn found(&self, cli: &Path) -> String {
-        format!("{}: {}{}", self.label, cli.display(), self.requirement())
+        format!("{}: {}", self.label, cli.display())
     }
 }
 
@@ -537,11 +527,7 @@ impl Doctor<'_> {
                 let mut section = Section::new(profile.name, profile.label);
                 if !profile.programs.is_empty() {
                     section.push(match &audit.cli {
-                        Some(cli) => Check::ok(format!(
-                            "CLI: {}{}",
-                            cli.display(),
-                            profile.requirement()
-                        )),
+                        Some(cli) => Check::ok(format!("CLI: {}", cli.display())),
                         None => Check::warn(format!(
                             "CLI not found on PATH (looked for {}). That is fine if you start {} another way, such as from its editor.",
                             profile.programs.join(", "),
@@ -586,10 +572,9 @@ impl Doctor<'_> {
                 let hooks = profile.agent.has_hooks();
                 others.push(if set_up {
                     Check::warn(format!(
-                        "{} is on PATH ({}) but not set up here{}",
+                        "{} is on PATH ({}) but not set up here",
                         profile.label,
-                        cli.display(),
-                        profile.requirement()
+                        cli.display()
                     ))
                     .fix(self.init_fix(profile.name, hooks))
                 } else if candidates.contains(&profile.name) && !ready.contains(&profile.name) {
@@ -2143,13 +2128,12 @@ fn left_advice(left: &BTreeMap<String, u64>, label: &str) -> (Status, String) {
     (status, message)
 }
 
-/// The `--agent` names of the clients found on PATH, in setup order. OpenCode is
-/// left out: its plugin needs v1, which only running `opencode` would show.
+/// The `--agent` names of the clients found on PATH, in setup order.
 fn detected(profiles: &[Profile], clis: &[Option<PathBuf>]) -> Vec<&'static str> {
     profiles
         .iter()
         .zip(clis)
-        .filter(|(profile, cli)| cli.is_some() && profile.requirement().is_empty())
+        .filter(|(_, cli)| cli.is_some())
         .map(|(profile, _)| profile.name)
         .collect()
 }
@@ -3115,56 +3099,81 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
     let installed = justless_hooks::global::installed();
     if installed.is_empty() {
         return vec![Check::info(
-            "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI that work in every project.",
+            "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI and OpenCode that work in every project.",
         )];
     }
     let mut checks = Vec::new();
     for hooks in &installed {
         let file = hooks.file.display();
         let name = justless_hooks::global::name(hooks.agent);
+        let is_opencode = hooks.agent == Agent::OpenCode;
         // Setup stops on a file it cannot read or update, so the fix starts by hand.
         if let Some(problem) = &hooks.broken {
+            let fix = if is_opencode {
+                format!(
+                    "Move or remove the custom plugin at {file}, then run `justless init --global --agent {name}`"
+                )
+            } else {
+                format!(
+                    "Fix what stops setup in {file}, which it reads as a regular file of plain JSON without comments or trailing commas, then run `justless init --global --agent {name}`"
+                )
+            };
             checks.push(
                 Check::warn(format!(
                     "Global hooks for {}: setup cannot read or update {file}: {problem}",
                     hooks.label
                 ))
-                .manual_fix(format!(
-                    "Fix what stops setup in {file}, which it reads as a regular file of plain JSON without comments or trailing commas, then run `justless init --global --agent {name}`"
-                )),
+                .manual_fix(fix),
             );
         }
         if hooks.global > 0 {
-            checks.push(Check::ok(format!(
-                "Global hooks for {}: {} in {file}",
-                hooks.label,
+            let what = if is_opencode {
+                "plugin".to_owned()
+            } else {
                 plural(hooks.global, "handler")
+            };
+            checks.push(Check::ok(format!(
+                "Global hooks for {}: {what} in {file}",
+                hooks.label,
             )));
         }
         if hooks.incomplete {
-            checks.push(
-                Check::warn(format!(
+            let message = if is_opencode {
+                format!("{file} is from another version of Justless")
+            } else {
+                format!(
                     "{file} lacks global {} hooks this version adds",
                     hooks.label
-                ))
-                .cmd_fix(format!("justless init --global --agent {name}")),
+                )
+            };
+            checks.push(
+                Check::warn(message).cmd_fix(format!("justless init --global --agent {name}")),
             );
         }
         if hooks.plain > 0 {
-            let both = if hooks.global > 0 {
-                " as well as the global ones, so a command can be handled twice"
+            if is_opencode {
+                checks.push(
+                    Check::warn(format!(
+                        "{file} is a project plugin rather than the global one"
+                    ))
+                    .cmd_fix(format!("justless init --global --agent {name}")),
+                );
             } else {
-                ""
-            };
-            checks.push(
-                Check::warn(format!(
-                    "{file} runs {} without --global{both}. Such a handler serves the directory the client starts in, not the project of each call",
-                    plural(hooks.plain, "Justless hook")
-                ))
-                .manual_fix(format!(
-                    "Remove the `justless hook-{name}` handlers without --global from {file}, then run `justless init --global --agent {name}`"
-                )),
-            );
+                let both = if hooks.global > 0 {
+                    " as well as the global ones, so a command can be handled twice"
+                } else {
+                    ""
+                };
+                checks.push(
+                    Check::warn(format!(
+                        "{file} runs {} without --global{both}. Such a handler serves the directory the client starts in, not the project of each call",
+                        plural(hooks.plain, "Justless hook")
+                    ))
+                    .manual_fix(format!(
+                        "Remove the `justless hook-{name}` handlers without --global from {file}, then run `justless init --global --agent {name}`"
+                    )),
+                );
+            }
         }
         let Some(workspace) = project.filter(|_| hooks.global > 0) else {
             continue;

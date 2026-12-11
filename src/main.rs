@@ -365,7 +365,7 @@ fn cli() -> Command<'static> {
                     Arg::new("global")
                         .long("global")
                         .conflicts_with_all(&["hooks", "mcp", "statusline", "purge"])
-                        .help("Install user-level Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI hooks that work in every project; with --remove, remove them"),
+                        .help("Install user-level Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI and OpenCode hooks that work in every project; with --remove, remove them"),
                 ),
         )
         .subcommand(exec::command())
@@ -421,43 +421,45 @@ fn cli() -> Command<'static> {
                 .about("Store a background process's late output in a run archive")
                 .arg(Arg::new("room").required(true)),
         )
-        .subcommands(["hook-codex", "hook-claude", "hook-agy"].map(|name| {
-            let modes: &[&str] = if name == "hook-agy" {
-                &[
-                    "session-start",
-                    "before-command",
-                    "before-read",
-                    "before-edit",
-                    "after-read",
-                    "after-search",
-                    "after-bash",
-                    "after-edit",
-                    "post-invocation",
-                    "after-compact",
-                    "before-compact",
-                ]
-            } else {
-                &[
-                    "session-start",
-                    "before-command",
-                    "before-read",
-                    "after-read",
-                    "after-search",
-                    "after-bash",
-                    "after-edit",
-                    "after-compact",
-                    "before-compact",
-                ]
-            };
-            Command::new(name)
-                .hide(true)
-                .arg(
-                    Arg::new("global")
-                        .long("global")
-                        .help("Installed by init --global: find the project from the input's cwd"),
-                )
-                .arg(Arg::new("mode").required(true).possible_values(modes))
-        }))
+        .subcommands(
+            ["hook-codex", "hook-claude", "hook-agy", "hook-opencode"].map(|name| {
+                let modes: &[&str] = match name {
+                    "hook-agy" => &[
+                        "session-start",
+                        "before-command",
+                        "before-read",
+                        "before-edit",
+                        "after-read",
+                        "after-search",
+                        "after-bash",
+                        "after-edit",
+                        "post-invocation",
+                        "after-compact",
+                        "before-compact",
+                    ],
+                    "hook-opencode" => &["check", "after-tool", "mask"],
+                    _ => &[
+                        "session-start",
+                        "before-command",
+                        "before-read",
+                        "after-read",
+                        "after-search",
+                        "after-bash",
+                        "after-edit",
+                        "after-compact",
+                        "before-compact",
+                    ],
+                };
+                Command::new(name)
+                    .hide(true)
+                    .arg(
+                        Arg::new("global")
+                            .long("global")
+                            .help("Installed by init --global: find the project from the input's cwd"),
+                    )
+                    .arg(Arg::new("mode").required(true).possible_values(modes))
+            }),
+        )
         // No value list here: an unknown mode must still reach the no-op handler.
         // Copilot has no user-level hook file for `init --global` to write.
         .subcommands(["hook-cursor", "hook-gemini", "hook-copilot"].map(|name| {
@@ -545,7 +547,8 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
     }
     // A user-level hook finds its project from the input, not from where it runs.
     if let Some((
-        name @ ("hook-claude" | "hook-codex" | "hook-agy" | "hook-cursor" | "hook-gemini"),
+        name @ ("hook-claude" | "hook-codex" | "hook-agy" | "hook-cursor" | "hook-gemini"
+        | "hook-opencode"),
         sub,
     )) = matches.subcommand()
         && sub.is_present("global")

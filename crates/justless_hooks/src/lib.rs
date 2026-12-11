@@ -6,6 +6,7 @@ pub mod batch;
 pub mod claude_permissions;
 pub mod global;
 pub mod mcp;
+pub mod opencode;
 pub mod postroute;
 pub mod rewrite;
 pub mod shellread;

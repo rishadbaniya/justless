@@ -6545,10 +6545,9 @@ fn doctor_outside_a_project_says_how_to_set_one_up() {
     assert_eq!(status, Some(0), "{text}");
     assert!(text.contains("justless doctor · no project at"), "{text}");
     assert!(text.contains("✓ Gemini CLI:"), "{text}");
-    // Without running `opencode --version`, doctor cannot tell whether it is v1.
-    assert!(text.contains("(the plugin needs OpenCode v1)"), "{text}");
+    assert!(text.contains("✓ OpenCode:"), "{text}");
     assert!(text.contains(
-        "If this folder is your project, set it up with: justless init --hooks --agent gemini\n"
+        "If this folder is your project, set it up with: justless init --hooks --agent gemini --agent opencode\n"
     ));
     assert_eq!(doctor_snapshot(folder.path()), before);
 

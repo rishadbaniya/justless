@@ -258,47 +258,79 @@ fn opencode_plugin_passes_the_selected_model() {
     let dir = tempdir().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
+    let captured = dir.path().join("captured.json");
     let argv = dir.path().join("argv");
     let fake = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat\n",
-        argv.display()
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '{{}}'\n",
+        argv.display(),
+        captured.display()
     );
     crate::common::executable(&bin.join("justless"), &fake);
+    // Test OpenCode v1 (`server`) and OpenCode v2 (`setup`) model selection.
     let script = r#"
-        const { Justless } = await import(process.env.PLUGIN);
-        const hooks = await Justless({ directory: process.env.PROJECT });
-        const tool = (id) => ({ type: "tool", callID: id, tool: "read",
-          state: { status: "completed", output: "x".repeat(400) } });
-        const messages = [
-          { info: { role: "assistant", providerID: "openai", modelID: "gpt-5.5" },
-            parts: [tool("a"), tool("b"), tool("c"), tool("d")] },
-        ];
-        if (process.env.WITH_MODEL) {
-          messages.push({ info: { role: "user",
-            model: { providerID: "anthropic", modelID: "claude-opus-5-5" } }, parts: [] });
+        const plugin = (await import(process.env.PLUGIN)).default;
+        if (process.env.V2) {
+          let contextHook;
+          await plugin.setup({
+            location: { directory: process.env.PROJECT },
+            tool: { hook: async () => {}, transform: async () => {} },
+            session: { hook: async (name, cb) => { if (name === "context") contextHook = cb; } },
+          });
+          const makeCall = (id) => ({ type: "tool-call", id, name: "read", input: { path: `${id}.txt` } });
+          const makeRes = (id) => ({ type: "tool-result", id, name: "read", result: { type: "text", value: "x".repeat(400) } });
+          const messages = [
+            { role: "assistant", content: [makeCall("a"), makeCall("b"), makeCall("c"), makeCall("d")] },
+            { role: "tool", content: [makeRes("a"), makeRes("b"), makeRes("c"), makeRes("d")] },
+          ];
+          await contextHook({
+            model: process.env.WITH_MODEL ? { providerID: "anthropic", id: "claude-opus-5-5" } : undefined,
+            messages,
+          });
         } else {
-          delete messages[0].info.providerID;
-          delete messages[0].info.modelID;
+          const hooks = await plugin.server({ directory: process.env.PROJECT });
+          const tool = (id) => ({ type: "tool", callID: id, tool: "read",
+            state: { status: "completed", output: "x".repeat(400) } });
+          const messages = [
+            { info: { role: "assistant", providerID: "openai", modelID: "gpt-5.5" },
+              parts: [tool("a"), tool("b"), tool("c"), tool("d")] },
+          ];
+          if (process.env.WITH_MODEL) {
+            messages.push({ info: { role: "user",
+              model: { providerID: "anthropic", modelID: "claude-opus-5-5" } }, parts: [] });
+          } else {
+            delete messages[0].info.providerID;
+            delete messages[0].info.modelID;
+          }
+          await hooks["experimental.chat.messages.transform"]({}, { messages });
         }
-        await hooks["experimental.chat.messages.transform"]({}, { messages });
     "#;
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let mut env = vec![
-        ("PATH", path),
-        plugin_url(&opencode_plugin()),
-        ("PROJECT", dir.path().display().to_string()),
-    ];
-    if node(script, &env).is_none() {
-        return;
+    for v2 in [false, true] {
+        let _ = std::fs::remove_file(&argv);
+        let _ = std::fs::remove_file(&captured);
+        let mut env = vec![
+            ("PATH", path.clone()),
+            plugin_url(&opencode_plugin()),
+            ("PROJECT", dir.path().display().to_string()),
+        ];
+        if v2 {
+            env.push(("V2", "1".to_owned()));
+        }
+        if node(script, &env).is_none() {
+            return;
+        }
+        assert!(!argv.exists(), "mask ran without a model (v2={v2})");
+        env.push(("WITH_MODEL", "1".to_owned()));
+        node(script, &env);
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert_eq!(args, "hook-opencode\nmask\n", "v2={v2}: {args}");
+        let body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&captured).unwrap()).unwrap();
+        assert_eq!(
+            body["model"], "anthropic/claude-opus-5-5",
+            "v2={v2}: {body}"
+        );
     }
-    assert!(!argv.exists(), "mask ran without a model");
-    env.push(("WITH_MODEL", "1".to_owned()));
-    node(script, &env);
-    let args = std::fs::read_to_string(&argv).unwrap();
-    assert!(
-        args.contains("mask\n--model\nanthropic/claude-opus-5-5\n"),
-        "{args}"
-    );
 }
 
 #[cfg(unix)]
@@ -308,24 +340,51 @@ fn opencode_plugin_compacts_only_bash_results_that_exited_zero() {
     let calls = dir.path().join("calls");
     // Not on PATH: the plugin must find it through JUSTLESS_BIN.
     let fake = dir.path().join("fake-justless");
-    let reply = r#"{"hookSpecificOutput":{"updatedToolOutput":{"stdout":"compacted"}}}"#;
+    let reply = r#"{"output":"compacted"}"#;
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat > /dev/null\nprintf '%s' '{reply}'\n",
         calls.display()
     );
     crate::common::executable(&fake, &script);
     // A killed command reports a null exit, and a result without metadata has no
-    // known status: both stay raw like a failure.
+    // known status: both stay raw like a failure (in both v1 `bash` and v2 `shell`).
     let script = r#"
-        const { Justless } = await import(process.env.PLUGIN);
-        const hooks = await Justless({ directory: process.env.PROJECT });
+        const plugin = (await import(process.env.PLUGIN)).default;
+        const hooks = await plugin.server({ directory: process.env.PROJECT });
         const seen = [];
         for (const metadata of [{ exit: 1 }, { exit: null }, {}, undefined, { exit: 0 }]) {
           const output = { output: "x".repeat(5000), metadata };
           await hooks["tool.execute.after"]({ tool: "bash", args: { command: "cat big" } }, output);
           seen.push(output.output.length === 5000 ? "raw" : output.output);
         }
-        console.log(seen.join(" "));
+        let afterHook;
+        await plugin.setup({
+          location: { directory: process.env.PROJECT },
+          tool: {
+            hook: async (name, cb) => { if (name === "execute.after") afterHook = cb; },
+            transform: async () => {},
+          },
+          session: { hook: async () => {} },
+        });
+        const v2Seen = [];
+        for (const res of [
+          { output: { exitCode: 1 }, metadata: { exit: 1 } },
+          { output: { exitCode: null }, metadata: {} },
+          { output: { exitCode: 0, shellID: "bg-1" }, metadata: { status: "running" } },
+          { output: { exitCode: 0, truncated: true }, metadata: { exit: 0 } },
+          { output: { exitCode: 0, truncated: false }, metadata: { exit: 0, status: "completed" } },
+        ]) {
+          const event = {
+            tool: "shell",
+            status: "completed",
+            input: { command: "cat big" },
+            result: { content: [{ type: "text", text: "x".repeat(5000) }], ...res },
+          };
+          await afterHook(event);
+          const text = event.result.content[0].text;
+          v2Seen.push(text.length === 5000 ? "raw" : text);
+        }
+        console.log(seen.join(" ") + "|" + v2Seen.join(" "));
     "#;
     let env = [
         ("JUSTLESS_BIN", fake.display().to_string()),
@@ -335,16 +394,19 @@ fn opencode_plugin_compacts_only_bash_results_that_exited_zero() {
     let Some(out) = node(script, &env) else {
         return;
     };
-    assert_eq!(out.trim(), "raw raw raw raw compacted");
+    assert_eq!(
+        out.trim(),
+        "raw raw raw raw compacted|raw raw raw raw compacted"
+    );
     let calls = std::fs::read_to_string(&calls).unwrap();
-    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert_eq!(calls.lines().count(), 2, "{calls}");
 }
 
 #[cfg(unix)]
 #[test]
 fn opencode_tool_replays_logs_only_redacted() {
     let dir = tempdir().unwrap();
-    // A stand-in for OpenCode's plugin package, next to a copy of the plugin.
+    // A stand-in for OpenCode v1's plugin package, next to a copy of the plugin.
     let package = dir.path().join("node_modules/@opencode-ai/plugin");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
@@ -362,14 +424,28 @@ fn opencode_tool_replays_logs_only_redacted() {
     let fake = dir.path().join("fake-justless");
     crate::common::executable(&fake, "#!/bin/sh\nprintf '%s ' \"$@\"\n");
     let script = r#"
-        const { Justless } = await import(process.env.PLUGIN);
-        const { justless } = (await Justless({ directory: "/project" })).tool;
-        const seen = [];
-        for (const args of [["run-a"], ["run-a", "--unredacted"], ["run-a", "--unredacted=1"]]) {
-          try { seen.push((await justless.execute({ command: "log", args })).trim()); }
-          catch { seen.push("refused"); }
-        }
-        console.log(seen.join("|"));
+        const plugin = (await import(process.env.PLUGIN)).default;
+        const { justless: v1 } = (await plugin.server({ directory: "/project" })).tool;
+        let v2;
+        await plugin.setup({
+          location: { directory: "/project" },
+          tool: {
+            hook: async () => {},
+            transform: async (cb) => cb({ add: (def) => { v2 = def; } }),
+          },
+          session: { hook: async () => {} },
+        });
+        const run = async (exec) => {
+          const seen = [];
+          for (const args of [["run-a"], ["run-a", "--unredacted"], ["run-a", "--unredacted=1"]]) {
+            try { seen.push((await exec({ command: "log", args })).trim()); }
+            catch { seen.push("refused"); }
+          }
+          return seen.join("|");
+        };
+        const out1 = await run((a) => v1.execute(a));
+        const out2 = await run(async (a) => (await v2.execute(a, {})).content);
+        console.log(out1 + "\n" + out2);
     "#;
     let env = [
         ("JUSTLESS_BIN", fake.display().to_string()),
@@ -378,5 +454,8 @@ fn opencode_tool_replays_logs_only_redacted() {
     let Some(out) = node(script, &env) else {
         return;
     };
-    assert_eq!(out.trim(), "--root /project log run-a|refused|refused");
+    assert_eq!(
+        out.trim(),
+        "--root /project log run-a|refused|refused\n--root /project log run-a|refused|refused"
+    );
 }

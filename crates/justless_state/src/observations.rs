@@ -464,8 +464,13 @@ fn normalize_model(model: &str) -> String {
 fn held(request: &Value, model: Option<&str>) -> Option<&'static str> {
     let messages = request["messages"].as_array();
     let opencode = messages.is_some_and(|list| {
-        list.iter()
-            .any(|m| m.get("info").is_some() && m.get("parts").is_some())
+        list.iter().any(|m| {
+            (m.get("info").is_some() && m.get("parts").is_some())
+                || (m["role"] == "tool"
+                    && m["content"]
+                        .as_array()
+                        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool-result")))
+        })
     });
     let chat = messages.is_some_and(|list| {
         list.iter()
@@ -1235,18 +1240,54 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|b| b["type"] == "tool_use")
+                .filter(|b| matches!(b["type"].as_str(), Some("tool_use" | "tool-call")))
             {
                 calls.insert(block["id"].as_str(), (&block["name"], block.get("input")));
             }
         } else if m["role"] == "tool" {
-            add(
-                format!("{base}/content"),
-                &m["tool_call_id"],
-                &m["name"],
-                false,
-                None,
-            );
+            if m["tool_call_id"].is_null()
+                && let Some(blocks) = m["content"].as_array()
+                && blocks.iter().any(|b| b["type"] == "tool-result")
+            {
+                for (j, b) in blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b["type"] == "tool-result")
+                {
+                    let result = &b["result"];
+                    let (path, protected) = match result["type"].as_str() {
+                        Some("text" | "json") if result["value"].is_string() => {
+                            (Some(format!("{base}/content/{j}/result/value")), false)
+                        }
+                        Some("content") => match result["value"].as_array() {
+                            Some(items)
+                                if items.len() == 1
+                                    && items[0]["type"] == "text"
+                                    && items[0]["text"].is_string() =>
+                            {
+                                (
+                                    Some(format!("{base}/content/{j}/result/value/0/text")),
+                                    false,
+                                )
+                            }
+                            _ => (Some(format!("{base}/content/{j}/result/value")), true),
+                        },
+                        Some("error") => (Some(format!("{base}/content/{j}/result/value")), true),
+                        _ => (None, true),
+                    };
+                    if let Some(path) = path {
+                        add(path, &b["id"], &b["name"], protected, None);
+                    }
+                }
+            } else {
+                add(
+                    format!("{base}/content"),
+                    &m["tool_call_id"],
+                    &m["name"],
+                    false,
+                    None,
+                );
+            }
         } else if m["role"] == "user"
             && let Some(blocks) = m["content"].as_array()
         {
@@ -2088,6 +2129,24 @@ fn mask_request(
         *original = next;
     }
     Ok((count, saved_bytes))
+}
+
+/// Retire old, duplicate or superseded tool outputs in an OpenCode v1 or v2
+/// message payload in place, returning how many tool outputs changed.
+pub fn mask_opencode(ws: &Workspace, request: &mut Value, model: Option<&str>) -> Result<usize> {
+    if held(request, model).is_some() {
+        return Ok(0);
+    }
+    let opts = MaskOptions {
+        keep: 3,
+        minimum: 1024,
+        trigger: 0,
+        restore: false,
+        pins: Vec::new(),
+        keep_tools: Vec::new(),
+    };
+    let (count, _) = mask_request(ws, request, None, &opts)?;
+    Ok(count)
 }
 
 pub fn run(ws: &Workspace, name: &str, args: &ArgMatches) -> Result<()> {
