@@ -32,12 +32,13 @@ use crate::agents::{self, Agent};
 use justless_core::workspace::{Workspace, private_dir, write_json, write_text};
 
 /// The clients with user-level hooks.
-pub const CLIENTS: [Agent; 5] = [
+pub const CLIENTS: [Agent; 6] = [
     Agent::Claude,
     Agent::Codex,
     Agent::Agy,
     Agent::Cursor,
     Agent::Gemini,
+    Agent::OpenCode,
 ];
 /// What each global handler passes after its mode.
 const SUFFIX: &str = " --global";
@@ -58,6 +59,7 @@ pub fn name(agent: Agent) -> &'static str {
         Agent::Codex => "codex",
         Agent::Cursor => "cursor",
         Agent::Gemini => "gemini",
+        Agent::OpenCode => "opencode",
         _ => "agy",
     }
 }
@@ -68,21 +70,28 @@ fn label(agent: Agent) -> &'static str {
         Agent::Codex => "Codex",
         Agent::Cursor => "Cursor",
         Agent::Gemini => "Gemini CLI",
+        Agent::OpenCode => "OpenCode",
         _ => "Antigravity CLI",
     }
 }
 
 /// A client's user-level config directory: `CLAUDE_CONFIG_DIR` or `~/.claude`,
 /// `CODEX_HOME` or `~/.codex`, `~/.gemini/config` for Antigravity CLI, `~/.cursor`
-/// for Cursor, and `$GEMINI_CLI_HOME/.gemini` or `~/.gemini` for Gemini CLI, which
-/// reads no `GEMINI_CONFIG_DIR`. Tests override the last three with
-/// `JUSTLESS_TEST_AGY_CONFIG_DIR`, `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and
-/// `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
+/// for Cursor, `$GEMINI_CLI_HOME/.gemini` or `~/.gemini` for Gemini CLI, which
+/// reads no `GEMINI_CONFIG_DIR`, and `OPENCODE_CONFIG_DIR`,
+/// `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode` for OpenCode. Tests
+/// override Agy, Cursor and Gemini with `JUSTLESS_TEST_AGY_CONFIG_DIR`,
+/// `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
 pub fn config_dir(agent: Agent) -> Option<PathBuf> {
     if agent == Agent::Gemini {
         return variable("JUSTLESS_TEST_GEMINI_CONFIG_DIR")
             .or_else(|| variable("GEMINI_CLI_HOME").map(|dir| dir.join(".gemini")))
             .or_else(|| home().map(|home| home.join(".gemini")));
+    }
+    if agent == Agent::OpenCode {
+        return variable("OPENCODE_CONFIG_DIR")
+            .or_else(|| variable("XDG_CONFIG_HOME").map(|dir| dir.join("opencode")))
+            .or_else(|| home().map(|home| home.join(".config/opencode")));
     }
     let (keys, folder): (&[&str], &str) = match agent {
         Agent::Claude => (&["CLAUDE_CONFIG_DIR"], ".claude"),
@@ -100,6 +109,7 @@ pub fn config_dir(agent: Agent) -> Option<PathBuf> {
 pub fn hook_file(agent: Agent) -> Option<PathBuf> {
     let file = match agent {
         Agent::Claude | Agent::Gemini => "settings.json",
+        Agent::OpenCode => "plugins/justless.js",
         _ => "hooks.json",
     };
     config_dir(agent).map(|directory| directory.join(file))
@@ -224,7 +234,7 @@ pub fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
             let agent = Agent::parse(value)?;
             ensure!(
                 CLIENTS.contains(&agent),
-                "--global sets up Claude Code, Codex, Antigravity CLI, Cursor and Gemini CLI only, not {value}"
+                "--global sets up Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI and OpenCode only, not {value}"
             );
             if !agents.contains(&agent) {
                 agents.push(agent);
@@ -241,7 +251,7 @@ pub fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
         .collect();
     ensure!(
         !found.is_empty(),
-        "found no Claude Code, Codex, Antigravity CLI, Cursor or Gemini CLI config directory; name the client with --agent claude, --agent codex, --agent agy, --agent cursor or --agent gemini"
+        "found no Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI or OpenCode config directory; name the client with --agent claude, --agent codex, --agent agy, --agent cursor, --agent gemini or --agent opencode"
     );
     Ok(found)
 }
@@ -586,6 +596,25 @@ pub fn project_hooks(agent: Agent, mode: Option<&str>, cwd: &Path, root: &Path) 
 /// hook, for `mode` or any mode. The user-level file never counts.
 fn hooks_in(agent: Agent, mode: Option<&str>, directories: &[PathBuf]) -> bool {
     let user = hook_file(agent).and_then(|file| file.canonicalize().ok());
+    if agent == Agent::OpenCode {
+        let files = [
+            ".opencode/plugins/justless.js",
+            ".opencode/plugin/justless.js",
+        ];
+        return directories.iter().any(|directory| {
+            files.iter().any(|file| {
+                let path = directory.join(file);
+                if path.canonicalize().ok() == user {
+                    return false;
+                }
+                read_project_file(&path).is_some_and(|text| {
+                    text.starts_with("// Managed by Justless.")
+                        || text.contains("justless hook-opencode")
+                        || text.contains("justless hook-claude")
+                })
+            })
+        });
+    }
     let files: &[&str] = match agent {
         Agent::Claude => &[".claude/settings.json", ".claude/settings.local.json"],
         Agent::Codex => &[".codex/hooks.json"],
@@ -707,6 +736,24 @@ pub fn installed() -> Vec<Installed> {
             incomplete,
             broken,
         };
+        if agent == Agent::OpenCode {
+            if text.starts_with("// Managed by Justless.") {
+                let is_global = text.contains("const GLOBAL = true;");
+                let expected = agents::opencode_plugin(true);
+                let global = usize::from(is_global);
+                let plain = usize::from(!is_global);
+                let incomplete = is_global && text != expected;
+                found.push(entry(global, plain, incomplete, None));
+            } else if text.contains("justless") {
+                found.push(entry(
+                    0,
+                    0,
+                    false,
+                    Some("existing plugin is not managed by Justless".into()),
+                ));
+            }
+            continue;
+        }
         let config = match serde_json::from_str::<Value>(&text) {
             Ok(config) => config,
             Err(error) if text.contains(&format!("justless hook-{}", name(agent))) => {

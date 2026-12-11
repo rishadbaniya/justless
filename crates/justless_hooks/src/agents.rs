@@ -408,25 +408,40 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
     if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
         return prepare_client_hooks(&dir, &path, agent, "");
     }
-    if agent == Agent::OpenCode {
-        let plugin = include_str!("../../../integrations/opencode.js");
-        let old = read_regular(&path)?;
-        ensure!(
-            old.is_empty() || old.starts_with("// Managed by Justless."),
-            "existing plugin at {}",
-            path.display()
-        );
-        return Ok((old != plugin).then(|| (path, plugin.to_string())));
-    }
     Ok(merge_hooks(&path, agent, "")?.map(|contents| (path, contents)))
+}
+
+/// The OpenCode plugin file `init --hooks` or `init --global` writes.
+pub fn opencode_plugin(global: bool) -> String {
+    let base = include_str!("../../../integrations/opencode.js");
+    if !global {
+        return base.to_owned();
+    }
+    base.replacen(
+        "// Managed by Justless. OpenCode plugin.",
+        "// Managed by Justless. OpenCode global plugin.",
+        1,
+    )
+    .replacen("const GLOBAL = false;", "const GLOBAL = true;", 1)
 }
 
 /// The hook file at `path` with every Justless hook for `agent` that it lacks,
 /// each running `justless hook-AGENT MODE` followed by `suffix`, or `None` when it
 /// has them all. Other keys and hooks stay. Claude Code, Codex and Antigravity CLI
-/// share this layout, and Cursor, Gemini CLI and Copilot files take the schemas of
-/// [`prepare_client_hooks`]; `init --global` passes ` --global` for user-level files.
+/// share this layout, OpenCode writes its managed plugin shim, and Cursor, Gemini
+/// CLI and Copilot files take the schemas of [`prepare_client_hooks`]; `init --global`
+/// passes ` --global` for user-level files.
 pub fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<String>> {
+    if agent == Agent::OpenCode {
+        let plugin = opencode_plugin(suffix.contains("--global"));
+        let old = read_regular(path)?;
+        ensure!(
+            old.is_empty() || old.starts_with("// Managed by Justless."),
+            "existing plugin at {}",
+            path.display()
+        );
+        return Ok((old != plugin).then_some(plugin));
+    }
     if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
         let dir = path.parent().unwrap_or(path);
         return Ok(prepare_client_hooks(dir, path, agent, suffix)?.map(|(_, contents)| contents));
@@ -928,7 +943,9 @@ pub fn read_input() -> Value {
 /// hook, or a global Cursor or Gemini CLI one, which answers as `run_client_hook`.
 pub fn answer_hook(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> Result<()> {
     let workspace = &agent_workspace(workspace, input);
-    let output = if agent == Agent::Agy {
+    let output = if agent == Agent::OpenCode {
+        crate::opencode::hook(workspace, mode, input)
+    } else if agent == Agent::Agy {
         agy_hook(workspace, mode, input).unwrap_or_else(|| {
             if matches!(mode, "before-command" | "before-read" | "before-edit") {
                 json!({"decision":"allow"})
@@ -1053,7 +1070,7 @@ fn outline_lines(ws: &Workspace) -> Option<u64> {
     Some(ws.settings().ok()?.read_outline_lines)
 }
 
-fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
+pub(crate) fn claude_read(ws: &Workspace, input: &Value) -> Option<Value> {
     if input["hook_event_name"] != "PostToolUse" || input["tool_name"] != "Read" {
         return None;
     }
@@ -1412,7 +1429,7 @@ fn claude_read_window(ws: &Workspace, args: &Value, response: &Value) -> Option<
 /// for `resume` and `[source changed]`: the outline that replaced it, or the
 /// lines Claude Code returned. Like hook pass-through counts, it is kept only in
 /// a project that already has a state directory.
-fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> {
+pub(crate) fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> Option<()> {
     if input["hook_event_name"] != "PostToolUse"
         || input["tool_name"] != "Read"
         || input["tool_response"]["type"] != "text"

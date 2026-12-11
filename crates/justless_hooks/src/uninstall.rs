@@ -94,6 +94,7 @@ fn user_level(root: &Path) -> Option<String> {
         ("CLAUDE_CONFIG_DIR", ".claude"),
         ("CODEX_HOME", ".codex"),
         ("KIRO_HOME", ".kiro"),
+        ("OPENCODE_CONFIG_DIR", ".opencode"),
     ] {
         if let Some(config) = directory(name)
             && root
@@ -1241,6 +1242,12 @@ pub fn strip_global(
     text: &str,
     before: Option<&str>,
 ) -> Result<Option<(String, Option<String>)>> {
+    if agent == Agent::OpenCode {
+        if text.starts_with(PLUGIN_HEADER) && text.contains("const GLOBAL = true;") {
+            return Ok(Some(("the global Justless plugin".into(), None)));
+        }
+        return Ok(None);
+    }
     let rules = JsonRules {
         hooks: agent != Agent::Agy,
         group: agent == Agent::Agy,

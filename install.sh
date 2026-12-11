@@ -98,7 +98,11 @@ main() {
             set -- "$@" cursor
         fi
         if command -v opencode >/dev/null 2>&1; then
-            case "$(opencode --version 2>/dev/null)" in 1.*) set -- "$@" opencode ;; esac
+            case "$(opencode --version 2>/dev/null)" in
+                1.*|2.*|v1.*|v2.*|"opencode 1."*|"opencode 2."*|"opencode v1."*|"opencode v2."*)
+                    set -- "$@" opencode
+                    ;;
+            esac
         fi
         if command -v kiro >/dev/null 2>&1 || command -v kiro-cli >/dev/null 2>&1 || [ -d .kiro ]; then
             set -- "$@" kiro
