@@ -6373,6 +6373,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn docker_playwright_routes_only_when_the_hook_preserves_approval() {
+        let command = "docker exec -w /app web pnpm exec playwright test";
+        let exclusions = crate::rewrite::Exclusions::default();
+        assert!(super::agy_would_route(command, &exclusions));
+        assert!(!super::codex_would_route(command, &exclusions));
+    }
+
     #[cfg(unix)]
     #[test]
     fn route_commands_routes_in_non_approving_hooks_and_respects_guards() {

@@ -6,6 +6,8 @@ Notable changes to Justless, newest release first, in the style of [Keep a Chang
 
 ### Command output
 
+- Direct Playwright tests under `docker exec` use the Playwright report and keep the client’s existing approval requirements.
+
 - `justless run -- COMMAND` keeps the exit status, shows a bounded preview and archives both streams; `log` replays any line range byte for byte.
 - `search RUN TEXT` finds text in one run and `history TEXT` in every run, failures first, and both count the matches they leave out; `search` also hoists shared path prefixes, centers long-line windows, and collapses repeated intra-file matches.
 - Structured polyglot test compactors (`cargo_tests`, `js_tests`, `polyglot_tests`, `rspec`, `phpunit`) group failures by normalized root cause (masking ephemeral tempdirs, hex addresses, UUIDs, timestamps, and durations), fold parametrized test families and empty Cargo workspace targets, group pre-test compiler warnings, report rerun diffs, and link every failure to its exact `[stdout:A-B]` / `[stderr:A-B]` lines across `cargo test`, `cargo nextest`, Jest, Vitest, Bun, Playwright, `node --test`, `pytest`, Python `unittest`, `go test` (including races and panics), RSpec, PHPUnit/ParaTest/Pest, `dotnet test`, Maven Surefire/Failsafe, Gradle, Swift (`XCTest` and Swift Testing), CTest, Elixir `mix test`, `deno test`, and Flutter/Dart (`flutter test`, `dart test`).

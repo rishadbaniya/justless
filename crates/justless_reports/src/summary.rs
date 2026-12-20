@@ -4850,6 +4850,25 @@ mod tests {
     /// Real `git show 0940ff5 4e5ef6a` output from this repository.
     const SHOW: &str = include_str!("../../../fixtures/patches/git_show.txt");
 
+    #[test]
+    fn docker_exec_uses_the_playwright_summary_family() {
+        let args = [
+            "docker",
+            "exec",
+            "-w",
+            "/app",
+            "web",
+            "pnpm",
+            "exec",
+            "playwright",
+            "test",
+        ];
+        assert_eq!(
+            super::family(&args.map(std::ffi::OsString::from)),
+            "playwright test"
+        );
+    }
+
     fn parse(family: &str, text: &str) -> Summary {
         let mut parser = Parser::new(family, None);
         for (index, line) in text.split_inclusive('\n').enumerate() {
