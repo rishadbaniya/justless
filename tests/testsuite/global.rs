@@ -975,6 +975,91 @@ fn global_agy_hooks_serve_each_project_once_and_remove_cleanly() {
 }
 
 #[test]
+fn global_agy_hooks_parent_workspace_keeps_state_in_nested_project() {
+    let lab = Lab::new();
+    let repo = lab.home.join("personal/repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let big: String = (0..700)
+        .map(|i| format!("pub fn f{i}() -> usize {{ {i} }}\n"))
+        .collect();
+    let file = repo.join("src/lib.rs");
+    fs::write(&file, &big).unwrap();
+
+    let ask = |mode: &str, input: &Value| {
+        let out = lab.hook(&lab.base, &["hook-agy", mode, "--global"], input, &[]);
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+
+    // Session opened in $HOME, command run inside $HOME/personal/repo:
+    // must route against the repo (not `--root $HOME`) and never create `$HOME/.justless`.
+    let cmd_out = ask(
+        "before-command",
+        &json!({
+            "conversationId": "conv-home",
+            "cwd": repo,
+            "workspacePaths": [lab.home],
+            "toolCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "cargo test"}}
+        }),
+    );
+    assert_eq!(cmd_out["decision"], "allow");
+    let rewritten = cmd_out["overwrite"]["CommandLine"].as_str().unwrap();
+    has(rewritten, "justless run --hook");
+    lacks(rewritten, "--root");
+    assert!(!lab.home.join(".justless").exists());
+
+    // Session opened in $HOME, reading a large file inside $HOME/personal/repo:
+    // outlines using the repo workspace and keeps `agy-reads` inside the repo.
+    let read_out = ask(
+        "before-read",
+        &json!({
+            "conversationId": "conv-home",
+            "cwd": lab.home,
+            "workspacePaths": [lab.home],
+            "stepIdx": 1,
+            "toolCall": {"id": "r1", "name": "read_file", "args": {"Path": file}}
+        }),
+    );
+    assert_eq!(read_out["decision"], "deny");
+    has(
+        read_out["reason"].as_str().unwrap(),
+        "Justless outline of src/lib.rs",
+    );
+    assert!(!lab.home.join(".justless").exists());
+    assert!(repo.join(".justless/agy-reads").is_dir());
+
+    // Editing a file inside $HOME/personal/repo keeps `agy-edits` inside the repo.
+    assert_eq!(
+        ask(
+            "before-edit",
+            &json!({
+                "conversationId": "conv-home",
+                "cwd": lab.home,
+                "workspacePaths": [lab.home],
+                "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": file}}
+            }),
+        ),
+        json!({"decision": "allow"})
+    );
+    assert!(!lab.home.join(".justless").exists());
+    assert!(repo.join(".justless/agy-edits").is_dir());
+
+    // Session opened in an unmarked parent folder (`$HOME/personal`) also keeps state inside `repo`.
+    let parent = lab.home.join("personal");
+    let _ = ask(
+        "before-edit",
+        &json!({
+            "conversationId": "conv-parent",
+            "cwd": parent,
+            "workspacePaths": [parent],
+            "toolCall": {"id": "e2", "name": "edit_file", "args": {"Path": file}}
+        }),
+    );
+    assert!(!parent.join(".justless").exists());
+    assert!(!lab.home.join(".justless").exists());
+}
+
+#[test]
 fn discover_and_stats_read_antigravity_cli_transcripts() {
     let lab = Lab::new();
     let root = lab.project("work", "exclude_commands = [\"cargo build\"]\n");

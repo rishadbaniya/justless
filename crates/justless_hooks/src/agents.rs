@@ -1696,6 +1696,28 @@ pub fn agy_input_cwd<'a>(mode: &str, input: &'a Value) -> Option<&'a Path> {
     Some(Path::new(path))
 }
 
+/// Resolves the project root for an Antigravity hook call when `ws_root` is an
+/// outside directory (such as `$HOME` or `/`) or an unmarked parent folder that
+/// contains a deeper marked project around `target`.
+///
+/// Never returns an `outside` root: when `ws_root` is outside (e.g. `$HOME`),
+/// a target not inside a marked project under `ws_root` returns `None` so hooks
+/// never create `.justless/` in `$HOME`.
+fn agy_project_root(ws_root: &Path, target: &Path) -> Option<PathBuf> {
+    let target_marked = justless_core::workspace::marked_root(target)
+        .filter(|marked| marked.starts_with(ws_root) && !crate::global::outside(marked));
+    if crate::global::outside(ws_root) {
+        return target_marked.map(Path::to_path_buf);
+    }
+    if justless_core::workspace::marked_root(ws_root).is_none()
+        && let Some(marked) = target_marked
+        && marked != ws_root
+    {
+        return Some(marked.to_path_buf());
+    }
+    Some(ws_root.to_path_buf())
+}
+
 fn agy_session_root(
     current: &Workspace,
     roots: impl Iterator<Item = PathBuf>,
@@ -1703,21 +1725,40 @@ fn agy_session_root(
     input: &Value,
 ) -> Option<PathBuf> {
     let mut roots = roots;
-    if paths.len() == 1 {
-        roots.next()
-    } else if let Some(value) = input.get("cwd").and_then(explicit_value) {
-        let text = value.as_str()?;
-        let cwd = Path::new(strip_file_uri(text));
-        if !cwd.is_absolute() {
-            return None;
+    let explicit_cwd = input.get("cwd").and_then(explicit_value);
+    let cwd = match explicit_cwd {
+        Some(value) => {
+            let text = value.as_str()?;
+            let path = Path::new(strip_file_uri(text));
+            if !path.is_absolute() {
+                if paths.len() > 1 {
+                    return None;
+                }
+                None
+            } else {
+                let canon = path.canonicalize().ok();
+                if paths.len() > 1 && canon.is_none() {
+                    return None;
+                }
+                canon
+            }
         }
-        let cwd = cwd.canonicalize().ok()?;
+        None => None,
+    };
+    let ws_root = if paths.len() == 1 {
+        roots.next()?
+    } else if let Some(ref cwd) = cwd {
         roots
             .filter(|root| cwd.starts_with(root))
-            .max_by_key(|root| root.components().count())
+            .max_by_key(|root| root.components().count())?
     } else {
-        roots.find(|root| root == &current.root)
-    }
+        roots.find(|root| root == &current.root)?
+    };
+    let target = cwd
+        .as_deref()
+        .filter(|c| c.starts_with(&ws_root))
+        .unwrap_or(&ws_root);
+    agy_project_root(&ws_root, target)
 }
 
 /// Antigravity CLI hook dispatcher for `session-start`, `before-command`,
@@ -1778,6 +1819,7 @@ fn agy_hook(current: &Workspace, mode: &str, input: &Value) -> Option<Value> {
     let root = roots
         .filter(|root| cwd.starts_with(root))
         .max_by_key(|root| root.components().count())?;
+    let root = agy_project_root(&root, &cwd)?;
     let workspace = Workspace::for_hook(Some(&root), None)
         .ok()?
         .working_in(&cwd);
@@ -2115,6 +2157,7 @@ fn agy_before_read(
         }
         return agy_before_read_outside(&roots_vec, base_cwd, &path, &resolved, conv_id);
     };
+    let root = agy_project_root(&root, resolved.parent()?)?;
     let cwd = base_cwd
         .and_then(|c| c.canonicalize().ok())
         .unwrap_or_else(|| root.clone());
@@ -2365,8 +2408,9 @@ fn agy_before_read_outside(
     resolved: &Path,
     conv_id: Option<&str>,
 ) -> Option<Value> {
-    let ws_root = base_cwd
-        .and_then(|c| c.canonicalize().ok())
+    let cwd_canon = base_cwd.and_then(|c| c.canonicalize().ok());
+    let ws_root = cwd_canon
+        .as_ref()
         .and_then(|cwd| {
             roots
                 .iter()
@@ -2375,9 +2419,12 @@ fn agy_before_read_outside(
                 .cloned()
         })
         .or_else(|| (roots.len() == 1).then(|| roots[0].clone()))?;
-    let cwd = base_cwd
-        .and_then(|c| c.canonicalize().ok())
-        .unwrap_or_else(|| ws_root.clone());
+    let target = cwd_canon
+        .as_deref()
+        .filter(|c| c.starts_with(&ws_root))
+        .unwrap_or(&ws_root);
+    let ws_root = agy_project_root(&ws_root, target)?;
+    let cwd = cwd_canon.unwrap_or_else(|| ws_root.clone());
     let ws = Workspace::for_hook(Some(&ws_root), None)
         .ok()?
         .working_in(&cwd);
@@ -2544,6 +2591,7 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
     let root = roots
         .filter(|root| resolved.starts_with(root))
         .max_by_key(|root| root.components().count())?;
+    let root = agy_project_root(&root, resolved.parent()?)?;
     let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
     let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
     if !ws.state.is_dir() {
@@ -2644,7 +2692,8 @@ fn agy_edit_target(
             .iter()
             .filter(|root| resolved.starts_with(root))
             .max_by_key(|root| root.components().count())?;
-        let base_ws = Workspace::for_hook(Some(root), None).ok()?;
+        let root = agy_project_root(root, resolved.parent()?)?;
+        let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
         let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
         return Some((base_ws, ws, file, true));
     }
@@ -2664,7 +2713,8 @@ fn agy_edit_target(
         .iter()
         .filter(|root| full.starts_with(root))
         .max_by_key(|root| root.components().count())?;
-    let base_ws = Workspace::for_hook(Some(root), None).ok()?;
+    let root = agy_project_root(root, &canonical_ancestor)?;
+    let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
     let relative = full.strip_prefix(&base_ws.root).ok()?;
     // Reject any existing symlink component between root and target.
     let mut current = base_ws.root.clone();
