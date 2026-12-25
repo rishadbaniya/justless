@@ -445,6 +445,8 @@ JSON output is shown as tables when it is a JSON array of objects, JSON lines wh
 
 Package runners and version-manager wrappers are recognized, so `npx eslint`, `pnpm exec tsc`, `uv run ruff check`, `poetry run mypy`, `python -m mypy`, `bundle exec rubocop`, `fvm flutter test`, `volta run …`, `fnm exec …`, `pyenv exec …` and `pdm run …` select the same profile as the tool itself. Hooks also route `make`, `ninja`, `cmake --build`, Gradle, Maven, `dotnet build`/`test` and `swift build`/`test` through the bounded preview.
 
+Direct Playwright tests inside Docker, such as `docker exec -w /app web pnpm exec playwright test`, use the same report. Hooks that preserve approval can route these commands. Codex leaves the original command in place because it automatically approves rewrites. Use `justless run -- docker exec …` to request compaction in Codex. Shell scripts passed to Docker and interactive or detached exec sessions keep their existing handling.
+
 Hooks route 179 more command forms listed in `ROUTED` (`src/known.rs`), counting aliases such as `npm i` and `pip3`. Commands that now have dedicated reports (`playwright test`, `helm list`, `docker`/`podman images`, `kubectl get events`/`svc`/`ing`/`pvc`/`cj`, and `journalctl`) use those reports; the rest get the bounded preview alone. They build, test, check, install or display:
 
 - package installs with `npm`, `pnpm`, `yarn`, `bun`, `pip`, `uv`, `poetry`, `bundle`, `composer`, `brew` and `cargo install`, and package scripts named `build`, `lint` or `typecheck`

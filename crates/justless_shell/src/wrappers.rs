@@ -432,11 +432,40 @@ pub fn pipenv_run_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     (!rest.is_empty() && !rest[0].is_empty() && !rest[0].starts_with('-')).then_some(rest)
 }
 
+/// Recognize direct Playwright invocations without interpreting a container shell.
+fn docker_exec_playwright<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let valid_dir = |path: &str| !path.is_empty() && !path.starts_with('-');
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                break;
+            }
+            "-w" | "--workdir" if rest.first().is_some_and(|path| valid_dir(path)) => {
+                args = &rest[1..];
+            }
+            _ if word.strip_prefix("--workdir=").is_some_and(valid_dir) => args = rest,
+            _ if word.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+
+    let (&container, command) = args.split_first()?;
+    if container.is_empty() || container.starts_with('-') {
+        return None;
+    }
+    let [program, "test", ..] = crate::filters::unwrap_tool(command) else {
+        return None;
+    };
+    (std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("playwright")))
+        .then_some(command)
+}
+
 /// Strictly unwrap ONLY `timeout`, `nice`, `stdbuf`, `env`, and validated
 /// toolchain runner wrappers (`uv run`, `mise exec`/`x`, `asdf exec`,
 /// `direnv exec`, `pixi run`, `fvm flutter`/`dart`, `volta run`, `fnm exec`,
 /// `pyenv`/`rbenv exec`, `pdm run`, `poetry run`, `pipenv run`, `corepack`)
-/// for command-hook routing and profile selection.
+/// and direct Playwright tests under `docker exec` for routing and profile selection.
 /// Never unwraps `bash -c`, `sh -c`, `time`, `nohup`, `command`, `sudo`, `su`,
 /// `eval`, `exec`, `make`, `just`, `task`, or relative scripts.
 pub fn hook_effective(words: &[&str]) -> Option<Vec<String>> {
@@ -483,6 +512,11 @@ fn unwrap_hook_slice<'a, 'b>(
         let &first = refs.first()?;
         let program = program_name(first);
         let rest = match program {
+            "docker" if refs.get(1) == Some(&"exec") => {
+                // A container can run code outside the client workspace.
+                runner_unapprovable = true;
+                docker_exec_playwright(&refs[2..])?
+            }
             "timeout" => {
                 let mut i = 1;
                 while let Some(&word) = refs.get(i) {
@@ -772,6 +806,7 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
         let &first = refs.first()?;
         let program = program_name(first);
         let rest = match program {
+            "docker" if refs.get(1) == Some(&"exec") => docker_exec_playwright(&refs[2..])?,
             "env" => env_rest_slice(refs)?,
             "time" | "nohup" | "command" => match refs.get(1).copied() {
                 Some("-p") | Some("--") => slice_tail(refs, 2)?,
@@ -1006,6 +1041,38 @@ mod tests {
             ["scripts/env", "cat", "f"]
         );
         assert_eq!(effective_words("LC_ALL=C cat f").unwrap(), ["cat", "f"]);
+    }
+
+    #[test]
+    fn docker_exec_recognizes_playwright_without_granting_auto_approval() {
+        for command in [
+            "docker exec web playwright test",
+            "docker exec -w /development web pnpm exec playwright test",
+            "docker exec --workdir=/app -- web node_modules/.bin/playwright test",
+        ] {
+            let words = shlex::split(command).unwrap();
+            let refs: Vec<_> = words.iter().map(String::as_str).collect();
+            assert!(crate::known::routes(&refs), "{command}");
+            assert!(!crate::filters::approvable(&refs), "{command}");
+            assert_eq!(effective_words(command), hook_effective_words(command));
+        }
+
+        for command in [
+            "docker exec web env",
+            "docker exec -it web playwright test",
+            "docker exec -d web playwright test",
+            "docker exec --privileged web playwright test",
+            "docker exec --workdir web",
+            "docker exec web sh -c 'playwright test'",
+            "docker exec web playwright test --ui",
+            "docker exec web playwright test --debug",
+            "docker exec web playwright test --headed",
+        ] {
+            let words = shlex::split(command).unwrap();
+            let refs: Vec<_> = words.iter().map(String::as_str).collect();
+            assert!(!crate::known::routes(&refs), "{command}");
+            assert!(!crate::filters::approvable(&refs), "{command}");
+        }
     }
 
     #[test]
