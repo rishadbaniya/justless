@@ -1,22 +1,33 @@
-//! Live-zone-only, prefix-cache-safe compaction for newest uncached tool results.
+//! Live-zone and sticky-prefix compaction for oversized tool results.
 //!
 //! Mutating any message inside a cached prompt prefix invalidates the provider's
-//! prompt cache (and breaks Anthropic preserved-thinking signatures). By contrast,
-//! the newest uncached tool outputs strictly at the tail of the request — after at
-//! least one prior assistant / call turn and strictly after any `cache_control`
-//! breakpoint — have never been written to the prompt cache:
+//! prompt cache (and breaks Anthropic preserved-thinking / Gemini thoughtSignature
+//! bindings). By contrast, newest uncached tool outputs strictly at the tail of
+//! a request — after at least one prior assistant / call turn (or stateful OpenAI
+//! `previous_response_id`) and strictly after any `cache_control` breakpoint —
+//! have never been written to the prompt cache:
 //! - Anthropic `/v1/messages`: `tool_result` blocks in the final `user` message.
 //! - OpenAI `/chat/completions`: trailing contiguous run of `role: "tool"` messages.
-//! - OpenAI `/responses`: trailing contiguous run of `type: "function_call_output"` items.
+//! - OpenAI `/responses`: trailing contiguous run of `type: "function_call_output"`
+//!   items (including single-item deltas when `previous_response_id` is set).
 //! - Google Gemini `:generateContent` / `:streamGenerateContent`: `functionResponse`
 //!   parts in the final `user` or `function` entry of `contents[]`.
 //!
+//! Once upstream returns 2xx for Turn K, each newly compacted replacement is
+//! committed to an in-memory bounded LRU [`StickyCache`] keyed by provider call
+//! identity AND `sha256(raw_text)`. On Turn K+1..K+N, matching prior-turn tool
+//! results deterministically replay the exact wire-encoded JSON literal before
+//! compacting the new live tail so upstream sees a 100% byte-identical prompt
+//! prefix while original raw bytes remain archived for exact `justless recall`.
+//!
 //! Each eligible oversized text block is:
-//! 1. Checked against strict safety guards (tail-only live zone, prior turn present,
-//!    strictly after any `cache_control`, text-only, `>= min_bytes`, not already
-//!    starting with `[justless `).
-//! 2. Compacted on its redacted text through Justless's structured compactors
-//!    (`jsonview`, `tableview`, `logview`, `stacktrace`, or bounded head+tail).
+//! 1. Checked against strict safety guards (tail-only live zone, prior turn or
+//!    stateful `previous_response_id`, strictly after any `cache_control`,
+//!    text-only, `>= min_bytes`, not already carrying a `[justless ` marker).
+//! 2. Compacted on its redacted text through Justless's content-aware compactors
+//!    (JSON envelope unwrapping, `jsonview`, unified diff index, `buildkit`,
+//!    `tableview`, `csvview`, `logview`, `stacktrace`, `floor` + failure-preserving
+//!    bounded preview).
 //! 3. Replaced **only** when the compacted text plus its exact recall footer fits
 //!    within `compact_live_budget` and saves at least 30% of the original bytes.
 //! 4. Archived verbatim via `justless_state::observations::archive` *before* replacement so
@@ -26,25 +37,33 @@
 //! Any parse, archive, or format error fails open and forwards the original block.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
+use super::diff;
 use super::ledger::LiveCompacted;
 use super::plan::{self, Body, Options};
 use justless_core::workspace::Workspace;
 use justless_state::history::human_bytes;
 
-/// Upper bound on text fed to `logview` / `stacktrace` to keep latency bounded.
+/// Upper bound on text fed to structured compactors to keep latency bounded.
 const MAX_STRUCTURED_BYTES: usize = 2 * 1024 * 1024;
 /// Minimum percentage of UTF-8 bytes that must be saved (strictly smaller by >= 30%).
 const MIN_SAVED_PERCENT: usize = 30;
 /// Exact length of an observation SHA-256 hex ID.
 const OBSERVATION_ID_LEN: usize = 64;
+/// Maximum number of sticky compaction entries retained in memory.
+const MAX_STICKY_ENTRIES: usize = 2048;
+/// Maximum approximate bytes retained by [`StickyCache`].
+const MAX_STICKY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum recursive depth when unwrapping nested JSON tool-output envelopes.
+const MAX_ENVELOPE_DEPTH: usize = 3;
 
 static LOG_ISO_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -80,10 +99,199 @@ static LOG_COMPOSE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z0-9._-]{1,48})\s*\|\s+(.*)$").expect("compose prefix pattern")
 });
 
-/// Result of compacting one request's uncached live zone.
+/// Wire endpoint family for [`StickyCache`] isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StickyEndpoint {
+    Anthropic,
+    OpenAiChat,
+    OpenAiResponses,
+    Gemini,
+}
+
+/// Provider call identity paired with `sha256(raw_text)` inside [`StickyKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StickyLocator {
+    /// Keyed by provider call ID (`tool_use_id`, `tool_call_id`, `call_id`, or
+    /// Gemini `functionResponse.id`). `field_key` distinguishes named fields in
+    /// Gemini `functionResponse.response`.
+    CallId {
+        call_id: String,
+        field_key: Option<String>,
+    },
+    /// Unkeyed Gemini `functionResponse` (absent `id`): keyed by `(fn_name, field_key)`.
+    GeminiUnkeyed { fn_name: String, field_key: String },
+}
+
+/// Exact lookup key for replaying a previously compacted tool result on later turns.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StickyKey {
+    pub endpoint: StickyEndpoint,
+    pub locator: StickyLocator,
+    pub raw_sha256: [u8; 32],
+}
+
+/// Cached wire-encoded JSON literal and byte accounting for one compacted tool result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyEntry {
+    /// Exact wire-encoded JSON string literal (including surrounding quotes).
+    pub encoded_json: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    /// Minimum turn index eligible to match this entry (0 normally; set to the
+    /// live turn index only when an unkeyed Gemini result collided with an
+    /// already-uncompacted earlier turn in the same request).
+    pub min_turn_index: usize,
+}
+
+struct StickySlot {
+    last_used: u64,
+    weight: usize,
+    entry: StickyEntry,
+}
+
+/// Bounded in-memory LRU cache of compacted wire literals committed only after
+/// upstream accepts a turn (2xx).
+pub struct StickyCache {
+    entries: HashMap<StickyKey, StickySlot>,
+    tick: u64,
+    total_bytes: usize,
+    min_before_bytes: Option<usize>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for StickyCache {
+    fn default() -> Self {
+        Self::with_limits(MAX_STICKY_ENTRIES, MAX_STICKY_BYTES)
+    }
+}
+
+impl StickyCache {
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            total_bytes: 0,
+            min_before_bytes: None,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024),
+        }
+    }
+
+    pub fn min_before_bytes(&self) -> Option<usize> {
+        self.min_before_bytes
+    }
+
+    pub fn lookup(&mut self, key: &StickyKey, turn_index: usize) -> Option<StickyEntry> {
+        let slot = self.entries.get_mut(key)?;
+        if turn_index < slot.entry.min_turn_index {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        slot.last_used = self.tick;
+        Some(slot.entry.clone())
+    }
+
+    pub fn commit(&mut self, key: StickyKey, entry: StickyEntry) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(slot) = self.entries.get_mut(&key) {
+            // Preserve the first committed wire literal so repeated commits never
+            // alter already-cached prefix bytes; refresh recency only.
+            slot.last_used = self.tick;
+            return;
+        }
+        let weight = sticky_weight(&key, &entry);
+        let mut evicted = false;
+        while self.entries.len() >= self.max_entries
+            || (self.total_bytes.saturating_add(weight) > self.max_bytes
+                && !self.entries.is_empty())
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.weight);
+                evicted = true;
+            }
+        }
+        let before = entry.before_bytes as usize;
+        self.total_bytes = self.total_bytes.saturating_add(weight);
+        self.entries.insert(
+            key,
+            StickySlot {
+                last_used: self.tick,
+                weight,
+                entry,
+            },
+        );
+        if evicted {
+            self.min_before_bytes = self
+                .entries
+                .values()
+                .map(|slot| slot.entry.before_bytes as usize)
+                .min();
+        } else {
+            self.min_before_bytes =
+                Some(self.min_before_bytes.map_or(before, |cur| cur.min(before)));
+        }
+    }
+
+    pub fn commit_all(&mut self, items: Vec<(StickyKey, StickyEntry)>) {
+        for (key, entry) in items {
+            self.commit(key, entry);
+        }
+    }
+}
+
+fn sticky_weight(key: &StickyKey, entry: &StickyEntry) -> usize {
+    let locator_bytes = match &key.locator {
+        StickyLocator::CallId { call_id, field_key } => {
+            call_id.len() + field_key.as_ref().map_or(0, String::len)
+        }
+        StickyLocator::GeminiUnkeyed { fn_name, field_key } => fn_name.len() + field_key.len(),
+    };
+    entry.encoded_json.len() + locator_bytes + 96
+}
+
+fn sha256_str(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn sticky_min_before(sticky: Option<&Mutex<StickyCache>>) -> Option<usize> {
+    let cache = sticky?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .min_before_bytes()
+}
+
+fn sticky_lookup(
+    sticky: Option<&Mutex<StickyCache>>,
+    key: &StickyKey,
+    turn_index: usize,
+) -> Option<StickyEntry> {
+    let cache = sticky?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup(key, turn_index)
+}
+
+/// Result of replaying prior sticky entries and/or compacting one request's uncached live zone.
 pub struct LiveResult {
     pub body: Vec<u8>,
+    /// Newly compacted live-tail stats (`results == 0` when only prior sticky entries replayed).
     pub stats: LiveCompacted,
+    /// Number of prior-turn results replayed from [`StickyCache`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub sticky_replayed: u64,
+    /// Newly compacted entries to commit into [`StickyCache`] ONLY on 2xx upstream responses.
+    pub pending_sticky: Vec<(StickyKey, StickyEntry)>,
 }
 
 /// Byte-exact replacement of one JSON string literal span inside the request body.
@@ -93,82 +301,191 @@ struct Replacement {
     encoded_json: String,
     before_bytes: u64,
     after_bytes: u64,
+    is_sticky_replay: bool,
 }
 
-/// Attempts to compact eligible oversized `tool_result` text blocks in the final
-/// uncached `user` message of an Anthropic Messages request `body`.
+/// Replays matching prior sticky compactions and attempts to compact eligible
+/// oversized `tool_result` text blocks in the final uncached `user` message of
+/// an Anthropic Messages request `body`.
 ///
-/// Returns `None` if nothing was compacted or on any parse/safety/archive error
+/// Returns `None` if nothing was replaced or on any parse/safety/archive error
 /// (fail-open). All bytes outside the replaced string spans are preserved verbatim.
-pub fn compact_live_zone(ws: &Workspace, body: &Body<'_>, options: &Options) -> Option<LiveResult> {
+pub fn compact_live_zone(
+    ws: &Workspace,
+    body: &Body<'_>,
+    options: &Options,
+    sticky: Option<&Mutex<StickyCache>>,
+) -> Option<LiveResult> {
     if !live_enabled(options) {
         return None;
     }
     let raw_messages = body.raw("messages")?;
     let messages: Vec<&RawValue> = serde_json::from_str(raw_messages.get()).ok()?;
-    if messages.len() < 2 || !has_role(&messages[..messages.len() - 1], "assistant") {
+    if messages.is_empty() {
         return None;
     }
 
-    let last_msg = *messages.last()?;
-    let msg_members = plan::parse_members(last_msg.get())?;
-    if !member_str_eq(&msg_members, "role", "user")
-        || has_non_null_member(&msg_members, "cache_control")
+    let last_idx = messages.len() - 1;
+    let mut prior_msg_count = messages.len();
+    let mut earlier_last_blocks: Vec<&RawValue> = Vec::new();
+    let mut live_blocks: Vec<&RawValue> = Vec::new();
+
+    if messages.len() >= 2
+        && has_role(&messages[..last_idx], "assistant")
+        && let Some(msg_members) = plan::parse_members(messages[last_idx].get())
+        && member_str_eq(&msg_members, "role", "user")
+        && !has_non_null_member(&msg_members, "cache_control")
+        && let Some(raw_content) = member(&msg_members, "content")
+        && raw_content.get().trim_start().starts_with('[')
+        && let Ok(blocks) = serde_json::from_str::<Vec<&RawValue>>(raw_content.get())
     {
-        return None;
+        prior_msg_count = last_idx;
+        let eligible_len = after_last_cache_control(&blocks).len();
+        let split = blocks.len() - eligible_len;
+        earlier_last_blocks = blocks[..split].to_vec();
+        live_blocks = blocks[split..].to_vec();
     }
 
-    let raw_content = member(&msg_members, "content")?;
-    if !raw_content.get().trim_start().starts_with('[') {
-        return None;
-    }
-    let blocks: Vec<&RawValue> = serde_json::from_str(raw_content.get()).ok()?;
-    let eligible = after_last_cache_control(&blocks);
-    if eligible.is_empty() {
-        return None;
-    }
-
-    let retrieval_ids = anthropic_retrieval_ids(&messages[..messages.len() - 1]);
-    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
+    let mut pending_sticky: Vec<(StickyKey, StickyEntry)> = Vec::new();
 
-    for raw_block in eligible {
+    // 1. Deterministically replay sticky compactions onto prior turns FIRST so
+    //    upstream sees a 100% byte-identical prompt prefix across turns.
+    if let Some(min_before) = sticky_min_before(sticky) {
+        for (turn_idx, raw_msg) in messages[..prior_msg_count].iter().enumerate() {
+            let Some(msg_members) = plan::parse_members(raw_msg.get()) else {
+                continue;
+            };
+            if !member_str_eq(&msg_members, "role", "user") {
+                continue;
+            }
+            let Some(raw_content) = member(&msg_members, "content") else {
+                continue;
+            };
+            if !raw_content.get().trim_start().starts_with('[') {
+                continue;
+            }
+            let Ok(blocks) = serde_json::from_str::<Vec<&RawValue>>(raw_content.get()) else {
+                continue;
+            };
+            replay_anthropic_blocks(
+                body,
+                &blocks,
+                turn_idx,
+                sticky,
+                min_before,
+                &mut replacements,
+            );
+        }
+        if !earlier_last_blocks.is_empty() {
+            replay_anthropic_blocks(
+                body,
+                &earlier_last_blocks,
+                last_idx,
+                sticky,
+                min_before,
+                &mut replacements,
+            );
+        }
+    }
+
+    // 2. Compact eligible oversized results in the newest uncached live tail.
+    if !live_blocks.is_empty() {
+        let retrieval_ids = anthropic_retrieval_ids(&messages[..last_idx]);
+        let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
+
+        for raw_block in live_blocks {
+            let Some(block_members) = plan::parse_members(raw_block.get()) else {
+                continue;
+            };
+            if !member_str_eq(&block_members, "type", "tool_result")
+                || has_non_null_member(&block_members, "cache_control")
+                || is_retrieval_result(&block_members, "tool_use_id", &retrieval_ids)
+            {
+                continue;
+            }
+            let Some(content_raw) = member(&block_members, "content") else {
+                continue;
+            };
+            let locator =
+                member_str(&block_members, "tool_use_id").map(|call_id| StickyLocator::CallId {
+                    call_id,
+                    field_key: None,
+                });
+            compact_field_raw(
+                ws,
+                body,
+                content_raw,
+                &["text"],
+                options,
+                StickyEndpoint::Anthropic,
+                locator.as_ref(),
+                last_idx,
+                sticky,
+                None,
+                &mut redactor,
+                &mut replacements,
+                &mut pending_sticky,
+            );
+        }
+    }
+
+    apply_replacements(body, replacements, pending_sticky)
+}
+
+fn replay_anthropic_blocks(
+    body: &Body<'_>,
+    blocks: &[&RawValue],
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    min_before: usize,
+    replacements: &mut Vec<Replacement>,
+) {
+    for raw_block in blocks {
         let Some(block_members) = plan::parse_members(raw_block.get()) else {
             continue;
         };
-        if !member_str_eq(&block_members, "type", "tool_result")
-            || has_non_null_member(&block_members, "cache_control")
-            || is_retrieval_result(&block_members, "tool_use_id", &retrieval_ids)
-        {
+        if !member_str_eq(&block_members, "type", "tool_result") {
             continue;
         }
+        let Some(call_id) = member_str(&block_members, "tool_use_id") else {
+            continue;
+        };
         let Some(content_raw) = member(&block_members, "content") else {
             continue;
         };
-        compact_field_raw(
-            ws,
+        let locator = StickyLocator::CallId {
+            call_id,
+            field_key: None,
+        };
+        replay_field_raw(
             body,
             content_raw,
             &["text"],
-            options,
-            &mut redactor,
-            &mut replacements,
+            StickyEndpoint::Anthropic,
+            &locator,
+            turn_idx,
+            sticky,
+            Some(min_before),
+            None,
+            replacements,
         );
     }
-
-    apply_replacements(body, replacements)
 }
 
-/// Attempts to compact eligible oversized trailing `role: "tool"` messages in an
-/// OpenAI Chat Completions request `body` (`/chat/completions`).
+/// Replays matching prior sticky compactions and attempts to compact eligible
+/// oversized trailing `role: "tool"` messages in an OpenAI Chat Completions
+/// request `body` (`/chat/completions`).
 ///
 /// Only the trailing contiguous run of `role: "tool"` messages strictly after at
 /// least one prior `role: "assistant"` message (and after any `cache_control`
-/// breakpoint) is eligible. Every earlier byte is preserved verbatim.
+/// breakpoint) is eligible for new compaction; matching prior turns replay their
+/// committed sticky replacements verbatim.
 pub fn compact_openai_chat_live_zone(
     ws: &Workspace,
     body: &Body<'_>,
     options: &Options,
+    sticky: Option<&Mutex<StickyCache>>,
 ) -> Option<LiveResult> {
     if !live_enabled(options) {
         return None;
@@ -178,7 +495,7 @@ pub fn compact_openai_chat_live_zone(
         return None;
     }
     let messages: Vec<&RawValue> = serde_json::from_str(raw_messages.get()).ok()?;
-    if messages.len() < 2 {
+    if messages.is_empty() {
         return None;
     }
 
@@ -192,58 +509,111 @@ pub fn compact_openai_chat_live_zone(
         }
         run_start -= 1;
     }
-    if run_start == messages.len()
-        || run_start == 0
-        || !has_role(&messages[..run_start], "assistant")
-    {
-        return None;
-    }
+    let has_live_run = messages.len() >= 2
+        && run_start < messages.len()
+        && run_start > 0
+        && has_role(&messages[..run_start], "assistant");
 
-    let eligible = after_last_cache_control(&messages[run_start..]);
-    if eligible.is_empty() {
-        return None;
-    }
+    let live_start = if has_live_run {
+        let eligible_len = after_last_cache_control(&messages[run_start..]).len();
+        messages.len() - eligible_len
+    } else {
+        messages.len()
+    };
 
-    let retrieval_ids = openai_chat_retrieval_ids(&messages[..run_start]);
-    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
+    let mut pending_sticky: Vec<(StickyKey, StickyEntry)> = Vec::new();
 
-    for raw_msg in eligible {
-        let Some(msg_members) = plan::parse_members(raw_msg.get()) else {
-            continue;
-        };
-        if has_non_null_member(&msg_members, "cache_control")
-            || is_retrieval_result(&msg_members, "tool_call_id", &retrieval_ids)
-        {
-            continue;
+    // 1. Replay matching sticky entries onto prior `role: "tool"` messages.
+    if let Some(min_before) = sticky_min_before(sticky) {
+        for (turn_idx, raw_msg) in messages[..live_start].iter().enumerate() {
+            let Some(msg_members) = plan::parse_members(raw_msg.get()) else {
+                continue;
+            };
+            if !member_str_eq(&msg_members, "role", "tool") {
+                continue;
+            }
+            let Some(call_id) = member_str(&msg_members, "tool_call_id") else {
+                continue;
+            };
+            let Some(content_raw) = member(&msg_members, "content") else {
+                continue;
+            };
+            let locator = StickyLocator::CallId {
+                call_id,
+                field_key: None,
+            };
+            replay_field_raw(
+                body,
+                content_raw,
+                &["text"],
+                StickyEndpoint::OpenAiChat,
+                &locator,
+                turn_idx,
+                sticky,
+                Some(min_before),
+                None,
+                &mut replacements,
+            );
         }
-        let Some(content_raw) = member(&msg_members, "content") else {
-            continue;
-        };
-        compact_field_raw(
-            ws,
-            body,
-            content_raw,
-            &["text"],
-            options,
-            &mut redactor,
-            &mut replacements,
-        );
     }
 
-    apply_replacements(body, replacements)
+    // 2. Compact eligible trailing live-zone `role: "tool"` messages.
+    if has_live_run && live_start < messages.len() {
+        let retrieval_ids = openai_chat_retrieval_ids(&messages[..run_start]);
+        let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
+
+        for (offset, raw_msg) in messages[live_start..].iter().enumerate() {
+            let Some(msg_members) = plan::parse_members(raw_msg.get()) else {
+                continue;
+            };
+            if has_non_null_member(&msg_members, "cache_control")
+                || is_retrieval_result(&msg_members, "tool_call_id", &retrieval_ids)
+            {
+                continue;
+            }
+            let Some(content_raw) = member(&msg_members, "content") else {
+                continue;
+            };
+            let locator =
+                member_str(&msg_members, "tool_call_id").map(|call_id| StickyLocator::CallId {
+                    call_id,
+                    field_key: None,
+                });
+            compact_field_raw(
+                ws,
+                body,
+                content_raw,
+                &["text"],
+                options,
+                StickyEndpoint::OpenAiChat,
+                locator.as_ref(),
+                live_start + offset,
+                sticky,
+                None,
+                &mut redactor,
+                &mut replacements,
+                &mut pending_sticky,
+            );
+        }
+    }
+
+    apply_replacements(body, replacements, pending_sticky)
 }
 
-/// Attempts to compact eligible oversized trailing `type: "function_call_output"`
-/// items in an OpenAI Responses API request `body` (`/responses`, `input[]`).
+/// Replays matching prior sticky compactions and attempts to compact eligible
+/// oversized trailing `type: "function_call_output"` items in an OpenAI Responses
+/// API request `body` (`/responses`, `input[]`).
 ///
-/// Only the trailing contiguous run of `function_call_output` items strictly after
-/// at least one prior `function_call` or `message` item (and after any
-/// `cache_control` breakpoint) is eligible. Every earlier byte is preserved verbatim.
+/// For stateless requests, requires at least one prior `function_call` or
+/// `message` item before the trailing run. For stateful chained delta requests
+/// carrying a non-null `previous_response_id`, allows compacting single-item
+/// delta `input: [function_call_output]` (`items.len() >= 1`, `run_start == 0`).
 pub fn compact_openai_responses_live_zone(
     ws: &Workspace,
     body: &Body<'_>,
     options: &Options,
+    sticky: Option<&Mutex<StickyCache>>,
 ) -> Option<LiveResult> {
     if !live_enabled(options) {
         return None;
@@ -253,9 +623,13 @@ pub fn compact_openai_responses_live_zone(
         return None;
     }
     let items: Vec<&RawValue> = serde_json::from_str(raw_input.get()).ok()?;
-    if items.len() < 2 {
+    if items.is_empty() {
         return None;
     }
+
+    let has_prev_response = body
+        .raw("previous_response_id")
+        .is_some_and(|raw| raw.get().trim() != "null");
 
     let mut run_start = items.len();
     while run_start > 0 {
@@ -267,74 +641,133 @@ pub fn compact_openai_responses_live_zone(
         }
         run_start -= 1;
     }
-    if run_start == items.len() || run_start == 0 {
-        return None;
-    }
 
-    let has_prior_turn = items[..run_start].iter().any(|raw| {
-        let Some(members) = plan::parse_members(raw.get()) else {
-            return false;
-        };
-        let kind =
-            member(&members, "type").and_then(|t| serde_json::from_str::<String>(t.get()).ok());
-        match kind.as_deref() {
-            Some("function_call" | "message") => true,
-            None => member(&members, "role")
-                .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
-                .is_some(),
-            _ => false,
-        }
-    });
-    if !has_prior_turn {
-        return None;
-    }
+    let has_live_run = if run_start == items.len() {
+        false
+    } else if has_prev_response {
+        // Stateful delta calls carry only new tool outputs; prior turns live on
+        // the server under `previous_response_id`.
+        true
+    } else if items.len() >= 2 && run_start > 0 {
+        items[..run_start].iter().any(|raw| {
+            let Some(members) = plan::parse_members(raw.get()) else {
+                return false;
+            };
+            let kind =
+                member(&members, "type").and_then(|t| serde_json::from_str::<String>(t.get()).ok());
+            match kind.as_deref() {
+                Some("function_call" | "message") => true,
+                None => member(&members, "role")
+                    .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                    .is_some(),
+                _ => false,
+            }
+        })
+    } else {
+        false
+    };
 
-    let eligible = after_last_cache_control(&items[run_start..]);
-    if eligible.is_empty() {
-        return None;
-    }
+    let live_start = if has_live_run {
+        let eligible_len = after_last_cache_control(&items[run_start..]).len();
+        items.len() - eligible_len
+    } else {
+        items.len()
+    };
 
-    let retrieval_ids = openai_responses_retrieval_ids(&items[..run_start]);
-    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
+    let mut pending_sticky: Vec<(StickyKey, StickyEntry)> = Vec::new();
 
-    for raw_item in eligible {
-        let Some(item_members) = plan::parse_members(raw_item.get()) else {
-            continue;
-        };
-        if has_non_null_member(&item_members, "cache_control")
-            || is_retrieval_result(&item_members, "call_id", &retrieval_ids)
-        {
-            continue;
+    // 1. Replay matching sticky entries onto prior `function_call_output` items.
+    if let Some(min_before) = sticky_min_before(sticky) {
+        for (item_idx, raw_item) in items[..live_start].iter().enumerate() {
+            let Some(item_members) = plan::parse_members(raw_item.get()) else {
+                continue;
+            };
+            if !member_str_eq(&item_members, "type", "function_call_output") {
+                continue;
+            }
+            let Some(call_id) = member_str(&item_members, "call_id") else {
+                continue;
+            };
+            let Some(output_raw) = member(&item_members, "output") else {
+                continue;
+            };
+            let locator = StickyLocator::CallId {
+                call_id,
+                field_key: None,
+            };
+            replay_field_raw(
+                body,
+                output_raw,
+                &["input_text", "text"],
+                StickyEndpoint::OpenAiResponses,
+                &locator,
+                item_idx,
+                sticky,
+                Some(min_before),
+                None,
+                &mut replacements,
+            );
         }
-        let Some(output_raw) = member(&item_members, "output") else {
-            continue;
-        };
-        compact_field_raw(
-            ws,
-            body,
-            output_raw,
-            &["input_text", "text"],
-            options,
-            &mut redactor,
-            &mut replacements,
-        );
     }
 
-    apply_replacements(body, replacements)
+    // 2. Compact eligible trailing `function_call_output` items.
+    if has_live_run && live_start < items.len() {
+        let retrieval_ids = openai_responses_retrieval_ids(&items[..run_start]);
+        let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
+
+        for (offset, raw_item) in items[live_start..].iter().enumerate() {
+            let Some(item_members) = plan::parse_members(raw_item.get()) else {
+                continue;
+            };
+            if has_non_null_member(&item_members, "cache_control")
+                || is_retrieval_result(&item_members, "call_id", &retrieval_ids)
+            {
+                continue;
+            }
+            let Some(output_raw) = member(&item_members, "output") else {
+                continue;
+            };
+            let locator =
+                member_str(&item_members, "call_id").map(|call_id| StickyLocator::CallId {
+                    call_id,
+                    field_key: None,
+                });
+            compact_field_raw(
+                ws,
+                body,
+                output_raw,
+                &["input_text", "text"],
+                options,
+                StickyEndpoint::OpenAiResponses,
+                locator.as_ref(),
+                live_start + offset,
+                sticky,
+                None,
+                &mut redactor,
+                &mut replacements,
+                &mut pending_sticky,
+            );
+        }
+    }
+
+    apply_replacements(body, replacements, pending_sticky)
 }
 
-/// Attempts to compact eligible oversized `functionResponse` string fields in
-/// the final `user` or `function` entry of a Google Gemini `generateContent` /
-/// `streamGenerateContent` request `body` (`contents[]`).
+/// Replays matching prior sticky compactions and attempts to compact eligible
+/// oversized `functionResponse` string fields in the final `user` or `function`
+/// entry of a Google Gemini `generateContent` / `streamGenerateContent` request
+/// `body` (`contents[]`).
 ///
 /// Only the final `contents` entry strictly after at least one prior `model`
-/// turn is eligible. `systemInstruction`, `cachedContent`, `tools`, and all
-/// earlier `contents` entries stay byte-for-byte untouched.
+/// turn is eligible for new compaction. `systemInstruction`, `cachedContent`,
+/// `tools`, and all unmatched earlier `contents` entries stay byte-for-byte
+/// untouched; matched earlier `functionResponse` fields replay verbatim.
 pub fn compact_gemini_live_zone(
     ws: &Workspace,
     body: &Body<'_>,
     options: &Options,
+    sticky: Option<&Mutex<StickyCache>>,
 ) -> Option<LiveResult> {
     if !live_enabled(options) {
         return None;
@@ -344,39 +777,177 @@ pub fn compact_gemini_live_zone(
         return None;
     }
     let contents: Vec<&RawValue> = serde_json::from_str(raw_contents.get()).ok()?;
-    if contents.len() < 2 || !has_role(&contents[..contents.len() - 1], "model") {
+    if contents.is_empty() {
         return None;
     }
 
-    let last_entry = *contents.last()?;
-    let last_members = plan::parse_members(last_entry.get())?;
-    let is_tool_turn = member_str(&last_members, "role")
-        .is_some_and(|role| matches!(role.as_str(), "user" | "function"));
-    if !is_tool_turn || has_non_null_member(&last_members, "cache_control") {
-        return None;
+    let last_idx = contents.len() - 1;
+    let mut prior_content_count = contents.len();
+    let mut earlier_last_parts: Vec<&RawValue> = Vec::new();
+    let mut live_parts: Vec<&RawValue> = Vec::new();
+
+    if contents.len() >= 2
+        && has_role(&contents[..last_idx], "model")
+        && let Some(last_members) = plan::parse_members(contents[last_idx].get())
+        && member_str(&last_members, "role")
+            .is_some_and(|role| matches!(role.as_str(), "user" | "function"))
+        && !has_non_null_member(&last_members, "cache_control")
+        && let Some(raw_parts) = member(&last_members, "parts")
+        && raw_parts.get().trim_start().starts_with('[')
+        && let Ok(parts) = serde_json::from_str::<Vec<&RawValue>>(raw_parts.get())
+    {
+        prior_content_count = last_idx;
+        let eligible_len = after_last_cache_control(&parts).len();
+        let split = parts.len() - eligible_len;
+        earlier_last_parts = parts[..split].to_vec();
+        live_parts = parts[split..].to_vec();
     }
 
-    let raw_parts = member(&last_members, "parts")?;
-    if !raw_parts.get().trim_start().starts_with('[') {
-        return None;
-    }
-    let parts: Vec<&RawValue> = serde_json::from_str(raw_parts.get()).ok()?;
-    let eligible = after_last_cache_control(&parts);
-    if eligible.is_empty() {
-        return None;
-    }
-
-    let guard = gemini_retrieval_guard(&contents[..contents.len() - 1]);
-    let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
     let mut replacements: Vec<Replacement> = Vec::new();
+    let mut pending_sticky: Vec<(StickyKey, StickyEntry)> = Vec::new();
+    let mut earlier_raw_unkeyed: HashSet<StickyKey> = HashSet::new();
 
-    for raw_part in eligible {
+    // 1. Replay matching sticky entries on prior turns (and record unkeyed raw
+    //    oversized entries that remained uncompacted so a later identical unkeyed
+    //    live turn cannot retroactively mutate an earlier raw turn).
+    let min_before = sticky_min_before(sticky);
+    let scan_prior = min_before.is_some() || !live_parts.is_empty();
+    if scan_prior {
+        for (turn_idx, raw_entry) in contents[..prior_content_count].iter().enumerate() {
+            let Some(entry_members) = plan::parse_members(raw_entry.get()) else {
+                continue;
+            };
+            let is_tool_turn = member_str(&entry_members, "role")
+                .is_some_and(|role| matches!(role.as_str(), "user" | "function"));
+            if !is_tool_turn {
+                continue;
+            }
+            let Some(raw_parts) = member(&entry_members, "parts") else {
+                continue;
+            };
+            if !raw_parts.get().trim_start().starts_with('[') {
+                continue;
+            }
+            let Ok(parts) = serde_json::from_str::<Vec<&RawValue>>(raw_parts.get()) else {
+                continue;
+            };
+            replay_gemini_parts(
+                body,
+                &parts,
+                turn_idx,
+                sticky,
+                min_before,
+                options.compact_live_min_bytes,
+                &mut earlier_raw_unkeyed,
+                &mut replacements,
+            );
+        }
+        if !earlier_last_parts.is_empty() {
+            replay_gemini_parts(
+                body,
+                &earlier_last_parts,
+                last_idx,
+                sticky,
+                min_before,
+                options.compact_live_min_bytes,
+                &mut earlier_raw_unkeyed,
+                &mut replacements,
+            );
+        }
+    }
+
+    // 2. Compact eligible `functionResponse` parts in the final live turn.
+    if !live_parts.is_empty() {
+        let guard = gemini_retrieval_guard(&contents[..last_idx]);
+        let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
+
+        for raw_part in live_parts {
+            let Some(part_members) = plan::parse_members(raw_part.get()) else {
+                continue;
+            };
+            if has_non_null_member(&part_members, "cache_control") {
+                continue;
+            }
+            let Some(fr_raw) = member(&part_members, "functionResponse")
+                .or_else(|| member(&part_members, "function_response"))
+            else {
+                continue;
+            };
+            let Some(fr_members) = plan::parse_members(fr_raw.get()) else {
+                continue;
+            };
+            if has_non_null_member(&fr_members, "cache_control") || guard.is_skipped(&fr_members) {
+                continue;
+            }
+            let Some(resp_raw) = member(&fr_members, "response") else {
+                continue;
+            };
+            let Some(resp_members) = plan::parse_members(resp_raw.get()) else {
+                continue;
+            };
+            if has_non_null_member(&resp_members, "cache_control") {
+                continue;
+            }
+            let call_id = member_str(&fr_members, "id");
+            let fn_name = member_str(&fr_members, "name").unwrap_or_default();
+            let has_binary_mime = member_str(&resp_members, "mimeType")
+                .or_else(|| member_str(&resp_members, "mime_type"))
+                .is_some_and(|m| {
+                    let lower = m.to_ascii_lowercase();
+                    !lower.starts_with("text/") && lower != "application/json"
+                });
+            for (key, val_raw) in &resp_members {
+                if key == "cache_control" || (has_binary_mime && key == "data") {
+                    continue;
+                }
+                let locator = match &call_id {
+                    Some(id) => Some(StickyLocator::CallId {
+                        call_id: id.clone(),
+                        field_key: Some(key.clone()),
+                    }),
+                    None if !fn_name.is_empty() => Some(StickyLocator::GeminiUnkeyed {
+                        fn_name: fn_name.clone(),
+                        field_key: key.clone(),
+                    }),
+                    None => None,
+                };
+                compact_field_raw(
+                    ws,
+                    body,
+                    val_raw,
+                    &["text"],
+                    options,
+                    StickyEndpoint::Gemini,
+                    locator.as_ref(),
+                    last_idx,
+                    sticky,
+                    Some(&earlier_raw_unkeyed),
+                    &mut redactor,
+                    &mut replacements,
+                    &mut pending_sticky,
+                );
+            }
+        }
+    }
+
+    apply_replacements(body, replacements, pending_sticky)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_gemini_parts(
+    body: &Body<'_>,
+    parts: &[&RawValue],
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    min_before: Option<usize>,
+    live_min_bytes: usize,
+    earlier_raw_unkeyed: &mut HashSet<StickyKey>,
+    replacements: &mut Vec<Replacement>,
+) {
+    for raw_part in parts {
         let Some(part_members) = plan::parse_members(raw_part.get()) else {
             continue;
         };
-        if has_non_null_member(&part_members, "cache_control") {
-            continue;
-        }
         let Some(fr_raw) = member(&part_members, "functionResponse")
             .or_else(|| member(&part_members, "function_response"))
         else {
@@ -385,41 +956,50 @@ pub fn compact_gemini_live_zone(
         let Some(fr_members) = plan::parse_members(fr_raw.get()) else {
             continue;
         };
-        if has_non_null_member(&fr_members, "cache_control") || guard.is_skipped(&fr_members) {
-            continue;
-        }
         let Some(resp_raw) = member(&fr_members, "response") else {
             continue;
         };
         let Some(resp_members) = plan::parse_members(resp_raw.get()) else {
             continue;
         };
-        if has_non_null_member(&resp_members, "cache_control") {
-            continue;
-        }
-        let has_binary_mime = member_str(&resp_members, "mimeType")
-            .or_else(|| member_str(&resp_members, "mime_type"))
-            .is_some_and(|m| {
-                let lower = m.to_ascii_lowercase();
-                !lower.starts_with("text/") && lower != "application/json"
-            });
+        let call_id = member_str(&fr_members, "id");
+        let fn_name = member_str(&fr_members, "name").unwrap_or_default();
         for (key, val_raw) in &resp_members {
-            if key == "cache_control" || (has_binary_mime && key == "data") {
+            if key == "cache_control" {
                 continue;
             }
-            compact_field_raw(
-                ws,
+            let (locator, track_unkeyed) = match &call_id {
+                Some(id) => (
+                    StickyLocator::CallId {
+                        call_id: id.clone(),
+                        field_key: Some(key.clone()),
+                    },
+                    false,
+                ),
+                None if !fn_name.is_empty() => (
+                    StickyLocator::GeminiUnkeyed {
+                        fn_name: fn_name.clone(),
+                        field_key: key.clone(),
+                    },
+                    true,
+                ),
+                None => continue,
+            };
+            let track = track_unkeyed.then_some((live_min_bytes, &mut *earlier_raw_unkeyed));
+            replay_field_raw(
                 body,
                 val_raw,
                 &["text"],
-                options,
-                &mut redactor,
-                &mut replacements,
+                StickyEndpoint::Gemini,
+                &locator,
+                turn_idx,
+                sticky,
+                min_before,
+                track,
+                replacements,
             );
         }
     }
-
-    apply_replacements(body, replacements)
 }
 
 fn member_str(members: &[(String, &RawValue)], key: &str) -> Option<String> {
@@ -830,18 +1410,149 @@ fn after_last_cache_control<'a>(items: &'a [&'a RawValue]) -> &'a [&'a RawValue]
     &items[last_breakpoint.map_or(0, |idx| idx + 1)..]
 }
 
+#[allow(clippy::too_many_arguments)]
+fn replay_field_raw(
+    body: &Body<'_>,
+    field_raw: &RawValue,
+    text_types: &[&str],
+    endpoint: StickyEndpoint,
+    locator: &StickyLocator,
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    min_before: Option<usize>,
+    mut track_unkeyed: Option<(usize, &mut HashSet<StickyKey>)>,
+    replacements: &mut Vec<Replacement>,
+) {
+    let trimmed = field_raw.get().trim_start();
+    if trimmed.starts_with('"') {
+        replay_string_raw(
+            body,
+            field_raw,
+            endpoint,
+            locator,
+            turn_idx,
+            sticky,
+            min_before,
+            track_unkeyed,
+            replacements,
+        );
+    } else if trimmed.starts_with('[') {
+        let Ok(inner_blocks) = serde_json::from_str::<Vec<&RawValue>>(field_raw.get()) else {
+            return;
+        };
+        for inner in inner_blocks {
+            let Some(inner_members) = plan::parse_members(inner.get()) else {
+                continue;
+            };
+            let is_text = member(&inner_members, "type")
+                .and_then(|k| serde_json::from_str::<String>(k.get()).ok())
+                .is_some_and(|kind| text_types.contains(&kind.as_str()));
+            if !is_text {
+                continue;
+            }
+            let Some(text_raw) = member(&inner_members, "text") else {
+                continue;
+            };
+            if !text_raw.get().trim_start().starts_with('"') {
+                continue;
+            }
+            let sub_track = track_unkeyed.as_mut().map(|(min, set)| (*min, &mut **set));
+            replay_string_raw(
+                body,
+                text_raw,
+                endpoint,
+                locator,
+                turn_idx,
+                sticky,
+                min_before,
+                sub_track,
+                replacements,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_string_raw(
+    body: &Body<'_>,
+    raw_string: &RawValue,
+    endpoint: StickyEndpoint,
+    locator: &StickyLocator,
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    min_before: Option<usize>,
+    track_unkeyed: Option<(usize, &mut HashSet<StickyKey>)>,
+    replacements: &mut Vec<Replacement>,
+) {
+    let wire_len = raw_string.get().len();
+    let min_wire_sticky = min_before.map(|m| m.saturating_add(2));
+    let min_wire_track = track_unkeyed.as_ref().map(|(m, _)| m.saturating_add(2));
+    let can_hit_sticky = min_wire_sticky.is_some_and(|m| wire_len >= m);
+    let can_track = min_wire_track.is_some_and(|m| wire_len >= m);
+    if !can_hit_sticky && !can_track {
+        return;
+    }
+    let Ok(raw_text) = serde_json::from_str::<String>(raw_string.get()) else {
+        return;
+    };
+    let key = StickyKey {
+        endpoint,
+        locator: locator.clone(),
+        raw_sha256: sha256_str(&raw_text),
+    };
+    if can_hit_sticky
+        && let Some(entry) = sticky_lookup(sticky, &key, turn_idx)
+        && entry.encoded_json.len() < wire_len
+    {
+        let (start, end) = body.span(raw_string);
+        replacements.push(Replacement {
+            start,
+            end,
+            encoded_json: entry.encoded_json,
+            before_bytes: entry.before_bytes,
+            after_bytes: entry.after_bytes,
+            is_sticky_replay: true,
+        });
+        return;
+    }
+    if let Some((live_min_bytes, seen)) = track_unkeyed
+        && raw_text.len() >= live_min_bytes
+    {
+        seen.insert(key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compact_field_raw(
     ws: &Workspace,
     body: &Body<'_>,
     field_raw: &RawValue,
     text_types: &[&str],
     options: &Options,
+    endpoint: StickyEndpoint,
+    locator: Option<&StickyLocator>,
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
     redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
     replacements: &mut Vec<Replacement>,
+    pending_sticky: &mut Vec<(StickyKey, StickyEntry)>,
 ) {
     let trimmed = field_raw.get().trim_start();
     if trimmed.starts_with('"') {
-        if let Some(rep) = compact_string_raw(ws, body, field_raw, options, redactor) {
+        if let Some(rep) = compact_string_raw(
+            ws,
+            body,
+            field_raw,
+            options,
+            endpoint,
+            locator,
+            turn_idx,
+            sticky,
+            earlier_raw_unkeyed,
+            redactor,
+            pending_sticky,
+        ) {
             replacements.push(rep);
         }
     } else if trimmed.starts_with('[') {
@@ -869,14 +1580,30 @@ fn compact_field_raw(
             if !text_raw.get().trim_start().starts_with('"') {
                 continue;
             }
-            if let Some(rep) = compact_string_raw(ws, body, text_raw, options, redactor) {
+            if let Some(rep) = compact_string_raw(
+                ws,
+                body,
+                text_raw,
+                options,
+                endpoint,
+                locator,
+                turn_idx,
+                sticky,
+                earlier_raw_unkeyed,
+                redactor,
+                pending_sticky,
+            ) {
                 replacements.push(rep);
             }
         }
     }
 }
 
-fn apply_replacements(body: &Body<'_>, mut replacements: Vec<Replacement>) -> Option<LiveResult> {
+fn apply_replacements(
+    body: &Body<'_>,
+    mut replacements: Vec<Replacement>,
+    pending_sticky: Vec<(StickyKey, StickyEntry)>,
+) -> Option<LiveResult> {
     if replacements.is_empty() {
         return None;
     }
@@ -895,13 +1622,18 @@ fn apply_replacements(body: &Body<'_>, mut replacements: Vec<Replacement>) -> Op
     let mut out = Vec::with_capacity(src.len());
     let mut cursor = 0usize;
     let mut stats = LiveCompacted::default();
+    let mut sticky_replayed = 0u64;
     for r in replacements {
         out.extend_from_slice(&src[cursor..r.start]);
         out.extend_from_slice(r.encoded_json.as_bytes());
         cursor = r.end;
-        stats.results += 1;
-        stats.bytes_before += r.before_bytes;
-        stats.bytes_after += r.after_bytes;
+        if r.is_sticky_replay {
+            sticky_replayed += 1;
+        } else {
+            stats.results += 1;
+            stats.bytes_before += r.before_bytes;
+            stats.bytes_after += r.after_bytes;
+        }
     }
     out.extend_from_slice(&src[cursor..]);
     stats.saved_bytes = stats.bytes_before.saturating_sub(stats.bytes_after);
@@ -911,7 +1643,12 @@ fn apply_replacements(body: &Body<'_>, mut replacements: Vec<Replacement>) -> Op
     if out.len() >= src.len() {
         return None;
     }
-    Some(LiveResult { body: out, stats })
+    Some(LiveResult {
+        body: out,
+        stats,
+        sticky_replayed,
+        pending_sticky,
+    })
 }
 
 /// Checks whether a raw JSON block contains any non-null `cache_control` key
@@ -938,20 +1675,50 @@ fn value_has_cache_control(value: &Value) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compact_string_raw(
     ws: &Workspace,
     body: &Body<'_>,
     raw_string: &RawValue,
     options: &Options,
+    endpoint: StickyEndpoint,
+    locator: Option<&StickyLocator>,
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
     redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
+    pending_sticky: &mut Vec<(StickyKey, StickyEntry)>,
 ) -> Option<Replacement> {
     let raw_text: String = serde_json::from_str(raw_string.get()).ok()?;
     let before = raw_text.len();
     if before < options.compact_live_min_bytes {
         return None;
     }
-    if already_justless(&raw_text) || raw_text.contains('\0') {
+    if already_justless_payload(&raw_text) || raw_text.contains('\0') {
         return None;
+    }
+
+    let sticky_key = locator.map(|loc| StickyKey {
+        endpoint,
+        locator: loc.clone(),
+        raw_sha256: sha256_str(&raw_text),
+    });
+
+    // If this exact live-tail result was already committed on an earlier 2xx
+    // call (e.g. a repeated request), reuse the exact wire-encoded JSON literal.
+    if let Some(key) = sticky_key.as_ref()
+        && let Some(entry) = sticky_lookup(sticky, key, turn_idx)
+        && entry.encoded_json.len() < raw_string.get().len()
+    {
+        let (start, end) = body.span(raw_string);
+        return Some(Replacement {
+            start,
+            end,
+            encoded_json: entry.encoded_json,
+            before_bytes: entry.before_bytes,
+            after_bytes: entry.after_bytes,
+            is_sticky_replay: false,
+        });
     }
 
     let active_redactor = *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
@@ -963,44 +1730,75 @@ fn compact_string_raw(
     // Effective target budget: both <= compact_live_budget AND saves >= 30%.
     let max_for_30pct = before.saturating_mul(100 - MIN_SAVED_PERCENT) / 100;
     let effective_target = options.compact_live_budget.min(max_for_30pct);
-    // Exact upper bound on the footer length so the compacted body + footer fits cleanly.
-    let max_footer_len = footer_len_upper_bound(before, effective_target);
-    let body_budget = effective_target.saturating_sub(max_footer_len);
-    if body_budget < 128 {
-        return None;
-    }
 
-    let compacted_body = compact_payload(safe.as_ref(), body_budget, &ws.root)?;
-    let compacted_body = compacted_body.trim_end_matches('\n');
-    if compacted_body.is_empty() {
-        return None;
-    }
+    // Try JSON tool-output envelope unwrapping first so the re-encoded payload
+    // stays 100% valid JSON (embedding the recall footer inside the unwrapped
+    // dominant string field while archiving the exact original JSON envelope).
+    let final_text = if let Some(envelope_json) =
+        compact_json_envelope_for_live(ws, &raw_text, safe.as_ref(), options, effective_target)
+    {
+        envelope_json
+    } else {
+        // Exact upper bound on the footer length so compacted body + footer fits cleanly.
+        let max_footer_len = footer_len_upper_bound(before, effective_target);
+        let body_budget = effective_target.saturating_sub(max_footer_len);
+        if body_budget < 128 {
+            return None;
+        }
 
-    // Verify exact total size & >= 30% reduction BEFORE writing to the archive so
-    // non-qualifying blocks never touch disk.
-    let expected_total = exact_total_len(compacted_body.len(), before)?;
-    if expected_total > options.compact_live_budget || expected_total >= before {
-        return None;
-    }
-    if expected_total.saturating_mul(100) > before.saturating_mul(100 - MIN_SAVED_PERCENT) {
-        return None;
-    }
+        let compacted_body = compact_payload(safe.as_ref(), body_budget, &ws.root)?;
+        let compacted_body = compacted_body.trim_end_matches('\n');
+        if compacted_body.is_empty() {
+            return None;
+        }
 
-    // Archive the exact unredacted original bytes BEFORE replacing.
-    // Fail open on any archive error.
-    let id = justless_state::observations::archive(ws, &Value::String(raw_text)).ok()?;
-    if id.len() != OBSERVATION_ID_LEN {
-        return None;
-    }
+        // Verify exact total size & >= 30% reduction BEFORE writing to the archive so
+        // non-qualifying blocks never touch disk.
+        let expected_total = exact_total_len(compacted_body.len(), before)?;
+        if expected_total > options.compact_live_budget || expected_total >= before {
+            return None;
+        }
+        if expected_total.saturating_mul(100) > before.saturating_mul(100 - MIN_SAVED_PERCENT) {
+            return None;
+        }
 
-    let final_text = format!(
-        "{compacted_body}\n[justless recall {id} · compacted {expected_total} of {before} bytes]"
-    );
-    debug_assert_eq!(final_text.len(), expected_total);
+        // Archive the exact unredacted original bytes BEFORE replacing.
+        // Fail open on any archive error.
+        let id = justless_state::observations::archive(ws, &Value::String(raw_text)).ok()?;
+        if id.len() != OBSERVATION_ID_LEN {
+            return None;
+        }
+
+        let text = format!(
+            "{compacted_body}\n[justless recall {id} · compacted {expected_total} of {before} bytes]"
+        );
+        debug_assert_eq!(text.len(), expected_total);
+        text
+    };
 
     let encoded_json = serde_json::to_string(&final_text).ok()?;
     if encoded_json.len() >= raw_string.get().len() {
         return None;
+    }
+
+    let after_bytes = final_text.len() as u64;
+    if let Some(key) = sticky_key {
+        let min_turn_index = if matches!(key.locator, StickyLocator::GeminiUnkeyed { .. })
+            && earlier_raw_unkeyed.is_some_and(|seen| seen.contains(&key))
+        {
+            turn_idx
+        } else {
+            0
+        };
+        pending_sticky.push((
+            key,
+            StickyEntry {
+                encoded_json: encoded_json.clone(),
+                before_bytes: before as u64,
+                after_bytes,
+                min_turn_index,
+            },
+        ));
     }
 
     let (start, end) = body.span(raw_string);
@@ -1009,7 +1807,8 @@ fn compact_string_raw(
         end,
         encoded_json,
         before_bytes: before as u64,
-        after_bytes: final_text.len() as u64,
+        after_bytes,
+        is_sticky_replay: false,
     })
 }
 
@@ -1022,6 +1821,22 @@ fn already_justless(text: &str) -> bool {
         .rsplit('\n')
         .next()
         .is_some_and(|last| last.starts_with("[justless recall ") && last.ends_with(']'))
+}
+
+fn already_justless_payload(text: &str) -> bool {
+    if already_justless(text) {
+        return true;
+    }
+    // Also skip JSON tool-output envelopes whose dominant string already carries
+    // a Justless marker or live-zone recall footer.
+    let trimmed = text.trim();
+    if trimmed.starts_with('{')
+        && trimmed.contains("[justless ")
+        && let Some(env) = find_json_envelope_raw(trimmed, 1)
+    {
+        return already_justless(&env.inner);
+    }
+    false
 }
 
 /// Exact byte length of `"\n[justless recall <64-hex> · compacted <total> of <before> bytes]"`
@@ -1048,20 +1863,269 @@ fn exact_total_len(body_len: usize, before: usize) -> Option<usize> {
     None
 }
 
-/// Runs Justless's zero-semantic-loss compaction pipeline on `text` within `budget`:
+// ---------------------------------------------------------------------------
+// JSON tool-output envelope unwrapping
+
+struct JsonEnvelope<'a> {
+    members: Vec<(String, &'a RawValue)>,
+    dominant_idx: usize,
+    inner: String,
+}
+
+/// Parses a JSON object with a single dominant string field (`>= 70%` of the
+/// trimmed payload bytes) without filtering on `already_justless`.
+fn find_json_envelope_raw(trimmed: &str, min_inner_len: usize) -> Option<JsonEnvelope<'_>> {
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let members = plan::parse_members(trimmed)?;
+    let has_binary_mime = member_str(&members, "mimeType")
+        .or_else(|| member_str(&members, "mime_type"))
+        .is_some_and(|m| {
+            let lower = m.to_ascii_lowercase();
+            !lower.starts_with("text/") && lower != "application/json"
+        });
+    let total_len = trimmed.len();
+    let mut dominant: Option<(usize, &RawValue)> = None;
+    for (idx, (key, raw_val)) in members.iter().enumerate() {
+        if has_binary_mime && key == "data" {
+            continue;
+        }
+        let raw_text = raw_val.get().trim();
+        if !raw_text.starts_with('"') {
+            continue;
+        }
+        if raw_text.len().saturating_mul(100) >= total_len.saturating_mul(70) {
+            if dominant.is_some() {
+                return None;
+            }
+            dominant = Some((idx, *raw_val));
+        }
+    }
+    let (dominant_idx, raw_val) = dominant?;
+    let inner: String = serde_json::from_str(raw_val.get()).ok()?;
+    if inner.len() < min_inner_len || inner.contains('\0') {
+        return None;
+    }
+    Some(JsonEnvelope {
+        members,
+        dominant_idx,
+        inner,
+    })
+}
+
+fn find_json_envelope(text: &str) -> Option<JsonEnvelope<'_>> {
+    let trimmed = text.trim();
+    if trimmed.len() > MAX_STRUCTURED_BYTES {
+        return None;
+    }
+    let env = find_json_envelope_raw(trimmed, 1024)?;
+    if already_justless(&env.inner) {
+        return None;
+    }
+    Some(env)
+}
+
+/// Re-encodes a JSON envelope preserving exact original key order and all
+/// sibling metadata values while replacing the dominant string field.
+fn encode_json_envelope(
+    members: &[(String, &RawValue)],
+    dominant_idx: usize,
+    replacement_inner: &str,
+) -> Option<String> {
+    let mut out = String::with_capacity(replacement_inner.len() + 128);
+    out.push('{');
+    for (idx, (key, raw_val)) in members.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key).ok()?);
+        out.push(':');
+        if idx == dominant_idx {
+            out.push_str(&serde_json::to_string(replacement_inner).ok()?);
+        } else {
+            let trimmed = raw_val.get().trim();
+            if !trimmed.contains('\n') {
+                out.push_str(trimmed);
+            } else if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && let Ok(compact_val) = serde_json::to_string(&val)
+            {
+                out.push_str(&compact_val);
+            } else {
+                out.push_str(trimmed);
+            }
+        }
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// Unwraps a JSON tool-output envelope for live-zone compaction, recursively
+/// compacts the dominant string field, embeds the exact recall footer inside
+/// that string field, archives the exact unredacted original `raw_text`, and
+/// returns a **100% valid JSON object** strictly within `effective_target`.
+fn compact_json_envelope_for_live(
+    ws: &Workspace,
+    raw_text: &str,
+    safe: &str,
+    options: &Options,
+    effective_target: usize,
+) -> Option<String> {
+    let env = find_json_envelope(safe)?;
+    let before = raw_text.len();
+    let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
+    // `\n` inside JSON encodes as `\\n` (+1 byte over raw footer length).
+    let footer_json_reserve = footer_len_upper_bound(before, effective_target) + 4;
+    let json_content_budget =
+        effective_target.saturating_sub(empty_envelope.len() + footer_json_reserve);
+    if json_content_budget < 128 {
+        return None;
+    }
+
+    let dummy_id = "0".repeat(OBSERVATION_ID_LEN);
+    let mut try_budget = (json_content_budget * 85 / 100).max(128);
+    let mut accepted: Option<(String, usize)> = None;
+
+    for _ in 0..3 {
+        let Some(compacted_inner) = compact_payload_depth(&env.inner, try_budget, &ws.root, 1)
+        else {
+            break;
+        };
+        let compacted_inner = compacted_inner.trim_end_matches('\n');
+        if compacted_inner.is_empty() {
+            break;
+        }
+        // Solve fixed-point total serialized JSON byte length with dummy 64-hex ID.
+        let mut guess = effective_target;
+        let mut solved_total = None;
+        let mut last_len = 0usize;
+        for _ in 0..4 {
+            let inner_with_footer = format!(
+                "{compacted_inner}\n[justless recall {dummy_id} · compacted {guess} of {before} bytes]"
+            );
+            let candidate =
+                encode_json_envelope(&env.members, env.dominant_idx, &inner_with_footer)?;
+            last_len = candidate.len();
+            if last_len == guess {
+                solved_total = Some(last_len);
+                break;
+            }
+            guess = last_len;
+        }
+        if let Some(total) = solved_total
+            && total <= effective_target
+            && total <= options.compact_live_budget
+            && total < before
+            && total.saturating_mul(100) <= before.saturating_mul(100 - MIN_SAVED_PERCENT)
+        {
+            accepted = Some((compacted_inner.to_owned(), total));
+            break;
+        }
+        // Shrink inner budget if JSON escaping pushed the envelope slightly over target.
+        if last_len > effective_target {
+            let over = last_len - effective_target;
+            let next_budget = compacted_inner
+                .len()
+                .min(try_budget)
+                .saturating_sub(over + over / 4 + 48);
+            if next_budget < 128 || next_budget >= try_budget {
+                break;
+            }
+            try_budget = next_budget;
+        } else {
+            break;
+        }
+    }
+
+    let (compacted_inner, expected_total) = accepted?;
+
+    // Archive the exact unredacted original JSON envelope BEFORE replacing.
+    let id = justless_state::observations::archive(ws, &Value::String(raw_text.to_owned())).ok()?;
+    if id.len() != OBSERVATION_ID_LEN {
+        return None;
+    }
+    let inner_with_footer = format!(
+        "{compacted_inner}\n[justless recall {id} · compacted {expected_total} of {before} bytes]"
+    );
+    let final_json = encode_json_envelope(&env.members, env.dominant_idx, &inner_with_footer)?;
+    debug_assert_eq!(final_json.len(), expected_total);
+    Some(final_json)
+}
+
+/// Unwraps a JSON tool-output envelope inside `compact_payload_depth` (without
+/// adding a recall footer) before falling back to `bound_json_view`.
+fn try_compact_json_envelope_inner(
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+    depth: usize,
+) -> Option<String> {
+    if depth >= MAX_ENVELOPE_DEPTH {
+        return None;
+    }
+    let env = find_json_envelope(text)?;
+    let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
+    let json_content_budget = budget.saturating_sub(empty_envelope.len());
+    if json_content_budget < 128 {
+        return None;
+    }
+
+    let mut try_budget = (json_content_budget * 85 / 100).max(128);
+    for _ in 0..3 {
+        let compacted_inner =
+            compact_payload_depth(&env.inner, try_budget, workspace_root, depth + 1)?;
+        let compacted_inner = compacted_inner.trim_end_matches('\n');
+        if compacted_inner.is_empty() {
+            return None;
+        }
+        let encoded = encode_json_envelope(&env.members, env.dominant_idx, compacted_inner)?;
+        if encoded.len() <= budget && encoded.len() < text.len() {
+            return Some(encoded);
+        }
+        if encoded.len() > budget {
+            let over = encoded.len() - budget;
+            let next_budget = compacted_inner
+                .len()
+                .min(try_budget)
+                .saturating_sub(over + over / 4 + 48);
+            if next_budget < 128 || next_budget >= try_budget {
+                return None;
+            }
+            try_budget = next_budget;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Runs Justless's content-aware compaction pipeline on `text` within `budget`:
 /// 1. NDJSON structured logs → `logview::format` (error-first folding)
-/// 2. JSON objects/arrays/JSONL → `jsonview::views` (lossless table/compact, clipped cleanly if over budget)
-/// 3. ASCII/Markdown/CLI tables → `tableview::format` (Tier 1 lossless or Tier 2 bounded)
-/// 4. Structured text logs → `logview::format`
-/// 5. Multi-language stack traces → `stacktrace::collapse` (bounded if still over budget)
-/// 6. Bounded line-aware head+tail preview (fallback for plain text / code)
+/// 2. JSON objects/arrays/JSONL → `jsonview::views` (lossless table/compact), with
+///    JSON tool-output envelope unwrapping before `bound_json_view`
+/// 3. Unified diffs (`diff --git` / `--- ` + `+++ ` + `@@ `) → per-file + hunk index with `[LA-LB]`
+/// 4. BuildKit / Docker / Podman build logs → `buildkit::format`
+/// 5. ASCII/Markdown/CLI tables → `tableview::format`
+/// 6. RFC 4180 CSV/TSV → `csvview::format`
+/// 7. Structured text logs → `logview::format`
+/// 8. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
+/// 9. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
 fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<String> {
+    compact_payload_depth(text, budget, workspace_root, 0)
+}
+
+fn compact_payload_depth(
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+    depth: usize,
+) -> Option<String> {
     if text.is_empty() || budget < 128 {
         return None;
     }
 
-    // 1. JSON (with NDJSON structured-log detection so error lines inside JSON logs
-    //    are surfaced instead of clipped).
+    // 1. JSON (NDJSON logs, lossless jsonview, and JSON tool-output envelope
+    //    unwrapping BEFORE `bound_json_view` so envelopes stay valid JSON).
     if could_be_json_prefix(text.as_bytes()) {
         if text.len() <= MAX_STRUCTURED_BYTES
             && looks_like_json_logs(text)
@@ -1076,14 +2140,40 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
                 if best.len() <= budget {
                     return Some(best);
                 }
+                if let Some(unwrapped) =
+                    try_compact_json_envelope_inner(text, budget, workspace_root, depth)
+                {
+                    return Some(unwrapped);
+                }
                 if let Some(clipped) = bound_json_view(&best, budget) {
                     return Some(clipped);
                 }
             }
         }
+        if let Some(unwrapped) =
+            try_compact_json_envelope_inner(text, budget, workspace_root, depth)
+        {
+            return Some(unwrapped);
+        }
     }
 
-    // 2. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
+    // 2. Unified diffs (`diff --git` or `--- ` + `+++ ` + `@@ `).
+    if text.len() <= MAX_STRUCTURED_BYTES
+        && let Some(summary) = diff::compact_unified_diff(text, budget, depth == 0)
+        && summary.len() <= budget
+    {
+        return Some(summary);
+    }
+
+    // 3. BuildKit / classic Docker / Podman image build logs.
+    if text.len() <= MAX_STRUCTURED_BYTES
+        && let Some(build) = justless_views::buildkit::format(text, "", None, budget)
+        && build.len() <= budget
+    {
+        return Some(build);
+    }
+
+    // 4. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
     if text.len() <= justless_views::tableview::LIMIT {
         if let Some(table) = justless_views::tableview::format(text, budget)
             && table.len() <= budget
@@ -1100,7 +2190,16 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
         }
     }
 
-    // 3. Structured container / timestamped / level-prefixed logs.
+    // 5. RFC 4180 CSV / TSV tables (run before structured logs so timestamped CSV
+    //    keeps its column schema and sample rows).
+    if text.len() <= justless_views::csvview::LIMIT
+        && let Some(csv) = justless_views::csvview::format(text, budget)
+        && csv.len() <= budget
+    {
+        return Some(csv);
+    }
+
+    // 6. Structured container / timestamped / level-prefixed logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && looks_like_structured_logs(text)
         && let Some(folded) = justless_views::logview::format(text, "", budget)
@@ -1109,7 +2208,7 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
         return Some(folded);
     }
 
-    // 4. Multi-language stack traces / tracebacks (Python, Node, Rust, Go, Java).
+    // 7. Multi-language stack traces / tracebacks (Python, Node, Rust, Go, Java).
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(collapsed) =
             justless_views::stacktrace::collapse(text, Some(workspace_root), None)
@@ -1117,13 +2216,28 @@ fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<S
         if collapsed.len() <= budget {
             return Some(collapsed);
         }
-        if let Some(bounded) = bounded_head_tail(&collapsed, budget) {
+        if let Some(bounded) = bounded_diagnostic_head_tail(&collapsed, budget) {
             return Some(bounded);
         }
     }
 
-    // 5. Bounded head+tail preview fallback.
-    bounded_head_tail(text, budget)
+    // 8. Generic compaction floor (progress frames, hex/base64 runs, repeat folding
+    //    while keeping failure blocks untouched) + failure-preserving bounded preview.
+    let floored = (text.len() <= MAX_STRUCTURED_BYTES)
+        .then(|| {
+            justless_views::floor::compact_with(
+                text,
+                Some(workspace_root),
+                None,
+                justless_state::capture::failure_lines,
+            )
+        })
+        .flatten();
+    let source = floored.as_deref().unwrap_or(text);
+    if source.len() <= budget {
+        return Some(source.to_owned());
+    }
+    bounded_diagnostic_head_tail(source, budget)
 }
 
 /// Bounds a `jsonview` table/compact view to `budget`, preserving the schema/header
@@ -1133,6 +2247,272 @@ fn bound_json_view(view: &str, budget: usize) -> Option<String> {
         return Some(view.to_owned());
     }
     bounded_head_tail(view, budget)
+}
+
+/// Marks lines carrying failure/diagnostic signals (combining `capture::failure_lines`
+/// with test-runner and compiler assertion continuations).
+fn diagnostic_line_marks(text: &str, lines: &[&str]) -> Vec<bool> {
+    let mut marks = justless_state::capture::failure_lines(text);
+    marks.resize(lines.len(), false);
+    for (idx, raw) in lines.iter().enumerate() {
+        if marks[idx] {
+            continue;
+        }
+        let plain: Cow<'_, str> = if raw.contains('\x1b') {
+            justless_core::text::ANSI.replace_all(raw, "")
+        } else {
+            Cow::Borrowed(*raw)
+        };
+        let stripped = plain.trim_end_matches(['\r', '\n']);
+        let trimmed = stripped.trim_start();
+        let is_extra_diag = stripped == "E"
+            || stripped.starts_with("E ")
+            || trimmed.starts_with("× ")
+            || trimmed.starts_with("✗ ")
+            || trimmed.starts_with("❯ ")
+            || trimmed.starts_with("not ok ")
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAIL:")
+            || trimmed.starts_with("AssertionError")
+            || trimmed.contains("AssertionError:")
+            || trimmed.starts_with("Expected:")
+            || trimmed.starts_with("Received:")
+            || trimmed.starts_with("Actual:")
+            || ((trimmed.starts_with("= note:") || trimmed.starts_with("= help:"))
+                && idx > 0
+                && marks[idx - 1]);
+        if is_extra_diag {
+            marks[idx] = true;
+        }
+    }
+    marks
+}
+
+fn gap_separator(omitted_lines: usize, omitted_bytes: usize, prev_ends_nl: bool) -> String {
+    let prefix = if prev_ends_nl { "" } else { "\n" };
+    format!(
+        "{prefix}[… omitted {omitted_lines} lines ({}) …]\n",
+        human_bytes(omitted_bytes as u64)
+    )
+}
+
+fn merge_line_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|(s, e)| s < e);
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn ranges_rendered_len(lines: &[&str], prefix: &[usize], ranges: &[(usize, usize)]) -> usize {
+    let mut total = 0usize;
+    let mut prev_end: Option<usize> = None;
+    for &(s, e) in ranges {
+        if let Some(pe) = prev_end
+            && s > pe
+        {
+            let prev_ends_nl = pe > 0 && lines[pe - 1].ends_with('\n');
+            total += gap_separator(s - pe, prefix[s] - prefix[pe], prev_ends_nl).len();
+        }
+        total += prefix[e] - prefix[s];
+        prev_end = Some(e);
+    }
+    total
+}
+
+fn render_line_ranges(lines: &[&str], prefix: &[usize], ranges: &[(usize, usize)]) -> String {
+    let cap = ranges_rendered_len(lines, prefix, ranges);
+    let mut out = String::with_capacity(cap);
+    let mut prev_end: Option<usize> = None;
+    for &(s, e) in ranges {
+        if let Some(pe) = prev_end
+            && s > pe
+        {
+            let prev_ends_nl = pe > 0 && lines[pe - 1].ends_with('\n');
+            out.push_str(&gap_separator(s - pe, prefix[s] - prefix[pe], prev_ends_nl));
+        }
+        for line in &lines[s..e] {
+            out.push_str(line);
+        }
+        prev_end = Some(e);
+    }
+    out
+}
+
+/// Failure-preserving bounded preview: when diagnostic / error / FAIL lines
+/// occur inside the omitted middle of a large compiler or test output, keeps
+/// a compact head, the middle failure clusters with surrounding context, and
+/// a compact tail strictly within `budget`. Falls back to `bounded_head_tail`
+/// when no middle diagnostic lines exist.
+fn bounded_diagnostic_head_tail(text: &str, budget: usize) -> Option<String> {
+    if text.len() <= budget {
+        return Some(text.to_owned());
+    }
+    const SEP_RESERVE: usize = 80;
+    if budget <= SEP_RESERVE + 32 {
+        return None;
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.len() < 6 {
+        return bounded_head_tail(text, budget);
+    }
+
+    let usable_std = budget - SEP_RESERVE;
+    let std_head_budget = usable_std * 3 / 5;
+    let std_tail_budget = usable_std - std_head_budget;
+    let mut std_head_end = 0usize;
+    let mut acc = 0usize;
+    for line in &lines {
+        if acc + line.len() > std_head_budget {
+            break;
+        }
+        acc += line.len();
+        std_head_end += 1;
+    }
+    let mut std_tail_start = lines.len();
+    acc = 0;
+    for idx in (std_head_end..lines.len()).rev() {
+        if acc + lines[idx].len() > std_tail_budget {
+            break;
+        }
+        acc += lines[idx].len();
+        std_tail_start = idx;
+    }
+    if std_tail_start <= std_head_end {
+        return bounded_head_tail(text, budget);
+    }
+
+    let marks = diagnostic_line_marks(text, &lines);
+    let has_middle_diag = (std_head_end..std_tail_start).any(|i| marks[i]);
+    if !has_middle_diag {
+        return bounded_head_tail(text, budget);
+    }
+
+    // Precompute byte prefix sums for O(1) gap/range sizing.
+    let mut prefix = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0usize);
+    for line in &lines {
+        prefix.push(prefix.last().copied().unwrap_or(0) + line.len());
+    }
+
+    // Build failure clusters expanded with 1 line before and up to 2 lines after,
+    // merging clusters separated by <= 2 lines.
+    let mut raw_clusters: Vec<(usize, usize)> = Vec::new();
+    for (idx, &marked) in marks.iter().enumerate() {
+        if !marked {
+            continue;
+        }
+        let s = idx.saturating_sub(1);
+        let e = (idx + 3).min(lines.len());
+        if let Some(last) = raw_clusters.last_mut()
+            && s <= last.1 + 2
+        {
+            last.1 = last.1.max(e);
+        } else {
+            raw_clusters.push((s, e));
+        }
+    }
+
+    // Compact head (~18% of budget) + compact tail (~22% of budget), leaving
+    // ~60% for middle diagnostic clusters.
+    let head_cap = budget * 18 / 100;
+    let tail_cap = budget * 22 / 100;
+
+    let mut head_end = 0usize;
+    let mut head_bytes = 0usize;
+    for line in &lines {
+        if head_bytes + line.len() > head_cap {
+            break;
+        }
+        head_bytes += line.len();
+        head_end += 1;
+    }
+    if head_end == 0 && lines[0].len() + SEP_RESERVE * 2 < budget / 3 {
+        head_end = 1;
+    }
+
+    let mut tail_start = lines.len();
+    let mut tail_bytes = 0usize;
+    for idx in (head_end..lines.len()).rev() {
+        if tail_bytes + lines[idx].len() > tail_cap {
+            break;
+        }
+        tail_bytes += lines[idx].len();
+        tail_start = idx;
+    }
+    if tail_start == lines.len()
+        && lines.len() > head_end
+        && lines[lines.len() - 1].len() + SEP_RESERVE * 2 < budget / 3
+    {
+        tail_start = lines.len() - 1;
+    }
+
+    let mut selected: Vec<(usize, usize)> = Vec::new();
+    if head_end > 0 {
+        selected.push((0, head_end));
+    }
+    if tail_start < lines.len() {
+        selected.push((tail_start, lines.len()));
+    }
+    selected = merge_line_ranges(selected);
+
+    let mut added_middle = false;
+    for (c_start, c_end) in raw_clusters {
+        let s = c_start.max(head_end);
+        let e = c_end.min(tail_start);
+        if s >= e {
+            continue;
+        }
+        let mut candidate = selected.clone();
+        candidate.push((s, e));
+        let merged = merge_line_ranges(candidate);
+        if ranges_rendered_len(&lines, &prefix, &merged) <= budget {
+            selected = merged;
+            added_middle = true;
+            continue;
+        }
+        // Cluster doesn't fit whole: start from the first marked line inside it
+        // and keep as many leading lines of the cluster as fit within `budget`.
+        let diag_start = (s..e).find(|&i| marks[i]).unwrap_or(s);
+        let mut best_end = diag_start;
+        for try_end in (diag_start + 1)..=e {
+            let mut try_cand = selected.clone();
+            try_cand.push((diag_start, try_end));
+            let try_merged = merge_line_ranges(try_cand);
+            if ranges_rendered_len(&lines, &prefix, &try_merged) <= budget {
+                best_end = try_end;
+            } else {
+                break;
+            }
+        }
+        if best_end > diag_start {
+            selected.push((diag_start, best_end));
+            selected = merge_line_ranges(selected);
+            added_middle = true;
+        }
+        if budget.saturating_sub(ranges_rendered_len(&lines, &prefix, &selected)) < SEP_RESERVE {
+            break;
+        }
+    }
+
+    if !added_middle {
+        return bounded_head_tail(text, budget);
+    }
+
+    let rendered = render_line_ranges(&lines, &prefix, &selected);
+    if rendered.len() <= budget && rendered.len() < text.len() {
+        Some(rendered)
+    } else {
+        bounded_head_tail(text, budget)
+    }
 }
 
 /// UTF-8-safe, redaction-marker-safe, line-aware bounded head+tail preview fitting
@@ -1524,7 +2904,8 @@ mod tests {
             .unwrap()
             .replace("\"role\": ", "\"role\" :   ");
         let parsed = Body::parse(raw_bytes.as_bytes()).unwrap();
-        let result = compact_live_zone(&ws, &parsed, &live_options()).expect("should compact");
+        let result =
+            compact_live_zone(&ws, &parsed, &live_options(), None).expect("should compact");
 
         // Locate the exact start of the final user message in the original bytes.
         let orig_msgs: Vec<&RawValue> =
@@ -1574,7 +2955,7 @@ mod tests {
             });
             let bytes = serde_json::to_vec(&req).unwrap();
             let parsed = Body::parse(&bytes).unwrap();
-            let result = compact_live_zone(&ws, &parsed, &live_options())
+            let result = compact_live_zone(&ws, &parsed, &live_options(), None)
                 .unwrap_or_else(|| panic!("{kind} should compact"));
             let pct = result.stats.saved_bytes * 100 / result.stats.bytes_before;
             assert!(
@@ -1627,7 +3008,8 @@ mod tests {
             compact_live_zone(
                 &ws,
                 &Body::parse(&serde_json::to_vec(&small_req).unwrap()).unwrap(),
-                &live_options()
+                &live_options(),
+                None
             )
             .is_none()
         );
@@ -1644,7 +3026,8 @@ mod tests {
             compact_live_zone(
                 &ws,
                 &Body::parse(&serde_json::to_vec(&already_req).unwrap()).unwrap(),
-                &live_options()
+                &live_options(),
+                None
             )
             .is_none()
         );
@@ -1663,7 +3046,8 @@ mod tests {
             compact_live_zone(
                 &ws,
                 &Body::parse(&serde_json::to_vec(&cc_req).unwrap()).unwrap(),
-                &live_options()
+                &live_options(),
+                None
             )
             .is_none()
         );
@@ -1683,7 +3067,8 @@ mod tests {
             compact_live_zone(
                 &ws,
                 &Body::parse(&serde_json::to_vec(&trailing_cc_req).unwrap()).unwrap(),
-                &live_options()
+                &live_options(),
+                None
             )
             .is_none()
         );
@@ -1704,8 +3089,13 @@ mod tests {
             ]
         });
         let mixed_bytes = serde_json::to_vec(&mixed_req).unwrap();
-        let res = compact_live_zone(&ws, &Body::parse(&mixed_bytes).unwrap(), &live_options())
-            .expect("text sibling should compact");
+        let res = compact_live_zone(
+            &ws,
+            &Body::parse(&mixed_bytes).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("text sibling should compact");
         let out: Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(
             out["messages"][1]["content"][0]["content"][0],
@@ -1738,7 +3128,7 @@ mod tests {
             ]
         });
         let bytes = serde_json::to_vec(&req).unwrap();
-        let res = compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options())
+        let res = compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None)
             .expect("second uncached block should compact");
         let out: Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(
@@ -1808,7 +3198,7 @@ mod tests {
             ]
         });
         let bytes = serde_json::to_vec(&req).unwrap();
-        let result = compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options())
+        let result = compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None)
             .expect("both oversized parallel results should compact");
         assert_eq!(result.stats.results, 2);
         let out: Value = serde_json::from_slice(&result.body).unwrap();
@@ -1846,7 +3236,9 @@ mod tests {
             ]
         });
         let bytes = serde_json::to_vec(&no_assistant).unwrap();
-        assert!(compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options()).is_none());
+        assert!(
+            compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None).is_none()
+        );
 
         // Blocking `.justless/observations` with a regular file forces archive failure -> fail open!
         std::fs::create_dir_all(&ws.state).unwrap();
@@ -1859,7 +3251,9 @@ mod tests {
             ]
         });
         let bytes = serde_json::to_vec(&req).unwrap();
-        assert!(compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options()).is_none());
+        assert!(
+            compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None).is_none()
+        );
     }
 
     #[test]
@@ -1899,7 +3293,7 @@ mod tests {
             .unwrap()
             .replace("\"role\": ", "\"role\" :   ");
         let chat_parsed = Body::parse(chat_raw.as_bytes()).unwrap();
-        let chat_res = compact_openai_chat_live_zone(&ws, &chat_parsed, &live_options())
+        let chat_res = compact_openai_chat_live_zone(&ws, &chat_parsed, &live_options(), None)
             .expect("chat trailing tools should compact");
         let chat_prefix_end = chat_raw.find("\"call_json\"").unwrap();
         assert_eq!(
@@ -1925,8 +3319,13 @@ mod tests {
         ] {
             let raw = serde_json::to_vec(&skipped).unwrap();
             assert!(
-                compact_openai_chat_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options())
-                    .is_none()
+                compact_openai_chat_live_zone(
+                    &ws,
+                    &Body::parse(&raw).unwrap(),
+                    &live_options(),
+                    None
+                )
+                .is_none()
             );
         }
 
@@ -1949,7 +3348,7 @@ mod tests {
             .unwrap()
             .replace("\"type\": ", "\"type\" :   ");
         let resp_parsed = Body::parse(resp_raw.as_bytes()).unwrap();
-        let resp_res = compact_openai_responses_live_zone(&ws, &resp_parsed, &live_options())
+        let resp_res = compact_openai_responses_live_zone(&ws, &resp_parsed, &live_options(), None)
             .expect("responses trailing outputs should compact");
         let resp_prefix_end = resp_raw.rfind("\"call_tbl\"").unwrap();
         assert_eq!(
@@ -1978,7 +3377,8 @@ mod tests {
                 compact_openai_responses_live_zone(
                     &ws,
                     &Body::parse(&raw).unwrap(),
-                    &live_options()
+                    &live_options(),
+                    None
                 )
                 .is_none()
             );
@@ -2004,7 +3404,9 @@ mod tests {
             ]
         });
         let raw = serde_json::to_vec(&anth).unwrap();
-        assert!(compact_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options()).is_none());
+        assert!(
+            compact_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options(), None).is_none()
+        );
 
         // OpenAI Chat `justless expand` stays untouched.
         let chat = json!({
@@ -2018,7 +3420,7 @@ mod tests {
         });
         let raw = serde_json::to_vec(&chat).unwrap();
         assert!(
-            compact_openai_chat_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options())
+            compact_openai_chat_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options(), None)
                 .is_none()
         );
 
@@ -2032,8 +3434,13 @@ mod tests {
         });
         let raw = serde_json::to_vec(&resp).unwrap();
         assert!(
-            compact_openai_responses_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options())
-                .is_none()
+            compact_openai_responses_live_zone(
+                &ws,
+                &Body::parse(&raw).unwrap(),
+                &live_options(),
+                None
+            )
+            .is_none()
         );
     }
 
@@ -2081,7 +3488,7 @@ mod tests {
             ]
         });
         let raw = serde_json::to_vec(&req).unwrap();
-        let res = compact_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options())
+        let res = compact_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options(), None)
             .expect("non-justless MCP server result should still compact");
         assert_eq!(res.stats.results, 1);
         let out: Value = serde_json::from_slice(&res.body).unwrap();
@@ -2130,7 +3537,7 @@ mod tests {
             .unwrap()
             .replace("\"role\": ", "\"role\" :   ");
         let parsed = Body::parse(raw.as_bytes()).unwrap();
-        let res = compact_gemini_live_zone(&ws, &parsed, &live_options())
+        let res = compact_gemini_live_zone(&ws, &parsed, &live_options(), None)
             .expect("gemini final functionResponse turn should compact");
 
         // Every byte before the final `contents` entry — systemInstruction,
@@ -2195,8 +3602,9 @@ mod tests {
             ]
         });
         let fn_raw = serde_json::to_vec(&fn_role_req).unwrap();
-        let fn_res = compact_gemini_live_zone(&ws, &Body::parse(&fn_raw).unwrap(), &live_options())
-            .expect("role: function final turn should compact");
+        let fn_res =
+            compact_gemini_live_zone(&ws, &Body::parse(&fn_raw).unwrap(), &live_options(), None)
+                .expect("role: function final turn should compact");
         assert_eq!(fn_res.stats.results, 1);
 
         // Safety guards: single entry, no prior model turn, trailing model turn, or
@@ -2209,7 +3617,7 @@ mod tests {
         ] {
             let bytes = serde_json::to_vec(&skipped).unwrap();
             assert!(
-                compact_gemini_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options())
+                compact_gemini_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None)
                     .is_none()
             );
         }
@@ -2233,7 +3641,8 @@ mod tests {
         });
         let raw = serde_json::to_vec(&shell_recall).unwrap();
         assert!(
-            compact_gemini_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options()).is_none()
+            compact_gemini_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options(), None)
+                .is_none()
         );
 
         // 2. MCP retrieval tool name -> skipped.
@@ -2249,7 +3658,8 @@ mod tests {
         });
         let raw = serde_json::to_vec(&mcp_recall).unwrap();
         assert!(
-            compact_gemini_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options()).is_none()
+            compact_gemini_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options(), None)
+                .is_none()
         );
 
         // 3. Parallel calls with `id`: retrieval call is skipped while sibling call compacts.
@@ -2266,7 +3676,7 @@ mod tests {
             ]
         });
         let raw = serde_json::to_vec(&parallel).unwrap();
-        let res = compact_gemini_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options())
+        let res = compact_gemini_live_zone(&ws, &Body::parse(&raw).unwrap(), &live_options(), None)
             .expect("non-retrieval sibling should still compact");
         assert_eq!(res.stats.results, 1);
         let out: Value = serde_json::from_slice(&res.body).unwrap();
@@ -2280,5 +3690,427 @@ mod tests {
                 .unwrap()
                 .contains("[justless recall ")
         );
+    }
+
+    #[test]
+    fn sticky_cache_replays_identical_prefix_across_all_providers_and_verifies_sha256() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+        let big_log = large_structured_log();
+        let big_json = large_json_array();
+
+        // --- Anthropic Turn 1 -> commit -> Turn 2 (with sliding cache_control) ---
+        let anth_t1 = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "Investigate"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 1", "signature": "sig_1"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "tail api.log"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": big_log}
+                ]}
+            ]
+        });
+        let t1_bytes = serde_json::to_vec(&anth_t1).unwrap();
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&t1_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("t1 should compact");
+        assert_eq!(r1.stats.results, 1);
+        assert_eq!(r1.sticky_replayed, 0);
+        assert_eq!(r1.pending_sticky.len(), 1);
+        let t1_out: Value = serde_json::from_slice(&r1.body).unwrap();
+        let t1_compacted = t1_out["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Before commit (simulating failed 500 Turn 1), Turn 2 must NOT replay!
+        let anth_t2 = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "Investigate"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 1", "signature": "sig_1"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "tail api.log"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": big_log, "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 2", "signature": "sig_2"},
+                    {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "curl /orders"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": big_json}
+                ]}
+            ]
+        });
+        let t2_bytes = serde_json::to_vec(&anth_t2).unwrap();
+        let r2_uncommitted = compact_live_zone(
+            &ws,
+            &Body::parse(&t2_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("t2 live should compact");
+        assert_eq!(r2_uncommitted.sticky_replayed, 0);
+        let t2_uncommitted_out: Value = serde_json::from_slice(&r2_uncommitted.body).unwrap();
+        assert_eq!(
+            t2_uncommitted_out["messages"][2]["content"][0]["content"],
+            big_log
+        );
+
+        // Commit Turn 1's sticky entry (2xx upstream), then replay on Turn 2:
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&t2_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("t2 should replay t1 and compact t2");
+        assert_eq!(r2.sticky_replayed, 1);
+        assert_eq!(r2.stats.results, 1);
+        let t2_out: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(
+            t2_out["messages"][2]["content"][0]["content"]
+                .as_str()
+                .unwrap(),
+            t1_compacted,
+            "Turn 2 must replay Turn 1 byte-identically even after cache_control slid onto it"
+        );
+        sticky.lock().unwrap().commit_all(r2.pending_sticky);
+
+        // Turn 3 with plain-text user follow-up MUST still replay both Turn 1 and Turn 2!
+        let mut anth_t3 = anth_t2.clone();
+        anth_t3["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Found ECONNREFUSED."}]
+        }));
+        anth_t3["messages"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "content": "Summarize in two bullets."
+        }));
+        let t3_bytes = serde_json::to_vec(&anth_t3).unwrap();
+        let r3 = compact_live_zone(
+            &ws,
+            &Body::parse(&t3_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("plain follow-up turn must still replay sticky prior turns");
+        assert_eq!(r3.sticky_replayed, 2);
+        assert_eq!(r3.stats.results, 0);
+        let t3_out: Value = serde_json::from_slice(&r3.body).unwrap();
+        assert_eq!(
+            t3_out["messages"][2]["content"][0]["content"]
+                .as_str()
+                .unwrap(),
+            t1_compacted
+        );
+        assert_eq!(
+            t3_out["messages"][4]["content"][0]["content"],
+            t2_out["messages"][4]["content"][0]["content"]
+        );
+
+        // Mutated Turn 1 content (same tool_use_id, different sha256) must NOT replay stale value!
+        let mut anth_mutated = anth_t3.clone();
+        anth_mutated["messages"][2]["content"][0]["content"] =
+            json!(format!("{big_log}\nMUTATED_LINE"));
+        let mut_bytes = serde_json::to_vec(&anth_mutated).unwrap();
+        let r_mut = compact_live_zone(
+            &ws,
+            &Body::parse(&mut_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("toolu_2 still replays");
+        assert_eq!(r_mut.sticky_replayed, 1);
+        let mut_out: Value = serde_json::from_slice(&r_mut.body).unwrap();
+        assert!(
+            mut_out["messages"][2]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("MUTATED_LINE")
+        );
+
+        // --- Stateful OpenAI Responses (`previous_response_id`) single-item delta ---
+        let delta_req = json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_abc123",
+            "input": [
+                {"type": "function_call_output", "call_id": "call_delta_1", "output": big_log}
+            ]
+        });
+        let delta_bytes = serde_json::to_vec(&delta_req).unwrap();
+        let delta_res = compact_openai_responses_live_zone(
+            &ws,
+            &Body::parse(&delta_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("stateful previous_response_id single-item function_call_output must compact");
+        assert_eq!(delta_res.stats.results, 1);
+        let delta_out: Value = serde_json::from_slice(&delta_res.body).unwrap();
+        let delta_compacted = delta_out["input"][0]["output"].as_str().unwrap();
+        assert!(delta_compacted.contains("ECONNREFUSED"));
+        assert!(delta_compacted.contains("[justless recall "));
+        assert!(delta_compacted.len() <= 4096);
+
+        // Explicit `previous_response_id: null` still requires a prior turn!
+        let null_prev = json!({
+            "model": "gpt-5.4",
+            "previous_response_id": null,
+            "input": [
+                {"type": "function_call_output", "call_id": "call_delta_1", "output": big_log}
+            ]
+        });
+        assert!(
+            compact_openai_responses_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&null_prev).unwrap()).unwrap(),
+                &live_options(),
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn sticky_cache_enforces_lru_entry_and_byte_limits() {
+        let mut cache = StickyCache::with_limits(2, 1024 * 1024);
+        let mk = |id: &str| {
+            (
+                StickyKey {
+                    endpoint: StickyEndpoint::Anthropic,
+                    locator: StickyLocator::CallId {
+                        call_id: id.into(),
+                        field_key: None,
+                    },
+                    raw_sha256: sha256_str(id),
+                },
+                StickyEntry {
+                    encoded_json: format!("\"compacted_{id}\""),
+                    before_bytes: 10_000,
+                    after_bytes: 120,
+                    min_turn_index: 0,
+                },
+            )
+        };
+        let (k1, e1) = mk("t1");
+        let (k2, e2) = mk("t2");
+        let (k3, e3) = mk("t3");
+        cache.commit(k1.clone(), e1);
+        cache.commit(k2.clone(), e2);
+        // Touch k1 so k2 becomes the LRU victim.
+        assert!(cache.lookup(&k1, 0).is_some());
+        cache.commit(k3.clone(), e3);
+        assert!(cache.lookup(&k1, 0).is_some(), "recently touched k1 kept");
+        assert!(
+            cache.lookup(&k2, 0).is_none(),
+            "least-recently-used k2 evicted"
+        );
+        assert!(cache.lookup(&k3, 0).is_some(), "newest k3 kept");
+    }
+
+    #[test]
+    fn unwraps_json_tool_envelope_into_valid_json_preserving_metadata_and_exact_recall() {
+        let (_dir, ws) = workspace();
+        let inner_log = large_structured_log();
+        let envelope = json!({
+            "exit_code": 0,
+            "status": "ok",
+            "duration_ms": 342,
+            "output": inner_log
+        });
+        let raw_envelope = serde_json::to_string(&envelope).unwrap();
+        assert!(raw_envelope.len() > 15_000);
+
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_env", "name": "Bash", "input": {"command": "run"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_env", "content": raw_envelope}]}
+            ]
+        });
+        let bytes = serde_json::to_vec(&req).unwrap();
+        let res = compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None)
+            .expect("json envelope should compact");
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let compacted_str = out["messages"][1]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(compacted_str.len() <= 4096);
+
+        // Must parse back as 100% VALID JSON with all sibling metadata intact!
+        let parsed_env: Value = serde_json::from_str(compacted_str)
+            .unwrap_or_else(|e| panic!("not valid JSON: {e}\n{compacted_str}"));
+        assert_eq!(parsed_env["exit_code"], 0);
+        assert_eq!(parsed_env["status"], "ok");
+        assert_eq!(parsed_env["duration_ms"], 342);
+        let inner_out = parsed_env["output"].as_str().unwrap();
+        assert!(inner_out.contains("ECONNREFUSED"), "{inner_out}");
+        let footer = inner_out.lines().last().unwrap();
+        let id = footer
+            .strip_prefix("[justless recall ")
+            .and_then(|rest| rest.split_once(" · compacted "))
+            .expect("embedded recall footer")
+            .0;
+
+        // Exact byte-for-byte recall reproduces the ORIGINAL JSON envelope!
+        let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+        let recovered: String = serde_json::from_slice(&archived).unwrap();
+        assert_eq!(recovered, raw_envelope);
+
+        // Re-running live compaction on the already-compacted JSON envelope is a no-op!
+        let second_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_env2", "name": "Bash", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_env2", "content": compacted_str}]}
+            ]
+        });
+        let mut small_min = live_options();
+        small_min.compact_live_min_bytes = 256;
+        assert!(
+            compact_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&second_req).unwrap()).unwrap(),
+                &small_min,
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn compacts_unified_diff_csv_buildkit_and_middle_failure_outputs() {
+        let (_dir, ws) = workspace();
+
+        // 1. Unified diff
+        let mut diff_text = String::new();
+        for f in 0..6 {
+            diff_text.push_str(&format!("diff --git a/src/file_{f}.rs b/src/file_{f}.rs\n"));
+            diff_text.push_str("index 1111111..2222222 100644\n");
+            diff_text.push_str(&format!("--- a/src/file_{f}.rs\n+++ b/src/file_{f}.rs\n"));
+            for h in 0..3 {
+                let start = 10 + h * 40;
+                diff_text.push_str(&format!(
+                    "@@ -{start},8 +{start},14 @@ fn part_{f}_{h}() {{\n"
+                ));
+                diff_text.push_str("     let before = 1;\n");
+                for k in 0..5 {
+                    diff_text.push_str(&format!("-    old_stmt_{f}_{h}_{k}();\n"));
+                }
+                for k in 0..11 {
+                    diff_text.push_str(&format!("+    new_stmt_{f}_{h}_{k}(value);\n"));
+                }
+                diff_text.push_str("     let after = 2;\n");
+            }
+        }
+        assert!(diff_text.len() > 8192);
+
+        // 2. RFC 4180 CSV
+        let mut csv_text = String::from("id,service,region,env,status,latency_ms,owner\n");
+        for i in 0..260 {
+            csv_text.push_str(&format!(
+                "{i},billing-api,us-east-1,production,healthy,{},platform-team\n",
+                10 + (i % 40)
+            ));
+        }
+        assert!(csv_text.len() > 8192);
+
+        // 3. BuildKit log
+        let mut bk_text =
+            String::from("#0 building with \"default\" instance using docker driver\n");
+        bk_text.push_str("#1 [internal] load build definition from Dockerfile\n");
+        bk_text.push_str("#1 DONE 0.1s\n");
+        bk_text.push_str("#2 [builder 1/4] FROM docker.io/library/rust:1.91-slim\n");
+        bk_text.push_str("#2 CACHED\n");
+        bk_text.push_str("#3 [builder 2/4] RUN cargo build --release\n");
+        for i in 0..220 {
+            bk_text.push_str(&format!(
+                "#3 1.{i:03}    Compiling dependency_crate_{i:03} v0.1.{i} (/usr/local/cargo/registry/src/dep_{i:03})\n"
+            ));
+        }
+        bk_text.push_str("#3 DONE 42.8s\n");
+        bk_text.push_str("#4 exporting to image\n");
+        bk_text.push_str("#4 exporting layers 1.2s done\n");
+        bk_text.push_str("#4 DONE 1.4s\n");
+        assert!(bk_text.len() > 8192);
+
+        // 4. Plain compiler/test output with failure strictly in the MIDDLE
+        let mut compiler_text = String::new();
+        for i in 0..140 {
+            compiler_text.push_str(&format!(
+                "   Compiling workspace_module_{i:03} v0.1.0 (/repo/crates/mod_{i:03})\n"
+            ));
+        }
+        compiler_text.push_str("error[E0308]: mismatched types\n");
+        compiler_text.push_str("  --> src/billing.rs:88:12\n");
+        compiler_text.push_str("   |\n");
+        compiler_text.push_str("88 |     return \"invalid_amount\";\n");
+        compiler_text.push_str("   |            ^^^^^^^^^^^^^^^^ expected `u64`, found `&str`\n");
+        compiler_text.push_str("   = note: required by `charge_invoice`\n");
+        for i in 140..280 {
+            compiler_text.push_str(&format!(
+                "   Compiling workspace_module_{i:03} v0.1.0 (/repo/crates/mod_{i:03})\n"
+            ));
+        }
+        compiler_text.push_str("warning: build finished with errors\n");
+        assert!(compiler_text.len() > 16_000);
+
+        for (kind, payload, must_contain) in [
+            ("diff", &diff_text, "[diff: 6 files, +198/-90, 18 hunks"),
+            ("csv", &csv_text, "billing-api"),
+            ("buildkit", &bk_text, "[stdout:"),
+            (
+                "middle-error",
+                &compiler_text,
+                "error[E0308]: mismatched types",
+            ),
+        ] {
+            let req = json!({
+                "model": "claude-opus-5-5",
+                "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": format!("t_{kind}"), "name": "Bash", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t_{kind}"), "content": payload}]}
+                ]
+            });
+            let bytes = serde_json::to_vec(&req).unwrap();
+            let res = compact_live_zone(&ws, &Body::parse(&bytes).unwrap(), &live_options(), None)
+                .unwrap_or_else(|| panic!("{kind} should compact"));
+            let out: Value = serde_json::from_slice(&res.body).unwrap();
+            let compacted = out["messages"][1]["content"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(compacted.len() <= 4096, "{kind} exceeded budget");
+            assert!(
+                compacted.contains(must_contain),
+                "{kind} missing {must_contain:?}:\n{compacted}"
+            );
+            if kind == "middle-error" {
+                assert!(
+                    compacted.contains("src/billing.rs:88:12")
+                        && compacted.contains("expected `u64`, found `&str`"),
+                    "middle-error dropped location/expected detail:\n{compacted}"
+                );
+            }
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|rest| rest.split_once(" · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(recovered, *payload, "{kind} recall mismatch");
+        }
     }
 }

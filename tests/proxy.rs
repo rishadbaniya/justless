@@ -2889,3 +2889,896 @@ fn prefix_tracker_ignores_sliding_cache_control_interleaved_subagents_and_failed
         "{report}"
     );
 }
+
+#[test]
+fn sticky_compaction_preserves_byte_identical_prefix_and_zero_drift_across_all_providers() {
+    let reply = |req: &Message| {
+        if req.target().contains("generateContent") {
+            Reply::Json(
+                200,
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}),
+            )
+        } else if req.target().contains("/chat/completions") || req.target().contains("/responses")
+        {
+            Reply::Json(
+                200,
+                json!({"id": "resp_sticky", "model": "gpt-5.4", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}),
+            )
+        } else {
+            ok_json()
+        }
+    };
+    let (dir, mock, proxy) = session(reply, "--compact-live");
+    let root = dir.path();
+    let big_log = live_structured_log_payload();
+    let big_json = live_json_payload();
+    let big_table = live_ascii_table_payload();
+
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+        ("x-claude-code-session-id", "sess-sticky"),
+    ];
+    let openai_headers = [
+        ("content-type", "application/json"),
+        ("authorization", "Bearer sk-openai-test"),
+    ];
+    let gemini_headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "AIza-sticky-test"),
+    ];
+
+    // 1. Anthropic multi-turn: Turn 1 compacts toolu_1; Turn 2 slides cache_control onto
+    //    toolu_1 and appends toolu_2; Turn 3 appends plain user text. Prefix stays identical!
+    let anth_t1 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 4096,
+        "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "tools": [{"name": "Bash", "description": "Run shell", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "Investigate billing-api."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Inspect api.log first.", "signature": "sig_anth_01"},
+                {"type": "tool_use", "id": "toolu_sticky_1", "name": "Bash", "input": {"command": "tail api.log"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_sticky_1", "content": big_log}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_anth_t1 = mock.seen().pop().unwrap().json();
+    let anth_t1_compacted = sent_anth_t1["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&anth_t1_compacted, "ECONNREFUSED");
+    let anth_id_1 = extract_recall_id(&anth_t1_compacted);
+
+    let anth_t2 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 4096,
+        "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "tools": [{"name": "Bash", "description": "Run shell", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "Investigate billing-api."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Inspect api.log first.", "signature": "sig_anth_01"},
+                {"type": "tool_use", "id": "toolu_sticky_1", "name": "Bash", "input": {"command": "tail api.log"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_sticky_1", "content": big_log, "cache_control": {"type": "ephemeral"}}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Now inspect orders.", "signature": "sig_anth_02"},
+                {"type": "tool_use", "id": "toolu_sticky_2", "name": "Bash", "input": {"command": "curl /orders"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_sticky_2", "content": big_json}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_anth_t2 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_anth_t2["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        anth_t1_compacted,
+        "Anthropic Turn 2 must replay Turn 1's exact compacted result"
+    );
+    assert_eq!(sent_anth_t2["messages"][1], anth_t2["messages"][1]);
+    assert_eq!(sent_anth_t2["messages"][3], anth_t2["messages"][3]);
+    let anth_t2_compacted = sent_anth_t2["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let anth_id_2 = extract_recall_id(&anth_t2_compacted);
+
+    let mut anth_t3 = anth_t2.clone();
+    anth_t3["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Root cause identified."}]
+    }));
+    anth_t3["messages"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": "Write the patch."
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t3).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_anth_t3 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_anth_t3["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        anth_t1_compacted
+    );
+    assert_eq!(
+        sent_anth_t3["messages"][4]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        anth_t2_compacted
+    );
+
+    // 2. OpenAI Chat Completions multi-turn (Turn 1 -> Turn 2 -> plain user Turn 3).
+    let chat_t1 = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Check logs."},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_chat_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_chat_1", "content": big_log}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &openai_headers,
+                &serde_json::to_vec(&chat_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_chat_t1 = mock.seen().pop().unwrap().json();
+    let chat_t1_compacted = sent_chat_t1["messages"][3]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut chat_t2 = chat_t1.clone();
+    chat_t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{"id": "call_chat_2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+    }));
+    chat_t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "tool",
+        "tool_call_id": "call_chat_2",
+        "content": big_json
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &openai_headers,
+                &serde_json::to_vec(&chat_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_chat_t2 = mock.seen().pop().unwrap().json();
+    for i in 0..=3 {
+        assert_eq!(
+            sent_chat_t2["messages"][i], sent_chat_t1["messages"][i],
+            "OpenAI Chat Turn 2 msg {i} must match Turn 1 outbound prefix byte-for-byte"
+        );
+    }
+    let chat_t2_compacted = sent_chat_t2["messages"][5]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut chat_t3 = chat_t2.clone();
+    chat_t3["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "Found it."}));
+    chat_t3["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Explain briefly."}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &openai_headers,
+                &serde_json::to_vec(&chat_t3).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_chat_t3 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_chat_t3["messages"][3]["content"], chat_t1_compacted);
+    assert_eq!(sent_chat_t3["messages"][5]["content"], chat_t2_compacted);
+
+    // 3. OpenAI Responses stateless multi-turn + stateful `previous_response_id` delta.
+    let resp_t1 = json!({
+        "model": "gpt-5.4",
+        "instructions": "You are Codex.",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect workers."}]},
+            {"type": "function_call", "call_id": "call_resp_1", "name": "shell", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_resp_1", "output": big_table}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &openai_headers,
+                &serde_json::to_vec(&resp_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_resp_t1 = mock.seen().pop().unwrap().json();
+
+    let mut resp_t2 = resp_t1.clone();
+    resp_t2["input"].as_array_mut().unwrap().push(json!({
+        "type": "function_call",
+        "call_id": "call_resp_2",
+        "name": "shell",
+        "arguments": "{}"
+    }));
+    resp_t2["input"].as_array_mut().unwrap().push(json!({
+        "type": "function_call_output",
+        "call_id": "call_resp_2",
+        "output": big_log
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &openai_headers,
+                &serde_json::to_vec(&resp_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_resp_t2 = mock.seen().pop().unwrap().json();
+    for i in 0..=2 {
+        assert_eq!(
+            sent_resp_t2["input"][i], sent_resp_t1["input"][i],
+            "OpenAI Responses Turn 2 item {i} must match Turn 1 outbound prefix"
+        );
+    }
+
+    // Stateful `previous_response_id` single-item `function_call_output` delta!
+    let resp_delta = json!({
+        "model": "gpt-5.4",
+        "instructions": "You are Codex.",
+        "previous_response_id": "resp_chain_01",
+        "input": [
+            {"type": "function_call_output", "call_id": "call_resp_delta", "output": big_log}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &openai_headers,
+                &serde_json::to_vec(&resp_delta).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_delta = mock.seen().pop().unwrap().json();
+    let delta_compacted = sent_delta["input"][0]["output"].as_str().unwrap();
+    contains(delta_compacted, "ECONNREFUSED");
+    let delta_recall_id = extract_recall_id(delta_compacted);
+
+    // 4. Google Gemini multi-turn (unkeyed Turn 1 + keyed Turn 2 + plain user Turn 3).
+    let gem_target = "/v1beta/models/gemini-2.5-pro:generateContent";
+    let gem_t1 = json!({
+        "systemInstruction": {"parts": [{"text": "You are Gemini."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "Check service health."}]},
+            {"role": "model", "parts": [
+                {"thoughtSignature": "sig_gem_01", "functionCall": {"name": "run_shell", "args": {"command": "tail api.log"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "run_shell", "response": {"output": big_log}}}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                gem_target,
+                &gemini_headers,
+                &serde_json::to_vec(&gem_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_gem_t1 = mock.seen().pop().unwrap().json();
+    let gem_t1_compacted =
+        sent_gem_t1["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let mut gem_t2 = gem_t1.clone();
+    gem_t2["contents"].as_array_mut().unwrap().push(json!({
+        "role": "model",
+        "parts": [
+            {"thoughtSignature": "sig_gem_02", "functionCall": {"id": "gem_call_2", "name": "get_orders", "args": {}}}
+        ]
+    }));
+    gem_t2["contents"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "parts": [
+            {"functionResponse": {"id": "gem_call_2", "name": "get_orders", "response": {"output": big_json}}}
+        ]
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                gem_target,
+                &gemini_headers,
+                &serde_json::to_vec(&gem_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_gem_t2 = mock.seen().pop().unwrap().json();
+    for i in 0..=2 {
+        assert_eq!(
+            sent_gem_t2["contents"][i], sent_gem_t1["contents"][i],
+            "Gemini Turn 2 contents[{i}] must match Turn 1 outbound prefix byte-for-byte"
+        );
+    }
+    let gem_t2_compacted =
+        sent_gem_t2["contents"][4]["parts"][0]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let mut gem_t3 = gem_t2.clone();
+    gem_t3["contents"].as_array_mut().unwrap().push(json!({
+        "role": "model",
+        "parts": [{"text": "Found ECONNREFUSED."}]
+    }));
+    gem_t3["contents"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "parts": [{"text": "Summarize root cause."}]
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                gem_target,
+                &gemini_headers,
+                &serde_json::to_vec(&gem_t3).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_gem_t3 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_gem_t3["contents"][2]["parts"][0]["functionResponse"]["response"]["output"],
+        gem_t1_compacted
+    );
+    assert_eq!(
+        sent_gem_t3["contents"][4]["parts"][0]["functionResponse"]["response"]["output"],
+        gem_t2_compacted
+    );
+
+    proxy.stop();
+
+    // Exact recall round-trip: both observation IDs and Anthropic `--tool-use` archive raw bytes!
+    assert_eq!(recall(root, &anth_id_1).stdout, big_log.as_bytes());
+    assert_eq!(recall(root, &anth_id_2).stdout, big_json.as_bytes());
+    assert_eq!(recall(root, &delta_recall_id).stdout, big_log.as_bytes());
+    assert_eq!(
+        recall(root, "--tool-use toolu_sticky_1").stdout,
+        big_log.as_bytes()
+    );
+    assert_eq!(
+        recall(root, "--tool-use toolu_sticky_2").stdout,
+        big_json.as_bytes()
+    );
+
+    // Outbound PrefixTracker must report ZERO prefix drift across all 12 requests!
+    let records = ledger(root);
+    assert_eq!(records.len(), 12);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+    // Sticky-only replay turns (Anthropic T3, Chat T3, Gemini T3) do NOT inflate `live_compacted`.
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.get("live_compacted").is_none())
+            .count(),
+        3
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.get("live_compacted").is_some())
+            .count(),
+        9
+    );
+    let report = stats(root);
+    assert!(
+        report["proxy"].get("prefix_drifts").is_none() || report["proxy"]["prefix_drifts"] == 0,
+        "{report}"
+    );
+    // Exactly 9 newly compacted live-zone tool results (2 Anth + 2 Chat + 3 Resp + 2 Gem).
+    assert_eq!(report["proxy"]["live_compacted"]["results"], 9);
+}
+
+#[test]
+fn sticky_compaction_skips_commit_on_non_2xx_and_detects_real_prefix_mutation() {
+    let mut call_num = 0usize;
+    let (dir, mock, proxy) = session(
+        move |_| {
+            call_num += 1;
+            if call_num == 1 {
+                Reply::Json(
+                    500,
+                    json!({"type": "error", "error": {"type": "api_error", "message": "upstream 500"}}),
+                )
+            } else {
+                ok_json()
+            }
+        },
+        "--compact-live",
+    );
+    let root = dir.path();
+    let big_log = live_structured_log_payload();
+    let big_json = live_json_payload();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+        ("x-claude-code-session-id", "sess-err"),
+    ];
+
+    // Call 1 (500): compacts toolu_fail on the wire, but upstream fails -> must NOT commit sticky!
+    let t1_fail = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Check logs."},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_fail", "name": "Bash", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_fail", "content": big_log}]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t1_fail).unwrap()
+            )
+            .status(),
+        500
+    );
+    assert!(
+        mock.seen().pop().unwrap().json()["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[justless recall ")
+    );
+
+    // Call 2 (200): toolu_fail is now a prior turn -> must NOT replay because Call 1 failed!
+    // Meanwhile toolu_ok in the live tail compacts and commits on 200.
+    let mut t2 = t1_fail.clone();
+    t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_ok", "name": "Bash", "input": {}}]
+    }));
+    t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_ok", "content": big_json}]
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t2 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_t2["messages"][2]["content"][0]["content"], big_log,
+        "failed 500 Turn 1 must never pollute sticky state"
+    );
+    contains(
+        sent_t2["messages"][4]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        "[justless recall ",
+    );
+
+    // Call 3 (200): client mutates toolu_ok's raw text (same tool_use_id, different sha256) ->
+    // sticky check MUST reject stale compaction and PrefixTracker MUST flag message[4] changed!
+    let mut t3_mutated = t2.clone();
+    t3_mutated["messages"][4]["content"][0]["content"] =
+        json!(format!("{big_json}\nCLIENT_MUTATED_PREFIX"));
+    t3_mutated["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Next"}]
+    }));
+    t3_mutated["messages"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": "Continue"
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t3_mutated).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t3 = mock.seen().pop().unwrap().json();
+    assert!(
+        sent_t3["messages"][4]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("CLIENT_MUTATED_PREFIX"),
+        "sha256 mismatch must not replay stale sticky replacement"
+    );
+
+    proxy.stop();
+    let records = ledger(root);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records.iter().filter(|r| r["status"] == 500).count(), 1);
+    let drifts: Vec<&Value> = records
+        .iter()
+        .filter_map(|r| r.get("prefix_drift"))
+        .collect();
+    assert_eq!(
+        drifts,
+        vec![&json!({"section": "message[4]", "reason": "changed"})]
+    );
+}
+
+#[test]
+fn anthropic_clearing_accounts_for_sticky_compacted_prior_results() {
+    // Raw inbound prompt across 6 turns is ~140 KB (~35K tokens, far above floor 6000
+    // and clear-at-least 5000), while actual outbound wire prompt after sticky + live
+    // compaction is ~1.8K tokens (below floor 6000) -> clearing must NOT fire prematurely!
+    let flags =
+        "--compact-live --floor 6000 --clear-at-least 5000 --keep 2 --cold-after 0 --payback 1000";
+    let (dir, mock, proxy) = session(|_| ok_json(), flags);
+    let root = dir.path();
+    let big_log = live_structured_log_payload();
+    assert!(big_log.len() > 20_000);
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+        ("x-claude-code-session-id", "sess-clearing-sticky"),
+    ];
+
+    let mut messages = vec![json!({"role": "user", "content": "Diagnose all six shards."})];
+    for turn in 0..6 {
+        let id = format!("toolu_clear_{turn:02}");
+        messages.push(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": format!("tail shard_{turn}.log")}}
+            ]
+        }));
+        messages.push(json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": id, "content": big_log}
+            ]
+        }));
+        let body = json!({
+            "model": "claude-haiku-4-5",
+            "max_tokens": 1024,
+            "system": "You are a coding agent.",
+            "messages": messages,
+        });
+        assert_eq!(
+            proxy
+                .send(
+                    "POST",
+                    "/v1/messages",
+                    &headers,
+                    &serde_json::to_vec(&body).unwrap()
+                )
+                .status(),
+            200,
+            "turn {turn}"
+        );
+        let forwarded = mock.seen().pop().unwrap();
+        assert!(
+            forwarded.header("anthropic-beta").is_none(),
+            "turn {turn} should not trigger clearing on sticky-compacted ~1.8K-token wire prompt"
+        );
+        assert!(our_edit(&forwarded.json()).is_none(), "turn {turn}");
+    }
+
+    proxy.stop();
+    let records = ledger(root);
+    assert_eq!(records.len(), 6);
+    for (idx, rec) in records.iter().enumerate() {
+        assert_eq!(rec["mode"], "compact", "turn {idx}");
+        assert_eq!(rec["reason"], "below-floor", "turn {idx}");
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "turn {idx} drifted: {rec}"
+        );
+    }
+    // Original raw logs remain recoverable via `--tool-use` archive!
+    for turn in 0..6 {
+        let out = recall(root, &format!("--tool-use toolu_clear_{turn:02}"));
+        assert!(out.status.success());
+        assert_eq!(out.stdout, big_log.as_bytes());
+    }
+}
+
+#[test]
+fn live_zone_compacts_json_envelope_unified_diff_csv_buildkit_and_middle_failures_with_exact_recall()
+ {
+    let (dir, mock, proxy) = session(|_| ok_json(), "--compact-live");
+    let root = dir.path();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+    ];
+
+    // 1. JSON tool-output envelope: valid JSON with compacted inner log + intact exit_code.
+    let inner_log = live_structured_log_payload();
+    let envelope = serde_json::to_string(&json!({
+        "exit_code": 0,
+        "status": "ok",
+        "output": inner_log,
+    }))
+    .unwrap();
+    let env_req = multi_turn_live_request("ok", "toolu_json_env", &envelope);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&env_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_env = mock.seen().pop().unwrap().json();
+    let env_compacted = sent_env["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    let parsed_env: Value = serde_json::from_str(env_compacted)
+        .unwrap_or_else(|e| panic!("envelope output must be valid JSON: {e}\n{env_compacted}"));
+    assert_eq!(parsed_env["exit_code"], 0);
+    assert_eq!(parsed_env["status"], "ok");
+    let env_inner = parsed_env["output"].as_str().unwrap();
+    contains(env_inner, "ECONNREFUSED");
+    let env_id = extract_recall_id(env_inner);
+    assert_eq!(recall(root, &env_id).stdout, envelope.as_bytes());
+
+    // 2. Unified diff: per-file +A/-D + @@ hunk headers + exact [LA-LB] spans verified via `recall --from --to`.
+    let mut diff_payload = String::new();
+    for f in 0..6 {
+        diff_payload.push_str(&format!("diff --git a/src/mod_{f}.rs b/src/mod_{f}.rs\n"));
+        diff_payload.push_str("index 1111111..2222222 100644\n");
+        diff_payload.push_str(&format!("--- a/src/mod_{f}.rs\n+++ b/src/mod_{f}.rs\n"));
+        for h in 0..3 {
+            let line = 20 + h * 50;
+            diff_payload.push_str(&format!(
+                "@@ -{line},8 +{line},14 @@ pub fn handler_{f}_{h}() {{\n"
+            ));
+            diff_payload.push_str("     let before = true;\n");
+            for k in 0..5 {
+                diff_payload.push_str(&format!("-    old_call_{f}_{h}_{k}();\n"));
+            }
+            for k in 0..11 {
+                diff_payload.push_str(&format!("+    new_call_{f}_{h}_{k}(val);\n"));
+            }
+            diff_payload.push_str("     let after = true;\n");
+        }
+    }
+    assert!(diff_payload.len() > 8192);
+    let diff_req = multi_turn_live_request("ok", "toolu_diff", &diff_payload);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&diff_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_diff = mock.seen().pop().unwrap().json();
+    let diff_compacted = sent_diff["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    contains(diff_compacted, "[diff: 6 files, +198/-90, 18 hunks");
+    contains(diff_compacted, "src/mod_0.rs (+33/-15)");
+    let diff_id = extract_recall_id(diff_compacted);
+    assert_eq!(recall(root, &diff_id).stdout, diff_payload.as_bytes());
+    // Extract a real `[LA-LB]` hunk span and verify `justless recall <id> --from A --to B`!
+    let hunk_summary = diff_compacted
+        .lines()
+        .find(|line| line.starts_with("  @@ ") && line.contains("handler_0_1"))
+        .expect("handler_0_1 hunk summary line");
+    let (from_s, to_s) = hunk_summary
+        .rsplit_once("[L")
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .and_then(|span| span.split_once("-L"))
+        .expect("[LA-LB] span");
+    let ranged = justless(root, &["recall", &diff_id, "--from", from_s, "--to", to_s]);
+    assert!(ranged.status.success(), "{}", text(&ranged.stderr));
+    let ranged_text = text(&ranged.stdout);
+    assert!(
+        ranged_text.starts_with("@@ -70,8 +70,14 @@ pub fn handler_0_1()"),
+        "{ranged_text}"
+    );
+    assert!(ranged_text.trim_end().ends_with("let after = true;"));
+
+    // 3. CSV payload -> csvview + exact recall.
+    let mut csv_payload = String::from("id,service,region,env,status,latency_ms,owner\n");
+    for i in 0..260 {
+        csv_payload.push_str(&format!(
+            "{i},orders-api,us-east-1,production,healthy,{},platform\n",
+            12 + (i % 45)
+        ));
+    }
+    let csv_req = multi_turn_live_request("ok", "toolu_csv", &csv_payload);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&csv_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let csv_compacted = mock.seen().pop().unwrap().json()["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&csv_compacted, "orders-api");
+    let csv_id = extract_recall_id(&csv_compacted);
+    assert_eq!(recall(root, &csv_id).stdout, csv_payload.as_bytes());
+
+    // 4. BuildKit failing build log -> buildkit view + preserved error + exact recall.
+    let mut bk_payload =
+        String::from("#0 building with \"default\" instance using docker driver\n");
+    bk_payload.push_str("#1 [internal] load build definition from Dockerfile\n#1 DONE 0.1s\n");
+    bk_payload.push_str("#2 [builder 1/3] FROM docker.io/library/rust:1.91-slim\n#2 CACHED\n");
+    bk_payload.push_str("#3 [builder 2/3] RUN cargo build --release\n");
+    for i in 0..220 {
+        bk_payload.push_str(&format!(
+            "#3 1.{i:03}    Compiling worker_dep_{i:03} v0.1.{i} (/usr/local/cargo/registry/src/dep_{i:03})\n"
+        ));
+    }
+    bk_payload.push_str("#3 14.20 error[E0425]: cannot find value `missing_token` in this scope\n");
+    bk_payload.push_str("#3 ERROR: process \"/bin/sh -c cargo build --release\" did not complete successfully: exit code: 101\n");
+    bk_payload.push_str("------\n > [builder 2/3] RUN cargo build --release:\n14.20 error[E0425]: cannot find value `missing_token` in this scope\n------\n");
+    let bk_req = multi_turn_live_request("ok", "toolu_bk", &bk_payload);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&bk_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let bk_compacted = mock.seen().pop().unwrap().json()["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&bk_compacted, "missing_token");
+    let bk_id = extract_recall_id(&bk_compacted);
+    assert_eq!(recall(root, &bk_id).stdout, bk_payload.as_bytes());
+
+    // 5. Middle-failure compiler/test output -> failure lines + context survive + exact recall.
+    let mut test_payload = String::new();
+    for i in 0..200 {
+        test_payload.push_str(&format!("test suite::unit_case_{i:03} ... ok\n"));
+    }
+    test_payload.push_str("---- billing::tests::reject_negative_total stdout ----\n");
+    test_payload.push_str(
+        "thread 'billing::tests::reject_negative_total' panicked at src/billing.rs:88:9:\n",
+    );
+    test_payload.push_str("assertion `left == right` failed: invoice total must not be negative\n");
+    test_payload.push_str("  left: -42\n");
+    test_payload.push_str(" right: 0\n");
+    for i in 200..400 {
+        test_payload.push_str(&format!("test suite::unit_case_{i:03} ... ok\n"));
+    }
+    test_payload.push_str("test result: FAILED. 400 passed; 1 failed; 0 ignored\n");
+    assert!(test_payload.len() > 12_000);
+    let test_req = multi_turn_live_request("ok", "toolu_mid_fail", &test_payload);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&test_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let test_compacted = mock.seen().pop().unwrap().json()["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&test_compacted, "panicked at src/billing.rs:88:9");
+    contains(&test_compacted, "invoice total must not be negative");
+    contains(&test_compacted, "left: -42");
+    contains(&test_compacted, "test result: FAILED");
+    let test_id = extract_recall_id(&test_compacted);
+    assert_eq!(recall(root, &test_id).stdout, test_payload.as_bytes());
+
+    proxy.stop();
+}

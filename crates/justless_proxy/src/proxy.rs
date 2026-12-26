@@ -11,6 +11,7 @@
 //! Gemini APIs get live-zone compaction only.
 
 mod compact;
+mod diff;
 mod http;
 mod ledger;
 mod observe;
@@ -310,6 +311,9 @@ struct Shared {
     refused: Mutex<HashSet<String>>,
     /// Bounded per-(endpoint, model) prompt-cache prefix fingerprints.
     prefixes: Mutex<plan::PrefixTracker>,
+    /// Bounded in-memory LRU sticky compaction map committed only on 2xx upstream
+    /// responses so multi-turn conversations preserve a byte-identical prefix.
+    sticky: Mutex<compact::StickyCache>,
     jobs: Sender<Job>,
     totals: Arc<Mutex<Totals>>,
     log: Log,
@@ -399,6 +403,7 @@ impl Proxy {
             store: Mutex::new(state::Store::load(dir.join("conversations.json"))),
             refused: Mutex::new(HashSet::new()),
             prefixes: Mutex::new(plan::PrefixTracker::default()),
+            sticky: Mutex::new(compact::StickyCache::default()),
             jobs,
             totals,
             log,
@@ -615,6 +620,8 @@ struct Planned {
     clearing_added: bool,
     /// Live-zone compaction stats when newest uncached `tool_result` blocks were compacted.
     live_compacted: Option<LiveCompacted>,
+    /// Newly compacted sticky entries committed to `Shared.sticky` ONLY after upstream returns 2xx.
+    pending_sticky: Vec<(compact::StickyKey, compact::StickyEntry)>,
     /// Pending prefix-tracker slot key + fingerprint committed only after upstream returns 2xx.
     pending_prefix: Option<(plan::PrefixSlotKey, plan::PrefixFingerprint)>,
     request: Option<Request>,
@@ -743,12 +750,10 @@ impl Shared {
             Ok(req) => req,
             Err(reason) => return Planned::pass(reason),
         };
-        let pending_prefix = self.extract_prefix(head, endpoint, req.model.as_deref(), &parsed);
         let mut planned = Planned {
             model: req.model.clone(),
             uses: Some(req.uses.len()),
             mode: "pass",
-            pending_prefix,
             ..Default::default()
         };
         let live_body = if self.options.compact_live
@@ -756,18 +761,29 @@ impl Shared {
             && endpoint == Endpoint::Messages
             && !req.thread
         {
-            compact::compact_live_zone(&self.ws, &parsed, &self.options).map(|live| {
-                planned.live_compacted = Some(live.stats);
-                live.body
-            })
+            compact::compact_live_zone(&self.ws, &parsed, &self.options, Some(&self.sticky)).map(
+                |live| {
+                    planned.live_compacted = (live.stats.results > 0).then_some(live.stats);
+                    planned.pending_sticky = live.pending_sticky;
+                    live.body
+                },
+            )
         } else {
             None
         };
+        // Account for sticky-replayed and live-compacted prior tool results when
+        // planning Anthropic clearing so `est_prompt` and `clear_at_least` reflect
+        // actual outbound wire sizes, while keeping the original inbound `req` for
+        // `Worker::archive` verbatim recall.
+        let outbound_req = live_body
+            .as_deref()
+            .and_then(Body::parse)
+            .and_then(|outbound| Request::read(&outbound).ok());
         self.decide(
             head,
             &parsed,
             live_body.as_deref(),
-            &req,
+            outbound_req.as_ref().unwrap_or(&req),
             endpoint,
             now,
             &mut planned,
@@ -780,14 +796,22 @@ impl Shared {
                 planned.mode = "compact";
             }
         }
+        // Compute PrefixFingerprint from the ACTUAL outbound wire body (after
+        // sticky replay + live compaction + optional clearing edit).
+        planned.pending_prefix = match planned.body.as_deref().and_then(Body::parse) {
+            Some(outbound_parsed) => {
+                self.extract_prefix(head, endpoint, req.model.as_deref(), &outbound_parsed)
+            }
+            None => self.extract_prefix(head, endpoint, req.model.as_deref(), &parsed),
+        };
         planned.request = Some(req);
         planned
     }
 
-    /// Live-zone-only compaction and read-only prefix-drift telemetry for
-    /// provider-neutral endpoints (OpenAI Chat Completions, OpenAI Responses,
-    /// Google Gemini `generateContent`). Never applies Anthropic clearing edits
-    /// or `anthropic-beta` headers.
+    /// Live-zone-only compaction, sticky multi-turn replay, and read-only
+    /// outbound prefix-drift telemetry for provider-neutral endpoints (OpenAI
+    /// Chat Completions, OpenAI Responses, Google Gemini `generateContent`).
+    /// Never applies Anthropic clearing edits or `anthropic-beta` headers.
     fn plan_live_only(&self, head: &Head, body: &[u8], endpoint: Endpoint) -> Planned {
         let path_model = (endpoint == Endpoint::GeminiGenerate)
             .then(|| gemini_model_from_path(head.path()).map(str::to_owned))
@@ -810,8 +834,8 @@ impl Shared {
                 .value("model")
                 .and_then(|v| v.as_str().map(str::to_owned))
         });
-        let pending_prefix = self.extract_prefix(head, endpoint, model.as_deref(), &parsed);
         if !self.options.compact_live {
+            let pending_prefix = self.extract_prefix(head, endpoint, model.as_deref(), &parsed);
             return Planned {
                 model,
                 pending_prefix,
@@ -819,6 +843,7 @@ impl Shared {
             };
         }
         if !self.archive {
+            let pending_prefix = self.extract_prefix(head, endpoint, model.as_deref(), &parsed);
             return Planned {
                 model,
                 pending_prefix,
@@ -826,33 +851,53 @@ impl Shared {
             };
         }
         let live = match endpoint {
-            Endpoint::ChatCompletions => {
-                compact::compact_openai_chat_live_zone(&self.ws, &parsed, &self.options)
-            }
-            Endpoint::Responses => {
-                compact::compact_openai_responses_live_zone(&self.ws, &parsed, &self.options)
-            }
-            Endpoint::GeminiGenerate => {
-                compact::compact_gemini_live_zone(&self.ws, &parsed, &self.options)
-            }
+            Endpoint::ChatCompletions => compact::compact_openai_chat_live_zone(
+                &self.ws,
+                &parsed,
+                &self.options,
+                Some(&self.sticky),
+            ),
+            Endpoint::Responses => compact::compact_openai_responses_live_zone(
+                &self.ws,
+                &parsed,
+                &self.options,
+                Some(&self.sticky),
+            ),
+            Endpoint::GeminiGenerate => compact::compact_gemini_live_zone(
+                &self.ws,
+                &parsed,
+                &self.options,
+                Some(&self.sticky),
+            ),
             _ => None,
         };
         match live {
-            Some(live) => Planned {
-                body: Some(live.body),
-                live_compacted: Some(live.stats),
-                pending_prefix,
-                model,
-                mode: "compact",
-                ..Default::default()
-            },
-            None => Planned {
-                model,
-                pending_prefix,
-                mode: "pass",
-                reason: Some("no-live-compact"),
-                ..Default::default()
-            },
+            Some(live) => {
+                let pending_prefix = Body::parse(&live.body)
+                    .and_then(|outbound| {
+                        self.extract_prefix(head, endpoint, model.as_deref(), &outbound)
+                    })
+                    .or_else(|| self.extract_prefix(head, endpoint, model.as_deref(), &parsed));
+                Planned {
+                    body: Some(live.body),
+                    live_compacted: (live.stats.results > 0).then_some(live.stats),
+                    pending_sticky: live.pending_sticky,
+                    pending_prefix,
+                    model,
+                    mode: "compact",
+                    ..Default::default()
+                }
+            }
+            None => {
+                let pending_prefix = self.extract_prefix(head, endpoint, model.as_deref(), &parsed);
+                Planned {
+                    model,
+                    pending_prefix,
+                    mode: "pass",
+                    reason: Some("no-live-compact"),
+                    ..Default::default()
+                }
+            }
         }
     }
 
@@ -1146,6 +1191,10 @@ fn handle(
             planned.body = None;
             planned.clearing_added = false;
             planned.live_compacted = None;
+            planned.pending_sticky.clear();
+            planned.pending_prefix = Body::parse(&body).and_then(|inbound| {
+                shared.extract_prefix(head, endpoint, planned.model.as_deref(), &inbound)
+            });
             planned.movement = None;
             planned.boundary = None;
             match shared.upstream.send(
@@ -1169,6 +1218,18 @@ fn handle(
         }
     }
     let status = parts.status.as_u16();
+    // Commit sticky compaction entries and outbound prefix fingerprints as soon
+    // as upstream accepts the request (2xx) — strictly BEFORE relaying the
+    // response to the client — so a client sending Turn K+1 immediately upon
+    // receiving Turn K's response can never race ahead of the commit.
+    if (200..300).contains(&status) {
+        if !planned.pending_sticky.is_empty() {
+            lock(&shared.sticky).commit_all(std::mem::take(&mut planned.pending_sticky));
+        }
+        if let Some((key, fingerprint)) = planned.pending_prefix.take() {
+            record.prefix_drift = lock(&shared.prefixes).observe(key, fingerprint);
+        }
+    }
     let observe = candidate && endpoint.is_anthropic();
     let mut observer = if observe {
         Observer::new(
@@ -1227,9 +1288,6 @@ fn finish(
         record.rewrite_est = Some(movement.rewrite);
     }
     let ok = (200..300).contains(&record.status);
-    if ok && let Some((key, fingerprint)) = planned.pending_prefix.take() {
-        record.prefix_drift = lock(&shared.prefixes).observe(key, fingerprint);
-    }
     if let Some(observed) = &observed {
         record.model = observed.model.clone().or(planned.model.clone());
         record.input = observed.input;
@@ -1454,6 +1512,7 @@ mod tests {
             store: Mutex::new(state::Store::load(dir.path().join("conversations.json"))),
             refused: Mutex::new(HashSet::new()),
             prefixes: Mutex::new(plan::PrefixTracker::default()),
+            sticky: Mutex::new(compact::StickyCache::default()),
             jobs,
             totals: Arc::new(Mutex::new(Totals::default())),
             log: Log::open(dir.path().join("proxy.log")),
@@ -1493,6 +1552,7 @@ mod tests {
             store: Mutex::new(state::Store::load(path.clone())),
             refused: Mutex::new(HashSet::new()),
             prefixes: Mutex::new(plan::PrefixTracker::default()),
+            sticky: Mutex::new(compact::StickyCache::default()),
             jobs,
             totals: Arc::new(Mutex::new(Totals::default())),
             log: Log::open(dir.path().join("proxy.log")),
