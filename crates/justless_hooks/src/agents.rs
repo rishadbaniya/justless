@@ -66,10 +66,7 @@ impl Agent {
 
     /// Whether `init --hooks` writes a project-local hook or plugin file for this agent.
     pub fn has_hooks(self) -> bool {
-        !matches!(
-            self,
-            Self::Windsurf | Self::Cline | Self::Roo | Self::Kiro | Self::Kilo
-        )
+        !matches!(self, Self::Cline | Self::Roo | Self::Kilo)
     }
 
     pub fn config(self) -> (&'static str, &'static str) {
@@ -81,7 +78,9 @@ impl Agent {
             Self::Cursor => (".cursor", "hooks.json"),
             Self::Gemini => (".gemini", "settings.json"),
             Self::Copilot => (".github", "hooks/justless.json"),
-            Self::Windsurf | Self::Cline | Self::Roo | Self::Kiro | Self::Kilo => ("", ""),
+            Self::Windsurf => (".windsurf", "hooks.json"),
+            Self::Kiro => (".kiro", "hooks/justless.json"),
+            Self::Cline | Self::Roo | Self::Kilo => ("", ""),
         }
     }
 
@@ -405,7 +404,10 @@ fn prepare_hooks(workspace: &Workspace, agent: Agent) -> Result<Option<(PathBuf,
         Err(error) => return Err(error.into()),
     }
     let path = dir.join(file);
-    if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
+    if matches!(
+        agent,
+        Agent::Cursor | Agent::Gemini | Agent::Copilot | Agent::Windsurf | Agent::Kiro
+    ) {
         return prepare_client_hooks(&dir, &path, agent, "");
     }
     Ok(merge_hooks(&path, agent, "")?.map(|contents| (path, contents)))
@@ -442,7 +444,10 @@ pub fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<Str
         );
         return Ok((old != plugin).then_some(plugin));
     }
-    if matches!(agent, Agent::Cursor | Agent::Gemini | Agent::Copilot) {
+    if matches!(
+        agent,
+        Agent::Cursor | Agent::Gemini | Agent::Copilot | Agent::Windsurf | Agent::Kiro
+    ) {
         let dir = path.parent().unwrap_or(path);
         return Ok(prepare_client_hooks(dir, path, agent, suffix)?.map(|(_, contents)| contents));
     }
@@ -577,17 +582,21 @@ pub fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<Str
     )))
 }
 
-/// Project hooks for Cursor, Gemini CLI and GitHub Copilot. Each client has its own
-/// schema, merged with the same discipline as `prepare_hooks`: other keys and hooks
-/// stay, and an entry that already runs the Justless handler is left unchanged.
+/// Project hooks for Cursor, Gemini CLI, GitHub Copilot, Windsurf Cascade, and
+/// Kiro. Each client has its own schema, merged with the same discipline as
+/// `prepare_hooks`: other keys and hooks stay, and an entry that already runs
+/// the Justless handler is left unchanged.
 ///
-/// - Cursor `.cursor/hooks.json`: `"version": 1` and flat `{"command", "matcher",
-///   "timeout"}` entries under `hooks.sessionStart` and `hooks.preToolUse`, with
-///   the timeout in seconds. <https://cursor.com/docs/hooks#configuration>
+/// - Cursor `.cursor/hooks.json`: `"version": 1` and flat `{"command", ...}`
+///   entries under `hooks.sessionStart`, `hooks.preToolUse`,
+///   `hooks.beforeReadFile`, and `hooks.preCompact`, with the timeout in seconds.
+///   <https://cursor.com/docs/hooks#configuration>
 /// - Gemini CLI `.gemini/settings.json`: `{"matcher", "hooks": [{"type",
-///   "name", "command", "timeout"}]}` groups under `hooks.SessionStart` and
-///   `hooks.BeforeTool`, with the timeout in milliseconds. Lifecycle matchers are
-///   exact strings, so the session group has none and runs for every source.
+///   "name", "command", "timeout"}]}` groups under `hooks.SessionStart`,
+///   `hooks.BeforeTool` (`^run_shell_command$` and `^read_file$`), and
+///   `hooks.AfterTool` (`^(write_file|replace)$`), with the timeout in
+///   milliseconds. Lifecycle matchers are exact strings, so the session group
+///   has none and runs for every source.
 ///   <https://geminicli.com/docs/hooks/reference/#configuration-schema>
 /// - Copilot `.github/hooks/*.json`: `"version": 1` and `{"type", "bash",
 ///   "matcher", "timeoutSec"}` entries under camelCase `sessionStart` and
@@ -595,9 +604,15 @@ pub fn merge_hooks(path: &Path, agent: Agent, suffix: &str) -> Result<Option<Str
 ///   the cloud agent loads these files without Justless installed, so the command
 ///   ends in `|| true`. Empty output keeps the default behavior.
 ///   <https://docs.github.com/en/copilot/reference/hooks-reference#hook-configuration-format>
+/// - Windsurf Cascade `.windsurf/hooks.json`: flat `{"command", "show_output"}`
+///   entries under `hooks.pre_read_code`, `hooks.post_read_code`, and
+///   `hooks.post_write_code`.
+/// - Kiro `.kiro/hooks/justless.json`: `"version": "v1"` and flat
+///   `{"command", ...}` entries under `hooks.SessionStart` and
+///   `hooks.PreToolUse` (`matcher: "read"`).
 ///
 /// Each command is `justless hook-AGENT MODE` followed by `suffix`, which
-/// `init --global` sets to ` --global` for the user-level Cursor and Gemini CLI files.
+/// `init --global` sets to ` --global` for user-level files.
 fn prepare_client_hooks(
     dir: &Path,
     path: &Path,
@@ -626,8 +641,11 @@ fn prepare_client_hooks(
         .as_object_mut()
         .with_context(|| format!("{} must contain an object", path.display()))?;
     let mut changed = false;
-    if agent != Agent::Gemini && !root.contains_key("version") {
+    if matches!(agent, Agent::Cursor | Agent::Copilot) && !root.contains_key("version") {
         root.insert("version".into(), json!(1));
+        changed = true;
+    } else if agent == Agent::Kiro && !root.contains_key("version") {
+        root.insert("version".into(), json!("v1"));
         changed = true;
     }
     let hooks = root
@@ -635,17 +653,34 @@ fn prepare_client_hooks(
         .or_insert(json!({}))
         .as_object_mut()
         .context("hooks must contain an object")?;
-    let events = match agent {
-        Agent::Gemini => [
+    let events: &[(&str, &str)] = match agent {
+        Agent::Cursor => &[
+            ("sessionStart", "session-start"),
+            ("preToolUse", "before-command"),
+            ("beforeReadFile", "before-read"),
+            ("preCompact", "pre-compact"),
+        ],
+        Agent::Gemini => &[
             ("SessionStart", "session-start"),
             ("BeforeTool", "before-command"),
+            ("BeforeTool", "before-read"),
+            ("AfterTool", "after-edit"),
         ],
-        _ => [
+        Agent::Windsurf => &[
+            ("pre_read_code", "before-read"),
+            ("post_read_code", "after-read"),
+            ("post_write_code", "after-edit"),
+        ],
+        Agent::Kiro => &[
+            ("SessionStart", "session-start"),
+            ("PreToolUse", "before-read"),
+        ],
+        _ => &[
             ("sessionStart", "session-start"),
             ("preToolUse", "before-command"),
         ],
     };
-    for (event, mode) in events {
+    for &(event, mode) in events {
         let entries = hooks
             .entry(event)
             .or_insert(json!([]))
@@ -668,22 +703,38 @@ fn prepare_client_hooks(
         if present {
             continue;
         }
-        let before = mode == "before-command";
-        entries.push(match agent {
-            Agent::Cursor if before => {
+        entries.push(match (agent, mode) {
+            (Agent::Cursor, "before-command") => {
                 json!({"command":command, "matcher":"Shell", "timeout":5})
             }
-            Agent::Cursor => json!({"command":command, "timeout":60}),
-            Agent::Gemini => {
-                let handler = json!({"type":"command", "name":format!("justless-{mode}"),
-                    "command":command, "timeout":if before { 5000 } else { 60000 }});
-                if before {
-                    json!({"matcher":"^run_shell_command$", "hooks":[handler]})
-                } else {
-                    json!({"hooks":[handler]})
-                }
+            (Agent::Cursor, "before-read") => json!({"command":command, "timeout":5}),
+            (Agent::Cursor, "pre-compact") => json!({"command":command, "timeout":10}),
+            (Agent::Cursor, _) => json!({"command":command, "timeout":60}),
+            (Agent::Gemini, "before-command") => {
+                let handler = json!({"type":"command", "name":"justless-before-command",
+                    "command":command, "timeout":5000});
+                json!({"matcher":"^run_shell_command$", "hooks":[handler]})
             }
-            _ if before => json!({"type":"command", "bash":format!("{command} || true"),
+            (Agent::Gemini, "before-read") => {
+                let handler = json!({"type":"command", "name":"justless-before-read",
+                    "command":command, "timeout":5000});
+                json!({"matcher":"^read_file$", "hooks":[handler]})
+            }
+            (Agent::Gemini, "after-edit") => {
+                let handler = json!({"type":"command", "name":"justless-after-edit",
+                    "command":command, "timeout":5000});
+                json!({"matcher":"^(write_file|replace)$", "hooks":[handler]})
+            }
+            (Agent::Gemini, _) => {
+                let handler = json!({"type":"command", "name":format!("justless-{mode}"),
+                    "command":command, "timeout":60000});
+                json!({"hooks":[handler]})
+            }
+            (Agent::Windsurf, "after-read") => json!({"command":command, "show_output":false}),
+            (Agent::Windsurf, _) => json!({"command":command, "show_output":true}),
+            (Agent::Kiro, "before-read") => json!({"command":command, "matcher":"read"}),
+            (Agent::Kiro, _) => json!({"command":command}),
+            (_, "before-command") => json!({"type":"command", "bash":format!("{command} || true"),
                 "matcher":"bash", "timeoutSec":5}),
             _ => json!({"type":"command", "bash":format!("{command} || true"), "timeoutSec":60}),
         });
@@ -728,10 +779,74 @@ pub fn run_client_hook(root: Option<&Path>, agent: Agent, mode: &str) {
 /// What a Cursor, Gemini CLI or Copilot hook answers in `mode`, or `None` for the
 /// client's no-op, for a project hook and, through [`answer_hook`], a global one.
 fn client_answer(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> Option<Value> {
-    match mode {
-        "session-start" => client_start(workspace, agent, input),
-        "before-command" => client_command(workspace, agent, input),
+    match (agent, mode) {
+        (_, "session-start") => client_start(workspace, agent, input),
+        (_, "before-command") => client_command(workspace, agent, input),
+        (Agent::Cursor, "before-read") => cursor_before_read(workspace, input),
+        (Agent::Cursor, "pre-compact") => cursor_pre_compact(workspace, input),
+        (Agent::Gemini, "before-read") => gemini_before_read(workspace, input),
+        (Agent::Gemini, "after-edit") => gemini_after_edit(workspace, input),
         _ => None,
+    }
+}
+
+/// Run a Windsurf Cascade or Kiro hook. Both clients treat exit code 2 as a
+/// blocking decision whose stderr message is fed to the agent, and exit code 0
+/// as allow/no-op. Any missing workspace, unknown mode, unexpected input or
+/// panic fails open with exit code 0.
+pub fn run_exit_hook(root: Option<&Path>, agent: Agent, mode: &str) -> i32 {
+    let input = read_input();
+    std::panic::catch_unwind(|| {
+        let found = Workspace::for_hook(root, hook_cwd(agent, mode, &input).as_deref()).ok()?;
+        Some(run_exit_hook_on(
+            &agent_workspace(&found, &input),
+            agent,
+            mode,
+            &input,
+        ))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Executes a Windsurf Cascade or Kiro hook against a resolved workspace,
+/// returning the process exit code (`0` or `2`). Shared by project-local and
+/// `--global` Windsurf invocations.
+pub fn run_exit_hook_on(workspace: &Workspace, agent: Agent, mode: &str, input: &Value) -> i32 {
+    let workspace = &agent_workspace(workspace, input);
+    match (agent, mode) {
+        (Agent::Windsurf, "before-read") => match windsurf_before_read(workspace, input) {
+            crate::read_gate::Decision::Deny { reason } => {
+                eprintln!("{reason}");
+                2
+            }
+            crate::read_gate::Decision::Allow => 0,
+        },
+        (Agent::Windsurf, "after-read") => {
+            windsurf_after_read(workspace, input);
+            0
+        }
+        (Agent::Windsurf, "after-edit") => {
+            if let Some(note) = windsurf_after_edit(workspace, input) {
+                eprintln!("{note}");
+            }
+            0
+        }
+        (Agent::Kiro, "session-start") => {
+            if let Some(message) = startup(workspace) {
+                println!("{message}");
+            }
+            0
+        }
+        (Agent::Kiro, "before-read") => match kiro_before_read(workspace, input) {
+            crate::read_gate::Decision::Deny { reason } => {
+                eprintln!("{reason}");
+                2
+            }
+            crate::read_gate::Decision::Allow => 0,
+        },
+        _ => 0,
     }
 }
 
@@ -947,12 +1062,446 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
     })
 }
 
+/// Extracts a positive line number from `obj[key]`. Returns `Err(())` if the
+/// key is present with an unparseable value so callers fail open cleanly.
+fn parse_line_bound(obj: &Value, key: &str) -> Result<Option<u64>, ()> {
+    let Some(value) = obj.get(key).and_then(explicit_value) else {
+        return Ok(None);
+    };
+    let parsed = match value {
+        Value::Number(n) => n.as_u64().ok_or(())?,
+        Value::String(s) => s.trim().parse::<u64>().map_err(|_| ())?,
+        _ => return Err(()),
+    };
+    Ok((parsed > 0).then_some(parsed))
+}
+
+/// Extracts optional `(start_line, end_line)` from either `start_line`/`end_line`,
+/// `startLine`/`endLine`, or `offset`/`limit`. Returns `Err(())` on invalid types.
+fn parse_range_bounds(obj: &Value) -> Result<(Option<u64>, Option<u64>), ()> {
+    let start = match parse_line_bound(obj, "start_line")? {
+        Some(v) => Some(v),
+        None => parse_line_bound(obj, "startLine")?,
+    };
+    let end = match parse_line_bound(obj, "end_line")? {
+        Some(v) => Some(v),
+        None => parse_line_bound(obj, "endLine")?,
+    };
+    if start.is_some() || end.is_some() {
+        return Ok((start, end));
+    }
+    let has_offset = obj.get("offset").and_then(explicit_value).is_some();
+    let has_limit = obj.get("limit").and_then(explicit_value).is_some();
+    if !has_offset && !has_limit {
+        return Ok((None, None));
+    }
+    let offset = match obj.get("offset").and_then(explicit_value) {
+        None => None,
+        Some(Value::Number(n)) => Some(n.as_u64().ok_or(())?.max(1)),
+        Some(Value::String(s)) => Some(s.trim().parse::<u64>().map_err(|_| ())?.max(1)),
+        Some(_) => return Err(()),
+    };
+    let limit = parse_line_bound(obj, "limit")?;
+    let first = offset.unwrap_or(1);
+    let last = limit.map(|l| first.saturating_add(l.saturating_sub(1)));
+    Ok((Some(first), last))
+}
+
+fn resolve_read_target(base_cwd: &Path, raw: &str) -> Option<(PathBuf, PathBuf)> {
+    let mut path = PathBuf::from(strip_file_uri(raw));
+    if !path.is_absolute() {
+        path = base_cwd.join(path);
+    }
+    let resolved = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name))?;
+    resolved.is_file().then_some((path, resolved))
+}
+
+fn evaluate_client_read(
+    profile: &crate::read_gate::ClientProfile,
+    workspace: &Workspace,
+    base_cwd: &Path,
+    raw_path: &str,
+    start_line: Option<u64>,
+    end_line: Option<u64>,
+    conv_id: Option<&str>,
+) -> crate::read_gate::Decision {
+    let Some((path, resolved)) = resolve_read_target(base_cwd, raw_path) else {
+        return crate::read_gate::Decision::Allow;
+    };
+    if let Some((file_ws, file)) =
+        read_file(workspace, &path).or_else(|| read_file(workspace, &resolved))
+    {
+        return crate::read_gate::evaluate_workspace(
+            profile,
+            &crate::read_gate::WorkspaceRead {
+                base_ws: workspace,
+                file_ws: &file_ws,
+                file: &file,
+                start_line,
+                end_line,
+                conv_id,
+                step_idx: None,
+            },
+        );
+    }
+    if start_line.is_some() || end_line.is_some() {
+        return crate::read_gate::Decision::Allow;
+    }
+    crate::read_gate::evaluate_outside(profile, workspace, &path, &resolved, conv_id)
+}
+
+fn cursor_read_path(input: &Value) -> Option<&str> {
+    [
+        &input["file_path"],
+        &input["tool_input"]["file_path"],
+        &input["path"],
+        &input["tool_input"]["path"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+}
+
+fn cursor_before_read(workspace: &Workspace, input: &Value) -> Option<Value> {
+    let raw = cursor_read_path(input)?;
+    let base_cwd = [&input["cwd"], &input["workspace_roots"][0]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+        .map(|s| PathBuf::from(strip_file_uri(s)))
+        .unwrap_or_else(|| workspace.cwd.clone());
+    let range_source = if input["tool_input"].is_object() {
+        &input["tool_input"]
+    } else {
+        input
+    };
+    let (start_line, end_line) = match parse_range_bounds(range_source) {
+        Ok(bounds) => bounds,
+        Err(()) => return Some(json!({"permission": "allow"})),
+    };
+    let conv_id = input["conversation_id"]
+        .as_str()
+        .or_else(|| input["session_id"].as_str())
+        .or_else(|| input["generation_id"].as_str());
+    match evaluate_client_read(
+        &crate::read_gate::CURSOR,
+        workspace,
+        &base_cwd,
+        raw,
+        start_line,
+        end_line,
+        conv_id,
+    ) {
+        crate::read_gate::Decision::Deny { reason } => {
+            Some(json!({"permission": "deny", "agent_message": reason}))
+        }
+        crate::read_gate::Decision::Allow => Some(json!({"permission": "allow"})),
+    }
+}
+
+fn cursor_pre_compact(workspace: &Workspace, input: &Value) -> Option<Value> {
+    if !input.is_object() {
+        return None;
+    }
+    let primary = input["conversation_id"]
+        .as_str()
+        .or_else(|| input["session_id"].as_str());
+    let primary_digest = primary.and_then(|s| seen_session_digest(s, input["agent_id"].as_str()));
+    justless_state::seen::forget(workspace, primary_digest.as_deref());
+    let fallback_digest = seen_session(input);
+    if fallback_digest != primary_digest && fallback_digest.is_some() {
+        justless_state::seen::forget(workspace, fallback_digest.as_deref());
+    }
+    crate::read_gate::clear_state(workspace, crate::read_gate::CURSOR.state_dir, primary);
+    Some(json!({}))
+}
+
+fn gemini_tool_file_path(args: &Value) -> Option<&str> {
+    [&args["file_path"], &args["absolute_path"], &args["path"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+}
+
+fn gemini_before_read(workspace: &Workspace, input: &Value) -> Option<Value> {
+    if input["hook_event_name"] != "BeforeTool" || input["tool_name"] != "read_file" {
+        return None;
+    }
+    let args = &input["tool_input"];
+    let raw = gemini_tool_file_path(args)?;
+    let (start_line, end_line) = parse_range_bounds(args).ok()?;
+    let base_cwd = input["cwd"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(strip_file_uri(s)))
+        .unwrap_or_else(|| workspace.cwd.clone());
+    let conv_id = input["session_id"].as_str();
+    match evaluate_client_read(
+        &crate::read_gate::GEMINI,
+        workspace,
+        &base_cwd,
+        raw,
+        start_line,
+        end_line,
+        conv_id,
+    ) {
+        crate::read_gate::Decision::Deny { reason } => {
+            Some(json!({"decision": "deny", "reason": reason}))
+        }
+        crate::read_gate::Decision::Allow => None,
+    }
+}
+
+fn reconstruct_before_from_replace(
+    after: &str,
+    old_string: Option<&str>,
+    new_string: Option<&str>,
+    cap: u64,
+) -> Option<String> {
+    let (old_s, new_s) = (old_string?, new_string?);
+    if new_s.is_empty() || after.len() + old_s.len() > cap as usize {
+        return None;
+    }
+    let first = after.find(new_s)?;
+    if after[first + new_s.len()..].contains(new_s) {
+        return None;
+    }
+    let mut before = String::with_capacity(after.len() - new_s.len() + old_s.len());
+    before.push_str(&after[..first]);
+    before.push_str(old_s);
+    before.push_str(&after[first + new_s.len()..]);
+    Some(before)
+}
+
+fn gemini_after_edit(workspace: &Workspace, input: &Value) -> Option<Value> {
+    let tool = input["tool_name"].as_str()?;
+    if input["hook_event_name"] != "AfterTool" || !matches!(tool, "write_file" | "replace") {
+        return None;
+    }
+    if input["tool_response"]
+        .get("error")
+        .and_then(explicit_value)
+        .is_some()
+        || input.get("error").and_then(explicit_value).is_some()
+    {
+        return None;
+    }
+    let args = &input["tool_input"];
+    let raw = gemini_tool_file_path(args)?;
+    let mut path = PathBuf::from(strip_file_uri(raw));
+    if path.is_relative() {
+        let base = input["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(strip_file_uri)
+            .map(Path::new)
+            .unwrap_or(&workspace.cwd);
+        path = base.join(path);
+    }
+    let (ws, file) =
+        read_file(workspace, &path).or_else(|| read_file(workspace, &path.canonicalize().ok()?))?;
+    if !justless_syntax::syntax_check::blocks(&file) {
+        return None;
+    }
+    justless_syntax::syntax_check::parser_name(&file)?;
+    let after = justless_source::source::Snapshot::open(&ws, &file)
+        .ok()?
+        .text;
+    let cap = ws.settings().ok()?.max_file_bytes;
+    let reconstructed = if let Some(orig) = input["tool_response"]["originalFile"].as_str() {
+        Some(orig.to_owned())
+    } else if tool == "replace" {
+        reconstruct_before_from_replace(
+            &after,
+            args["old_string"].as_str(),
+            args["new_string"].as_str(),
+            cap,
+        )
+    } else {
+        None
+    };
+    let note = syntax_parse_note(&ws, &file, tool, reconstructed.as_deref(), false, &after)?;
+    Some(json!({"hookSpecificOutput": {"hookEventName": "AfterTool", "additionalContext": note}}))
+}
+
+fn windsurf_file_path(input: &Value) -> Option<&str> {
+    [
+        &input["tool_info"]["file_path"],
+        &input["tool_info"]["path"],
+        &input["file_path"],
+        &input["tool_input"]["file_path"],
+        &input["path"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+}
+
+fn windsurf_before_read(workspace: &Workspace, input: &Value) -> crate::read_gate::Decision {
+    let Some(raw) = windsurf_file_path(input) else {
+        return crate::read_gate::Decision::Allow;
+    };
+    let range_source = if input["tool_info"].is_object() {
+        &input["tool_info"]
+    } else {
+        input
+    };
+    let Ok((start_line, end_line)) = parse_range_bounds(range_source) else {
+        return crate::read_gate::Decision::Allow;
+    };
+    let conv_id = input["trajectory_id"]
+        .as_str()
+        .or_else(|| input["conversation_id"].as_str())
+        .or_else(|| input["session_id"].as_str());
+    evaluate_client_read(
+        &crate::read_gate::WINDSURF,
+        workspace,
+        &workspace.cwd,
+        raw,
+        start_line,
+        end_line,
+        conv_id,
+    )
+}
+
+fn windsurf_after_read(workspace: &Workspace, input: &Value) -> Option<()> {
+    let raw = windsurf_file_path(input)?;
+    let (path, resolved) = resolve_read_target(&workspace.cwd, raw)?;
+    let (ws, file) = read_file(workspace, &path).or_else(|| read_file(workspace, &resolved))?;
+    if !ws.state.is_dir() {
+        return None;
+    }
+    let source_path = ws.source_path(&file).ok()?;
+    let cap = ws.settings().ok()?.max_file_bytes;
+    if fs::metadata(&source_path).ok()?.len() > cap {
+        return None;
+    }
+    let bytes = justless_core::text::read_regular(&source_path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let total = bytes.iter().filter(|&&byte| byte == b'\n').count()
+        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+    if total == 0 {
+        return None;
+    }
+    let range_source = if input["tool_info"].is_object() {
+        &input["tool_info"]
+    } else {
+        input
+    };
+    let (start_line, end_line) = parse_range_bounds(range_source).ok()?;
+    let from = usize::try_from(start_line.unwrap_or(1).max(1)).ok()?;
+    if from > total {
+        return None;
+    }
+    let to = match end_line {
+        Some(end) => usize::try_from(end).ok()?.min(total).max(from),
+        None => total,
+    };
+    let slice_bytes = bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .skip(from - 1)
+        .take(to - from + 1)
+        .map(<[u8]>::len)
+        .sum::<usize>() as u64;
+    let digest = justless_core::text::source_digest(&bytes);
+    justless_state::history::saw_expand(&ws, &file, from, to, digest, slice_bytes);
+    Some(())
+}
+
+fn windsurf_after_edit(workspace: &Workspace, input: &Value) -> Option<String> {
+    let raw = windsurf_file_path(input)?;
+    let (path, resolved) = resolve_read_target(&workspace.cwd, raw)?;
+    let (ws, file) = read_file(workspace, &path).or_else(|| read_file(workspace, &resolved))?;
+    if !justless_syntax::syntax_check::blocks(&file) {
+        return None;
+    }
+    justless_syntax::syntax_check::parser_name(&file)?;
+    let after = justless_source::source::Snapshot::open(&ws, &file)
+        .ok()?
+        .text;
+    let cap = ws.settings().ok()?.max_file_bytes;
+    let reconstructed = input["tool_info"]["edits"]
+        .as_array()
+        .filter(|edits| edits.len() == 1)
+        .and_then(|edits| {
+            reconstruct_before_from_replace(
+                &after,
+                edits[0]["old_string"].as_str(),
+                edits[0]["new_string"].as_str(),
+                cap,
+            )
+        });
+    syntax_parse_note(&ws, &file, "write", reconstructed.as_deref(), false, &after)
+}
+
+fn kiro_read_target(input: &Value) -> Option<(&str, &Value)> {
+    if let Some(tool) = input["tool_name"].as_str().filter(|s| !s.is_empty())
+        && !matches!(tool, "read" | "fs_read" | "read_file" | "view_file")
+    {
+        return None;
+    }
+    let args = &input["tool_input"];
+    if let Some(ops) = args["operations"].as_array() {
+        if ops.len() != 1 {
+            return None;
+        }
+        let op = &ops[0];
+        if op["mode"]
+            .as_str()
+            .is_some_and(|mode| !mode.eq_ignore_ascii_case("line"))
+        {
+            return None;
+        }
+        let path = op["path"]
+            .as_str()
+            .or_else(|| op["file_path"].as_str())
+            .filter(|s| !s.is_empty())?;
+        return Some((path, op));
+    }
+    let path = [
+        &args["file_path"],
+        &args["path"],
+        &args["absolute_path"],
+        &input["file_path"],
+        &input["path"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_str().filter(|s| !s.is_empty()))?;
+    let range_source = if args.is_object() { args } else { input };
+    Some((path, range_source))
+}
+
+fn kiro_before_read(workspace: &Workspace, input: &Value) -> crate::read_gate::Decision {
+    let Some((raw, range_source)) = kiro_read_target(input) else {
+        return crate::read_gate::Decision::Allow;
+    };
+    let Ok((start_line, end_line)) = parse_range_bounds(range_source) else {
+        return crate::read_gate::Decision::Allow;
+    };
+    let conv_id = input["session_id"]
+        .as_str()
+        .or_else(|| input["conversation_id"].as_str())
+        .or_else(|| input["conversationId"].as_str());
+    evaluate_client_read(
+        &crate::read_gate::KIRO,
+        workspace,
+        &workspace.cwd,
+        raw,
+        start_line,
+        end_line,
+        conv_id,
+    )
+}
+
 /// The directory a hook's input says the agent works in, as an absolute path
 /// or as given: Antigravity's from its workspace paths and tool call, Cursor's
 /// from the shell call's `tool_input.working_directory`, else `cwd`, else the
-/// first of `workspace_roots`, which is all its `sessionStart` input names,
-/// Gemini CLI's from `cwd` joined with a shell call's `dir_path`, and every other
-/// client's from `cwd`.
+/// first of `workspace_roots` (or `file_path`'s parent for `beforeReadFile`),
+/// Gemini CLI's from `cwd` joined with a shell call's `dir_path`, Windsurf's
+/// from `tool_info.file_path` or `cwd`, Kiro's from `cwd` or read file path,
+/// and every other client's from `cwd`.
 pub fn hook_cwd<'a>(
     agent: Agent,
     mode: &str,
@@ -981,9 +1530,80 @@ pub fn hook_cwd<'a>(
                 Cow::Borrowed(directory)
             });
         }
-        return base.map(Cow::Borrowed);
+        if let Some(base) = base {
+            return Some(Cow::Borrowed(base));
+        }
+        if mode == "before-read"
+            && let Some(raw) = cursor_read_path(input)
+        {
+            let file = path(raw);
+            if file.is_absolute()
+                && let Some(parent) = file.ancestors().skip(1).find(|dir| dir.is_dir())
+            {
+                return Some(Cow::Borrowed(parent));
+            }
+        }
+        return None;
     }
-    let cwd = path(input["cwd"].as_str()?);
+    if agent == Agent::Windsurf {
+        let explicit = [
+            &input["cwd"],
+            &input["working_directory"],
+            &input["workspace_root"],
+            &input["workspace_roots"][0],
+        ]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
+        .map(path);
+        let file_parent = windsurf_file_path(input)
+            .map(path)
+            .filter(|p| p.is_absolute())
+            .and_then(|p| p.ancestors().skip(1).find(|dir| dir.is_dir()));
+        if let Some(parent) = file_parent
+            && justless_core::workspace::marked_root(parent)
+                .is_some_and(|root| !crate::global::outside(root))
+        {
+            return Some(Cow::Borrowed(parent));
+        }
+        return explicit.or(file_parent).map(Cow::Borrowed);
+    }
+    if agent == Agent::Kiro {
+        if let Some(base) = [
+            &input["cwd"],
+            &input["workspace_root"],
+            &input["workspace_roots"][0],
+        ]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
+        .map(path)
+        {
+            return Some(Cow::Borrowed(base));
+        }
+        if mode == "before-read"
+            && let Some((raw, _)) = kiro_read_target(input)
+        {
+            let file = path(raw);
+            if file.is_absolute()
+                && let Some(parent) = file.ancestors().skip(1).find(|dir| dir.is_dir())
+            {
+                return Some(Cow::Borrowed(parent));
+            }
+        }
+        return None;
+    }
+    let cwd = match input["cwd"].as_str().filter(|s| !s.is_empty()).map(path) {
+        Some(cwd) => cwd,
+        None if agent == Agent::Gemini && matches!(mode, "before-read" | "after-edit") => {
+            let file = path(gemini_tool_file_path(&input["tool_input"])?);
+            if file.is_absolute()
+                && let Some(parent) = file.ancestors().skip(1).find(|dir| dir.is_dir())
+            {
+                return Some(Cow::Borrowed(parent));
+            }
+            return None;
+        }
+        None => return None,
+    };
     // `dir_path` is absolute or relative to `cwd`, as `client_command` reads it.
     if agent == Agent::Gemini
         && mode == "before-command"
@@ -1532,13 +2152,67 @@ pub(crate) fn saw_claude_read(ws: &Workspace, input: &Value, outlined: bool) -> 
     Some(())
 }
 
+/// Shared post-edit syntax parse check helper for Claude Code, Gemini CLI, and
+/// Windsurf Cascade. Returns a redacted advisory note when the edit leaves a
+/// syntax error in a checked language.
+fn syntax_parse_note(
+    ws: &Workspace,
+    file: &str,
+    tool: &str,
+    before: Option<&str>,
+    before_is_create: bool,
+    after: &str,
+) -> Option<String> {
+    use justless_syntax::syntax_check::{Change, Verdict};
+    let cap = ws.settings().ok()?.max_file_bytes;
+    if before.is_some_and(|text| text.len() as u64 > cap) {
+        return None;
+    }
+    let change = match before {
+        Some(prev) => Change::between(prev, after),
+        None => Change {
+            before: 0..0,
+            after: 0..after.len(),
+        },
+    };
+    let Verdict::Introduced {
+        problem,
+        parsed_before,
+        certain,
+        ..
+    } = justless_syntax::syntax_check::judge(&ws.root, file, before, after, &[change], false)?
+    else {
+        return None;
+    };
+    let note = format!(
+        "Justless parse check: after this {tool}, {}.{context}{caveat}",
+        justless_syntax::syntax_check::located(file, after, &problem),
+        context = match (before, before_is_create, parsed_before) {
+            (None, true, _) => " The file is new.",
+            (None, false, _) => "",
+            (Some(_), _, true) => " The file parsed before it.",
+            (Some(_), _, false) => {
+                " The file had other parse errors, and this one is in the new text."
+            }
+        },
+        caveat = if certain || !parsed_before {
+            ""
+        } else {
+            " The parser may not know newer syntax, so check the line before changing it."
+        }
+    );
+    Some(match justless_core::redact::for_workspace(ws) {
+        Some(redactor) => redactor.text(&note).into_owned(),
+        None => note,
+    })
+}
+
 /// A note for the model when a Claude Code Edit, MultiEdit or Write leaves a
 /// workspace file that its language's parser rejects, and the file parsed before
 /// it or the new error is in the text it wrote. The tool result stays as it is.
 /// Claude Code 2.1.327 passes the file as it was before in
 /// `tool_response.originalFile`, which is null for a Write that created it.
 fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
-    use justless_syntax::syntax_check::{Change, Verdict};
     let tool = input["tool_name"].as_str()?;
     if input["hook_event_name"] != "PostToolUse" || !matches!(tool, "Edit" | "MultiEdit" | "Write")
     {
@@ -1567,38 +2241,7 @@ fn claude_edit(ws: &Workspace, input: &Value) -> Option<Value> {
     let after = justless_source::source::Snapshot::open(ws, &file)
         .ok()?
         .text;
-    let cap = ws.settings().ok()?.max_file_bytes;
-    if before.is_some_and(|text| text.len() as u64 > cap) {
-        return None;
-    }
-    let change = Change::between(before.unwrap_or_default(), &after);
-    let Verdict::Introduced {
-        problem,
-        parsed_before,
-        certain,
-        ..
-    } = justless_syntax::syntax_check::judge(&ws.root, &file, before, &after, &[change], false)?
-    else {
-        return None;
-    };
-    let note = format!(
-        "Justless parse check: after this {tool}, {}. {}{}",
-        justless_syntax::syntax_check::located(&file, &after, &problem),
-        match (before, parsed_before) {
-            (None, _) => "The file is new.",
-            (Some(_), true) => "The file parsed before it.",
-            (Some(_), false) => "The file had other parse errors, and this one is in the new text.",
-        },
-        if certain || !parsed_before {
-            ""
-        } else {
-            " The parser may not know newer syntax, so check the line before changing it."
-        }
-    );
-    let note = match justless_core::redact::for_workspace(ws) {
-        Some(redactor) => redactor.text(&note).into_owned(),
-        None => note,
-    };
+    let note = syntax_parse_note(ws, &file, tool, before, before.is_none(), &after)?;
     Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":note}}))
 }
 
@@ -1699,9 +2342,6 @@ const AGY_EDIT_TOOLS: &[&str] = &[
     "replace_file_content",
     "multi_replace_file_content",
 ];
-const AGY_READ_MAX_ENTRIES: usize = 64;
-const AGY_REPEAT_WINDOW_STEPS: u64 = 15;
-const AGY_STATE_MAX_FILES: usize = 64;
 const AGY_MAX_NOTES: usize = 8;
 
 fn agy_read_path(args: &Value) -> Option<&str> {
@@ -2005,20 +2645,6 @@ fn agy_savings_banner(ws: &Workspace) -> Option<String> {
     ))
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct AgyReadState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_denied: Option<AgyDenied>,
-    #[serde(default)]
-    reads: Vec<AgyReadEntry>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    grep_hinted: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 fn command_looks_like_grep(command: &str) -> bool {
     let starts_grep = |text: &str| {
         let trimmed = text.trim_start();
@@ -2050,17 +2676,17 @@ fn agy_maybe_queue_grep_hint(ws: &Workspace, conv_id: Option<&str>, command: &st
     if !command_looks_like_grep(command) {
         return;
     }
-    let mut state = load_agy_read_state(ws, conv_id);
+    let mut state = crate::read_gate::load_state(ws, crate::read_gate::AGY.state_dir, conv_id);
     if state.grep_hinted {
         return;
     }
     state.grep_hinted = true;
-    save_agy_read_state(ws, conv_id, &state);
+    crate::read_gate::save_state(ws, crate::read_gate::AGY.state_dir, conv_id, &state);
     let dir = ws.state.join("agy-notes");
     if private_dir(&dir).is_err() {
         return;
     }
-    let note_path = dir.join(format!("{}.json", agy_key(conv_id)));
+    let note_path = dir.join(format!("{}.json", crate::read_gate::state_key(conv_id)));
     let mut queued: AgyNotes = justless_core::text::read_regular(&note_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -2072,27 +2698,9 @@ fn agy_maybe_queue_grep_hint(ws: &Workspace, conv_id: Option<&str>, command: &st
         ));
     }
     if !note_path.exists() {
-        prune_dir_oldest(&dir, AGY_STATE_MAX_FILES);
+        crate::read_gate::prune_dir_oldest(&dir, crate::read_gate::STATE_MAX_FILES);
     }
     let _ = write_json(&note_path, &queued);
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct AgyDenied {
-    file: String,
-    from: usize,
-    to: usize,
-    ranged: bool,
-    digest: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct AgyReadEntry {
-    file: String,
-    from: usize,
-    to: usize,
-    digest: String,
-    step_idx: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2107,91 +2715,6 @@ struct AgyNotes {
     notes: Vec<String>,
 }
 
-fn agy_key(text: &str) -> String {
-    justless_core::text::source_digest(text.as_bytes())[..24].to_owned()
-}
-
-fn prune_dir_oldest(dir: &Path, max_files: usize) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
-                return None;
-            }
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            Some((modified, path))
-        })
-        .collect();
-    if files.len() < max_files {
-        return;
-    }
-    files.sort_by_key(|(modified, _)| *modified);
-    let remove = files.len().saturating_sub(max_files.saturating_sub(1));
-    for (_, path) in files.into_iter().take(remove) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn agy_read_state_path(ws: &Workspace, conv_id: &str) -> PathBuf {
-    ws.state
-        .join("agy-reads")
-        .join(format!("{}.json", agy_key(conv_id)))
-}
-
-fn load_agy_read_state(ws: &Workspace, conv_id: &str) -> AgyReadState {
-    justless_core::text::read_regular(&agy_read_state_path(ws, conv_id))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn save_agy_read_state(ws: &Workspace, conv_id: &str, state: &AgyReadState) {
-    let path = agy_read_state_path(ws, conv_id);
-    if ws.prepare_state().is_err() {
-        return;
-    }
-    let dir = path.parent().unwrap();
-    if private_dir(dir).is_err() {
-        return;
-    }
-    if !path.exists() {
-        prune_dir_oldest(dir, AGY_STATE_MAX_FILES);
-    }
-    let _ = write_json(&path, state);
-}
-
-fn upsert_agy_read(state: &mut AgyReadState, entry: AgyReadEntry) {
-    if let Some(pos) = state
-        .reads
-        .iter()
-        .position(|r| r.file == entry.file && r.from == entry.from && r.to == entry.to)
-    {
-        state.reads.remove(pos);
-    }
-    state.reads.insert(0, entry);
-    state.reads.truncate(AGY_READ_MAX_ENTRIES);
-}
-
-fn parse_agy_bound(args: &Value, key: &str) -> Result<Option<u64>, ()> {
-    let Some(value) = args.get(key).and_then(explicit_value) else {
-        return Ok(None);
-    };
-    let parsed = match value {
-        Value::Number(n) => n.as_u64().ok_or(())?,
-        Value::String(s) => s.trim().parse::<u64>().map_err(|_| ())?,
-        _ => return Err(()),
-    };
-    Ok((parsed > 0).then_some(parsed))
-}
-
 fn agy_step_idx(input: &Value) -> Option<u64> {
     input.get("stepIdx").and_then(|value| {
         value
@@ -2200,20 +2723,11 @@ fn agy_step_idx(input: &Value) -> Option<u64> {
     })
 }
 
-fn slice_byte_len(text: &str, first: usize, last: usize) -> usize {
-    text.as_bytes()
-        .split_inclusive(|&byte| byte == b'\n')
-        .skip(first.saturating_sub(1))
-        .take(last.saturating_sub(first) + 1)
-        .map(<[u8]>::len)
-        .sum()
-}
-
 /// Intercepts large unbounded or large ranged `read_file`/`view_file` calls in
 /// Antigravity CLI, outside-workspace unbounded structured reads, and unchanged
-/// repeat large reads within 15 steps in the same conversation. Always allows
-/// an immediate exact retry after any `before-read` deny (1-shot retry bypass)
-/// so the agent can never deadlock.
+/// repeat large reads within 15 steps in the same conversation via the shared
+/// [`crate::read_gate`] engine. Always allows an immediate exact retry after
+/// any `before-read` deny (1-shot retry bypass) so the agent can never deadlock.
 fn agy_before_read(
     roots: impl Iterator<Item = PathBuf>,
     paths: &[Value],
@@ -2224,11 +2738,11 @@ fn agy_before_read(
         return None;
     }
     let args = &call["args"];
-    if parse_agy_bound(args, "ByteOffset").ok()?.is_some() {
+    if parse_line_bound(args, "ByteOffset").ok()?.is_some() {
         return None;
     }
-    let start_arg = parse_agy_bound(args, "StartLine").ok()?;
-    let end_arg = parse_agy_bound(args, "EndLine").ok()?;
+    let start_arg = parse_line_bound(args, "StartLine").ok()?;
+    let end_arg = parse_line_bound(args, "EndLine").ok()?;
     let ranged = start_arg.is_some() || end_arg.is_some();
     let (path, resolved, base_cwd) = resolve_agy_read_path(args, input, paths)?;
     let roots_vec: Vec<PathBuf> = roots.collect();
@@ -2242,387 +2756,67 @@ fn agy_before_read(
         .filter(|root| resolved.starts_with(root))
         .max_by_key(|root| root.components().count())
         .cloned();
-    let Some(root) = in_root else {
-        if ranged {
-            return None;
+    let decision = match in_root {
+        None if ranged => crate::read_gate::Decision::Allow,
+        None => {
+            let cwd_canon = base_cwd.and_then(|c| c.canonicalize().ok());
+            let ws_root = cwd_canon
+                .as_ref()
+                .and_then(|cwd| {
+                    roots_vec
+                        .iter()
+                        .filter(|root| cwd.starts_with(root))
+                        .max_by_key(|root| root.components().count())
+                        .cloned()
+                })
+                .or_else(|| (roots_vec.len() == 1).then(|| roots_vec[0].clone()))?;
+            let target = cwd_canon
+                .as_deref()
+                .filter(|c| c.starts_with(&ws_root))
+                .unwrap_or(&ws_root);
+            let ws_root = agy_project_root(&ws_root, target)?;
+            let cwd = cwd_canon.unwrap_or_else(|| ws_root.clone());
+            let ws = Workspace::for_hook(Some(&ws_root), None)
+                .ok()?
+                .working_in(&cwd);
+            crate::read_gate::evaluate_outside(
+                &crate::read_gate::AGY,
+                &ws,
+                &path,
+                &resolved,
+                conv_id,
+            )
         }
-        return agy_before_read_outside(&roots_vec, base_cwd, &path, &resolved, conv_id);
+        Some(root) => {
+            let root = agy_project_root(&root, resolved.parent()?)?;
+            let cwd = base_cwd
+                .and_then(|c| c.canonicalize().ok())
+                .unwrap_or_else(|| root.clone());
+            let base_ws = Workspace::for_hook(Some(&root), None)
+                .ok()?
+                .working_in(&cwd);
+            let (ws, file) =
+                read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
+            crate::read_gate::evaluate_workspace(
+                &crate::read_gate::AGY,
+                &crate::read_gate::WorkspaceRead {
+                    base_ws: &base_ws,
+                    file_ws: &ws,
+                    file: &file,
+                    start_line: start_arg,
+                    end_line: end_arg,
+                    conv_id,
+                    step_idx,
+                },
+            )
+        }
     };
-    let root = agy_project_root(&root, resolved.parent()?)?;
-    let cwd = base_cwd
-        .and_then(|c| c.canonicalize().ok())
-        .unwrap_or_else(|| root.clone());
-    let base_ws = Workspace::for_hook(Some(&root), None)
-        .ok()?
-        .working_in(&cwd);
-    let (ws, file) = read_file(&base_ws, &path).or_else(|| read_file(&base_ws, &resolved))?;
-    let settings = ws.settings().ok()?;
-    if !settings.agy_read_outline || settings.lossless_only {
-        return None;
-    }
-    let source_path = ws.source_path(&file).ok()?;
-    let meta = fs::metadata(&source_path).ok()?;
-    if meta.len() > settings.max_file_bytes {
-        return None;
-    }
-    let bytes = justless_core::text::read_regular(&source_path).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    let total_lines = text.lines().count();
-    if total_lines == 0 {
-        return None;
-    }
-    let (first, last) = if ranged {
-        let first = usize::try_from(start_arg.unwrap_or(1).max(1)).ok()?;
-        if first > total_lines {
-            return None;
+    match decision {
+        crate::read_gate::Decision::Deny { reason } => {
+            Some(json!({"decision": "deny", "reason": reason}))
         }
-        let last = match end_arg {
-            Some(end) => usize::try_from(end).ok()?.min(total_lines),
-            None => total_lines.min(first.saturating_add(799)),
-        };
-        if last < first {
-            return None;
-        }
-        (first, last)
-    } else {
-        (1, total_lines.min(800))
-    };
-    let span_lines = (last - first + 1) as u64;
-    let slice_bytes = slice_byte_len(&text, first, last).min(46_080);
-    let digest = justless_core::text::source_digest(text.as_bytes());
-    let denied_key = AgyDenied {
-        file: file.clone(),
-        from: first,
-        to: last,
-        ranged,
-        digest: digest.clone(),
-    };
-    let mut state = conv_id
-        .map(|id| load_agy_read_state(&base_ws, id))
-        .unwrap_or_default();
-    let mut state_dirty = false;
-    if state.last_denied.as_ref() == Some(&denied_key) {
-        state.last_denied = None;
-        if let Some(conv) = conv_id {
-            if slice_bytes > settings.context_budget
-                && let Some(step) = step_idx
-            {
-                upsert_agy_read(
-                    &mut state,
-                    AgyReadEntry {
-                        file,
-                        from: first,
-                        to: last,
-                        digest,
-                        step_idx: step,
-                    },
-                );
-            }
-            save_agy_read_state(&base_ws, conv, &state);
-        }
-        return None;
+        crate::read_gate::Decision::Allow => None,
     }
-    if state.last_denied.is_some() {
-        state.last_denied = None;
-        state_dirty = true;
-    }
-    // Safe repeat-read guard: unchanged large read repeated within 15 steps.
-    if let (Some(conv), Some(step)) = (conv_id, step_idx)
-        && slice_bytes > settings.context_budget
-        && let Some(prev) = state.reads.iter().find(|r| {
-            r.file == file
-                && r.from == first
-                && r.to == last
-                && r.digest == digest
-                && step >= r.step_idx
-                && step - r.step_idx <= AGY_REPEAT_WINDOW_STEPS
-        })
-    {
-        let prev_step = prev.step_idx;
-        state.last_denied = Some(denied_key);
-        save_agy_read_state(&base_ws, conv, &state);
-        let target = if ranged {
-            format!("{file}:{first}-{last}")
-        } else {
-            file
-        };
-        let reason = format!(
-            "Justless: {target} is unchanged since step {prev_step} (already in context). Retry this exact `read_file` call to load it again."
-        );
-        return Some(json!({"decision": "deny", "reason": reason}));
-    }
-    let finish_allow = |mut state: AgyReadState, mut dirty: bool| -> Option<Value> {
-        if let Some(conv) = conv_id {
-            if slice_bytes > settings.context_budget
-                && let Some(step) = step_idx
-            {
-                upsert_agy_read(
-                    &mut state,
-                    AgyReadEntry {
-                        file: file.clone(),
-                        from: first,
-                        to: last,
-                        digest: digest.clone(),
-                        step_idx: step,
-                    },
-                );
-                dirty = true;
-            }
-            if dirty {
-                save_agy_read_state(&base_ws, conv, &state);
-            }
-        }
-        None
-    };
-    if ranged {
-        if span_lines <= READ_WINDOW_LINES
-            || span_lines <= settings.read_outline_lines
-            || slice_bytes <= settings.context_budget
-        {
-            return finish_allow(state, state_dirty);
-        }
-        let Some(source) = prepare_agy_outline(&ws, &file, &text) else {
-            return finish_allow(state, state_dirty);
-        };
-        let Some(outline) = source.window(first, last) else {
-            return finish_allow(state, state_dirty);
-        };
-        let Some(uncovered) = uncovered_code(&file, &source) else {
-            return finish_allow(state, state_dirty);
-        };
-        let uncovered: Vec<usize> = uncovered
-            .into_iter()
-            .filter(|index| (first - 1..last).contains(index))
-            .collect();
-        if uncovered.len() > 20 {
-            return finish_allow(state, state_dirty);
-        }
-        let mut code = String::new();
-        if !uncovered.is_empty() {
-            let lines: Vec<&str> = source.text.lines().collect();
-            code.push_str("Code outside these rows:\n");
-            for index in uncovered {
-                let line = lines[index].trim_end_matches('\r');
-                code.push_str(&format!("L{}: {line}\n", index + 1));
-            }
-        }
-        let quoted = justless_core::workspace::shell_path(&file);
-        let justless = ws.invocation().files;
-        let hint = format!(
-            "Justless outline of {file} lines {first}-{last} ({span_lines} lines, {}). Use `read_file` with a range of at most {READ_WINDOW_LINES} lines, `{justless} expand {quoted} 'REV#N'` for a row, or retry this exact `read_file` call for the raw lines:\n",
-            justless_state::history::human_bytes(slice_bytes as u64)
-        );
-        let Some(content) = [true, false]
-            .into_iter()
-            .map(|signatures| outline.display(signatures) + &code)
-            .find(|content| content.len() <= settings.context_budget)
-        else {
-            return finish_allow(state, state_dirty);
-        };
-        if (content.len() + hint.len()) * 2 > slice_bytes {
-            return finish_allow(state, state_dirty);
-        }
-        let reason = format!("{hint}{content}");
-        if let Some(conv) = conv_id {
-            state.last_denied = Some(denied_key);
-            save_agy_read_state(&base_ws, conv, &state);
-        }
-        justless_state::history::saw_range(&ws, &file, first, last, digest, true);
-        return Some(json!({"decision": "deny", "reason": reason}));
-    }
-    if text.len() <= settings.context_budget || total_lines as u64 <= settings.read_outline_lines {
-        return finish_allow(state, state_dirty);
-    }
-    let Some(source) = prepare_agy_outline(&ws, &file, &text) else {
-        return finish_allow(state, state_dirty);
-    };
-    let symbols = source.symbols();
-    if symbols.is_empty() || symbols.iter().any(|(_, kind, ..)| kind == "text") {
-        return finish_allow(state, state_dirty);
-    }
-    let Some(uncovered) = uncovered_code(&file, &source) else {
-        return finish_allow(state, state_dirty);
-    };
-    if uncovered.len() > 20 {
-        return finish_allow(state, state_dirty);
-    }
-    let Ok(page) = source.page("", None, 40, settings.context_budget) else {
-        return finish_allow(state, state_dirty);
-    };
-    let mut display = page.display();
-    if !uncovered.is_empty() {
-        let lines: Vec<&str> = source.text.lines().collect();
-        let mut code = String::from("Code outside these rows:\n");
-        for index in uncovered {
-            let line = lines[index].trim_end_matches('\r');
-            code.push_str(&format!("L{}: {line}\n", index + 1));
-        }
-        if code.len() > settings.context_budget {
-            return finish_allow(state, state_dirty);
-        }
-        display.push_str(&code);
-    }
-    let size = justless_state::history::human_bytes(text.len() as u64);
-    let quoted = justless_core::workspace::shell_path(&file);
-    let justless = ws.invocation().files;
-    let reason = format!(
-        "Justless outline of {file} ({total_lines} lines, {size}). Use `read_file` with StartLine/EndLine or `{justless} expand {quoted} 'REV#N'` to read exact spans:\n{display}"
-    );
-    // Antigravity's `read_file` returns at most 46,080 bytes per call.
-    if reason.len() >= text.len().min(46_080) {
-        return finish_allow(state, state_dirty);
-    }
-    if let Some(conv) = conv_id {
-        state.last_denied = Some(denied_key);
-        save_agy_read_state(&base_ws, conv, &state);
-    }
-    justless_state::history::saw_outline_measured(
-        &ws,
-        &file,
-        digest,
-        text.len() as u64,
-        reason.len() as u64,
-    );
-    Some(json!({"decision": "deny", "reason": reason}))
-}
-
-/// Outlines an unbounded `read_file`/`view_file` of a structured file outside
-/// the workspace without opening `.justless/index.json` or taking any lock.
-/// Blocks dotfiles, `$HOME/.*`, `tool-results`, and symlinks.
-fn agy_before_read_outside(
-    roots: &[PathBuf],
-    base_cwd: Option<&Path>,
-    path: &Path,
-    resolved: &Path,
-    conv_id: Option<&str>,
-) -> Option<Value> {
-    let cwd_canon = base_cwd.and_then(|c| c.canonicalize().ok());
-    let ws_root = cwd_canon
-        .as_ref()
-        .and_then(|cwd| {
-            roots
-                .iter()
-                .filter(|root| cwd.starts_with(root))
-                .max_by_key(|root| root.components().count())
-                .cloned()
-        })
-        .or_else(|| (roots.len() == 1).then(|| roots[0].clone()))?;
-    let target = cwd_canon
-        .as_deref()
-        .filter(|c| c.starts_with(&ws_root))
-        .unwrap_or(&ws_root);
-    let ws_root = agy_project_root(&ws_root, target)?;
-    let cwd = cwd_canon.unwrap_or_else(|| ws_root.clone());
-    let ws = Workspace::for_hook(Some(&ws_root), None)
-        .ok()?
-        .working_in(&cwd);
-    let settings = ws.settings().ok()?;
-    if !settings.agy_read_outline || settings.lossless_only {
-        return None;
-    }
-    if fs::symlink_metadata(path).ok()?.file_type().is_symlink()
-        || fs::symlink_metadata(resolved)
-            .ok()?
-            .file_type()
-            .is_symlink()
-    {
-        return None;
-    }
-    if !outside_file(&ws.root, path) || !outside_file(&ws.root, resolved) {
-        return None;
-    }
-    let meta = fs::metadata(resolved).ok()?;
-    if meta.len() > settings.max_file_bytes || meta.len() as usize <= settings.context_budget {
-        return None;
-    }
-    let bytes = justless_core::text::read_regular(resolved).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    let total_lines = text.lines().count();
-    if total_lines as u64 <= settings.read_outline_lines {
-        return None;
-    }
-    let digest = justless_core::text::source_digest(text.as_bytes());
-    let name = resolved.to_str()?;
-    let denied_key = AgyDenied {
-        file: name.to_owned(),
-        from: 1,
-        to: total_lines.min(800),
-        ranged: false,
-        digest,
-    };
-    if let Some(conv) = conv_id {
-        let mut state = load_agy_read_state(&ws, conv);
-        if state.last_denied.as_ref() == Some(&denied_key) {
-            state.last_denied = None;
-            save_agy_read_state(&ws, conv, &state);
-            return None;
-        }
-        if state.last_denied.is_some() {
-            state.last_denied = None;
-            save_agy_read_state(&ws, conv, &state);
-        }
-    }
-    if let Some(redactor) = justless_core::redact::for_run(&ws).ok()?
-        && matches!(redactor.text(&text), std::borrow::Cow::Owned(_))
-    {
-        return None;
-    }
-    let mut source = justless_source::source::Snapshot::from_text(name, text.clone());
-    source.index(name).ok()?;
-    let symbols = source.symbols();
-    if symbols.is_empty() || symbols.iter().any(|(_, kind, ..)| kind == "text") {
-        return None;
-    }
-    let uncovered = uncovered_code(name, &source)?;
-    if uncovered.len() > 20 {
-        return None;
-    }
-    let page = source.page("", None, 40, settings.context_budget).ok()?;
-    let next_entry = page.next_index();
-    let display = page.display();
-    let (_, rows) = display.split_once('\n')?;
-    let (mut body, cursor): (String, String) = rows
-        .split_inclusive('\n')
-        .partition(|line| !line.starts_with("next --after ") && !line.starts_with("… "));
-    if let Some((_, _, first, _)) = next_entry
-        .and_then(|index| symbols.get(index))
-        .filter(|_| !cursor.is_empty())
-    {
-        body.push_str(&format!(
-            "More rows start at L{first}; use `read_file` with StartLine: {first} for them.\n"
-        ));
-    }
-    if !uncovered.is_empty() {
-        let source_lines: Vec<&str> = text.lines().collect();
-        let mut code = String::from("Code outside these rows:\n");
-        for index in uncovered {
-            let line = source_lines[index].trim_end_matches('\r');
-            code.push_str(&format!("L{}: {line}\n", index + 1));
-        }
-        if code.len() > settings.context_budget {
-            return None;
-        }
-        body.push_str(&code);
-    }
-    let size = justless_state::history::human_bytes(text.len() as u64);
-    let reason = format!(
-        "Justless outline of outside file {name} ({total_lines} lines, {size}). Use `read_file` with StartLine/EndLine (at most {READ_WINDOW_LINES} lines) or retry this exact `read_file` call for the raw file:\n{body}"
-    );
-    if reason.len() >= text.len().min(46_080) {
-        return None;
-    }
-    if let Some(conv) = conv_id {
-        let mut state = load_agy_read_state(&ws, conv);
-        state.last_denied = Some(denied_key);
-        save_agy_read_state(&ws, conv, &state);
-    }
-    Some(json!({"decision": "deny", "reason": reason}))
 }
 
 fn resolve_agy_read_path<'a>(
@@ -2646,23 +2840,6 @@ fn resolve_agy_read_path<'a>(
         .zip(path.file_name())
         .map(|(parent, name)| parent.join(name))?;
     resolved.is_file().then_some((path, resolved, base_cwd))
-}
-
-/// Never risk exposing a redacted secret in an outline header; index `text` if clean.
-fn prepare_agy_outline(
-    ws: &Workspace,
-    file: &str,
-    text: &str,
-) -> Option<justless_source::source::Snapshot> {
-    let redactor = justless_core::redact::for_run(ws).ok()?;
-    if let Some(redactor) = redactor
-        && matches!(redactor.text(text), std::borrow::Cow::Owned(_))
-    {
-        return None;
-    }
-    let mut source = justless_source::source::Snapshot::from_text(file, text.to_owned());
-    source.index(file).ok()?;
-    Some(source)
 }
 
 /// Records a workspace text file range that Antigravity's `read_file` or
@@ -2735,12 +2912,16 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
             .and_then(Value::as_str),
         agy_step_idx(input),
     ) && slice_bytes as usize > settings.context_budget
-        && parse_agy_bound(args, "ByteOffset").ok().flatten().is_none()
+        && parse_line_bound(args, "ByteOffset")
+            .ok()
+            .flatten()
+            .is_none()
     {
-        let mut state = load_agy_read_state(&base_ws, conv);
-        upsert_agy_read(
+        let mut state =
+            crate::read_gate::load_state(&base_ws, crate::read_gate::AGY.state_dir, conv);
+        crate::read_gate::upsert_read(
             &mut state,
-            AgyReadEntry {
+            crate::read_gate::ReadEntry {
                 file,
                 from,
                 to,
@@ -2748,7 +2929,7 @@ fn agy_read(roots: impl Iterator<Item = PathBuf>, paths: &[Value], input: &Value
                 step_idx: step,
             },
         );
-        save_agy_read_state(&base_ws, conv, &state);
+        crate::read_gate::save_state(&base_ws, crate::read_gate::AGY.state_dir, conv, &state);
     }
     Some(())
 }
@@ -2874,9 +3055,9 @@ fn agy_before_edit(
     base_ws.prepare_state().ok()?;
     let dir = base_ws.state.join("agy-edits");
     private_dir(&dir).ok()?;
-    let snap_path = dir.join(format!("{}.json", agy_key(call_id)));
+    let snap_path = dir.join(format!("{}.json", crate::read_gate::state_key(call_id)));
     if !snap_path.exists() {
-        prune_dir_oldest(&dir, AGY_STATE_MAX_FILES);
+        crate::read_gate::prune_dir_oldest(&dir, crate::read_gate::STATE_MAX_FILES);
     }
     write_json(&snap_path, &AgyEditSnapshot { file, before }).ok()
 }
@@ -2900,7 +3081,7 @@ fn agy_after_edit(
     let snap_path = base_ws
         .state
         .join("agy-edits")
-        .join(format!("{}.json", agy_key(call_id)));
+        .join(format!("{}.json", crate::read_gate::state_key(call_id)));
     let raw = justless_core::text::read_regular(&snap_path).ok();
     let _ = fs::remove_file(&snap_path);
     if !exists || input.get("error").and_then(explicit_value).is_some() {
@@ -2964,7 +3145,7 @@ fn agy_after_edit(
     base_ws.prepare_state().ok()?;
     let dir = base_ws.state.join("agy-notes");
     private_dir(&dir).ok()?;
-    let note_path = dir.join(format!("{}.json", agy_key(conv_id)));
+    let note_path = dir.join(format!("{}.json", crate::read_gate::state_key(conv_id)));
     let mut queued: AgyNotes = justless_core::text::read_regular(&note_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -2973,7 +3154,7 @@ fn agy_after_edit(
         queued.notes.push(note);
     }
     if !note_path.exists() {
-        prune_dir_oldest(&dir, AGY_STATE_MAX_FILES);
+        crate::read_gate::prune_dir_oldest(&dir, crate::read_gate::STATE_MAX_FILES);
     }
     write_json(&note_path, &queued).ok()
 }
@@ -2984,7 +3165,7 @@ fn drain_agy_notes_at(root: &Path, conv_id: &str) -> Vec<String> {
     let note_path = root
         .join(".justless")
         .join("agy-notes")
-        .join(format!("{}.json", agy_key(conv_id)));
+        .join(format!("{}.json", crate::read_gate::state_key(conv_id)));
     let Ok(bytes) = justless_core::text::read_regular(&note_path) else {
         return Vec::new();
     };
@@ -3045,7 +3226,7 @@ pub(crate) fn agy_drain_post_invocation_notes(
         .map(PathBuf::as_path)
         .filter(|root| agy_is_parent_workspace(root))
         .collect();
-    let note_file = format!("{}.json", agy_key(conv_id));
+    let note_file = format!("{}.json", crate::read_gate::state_key(conv_id));
     let mut checked = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut notes = Vec::new();
@@ -5980,17 +6161,20 @@ mod tests {
         assert_eq!(Agent::parse("windsurf").unwrap(), Agent::Windsurf);
         assert_eq!(Agent::parse("cline").unwrap(), Agent::Cline);
         assert_eq!(Agent::parse("roo").unwrap(), Agent::Roo);
-        for agent in [Agent::Windsurf, Agent::Cline, Agent::Roo] {
+        assert!(Agent::Windsurf.has_hooks());
+        for agent in [Agent::Cline, Agent::Roo] {
             assert!(!agent.has_hooks());
         }
 
-        // Fresh project: init --hooks creates managed rules files and NO hook JSON files.
+        // Fresh project: init --hooks creates managed rules files, Windsurf hooks,
+        // and NO bogus hook JSON files for Cline/Roo.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         fs::write(root.join("package.json"), "{}\n").unwrap();
         let ws = Workspace::discover_from(&root).unwrap();
 
-        for agent in [Agent::Windsurf, Agent::Cline, Agent::Roo] {
+        assert!(prepare_hooks(&ws, Agent::Windsurf).unwrap().is_some());
+        for agent in [Agent::Cline, Agent::Roo] {
             assert!(prepare_hooks(&ws, agent).unwrap().is_none());
         }
         init(&ws, &[Agent::Windsurf, Agent::Cline, Agent::Roo], true).unwrap();
@@ -6003,8 +6187,8 @@ mod tests {
             let text = fs::read_to_string(root.join(rel)).unwrap();
             assert!(text.contains(START) && text.contains(END), "{rel}: {text}");
         }
-        // No bogus hook files fabricated.
-        assert!(!root.join(".windsurf/hooks.json").exists());
+        assert!(root.join(".windsurf/hooks.json").is_file());
+        // No bogus hook files fabricated for Cline/Roo.
         assert!(!root.join(".cline/hooks.json").exists());
         assert!(!root.join(".roo/hooks.json").exists());
         // Second run is a no-op (idempotent).
@@ -6060,9 +6244,8 @@ mod tests {
 
         assert_eq!(Agent::parse("kiro").unwrap(), Agent::Kiro);
         assert_eq!(Agent::parse("kilo").unwrap(), Agent::Kilo);
-        for agent in [Agent::Kiro, Agent::Kilo] {
-            assert!(!agent.has_hooks());
-        }
+        assert!(Agent::Kiro.has_hooks());
+        assert!(!Agent::Kilo.has_hooks());
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -6073,6 +6256,10 @@ mod tests {
         let plan = plan_dry_run(&ws, &[Agent::Kiro, Agent::Kilo], true).unwrap();
         assert_eq!(
             plan.entries.get(&root.join(".kiro/steering/justless.md")),
+            Some(&PlanAction::Create)
+        );
+        assert_eq!(
+            plan.entries.get(&root.join(".kiro/hooks/justless.json")),
             Some(&PlanAction::Create)
         );
         assert_eq!(
@@ -6087,11 +6274,11 @@ mod tests {
         assert!(!root.join(".kilocode").exists());
         assert!(!root.join(".justless").exists());
 
-        for agent in [Agent::Kiro, Agent::Kilo] {
-            assert!(prepare_hooks(&ws, agent).unwrap().is_none());
-        }
+        assert!(prepare_hooks(&ws, Agent::Kiro).unwrap().is_some());
+        assert!(prepare_hooks(&ws, Agent::Kilo).unwrap().is_none());
         init(&ws, &[Agent::Kiro, Agent::Kilo], true).unwrap();
 
+        assert!(root.join(".kiro/hooks/justless.json").is_file());
         for rel in [".kiro/steering/justless.md", ".kilocode/rules/justless.md"] {
             let text = fs::read_to_string(root.join(rel)).unwrap();
             assert!(text.contains(START) && text.contains(END), "{rel}: {text}");

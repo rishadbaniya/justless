@@ -547,8 +547,13 @@ impl Doctor<'_> {
                 }
                 if !audit.hooked {
                     section.push(if profile.agent.has_hooks() {
+                        let impact = if matches!(profile.agent, Agent::Windsurf | Agent::Kiro) {
+                            "its Justless hooks are not active"
+                        } else {
+                            "its commands are not routed"
+                        };
                         Check::warn(format!(
-                            "Hooks: none in {}, so {} gets the instructions but its commands are not routed",
+                            "Hooks: none in {}, so {} gets the instructions but {impact}",
                             profile.agent.hook_file().display(),
                             profile.label
                         ))
@@ -2056,8 +2061,10 @@ fn routing_note(
 ) -> Option<Check> {
     use claude_permissions::{Answer, Verdict, answer};
     let left = profile.agent == Agent::Claude && !facts.left.is_empty();
-    if profile.agent == Agent::OpenCode
-        || facts.hook_runs > 0
+    if matches!(
+        profile.agent,
+        Agent::OpenCode | Agent::Windsurf | Agent::Kiro
+    ) || facts.hook_runs > 0
         || !left && (facts.passed_through > 0 || !facts.left.is_empty())
     {
         return None;
@@ -3253,6 +3260,7 @@ fn hooked_projects() -> Vec<(PathBuf, Vec<String>)> {
     for entry in justless_core::registry::projects() {
         let files: Vec<String> = justless_hooks::agents::AGENTS
             .iter()
+            .filter(|(_, agent)| agent.has_hooks())
             .map(|(_, agent)| agent.hook_file())
             .filter(|file| {
                 justless_core::text::read_regular_to_string(&entry.root.join(file)).is_ok_and(
@@ -3277,7 +3285,7 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
     let installed = justless_hooks::global::installed();
     if installed.is_empty() {
         return vec![Check::info(
-            "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI and OpenCode that work in every project.",
+            "Global hooks: none. `justless init --global` adds opt-in user-level hooks for Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI, OpenCode and Windsurf that work in every project.",
         )];
     }
     let mut checks = Vec::new();
@@ -3690,14 +3698,25 @@ mod tests {
                     .map(|c| &c.message)
                     .collect::<Vec<_>>()
             );
-            assert!(
-                !section
-                    .checks
-                    .iter()
-                    .any(|c| c.message.contains("Hooks: none in")),
-                "{id} must not warn about missing hooks"
-            );
-            if id != "windsurf" {
+            if id == "windsurf" {
+                assert!(
+                    section.checks.iter().any(|c| c.status == Status::Warn
+                        && c.message.contains("Hooks: none in .windsurf/hooks.json")),
+                    "windsurf without hooks.json should warn: {:?}",
+                    section
+                        .checks
+                        .iter()
+                        .map(|c| &c.message)
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                assert!(
+                    !section
+                        .checks
+                        .iter()
+                        .any(|c| c.message.contains("Hooks: none in")),
+                    "{id} must not warn about missing hooks"
+                );
                 assert!(
                     !section
                         .checks
@@ -3707,6 +3726,30 @@ mod tests {
                 );
             }
         }
+        // With `.windsurf/hooks.json` installed, doctor reports all 3 hooks cleanly and stays read-only.
+        fs::write(
+            root.join(".windsurf/hooks.json"),
+            agents::fresh_hooks(Agent::Windsurf).unwrap(),
+        )
+        .unwrap();
+        let report_with_hooks = doctor.report(Some(&root));
+        assert!(!root.join(".justless").exists());
+        let ws_section = report_with_hooks
+            .sections
+            .iter()
+            .find(|s| s.id == "windsurf")
+            .expect("windsurf section");
+        assert!(
+            ws_section.checks.iter().any(|c| c.status == Status::Ok
+                && c.message
+                    .contains("Hooks: .windsurf/hooks.json has all 3 Justless hooks")),
+            "{:?}",
+            ws_section
+                .checks
+                .iter()
+                .map(|c| &c.message)
+                .collect::<Vec<_>>()
+        );
         let mcp = report
             .sections
             .iter()
@@ -3814,6 +3857,31 @@ mod tests {
             );
             assert!(!section.checks.iter().any(|c| c.status == Status::Fail));
         }
+        // With `.kiro/hooks/justless.json` installed, doctor reports both Kiro hooks cleanly.
+        fs::create_dir_all(root.join(".kiro/hooks")).unwrap();
+        fs::write(
+            root.join(".kiro/hooks/justless.json"),
+            agents::fresh_hooks(Agent::Kiro).unwrap(),
+        )
+        .unwrap();
+        let report_with_hooks = doctor.report(Some(&root));
+        assert!(!root.join(".justless").exists());
+        let kiro_section = report_with_hooks
+            .sections
+            .iter()
+            .find(|s| s.id == "kiro")
+            .expect("kiro section");
+        assert!(
+            kiro_section.checks.iter().any(|c| c.status == Status::Ok
+                && c.message
+                    .contains("Hooks: .kiro/hooks/justless.json has both Justless hooks")),
+            "{:?}",
+            kiro_section
+                .checks
+                .iter()
+                .map(|c| &c.message)
+                .collect::<Vec<_>>()
+        );
         let mcp = report
             .sections
             .iter()

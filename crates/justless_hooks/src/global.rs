@@ -1,13 +1,13 @@
 //! `justless init --global`: opt-in user-level hooks for Claude Code, Codex,
-//! Antigravity CLI, Cursor, Gemini CLI and OpenCode.
+//! Antigravity CLI, Cursor, Gemini CLI, OpenCode and Windsurf.
 //!
 //! Setup writes the same hooks `init --hooks` writes into the user's own hook file:
 //! `settings.json` in `CLAUDE_CONFIG_DIR` or `~/.claude`, `hooks.json` in
 //! `CODEX_HOME` or `~/.codex`, `hooks.json` in `~/.gemini/config`, `hooks.json` in
-//! `~/.cursor`, `settings.json` in `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`, and
+//! `~/.cursor`, `settings.json` in `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`,
 //! `plugins/justless.js` in `OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode` or
-//! `~/.config/opencode`, with every other key kept. Each handler runs
-//! `justless hook-CLIENT MODE --global`, which
+//! `~/.config/opencode`, and `hooks.json` in `~/.codeium/windsurf`, with every
+//! other key kept. Each handler runs `justless hook-CLIENT MODE --global`, which
 //! finds the project per call from the folder the hook input names (see
 //! `agents::hook_cwd`) and answers with the client's no-op when there is none to
 //! serve: outside a marked project, in the home directory or a client's config
@@ -34,13 +34,14 @@ use crate::agents::{self, Agent};
 use justless_core::workspace::{Workspace, private_dir, write_json, write_text};
 
 /// The clients with user-level hooks.
-pub const CLIENTS: [Agent; 6] = [
+pub const CLIENTS: [Agent; 7] = [
     Agent::Claude,
     Agent::Codex,
     Agent::Agy,
     Agent::Cursor,
     Agent::Gemini,
     Agent::OpenCode,
+    Agent::Windsurf,
 ];
 /// What each global handler passes after its mode.
 const SUFFIX: &str = " --global";
@@ -62,6 +63,7 @@ pub fn name(agent: Agent) -> &'static str {
         Agent::Cursor => "cursor",
         Agent::Gemini => "gemini",
         Agent::OpenCode => "opencode",
+        Agent::Windsurf => "windsurf",
         _ => "agy",
     }
 }
@@ -73,6 +75,7 @@ fn label(agent: Agent) -> &'static str {
         Agent::Cursor => "Cursor",
         Agent::Gemini => "Gemini CLI",
         Agent::OpenCode => "OpenCode",
+        Agent::Windsurf => "Windsurf",
         _ => "Antigravity CLI",
     }
 }
@@ -80,10 +83,12 @@ fn label(agent: Agent) -> &'static str {
 /// A client's user-level config directory: `CLAUDE_CONFIG_DIR` or `~/.claude`,
 /// `CODEX_HOME` or `~/.codex`, `~/.gemini/config` for Antigravity CLI, `~/.cursor`
 /// for Cursor, `$GEMINI_CLI_HOME/.gemini` or `~/.gemini` for Gemini CLI, which
-/// reads no `GEMINI_CONFIG_DIR`, and `OPENCODE_CONFIG_DIR`,
-/// `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode` for OpenCode. Tests
-/// override Agy, Cursor and Gemini with `JUSTLESS_TEST_AGY_CONFIG_DIR`,
-/// `JUSTLESS_TEST_CURSOR_CONFIG_DIR` and `JUSTLESS_TEST_GEMINI_CONFIG_DIR`.
+/// reads no `GEMINI_CONFIG_DIR`, `OPENCODE_CONFIG_DIR`,
+/// `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode` for OpenCode, and
+/// `~/.codeium/windsurf` for Windsurf. Tests override Agy, Cursor, Gemini and
+/// Windsurf with `JUSTLESS_TEST_AGY_CONFIG_DIR`,
+/// `JUSTLESS_TEST_CURSOR_CONFIG_DIR`, `JUSTLESS_TEST_GEMINI_CONFIG_DIR` and
+/// `JUSTLESS_TEST_WINDSURF_CONFIG_DIR`.
 pub fn config_dir(agent: Agent) -> Option<PathBuf> {
     if agent == Agent::Gemini {
         return variable("JUSTLESS_TEST_GEMINI_CONFIG_DIR")
@@ -100,6 +105,7 @@ pub fn config_dir(agent: Agent) -> Option<PathBuf> {
         Agent::Codex => (&["CODEX_HOME"], ".codex"),
         Agent::Agy => (&["JUSTLESS_TEST_AGY_CONFIG_DIR"], ".gemini/config"),
         Agent::Cursor => (&["JUSTLESS_TEST_CURSOR_CONFIG_DIR"], ".cursor"),
+        Agent::Windsurf => (&["JUSTLESS_TEST_WINDSURF_CONFIG_DIR"], ".codeium/windsurf"),
         _ => return None,
     };
     keys.iter()
@@ -236,7 +242,7 @@ pub fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
             let agent = Agent::parse(value)?;
             ensure!(
                 CLIENTS.contains(&agent),
-                "--global sets up Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI and OpenCode only, not {value}"
+                "--global sets up Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI, OpenCode and Windsurf only, not {value}"
             );
             if !agents.contains(&agent) {
                 agents.push(agent);
@@ -253,7 +259,7 @@ pub fn chosen(matches: &ArgMatches, setup: bool) -> Result<Vec<Agent>> {
         .collect();
     ensure!(
         !found.is_empty(),
-        "found no Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI or OpenCode config directory; name the client with --agent claude, --agent codex, --agent agy, --agent cursor, --agent gemini or --agent opencode"
+        "found no Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI, OpenCode or Windsurf config directory; name the client with --agent claude, --agent codex, --agent agy, --agent cursor, --agent gemini, --agent opencode or --agent windsurf"
     );
     Ok(found)
 }
@@ -431,19 +437,31 @@ pub fn remove(matches: &ArgMatches) -> Result<()> {
 // Running a global hook
 
 /// Answer a `justless hook-CLIENT MODE --global` call: as the project hook would
-/// in the project the input's `cwd` is in, or with the client's no-op.
-pub fn run_hook(agent: Agent, mode: &str) {
+/// in the project the input's `cwd` is in, or with the client's no-op. Returns
+/// the exit status (`0` for JSON clients and Windsurf allow/no-op, `2` when
+/// Windsurf blocks with an outline on stderr).
+pub fn run_hook(agent: Agent, mode: &str) -> i32 {
     let input = agents::read_input();
     let workspace = std::panic::catch_unwind(|| project(agent, mode, &input))
         .ok()
         .flatten();
+    if agent == Agent::Windsurf {
+        return workspace
+            .and_then(|workspace| {
+                std::panic::catch_unwind(|| {
+                    agents::run_exit_hook_on(&workspace, agent, mode, &input)
+                })
+                .ok()
+            })
+            .unwrap_or(0);
+    }
     if agent == Agent::Agy && mode == "post-invocation" {
         let answer = std::panic::catch_unwind(|| agy_post_invocation(workspace.as_ref(), &input))
             .ok()
             .flatten()
             .unwrap_or_else(|| serde_json::json!({}));
         println!("{answer}");
-        return;
+        return 0;
     }
     let answered = workspace.is_some_and(|workspace| {
         std::panic::catch_unwind(|| agents::answer_hook(&workspace, agent, mode, &input))
@@ -452,6 +470,7 @@ pub fn run_hook(agent: Agent, mode: &str) {
     if !answered && let Some(answer) = crate::rewrite::noop(agent, mode) {
         println!("{answer}");
     }
+    0
 }
 
 /// Delivers queued Antigravity `post-invocation` notes for `--global`, including
@@ -649,6 +668,7 @@ fn hooks_in(agent: Agent, mode: Option<&str>, directories: &[PathBuf]) -> bool {
         Agent::Codex => &[".codex/hooks.json"],
         Agent::Cursor => &[".cursor/hooks.json"],
         Agent::Gemini => &[".gemini/settings.json"],
+        Agent::Windsurf => &[".windsurf/hooks.json"],
         _ => &[
             ".agents/hooks.json",
             ".agent/hooks.json",

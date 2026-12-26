@@ -62,8 +62,27 @@ impl Project {
             )
             .env("CARGO_TARGET_DIR", self.base.join("target"))
             .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("JUSTLESS_TEST_WINDSURF_CONFIG_DIR")
             .env_remove("JUSTLESS_DISABLE");
         command
+    }
+
+    /// Raw output (status, stdout, stderr) from a hook given JSON on stdin.
+    fn hook_output(&self, args: &[&str], input: &Value) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn cli(&self, args: &[&str]) -> Output {
@@ -2360,4 +2379,504 @@ fn mcp_batch_expand_and_readonly_flags_work_end_to_end() {
     assert!(!rev.contains("src/b.rs"), "staged only: {rev}");
 
     let _stats = ok_text("stats-days");
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_before_read_file_and_pre_compact_hooks() {
+    let project = project();
+    let root = &project.root;
+
+    // 1. Additive install onto an existing `.cursor/hooks.json` that already has
+    //    `sessionStart` + `preToolUse` plus a user hook adds `beforeReadFile` & `preCompact`.
+    project.write(
+        ".cursor/hooks.json",
+        &serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "hooks": {
+                "afterFileEdit": [{"command": "my-fmt"}],
+                "sessionStart": [{"command": "justless hook-cursor session-start", "timeout": 60}],
+                "preToolUse": [{"command": "justless hook-cursor before-command", "matcher": "Shell", "timeout": 5}]
+            }
+        }))
+        .unwrap(),
+    );
+    project.success(&["init", "--hooks", "--agent", "cursor"]);
+    let cfg: Value = serde_json::from_str(&project.read(".cursor/hooks.json")).unwrap();
+    assert_eq!(
+        cfg["hooks"]["afterFileEdit"],
+        json!([{"command": "my-fmt"}])
+    );
+    assert_eq!(
+        cfg["hooks"]["beforeReadFile"],
+        json!([{"command": "justless hook-cursor before-read", "timeout": 5}])
+    );
+    assert_eq!(
+        cfg["hooks"]["preCompact"],
+        json!([{"command": "justless hook-cursor pre-compact", "timeout": 10}])
+    );
+
+    // 2. `beforeReadFile` outlines large workspace file, 1-shot retry allows,
+    //    secrets fail open, and `lossless_only` allows.
+    let big = synthetic_rust_file(30, 21);
+    project.write("src/big.rs", &big);
+    let mut secret_big = synthetic_rust_file(30, 21);
+    secret_big.push_str("pub const KEY: &str = \"ghp_A7bK9mQ2xR4vL8nP1wZ6cT3yF5hJ0dS8eU2g\";\n");
+    project.write("src/secret.rs", &secret_big);
+
+    let read_req = |file: &str, conv: &str| {
+        json!({
+            "hook_event_name": "beforeReadFile",
+            "conversation_id": conv,
+            "workspace_roots": [root],
+            "file_path": root.join(file),
+        })
+    };
+    let denied = project.hook(
+        &["hook-cursor", "before-read"],
+        &read_req("src/big.rs", "cur-conv-1"),
+    );
+    assert_eq!(denied["permission"], "deny", "{denied}");
+    let msg = denied["agent_message"].as_str().unwrap();
+    assert!(msg.contains("Justless outline of src/big.rs"), "{msg}");
+    assert!(msg.contains("function func_0"), "{msg}");
+    assert!(root.join(".justless/cursor-reads").is_dir());
+    assert!(!project.home().join(".justless").exists());
+
+    // Exact 1-shot retry bypasses immediately.
+    let allowed = project.hook(
+        &["hook-cursor", "before-read"],
+        &read_req("src/big.rs", "cur-conv-1"),
+    );
+    assert_eq!(allowed["permission"], "allow", "{allowed}");
+
+    // Small file and secret-bearing file allow immediately.
+    let small = project.hook(
+        &["hook-cursor", "before-read"],
+        &read_req("src/main.rs", "cur-conv-1"),
+    );
+    assert_eq!(small["permission"], "allow", "{small}");
+    let secret = project.hook(
+        &["hook-cursor", "before-read"],
+        &read_req("src/secret.rs", "cur-conv-2"),
+    );
+    assert_eq!(secret["permission"], "allow", "{secret}");
+
+    // 3. `preCompact` forgets `seen::Memory` for the Cursor session.
+    let lib_src = "pub fn cur_target(n: usize) -> usize {\n\
+         \x20   let a = n + 1;\n\
+         \x20   let b = a * 2;\n\
+         \x20   let c = b + 3;\n\
+         \x20   let d = c * 4;\n\
+         \x20   let e = d + 5;\n\
+         \x20   let f = e * 6;\n\
+         \x20   let g = f + 7;\n\
+         \x20   g\n\
+         }\n";
+    project.write("src/lib.rs", lib_src);
+    let before_ctx = json!({
+        "tool_name": "Shell",
+        "conversation_id": "cur-compact-1",
+        "cwd": root,
+        "tool_input": {"command": "justless context --symbol cur_target", "working_directory": root}
+    });
+    let ctx_hook = project.hook(&["hook-cursor", "before-command"], &before_ctx);
+    let ctx_cmd = ctx_hook["updated_input"]["command"]
+        .as_str()
+        .expect("cursor attaches --session to justless context");
+    let sess_token = ctx_cmd.rsplit_once(" --session ").unwrap().1;
+    let first = project.success(&["context", "--symbol", "cur_target", "--session", sess_token]);
+    assert!(first.contains("let e = d + 5;"), "{first}");
+    let second = project.success(&["context", "--symbol", "cur_target", "--session", sess_token]);
+    assert!(second.contains("unchanged since you read it"), "{second}");
+
+    let compact = project.hook(
+        &["hook-cursor", "pre-compact"],
+        &json!({
+            "hook_event_name": "preCompact",
+            "conversation_id": "cur-compact-1",
+            "workspace_roots": [root],
+            "trigger": "auto"
+        }),
+    );
+    assert_eq!(compact, json!({}));
+    let after = project.success(&["context", "--symbol", "cur_target", "--session", sess_token]);
+    assert!(
+        after.contains("let e = d + 5;") && !after.contains("unchanged since you read it"),
+        "{after}"
+    );
+
+    // 4. `init --remove --agent cursor` cleanly removes all 4 Justless hooks while preserving user hook.
+    project.success(&["init", "--remove", "--agent", "cursor"]);
+    let left: Value = serde_json::from_str(&project.read(".cursor/hooks.json")).unwrap();
+    assert_eq!(
+        left,
+        json!({"version": 1, "hooks": {"afterFileEdit": [{"command": "my-fmt"}]}})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_before_read_and_after_edit_syntax_check_hooks() {
+    let project = project();
+    let root = &project.root;
+
+    // 1. Additive install onto an existing `.gemini/settings.json` with older 2-hook install.
+    project.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&json!({
+            "theme": "Dracula",
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "name": "justless-session-start", "command": "justless hook-gemini session-start", "timeout": 60000}]}],
+                "BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "name": "justless-before-command", "command": "justless hook-gemini before-command", "timeout": 5000}]}]
+            }
+        }))
+        .unwrap(),
+    );
+    project.success(&["init", "--hooks", "--agent", "gemini"]);
+    let cfg: Value = serde_json::from_str(&project.read(".gemini/settings.json")).unwrap();
+    assert_eq!(cfg["theme"], "Dracula");
+    assert_eq!(cfg["hooks"]["BeforeTool"].as_array().unwrap().len(), 2);
+    assert_eq!(cfg["hooks"]["BeforeTool"][1]["matcher"], "^read_file$");
+    assert_eq!(
+        cfg["hooks"]["BeforeTool"][1]["hooks"][0]["command"],
+        "justless hook-gemini before-read"
+    );
+    assert_eq!(
+        cfg["hooks"]["AfterTool"][0]["matcher"],
+        "^(write_file|replace)$"
+    );
+    assert_eq!(
+        cfg["hooks"]["AfterTool"][0]["hooks"][0]["command"],
+        "justless hook-gemini after-edit"
+    );
+
+    // 2. `BeforeTool` on `read_file`: outlines large file, 1-shot retry allows (`{}`),
+    //    small ranged read allows, secret fails open.
+    let big = synthetic_rust_file(30, 21);
+    project.write("src/big.rs", &big);
+    let read_in = |args: Value, sess: &str| {
+        json!({
+            "hook_event_name": "BeforeTool",
+            "tool_name": "read_file",
+            "session_id": sess,
+            "cwd": root,
+            "tool_input": args
+        })
+    };
+    let denied = project.hook(
+        &["hook-gemini", "before-read"],
+        &read_in(json!({"file_path": "src/big.rs"}), "gem-r1"),
+    );
+    assert_eq!(denied["decision"], "deny", "{denied}");
+    let reason = denied["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Justless outline of src/big.rs"),
+        "{reason}"
+    );
+    assert!(root.join(".justless/gemini-reads").is_dir());
+
+    // Exact 1-shot retry allows (`{}`).
+    assert_eq!(
+        project.hook(
+            &["hook-gemini", "before-read"],
+            &read_in(json!({"file_path": "src/big.rs"}), "gem-r1"),
+        ),
+        json!({})
+    );
+    // Bounded small range (`offset` + `limit` <= 150) passes through.
+    assert_eq!(
+        project.hook(
+            &["hook-gemini", "before-read"],
+            &read_in(
+                json!({"file_path": "src/big.rs", "offset": 1, "limit": 80}),
+                "gem-r2",
+            ),
+        ),
+        json!({})
+    );
+
+    // 3. `AfterTool` on `write_file` / `replace`: returns `hookSpecificOutput.additionalContext`
+    //    on syntax parse errors and `{}` on valid code (never replaces tool output!).
+    project.write(
+        "src/broken.rs",
+        "pub fn oops(x: usize -> usize {\n    x + 1\n}\n",
+    );
+    let after_broken = project.hook(
+        &["hook-gemini", "after-edit"],
+        &json!({
+            "hook_event_name": "AfterTool",
+            "tool_name": "write_file",
+            "session_id": "gem-e1",
+            "cwd": root,
+            "tool_input": {"file_path": "src/broken.rs", "content": "pub fn oops(x: usize -> usize {\n    x + 1\n}\n"},
+            "tool_response": {}
+        }),
+    );
+    assert_eq!(
+        after_broken["hookSpecificOutput"]["hookEventName"],
+        "AfterTool"
+    );
+    let ctx = after_broken["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected parse-check additionalContext");
+    assert!(
+        ctx.starts_with("Justless parse check: after this write_file, src/broken.rs:"),
+        "{ctx}"
+    );
+    assert!(
+        after_broken["hookSpecificOutput"]
+            .get("updatedToolOutput")
+            .is_none(),
+        "Gemini AfterTool must never attempt unverified output replacement: {after_broken}"
+    );
+
+    // `replace` introducing a syntax error into a valid file reports cleanly.
+    project.write(
+        "src/ok.rs",
+        "pub fn clean(x: usize) -> usize {\n    x + (1\n}\n",
+    );
+    let after_replace = project.hook(
+        &["hook-gemini", "after-edit"],
+        &json!({
+            "hook_event_name": "AfterTool",
+            "tool_name": "replace",
+            "session_id": "gem-e1",
+            "cwd": root,
+            "tool_input": {
+                "file_path": "src/ok.rs",
+                "old_string": "x + 1",
+                "new_string": "x + (1"
+            },
+            "tool_response": {}
+        }),
+    );
+    let rctx = after_replace["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected replace parse-check note");
+    assert!(
+        rctx.contains("Justless parse check: after this replace")
+            && rctx.contains("The file parsed before it."),
+        "{rctx}"
+    );
+
+    // Valid code and failed tool responses return `{}`.
+    project.write(
+        "src/ok.rs",
+        "pub fn clean(x: usize) -> usize {\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        project.hook(
+            &["hook-gemini", "after-edit"],
+            &json!({
+                "hook_event_name": "AfterTool",
+                "tool_name": "write_file",
+                "cwd": root,
+                "tool_input": {"file_path": "src/ok.rs"},
+                "tool_response": {}
+            }),
+        ),
+        json!({})
+    );
+    assert_eq!(
+        project.hook(
+            &["hook-gemini", "after-edit"],
+            &json!({
+                "hook_event_name": "AfterTool",
+                "tool_name": "write_file",
+                "cwd": root,
+                "tool_input": {"file_path": "src/broken.rs"},
+                "tool_response": {"error": "write failed"}
+            }),
+        ),
+        json!({})
+    );
+
+    // 4. `init --remove --agent gemini` removes all 4 hooks and keeps `"theme": "Dracula"`.
+    project.success(&["init", "--remove", "--agent", "gemini"]);
+    let left: Value = serde_json::from_str(&project.read(".gemini/settings.json")).unwrap();
+    assert_eq!(left, json!({"theme": "Dracula"}));
+}
+
+#[cfg(unix)]
+#[test]
+fn windsurf_and_kiro_hooks_init_execute_doctor_and_remove() {
+    let project = project();
+    let root = &project.root;
+
+    // 1. Dry-run previews both Windsurf and Kiro hook files without writing anything.
+    let dry = project.success(&[
+        "init",
+        "--dry-run",
+        "--hooks",
+        "--agent",
+        "windsurf",
+        "--agent",
+        "kiro",
+    ]);
+    assert!(dry.contains("[create] .windsurf/hooks.json"), "{dry}");
+    assert!(
+        dry.contains("[create] .windsurf/rules/justless.md"),
+        "{dry}"
+    );
+    assert!(dry.contains("[create] .kiro/hooks/justless.json"), "{dry}");
+    assert!(dry.contains("[create] .kiro/steering/justless.md"), "{dry}");
+    assert!(!root.join(".windsurf").exists());
+    assert!(!root.join(".kiro").exists());
+    assert!(!root.join(".justless").exists());
+
+    // 2. `init --hooks` writes both configs and is idempotent on repeat.
+    project.success(&["init", "--hooks", "--agent", "windsurf", "--agent", "kiro"]);
+    let ws_cfg: Value = serde_json::from_str(&project.read(".windsurf/hooks.json")).unwrap();
+    assert_eq!(
+        ws_cfg["hooks"]["pre_read_code"],
+        json!([{"command": "justless hook-windsurf before-read", "show_output": true}])
+    );
+    assert_eq!(
+        ws_cfg["hooks"]["post_read_code"],
+        json!([{"command": "justless hook-windsurf after-read", "show_output": false}])
+    );
+    assert_eq!(
+        ws_cfg["hooks"]["post_write_code"],
+        json!([{"command": "justless hook-windsurf after-edit", "show_output": true}])
+    );
+
+    let kiro_cfg: Value = serde_json::from_str(&project.read(".kiro/hooks/justless.json")).unwrap();
+    assert_eq!(kiro_cfg["version"], "v1");
+    assert_eq!(
+        kiro_cfg["hooks"]["SessionStart"],
+        json!([{"command": "justless hook-kiro session-start"}])
+    );
+    assert_eq!(
+        kiro_cfg["hooks"]["PreToolUse"],
+        json!([{"command": "justless hook-kiro before-read", "matcher": "read"}])
+    );
+
+    // 3. Windsurf runtime hooks:
+    //    - `before-read`: exit 2 + outline on stderr; exact 1-shot retry exits 0.
+    let big = synthetic_rust_file(35, 21);
+    project.write("src/big.rs", &big);
+    let ws_read = json!({
+        "agent_action_name": "pre_read_code",
+        "trajectory_id": "ws-traj-1",
+        "tool_info": {"file_path": root.join("src/big.rs")}
+    });
+    let ws_deny = project.hook_output(&["hook-windsurf", "before-read"], &ws_read);
+    assert_eq!(ws_deny.status.code(), Some(2));
+    let ws_err = String::from_utf8_lossy(&ws_deny.stderr);
+    assert!(
+        ws_err.contains("Justless outline of src/big.rs") && ws_err.contains("function func_0"),
+        "{ws_err}"
+    );
+    assert!(root.join(".justless/windsurf-reads").is_dir());
+
+    let ws_retry = project.hook_output(&["hook-windsurf", "before-read"], &ws_read);
+    assert_eq!(ws_retry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ws_retry.stderr).is_empty());
+
+    //    - `after-read`: records read in history for `resume` when `.justless/` exists.
+    let ws_after = project.hook_output(
+        &["hook-windsurf", "after-read"],
+        &json!({
+            "agent_action_name": "post_read_code",
+            "trajectory_id": "ws-traj-1",
+            "tool_info": {"file_path": root.join("src/main.rs")}
+        }),
+    );
+    assert_eq!(ws_after.status.code(), Some(0));
+    let resume = project.success(&["resume"]);
+    assert!(resume.contains("src/main.rs"), "{resume}");
+
+    //    - `after-edit`: non-blocking syntax check (exits 0, writes note to stderr on parse error).
+    project.write("src/bad.rs", "pub fn broken(x: i32 -> i32 { x }\n");
+    let ws_edit = project.hook_output(
+        &["hook-windsurf", "after-edit"],
+        &json!({
+            "agent_action_name": "post_write_code",
+            "tool_info": {"file_path": root.join("src/bad.rs")}
+        }),
+    );
+    assert_eq!(ws_edit.status.code(), Some(0));
+    let ws_edit_err = String::from_utf8_lossy(&ws_edit.stderr);
+    assert!(
+        ws_edit_err.contains("Justless parse check:") && ws_edit_err.contains("src/bad.rs"),
+        "{ws_edit_err}"
+    );
+    // Clean file produces empty stderr and exit 0.
+    let ws_clean = project.hook_output(
+        &["hook-windsurf", "after-edit"],
+        &json!({
+            "agent_action_name": "post_write_code",
+            "tool_info": {"file_path": root.join("src/main.rs")}
+        }),
+    );
+    assert_eq!(ws_clean.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ws_clean.stderr).is_empty());
+    fs::remove_file(root.join("src/bad.rs")).unwrap();
+
+    // 4. Kiro runtime hooks:
+    //    - `session-start`: prints `startup(workspace)` resume + code-graph readiness brief to stdout.
+    let kiro_start = project.hook_output(
+        &["hook-kiro", "session-start"],
+        &json!({"hook_event_name": "SessionStart", "cwd": root}),
+    );
+    assert_eq!(kiro_start.status.code(), Some(0));
+    let kiro_start_out = String::from_utf8_lossy(&kiro_start.stdout);
+    assert!(
+        kiro_start_out.contains("resume` lists earlier runs and reads.")
+            && kiro_start_out.contains("Graph:"),
+        "{kiro_start_out}"
+    );
+
+    //    - `before-read`: exit 2 + outline on stderr; exact 1-shot retry exits 0.
+    let kiro_read = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "kiro-s1",
+        "cwd": root,
+        "tool_name": "read",
+        "tool_input": {"path": "src/big.rs"}
+    });
+    let kiro_deny = project.hook_output(&["hook-kiro", "before-read"], &kiro_read);
+    assert_eq!(kiro_deny.status.code(), Some(2));
+    let kiro_err = String::from_utf8_lossy(&kiro_deny.stderr);
+    assert!(
+        kiro_err.contains("Justless outline of src/big.rs") && kiro_err.contains("function func_0"),
+        "{kiro_err}"
+    );
+    assert!(root.join(".justless/kiro-reads").is_dir());
+
+    let kiro_retry = project.hook_output(&["hook-kiro", "before-read"], &kiro_read);
+    assert_eq!(kiro_retry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&kiro_retry.stderr).is_empty());
+
+    //    - Unknown mode and `JUSTLESS_DISABLE=1` fail open with exit 0.
+    let unknown = project.hook_output(&["hook-kiro", "unknown-mode"], &json!({}));
+    assert_eq!(unknown.status.code(), Some(0));
+    let disabled = project
+        .command(&["hook-kiro", "before-read"])
+        .env("JUSTLESS_DISABLE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let disabled_out = disabled.wait_with_output().unwrap();
+    assert_eq!(disabled_out.status.code(), Some(0));
+    assert!(disabled_out.stdout.is_empty() && disabled_out.stderr.is_empty());
+
+    // 5. `doctor` validates both Windsurf and Kiro hook files cleanly.
+    let doctor_out = String::from_utf8_lossy(&project.cli(&["doctor"]).stdout).into_owned();
+    assert!(
+        doctor_out.contains("✓ Hooks: .windsurf/hooks.json has all 3 Justless hooks"),
+        "{doctor_out}"
+    );
+    assert!(
+        doctor_out.contains("✓ Hooks: .kiro/hooks/justless.json has both Justless hooks"),
+        "{doctor_out}"
+    );
+
+    // 6. `init --remove` cleanly undoes both Windsurf and Kiro (files & created dirs).
+    project.success(&["init", "--remove"]);
+    assert!(!root.join(".windsurf").exists());
+    assert!(!root.join(".kiro").exists());
 }

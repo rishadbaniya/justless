@@ -8,6 +8,7 @@ pub mod global;
 pub mod mcp;
 pub mod opencode;
 pub mod postroute;
+pub mod read_gate;
 pub mod rewrite;
 pub mod shellread;
 pub mod uninstall;

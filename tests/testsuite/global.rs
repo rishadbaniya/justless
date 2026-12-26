@@ -97,6 +97,7 @@ impl Lab {
             .env_remove("JUSTLESS_TEST_AGY_HOME")
             .env_remove("JUSTLESS_TEST_CURSOR_CONFIG_DIR")
             .env_remove("JUSTLESS_TEST_GEMINI_CONFIG_DIR")
+            .env_remove("JUSTLESS_TEST_WINDSURF_CONFIG_DIR")
             .env_remove("GEMINI_CONFIG_DIR")
             .env_remove("GEMINI_CLI_HOME")
             .env(
@@ -2004,6 +2005,14 @@ fn global_cursor_hooks_serve_each_project_once_and_remove_cleanly() {
         hooks["hooks"]["sessionStart"],
         json!([{"command": "justless hook-cursor session-start --global", "timeout": 60}])
     );
+    assert_eq!(
+        hooks["hooks"]["beforeReadFile"],
+        json!([{"command": "justless hook-cursor before-read --global", "timeout": 5}])
+    );
+    assert_eq!(
+        hooks["hooks"]["preCompact"],
+        json!([{"command": "justless hook-cursor pre-compact --global", "timeout": 10}])
+    );
     let again = lab.run(&lab.base, &words("init --global --agent cursor"));
     has(&again, "already has the global Cursor hooks");
     assert_eq!(fs::read_to_string(&cursor).unwrap(), installed);
@@ -2112,7 +2121,7 @@ fn global_cursor_hooks_serve_each_project_once_and_remove_cleanly() {
     let doctor =
         |cwd: &Path| String::from_utf8(lab.output(cwd, &["doctor"], None, &[]).stdout).unwrap();
     let report = doctor(&plain);
-    has(&report, "Global hooks for Cursor: 2 handlers in ");
+    has(&report, "Global hooks for Cursor: 4 handlers in ");
     has(&report, "The global Cursor hooks serve this project");
     has(&report, "✓ Hooks: the global Cursor hooks in ");
     has(&doctor(&own), "own Cursor hooks take precedence");
@@ -2121,7 +2130,7 @@ fn global_cursor_hooks_serve_each_project_once_and_remove_cleanly() {
 
     // A file nobody edited since is restored byte for byte.
     let dry = lab.run(&lab.base, &words("init --remove --global --dry-run"));
-    has(&dry, "hooks.json: remove 2 hooks");
+    has(&dry, "hooks.json: remove 4 hooks");
     assert_eq!(fs::read_to_string(&cursor).unwrap(), installed);
     lab.run(&lab.base, &words("init --remove --global"));
     assert_eq!(fs::read_to_string(&cursor).unwrap(), original);
@@ -2227,6 +2236,17 @@ fn global_gemini_hooks_serve_each_project_once_and_remove_cleanly() {
             {"matcher": "^run_shell_command$", "hooks": [{"type": "command",
                 "name": "justless-before-command",
                 "command": "justless hook-gemini before-command --global", "timeout": 5000}]},
+            {"matcher": "^read_file$", "hooks": [{"type": "command",
+                "name": "justless-before-read",
+                "command": "justless hook-gemini before-read --global", "timeout": 5000}]},
+        ])
+    );
+    assert_eq!(
+        settings["hooks"]["AfterTool"],
+        json!([
+            {"matcher": "^(write_file|replace)$", "hooks": [{"type": "command",
+                "name": "justless-after-edit",
+                "command": "justless hook-gemini after-edit --global", "timeout": 5000}]},
         ])
     );
     assert_eq!(
@@ -2349,7 +2369,7 @@ fn global_gemini_hooks_serve_each_project_once_and_remove_cleanly() {
     let doctor =
         |cwd: &Path| String::from_utf8(lab.output(cwd, &["doctor"], None, &[]).stdout).unwrap();
     let report = doctor(&plain);
-    has(&report, "Global hooks for Gemini CLI: 2 handlers in ");
+    has(&report, "Global hooks for Gemini CLI: 4 handlers in ");
     has(&report, "The global Gemini CLI hooks serve this project");
     has(&report, "✓ Hooks: the global Gemini CLI hooks in ");
     has(&doctor(&own), "own Gemini CLI hooks take precedence");
@@ -2358,7 +2378,7 @@ fn global_gemini_hooks_serve_each_project_once_and_remove_cleanly() {
 
     // A file nobody edited since is restored byte for byte.
     let dry = lab.run(&lab.base, &words("init --remove --global --dry-run"));
-    has(&dry, "settings.json: remove 2 hooks");
+    has(&dry, "settings.json: remove 4 hooks");
     assert_eq!(fs::read_to_string(&gemini).unwrap(), installed);
     lab.run(&lab.base, &words("init --remove --global"));
     assert_eq!(fs::read_to_string(&gemini).unwrap(), original);
@@ -2445,7 +2465,7 @@ fn global_setup_finds_gemini_cli_apart_from_antigravity_cli_in_the_gemini_folder
     let dry = lab.run(&lab.base, &words("init --remove --global --dry-run"));
     has(
         &dry,
-        "settings.json: remove 2 hooks and delete the file, which held nothing else",
+        "settings.json: remove 4 hooks and delete the file, which held nothing else",
     );
     has(&dry, "hooks.json: remove 7 hooks and delete the file");
     lab.run(&lab.base, &words("init --remove --global"));
@@ -2481,7 +2501,7 @@ fn global_setup_finds_gemini_cli_apart_from_antigravity_cli_in_the_gemini_folder
     assert!(!output.status.success());
     has(
         &text(&output.stderr),
-        "--agent cursor, --agent gemini or --agent opencode",
+        "--agent cursor, --agent gemini, --agent opencode or --agent windsurf",
     );
     // Named there, both clients get ~/.gemini from setup, and removal takes the
     // files and the folders it created back.
@@ -2595,7 +2615,7 @@ fn global_gemini_respects_gemini_cli_home() {
     let report = lab.output(&plain, &["doctor"], None, &env);
     has(
         &text(&report.stdout),
-        "Global hooks for Gemini CLI: 2 handlers in ",
+        "Global hooks for Gemini CLI: 4 handlers in ",
     );
     has(&text(&report.stdout), &gemini.display().to_string());
 
@@ -3132,4 +3152,197 @@ fn mcp_install_global_supports_claude_cursor_codex_and_gemini() {
         &text(&unsupported.stderr),
         "does not have a user-level MCP config supported by --global",
     );
+}
+
+#[test]
+fn global_windsurf_hooks_serve_each_project_once_and_remove_cleanly() {
+    let lab = Lab::new();
+    let windsurf = lab.home.join(".codeium/windsurf/hooks.json");
+    fs::create_dir_all(windsurf.parent().unwrap()).unwrap();
+    let original = concat!(
+        "{\n  \"hooks\": {\n",
+        "    \"pre_run_command\": [{\"command\": \"my-guard\"}]\n  }\n}\n",
+    );
+    fs::write(&windsurf, original).unwrap();
+
+    let plain = lab.project("plain", "");
+    let opted = lab.project("opted", "global_hooks = false\n");
+    let own = lab.project("own", "");
+    lab.run(&own, &words("init --hooks --agent windsurf"));
+    let loose = lab.base.join("loose");
+    fs::create_dir_all(&loose).unwrap();
+    let inside = project_in(&lab.home.join(".codeium/windsurf/proj"));
+
+    let big: String = (0..700)
+        .map(|i| format!("pub fn ws_fn_{i:03}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect();
+    for dir in [&plain, &opted, &own, &loose, &inside] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/big.rs"), &big).unwrap();
+    }
+
+    // Auto-detection picks up `~/.codeium/windsurf` and merges hooks while keeping user entries.
+    let dry = lab.run(&lab.base, &words("init --global --dry-run"));
+    has(&dry, &format!("[update] {}\n", windsurf.display()));
+    let setup = lab.run(&lab.base, &["init", "--global"]);
+    has(&setup, &format!("Updated {}", windsurf.display()));
+    let installed = fs::read_to_string(&windsurf).unwrap();
+    let hooks: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(
+        hooks["hooks"]["pre_run_command"],
+        json!([{"command": "my-guard"}])
+    );
+    assert_eq!(
+        hooks["hooks"]["pre_read_code"],
+        json!([{"command": "justless hook-windsurf before-read --global", "show_output": true}])
+    );
+    assert_eq!(
+        hooks["hooks"]["post_read_code"],
+        json!([{"command": "justless hook-windsurf after-read --global", "show_output": false}])
+    );
+    assert_eq!(
+        hooks["hooks"]["post_write_code"],
+        json!([{"command": "justless hook-windsurf after-edit --global", "show_output": true}])
+    );
+    let again = lab.run(&lab.base, &words("init --global --agent windsurf"));
+    has(&again, "already has the global Windsurf hooks");
+
+    // Global `before-read` outlines large workspace file with exit code 2 + stderr,
+    // and immediate exact retry exits 0.
+    let read_payload = |file: &Path, traj: &str| {
+        json!({
+            "agent_action_name": "pre_read_code",
+            "trajectory_id": traj,
+            "tool_info": {"file_path": file}
+        })
+    };
+    let first = lab.output(
+        &lab.base,
+        &["hook-windsurf", "before-read", "--global"],
+        Some(&read_payload(&plain.join("src/big.rs"), "traj-1")),
+        &[],
+    );
+    assert_eq!(first.status.code(), Some(2), "{}", text(&first.stderr));
+    has(&text(&first.stderr), "Justless outline of src/big.rs");
+    assert!(plain.join(".justless/windsurf-reads").is_dir());
+    assert!(!lab.home.join(".justless").exists());
+
+    let retry = lab.output(
+        &lab.base,
+        &["hook-windsurf", "before-read", "--global"],
+        Some(&read_payload(&plain.join("src/big.rs"), "traj-1")),
+        &[],
+    );
+    assert_eq!(retry.status.code(), Some(0), "{}", text(&retry.stderr));
+    assert!(text(&retry.stderr).is_empty());
+
+    // Opted-out, project-hooked, unmarked, and client-config directories exit 0 (no-op).
+    for dir in [&opted, &own, &loose, &inside] {
+        let out = lab.output(
+            &lab.base,
+            &["hook-windsurf", "before-read", "--global"],
+            Some(&read_payload(&dir.join("src/big.rs"), "traj-skip")),
+            &[],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected global Windsurf hook to skip {}: {}",
+            dir.display(),
+            text(&out.stderr)
+        );
+        assert!(text(&out.stdout).is_empty() && text(&out.stderr).is_empty());
+    }
+    assert!(!opted.join(".justless").exists());
+    assert!(!inside.join(".justless").exists());
+
+    // `JUSTLESS_DISABLE=1` exits 0 with no output.
+    let off = lab.output(
+        &lab.base,
+        &["hook-windsurf", "before-read", "--global"],
+        Some(&read_payload(&plain.join("src/big.rs"), "traj-off")),
+        &[("JUSTLESS_DISABLE", "1")],
+    );
+    assert_eq!(off.status.code(), Some(0));
+    assert!(text(&off.stdout).is_empty() && text(&off.stderr).is_empty());
+
+    // `doctor` reports global Windsurf hooks read-only.
+    let user = tree(&lab.home.join(".codeium/windsurf"));
+    let doctor =
+        |cwd: &Path| String::from_utf8(lab.output(cwd, &["doctor"], None, &[]).stdout).unwrap();
+    let report = doctor(&plain);
+    has(&report, "Global hooks for Windsurf: 3 handlers in ");
+    has(&report, "The global Windsurf hooks serve this project");
+    has(&report, "✓ Hooks: the global Windsurf hooks in ");
+    has(&doctor(&own), "own Windsurf hooks take precedence");
+    has(&doctor(&opted), "sets global_hooks = false");
+    assert_eq!(tree(&lab.home.join(".codeium/windsurf")), user);
+
+    // Removal restores byte-for-byte.
+    let dry_rm = lab.run(&lab.base, &words("init --remove --global --dry-run"));
+    has(&dry_rm, "hooks.json: remove 3 hooks");
+    lab.run(&lab.base, &words("init --remove --global --agent windsurf"));
+    assert_eq!(fs::read_to_string(&windsurf).unwrap(), original);
+
+    // `JUSTLESS_TEST_WINDSURF_CONFIG_DIR` overrides user directory and `outside()` protects it.
+    let custom = lab.base.join("custom-windsurf");
+    let env = [(
+        "JUSTLESS_TEST_WINDSURF_CONFIG_DIR",
+        custom.to_str().unwrap(),
+    )];
+    let custom_setup = lab.output(
+        &lab.base,
+        &["init", "--global", "--agent", "windsurf"],
+        None,
+        &env,
+    );
+    assert!(
+        custom_setup.status.success(),
+        "{}",
+        text(&custom_setup.stderr)
+    );
+    assert!(custom.join("hooks.json").is_file());
+    let custom_proj = project_in(&custom.join("nested-proj"));
+    fs::create_dir_all(custom_proj.join("src")).unwrap();
+    fs::write(custom_proj.join("src/big.rs"), &big).unwrap();
+    let skipped_custom = lab.output(
+        &lab.base,
+        &["hook-windsurf", "before-read", "--global"],
+        Some(&read_payload(&custom_proj.join("src/big.rs"), "traj-c")),
+        &env,
+    );
+    assert_eq!(skipped_custom.status.code(), Some(0));
+    assert!(!custom_proj.join(".justless").exists());
+    let custom_rm = lab.output(
+        &lab.base,
+        &["init", "--remove", "--global", "--agent", "windsurf"],
+        None,
+        &env,
+    );
+    assert!(custom_rm.status.success(), "{}", text(&custom_rm.stderr));
+    assert!(!custom.join("hooks.json").exists());
+    assert!(custom_proj.is_dir());
+
+    // A fresh Windsurf config dir created by setup is removed when empty.
+    let fresh_ws = lab.base.join("fresh-windsurf");
+    let fresh_env = [(
+        "JUSTLESS_TEST_WINDSURF_CONFIG_DIR",
+        fresh_ws.to_str().unwrap(),
+    )];
+    let created = lab.output(
+        &lab.base,
+        &["init", "--global", "--agent", "windsurf"],
+        None,
+        &fresh_env,
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    assert!(fresh_ws.join("hooks.json").is_file());
+    let cleaned = lab.output(
+        &lab.base,
+        &["init", "--remove", "--global", "--agent", "windsurf"],
+        None,
+        &fresh_env,
+    );
+    assert!(cleaned.status.success(), "{}", text(&cleaned.stderr));
+    assert!(!fresh_ws.exists());
 }

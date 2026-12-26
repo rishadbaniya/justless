@@ -365,7 +365,7 @@ fn cli() -> Command<'static> {
                     Arg::new("global")
                         .long("global")
                         .conflicts_with_all(&["hooks", "mcp", "statusline", "purge"])
-                        .help("Install user-level Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI and OpenCode hooks that work in every project; with --remove, remove them"),
+                        .help("Install user-level Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI, OpenCode and Windsurf hooks that work in every project; with --remove, remove them"),
                 ),
         )
         .subcommand(exec::command())
@@ -461,18 +461,27 @@ fn cli() -> Command<'static> {
             }),
         )
         // No value list here: an unknown mode must still reach the no-op handler.
-        // Copilot has no user-level hook file for `init --global` to write.
-        .subcommands(["hook-cursor", "hook-gemini", "hook-copilot"].map(|name| {
-            let command = Command::new(name).hide(true).arg(Arg::new("mode"));
-            if name == "hook-copilot" {
-                return command;
-            }
-            command.arg(
-                Arg::new("global")
-                    .long("global")
-                    .help("Installed by init --global: find the project from the input's folder"),
-            )
-        }))
+        // Copilot and Kiro have no user-level hook file for `init --global` to write.
+        .subcommands(
+            [
+                "hook-cursor",
+                "hook-gemini",
+                "hook-copilot",
+                "hook-windsurf",
+                "hook-kiro",
+            ]
+            .map(|name| {
+                let command = Command::new(name).hide(true).arg(Arg::new("mode"));
+                if matches!(name, "hook-copilot" | "hook-kiro") {
+                    return command;
+                }
+                command.arg(
+                    Arg::new("global")
+                        .long("global")
+                        .help("Installed by init --global: find the project from the input's folder"),
+                )
+            }),
+        )
 }
 
 /// The `--root` values given before the subcommand. Clap copies a global
@@ -539,6 +548,13 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
         && let Some(client) = name.strip_prefix("hook-")
         && rewrite::disabled()
     {
+        if matches!(client, "windsurf" | "kiro") {
+            let _ = std::io::copy(
+                &mut std::io::Read::take(std::io::stdin(), 8 * 1024 * 1024),
+                &mut std::io::sink(),
+            );
+            return Ok(0);
+        }
         rewrite::pass(
             agents::Agent::parse(client)?,
             sub.value_of("mode").unwrap_or_default(),
@@ -548,16 +564,24 @@ fn dispatch(matches: &ArgMatches) -> Result<i32> {
     // A user-level hook finds its project from the input, not from where it runs.
     if let Some((
         name @ ("hook-claude" | "hook-codex" | "hook-agy" | "hook-cursor" | "hook-gemini"
-        | "hook-opencode"),
+        | "hook-opencode" | "hook-windsurf"),
         sub,
     )) = matches.subcommand()
         && sub.is_present("global")
     {
-        global::run_hook(
+        return Ok(global::run_hook(
             agents::Agent::parse(&name[5..])?,
             sub.value_of("mode").unwrap_or_default(),
-        );
-        return Ok(0);
+        ));
+    }
+    // Windsurf Cascade and Kiro use exit code 2 + stderr to block and exit 0 to allow;
+    // any missing workspace, unknown mode or error fails open with exit 0.
+    if let Some((name @ ("hook-windsurf" | "hook-kiro"), sub)) = matches.subcommand() {
+        return Ok(agents::run_exit_hook(
+            root,
+            agents::Agent::parse(&name[5..])?,
+            sub.value_of("mode").unwrap_or_default(),
+        ));
     }
     // Cursor, Gemini CLI and Copilot block a tool call when its hook fails, so these
     // handlers answer every error, including a missing workspace, with a no-op.

@@ -503,7 +503,7 @@ fn catalog() -> Vec<(String, Kind, Agent)> {
                     group: agent == Agent::Agy,
                     status_line: agent == Agent::Claude,
                     servers: None,
-                    versioned: matches!(agent, Agent::Cursor | Agent::Copilot),
+                    versioned: matches!(agent, Agent::Cursor | Agent::Copilot | Agent::Kiro),
                     global: false,
                 }),
             };
@@ -1506,20 +1506,24 @@ fn strip_json(key: &str, rules: JsonRules, text: &str, keep: &Keep) -> Result<Sc
         .map(String::as_str)
         .filter(|name| !removed.contains(name))
         .collect();
-    // Setup creates a Cursor or Copilot hook file with `"version": 1`.
-    let outcome =
-        if left.is_empty() || rules.versioned && left == ["version"] && root["version"] == 1 {
-            Outcome::Delete
-        } else {
-            let edited = json_edit::delete(text, &paths).with_context(|| format!("edit {key}"))?;
-            let mut expected = config.clone();
-            json_edit::delete_value(&mut expected, &paths);
-            ensure!(
-                serde_json::from_str::<Value>(&edited).ok() == Some(expected),
-                "could not edit {key} without changing its other settings"
-            );
-            Outcome::Write(edited)
-        };
+    // Setup creates Cursor/Copilot hook files with `"version": 1` and Kiro with
+    // `"version": "v1"`.
+    let outcome = if left.is_empty()
+        || rules.versioned
+            && left == ["version"]
+            && (root["version"] == 1 || root["version"] == "v1")
+    {
+        Outcome::Delete
+    } else {
+        let edited = json_edit::delete(text, &paths).with_context(|| format!("edit {key}"))?;
+        let mut expected = config.clone();
+        json_edit::delete_value(&mut expected, &paths);
+        ensure!(
+            serde_json::from_str::<Value>(&edited).ok() == Some(expected),
+            "could not edit {key} without changing its other settings"
+        );
+        Outcome::Write(edited)
+    };
     Ok(Scan {
         found: Some(Found { what, outcome }),
         leftover,
@@ -1796,6 +1800,8 @@ mod tests {
             ".cursor/hooks.json",
             ".gemini/settings.json",
             ".github/hooks/justless.json",
+            ".windsurf/hooks.json",
+            ".kiro/hooks/justless.json",
             ".mcp.json",
             ".cursor/mcp.json",
             ".vscode/mcp.json",
@@ -1911,6 +1917,7 @@ mod tests {
         }
 
         assert!(root.join(".windsurf/rules/justless.md").is_file());
+        assert!(root.join(".windsurf/hooks.json").is_file());
         assert!(root.join(".clinerules/justless.md").is_file());
         assert!(root.join(".cline/mcp.json").is_file());
         assert!(root.join(".roo/rules/justless.md").is_file());
@@ -1918,6 +1925,7 @@ mod tests {
         remove(&ws, None, false, true).unwrap();
 
         assert!(!root.join(".windsurf/rules").exists());
+        assert!(!root.join(".windsurf/hooks.json").exists());
         assert_eq!(
             fs::read_to_string(root.join(".windsurf/keep.txt")).unwrap(),
             "keep\n"
