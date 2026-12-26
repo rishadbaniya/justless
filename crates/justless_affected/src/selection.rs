@@ -2844,7 +2844,7 @@ fn plan_runner(
     // File-level triggers for files under this runner.
     for (file, _) in &analysis.files {
         let deleted = analysis.deleted.contains(file);
-        if !(runner.contains(file) || !file.contains('/')) {
+        if !runner.contains(file) && file.contains('/') {
             continue;
         }
         if let Some(reason) = file_trigger(workspace, index, runner, file) {

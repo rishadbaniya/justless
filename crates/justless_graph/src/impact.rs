@@ -3045,7 +3045,7 @@ fn extract_ruby_string(rest: &str) -> Option<&str> {
             && let Some(end) = after.find(q)
         {
             let body = &after[..end];
-            if !body.is_empty() && !(q == '"' && body.contains("#{")) {
+            if !(body.is_empty() || (q == '"' && body.contains("#{"))) {
                 return Some(body);
             }
         }

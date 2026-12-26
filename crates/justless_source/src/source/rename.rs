@@ -1750,7 +1750,7 @@ fn polyglot_file_import_status(
                     if contains_ident_word(stmt, old_name) {
                         status.relevant = true;
                         status.direct_import = true;
-                    } else if !(stmt.contains(" show ") && !stmt.contains(old_name)) {
+                    } else if !stmt.contains(" show ") || stmt.contains(old_name) {
                         status.relevant = true;
                     }
                 }

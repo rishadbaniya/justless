@@ -5333,7 +5333,7 @@ my_app 1.0.0
         assert!(
             tree.nodes
                 .iter()
-                .all(|n| !(n.deduped && !n.children.is_empty())),
+                .all(|n| !n.deduped || n.children.is_empty()),
             "no deduped `(...)` node may hold expanded children: {:?}",
             tree.nodes
                 .iter()

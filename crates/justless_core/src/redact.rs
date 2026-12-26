@@ -825,7 +825,7 @@ fn generic(value: &[u8], minimum: f64, context: Context) -> bool {
         && (key_prefixed(value)
             || !TEMPLATE.is_match(value) && !TEMPLATE.is_match(context.untrimmed))
         && !path_shaped(value)
-        && !(identifier_chain(value) && !key_prefixed(value))
+        && (!identifier_chain(value) || key_prefixed(value))
         && (context.quoted || !CODE.is_match(context.untrimmed) && !CODE.is_match(value))
         && !(context.colon && !context.quoted && type_name(value))
 }

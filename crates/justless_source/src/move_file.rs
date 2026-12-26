@@ -2042,8 +2042,8 @@ fn py_references<'t>(nodes: &PyNodes<'t>, text: &str, name: &str) -> Vec<tree_si
                         .child_by_field_name(field)
                         .is_some_and(|child| child.id() == ident.id())
                 };
-                !(parent.kind() == "attribute" && field("attribute"))
-                    && !(parent.kind() == "keyword_argument" && field("name"))
+                !((parent.kind() == "attribute" && field("attribute"))
+                    || (parent.kind() == "keyword_argument" && field("name")))
             })
         })
         .collect()

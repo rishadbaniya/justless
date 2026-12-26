@@ -367,7 +367,6 @@ pub fn print_sessions(found: Option<&Sessions>, days: u64) {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
 

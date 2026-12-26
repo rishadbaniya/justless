@@ -1941,7 +1941,7 @@ fn normalize_chunk(chunk: &str) -> Cow<'_, str> {
     }
 
     // Fast path: plain text with no digits, no `=`/`:` key-value/IPv6 IDs, and no UUID-length dashes needs zero regexes.
-    if !has_digit && !has_eq && !has_colon && !(has_dash && chunk.len() >= 36) {
+    if !(has_digit || has_eq || has_colon || (has_dash && chunk.len() >= 36)) {
         return Cow::Borrowed(chunk);
     }
 
@@ -2071,7 +2071,8 @@ fn replace_hex_ids(text: &str) -> Cow<'_, str> {
             }
             let tok_len = i - start;
             if tok_len >= 7
-                && ((has_digit && has_alpha) || (tok_len >= 16 && has_digit))
+                && has_digit
+                && (has_alpha || tok_len >= 16)
                 && is_word_boundary_before(text, start)
                 && is_word_boundary_after(text, i)
             {

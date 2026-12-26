@@ -773,7 +773,6 @@ fn counts(ranking: &Ranking, shown: usize, limit: Option<usize>) -> String {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 fn render_text(ranking: &Ranking, budget: usize) -> String {
     render_text_with_graph(ranking, None, false, budget).0
 }
@@ -952,7 +951,6 @@ fn cut(words: &[String], limit: usize) -> (&[String], usize) {
     (&words[..kept], words.len() - kept)
 }
 
-#[cfg(test)]
 #[cfg(test)]
 fn render_json(question: &str, ranking: &Ranking, budget: usize) -> Result<String> {
     Ok(render_json_with_graph(question, ranking, None, budget)?.0)

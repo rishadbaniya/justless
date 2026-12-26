@@ -928,10 +928,10 @@ fn structural_priority(rel_path: &str, snapshot: &Snapshot, rows: &[Row]) -> (u8
     let real_decls = rows
         .iter()
         .filter(|row| {
-            !matches!(
+            !(matches!(
                 row.kind.as_str(),
                 "import" | "imports" | "modules" | "constants" | "text"
-            ) && !(row.kind == "module" && row.signature.ends_with(" inner)"))
+            ) || (row.kind == "module" && row.signature.ends_with(" inner)")))
         })
         .count();
     let non_text = rows.iter().filter(|row| row.kind != "text").count();

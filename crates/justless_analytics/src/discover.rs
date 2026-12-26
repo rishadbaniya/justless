@@ -1818,7 +1818,7 @@ fn scan_gemini_in(
                                 && let Some((_, command, call_ts, at)) = pending_fc.remove(idx)
                             {
                                 let ts = msg_ts.or(call_ts);
-                                let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms))
+                                let Some(place) = at.filter(|_| ts.is_none_or(|t| t >= since_ms))
                                 else {
                                     continue;
                                 };
@@ -2292,7 +2292,7 @@ fn scan_cursor_in(
                             };
                             if let Some((command, call_ts, at)) = matched {
                                 let ts = line_ts.or(call_ts);
-                                let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms))
+                                let Some(place) = at.filter(|_| ts.is_none_or(|t| t >= since_ms))
                                 else {
                                     continue;
                                 };
@@ -2373,7 +2373,7 @@ fn scan_cursor_in(
                 };
                 if let Some((command, call_ts, at)) = matched {
                     let ts = line_ts.or(call_ts);
-                    if let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms)) {
+                    if let Some(place) = at.filter(|_| ts.is_none_or(|t| t >= since_ms)) {
                         let content = if !entry["content"].is_null() {
                             &entry["content"]
                         } else {
@@ -2414,7 +2414,7 @@ fn scan_cursor_in(
                             if let Some(output) = immediate {
                                 if let Some(place) = at
                                     .as_ref()
-                                    .filter(|_| !line_ts.is_some_and(|t| t < since_ms))
+                                    .filter(|_| line_ts.is_none_or(|t| t >= since_ms))
                                 {
                                     record_cursor_output(
                                         &mut cov,
@@ -2446,7 +2446,7 @@ fn scan_cursor_in(
                     };
                     if let Some((command, call_ts, at)) = matched {
                         let ts = line_ts.or(call_ts);
-                        if let Some(place) = at.filter(|_| !ts.is_some_and(|t| t < since_ms)) {
+                        if let Some(place) = at.filter(|_| ts.is_none_or(|t| t >= since_ms)) {
                             let output = extract_output_text(&entry["output"])
                                 .or_else(|| extract_output_text(&entry["result"]))
                                 .or_else(|| extract_output_text(&entry["content"]))
@@ -2477,7 +2477,7 @@ fn scan_cursor_in(
                 };
                 if let Some(command) = extract_command_from_args(args_val)
                     && let Some(place) = &line_place
-                    && !line_ts.is_some_and(|t| t < since_ms)
+                    && line_ts.is_none_or(|t| t >= since_ms)
                     && let Some(output) = extract_output_text(&tfd["result"])
                 {
                     record_cursor_output(
