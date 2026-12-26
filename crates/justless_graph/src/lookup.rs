@@ -15,7 +15,7 @@ mod snippet;
 mod store;
 mod tokens;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -23,9 +23,12 @@ use anyhow::{Result, anyhow};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Value, json};
 
+use crate::index::Index;
+use crate::map;
 use chunks::Class;
 use justless_core::workspace::{Invocation, Location, Workspace};
 use justless_state::capture::{self, Stream};
+use justless_syntax::rust_syntax::{HttpMethod, Kind, normalize_route_template};
 use score::{Part, Picked, Scores};
 use tokens::Question;
 
@@ -106,6 +109,7 @@ pub struct Options {
 
 /// One ranked place. For a log result, `location.file` is the run ID and
 /// `run` names the run and stream.
+#[derive(Clone)]
 pub struct Hit {
     pub source: Source,
     pub location: Location,
@@ -151,19 +155,1038 @@ struct Candidate {
 
 /// Ranks chunks for `question`, refreshing the lookup store first.
 pub fn rank(workspace: &Workspace, question: &str, options: &Options) -> Result<Ranking> {
+    let (ranking, _, _) = rank_with_routes(workspace, question, options)?;
+    Ok(ranking)
+}
+
+fn rank_with_routes(
+    workspace: &Workspace,
+    raw_question: &str,
+    options: &Options,
+) -> Result<(Ranking, Option<Index>, Vec<usize>)> {
     let question =
-        Question::parse(question).ok_or_else(|| anyhow!("enter a question or keywords"))?;
+        Question::parse(raw_question).ok_or_else(|| anyhow!("enter a question or keywords"))?;
     let loaded = store::load(workspace, options.logs)?;
     // Postings are read only while scoring, so damage there shows up here.
-    match rank_in(workspace, &loaded, &question, options) {
+    let mut ranking = match rank_in(workspace, &loaded, &question, options) {
         Err(error) if segment::is_corrupt(&error) => {
             drop(loaded);
             eprintln!("lookup index was damaged and has been rebuilt");
             let loaded = store::rebuild(workspace, options.logs)?;
-            rank_in(workspace, &loaded, &question, options)
+            rank_in(workspace, &loaded, &question, options)?
         }
-        result => result,
+        result => result?,
+    };
+    let Some(route_query) = parse_route_query(raw_question) else {
+        return Ok((ranking, None, Vec::new()));
+    };
+    let Ok(index) = Index::open(workspace) else {
+        return Ok((ranking, None, Vec::new()));
+    };
+    let matched_handlers = apply_route_boost(
+        workspace,
+        &index,
+        &route_query,
+        &question,
+        options.limit,
+        &mut ranking,
+    );
+    Ok((ranking, Some(index), matched_handlers))
+}
+
+/// Parsed HTTP endpoint intent from a lookup query such as `"POST /api/orders"`,
+/// `"/api/orders/:id"`, `"/api/orders/123"`, or `"orders endpoint"`.
+struct RouteQuery {
+    method: Option<HttpMethod>,
+    /// Normalized template from an explicit `/...` path in the query.
+    template: Option<String>,
+    /// Non-empty `/`-separated segments of `template`.
+    segments: Vec<String>,
+    /// Stemmed concept terms (excluding stopwords and route noise words).
+    concept_terms: Vec<String>,
+    /// Compact identifier forms of concept words (CamelCase/snake_case agnostic).
+    compact_terms: Vec<String>,
+}
+
+const ROUTE_NOISE: &[&str] = &[
+    "endpoint",
+    "endpoints",
+    "route",
+    "routes",
+    "handler",
+    "handlers",
+    "http",
+    "rest",
+    "url",
+    "uri",
+    "path",
+    "request",
+    "method",
+];
+
+const SOURCE_FILE_EXTENSIONS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "kts", "cs", "rb",
+    "php", "swift", "scala", "sql", "md", "markdown", "mdx", "toml", "yaml", "yml", "txt", "ini",
+    "cfg", "conf", "c", "h", "cpp", "cc", "hpp", "sh", "bash", "zsh", "html", "css", "scss", "vue",
+    "svelte", "astro", "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "lock",
+];
+
+const OS_ROOT_PREFIXES: &[&str] = &[
+    "/Users/",
+    "/home/",
+    "/tmp/",
+    "/var/",
+    "/etc/",
+    "/opt/",
+    "/usr/",
+    "/private/",
+];
+
+fn strip_url_origin(token: &str) -> &str {
+    for scheme in ["http://", "https://"] {
+        if token.len() > scheme.len() && token[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            let after = &token[scheme.len()..];
+            if let Some(slash) = after.find('/') {
+                return &after[slash..];
+            }
+        }
     }
+    token
+}
+
+fn looks_like_route_path(token: &str, preceded_by_method: bool) -> bool {
+    if !token.starts_with('/') || token.starts_with("//") || token.len() < 2 {
+        return false;
+    }
+    if !preceded_by_method {
+        if OS_ROOT_PREFIXES
+            .iter()
+            .any(|prefix| token.starts_with(prefix))
+        {
+            return false;
+        }
+        let path_only = token.split(['?', '#']).next().unwrap_or(token);
+        if let Some(last) = path_only.rsplit('/').next()
+            && let Some((_, ext)) = last.rsplit_once('.')
+            && SOURCE_FILE_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_route_query(question: &str) -> Option<RouteQuery> {
+    let raw_pieces: Vec<&str> = question
+        .split_whitespace()
+        .map(|piece| {
+            piece.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | '?' | '!'
+                )
+            })
+        })
+        .filter(|piece| !piece.is_empty())
+        .collect();
+    if raw_pieces.is_empty() {
+        return None;
+    }
+
+    let mut method: Option<HttpMethod> = None;
+    let mut template: Option<String> = None;
+    let mut has_route_keyword = false;
+
+    for (idx, &piece) in raw_pieces.iter().enumerate() {
+        let lower_clean = piece.trim_end_matches('.');
+        if matches!(
+            lower_clean.to_ascii_lowercase().as_str(),
+            "endpoint" | "endpoints" | "route" | "routes"
+        ) {
+            has_route_keyword = true;
+        }
+        let candidate_path = strip_url_origin(piece);
+        let prev_method = idx
+            .checked_sub(1)
+            .and_then(|prev| HttpMethod::parse(raw_pieces[prev]));
+        if template.is_none()
+            && looks_like_route_path(candidate_path, prev_method.is_some())
+            && let Some(norm) = normalize_route_template(candidate_path)
+        {
+            template = Some(norm);
+            if let Some(m) = prev_method {
+                method = Some(m);
+            }
+        }
+    }
+
+    if method.is_none() {
+        for &piece in &raw_pieces {
+            if let Some(parsed) = HttpMethod::parse(piece) {
+                let all_upper = piece.bytes().all(|b| b.is_ascii_uppercase());
+                if all_upper || template.is_some() || has_route_keyword {
+                    method = Some(parsed);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut concept_terms = Vec::new();
+    let mut compact_terms = Vec::new();
+    let mut tokenizer = tokens::Tokenizer::default();
+    let method_word = method.map(|m| m.as_str().to_ascii_lowercase());
+    tokens::words(question, |_, word| {
+        let lower = word.to_ascii_lowercase();
+        if tokens::STOPWORDS.contains(&lower.as_str())
+            || ROUTE_NOISE.contains(&lower.as_str())
+            || method_word.as_deref() == Some(lower.as_str())
+        {
+            return;
+        }
+        let compact = tokens::compact_ident(word);
+        if compact.len() >= 2 && !compact_terms.contains(&compact) {
+            compact_terms.push(compact);
+        }
+        tokenizer.word(word, |token| {
+            if !concept_terms.iter().any(|seen| seen == token) {
+                concept_terms.push(token.to_owned());
+            }
+        });
+    });
+
+    if template.is_none() && !(has_route_keyword && (!concept_terms.is_empty() || method.is_some()))
+    {
+        return None;
+    }
+
+    let segments = template
+        .as_deref()
+        .map(|path| {
+            path.split('/')
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Some(RouteQuery {
+        method,
+        template,
+        segments,
+        concept_terms,
+        compact_terms,
+    })
+}
+
+fn looks_like_param_value(seg: &str) -> bool {
+    if seg == ":param" {
+        return true;
+    }
+    let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+    let is_uuid = seg.len() >= 32
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_');
+    has_digit || is_uuid || seg.eq_ignore_ascii_case("id")
+}
+
+fn segment_matches(query_seg: &str, route_seg: &str) -> Option<f64> {
+    if route_seg == ":param" {
+        if query_seg == ":param" {
+            return Some(1.0);
+        }
+        return Some(if looks_like_param_value(query_seg) {
+            0.95
+        } else {
+            0.75
+        });
+    }
+    if query_seg == ":param" {
+        return None;
+    }
+    if query_seg.eq_ignore_ascii_case(route_seg) {
+        return Some(1.0);
+    }
+    let qc = tokens::compact_ident(query_seg);
+    let rc = tokens::compact_ident(route_seg);
+    if !qc.is_empty() && qc == rc {
+        return Some(0.95);
+    }
+    None
+}
+
+fn is_generic_route_segment(seg: &str) -> bool {
+    seg == ":param"
+        || seg.eq_ignore_ascii_case("api")
+        || (seg.len() <= 3
+            && (seg.starts_with('v') || seg.starts_with('V'))
+            && seg[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn score_route_match(query: &RouteQuery, route_template: &str, handler_name: &str) -> f64 {
+    let route_segs: Vec<&str> = route_template
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+
+    if let Some(q_tmpl) = query.template.as_deref() {
+        if q_tmpl.eq_ignore_ascii_case(route_template) {
+            return 5.0;
+        }
+        let q_segs = &query.segments;
+        if q_segs.is_empty() || route_segs.is_empty() {
+            return 0.0;
+        }
+        if q_segs.len() == route_segs.len() {
+            let mut literal_matches = 0usize;
+            let mut sum = 0.0f64;
+            let mut all_ok = true;
+            for (q, r) in q_segs.iter().zip(&route_segs) {
+                if let Some(weight) = segment_matches(q, r) {
+                    if *r != ":param" {
+                        literal_matches += 1;
+                    }
+                    sum += weight;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && literal_matches > 0 {
+                return 4.2 + 0.6 * (sum / q_segs.len() as f64);
+            }
+        }
+        // Suffix match: e.g. `/orders/:id` matching `/api/v1/orders/:param`.
+        if q_segs.len() < route_segs.len() {
+            let offset = route_segs.len() - q_segs.len();
+            let mut literal_matches = 0usize;
+            let mut all_ok = true;
+            for (q, r) in q_segs.iter().zip(&route_segs[offset..]) {
+                if segment_matches(q, r).is_some() {
+                    if *r != ":param" {
+                        literal_matches += 1;
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && literal_matches > 0 {
+                return 3.2;
+            }
+            // Prefix match: e.g. `/api/orders` matching `/api/orders/:param`.
+            let mut prefix_literals = 0usize;
+            let mut prefix_ok = true;
+            for (q, r) in q_segs.iter().zip(&route_segs) {
+                if segment_matches(q, r).is_some() {
+                    if *r != ":param" {
+                        prefix_literals += 1;
+                    }
+                } else {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+            if prefix_ok && prefix_literals > 0 {
+                return 2.2;
+            }
+        }
+        // Query longer than route (e.g. `/api/orders/123` against `/api/orders`).
+        if q_segs.len() > route_segs.len() {
+            let mut prefix_literals = 0usize;
+            let mut prefix_ok = true;
+            for (q, r) in q_segs.iter().zip(&route_segs) {
+                if segment_matches(q, r).is_some() {
+                    if *r != ":param" {
+                        prefix_literals += 1;
+                    }
+                } else {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+            if prefix_ok && prefix_literals > 0 {
+                return 1.5;
+            }
+        }
+        // Specific literal segment overlap (excluding generic `api`/`v1`).
+        let mut shared = 0usize;
+        let mut specific = 0usize;
+        for q in q_segs {
+            if is_generic_route_segment(q) {
+                continue;
+            }
+            specific += 1;
+            if route_segs
+                .iter()
+                .any(|r| *r != ":param" && segment_matches(q, r).is_some())
+            {
+                shared += 1;
+            }
+        }
+        if shared > 0 && specific > 0 {
+            return 1.2 * (shared as f64 / specific as f64);
+        }
+        return 0.0;
+    }
+
+    // Keyword-style route query (`"orders endpoint"`, `"order_service route"`).
+    if query.concept_terms.is_empty() {
+        return if query.method.is_some() { 1.0 } else { 0.0 };
+    }
+    let mut tokenizer = tokens::Tokenizer::default();
+    let mut route_tokens = HashSet::<String>::new();
+    let mut route_compacts = HashSet::<String>::new();
+    for seg in &route_segs {
+        if *seg == ":param" {
+            continue;
+        }
+        let compact = tokens::compact_ident(seg);
+        if !compact.is_empty() {
+            route_compacts.insert(compact);
+        }
+        tokens::words(seg, |_, word| {
+            tokenizer.word(word, |token| {
+                route_tokens.insert(token.to_owned());
+            });
+        });
+    }
+    let mut handler_tokens = HashSet::<String>::new();
+    let mut handler_compacts = HashSet::<String>::new();
+    let tail = handler_name.rsplit("::").next().unwrap_or(handler_name);
+    let tail_compact = tokens::compact_ident(tail);
+    if !tail_compact.is_empty() {
+        handler_compacts.insert(tail_compact);
+    }
+    tokens::words(handler_name, |_, word| {
+        tokenizer.word(word, |token| {
+            handler_tokens.insert(token.to_owned());
+        });
+    });
+
+    let route_hits = query
+        .concept_terms
+        .iter()
+        .filter(|term| route_tokens.contains(term.as_str()))
+        .count()
+        + query
+            .compact_terms
+            .iter()
+            .filter(|compact| route_compacts.contains(compact.as_str()))
+            .count();
+    let handler_hits = query
+        .concept_terms
+        .iter()
+        .filter(|term| handler_tokens.contains(term.as_str()))
+        .count()
+        + query
+            .compact_terms
+            .iter()
+            .filter(|compact| handler_compacts.contains(compact.as_str()))
+            .count();
+    if route_hits == 0 && handler_hits == 0 {
+        return 0.0;
+    }
+    let denom = (query.concept_terms.len() + query.compact_terms.len()).max(1) as f64;
+    let route_ratio = (route_hits as f64 / denom).min(1.0);
+    let handler_ratio = (handler_hits as f64 / denom).min(1.0);
+    if route_hits > 0 {
+        2.6 * route_ratio + 0.9 * handler_ratio
+    } else {
+        1.4 * handler_ratio
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodMatch {
+    Exact,
+    NameHint,
+    Unknown,
+    Mismatch,
+}
+
+fn contains_word_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    for start in 0..=hb.len() - nb.len() {
+        if !hb[start..start + nb.len()].eq_ignore_ascii_case(nb) {
+            continue;
+        }
+        let before_ok =
+            start == 0 || !(hb[start - 1].is_ascii_alphanumeric() || hb[start - 1] == b'_');
+        let end = start + nb.len();
+        let after_ok = end == hb.len() || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects explicit HTTP methods declared on a route annotation or registration
+/// line across FastAPI, Flask, Express, Fastify, Hono, NestJS, Go, Spring,
+/// ASP.NET, and Rust Axum/Actix/Rocket.
+fn detect_methods_on_line(line: &str) -> Vec<HttpMethod> {
+    const METHODS: [(HttpMethod, &str); 7] = [
+        (HttpMethod::Get, "get"),
+        (HttpMethod::Post, "post"),
+        (HttpMethod::Put, "put"),
+        (HttpMethod::Patch, "patch"),
+        (HttpMethod::Delete, "delete"),
+        (HttpMethod::Head, "head"),
+        (HttpMethod::Options, "options"),
+    ];
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut found = Vec::new();
+    for (method, name) in METHODS {
+        let nb = name.as_bytes();
+        let mut matched = false;
+        let mapping = format!("@{name}mapping");
+        let aspnet = format!("[http{name}");
+        let quote_dq = format!("\"{name}\"");
+        let quote_sq = format!("'{name}'");
+        let quote_dq_space = format!("\"{name} /");
+        let quote_sq_space = format!("'{name} /");
+        let method_const = format!("method::{name}");
+        let req_method = format!("requestmethod.{name}");
+        let rocket_upper = format!("({},", method.as_str());
+        if lower.contains(&mapping)
+            || lower.contains(&aspnet)
+            || lower.contains(&quote_dq)
+            || lower.contains(&quote_sq)
+            || lower.contains(&quote_dq_space)
+            || lower.contains(&quote_sq_space)
+            || lower.contains(&method_const)
+            || lower.contains(&req_method)
+            || line.contains(&rocket_upper)
+        {
+            matched = true;
+        } else if nb.len() < bytes.len() {
+            // Check `.get(`, `@post(`, `#[post(`, or standalone `post(` / `get(`.
+            for i in 0..=bytes.len() - nb.len() - 1 {
+                if &bytes[i..i + nb.len()] == nb && bytes[i + nb.len()] == b'(' {
+                    let before_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    if before_ok {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched {
+            found.push(method);
+        }
+    }
+    found
+}
+
+fn handler_method_hint(tail: &str, wanted: HttpMethod) -> bool {
+    let lower = tail.to_ascii_lowercase();
+    let prefixes: &[&str] = match wanted {
+        HttpMethod::Get => &["get", "list", "fetch", "find", "show", "read", "index"],
+        HttpMethod::Post => &["create", "post", "add", "new", "submit", "store"],
+        HttpMethod::Put | HttpMethod::Patch => &["update", "edit", "patch", "put", "replace"],
+        HttpMethod::Delete => &["delete", "remove", "destroy", "del"],
+        HttpMethod::Head => &["head"],
+        HttpMethod::Options => &["options"],
+    };
+    prefixes.iter().any(|prefix| {
+        lower == *prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('-'))
+            || (tail.len() > prefix.len()
+                && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && tail.as_bytes()[prefix.len()].is_ascii_uppercase())
+    })
+}
+
+fn handler_matches_method(
+    workspace: &Workspace,
+    index: &Index,
+    handler_id: usize,
+    wanted: HttpMethod,
+    max_bytes: u64,
+    texts: &mut HashMap<String, Option<String>>,
+) -> MethodMatch {
+    let def = &index.definitions[handler_id];
+    let short_name = map::name(def);
+    let tail = short_name.rsplit("::").next().unwrap_or(short_name);
+    if let Some(exact) = HttpMethod::parse(tail) {
+        return if exact == wanted {
+            MethodMatch::Exact
+        } else {
+            MethodMatch::Mismatch
+        };
+    }
+
+    let mut load_text = |file: &str| -> Option<String> {
+        texts
+            .entry(file.to_owned())
+            .or_insert_with(|| {
+                workspace.source_path(file).ok().and_then(|path| {
+                    justless_core::text::read_regular_text_capped(&path, max_bytes).ok()
+                })
+            })
+            .clone()
+    };
+
+    let mut declared = Vec::<HttpMethod>::new();
+    if let Some(text) = load_text(&def.location.file) {
+        let lines: Vec<&str> = text.lines().collect();
+        let from = def.location.start.saturating_sub(6).max(1);
+        let to = (def.location.start + 2)
+            .min(def.location.end)
+            .min(lines.len());
+        for line_no in from..=to {
+            if let Some(line) = lines.get(line_no.saturating_sub(1)) {
+                for m in detect_methods_on_line(line) {
+                    if !declared.contains(&m) {
+                        declared.push(m);
+                    }
+                }
+            }
+        }
+        // Express/Fastify/Hono/Go/Axum route registrations in the same file.
+        if declared.is_empty() && tail.len() >= 2 {
+            for (idx, line) in lines.iter().enumerate() {
+                let line_no = idx + 1;
+                if (def.location.start..=def.location.end).contains(&line_no) {
+                    continue;
+                }
+                if contains_word_ci(line, tail) {
+                    for m in detect_methods_on_line(line) {
+                        if !declared.contains(&m) {
+                            declared.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cross-file router registration (e.g. Axum `router.rs` referencing `handlers::create_order`).
+    if declared.is_empty() {
+        for edge in index.incoming(handler_id) {
+            if edge.kind == Kind::Route {
+                continue;
+            }
+            if let Some(text) = load_text(&edge.location.file) {
+                let lines: Vec<&str> = text.lines().collect();
+                let from = edge.location.start.saturating_sub(2).max(1);
+                let to = (edge.location.start + 1).min(lines.len());
+                for line_no in from..=to {
+                    if let Some(line) = lines.get(line_no.saturating_sub(1)) {
+                        for m in detect_methods_on_line(line) {
+                            if !declared.contains(&m) {
+                                declared.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !declared.is_empty() {
+        return if declared.contains(&wanted) {
+            MethodMatch::Exact
+        } else {
+            MethodMatch::Mismatch
+        };
+    }
+
+    if handler_method_hint(tail, wanted) {
+        MethodMatch::NameHint
+    } else {
+        MethodMatch::Unknown
+    }
+}
+
+fn build_route_hit(
+    workspace: &Workspace,
+    index: &Index,
+    handler_id: usize,
+    score: f64,
+    question: &Question,
+    max_bytes: u64,
+    texts: &mut HashMap<String, Option<String>>,
+) -> Option<Hit> {
+    let def = &index.definitions[handler_id];
+    let file = def.location.file.as_str();
+    let text = texts
+        .entry(file.to_owned())
+        .or_insert_with(|| {
+            workspace.source_path(file).ok().and_then(|path| {
+                justless_core::text::read_regular_text_capped(&path, max_bytes).ok()
+            })
+        })
+        .as_deref()?;
+    let all_lines: Vec<&str> = text.lines().collect();
+    if all_lines.is_empty() {
+        return None;
+    }
+    let start = def.location.start.clamp(1, all_lines.len());
+    let end = def.location.end.clamp(start, all_lines.len());
+    let keys = justless_core::redact::private_key_lines(all_lines.iter().copied());
+    let lines: Vec<(usize, &str)> = (start..=end)
+        .filter_map(|number| Some((number, *all_lines.get(number - 1)?)))
+        .filter(|&(number, line)| {
+            !(keys.get(number - 1) == Some(&true) || justless_core::redact::finds_secret(line))
+        })
+        .collect();
+    let raw_name = map::name(def);
+    let name = if justless_core::redact::finds_secret(raw_name) {
+        file.rsplit('/').next().unwrap_or(file).to_owned()
+    } else {
+        raw_name.to_owned()
+    };
+    let kind = if def.test {
+        "test".to_owned()
+    } else {
+        def.kind.clone()
+    };
+    let header = format!("{file} {kind} {name}");
+    let idf = vec![1.0; question.terms.len()];
+    let empty_nums = HashSet::new();
+    let empty_texts = HashSet::new();
+    let mut picked_lines =
+        snippet::lines_excluding(&lines, question, &idf, &header, &empty_nums, &empty_texts);
+    if picked_lines.is_empty() {
+        for &(number, line) in lines
+            .iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .take(2)
+        {
+            picked_lines.push((number, snippet::plain(line)));
+        }
+    }
+    let bytes = text
+        .split_inclusive('\n')
+        .skip(start - 1)
+        .take(end + 1 - start)
+        .map(str::len)
+        .sum();
+    Some(Hit {
+        source: Source::Code,
+        location: Location {
+            file: file.to_owned(),
+            start,
+            end,
+        },
+        run: None,
+        status: None,
+        kind,
+        name,
+        score,
+        lines: picked_lines,
+        bytes: Some(bytes),
+        same: Vec::new(),
+    })
+}
+
+fn apply_route_boost(
+    workspace: &Workspace,
+    index: &Index,
+    query: &RouteQuery,
+    question: &Question,
+    limit: usize,
+    ranking: &mut Ranking,
+) -> Vec<usize> {
+    let max_bytes = workspace.settings().map_or(
+        justless_core::workspace::Settings::default().max_file_bytes,
+        |s| s.max_file_bytes,
+    );
+    let mut texts = HashMap::<String, Option<String>>::new();
+    let mut best_by_handler = BTreeMap::<usize, f64>::new();
+
+    for (route_template, handler_id) in index.routes() {
+        let def = &index.definitions[handler_id];
+        if def.kind == "file" {
+            continue;
+        }
+        let mut route_score = score_route_match(query, route_template, map::name(def));
+        if route_score <= 0.0 {
+            continue;
+        }
+        if let Some(wanted) = query.method {
+            match handler_matches_method(
+                workspace, index, handler_id, wanted, max_bytes, &mut texts,
+            ) {
+                MethodMatch::Exact => route_score += 2.0,
+                MethodMatch::NameHint => route_score += 0.5,
+                MethodMatch::Mismatch => route_score = (route_score - 1.2).max(0.25),
+                MethodMatch::Unknown => {}
+            }
+        }
+        if def.test {
+            route_score *= 0.6;
+        }
+        best_by_handler
+            .entry(handler_id)
+            .and_modify(|current| {
+                if route_score > *current {
+                    *current = route_score;
+                }
+            })
+            .or_insert(route_score);
+    }
+
+    if best_by_handler.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched_routes: Vec<(usize, f64)> = best_by_handler.into_iter().collect();
+    matched_routes.sort_by(|&(a_id, a_score), &(b_id, b_score)| {
+        b_score
+            .total_cmp(&a_score)
+            .then_with(|| {
+                index.definitions[a_id]
+                    .location
+                    .cmp(&index.definitions[b_id].location)
+            })
+            .then(a_id.cmp(&b_id))
+    });
+
+    let base_score = ranking
+        .hits
+        .iter()
+        .filter(|h| h.run.is_none())
+        .map(|h| h.score)
+        .fold(1.0f64, f64::max);
+
+    let (log_hits, mut source_hits): (Vec<Hit>, Vec<Hit>) =
+        ranking.hits.drain(..).partition(|hit| hit.run.is_some());
+
+    for &(handler_id, route_score) in &matched_routes {
+        let def = &index.definitions[handler_id];
+        let bonus = base_score * route_score;
+        if let Some(existing) = source_hits.iter_mut().find(|h| {
+            h.source == Source::Code
+                && h.location.file == def.location.file
+                && h.location.start <= def.location.end
+                && def.location.start <= h.location.end
+                && (h.name == map::name(def)
+                    || (h.location.start == def.location.start
+                        && h.location.end == def.location.end))
+        }) {
+            existing.score += bonus;
+        } else if let Some(injected) = build_route_hit(
+            workspace, index, handler_id, bonus, question, max_bytes, &mut texts,
+        ) {
+            source_hits.push(injected);
+            ranking.total += 1;
+        }
+    }
+
+    source_hits.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.location.file.cmp(&right.location.file))
+            .then(left.location.start.cmp(&right.location.start))
+            .then(left.location.end.cmp(&right.location.end))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.kind.cmp(&right.kind))
+    });
+
+    // Respect the two-per-file cap and avoid overlapping same-file duplicates.
+    let mut kept_source = Vec::with_capacity(limit.min(source_hits.len()));
+    let mut per_file = HashMap::<String, Vec<(usize, usize)>>::new();
+    for hit in source_hits {
+        let spans = per_file.entry(hit.location.file.clone()).or_default();
+        if spans
+            .iter()
+            .any(|&(s, e)| s <= hit.location.end && hit.location.start <= e)
+        {
+            continue;
+        }
+        if spans.len() >= 2 {
+            continue;
+        }
+        spans.push((hit.location.start, hit.location.end));
+        kept_source.push(hit);
+        if kept_source.len() == limit {
+            break;
+        }
+    }
+
+    ranking.hits = log_hits;
+    ranking.hits.extend(kept_source);
+
+    // Move route path tokens (such as concrete `:param` values like `123`) from
+    // `unmatched` into `matched` when a route template matched them.
+    if query.template.is_some() {
+        let mut promoted = Vec::new();
+        ranking.unmatched.retain(|word| {
+            let in_route = query
+                .segments
+                .iter()
+                .any(|seg| seg.eq_ignore_ascii_case(word))
+                || query
+                    .method
+                    .is_some_and(|m| m.as_str().eq_ignore_ascii_case(word));
+            if in_route {
+                promoted.push(word.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for word in promoted {
+            if !ranking.matched.contains(&word) {
+                ranking.matched.push(word);
+            }
+        }
+    }
+
+    matched_routes.into_iter().map(|(id, _)| id).collect()
+}
+
+fn anchor_hit(index: &Index, id: usize, score: f64) -> Hit {
+    let def = &index.definitions[id];
+    Hit {
+        source: Source::Code,
+        location: def.location.clone(),
+        run: None,
+        status: None,
+        kind: if def.test {
+            "test".to_owned()
+        } else {
+            def.kind.clone()
+        },
+        name: map::name(def).to_owned(),
+        score,
+        lines: Vec::new(),
+        bytes: None,
+        same: Vec::new(),
+    }
+}
+
+/// Traces code-graph paths for `lookup --graph` and relational queries. When
+/// HTTP route handlers matched the query, augments the trace seed pool with
+/// their upstream `Kind::Route` callers and downstream SQL tables/services so
+/// endpoint lookups surface the full cross-layer flow.
+fn trace_for_lookup(
+    index: &Index,
+    question: &str,
+    hits: &[Hit],
+    route_handlers: &[usize],
+    explicit_graph: bool,
+) -> Vec<graph::GraphPath> {
+    let relational = graph::is_relational_question(question);
+    let mut handlers: Vec<usize> = route_handlers.to_vec();
+    if handlers.is_empty() && explicit_graph && !relational {
+        let route_set: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
+        for hit in hits.iter().take(4) {
+            if hit.source != Source::Code {
+                continue;
+            }
+            for id in index.at(&hit.location) {
+                if route_set.contains(&id) && !handlers.contains(&id) {
+                    handlers.push(id);
+                    break;
+                }
+            }
+        }
+    }
+    if handlers.is_empty() || relational {
+        return graph::trace_in(index, question, hits);
+    }
+
+    let mut trace_hits: Vec<Hit> = hits.to_vec();
+    let top_score = trace_hits
+        .iter()
+        .filter(|h| h.source == Source::Code)
+        .map(|h| h.score)
+        .fold(1.0f64, f64::max);
+    let mut existing = HashSet::<(String, usize, usize)>::new();
+    for h in &trace_hits {
+        if h.source == Source::Code {
+            existing.insert((h.location.file.clone(), h.location.start, h.location.end));
+        }
+    }
+    let mut push_anchor = |id: usize, weight: f64| {
+        let def = &index.definitions[id];
+        let key = (
+            def.location.file.clone(),
+            def.location.start,
+            def.location.end,
+        );
+        if existing.insert(key) {
+            trace_hits.push(anchor_hit(index, id, top_score * weight));
+        }
+    };
+
+    for &handler_id in handlers.iter().take(2) {
+        push_anchor(handler_id, 0.95);
+        // Upstream cross-layer `Kind::Route` callers (e.g. frontend fetch/axios).
+        let mut callers: Vec<(bool, usize)> = index
+            .incoming(handler_id)
+            .filter(|edge| edge.kind == Kind::Route)
+            .filter_map(|edge| edge.from)
+            .filter(|&caller| {
+                caller != handler_id
+                    && index.definitions[caller].kind != "file"
+                    && !index.definitions[caller].test
+            })
+            .map(|caller| (false, caller))
+            .collect();
+        callers.sort_by_key(|&(_, id)| (&index.definitions[id].location, id));
+        callers.dedup_by_key(|item| item.1);
+        for (_, caller_id) in callers.into_iter().take(2) {
+            push_anchor(caller_id, 0.88);
+        }
+
+        // Downstream SQL tables (`Kind::Data`) and cross-file services within 3 hops.
+        let mut visited = BTreeSet::from([handler_id]);
+        let mut queue = VecDeque::from([(handler_id, 0usize)]);
+        let mut data_targets = Vec::<(usize, usize)>::new();
+        let mut service_targets = Vec::<(usize, usize)>::new();
+        let handler_file = index.definitions[handler_id].location.file.as_str();
+        while let Some((curr, depth)) = queue.pop_front() {
+            if depth >= 3 {
+                continue;
+            }
+            for edge in index.outgoing(curr) {
+                let to = edge.to;
+                let to_def = &index.definitions[to];
+                if to_def.test || matches!(to_def.kind.as_str(), "file" | "module") {
+                    continue;
+                }
+                if edge.kind == Kind::Data {
+                    data_targets.push((depth + 1, to));
+                } else if to_def.location.file != handler_file {
+                    service_targets.push((depth + 1, to));
+                }
+                if visited.insert(to) {
+                    queue.push_back((to, depth + 1));
+                }
+            }
+        }
+        data_targets.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+        data_targets.dedup_by_key(|item| item.1);
+        for (_, id) in data_targets.iter().take(2) {
+            push_anchor(*id, 0.86);
+        }
+        if data_targets.is_empty() {
+            service_targets.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+            service_targets.dedup_by_key(|item| item.1);
+            for (_, id) in service_targets.into_iter().take(2) {
+                push_anchor(id, 0.84);
+            }
+        }
+    }
+
+    graph::trace_in(index, question, &trace_hits)
 }
 
 fn rank_in(
@@ -1079,10 +2102,24 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         limit,
         logs: matches.is_present("logs"),
     };
-    let ranking = rank(workspace, &question, &options)?;
+    let (ranking, cached_index, route_handlers) = rank_with_routes(workspace, &question, &options)?;
     let explicit_graph = matches.is_present("graph");
     let graph_paths = if explicit_graph || graph::is_relational_question(&question) {
-        Some(graph::trace(workspace, &question, &ranking.hits)?)
+        if cached_index.is_none() && route_handlers.is_empty() && !explicit_graph {
+            Some(graph::trace(workspace, &question, &ranking.hits)?)
+        } else {
+            let index = match cached_index {
+                Some(index) => index,
+                None => Index::open(workspace)?,
+            };
+            Some(trace_for_lookup(
+                &index,
+                &question,
+                &ranking.hits,
+                &route_handlers,
+                explicit_graph,
+            ))
+        }
     } else {
         None
     };
@@ -1597,5 +2634,201 @@ export class QuasarBeacon {
             .find(|h| h.location.file == "config/quasar.ini")
             .unwrap();
         assert_eq!((cfg_hit.location.start, cfg_hit.location.end), (1, 90));
+    }
+
+    #[test]
+    fn lookup_boosts_http_route_endpoints_and_traces_cross_layer_graph() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "frontend/orders.ts",
+            "\
+export async function fetchOrders() {
+  return fetch('/api/orders');
+}
+
+export async function submitOrder(payload: unknown) {
+  return fetch('/api/orders', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export async function loadOrder(id: string) {
+  return fetch(`/api/orders/${id}`);
+}
+",
+        );
+        write(
+            "backend/orders.py",
+            "\
+from fastapi import APIRouter
+from backend.repo import query_orders, save_order, find_order
+
+router = APIRouter()
+
+@router.get('/api/orders')
+def list_orders():
+    return query_orders()
+
+@router.post('/api/orders')
+def create_order():
+    return save_order()
+
+@router.get('/api/orders/{order_id}')
+def get_order(order_id: str):
+    return find_order(order_id)
+",
+        );
+        write(
+            "backend/repo.py",
+            "\
+def query_orders():
+    return database.execute('SELECT id FROM purchase_orders')
+
+def save_order():
+    return database.execute('INSERT INTO purchase_orders (id) VALUES (1)')
+
+def find_order(order_id):
+    return database.execute('SELECT id FROM purchase_orders WHERE id = ?', [order_id])
+",
+        );
+        write(
+            "db/schema.sql",
+            "CREATE TABLE purchase_orders (\n  id INTEGER PRIMARY KEY\n);\n",
+        );
+        write(
+            "app/api/invoices/[id]/route.ts",
+            "\
+export async function GET() {
+  return Response.json({ ok: true });
+}
+
+export async function DELETE() {
+  return Response.json({ deleted: true });
+}
+",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+
+        // Method + exact path distinguishes POST from GET on the same route.
+        let (post_rank, post_index, post_handlers) =
+            rank_with_routes(&workspace, "POST /api/orders", &opts).unwrap();
+        assert_eq!(post_rank.hits[0].name, "create_order");
+        assert_eq!(post_rank.hits[0].location.file, "backend/orders.py");
+
+        let get_rank = rank(&workspace, "GET /api/orders", &opts).unwrap();
+        assert_eq!(get_rank.hits[0].name, "list_orders");
+
+        // Parameterized route template and concrete ID segment both resolve to `get_order`.
+        let param_rank = rank(&workspace, "/api/orders/:id", &opts).unwrap();
+        assert_eq!(param_rank.hits[0].name, "get_order");
+
+        let concrete_rank = rank(&workspace, "/api/orders/123", &opts).unwrap();
+        assert_eq!(concrete_rank.hits[0].name, "get_order");
+        assert!(!concrete_rank.unmatched.contains(&"123".to_owned()));
+
+        // Next.js App Router file-path routes resolve even when the URL isn't in the body.
+        let nextjs_rank = rank(&workspace, "DELETE /api/invoices/42", &opts).unwrap();
+        assert_eq!(
+            nextjs_rank.hits[0].location.file,
+            "app/api/invoices/[id]/route.ts"
+        );
+        assert_eq!(nextjs_rank.hits[0].name, "DELETE");
+
+        // With `--graph`, endpoint queries surface frontend callers + downstream SQL table.
+        let post_paths = trace_for_lookup(
+            post_index.as_ref().unwrap(),
+            "POST /api/orders",
+            &post_rank.hits,
+            &post_handlers,
+            true,
+        );
+        assert!(
+            !post_paths.is_empty(),
+            "expected cross-layer paths for POST /api/orders"
+        );
+        let rendered_post = graph::render_section(&post_paths, true, 4096);
+        assert!(rendered_post.contains("submitOrder"), "{rendered_post}");
+        assert!(rendered_post.contains("create_order"), "{rendered_post}");
+        assert!(rendered_post.contains("purchase_orders"), "{rendered_post}");
+
+        let (kw_rank, kw_index, kw_handlers) =
+            rank_with_routes(&workspace, "orders endpoint", &opts).unwrap();
+        assert_eq!(kw_rank.hits[0].location.file, "backend/orders.py");
+        let kw_paths = trace_for_lookup(
+            kw_index.as_ref().unwrap(),
+            "orders endpoint",
+            &kw_rank.hits,
+            &kw_handlers,
+            true,
+        );
+        let rendered_kw = graph::render_section(&kw_paths, true, 4096);
+        assert!(rendered_kw.contains("HTTP route"), "{rendered_kw}");
+        assert!(rendered_kw.contains("purchase_orders"), "{rendered_kw}");
+    }
+
+    #[test]
+    fn lookup_matches_camel_case_and_snake_case_identifiers_both_ways() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "services/order_service.ts",
+            "\
+export class OrderService {
+  createOrder(id: string): string {
+    return id;
+  }
+}
+",
+        );
+        write(
+            "src/billing_client.rs",
+            "/// Sends invoices.\npub fn billing_client() -> usize {\n    1\n}\n",
+        );
+        write(
+            "docs/notes.md",
+            "# Notes\nEach order is routed to a service after billing reaches the client.\n",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 5,
+            logs: false,
+        };
+
+        let snake_to_camel = rank(&workspace, "order_service", &opts).unwrap();
+        assert_eq!(snake_to_camel.hits[0].name, "OrderService");
+
+        let camel_to_snake = rank(&workspace, "BillingClient", &opts).unwrap();
+        assert_eq!(camel_to_snake.hits[0].name, "billing_client");
+
+        let method_match = rank(&workspace, "create_order", &opts).unwrap();
+        assert_eq!(method_match.hits[0].name, "OrderService::createOrder");
+
+        // Ordinary identifier lookups never build the code graph index.
+        assert!(!workspace.state.join("index.json").exists());
     }
 }

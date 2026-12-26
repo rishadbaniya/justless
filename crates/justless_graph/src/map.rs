@@ -148,7 +148,8 @@ pub fn run_with_index(
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("repository");
-        let rendered = build_html(
+        let rendered = build_html_with_workspace(
+            Some(workspace),
             index,
             title,
             &workspace.invocation().files,
@@ -2420,6 +2421,10 @@ fn build(
     Map<String, Value>,
 ) {
     let graph = Graph::new(index, budget);
+    let imports = Imports::from_index(None, index, &graph.files);
+    let cycle_components = imports.components();
+    let cycle_files: usize = cycle_components.iter().map(Vec::len).sum();
+    let http_routes = index.routes().count();
     let symbols = index
         .definitions
         .iter()
@@ -2444,6 +2449,14 @@ fn build(
         &by_count,
         budget,
     )];
+    if !cycle_components.is_empty() && budget >= 500 {
+        header.push(format!(
+            "Import cycles · {} in {} ({} map --cycles)",
+            plural(cycle_files, "file"),
+            plural(cycle_components.len(), "SCC"),
+            index.justless,
+        ));
+    }
     if !index.errors.is_empty() {
         header.push(format!(
             "{} could not be parsed. {} index lists them.",
@@ -2456,6 +2469,9 @@ fn build(
     summary.insert("symbols".into(), json!(symbols));
     summary.insert("links".into(), json!(index.edges.len()));
     summary.insert("possible_links".into(), json!(possible));
+    summary.insert("http_routes".into(), json!(http_routes));
+    summary.insert("import_cycle_sccs".into(), json!(cycle_components.len()));
+    summary.insert("import_cycle_files".into(), json!(cycle_files));
     summary.insert("languages".into(), json!(languages));
     summary.insert("parse_errors".into(), json!(index.errors.len()));
     summary.insert(
@@ -2802,7 +2818,7 @@ fn find_bridges<'a>(graph: &'a Graph<'a>) -> Vec<Bridge<'a>> {
         let comm_scale = (c1_len.ln_1p() * c2_len.ln_1p()).sqrt();
         let centrality =
             1.0 + (graph.centrality.score[from_id] + graph.centrality.score[edge.to]).ln_1p();
-        let boundary = if from_lang != to_lang {
+        let boundary = if from_lang != to_lang || edge.kind == Kind::Route {
             3.0
         } else if graph.def_area_id(from_id) != graph.def_area_id(edge.to) {
             2.0
@@ -3104,8 +3120,16 @@ fn entry_section(graph: &Graph) -> Section {
             entries.push((0, id, "main".into()));
         }
     }
+    let mut routes_by_handler = BTreeMap::<usize, Vec<&str>>::new();
     for (route, id) in graph.index.routes() {
-        entries.push((1, id, format!("HTTP route {}", short(route, NAME_BYTES))));
+        let list = routes_by_handler.entry(id).or_default();
+        if !list.contains(&route) {
+            list.push(route);
+        }
+    }
+    for (id, routes) in routes_by_handler {
+        let joined = routes.join(", ");
+        entries.push((1, id, format!("HTTP route {}", short(&joined, NAME_BYTES))));
     }
     let mut roots: Vec<(u8, usize)> = (0..definitions.len())
         .filter_map(|id| {
@@ -3432,12 +3456,47 @@ fn edge_rank(edge: &Edge) -> (bool, u8, &Location) {
     (edge.inferred, kind_rank(edge.kind), &edge.location)
 }
 
+fn route_templates_by_def(index: &Index) -> BTreeMap<usize, Vec<&str>> {
+    let mut map = BTreeMap::<usize, Vec<&str>>::new();
+    for (route, id) in index.routes() {
+        let list = map.entry(id).or_default();
+        if !list.contains(&route) {
+            list.push(route);
+        }
+    }
+    map
+}
+
+fn edge_kind_display<'a>(
+    edge: &Edge,
+    routes_by_def: &'a BTreeMap<usize, Vec<&'a str>>,
+) -> (Cow<'static, str>, Option<&'a [&'a str]>) {
+    if edge.kind == Kind::Route
+        && let Some(paths) = routes_by_def.get(&edge.to)
+        && !paths.is_empty()
+    {
+        let joined = paths.join(", ");
+        return (
+            Cow::Owned(format!("HTTP route {}", short(&joined, 48))),
+            Some(paths.as_slice()),
+        );
+    }
+    (Cow::Borrowed(relationship(edge.kind)), None)
+}
+
 fn build_explain<'a>(
     index: &'a Index,
     id: usize,
     budget: usize,
 ) -> (Vec<String>, Vec<Section>, Map<String, Value>) {
     let graph = Graph::new(index, budget);
+    let routes_by_def = route_templates_by_def(index);
+    let imports = Imports::from_index(None, index, &graph.files);
+    let self_fid = graph.files.def_file[id];
+    let in_import_cycle = imports
+        .components()
+        .iter()
+        .any(|component| component.binary_search(&self_fid).is_ok());
     let def = graph.definition(id);
     let (rank, total_symbols) = symbol_rank(&graph, id);
     let blast = blast_radius(index, id, 3);
@@ -3479,7 +3538,8 @@ fn build_explain<'a>(
             (Some(_), None) | (None, Some(_)) => other_meta.dir_id != self_dir_id,
             (None, None) => false,
         };
-        if !crosses_lang && !crosses_comm {
+        let crosses_route = edge.kind == Kind::Route;
+        if !crosses_lang && !crosses_comm && !crosses_route {
             return;
         }
         bridge_map
@@ -3510,13 +3570,15 @@ fn build_explain<'a>(
     let mut node_bridges: Vec<NodeBridge<'_>> = bridge_map.into_values().collect();
     node_bridges.sort_by_key(|b| {
         (
-            b.other_lang == self_lang,
+            b.other_lang == self_lang && b.edge.kind != Kind::Route,
             b.edge.inferred,
             kind_rank(b.edge.kind),
             graph.rank(b.other),
         )
     });
-    let cross_lang_bridge = node_bridges.iter().any(|b| b.other_lang != self_lang);
+    let cross_lang_bridge = node_bridges
+        .iter()
+        .any(|b| b.other_lang != self_lang || b.edge.kind == Kind::Route);
     let external_comms = node_bridges
         .iter()
         .filter_map(|b| b.other_comm)
@@ -3535,9 +3597,18 @@ fn build_explain<'a>(
     );
 
     // Header lines: Identity & Role, Centrality & Blast Radius, Owning Community.
+    let self_routes = routes_by_def.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+    let route_suffix = if self_routes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " · HTTP route {}",
+            short(&self_routes.join(", "), NAME_BYTES)
+        )
+    };
     let mut header = vec![
         format!(
-            "Explain · {} [{}] {} · role: {role}",
+            "Explain · {} [{}] {} · role: {role}{route_suffix}",
             def.qualified,
             kind(def),
             def.location
@@ -3553,6 +3624,11 @@ fn build_explain<'a>(
         ),
     ];
 
+    let cycle_suffix = if in_import_cycle {
+        " · import cycle (map --cycles)"
+    } else {
+        ""
+    };
     let community_json = match self_comm {
         Some(comm_idx) => {
             let comm = &graph.communities.groups[comm_idx];
@@ -3575,7 +3651,7 @@ fn build_explain<'a>(
                 format!(" · peers: {names}")
             };
             header.push(format!(
-                "Community · {} · {}, {}{peer_text}",
+                "Community · {} · {}, {}{peer_text}{cycle_suffix}",
                 comm.name,
                 plural(comm.members.len(), "symbol"),
                 plural(comm.files.len(), "file"),
@@ -3588,7 +3664,7 @@ fn build_explain<'a>(
             })
         }
         None => {
-            header.push(format!("Community · isolated ({self_file})"));
+            header.push(format!("Community · isolated ({self_file}){cycle_suffix}"));
             Value::Null
         }
     };
@@ -3639,23 +3715,27 @@ fn build_explain<'a>(
         let comm_note = comm_name
             .map(|name| format!(" · {name}"))
             .unwrap_or_default();
+        let (kind_text, route_paths) = edge_kind_display(bridge.edge, &routes_by_def);
+        let mut item = json!({
+            "direction": direction,
+            "symbol": node(other_def),
+            "kind": relationship(bridge.edge.kind),
+            "possible": bridge.edge.inferred,
+            "at": bridge.edge.location.to_string(),
+            "sites": bridge.sites,
+            "language": bridge.other_lang,
+            "community": comm_name,
+        });
+        if let Some(paths) = route_paths {
+            item["routes"] = json!(paths);
+        }
         bridges_section.push(
             format!(
-                "  {arrow} {} · {conf}{} at {}{sites}{lang_note}{comm_note}",
+                "  {arrow} {} · {conf}{kind_text} at {}{sites}{lang_note}{comm_note}",
                 label(other_def),
-                relationship(bridge.edge.kind),
                 bridge.edge.location,
             ),
-            json!({
-                "direction": direction,
-                "symbol": node(other_def),
-                "kind": relationship(bridge.edge.kind),
-                "possible": bridge.edge.inferred,
-                "at": bridge.edge.location.to_string(),
-                "sites": bridge.sites,
-                "language": bridge.other_lang,
-                "community": comm_name,
-            }),
+            item,
         );
     }
 
@@ -3727,39 +3807,46 @@ fn build_explain<'a>(
         } else {
             String::new()
         };
+        let (kind_text, route_paths) = edge_kind_display(grouped.edge, &routes_by_def);
         match *key {
             CallerKey::Symbol(from) => {
                 let caller_def = graph.definition(from);
+                let mut item = json!({
+                    "symbol": node(caller_def),
+                    "kind": relationship(grouped.edge.kind),
+                    "possible": grouped.edge.inferred,
+                    "at": grouped.edge.location.to_string(),
+                    "sites": grouped.sites,
+                });
+                if let Some(paths) = route_paths {
+                    item["routes"] = json!(paths);
+                }
                 callers_section.push(
                     format!(
-                        "  {} · {conf}{} at {}{sites}",
+                        "  {} · {conf}{kind_text} at {}{sites}",
                         label(caller_def),
-                        relationship(grouped.edge.kind),
                         grouped.edge.location,
                     ),
-                    json!({
-                        "symbol": node(caller_def),
-                        "kind": relationship(grouped.edge.kind),
-                        "possible": grouped.edge.inferred,
-                        "at": grouped.edge.location.to_string(),
-                        "sites": grouped.sites,
-                    }),
+                    item,
                 );
             }
             CallerKey::FileScope(file) => {
+                let mut item = json!({
+                    "file_scope": file,
+                    "kind": relationship(grouped.edge.kind),
+                    "possible": grouped.edge.inferred,
+                    "at": grouped.edge.location.to_string(),
+                    "sites": grouped.sites,
+                });
+                if let Some(paths) = route_paths {
+                    item["routes"] = json!(paths);
+                }
                 callers_section.push(
                     format!(
-                        "  file scope · {conf}{} at {}{sites}",
-                        relationship(grouped.edge.kind),
+                        "  file scope · {conf}{kind_text} at {}{sites}",
                         grouped.edge.location,
                     ),
-                    json!({
-                        "file_scope": file,
-                        "kind": relationship(grouped.edge.kind),
-                        "possible": grouped.edge.inferred,
-                        "at": grouped.edge.location.to_string(),
-                        "sites": grouped.sites,
-                    }),
+                    item,
                 );
             }
         }
@@ -3811,20 +3898,24 @@ fn build_explain<'a>(
         } else {
             String::new()
         };
+        let (kind_text, route_paths) = edge_kind_display(grouped.edge, &routes_by_def);
+        let mut item = json!({
+            "symbol": node(target_def),
+            "kind": relationship(grouped.edge.kind),
+            "possible": grouped.edge.inferred,
+            "at": grouped.edge.location.to_string(),
+            "sites": grouped.sites,
+        });
+        if let Some(paths) = route_paths {
+            item["routes"] = json!(paths);
+        }
         deps_section.push(
             format!(
-                "  {} · {conf}{} at {}{sites}",
+                "  {} · {conf}{kind_text} at {}{sites}",
                 label(target_def),
-                relationship(grouped.edge.kind),
                 grouped.edge.location,
             ),
-            json!({
-                "symbol": node(target_def),
-                "kind": relationship(grouped.edge.kind),
-                "possible": grouped.edge.inferred,
-                "at": grouped.edge.location.to_string(),
-                "sites": grouped.sites,
-            }),
+            item,
         );
     }
 
@@ -3858,6 +3949,12 @@ fn build_explain<'a>(
     let mut summary = Map::new();
     summary.insert("symbol".into(), node(def));
     summary.insert("role".into(), json!(role));
+    if !self_routes.is_empty() {
+        summary.insert("routes".into(), json!(self_routes));
+    }
+    if in_import_cycle {
+        summary.insert("in_import_cycle".into(), json!(true));
+    }
     summary.insert(
         "centrality".into(),
         json!({
@@ -3956,6 +4053,10 @@ struct Imports {
 
 impl Imports {
     fn new(workspace: &Workspace, index: &Index, files: &FileIndex<'_>) -> Self {
+        Self::from_index(Some(workspace), index, files)
+    }
+
+    fn from_index(workspace: Option<&Workspace>, index: &Index, files: &FileIndex<'_>) -> Self {
         let count = files.files.len();
         // A Rust `mod x;` line declares a module whose items are in another file,
         // so `use crate::x` imports that file and not the declaring one, even
@@ -3999,7 +4100,9 @@ impl Imports {
                 *first = Some(first.map_or(line, |seen| seen.min(line)));
             }
         }
-        if !packaged.is_empty() {
+        if !packaged.is_empty()
+            && let Some(workspace) = workspace
+        {
             let defined = package_names(index, files, &packaged);
             let mut parsers = justless_syntax::polyglot::Parsers::default();
             for (&from, imports) in &packaged {
@@ -4490,6 +4593,8 @@ const ROLES: [&str; 4] = ["", "changed", "impacted", "context"];
 const HTML_MAX_NODES: usize = 250;
 const HTML_MAX_EDGES: usize = 1200;
 const HTML_MAX_BRIDGES: usize = 40;
+const HTML_MAX_ROUTES: usize = 48;
+const HTML_MAX_CYCLES: usize = 32;
 const HTML_MAX_COMMUNITIES: usize = 48;
 const HTML_FOCUS_NEIGHBORS: usize = 60;
 
@@ -4545,7 +4650,19 @@ pub fn render_html(index: &Index, title: &str, invocation: &str, focus: Option<u
     build_html(index, title, invocation, focus, None).html
 }
 
+#[cfg(test)]
 fn build_html(
+    index: &Index,
+    title: &str,
+    invocation: &str,
+    focus: Option<usize>,
+    changed: Option<&ChangedView>,
+) -> HtmlOutput {
+    build_html_with_workspace(None, index, title, invocation, focus, changed)
+}
+
+fn build_html_with_workspace(
+    workspace: Option<&Workspace>,
     index: &Index,
     title: &str,
     invocation: &str,
@@ -4554,10 +4671,49 @@ fn build_html(
 ) -> HtmlOutput {
     let graph = Graph::new(index, MAX_RANKED * 40);
     let all_bridges = find_bridges(&graph);
+    let routes_by_def = route_templates_by_def(index);
+    let total_route_entries: usize = routes_by_def.values().map(Vec::len).sum();
+    let mut route_clients = HashSet::<usize>::new();
+    let mut route_pairs = Vec::<(usize, usize)>::new();
+    for edge in &index.edges {
+        if edge.kind == Kind::Route
+            && let Some(from_id) = edge.from
+            && from_id != edge.to
+        {
+            route_clients.insert(from_id);
+            route_pairs.push((from_id, edge.to));
+        }
+    }
+    route_pairs.sort_unstable();
+    route_pairs.dedup();
+
+    let imports = Imports::from_index(workspace, index, &graph.files);
+    let cycle_components = imports.components();
+    let (cycle_chains, cycle_more, _cycle_stopped) = imports.cycles(&cycle_components);
+    let cycle_files_count: usize = cycle_components.iter().map(Vec::len).sum();
+    let mut file_scc = vec![None::<usize>; graph.files.files.len()];
+    let mut cycle_file_edges = HashSet::<(usize, usize)>::new();
+    for (scc_id, component) in cycle_components.iter().enumerate() {
+        for &fid in component {
+            file_scc[fid] = Some(scc_id);
+        }
+        for &from_fid in component {
+            if imports.itself[from_fid].is_some() {
+                cycle_file_edges.insert((from_fid, from_fid));
+            }
+            for &(to_fid, _) in imports.of(from_fid) {
+                let to_fid = to_fid as usize;
+                if file_scc[to_fid] == Some(scc_id) {
+                    cycle_file_edges.insert((from_fid, to_fid));
+                }
+            }
+        }
+    }
     let def_count = index.definitions.len();
 
     // Select up to HTML_MAX_NODES symbols: focused neighborhood (if `--explain`),
-    // top cross-community bridge endpoints, leaders from each community, and the
+    // top cross-community bridge endpoints, HTTP route endpoints/callers,
+    // import-cycle representatives, leaders from each community, and the
     // highest-PageRank remaining hubs.
     let mut selected_mask = vec![false; def_count];
     let mut selected = Vec::<usize>::with_capacity(HTML_MAX_NODES.min(def_count));
@@ -4697,6 +4853,54 @@ fn build_html(
                     bridge.to_id,
                     false,
                 );
+            }
+        }
+
+        // Surface cross-layer HTTP route handlers and their client callers.
+        for &(caller_id, handler_id) in route_pairs.iter().take(HTML_MAX_ROUTES) {
+            let need =
+                usize::from(!selected_mask[caller_id]) + usize::from(!selected_mask[handler_id]);
+            if selected.len() + need <= HTML_MAX_NODES {
+                try_add(&graph, &mut selected_mask, &mut selected, caller_id, false);
+                try_add(&graph, &mut selected_mask, &mut selected, handler_id, false);
+            }
+        }
+        for &handler_id in routes_by_def.keys().take(HTML_MAX_ROUTES) {
+            if selected.len() >= HTML_MAX_NODES {
+                break;
+            }
+            try_add(&graph, &mut selected_mask, &mut selected, handler_id, false);
+        }
+
+        // Ensure files participating in circular imports have a representative symbol.
+        if !cycle_components.is_empty() && selected.len() < HTML_MAX_NODES {
+            let mut defs_by_file = HashMap::<usize, Vec<usize>>::new();
+            for (def_id, def) in index.definitions.iter().enumerate() {
+                if def.kind != "file" {
+                    let fid = graph.files.def_file[def_id];
+                    if file_scc[fid].is_some() {
+                        defs_by_file.entry(fid).or_default().push(def_id);
+                    }
+                }
+            }
+            let mut cycle_file_order = Vec::new();
+            let mut seen_cycle_file = HashSet::new();
+            for chain in cycle_chains.iter().take(HTML_MAX_CYCLES) {
+                for &fid in chain {
+                    if seen_cycle_file.insert(fid) {
+                        cycle_file_order.push(fid);
+                    }
+                }
+            }
+            for fid in cycle_file_order.into_iter().take(HTML_MAX_CYCLES) {
+                if selected.len() >= HTML_MAX_NODES {
+                    break;
+                }
+                if let Some(ids) = defs_by_file.get(&fid)
+                    && let Some(rep) = graph.leader(ids)
+                {
+                    try_add(&graph, &mut selected_mask, &mut selected, rep, false);
+                }
             }
         }
 
@@ -4860,10 +5064,13 @@ fn build_html(
         possible: bool,
         bridge: bool,
         top_bridge: bool,
+        route: bool,
+        cycle: bool,
         count: usize,
         priority: (bool, u8),
     }
     let mut edge_map = HashMap::<(usize, usize), EdgeAcc>::new();
+    let mut covered_cycle_file_pairs = HashSet::<(usize, usize)>::new();
     for edge in &index.edges {
         let Some(from_id) = edge.from else {
             continue;
@@ -4881,6 +5088,13 @@ fn build_html(
             (Some(c1), Some(c2)) if c1 != c2
         );
         let top_bridge = top_bridge_pairs.contains_key(&(from_id, edge.to));
+        let is_route = edge.kind == Kind::Route;
+        let from_fid = graph.files.def_file[from_id];
+        let to_fid = graph.files.def_file[edge.to];
+        let is_cycle = from_fid != to_fid && cycle_file_edges.contains(&(from_fid, to_fid));
+        if is_cycle {
+            covered_cycle_file_pairs.insert((from_fid, to_fid));
+        }
         let prio = (edge.inferred, kind_rank(edge.kind));
         edge_map
             .entry((s, t))
@@ -4888,6 +5102,8 @@ fn build_html(
                 acc.count += 1;
                 acc.bridge |= cross_comm;
                 acc.top_bridge |= top_bridge;
+                acc.route |= is_route;
+                acc.cycle |= is_cycle;
                 if prio < acc.priority {
                     acc.kind = edge.kind;
                     acc.possible = edge.inferred;
@@ -4899,9 +5115,58 @@ fn build_html(
                 possible: edge.inferred,
                 bridge: cross_comm,
                 top_bridge,
+                route: is_route,
+                cycle: is_cycle,
                 count: 1,
                 priority: prio,
             });
+    }
+
+    // Project file-level import cycle edges onto representative symbols when a
+    // file imports another at file scope without an explicit symbol-to-symbol call.
+    if !cycle_chains.is_empty() {
+        let mut file_rep = vec![None::<usize>; graph.files.files.len()];
+        for (node_idx, &def_id) in selected.iter().enumerate() {
+            let fid = graph.files.def_file[def_id];
+            if file_rep[fid].is_none() {
+                file_rep[fid] = Some(node_idx);
+            }
+        }
+        for chain in cycle_chains.iter().take(HTML_MAX_CYCLES) {
+            for at in 0..chain.len() {
+                let from_fid = chain[at];
+                let to_fid = chain[(at + 1) % chain.len()];
+                if from_fid == to_fid || covered_cycle_file_pairs.contains(&(from_fid, to_fid)) {
+                    continue;
+                }
+                if let (Some(s), Some(t)) = (file_rep[from_fid], file_rep[to_fid])
+                    && s != t
+                {
+                    covered_cycle_file_pairs.insert((from_fid, to_fid));
+                    let from_def = selected[s];
+                    let to_def = selected[t];
+                    let cross_comm = matches!(
+                        (graph.communities.of[from_def], graph.communities.of[to_def]),
+                        (Some(c1), Some(c2)) if c1 != c2
+                    );
+                    edge_map
+                        .entry((s, t))
+                        .and_modify(|acc| {
+                            acc.cycle = true;
+                        })
+                        .or_insert(EdgeAcc {
+                            kind: Kind::Import,
+                            possible: false,
+                            bridge: cross_comm,
+                            top_bridge: false,
+                            route: false,
+                            cycle: true,
+                            count: 1,
+                            priority: (false, kind_rank(Kind::Import)),
+                        });
+                }
+            }
+        }
     }
 
     let mut edge_list: Vec<((usize, usize), EdgeAcc)> = edge_map.into_iter().collect();
@@ -4912,6 +5177,8 @@ fn build_html(
                 .saturating_add(graph.centrality.rank_key[selected[t]]);
             (
                 !touches_focus,
+                !acc.route,
+                !acc.cycle,
                 !acc.top_bridge,
                 !acc.bridge,
                 acc.possible,
@@ -4925,17 +5192,103 @@ fn build_html(
     }
     edge_list.sort_unstable_by_key(|&((s, t), _)| (s, t));
 
+    let mut route_edge_count = 0usize;
     let edges_json: Vec<Value> = edge_list
         .iter()
         .map(|&((s, t), ref acc)| {
-            json!({
+            if acc.route {
+                route_edge_count += 1;
+            }
+            let mut edge_obj = json!({
                 "from": s,
                 "to": t,
                 "kind": relationship(acc.kind),
                 "possible": acc.possible,
                 "bridge": acc.bridge,
                 "top_bridge": acc.top_bridge,
+                "route": acc.route,
+                "cycle": acc.cycle,
                 "count": acc.count,
+            });
+            if acc.route
+                && let Some(paths) = routes_by_def.get(&selected[t])
+                && !paths.is_empty()
+            {
+                edge_obj["route_path"] = json!(paths.join(", "));
+            }
+            edge_obj
+        })
+        .collect();
+
+    // Cross-layer HTTP route catalog for the inspector and overview list.
+    let mut callers_by_handler = BTreeMap::<usize, Vec<usize>>::new();
+    for &(caller_id, handler_id) in &route_pairs {
+        let caller_n = def_to_node[caller_id];
+        let handler_n = def_to_node[handler_id];
+        if caller_n != usize::MAX && handler_n != usize::MAX {
+            callers_by_handler
+                .entry(handler_id)
+                .or_default()
+                .push(caller_n);
+        }
+    }
+    let mut routes_json = Vec::new();
+    'routes: for (&handler_id, paths) in &routes_by_def {
+        let handler_n = def_to_node[handler_id];
+        if handler_n == usize::MAX {
+            continue;
+        }
+        let handler_lang = graph.def_meta(handler_id).indexed_lang.unwrap_or("text");
+        let mut callers = callers_by_handler
+            .get(&handler_id)
+            .cloned()
+            .unwrap_or_default();
+        callers.sort_unstable();
+        callers.dedup();
+        let caller_langs: Vec<&str> = callers
+            .iter()
+            .map(|&cn| graph.def_meta(selected[cn]).indexed_lang.unwrap_or("text"))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for &path in paths {
+            if routes_json.len() >= HTML_MAX_ROUTES {
+                break 'routes;
+            }
+            routes_json.push(json!({
+                "path": path,
+                "handler": handler_n,
+                "handler_lang": handler_lang,
+                "callers": callers,
+                "caller_langs": caller_langs,
+            }));
+        }
+    }
+
+    // Shortest file-level import cycles for the Cycles panel & inspector.
+    let cycles_json: Vec<Value> = cycle_chains
+        .iter()
+        .take(HTML_MAX_CYCLES)
+        .map(|cycle| {
+            let files_list: Vec<&str> = cycle
+                .iter()
+                .map(|&fid| graph.files.files[fid].path)
+                .collect();
+            let links: Vec<Value> = (0..cycle.len())
+                .map(|at| {
+                    let from = cycle[at];
+                    let to = cycle[(at + 1) % cycle.len()];
+                    json!({
+                        "from": graph.files.files[from].path,
+                        "to": graph.files.files[to].path,
+                        "line": imports.import(from, to).unwrap_or(0),
+                    })
+                })
+                .collect();
+            json!({
+                "length": cycle.len(),
+                "files": files_list,
+                "edges": links,
             })
         })
         .collect();
@@ -4946,6 +5299,7 @@ fn build_html(
         .map(|(idx, &def_id)| {
             let def = graph.definition(def_id);
             let meta = graph.def_meta(def_id);
+            let fid = graph.files.def_file[def_id];
             let comm = graph.communities.of[def_id].and_then(|cid| comm_to_idx[cid]);
             let pr = (graph.centrality.score[def_id] * 1000.0).round() / 1000.0;
             let mut node = json!({
@@ -4968,6 +5322,20 @@ fn build_html(
             });
             if let Some(&number) = role.get(def_id) {
                 node["role"] = json!(ROLES[usize::from(number)]);
+            }
+            let is_handler = routes_by_def.contains_key(&def_id);
+            let is_client = route_clients.contains(&def_id);
+            if let Some(paths) = routes_by_def.get(&def_id) {
+                node["routes"] = json!(paths);
+            }
+            match (is_handler, is_client) {
+                (true, true) => node["route_role"] = json!("handler+client"),
+                (true, false) => node["route_role"] = json!("handler"),
+                (false, true) => node["route_role"] = json!("client"),
+                (false, false) => {}
+            }
+            if let Some(scc_id) = file_scc[fid] {
+                node["cycle_scc"] = json!(scc_id);
             }
             node
         })
@@ -5011,6 +5379,11 @@ fn build_html(
             "communities": graph.communities.groups.len(),
             "isolated_symbols": graph.communities.isolated_symbols,
             "bridges": all_bridges.len(),
+            "routes": total_route_entries,
+            "route_edges": route_edge_count,
+            "cycles": cycle_chains.len() + cycle_more,
+            "cycle_sccs": cycle_components.len(),
+            "cycle_files": cycle_files_count,
             "languages": languages,
             "invocation": invocation,
             "focus_symbol": focus_symbol,
@@ -5019,6 +5392,8 @@ fn build_html(
         "areas": areas_json,
         "communities": communities_json,
         "bridges": bridges_json,
+        "routes": routes_json,
+        "cycles": cycles_json,
         "nodes": nodes_json,
         "edges": edges_json,
     });
@@ -5101,12 +5476,12 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
 <title>__JUSTLESS_TITLE__</title>
 <style>
-:root{color-scheme:dark;--bg:#0b0f17;--panel:#111827;--panel2:#182133;--border:#243044;--text:#e5edf7;--muted:#8a99b2;--accent:#5b8def;--bridge:#f59e0b;--in:#2dd4bf;--out:#818cf8;--iso:#7b8798;--pill:#162033}
-:root[data-theme="light"]{color-scheme:light;--bg:#f6f8fb;--panel:#ffffff;--panel2:#eef2f7;--border:#d4dce8;--text:#0f172a;--muted:#526077;--accent:#2563eb;--bridge:#d97706;--in:#0d9488;--out:#4f46e5;--iso:#64748b;--pill:#edf2fa}
+:root{color-scheme:dark;--bg:#0b0f17;--panel:#111827;--panel2:#182133;--border:#243044;--text:#e5edf7;--muted:#8a99b2;--accent:#5b8def;--bridge:#f59e0b;--route:#10b981;--cycle:#f43f5e;--in:#2dd4bf;--out:#818cf8;--iso:#7b8798;--pill:#162033}
+:root[data-theme="light"]{color-scheme:light;--bg:#f6f8fb;--panel:#ffffff;--panel2:#eef2f7;--border:#d4dce8;--text:#0f172a;--muted:#526077;--accent:#2563eb;--bridge:#d97706;--route:#059669;--cycle:#e11d48;--in:#0d9488;--out:#4f46e5;--iso:#64748b;--pill:#edf2fa}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font:13px/1.4 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .app{display:flex;flex-direction:column;height:100%}
-header{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap}
+header{display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap}
 .brand{font-weight:700;letter-spacing:-.01em;white-space:nowrap}
 .stats{color:var(--muted);font-size:12px;white-space:nowrap}
 .spacer{flex:1}
@@ -5117,6 +5492,8 @@ input[type="search"]:focus{border-color:var(--accent)}
 .btn:hover{border-color:var(--accent)}
 .btn.active{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.bridge.active{background:var(--bridge);border-color:var(--bridge);color:#111}
+.btn.route.active{background:var(--route);border-color:var(--route);color:#06120e}
+.btn.cycle.active{background:var(--cycle);border-color:var(--cycle);color:#fff}
 .bar{display:flex;align-items:center;gap:6px;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--border);overflow-x:auto;scrollbar-width:thin}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--pill);color:var(--text);font-size:12px;cursor:pointer;white-space:nowrap}
 .pill.active{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
@@ -5126,9 +5503,9 @@ input[type="search"]:focus{border-color:var(--accent)}
 canvas{display:block;width:100%;height:100%;cursor:grab}
 canvas.dragging{cursor:grabbing}
 canvas.hover{cursor:pointer}
-.tip{position:absolute;pointer-events:none;padding:4px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--border);font-size:12px;box-shadow:0 6px 18px rgba(0,0,0,.28);display:none;max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tip{position:absolute;pointer-events:none;padding:4px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--border);font-size:12px;box-shadow:0 6px 18px rgba(0,0,0,.28);display:none;max-width:360px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hint{position:absolute;left:10px;bottom:8px;font-size:11px;color:var(--muted);background:color-mix(in srgb,var(--panel) 84%,transparent);padding:3px 8px;border-radius:6px;border:1px solid var(--border);pointer-events:none}
-aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid var(--border);overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:12px}
+aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid var(--border);overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:12px}
 .section-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
 .kv-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .card{padding:7px 9px;border-radius:7px;background:var(--panel2);border:1px solid var(--border)}
@@ -5139,6 +5516,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted);word-break:break-all}
 .badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
 .badge{padding:2px 7px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);font-size:11px}
+.badge.route{border-color:var(--route);color:var(--route)}
+.badge.cycle{border-color:var(--cycle);color:var(--cycle)}
 .cmd-row{display:flex;align-items:center;gap:6px;padding:5px 7px;border-radius:6px;background:var(--panel2);border:1px solid var(--border);margin-bottom:5px}
 .cmd-row code{flex:1;font:11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto;white-space:nowrap}
 .list{display:flex;flex-direction:column;gap:4px}
@@ -5147,6 +5526,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
 .item .sub{font-size:11px;color:var(--muted);white-space:nowrap}
 .item .title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .tag-b{color:var(--bridge);font-weight:600}
+.tag-r{color:var(--route);font-weight:600}
+.tag-c{color:var(--cycle);font-weight:600}
 @media(max-width:860px){.main{flex-direction:column}aside{width:100%;max-width:none;height:38vh;border-left:0;border-top:1px solid var(--border)}}
 </style>
 </head>
@@ -5157,10 +5538,12 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
     <span class="stats" id="stats"></span>
     <span class="spacer"></span>
     <div class="search-wrap">
-      <input id="search" type="search" placeholder="Search symbol, file, kind (/)..." aria-label="Search symbols">
+      <input id="search" type="search" placeholder="Search symbol, route, file (/)..." aria-label="Search symbols and routes">
       <span class="stats" id="matchCount"></span>
     </div>
     <button class="btn bridge" id="bridgeBtn" type="button"></button>
+    <button class="btn route" id="routeBtn" type="button"></button>
+    <button class="btn cycle" id="cycleBtn" type="button"></button>
     <button class="btn" id="resetBtn" type="button">Reset</button>
     <button class="btn" id="themeBtn" type="button"></button>
   </header>
@@ -5179,14 +5562,20 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
 (() => {
   const DATA = JSON.parse(document.getElementById('justless-graph').textContent);
   const PALETTE = ['#5b8def','#38bdf8','#34d399','#a78bfa','#f472b6','#fbbf24','#fb7185','#2dd4bf','#818cf8','#a3e635','#f97316','#e879f9'];
-  const nodes = DATA.nodes, edges = DATA.edges, comms = DATA.communities, bridges = DATA.bridges, sum = DATA.summary;
+  const nodes = DATA.nodes, edges = DATA.edges, comms = DATA.communities, bridges = DATA.bridges, routes = DATA.routes || [], cycles = DATA.cycles || [], sum = DATA.summary;
   const outEdges = nodes.map(() => []), inEdges = nodes.map(() => []), nbrs = nodes.map(() => new Set());
-  const bridgeNodes = new Set();
-  let bridgeEdgeCount = 0;
+  const bridgeNodes = new Set(), routeNodes = new Set(), cycleNodes = new Set();
+  let bridgeEdgeCount = 0, routeEdgeCount = 0, cycleEdgeCount = 0;
+  for (const n of nodes) {
+    if (n.route_role) routeNodes.add(n.id);
+    if (n.cycle_scc !== undefined) cycleNodes.add(n.id);
+  }
   for (const e of edges) {
     outEdges[e.from].push(e); inEdges[e.to].push(e);
     nbrs[e.from].add(e.to); nbrs[e.to].add(e.from);
     if (e.bridge) { bridgeNodes.add(e.from); bridgeNodes.add(e.to); bridgeEdgeCount++; }
+    if (e.route) { routeNodes.add(e.from); routeNodes.add(e.to); routeEdgeCount++; }
+    if (e.cycle) { cycleNodes.add(e.from); cycleNodes.add(e.to); cycleEdgeCount++; }
   }
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const shQuote = s => /^[A-Za-z0-9_./:@+-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'";
@@ -5197,14 +5586,18 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
   const stage = document.getElementById('stage'), tip = document.getElementById('tip');
   const sidebar = document.getElementById('sidebar'), commBar = document.getElementById('commBar');
   const searchEl = document.getElementById('search'), matchCount = document.getElementById('matchCount');
-  const bridgeBtn = document.getElementById('bridgeBtn'), resetBtn = document.getElementById('resetBtn'), themeBtn = document.getElementById('themeBtn');
+  const bridgeBtn = document.getElementById('bridgeBtn'), routeBtn = document.getElementById('routeBtn'), cycleBtn = document.getElementById('cycleBtn');
+  const resetBtn = document.getElementById('resetBtn'), themeBtn = document.getElementById('themeBtn');
 
   document.getElementById('brand').textContent = 'Justless · ' + sum.title;
   const capNote = sum.symbols > sum.shown_nodes ? ' (top ' + sum.shown_nodes + ' shown)' : '';
-  document.getElementById('stats').textContent = sum.files + ' files · ' + sum.symbols + ' symbols' + capNote + ' · ' + sum.links + ' links · ' + sum.communities + ' communities';
+  const extraStats = (sum.routes ? ' · ' + sum.routes + (sum.routes === 1 ? ' route' : ' routes') : '') + (sum.cycles ? ' · ' + sum.cycles + (sum.cycles === 1 ? ' cycle' : ' cycles') : '');
+  document.getElementById('stats').textContent = sum.files + ' files · ' + sum.symbols + ' symbols' + capNote + ' · ' + sum.links + ' links · ' + sum.communities + ' communities' + extraStats;
   bridgeBtn.textContent = 'Bridges (' + bridgeEdgeCount + ')';
+  routeBtn.textContent = 'Routes (' + (sum.routes || routeEdgeCount) + ')';
+  cycleBtn.textContent = 'Cycles (' + (sum.cycles || cycleEdgeCount) + ')';
 
-  const state = { selected: DATA.focus, hovered: null, comm: null, bridgesOnly: false, query: '', matches: new Set(), theme: 'dark' };
+  const state = { selected: DATA.focus, hovered: null, comm: null, bridgesOnly: false, routesOnly: false, cyclesOnly: false, query: '', matches: new Set(), theme: 'dark' };
   const cam = { x: 0, y: 0, k: 1 };
   let W = 800, H = 600, dpr = 1;
 
@@ -5295,6 +5688,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       if (!inComm) return true;
     }
     if (state.bridgesOnly && !bridgeNodes.has(n.id)) return true;
+    if (state.routesOnly && !routeNodes.has(n.id)) return true;
+    if (state.cyclesOnly && !cycleNodes.has(n.id)) return true;
     if (state.query && !state.matches.has(n.id)) return true;
     const focus = state.hovered !== null ? state.hovered : state.selected;
     if (focus !== null && n.id !== focus && !nbrs[focus].has(n.id)) return true;
@@ -5311,7 +5706,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       return;
     }
     const textCol = getCss('--text'), mutedCol = getCss('--muted'), bgCol = getCss('--bg');
-    const bridgeCol = getCss('--bridge'), inCol = getCss('--in'), outCol = getCss('--out'), accCol = getCss('--accent');
+    const bridgeCol = getCss('--bridge'), routeCol = getCss('--route'), cycleCol = getCss('--cycle');
+    const inCol = getCss('--in'), outCol = getCss('--out'), accCol = getCss('--accent');
     const focus = state.hovered !== null ? state.hovered : state.selected;
 
     ctx.save();
@@ -5338,22 +5734,33 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
     for (const e of edges) {
       const a = nodes[e.from], b = nodes[e.to];
       const touchesFocus = focus !== null && (e.from === focus || e.to === focus);
-      const dimmed = state.bridgesOnly ? !e.bridge : (nodeDimmed(a) && nodeDimmed(b) && !touchesFocus);
-      const isBridge = e.bridge;
+      const dimmed = state.bridgesOnly ? !e.bridge : state.routesOnly ? !e.route : state.cyclesOnly ? !e.cycle : (nodeDimmed(a) && nodeDimmed(b) && !touchesFocus);
+      const isBridge = e.bridge, isRoute = e.route, isCycle = e.cycle;
+      const activeMode = (state.routesOnly && isRoute) || (state.cyclesOnly && isCycle) || (state.bridgesOnly && isBridge);
       ctx.save();
-      ctx.globalAlpha = touchesFocus ? 0.92 : dimmed ? 0.07 : isBridge ? (state.bridgesOnly ? 0.92 : 0.62) : 0.28;
-      ctx.strokeStyle = touchesFocus ? (e.to === focus ? inCol : outCol) : isBridge ? bridgeCol : mutedCol;
-      ctx.lineWidth = (touchesFocus ? 2 : isBridge && (state.bridgesOnly || e.top_bridge) ? 1.8 : 1.1) / Math.sqrt(Math.max(0.4, cam.k));
-      if (e.possible) ctx.setLineDash([4 / cam.k, 3 / cam.k]);
+      ctx.globalAlpha = touchesFocus || activeMode ? 0.94 : dimmed ? 0.06 : isRoute ? 0.78 : isCycle ? 0.74 : isBridge ? 0.62 : 0.28;
+      ctx.strokeStyle = (state.cyclesOnly && isCycle) ? cycleCol : (state.routesOnly && isRoute) ? routeCol : touchesFocus ? (isRoute ? routeCol : isCycle ? cycleCol : (e.to === focus ? inCol : outCol)) : isRoute ? routeCol : isCycle ? cycleCol : isBridge ? bridgeCol : mutedCol;
+      ctx.lineWidth = (touchesFocus || activeMode ? 2.1 : (isRoute || isCycle || (isBridge && e.top_bridge)) ? 1.8 : 1.1) / Math.sqrt(Math.max(0.4, cam.k));
+      if (e.possible && !isCycle) ctx.setLineDash([4 / cam.k, 3 / cam.k]);
       const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
       const bend = Math.min(24, dist * 0.12);
       const mx = (a.x + b.x) / 2 - (dy / dist) * bend, my = (a.y + b.y) / 2 + (dx / dist) * bend;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.quadraticCurveTo(mx, my, b.x, b.y); ctx.stroke();
-      if (touchesFocus || (isBridge && state.bridgesOnly) || cam.k > 0.9) {
+      if (touchesFocus || activeMode || isRoute || cam.k > 0.9) {
         const ang = Math.atan2(b.y - my, b.x - mx), tipX = b.x - Math.cos(ang) * (b.r + 3), tipY = b.y - Math.sin(ang) * (b.r + 3), sz = 5.5 / Math.sqrt(Math.max(0.5, cam.k));
         ctx.setLineDash([]); ctx.fillStyle = ctx.strokeStyle; ctx.beginPath();
         ctx.moveTo(tipX, tipY); ctx.lineTo(tipX - Math.cos(ang - 0.45) * sz, tipY - Math.sin(ang - 0.45) * sz);
         ctx.lineTo(tipX - Math.cos(ang + 0.45) * sz, tipY - Math.sin(ang + 0.45) * sz); ctx.closePath(); ctx.fill();
+      }
+      if (isRoute && e.route_path && !dimmed && (state.routesOnly || touchesFocus || cam.k > 1.05)) {
+        const lx = 0.25 * a.x + 0.5 * mx + 0.25 * b.x, ly = 0.25 * a.y + 0.5 * my + 0.25 * b.y;
+        ctx.setLineDash([]);
+        ctx.font = '600 ' + (10 / Math.sqrt(Math.max(0.55, cam.k))) + 'px ui-monospace,SFMono-Regular,Menlo,monospace';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        const rchars = [...e.route_path];
+        const rlabel = rchars.length > 30 ? rchars.slice(0, 29).join('') + '…' : e.route_path;
+        ctx.lineWidth = 3 / cam.k; ctx.strokeStyle = bgCol; ctx.strokeText(rlabel, lx, ly);
+        ctx.fillStyle = routeCol; ctx.fillText(rlabel, lx, ly);
       }
       ctx.restore();
     }
@@ -5368,11 +5775,19 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       ctx.lineWidth = (sel || hov || matched ? 2.4 : 1.1) / cam.k;
       ctx.strokeStyle = sel || matched ? accCol : hov ? textCol : bgCol;
       ctx.stroke();
+      if (n.route_role && n.route_role.includes('handler') && !dim) {
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 2.5 / cam.k, 0, Math.PI * 2);
+        ctx.strokeStyle = routeCol; ctx.lineWidth = (state.routesOnly ? 2.2 : 1.4) / cam.k; ctx.stroke();
+      }
+      if (n.cycle_scc !== undefined && !dim && (state.cyclesOnly || sel || hov)) {
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.2 / cam.k, 0, Math.PI * 2);
+        ctx.strokeStyle = cycleCol; ctx.lineWidth = (state.cyclesOnly ? 2.4 : 1.5) / cam.k; ctx.stroke();
+      }
       if (sel) {
-        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 4.5 / cam.k, 0, Math.PI * 2);
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 5 / cam.k, 0, Math.PI * 2);
         ctx.strokeStyle = accCol; ctx.lineWidth = 1.6 / cam.k; ctx.stroke();
       }
-      const showLabel = sel || hov || matched || (focus !== null && nbrs[focus].has(n.id)) || (!dim && (n.id < 16 || cam.k > 1.15));
+      const showLabel = sel || hov || matched || (focus !== null && nbrs[focus].has(n.id)) || (!dim && (n.id < 16 || cam.k > 1.15 || (state.routesOnly && routeNodes.has(n.id)) || (state.cyclesOnly && cycleNodes.has(n.id))));
       if (showLabel) {
         ctx.font = (sel || hov ? '600 ' : '') + (11.5 / Math.sqrt(Math.max(0.55, cam.k))) + 'px system-ui,sans-serif';
         ctx.textAlign = 'center'; ctx.textBaseline = 'top';
@@ -5416,6 +5831,22 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
     const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (_) {} document.body.removeChild(ta); done();
   }
+  function formatCycleChain(c) {
+    if (!c.edges || !c.edges.length) return (c.files || []).join(' → ');
+    return c.edges.map(e => e.from + (e.line ? ':' + e.line : '')).join(' → ') + ' → ' + c.edges[0].from;
+  }
+  function setMode(mode) {
+    state.bridgesOnly = mode === 'bridges' && !state.bridgesOnly;
+    state.routesOnly = mode === 'routes' && !state.routesOnly;
+    state.cyclesOnly = mode === 'cycles' && !state.cyclesOnly;
+    bridgeBtn.classList.toggle('active', state.bridgesOnly);
+    routeBtn.classList.toggle('active', state.routesOnly);
+    cycleBtn.classList.toggle('active', state.cyclesOnly);
+    if (state.routesOnly && routeNodes.size) fitView(nodes.filter(n => routeNodes.has(n.id)));
+    else if (state.cyclesOnly && cycleNodes.size) fitView(nodes.filter(n => cycleNodes.has(n.id)));
+    else if (state.bridgesOnly && bridgeNodes.size) fitView(nodes.filter(n => bridgeNodes.has(n.id)));
+    else draw();
+  }
 
   function renderSidebar() {
     sidebar.replaceChildren();
@@ -5431,6 +5862,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
 
       const badges = el('div', 'badges');
       badges.append(el('span', 'badge', n.kind), el('span', 'badge', n.lang));
+      if (n.route_role) badges.append(el('span', 'badge route', 'HTTP ' + n.route_role));
+      if (n.cycle_scc !== undefined) badges.append(el('span', 'badge cycle', 'import cycle'));
       if (n.comm !== null && comms[n.comm]) {
         const cb = el('button', 'pill', ''); cb.type = 'button';
         const d = el('span', 'dot'); d.style.background = PALETTE[n.comm % PALETTE.length];
@@ -5445,14 +5878,62 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       grid.append(card('PageRank', n.pr.toFixed(3)), card('Degree (in / out)', n.in_deg + ' / ' + n.out_deg), card('Caller files', n.caller_files), card('Caller areas', n.caller_areas));
       sidebar.appendChild(grid);
 
+      const outRouteEdges = outEdges[n.id].filter(e => e.route);
+      if ((n.routes && n.routes.length) || outRouteEdges.length) {
+        const rSec = el('div');
+        rSec.appendChild(el('div', 'section-title', 'HTTP Routes'));
+        const rList = el('div', 'list');
+        if (n.routes && n.routes.length) {
+          const callers = inEdges[n.id].filter(e => e.route).map(e => nodes[e.from]);
+          const callerSummary = callers.length ? callers.map(c => c.lang).filter((v, i, a) => a.indexOf(v) === i).join('/') + ' → ' + n.lang : 'handler · ' + n.lang;
+          for (const path of n.routes) {
+            const item = el('div', 'item');
+            item.append(el('span', 'title mono', path), el('span', 'sub tag-r', callerSummary));
+            rList.appendChild(item);
+          }
+        }
+        for (const e of outRouteEdges) {
+          const target = nodes[e.to];
+          const b = el('button', 'item'); b.type = 'button';
+          b.append(el('span', 'title mono', e.route_path || target.name), el('span', 'sub tag-r', n.lang + ' → ' + target.lang));
+          b.onclick = () => { state.selected = target.id; renderSidebar(); centerOn(target.id); };
+          rList.appendChild(b);
+        }
+        rSec.appendChild(rList);
+        sidebar.appendChild(rSec);
+      }
+
+      if (n.cycle_scc !== undefined) {
+        const myCycles = cycles.filter(c => (c.files || []).includes(n.file));
+        const cSec = el('div');
+        cSec.appendChild(el('div', 'section-title', 'Import Cycles (' + myCycles.length + ')'));
+        const cList = el('div', 'list');
+        for (const c of myCycles.slice(0, 6)) {
+          const b = el('button', 'item'); b.type = 'button';
+          b.append(el('span', 'title mono', formatCycleChain(c)), el('span', 'sub tag-c', c.length + ' files'));
+          b.onclick = () => {
+            if (!state.cyclesOnly) setMode('cycles');
+            const set = new Set(c.files || []);
+            fitView(nodes.filter(x => set.has(x.file)));
+          };
+          cList.appendChild(b);
+        }
+        if (!myCycles.length) cSec.appendChild(el('div', 'stats', 'Member of circular import SCC'));
+        else cSec.appendChild(cList);
+        sidebar.appendChild(cSec);
+      }
+
       const cmdSec = el('div');
       cmdSec.appendChild(el('div', 'section-title', 'Justless commands'));
       const inv = sum.invocation || 'justless';
-      for (const cmd of [
+      const cmds = [
         inv + ' query -- ' + shQuote(n.name),
         inv + ' map --explain=' + shQuote(n.name),
         inv + ' expand -- ' + shQuote(n.file) + ' L' + n.start + '-' + n.end,
-      ]) {
+      ];
+      if (n.routes && n.routes.length) cmds.push(inv + ' lookup --graph -- ' + shQuote(n.routes[0]));
+      if (n.cycle_scc !== undefined) cmds.push(inv + ' map --cycles');
+      for (const cmd of cmds) {
         const row = el('div', 'cmd-row');
         const code = el('code', '', cmd);
         const btn = el('button', 'btn', 'Copy'); btn.type = 'button'; btn.onclick = () => copyText(cmd, btn);
@@ -5467,11 +5948,13 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
         if (!list.length) { sec.appendChild(el('div', 'stats', 'None in view')); }
         else {
           const box = el('div', 'list');
-          const sorted = [...list].sort((a, b) => (b.bridge - a.bridge) || (nodes[isIn ? b.from : b.to].pr - nodes[isIn ? a.from : a.to].pr));
+          const sorted = [...list].sort((a, b) => (b.route - a.route) || (b.cycle - a.cycle) || (b.bridge - a.bridge) || (nodes[isIn ? b.from : b.to].pr - nodes[isIn ? a.from : a.to].pr));
           for (const e of sorted) {
             const other = nodes[isIn ? e.from : e.to];
             const b = el('button', 'item'); b.type = 'button';
-            b.append(el('span', 'title', other.name), el('span', 'sub' + (e.bridge ? ' tag-b' : ''), e.kind + (e.bridge ? ' · bridge' : '')));
+            const subCls = e.route ? 'sub tag-r' : e.cycle ? 'sub tag-c' : e.bridge ? 'sub tag-b' : 'sub';
+            const subText = e.route ? (e.route_path ? 'HTTP ' + e.route_path : 'HTTP route') : e.cycle ? (e.kind + ' · cycle') : (e.kind + (e.bridge ? ' · bridge' : ''));
+            b.append(el('span', 'title', other.name), el('span', subCls, subText));
             b.onclick = () => { state.selected = other.id; renderSidebar(); centerOn(other.id); };
             box.appendChild(b);
           }
@@ -5487,6 +5970,9 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
     const grid = el('div', 'kv-grid');
     const card = (k, v) => { const c = el('div', 'card'); c.append(el('div', 'label', k), el('div', 'val', String(v))); return c; };
     grid.append(card('Files', sum.files), card('Symbols', sum.symbols), card('Links', sum.links), card('Bridges', sum.bridges));
+    if (sum.routes || sum.cycles) {
+      grid.append(card('HTTP Routes', sum.routes || 0), card('Import Cycles', sum.cycles || 0));
+    }
     sidebar.appendChild(grid);
 
     if (sum.languages && sum.languages.length) {
@@ -5494,6 +5980,37 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       const row = el('div', 'badges');
       for (const [lang, cnt] of sum.languages.slice(0, 10)) row.appendChild(el('span', 'badge', lang + ' · ' + cnt));
       sec.appendChild(row); sidebar.appendChild(sec);
+    }
+
+    if (routes.length) {
+      const sec = el('div'); sec.appendChild(el('div', 'section-title', 'HTTP Routes (' + routes.length + ')'));
+      const box = el('div', 'list');
+      for (const r of routes.slice(0, 16)) {
+        const h = nodes[r.handler];
+        if (!h) continue;
+        const b = el('button', 'item'); b.type = 'button';
+        const langs = r.caller_langs && r.caller_langs.length ? r.caller_langs.join('/') + ' → ' + r.handler_lang : r.handler_lang;
+        b.append(el('span', 'title mono', r.path + ' · ' + h.name), el('span', 'sub tag-r', langs));
+        b.onclick = () => { state.selected = h.id; renderSidebar(); centerOn(h.id); };
+        box.appendChild(b);
+      }
+      sec.appendChild(box); sidebar.appendChild(sec);
+    }
+
+    if (cycles.length) {
+      const sec = el('div'); sec.appendChild(el('div', 'section-title', 'Import Cycles (' + cycles.length + ')'));
+      const box = el('div', 'list');
+      for (const c of cycles.slice(0, 12)) {
+        const b = el('button', 'item'); b.type = 'button';
+        b.append(el('span', 'title mono', formatCycleChain(c)), el('span', 'sub tag-c', c.length + (c.length === 1 ? ' file' : ' files')));
+        b.onclick = () => {
+          if (!state.cyclesOnly) setMode('cycles');
+          const set = new Set(c.files || []);
+          fitView(nodes.filter(x => set.has(x.file)));
+        };
+        box.appendChild(b);
+      }
+      sec.appendChild(box); sidebar.appendChild(sec);
     }
 
     if (nodes.length) {
@@ -5557,7 +6074,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       tip.style.display = 'block';
       tip.style.left = Math.min(W - 220, sx + 14) + 'px';
       tip.style.top = Math.max(8, sy - 28) + 'px';
-      tip.textContent = hit.name + ' [' + hit.kind + '] · ' + hit.file + ':' + hit.start;
+      const extra = (hit.routes && hit.routes.length ? ' · ' + hit.routes[0] : '') + (hit.cycle_scc !== undefined ? ' · cycle' : '');
+      tip.textContent = hit.name + ' [' + hit.kind + '] · ' + hit.file + ':' + hit.start + extra;
     } else tip.style.display = 'none';
     if (next !== state.hovered) { state.hovered = next; draw(); }
   });
@@ -5588,7 +6106,8 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
     state.query = q; state.matches.clear();
     if (q) {
       for (const n of nodes) {
-        if (n.name.toLowerCase().includes(q) || n.qualified.toLowerCase().includes(q) || n.file.toLowerCase().includes(q) || n.kind.toLowerCase().includes(q) || n.lang.toLowerCase().includes(q)) {
+        const routeMatch = (n.routes && n.routes.some(p => p.toLowerCase().includes(q))) || outEdges[n.id].some(e => e.route_path && e.route_path.toLowerCase().includes(q));
+        if (routeMatch || n.name.toLowerCase().includes(q) || n.qualified.toLowerCase().includes(q) || n.file.toLowerCase().includes(q) || n.kind.toLowerCase().includes(q) || n.lang.toLowerCase().includes(q)) {
           state.matches.add(n.id);
         }
       }
@@ -5602,16 +6121,21 @@ aside{width:330px;max-width:42vw;background:var(--panel);border-left:1px solid v
       state.selected = first; renderSidebar(); centerOn(first);
     }
   });
-  bridgeBtn.onclick = () => { state.bridgesOnly = !state.bridgesOnly; bridgeBtn.classList.toggle('active', state.bridgesOnly); draw(); };
-  resetBtn.onclick = () => { state.comm = null; state.bridgesOnly = false; state.query = ''; state.matches.clear(); searchEl.value = ''; matchCount.textContent = ''; bridgeBtn.classList.remove('active'); renderCommBar(); fitView(nodes); };
+  bridgeBtn.onclick = () => setMode('bridges');
+  routeBtn.onclick = () => setMode('routes');
+  cycleBtn.onclick = () => setMode('cycles');
+  resetBtn.onclick = () => { state.comm = null; state.bridgesOnly = false; state.routesOnly = false; state.cyclesOnly = false; state.query = ''; state.matches.clear(); searchEl.value = ''; matchCount.textContent = ''; bridgeBtn.classList.remove('active'); routeBtn.classList.remove('active'); cycleBtn.classList.remove('active'); renderCommBar(); fitView(nodes); };
   const setTheme = t => { state.theme = t; document.documentElement.dataset.theme = t; themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark'; renderCommBar(); draw(); };
   themeBtn.onclick = () => setTheme(state.theme === 'dark' ? 'light' : 'dark');
 
   window.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.key === '/' && document.activeElement !== searchEl) { e.preventDefault(); searchEl.focus(); searchEl.select(); }
     else if (e.key === 'Escape') {
-      if (searchEl.value) { searchEl.value = ''; searchEl.dispatchEvent(new Event('input')); }
-      else if (state.selected !== null) { state.selected = null; renderSidebar(); draw(); }
+      let cleared = false;
+      if (searchEl.value) { searchEl.value = ''; searchEl.dispatchEvent(new Event('input')); cleared = true; }
+      if (state.selected !== null) { state.selected = null; renderSidebar(); draw(); cleared = true; }
+      if (!cleared && (state.bridgesOnly || state.routesOnly || state.cyclesOnly || state.comm !== null)) resetBtn.click();
       searchEl.blur();
     } else if ((e.key === 'r' || e.key === 'R') && document.activeElement !== searchEl) resetBtn.click();
   });
@@ -6939,5 +7463,247 @@ mod tests {
         );
 
         server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn map_html_surfaces_routes_cycles_shortcuts_and_escapes_adversarial_inputs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "frontend/orders.ts",
+            "\
+export async function fetchOrders() {
+  return fetch('/api/orders');
+}
+",
+        );
+        write(
+            "backend/orders.py",
+            "\
+from fastapi import APIRouter
+from backend.repo import query_orders
+
+router = APIRouter()
+
+@router.get('/api/orders')
+def list_orders():
+    return query_orders()
+",
+        );
+        write(
+            "backend/repo.py",
+            "def query_orders():\n    return database.execute('SELECT id FROM purchase_orders')\n",
+        );
+        write(
+            "db/schema.sql",
+            "CREATE TABLE purchase_orders (id INTEGER PRIMARY KEY);\n",
+        );
+        write(
+            "cycle/a.py",
+            "from cycle.b import fb\n\ndef fa():\n    return fb()\n",
+        );
+        write(
+            "cycle/b.py",
+            "from cycle.a import fa\n\ndef fb():\n    return 1\n",
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let rendered = build_html_with_workspace(
+            Some(&ws),
+            &index,
+            "route-cycle-demo",
+            "justless",
+            None,
+            None,
+        );
+        let html = &rendered.html;
+
+        // Offline, zero-CDN, zero-innerHTML, exactly 2 closing script tags.
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("<script src") && !html.contains("<link "));
+        assert!(!html.contains("innerHTML"));
+        assert_eq!(html.matches("</script>").count(), 2);
+
+        // Toolbar toggles, keyboard shortcuts, and inspector one-click copy commands.
+        assert!(html.contains(r#"id="routeBtn""#));
+        assert!(html.contains(r#"id="cycleBtn""#));
+        assert!(html.contains("e.key === '/'"));
+        assert!(html.contains("e.key === 'Escape'"));
+        assert!(html.contains("e.key === 'r' || e.key === 'R'"));
+        assert!(html.contains("inv + ' query -- ' + shQuote(n.name)"));
+        assert!(
+            html.contains("inv + ' expand -- ' + shQuote(n.file) + ' L' + n.start + '-' + n.end")
+        );
+        assert!(html.contains("inv + ' lookup --graph -- ' + shQuote(n.routes[0])"));
+
+        let payload = extract_embedded_json(html);
+        assert_eq!(payload["summary"]["routes"], 1, "{payload:#}");
+        assert!(
+            payload["summary"]["route_edges"].as_u64().unwrap() >= 1,
+            "{payload:#}"
+        );
+        assert_eq!(payload["summary"]["cycles"], 1, "{payload:#}");
+        assert_eq!(payload["summary"]["cycle_sccs"], 1, "{payload:#}");
+        assert_eq!(payload["summary"]["cycle_files"], 2, "{payload:#}");
+
+        let routes = payload["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert_eq!(routes[0]["path"], "/api/orders");
+        assert_eq!(routes[0]["handler_lang"], "Python");
+        assert_eq!(routes[0]["caller_langs"], json!(["TypeScript"]));
+
+        let nodes = payload["nodes"].as_array().unwrap();
+        let handler = nodes.iter().find(|n| n["name"] == "list_orders").unwrap();
+        assert_eq!(handler["route_role"], "handler");
+        assert_eq!(handler["routes"], json!(["/api/orders"]));
+        let client = nodes.iter().find(|n| n["name"] == "fetchOrders").unwrap();
+        assert_eq!(client["route_role"], "client");
+        let cyc_a = nodes.iter().find(|n| n["name"] == "fa").unwrap();
+        let cyc_b = nodes.iter().find(|n| n["name"] == "fb").unwrap();
+        assert_eq!(cyc_a["cycle_scc"], 0);
+        assert_eq!(cyc_b["cycle_scc"], 0);
+
+        let edges = payload["edges"].as_array().unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["route"] == true && e["route_path"] == "/api/orders"),
+            "expected tagged HTTP route edge: {edges:?}"
+        );
+        let cycle_edges: Vec<&Value> = edges.iter().filter(|e| e["cycle"] == true).collect();
+        assert!(
+            cycle_edges.len() >= 2,
+            "expected both directions of cycle/a.py ⇄ cycle/b.py to be highlighted: {cycle_edges:?}"
+        );
+        let cycles = payload["cycles"].as_array().unwrap();
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0]["files"], json!(["cycle/a.py", "cycle/b.py"]));
+
+        // Adversarial XSS payload in cycle file / symbol / route strings stays airtight.
+        let mut hostile_index = index;
+        let xss = "</script><img src=x onerror=alert(1)><!--";
+        let hostile_file = format!("cycle/{xss}.py");
+        if let Some(content) = hostile_index.files.remove("cycle/a.py") {
+            hostile_index.files.insert(hostile_file.clone(), content);
+        }
+        for def in &mut hostile_index.definitions {
+            if def.location.file == "cycle/a.py" {
+                def.location.file = hostile_file.clone();
+                def.qualified = if def.kind == "file" {
+                    hostile_file.clone()
+                } else {
+                    format!("{hostile_file}::{xss}")
+                };
+            }
+        }
+        for edge in &mut hostile_index.edges {
+            if edge.location.file == "cycle/a.py" {
+                edge.location.file = hostile_file.clone();
+            }
+        }
+        let escaped_route =
+            escape_script_json(&json!({ "route": format!("/api/{xss}") }).to_string());
+        assert!(!escaped_route.contains("</script>") && !escaped_route.contains("<!--"));
+        let hostile_html = render_html(&hostile_index, xss, "justless", None);
+        assert!(!hostile_html.contains(xss));
+        assert!(!hostile_html.contains("<img src=x"));
+        assert!(!hostile_html.contains("<!--"));
+        assert_eq!(hostile_html.matches("</script>").count(), 2);
+        let hostile_payload = extract_embedded_json(&hostile_html);
+        assert!(
+            hostile_payload["cycles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f == &hostile_file)),
+            "hostile cycle file must round-trip losslessly: {hostile_payload:#}"
+        );
+    }
+
+    #[test]
+    fn map_and_explain_surface_cycle_hints_and_http_route_details() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "frontend/orders.ts",
+            "export async function fetchOrders() {\n  return fetch('/api/orders');\n}\n",
+        );
+        write(
+            "backend/orders.py",
+            "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/api/orders')\ndef list_orders():\n    return 1\n",
+        );
+        write(
+            "pkg/a.py",
+            "from pkg.b import fb\n\ndef fa():\n    return fb()\n",
+        );
+        write(
+            "pkg/b.py",
+            "from pkg.a import fa\n\ndef fb():\n    return 1\n",
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let rendered = render_map(&index, 2400);
+        assert!(rendered.len() <= 2400, "{rendered}");
+        assert!(
+            rendered.contains("Import cycles · 2 files in 1 SCC (")
+                && rendered.contains("map --cycles)"),
+            "{rendered}"
+        );
+        let tight = render_map(&index, 380);
+        assert!(tight.len() <= 380, "{tight}");
+        assert!(
+            !tight.contains("Import cycles ·"),
+            "tight map budget omits optional cycle hint: {tight}"
+        );
+
+        let (_, _, _, summary) = build(&index, 2400);
+        assert_eq!(summary["http_routes"], 1);
+        assert_eq!(summary["import_cycle_sccs"], 1);
+        assert_eq!(summary["import_cycle_files"], 2);
+
+        // `--explain` surfaces route template on both handler and frontend caller,
+        // and notes import-cycle membership on symbols in circular files.
+        let explain_handler = render_explain(&index, "list_orders", 2400);
+        assert!(
+            explain_handler.contains("role: entry point · HTTP route /api/orders"),
+            "{explain_handler}"
+        );
+        assert!(
+            explain_handler.contains("possible HTTP route /api/orders"),
+            "{explain_handler}"
+        );
+
+        let explain_client = render_explain(&index, "fetchOrders", 2400);
+        assert!(
+            explain_client.contains("list_orders")
+                && explain_client.contains("possible HTTP route /api/orders"),
+            "{explain_client}"
+        );
+
+        let explain_cycle = render_explain(&index, "fa", 2400);
+        assert!(
+            explain_cycle.contains("import cycle (map --cycles)"),
+            "{explain_cycle}"
+        );
+        let fa_id = index.select("fa").unwrap();
+        let (_, _, fa_summary) = build_explain(&index, fa_id, 2400);
+        assert_eq!(fa_summary["in_import_cycle"], true);
     }
 }
