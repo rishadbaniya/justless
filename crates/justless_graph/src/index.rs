@@ -13,11 +13,12 @@ use justless_core::text::source_digest;
 use justless_core::workspace::{Location, Workspace, display_path, lock_state};
 use justless_syntax::polyglot::{self, Grammar, Parsers};
 use justless_syntax::rust_syntax::{
-    self, Import, Kind, ReceiverChain, ReceiverRoot, ReceiverStep, Reference, Syntax, TypeRef,
+    self, HttpMethod, Import, Kind, ReceiverChain, ReceiverRoot, ReceiverStep, Reference,
+    RouteHandler, Syntax, TypeRef,
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 18;
+const FACTS_VERSION: u32 = 19;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -156,28 +157,234 @@ pub struct Index {
     source: Option<Box<Source>>,
 }
 
+#[derive(Clone, Default)]
+struct JsTsConfig {
+    base_url: Option<String>,
+    /// `(prefix, optional_suffix_after_wildcard, targets)`
+    paths: Vec<(String, Option<String>, Vec<String>)>,
+}
+
+/// Non-Cargo project configuration parsed from workspace files (`go.mod`,
+/// `tsconfig.json`, `jsconfig.json`) for polyglot module resolution.
+#[derive(Clone, Default)]
+struct ProjectConfigs {
+    /// Module root directory (`""` for workspace root) -> Go module path.
+    go_mods: BTreeMap<String, String>,
+    /// Config directory -> `(is_tsconfig, parsed compilerOptions)`.
+    js_configs: BTreeMap<String, (bool, JsTsConfig)>,
+}
+
+impl ProjectConfigs {
+    fn insert(&mut self, file: &str, text: &str) {
+        let Some(name) = Path::new(file).file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let dir = parent_dir_key(file).into_owned();
+        match name {
+            "go.mod" => {
+                if let Some(module_path) = parse_go_mod_module(text) {
+                    self.go_mods.insert(dir, module_path);
+                }
+            }
+            "tsconfig.json" | "jsconfig.json" => {
+                let is_ts = name == "tsconfig.json";
+                if !is_ts
+                    && self
+                        .js_configs
+                        .get(&dir)
+                        .is_some_and(|(existing_ts, _)| *existing_ts)
+                {
+                    return;
+                }
+                if let Some(cfg) = parse_js_ts_config(text) {
+                    self.js_configs.insert(dir, (is_ts, cfg));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn go_mod_for<'a>(&'a self, file: &str) -> Option<(&'a str, &'a str)> {
+        let dir = parent_dir_key(file);
+        self.go_mods
+            .iter()
+            .filter(|(mod_dir, _)| dir_is_under(dir.as_ref(), mod_dir))
+            .max_by_key(|(mod_dir, _)| mod_dir.len())
+            .map(|(mod_dir, mod_path)| (mod_dir.as_str(), mod_path.as_str()))
+    }
+
+    fn js_config_for<'a>(&'a self, file: &str) -> Option<(&'a str, &'a JsTsConfig)> {
+        let dir = parent_dir_key(file);
+        self.js_configs
+            .iter()
+            .filter(|(cfg_dir, _)| dir_is_under(dir.as_ref(), cfg_dir))
+            .max_by_key(|(cfg_dir, _)| cfg_dir.len())
+            .map(|(cfg_dir, (_, cfg))| (cfg_dir.as_str(), cfg))
+    }
+}
+
+fn dir_is_under(dir: &str, root: &str) -> bool {
+    root.is_empty()
+        || dir == root
+        || dir
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_project_config(file: &str) -> bool {
+    Path::new(file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "Cargo.toml" | "go.mod" | "tsconfig.json" | "jsconfig.json"
+            )
+        })
+}
+
+fn parse_go_mod_module(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("module") else {
+            continue;
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let without_comment = rest.split("//").next().unwrap_or(rest).trim();
+        let unquoted = without_comment
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                without_comment
+                    .strip_prefix('`')
+                    .and_then(|s| s.strip_suffix('`'))
+            })
+            .unwrap_or(without_comment)
+            .trim_end_matches('/');
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_owned());
+        }
+    }
+    None
+}
+
+fn strip_jsonc(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        if in_str {
+            out.push(b[i]);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                out.push(b[i + 1]);
+                i += 2;
+                continue;
+            }
+            in_str = b[i] != b'"';
+            i += 1;
+        } else if b[i] == b'"' {
+            in_str = true;
+            out.push(b[i]);
+            i += 1;
+        } else if b.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            while i + 1 < b.len() && b.get(i..i + 2) != Some(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            if matches!(b[i], b'}' | b']')
+                && let Some(pos) = out.iter().rposition(|c| !c.is_ascii_whitespace())
+                && out[pos] == b','
+            {
+                out.remove(pos);
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn parse_js_ts_config(raw: &str) -> Option<JsTsConfig> {
+    let val: serde_json::Value = serde_json::from_str(&strip_jsonc(raw)).ok()?;
+    let opts = val.get("compilerOptions")?.as_object()?;
+    let base_url = opts
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.replace('\\', "/").trim_matches('/').to_owned())
+        .map(|s| if s == "." { String::new() } else { s });
+    let mut paths = Vec::new();
+    if let Some(map) = opts.get("paths").and_then(|v| v.as_object()) {
+        for (pat, targets_val) in map {
+            let Some(arr) = targets_val.as_array() else {
+                continue;
+            };
+            let targets: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            if let Some((pfx, sfx)) = pat.split_once('*') {
+                paths.push((pfx.to_owned(), Some(sfx.to_owned()), targets));
+            } else {
+                paths.push((pat.clone(), None, targets));
+            }
+        }
+    }
+    // Sort longest prefix first so more specific path aliases match before `@/*`.
+    paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
+    (base_url.is_some() || !paths.is_empty()).then_some(JsTsConfig { base_url, paths })
+}
+
+type LoadedSource = (
+    Cache,
+    BTreeMap<String, toml_edit::DocumentMut>,
+    ProjectConfigs,
+);
+
 enum Source {
     Loaded {
         cache: Cache,
         manifests: BTreeMap<String, toml_edit::DocumentMut>,
+        configs: ProjectConfigs,
     },
     Lazy {
         raw_bytes: Vec<u8>,
         grammars: BTreeMap<String, Grammar>,
-        loaded: OnceLock<Option<(Cache, BTreeMap<String, toml_edit::DocumentMut>)>>,
+        loaded: OnceLock<Option<LoadedSource>>,
     },
 }
 
 impl Source {
-    fn load(&self) -> Option<(&Cache, &BTreeMap<String, toml_edit::DocumentMut>)> {
+    fn load(
+        &self,
+    ) -> Option<(
+        &Cache,
+        &BTreeMap<String, toml_edit::DocumentMut>,
+        &ProjectConfigs,
+    )> {
         match self {
-            Self::Loaded { cache, manifests } => Some((cache, manifests)),
+            Self::Loaded {
+                cache,
+                manifests,
+                configs,
+            } => Some((cache, manifests, configs)),
             Self::Lazy {
                 raw_bytes, loaded, ..
             } => loaded
                 .get_or_init(|| binary::decode_raw_section(raw_bytes).ok())
                 .as_ref()
-                .map(|(cache, manifests)| (cache, manifests)),
+                .map(|(cache, manifests, configs)| (cache, manifests, configs)),
         }
     }
 
@@ -288,6 +495,7 @@ impl Index {
         }
         let mut manifests = BTreeMap::new();
         let mut manifests_raw = BTreeMap::new();
+        let mut configs = ProjectConfigs::default();
         let mut found = BTreeSet::new();
         let mut changed = rebuild || migrated;
         let mut parsers = Parsers::default();
@@ -320,12 +528,13 @@ impl Index {
                 continue;
             }
             let stamp = file_stamp(&metadata);
-            let manifest = Path::new(&file)
+            let config_file = is_project_config(&file);
+            let cargo_manifest = Path::new(&file)
                 .file_name()
                 .is_some_and(|name| name == "Cargo.toml");
             let helm_role = polyglot::helm_file_role(&file, &helm_charts);
             let expected_chart = helm_role.as_ref().map(|(root, _)| root.as_str());
-            if !manifest
+            if !config_file
                 && stamp.is_some()
                 && cache.files.get(&file).is_some_and(|parsed| {
                     parsed.stamp == stamp
@@ -350,8 +559,13 @@ impl Index {
             if text.contains('\0') {
                 continue;
             }
-            if manifest && let Ok(document) = text.parse::<toml_edit::DocumentMut>() {
-                manifests.insert(file.clone(), document);
+            if cargo_manifest {
+                if let Ok(document) = text.parse::<toml_edit::DocumentMut>() {
+                    manifests.insert(file.clone(), document);
+                    manifests_raw.insert(file.clone(), text.to_owned());
+                }
+            } else if config_file {
+                configs.insert(&file, text);
                 manifests_raw.insert(file.clone(), text.to_owned());
             }
             let digest = source_digest(&bytes);
@@ -418,7 +632,8 @@ impl Index {
             refresh.removed += usize::from(is_rust(file) || parsed.structured());
             false
         });
-        let (mut index, _) = Self::assemble(&cache, &manifests, refresh, &Overlay::default());
+        let (mut index, _) =
+            Self::assemble(&cache, &manifests, &configs, refresh, &Overlay::default());
         if changed {
             // A writer that cannot get the lock still answers from what it parsed.
             match lock_state(&workspace.state.join("index.lock")) {
@@ -426,7 +641,11 @@ impl Index {
                 Err(error) => eprintln!("justless: index cache not saved: {error:#}"),
             }
         }
-        index.source = Some(Box::new(Source::Loaded { cache, manifests }));
+        index.source = Some(Box::new(Source::Loaded {
+            cache,
+            manifests,
+            configs,
+        }));
         index.justless = workspace.justless();
         Ok(index)
     }
@@ -442,7 +661,7 @@ impl Index {
         removed: &[(&str, &Removed)],
         wider: &[(&str, &str)],
     ) -> Option<(Index, Vec<Vec<usize>>)> {
-        let (cache, manifests) = self.source.as_ref()?.load()?;
+        let (cache, manifests, configs) = self.source.as_ref()?.load()?;
         let mut overlay = Overlay::default();
         for &(file, text) in wider {
             if let Some(cached) = cache.files.get(file)
@@ -483,7 +702,8 @@ impl Index {
                 .1
                 .push(entry);
         }
-        let (mut index, ids) = Self::assemble(cache, manifests, Refresh::default(), &overlay);
+        let (mut index, ids) =
+            Self::assemble(cache, manifests, configs, Refresh::default(), &overlay);
         let mut restored = vec![Vec::new(); removed.len()];
         for (entry, id) in ids {
             restored[entry].push(id);
@@ -495,6 +715,7 @@ impl Index {
                 files: overlay.files,
             },
             manifests: BTreeMap::new(),
+            configs: ProjectConfigs::default(),
         }));
         Some((index, restored))
     }
@@ -502,7 +723,7 @@ impl Index {
     /// The paths the Rust parser recorded on `line` of `file`, with their
     /// kind, or `None` when this index did not parse `file` itself.
     pub fn rust_paths_at(&self, file: &str, line: usize) -> Option<Vec<(Kind, &[String])>> {
-        let (cache, _) = self.source.as_ref()?.load()?;
+        let (cache, _, _) = self.source.as_ref()?.load()?;
         let parsed = cache.files.get(file)?;
         Some(
             parsed
@@ -521,6 +742,7 @@ impl Index {
     fn assemble(
         cache: &Cache,
         manifests: &BTreeMap<String, toml_edit::DocumentMut>,
+        configs: &ProjectConfigs,
         refresh: Refresh,
         overlay: &Overlay,
     ) -> (Self, Vec<(usize, usize)>) {
@@ -726,7 +948,43 @@ impl Index {
                 }
             }
         }
-        index.add_foreign(cache, overlay, &mut restored);
+        let mut rust_routes: Vec<(Option<HttpMethod>, String, usize)> = Vec::new();
+        for (unit, &origin) in units.iter().zip(&origins) {
+            unit_module.clear();
+            unit_module.extend(unit.module.iter().map(String::as_str));
+            let syntax = &parsed(&unit.file).syntax;
+            for route in &syntax.routes {
+                match &route.handler {
+                    RouteHandler::Symbol(sym) => {
+                        if *sym < syntax.symbols.len() {
+                            rust_routes.push((route.method, route.path.clone(), origin + *sym));
+                        }
+                    }
+                    RouteHandler::Path { module, from, path } => {
+                        let full_module = if module.is_empty() {
+                            unit_module.as_slice()
+                        } else {
+                            ref_module.clear();
+                            ref_module.extend_from_slice(&unit_module);
+                            ref_module.extend(module.iter().map(String::as_str));
+                            ref_module.as_slice()
+                        };
+                        let from_id = from
+                            .filter(|&id| id < syntax.symbols.len())
+                            .map(|id| origin + id);
+                        let slices: Vec<&str> = path.iter().map(String::as_str).collect();
+                        if let Some(ids) =
+                            resolver.lookup_value_path(unit, full_module, from_id, &slices)
+                        {
+                            for &id in ids {
+                                rust_routes.push((route.method, route.path.clone(), id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        index.add_foreign(cache, overlay, configs, &rust_routes, &mut restored);
         index.add_helm(cache, overlay, &mut restored);
         index.incoming = vec![Vec::new(); index.definitions.len()];
         index.outgoing = vec![Vec::new(); index.definitions.len()];
@@ -743,19 +1001,58 @@ impl Index {
         &mut self,
         cache: &Cache,
         overlay: &Overlay,
+        configs: &ProjectConfigs,
+        rust_routes: &[(Option<HttpMethod>, String, usize)],
         restored: &mut Vec<(usize, usize)>,
     ) {
         let mut units = BTreeMap::new();
-        let mut routes = BTreeMap::<&str, Vec<usize>>::new();
+        let mut routes_by_method = BTreeMap::<(Option<HttpMethod>, String), Vec<usize>>::new();
+        let mut routes_by_path = BTreeMap::<String, Vec<usize>>::new();
         let mut tables = BTreeMap::<&str, Vec<usize>>::new();
         let mut families = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
         let mut hcl_by_dir = BTreeMap::<(Cow<'_, str>, &str), Vec<usize>>::new();
+        let mut go_by_dir = BTreeMap::<(String, &str), Vec<usize>>::new();
+        let mut go_methods_by_dir = BTreeMap::<(String, String), Vec<usize>>::new();
+        let mut go_pkg_files = BTreeMap::<String, Vec<&str>>::new();
         let mut units_by_family = BTreeMap::<Grammar, Vec<&str>>::new();
         // Definitions by file and path, for a member a reference qualifies by
         // its type, and the TypeScript interface and type alias members that
         // only such a reference links to.
         let mut by_path = HashMap::<(&str, &str), Vec<usize>>::new();
         let mut signatures = HashSet::<usize>::new();
+
+        let register_route =
+            |by_name: &mut BTreeMap<String, Vec<usize>>,
+             by_method: &mut BTreeMap<(Option<HttpMethod>, String), Vec<usize>>,
+             by_path_map: &mut BTreeMap<String, Vec<usize>>,
+             method: Option<HttpMethod>,
+             path: String,
+             id: usize| {
+                let entry = by_method.entry((method, path.clone())).or_default();
+                if !entry.contains(&id) {
+                    entry.push(id);
+                }
+                let p_entry = by_path_map.entry(path.clone()).or_default();
+                if !p_entry.contains(&id) {
+                    p_entry.push(id);
+                }
+                let n_entry = by_name.entry(path).or_default();
+                if !n_entry.contains(&id) {
+                    n_entry.push(id);
+                }
+            };
+
+        for (method, path, id) in rust_routes {
+            register_route(
+                &mut self.by_name,
+                &mut routes_by_method,
+                &mut routes_by_path,
+                *method,
+                path.clone(),
+                *id,
+            );
+        }
+
         for file in cache.files.keys() {
             let Some(facts) = &overlay.parsed(cache, file).foreign else {
                 continue;
@@ -764,8 +1061,17 @@ impl Index {
             let origin = self.definitions.len();
             let family = facts.grammar.family();
             let hcl_dir = (family == Grammar::Hcl).then(|| parent_dir_key(file));
+            let go_dir = (family == Grammar::Go).then(|| parent_dir_key(file).into_owned());
+            if let Some(ref dir) = go_dir
+                && !file.ends_with("_test.go")
+            {
+                go_pkg_files.entry(dir.clone()).or_default().push(file);
+            }
             units.insert(file.as_str(), (module, origin, facts));
             units_by_family.entry(family).or_default().push(file);
+            let nextjs_route = (family == Grammar::JavaScript)
+                .then(|| polyglot::nextjs_route_path(file))
+                .flatten();
             let signature_owners: HashSet<&str> = if family == Grammar::JavaScript {
                 facts
                     .definitions
@@ -805,6 +1111,36 @@ impl Index {
                         .or_default()
                         .push(id);
                 }
+                if let Some(ref dir) = go_dir {
+                    if tag.name == tag.path {
+                        go_by_dir
+                            .entry((dir.clone(), tag.name.as_str()))
+                            .or_default()
+                            .push(id);
+                    } else if tag.path.contains("::") {
+                        go_methods_by_dir
+                            .entry((dir.clone(), tag.path.clone()))
+                            .or_default()
+                            .push(id);
+                    }
+                }
+                if let Some(ref route_path) = nextjs_route
+                    && tag.name == tag.path
+                    && matches!(
+                        tag.name.as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                    )
+                    && let Some(method) = HttpMethod::parse(&tag.name)
+                {
+                    register_route(
+                        &mut self.by_name,
+                        &mut routes_by_method,
+                        &mut routes_by_path,
+                        Some(method),
+                        route_path.clone(),
+                        id,
+                    );
+                }
                 if matches!(tag.kind.as_str(), "table" | "view") {
                     tables.entry(&tag.name).or_default().push(id);
                     if let Some((_, short)) = tag.name.rsplit_once('.') {
@@ -814,19 +1150,29 @@ impl Index {
                     }
                 }
             }
-            for (route, handler) in &facts.routes {
-                if *handler >= facts.definitions.len() {
+            for route in &facts.routes {
+                if route.handler >= facts.definitions.len() {
                     continue;
                 }
-                let id = origin + handler;
-                routes.entry(route).or_default().push(id);
-                self.by_name.entry(route.clone()).or_default().push(id);
+                let id = origin + route.handler;
+                register_route(
+                    &mut self.by_name,
+                    &mut routes_by_method,
+                    &mut routes_by_path,
+                    route.method,
+                    route.path.clone(),
+                    id,
+                );
             }
         }
+
         let mut seen = HashSet::new();
         for (&file, &(module, origin, facts)) in &units {
             let family = facts.grammar.family();
             let mut aliases = BTreeMap::<&str, Vec<usize>>::new();
+            let mut wildcard_files = Vec::<&str>::new();
+            let mut ns_files = HashMap::<&str, Vec<&str>>::new();
+            let mut external_ns = HashSet::<&str>::new();
             let mut locals = HashMap::<&str, Option<usize>>::new();
             for (id, tag) in facts.definitions.iter().enumerate() {
                 if tag.name == tag.path {
@@ -849,32 +1195,118 @@ impl Index {
                 );
             };
             for import in &facts.imports {
-                let Some(target) =
-                    import_target(file, family, &import.path, &units, &units_by_family)
-                else {
+                if family == Grammar::Go {
+                    if let Some(pkg_files) =
+                        go_import_package_files(file, &import.path, configs, &go_pkg_files)
+                    {
+                        for &target in &pkg_files {
+                            let &(target_module, _, _) = &units[target];
+                            attach(module, target_module, Kind::Import, import.line, false);
+                        }
+                        if let Some(ns) = import.namespace.as_deref() {
+                            ns_files.insert(ns, pkg_files.clone());
+                        }
+                        if import.wildcard {
+                            wildcard_files.extend(pkg_files);
+                        }
+                    } else if let Some(ns) = import.namespace.as_deref() {
+                        external_ns.insert(ns);
+                    }
+                    continue;
+                }
+                let target = import_target(
+                    file,
+                    family,
+                    &import.path,
+                    configs,
+                    &units,
+                    &units_by_family,
+                );
+                let Some(target) = target else {
+                    if family == Grammar::Python {
+                        for (alias, name) in &import.bindings {
+                            if let Some(sub_file) = python_submodule_target(
+                                file,
+                                &import.path,
+                                name,
+                                configs,
+                                &units,
+                                &units_by_family,
+                            ) {
+                                let &(sub_mod, _, _) = &units[sub_file];
+                                attach(module, sub_mod, Kind::Import, import.line, false);
+                                ns_files.entry(alias.as_str()).or_default().push(sub_file);
+                            }
+                        }
+                    }
+                    if !import.reexport
+                        && let Some(ns) = import.namespace.as_deref()
+                    {
+                        external_ns.insert(ns);
+                    }
                     continue;
                 };
-                let &(target_module, target_origin, target_facts) = &units[target];
+                let &(target_module, _, _) = &units[target];
                 attach(module, target_module, Kind::Import, import.line, false);
+                if !import.reexport
+                    && let Some(ns) = import.namespace.as_deref()
+                {
+                    ns_files.entry(ns).or_default().push(target);
+                }
+                if !import.reexport && import.wildcard {
+                    wildcard_files.push(target);
+                }
                 for (alias, name) in &import.bindings {
-                    for (offset, tag) in target_facts.definitions.iter().enumerate() {
-                        if name == &tag.name && tag.path == tag.name {
-                            aliases
-                                .entry(alias)
-                                .or_default()
-                                .push(target_origin + offset);
-                            attach(
-                                module,
-                                target_origin + offset,
-                                Kind::Import,
-                                import.line,
-                                false,
-                            );
+                    let mut found = Vec::new();
+                    resolve_foreign_export(
+                        target,
+                        name,
+                        FOREIGN_REEXPORT_HOPS,
+                        &mut HashSet::new(),
+                        configs,
+                        &units,
+                        &units_by_family,
+                        &mut found,
+                    );
+                    if !found.is_empty() {
+                        found.sort_unstable();
+                        found.dedup();
+                        for id in found {
+                            aliases.entry(alias.as_str()).or_default().push(id);
+                            attach(module, id, Kind::Import, import.line, false);
                         }
+                    } else if family == Grammar::JavaScript
+                        && let Some(sub_file) = resolve_foreign_namespace_export(
+                            target,
+                            name,
+                            FOREIGN_REEXPORT_HOPS,
+                            &mut HashSet::new(),
+                            configs,
+                            &units,
+                            &units_by_family,
+                        )
+                    {
+                        let &(sub_mod, _, _) = &units[sub_file];
+                        attach(module, sub_mod, Kind::Import, import.line, false);
+                        ns_files.entry(alias.as_str()).or_default().push(sub_file);
+                    } else if family == Grammar::Python
+                        && let Some(sub_file) = python_submodule_target(
+                            file,
+                            &import.path,
+                            name,
+                            configs,
+                            &units,
+                            &units_by_family,
+                        )
+                    {
+                        let &(sub_mod, _, _) = &units[sub_file];
+                        attach(module, sub_mod, Kind::Import, import.line, false);
+                        ns_files.entry(alias.as_str()).or_default().push(sub_file);
                     }
                 }
             }
             let hcl_dir = (family == Grammar::Hcl).then(|| parent_dir_key(file));
+            let go_dir = (family == Grammar::Go).then(|| parent_dir_key(file).into_owned());
             for reference in &facts.references {
                 let from = match reference.from {
                     Some(id) if id < facts.definitions.len() => origin + id,
@@ -883,7 +1315,17 @@ impl Index {
                 };
                 let name = reference.name.as_str();
                 let resolution = match reference.kind {
-                    Kind::Route => only(routes.get(name)).map(|id| (id, true)),
+                    Kind::Route => {
+                        let req_method = reference.qualifier.as_deref().and_then(HttpMethod::parse);
+                        let matched = if req_method.is_some() {
+                            only(routes_by_method.get(&(req_method, name.to_owned())))
+                                .or_else(|| only(routes_by_method.get(&(None, name.to_owned()))))
+                        } else {
+                            only(routes_by_method.get(&(None, name.to_owned())))
+                                .or_else(|| only(routes_by_path.get(name)))
+                        };
+                        matched.map(|id| (id, true))
+                    }
                     Kind::Data => only(tables.get(name)).map(|id| (id, true)),
                     _ if family == Grammar::Hcl => locals
                         .get(name)
@@ -894,52 +1336,165 @@ impl Index {
                             only(hcl_by_dir.get(&(hcl_dir.clone()?, name))).map(|id| (id, true))
                         }),
                     _ => {
-                        let resolve = |name: &str| {
+                        let resolve_wildcard = |sym: &str| -> Option<usize> {
+                            if wildcard_files.is_empty() {
+                                return None;
+                            }
+                            let mut found = Vec::new();
+                            for &wf in &wildcard_files {
+                                resolve_foreign_export(
+                                    wf,
+                                    sym,
+                                    FOREIGN_REEXPORT_HOPS,
+                                    &mut HashSet::new(),
+                                    configs,
+                                    &units,
+                                    &units_by_family,
+                                    &mut found,
+                                );
+                            }
+                            unique(found.into_iter())
+                        };
+                        let resolve = |sym: &str| {
                             locals
-                                .get(name)
+                                .get(sym)
                                 .copied()
                                 .flatten()
-                                .or_else(|| only(aliases.get(name)))
+                                .or_else(|| only(aliases.get(sym)))
+                                .or_else(|| resolve_wildcard(sym))
                                 .map(|id| (id, false))
                                 .or_else(|| {
-                                    only(families.get(&(family, name))).map(|id| (id, true))
+                                    go_dir.as_ref().and_then(|dir| {
+                                        only(go_by_dir.get(&(dir.clone(), sym)))
+                                            .map(|id| (id, true))
+                                    })
                                 })
+                                .or_else(|| only(families.get(&(family, sym))).map(|id| (id, true)))
                         };
-                        // A member of the type the reference names, as `run` of
-                        // `Svc` for `svc.run()` with `svc: Svc`: the qualifier
-                        // resolves like a name, the longest form first, so
-                        // `App.Outer` also finds `Outer`.
-                        let member = || {
-                            let qualifier = reference.qualifier.as_deref()?;
-                            let (owner, inferred) = std::iter::successors(Some(qualifier), |q| {
-                                q.split_once('.').map(|(_, rest)| rest)
-                            })
-                            .find_map(resolve)?;
-                            let owner_file = &self.definitions[owner].location.file;
-                            let owner_path = units
-                                .get(owner_file.as_str())
-                                .and_then(|&(_, owner_origin, owner_facts)| {
-                                    owner_facts
-                                        .definitions
-                                        .get(owner.checked_sub(owner_origin)?)
-                                })?
-                                .path
-                                .as_str();
-                            let path = format!("{owner_path}::{name}");
-                            only(by_path.get(&(owner_file.as_str(), path.as_str())))
-                                .map(|id| (id, inferred))
-                        };
+                        let lookup_member_on_owner =
+                            |owner: usize, owner_inferred: bool| -> Option<(usize, bool)> {
+                                let owner_file = &self.definitions[owner].location.file;
+                                let owner_path = units
+                                    .get(owner_file.as_str())
+                                    .and_then(|&(_, owner_origin, owner_facts)| {
+                                        owner_facts
+                                            .definitions
+                                            .get(owner.checked_sub(owner_origin)?)
+                                    })?
+                                    .path
+                                    .as_str();
+                                let path = format!("{owner_path}::{name}");
+                                if let Some(id) =
+                                    only(by_path.get(&(owner_file.as_str(), path.as_str())))
+                                {
+                                    return Some((id, owner_inferred));
+                                }
+                                if family == Grammar::Go {
+                                    if let Some(id) = only(by_path.get(&(file, path.as_str()))) {
+                                        return Some((id, false));
+                                    }
+                                    let owner_dir = parent_dir_key(owner_file).into_owned();
+                                    if let Some(id) =
+                                        only(go_methods_by_dir.get(&(owner_dir, path)))
+                                    {
+                                        return Some((id, owner_inferred));
+                                    }
+                                }
+                                None
+                            };
                         match reference
                             .target
                             .filter(|&target| target < facts.definitions.len())
                         {
                             Some(target) => Some((origin + target, false)),
-                            None => member().or_else(|| {
-                                // An interface or type alias member is named only
-                                // through its type, so a name alone, as in
-                                // `obj.run()`, does not guess it.
-                                resolve(name).filter(|(id, _)| !signatures.contains(id))
-                            }),
+                            None => {
+                                if let Some(qualifier) = reference.qualifier.as_deref() {
+                                    // 1. Direct namespace import call (`ns.fn()`, `m.fn()`, `pkg.Fn()`).
+                                    if let Some(target_files) = ns_files.get(qualifier) {
+                                        let mut found = Vec::new();
+                                        for &tf in target_files {
+                                            resolve_foreign_export(
+                                                tf,
+                                                name,
+                                                FOREIGN_REEXPORT_HOPS,
+                                                &mut HashSet::new(),
+                                                configs,
+                                                &units,
+                                                &units_by_family,
+                                                &mut found,
+                                            );
+                                        }
+                                        unique(found.into_iter()).map(|id| (id, false))
+                                    } else if external_ns.contains(qualifier)
+                                        || external_ns.iter().any(|ext| {
+                                            qualifier
+                                                .strip_prefix(ext)
+                                                .is_some_and(|rest| rest.starts_with('.'))
+                                        })
+                                    {
+                                        // 2. Known external namespace (`fmt.Println`, `fs.readFile`).
+                                        None
+                                    } else if let Some((ns_targets, type_name)) =
+                                        split_namespace_prefix(qualifier, &ns_files)
+                                    {
+                                        // 3. Namespace-qualified type member (`pkg.Server` -> `Server::Save`).
+                                        let mut found = Vec::new();
+                                        for &tf in ns_targets {
+                                            resolve_foreign_export(
+                                                tf,
+                                                type_name,
+                                                FOREIGN_REEXPORT_HOPS,
+                                                &mut HashSet::new(),
+                                                configs,
+                                                &units,
+                                                &units_by_family,
+                                                &mut found,
+                                            );
+                                        }
+                                        unique(found.into_iter())
+                                            .and_then(|owner| lookup_member_on_owner(owner, false))
+                                    } else {
+                                        // 4. Type-qualified member (`svc.run()`, `this.m()`, `s.Save()`, `Outer.Inner`).
+                                        let member = std::iter::successors(Some(qualifier), |q| {
+                                            q.split_once('.').map(|(_, rest)| rest)
+                                        })
+                                        .find_map(resolve)
+                                        .and_then(|(owner, inferred)| {
+                                            lookup_member_on_owner(owner, inferred)
+                                        })
+                                        .or_else(|| {
+                                            (family == Grammar::Go && !qualifier.contains('.'))
+                                                .then(|| {
+                                                    let path = format!("{qualifier}::{name}");
+                                                    only(by_path.get(&(file, path.as_str())))
+                                                        .map(|id| (id, false))
+                                                })
+                                                .flatten()
+                                        });
+                                        member.or_else(|| {
+                                            if reference.kind == Kind::Reference {
+                                                resolve(name)
+                                                    .filter(|(id, _)| !signatures.contains(id))
+                                            } else {
+                                                // Never link a qualified method call to a top-level
+                                                // local/alias function as certain; allow only an
+                                                // inferred unique-method fallback (e.g. inheritance).
+                                                only(families.get(&(family, name)))
+                                                    .filter(|id| {
+                                                        !signatures.contains(id)
+                                                            && self.definitions[*id].kind
+                                                                == "method"
+                                                    })
+                                                    .map(|id| (id, true))
+                                            }
+                                        })
+                                    }
+                                } else {
+                                    // Unqualified reference/call: an interface or type alias
+                                    // member is named only through its type, never guessed.
+                                    resolve(name).filter(|(id, _)| !signatures.contains(id))
+                                }
+                            }
                         }
                     }
                 };
@@ -1135,7 +1690,15 @@ impl Index {
                 start: line,
                 end: line,
             };
-            let selected = self.select_all(symbol);
+            let mut selected = self.select_all(symbol);
+            if selected.is_empty()
+                && let Some(short) = symbol
+                    .strip_prefix(file)
+                    .and_then(|rest| rest.strip_prefix("::"))
+                && !short.contains("::")
+            {
+                selected = self.select_all(short);
+            }
             return self
                 .at(&here)
                 .into_iter()
@@ -1475,10 +2038,257 @@ fn only(matches: Option<&Vec<usize>>) -> Option<usize> {
     unique(matches?.iter().copied())
 }
 
+/// Maximum barrel / `__init__.py` re-export hops followed during polyglot
+/// import resolution, matching Rust's bounded hop policy.
+const FOREIGN_REEXPORT_HOPS: u8 = 4;
+
+fn is_python_init(file: &str) -> bool {
+    file == "__init__.py" || file.ends_with("/__init__.py") || file.ends_with("\\__init__.py")
+}
+
+fn split_namespace_prefix<'a, 'b>(
+    qualifier: &'a str,
+    ns_files: &'b HashMap<&str, Vec<&'b str>>,
+) -> Option<(&'b [&'b str], &'a str)> {
+    let mut best: Option<(&'b [&'b str], &'a str, usize)> = None;
+    for (idx, ch) in qualifier.char_indices() {
+        if ch == '.' {
+            let prefix = &qualifier[..idx];
+            let rest = &qualifier[idx + 1..];
+            if !rest.is_empty()
+                && let Some(files) = ns_files.get(prefix)
+                && best.is_none_or(|(_, _, len)| prefix.len() > len)
+            {
+                best = Some((files.as_slice(), rest, prefix.len()));
+            }
+        }
+    }
+    best.map(|(files, rest, _)| (files, rest))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_foreign_export<'a>(
+    target: &'a str,
+    name: &str,
+    hops: u8,
+    visited: &mut HashSet<&'a str>,
+    configs: &ProjectConfigs,
+    units: &BTreeMap<&'a str, (usize, usize, &'a polyglot::Facts)>,
+    by_family: &BTreeMap<Grammar, Vec<&'a str>>,
+    out: &mut Vec<usize>,
+) {
+    if !visited.insert(target) {
+        return;
+    }
+    let Some(&(_, target_origin, target_facts)) = units.get(target) else {
+        return;
+    };
+    let before = out.len();
+    for (offset, tag) in target_facts.definitions.iter().enumerate() {
+        if tag.name == name && tag.path == tag.name {
+            out.push(target_origin + offset);
+        }
+    }
+    if out.len() > before || hops == 0 {
+        return;
+    }
+    let family = target_facts.grammar.family();
+    let py_init = family == Grammar::Python && is_python_init(target);
+    for imp in &target_facts.imports {
+        let can_reexport = match family {
+            Grammar::JavaScript => imp.reexport,
+            Grammar::Python => py_init && imp.namespace.is_none(),
+            _ => false,
+        };
+        if !can_reexport {
+            continue;
+        }
+        let next_name = if let Some(orig) = imp.bindings.get(name) {
+            orig.as_str()
+        } else if imp.wildcard {
+            name
+        } else {
+            continue;
+        };
+        if let Some(next_file) = import_target(target, family, &imp.path, configs, units, by_family)
+        {
+            resolve_foreign_export(
+                next_file,
+                next_name,
+                hops - 1,
+                visited,
+                configs,
+                units,
+                by_family,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_foreign_namespace_export<'a>(
+    target: &'a str,
+    name: &str,
+    hops: u8,
+    visited: &mut HashSet<&'a str>,
+    configs: &ProjectConfigs,
+    units: &BTreeMap<&'a str, (usize, usize, &'a polyglot::Facts)>,
+    by_family: &BTreeMap<Grammar, Vec<&'a str>>,
+) -> Option<&'a str> {
+    if !visited.insert(target) || hops == 0 {
+        return None;
+    }
+    let &(_, _, target_facts) = units.get(target)?;
+    let family = target_facts.grammar.family();
+    if family != Grammar::JavaScript {
+        return None;
+    }
+    for imp in &target_facts.imports {
+        if !imp.reexport {
+            continue;
+        }
+        if imp.namespace.as_deref() == Some(name) {
+            return import_target(target, family, &imp.path, configs, units, by_family);
+        }
+        if imp.wildcard
+            && let Some(next_file) =
+                import_target(target, family, &imp.path, configs, units, by_family)
+            && let Some(found) = resolve_foreign_namespace_export(
+                next_file,
+                name,
+                hops - 1,
+                visited,
+                configs,
+                units,
+                by_family,
+            )
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn go_import_package_files<'a>(
+    file: &str,
+    import_path: &str,
+    configs: &ProjectConfigs,
+    go_pkg_files: &BTreeMap<String, Vec<&'a str>>,
+) -> Option<Vec<&'a str>> {
+    let (mod_dir, mod_path) = configs.go_mod_for(file)?;
+    let sub = if import_path == mod_path {
+        ""
+    } else {
+        import_path
+            .strip_prefix(mod_path)
+            .and_then(|rest| rest.strip_prefix('/'))?
+    };
+    let target_dir = if mod_dir.is_empty() {
+        sub.to_owned()
+    } else if sub.is_empty() {
+        mod_dir.to_owned()
+    } else {
+        format!("{mod_dir}/{sub}")
+    };
+    let files = go_pkg_files.get(&target_dir)?;
+    (!files.is_empty()).then(|| files.clone())
+}
+
+fn python_submodule_target<'a>(
+    file: &str,
+    import_path: &str,
+    name: &str,
+    configs: &ProjectConfigs,
+    units: &BTreeMap<&'a str, (usize, usize, &polyglot::Facts)>,
+    by_family: &BTreeMap<Grammar, Vec<&'a str>>,
+) -> Option<&'a str> {
+    let combined = if import_path.bytes().all(|b| b == b'.') {
+        format!("{import_path}{name}")
+    } else {
+        format!("{import_path}.{name}")
+    };
+    import_target(file, Grammar::Python, &combined, configs, units, by_family)
+}
+
+fn resolve_js_candidate<'a>(
+    candidate: &str,
+    units: &BTreeMap<&'a str, (usize, usize, &polyglot::Facts)>,
+) -> Option<&'a str> {
+    let exact = |path: &str| units.get_key_value(path).map(|(&file, _)| file);
+    exact(candidate).or_else(|| {
+        let path = Path::new(candidate);
+        let has_extension = path.extension().is_some();
+        for extension in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
+            if !has_extension {
+                if let Some(file) = exact(path.with_extension(extension).to_str()?) {
+                    return Some(file);
+                }
+                if let Some(file) = exact(path.join(format!("index.{extension}")).to_str()?) {
+                    return Some(file);
+                }
+            } else if matches!(path.extension()?.to_str()?, "js" | "jsx" | "mjs" | "cjs")
+                && let Some(file) = exact(path.with_extension(extension).to_str()?)
+            {
+                return Some(file);
+            }
+        }
+        None
+    })
+}
+
+fn resolve_js_alias<'a>(
+    file: &str,
+    source: &str,
+    configs: &ProjectConfigs,
+    units: &BTreeMap<&'a str, (usize, usize, &polyglot::Facts)>,
+) -> Option<&'a str> {
+    let (cfg_dir, cfg) = configs.js_config_for(file)?;
+    let base_dir = match cfg.base_url.as_deref() {
+        Some(base) if !base.is_empty() => Path::new(cfg_dir).join(base),
+        _ => PathBuf::from(cfg_dir),
+    };
+    for (pfx, sfx_opt, targets) in &cfg.paths {
+        let matched_mid = match sfx_opt {
+            Some(sfx)
+                if source.len() >= pfx.len() + sfx.len()
+                    && source.starts_with(pfx.as_str())
+                    && source.ends_with(sfx.as_str()) =>
+            {
+                Some(&source[pfx.len()..source.len() - sfx.len()])
+            }
+            None if source == pfx => Some(""),
+            _ => None,
+        };
+        if let Some(mid) = matched_mid {
+            for target in targets {
+                let expanded = if sfx_opt.is_some() {
+                    target.replacen('*', mid, 1)
+                } else {
+                    target.clone()
+                };
+                if let Some(norm) = normalize(&base_dir.join(expanded))
+                    && let Some(resolved) = resolve_js_candidate(&norm, units)
+                {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    if cfg.base_url.is_some()
+        && let Some(norm) = normalize(&base_dir.join(source))
+        && let Some(resolved) = resolve_js_candidate(&norm, units)
+    {
+        return Some(resolved);
+    }
+    None
+}
+
 fn import_target<'a>(
     file: &str,
     family: Grammar,
     source: &str,
+    configs: &ProjectConfigs,
     units: &BTreeMap<&'a str, (usize, usize, &polyglot::Facts)>,
     by_family: &BTreeMap<Grammar, Vec<&'a str>>,
 ) -> Option<&'a str> {
@@ -1487,27 +2297,9 @@ fn import_target<'a>(
     match family {
         Grammar::JavaScript if source.starts_with('.') => {
             let path = normalize(&parent.join(source))?;
-            exact(&path).or_else(|| {
-                let path = Path::new(&path);
-                let has_extension = path.extension().is_some();
-                for extension in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
-                    if !has_extension {
-                        if let Some(file) = exact(path.with_extension(extension).to_str()?) {
-                            return Some(file);
-                        }
-                        if let Some(file) = exact(path.join(format!("index.{extension}")).to_str()?)
-                        {
-                            return Some(file);
-                        }
-                    } else if matches!(path.extension()?.to_str()?, "js" | "jsx" | "mjs" | "cjs")
-                        && let Some(file) = exact(path.with_extension(extension).to_str()?)
-                    {
-                        return Some(file);
-                    }
-                }
-                None
-            })
+            resolve_js_candidate(&path, units)
         }
+        Grammar::JavaScript => resolve_js_alias(file, source, configs, units),
         Grammar::Python => {
             let dots = source.bytes().take_while(|&byte| byte == b'.').count();
             let module = source[dots..].replace('.', "/");
@@ -1527,6 +2319,13 @@ fn import_target<'a>(
             });
             let first = matches.next()?;
             matches.next().is_none().then_some(first)
+        }
+        Grammar::Ruby => {
+            let path = normalize(&parent.join(source))?;
+            exact(&path).or_else(|| {
+                let with_rb = Path::new(&path).with_extension("rb");
+                exact(with_rb.to_str()?)
+            })
         }
         // `#include "x.h"` and Julia's `include("x.jl")` name a path from the file.
         Grammar::C | Grammar::Julia => exact(&normalize(&parent.join(source))?),
@@ -3642,15 +4441,19 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 /// sources for incremental updates and lazy `with_removed` / `rust_paths_at`.
 mod binary {
     use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
 
     use anyhow::{Result, bail, ensure};
 
-    use super::{Cache, Definition, Edge, FileStamp, Fingerprint, Index, Parsed, is_rust};
+    use super::{
+        Cache, Definition, Edge, FileStamp, Fingerprint, Index, LoadedSource, Parsed,
+        ProjectConfigs, is_rust,
+    };
     use justless_core::workspace::Location;
     use justless_syntax::polyglot::{self, Grammar};
     use justless_syntax::rust_syntax::{
-        Field, Import, Kind, ModuleFile, ReceiverChain, ReceiverRoot, ReceiverStep, Reference,
-        Symbol, SymbolType, Syntax, TypeRef,
+        Field, HttpMethod, Import, Kind, ModuleFile, ReceiverChain, ReceiverRoot, ReceiverStep,
+        Reference, RouteHandler, RustRoute, Symbol, SymbolType, Syntax, TypeRef,
     };
 
     const MAGIC: &[u8; 4] = b"JLIX";
@@ -4103,20 +4906,15 @@ mod binary {
     }
 
     pub(super) fn decode_raw_cache(bytes: &[u8]) -> Result<Cache> {
-        let (cache, _) = decode_raw_inner(bytes, false)?;
+        let (cache, _, _) = decode_raw_inner(bytes, false)?;
         Ok(cache)
     }
 
-    pub(super) fn decode_raw_section(
-        bytes: &[u8],
-    ) -> Result<(Cache, BTreeMap<String, toml_edit::DocumentMut>)> {
+    pub(super) fn decode_raw_section(bytes: &[u8]) -> Result<LoadedSource> {
         decode_raw_inner(bytes, true)
     }
 
-    fn decode_raw_inner(
-        bytes: &[u8],
-        parse_manifests: bool,
-    ) -> Result<(Cache, BTreeMap<String, toml_edit::DocumentMut>)> {
+    fn decode_raw_inner(bytes: &[u8], parse_manifests: bool) -> Result<LoadedSource> {
         let mut reader = Reader::new(bytes);
         let version = reader.read_u32()?;
 
@@ -4136,15 +4934,25 @@ mod binary {
 
         let manifest_count = reader.read_usize()?;
         let mut manifests = BTreeMap::new();
+        let mut configs = ProjectConfigs::default();
         for _ in 0..manifest_count {
             let file = reader.read_raw_string()?;
             let text = reader.read_raw_string()?;
-            if parse_manifests && let Ok(document) = text.parse::<toml_edit::DocumentMut>() {
-                manifests.insert(file, document);
+            if parse_manifests {
+                let is_cargo = Path::new(&file)
+                    .file_name()
+                    .is_some_and(|name| name == "Cargo.toml");
+                if is_cargo {
+                    if let Ok(document) = text.parse::<toml_edit::DocumentMut>() {
+                        manifests.insert(file, document);
+                    }
+                } else {
+                    configs.insert(&file, &text);
+                }
             }
         }
         ensure!(reader.remaining() == 0, "trailing bytes in index cache");
-        Ok((Cache { version, files }, manifests))
+        Ok((Cache { version, files }, manifests, configs))
     }
 
     fn common_prefix_len(a: &str, b: &str) -> usize {
@@ -4207,7 +5015,8 @@ mod binary {
             || !parsed.syntax.modules.is_empty()
             || !parsed.syntax.symbol_types.is_empty()
             || !parsed.syntax.fields.is_empty()
-            || !parsed.syntax.receivers.is_empty();
+            || !parsed.syntax.receivers.is_empty()
+            || !parsed.syntax.routes.is_empty();
         let has_fingerprint = parsed.fingerprint.0.iter().any(|&word| word != 0);
         let mut flags = 0u8;
         if has_syntax {
@@ -4450,6 +5259,24 @@ mod binary {
                 }
             }
         }
+
+        write_varint(out, syntax.routes.len() as u64);
+        for route in &syntax.routes {
+            out.push(encode_opt_http_method(route.method));
+            write_varint(out, u64::from(interner.intern(&route.path)));
+            match &route.handler {
+                RouteHandler::Symbol(id) => {
+                    out.push(0);
+                    write_varint(out, *id as u64);
+                }
+                RouteHandler::Path { module, from, path } => {
+                    out.push(1);
+                    write_opt_usize(out, *from);
+                    write_interned_slice(out, interner, module);
+                    write_interned_slice(out, interner, path);
+                }
+            }
+        }
     }
 
     fn encode_type_ref<'a>(out: &mut Vec<u8>, interner: &mut Interner<'a>, ty: &'a TypeRef) {
@@ -4647,6 +5474,35 @@ mod binary {
             });
         }
 
+        let route_count = reader.read_usize()?;
+        let mut routes = Vec::with_capacity(route_count.min(reader.remaining() / 3));
+        for _ in 0..route_count {
+            let method = decode_opt_http_method(reader.read_u8()?)?;
+            let path = reader.read_interned(strings)?;
+            let handler = match reader.read_u8()? {
+                0 => {
+                    let id = reader.read_usize()?;
+                    ensure!(id < symbols.len(), "invalid rust route handler {id}");
+                    RouteHandler::Symbol(id)
+                }
+                1 => {
+                    let from = reader.read_opt_usize()?;
+                    if let Some(id) = from {
+                        ensure!(id < symbols.len(), "invalid rust route owner {id}");
+                    }
+                    let module = reader.read_interned_slice(strings)?;
+                    let path = reader.read_interned_slice(strings)?;
+                    RouteHandler::Path { module, from, path }
+                }
+                other => bail!("invalid rust route handler tag {other}"),
+            };
+            routes.push(RustRoute {
+                method,
+                path,
+                handler,
+            });
+        }
+
         Ok(Syntax {
             use_ranges: Vec::new(),
             symbols,
@@ -4656,6 +5512,7 @@ mod binary {
             symbol_types,
             fields,
             receivers,
+            routes,
         })
     }
 
@@ -4775,6 +5632,37 @@ mod binary {
         Ok(references)
     }
 
+    const IMPORT_REEXPORT: u8 = 1 << 0;
+    const IMPORT_WILDCARD: u8 = 1 << 1;
+    const IMPORT_NAMESPACE: u8 = 1 << 2;
+
+    fn encode_opt_http_method(method: Option<HttpMethod>) -> u8 {
+        match method {
+            None => 0,
+            Some(HttpMethod::Get) => 1,
+            Some(HttpMethod::Post) => 2,
+            Some(HttpMethod::Put) => 3,
+            Some(HttpMethod::Patch) => 4,
+            Some(HttpMethod::Delete) => 5,
+            Some(HttpMethod::Head) => 6,
+            Some(HttpMethod::Options) => 7,
+        }
+    }
+
+    fn decode_opt_http_method(tag: u8) -> Result<Option<HttpMethod>> {
+        Ok(match tag {
+            0 => None,
+            1 => Some(HttpMethod::Get),
+            2 => Some(HttpMethod::Post),
+            3 => Some(HttpMethod::Put),
+            4 => Some(HttpMethod::Patch),
+            5 => Some(HttpMethod::Delete),
+            6 => Some(HttpMethod::Head),
+            7 => Some(HttpMethod::Options),
+            other => bail!("invalid http method tag {other}"),
+        })
+    }
+
     fn encode_foreign<'a>(
         out: &mut Vec<u8>,
         interner: &mut Interner<'a>,
@@ -4789,6 +5677,20 @@ mod binary {
         for import in &facts.imports {
             write_varint(out, u64::from(interner.intern(&import.path)));
             write_varint(out, import.line as u64);
+            let mut imp_flags = 0u8;
+            if import.reexport {
+                imp_flags |= IMPORT_REEXPORT;
+            }
+            if import.wildcard {
+                imp_flags |= IMPORT_WILDCARD;
+            }
+            if import.namespace.is_some() {
+                imp_flags |= IMPORT_NAMESPACE;
+            }
+            out.push(imp_flags);
+            if let Some(ns) = &import.namespace {
+                write_varint(out, u64::from(interner.intern(ns)));
+            }
             write_varint(out, import.bindings.len() as u64);
             for (alias, name) in &import.bindings {
                 write_varint(out, u64::from(interner.intern(alias)));
@@ -4797,9 +5699,10 @@ mod binary {
         }
 
         write_varint(out, facts.routes.len() as u64);
-        for (route, handler) in &facts.routes {
-            write_varint(out, u64::from(interner.intern(route)));
-            write_varint(out, *handler as u64);
+        for route in &facts.routes {
+            out.push(encode_opt_http_method(route.method));
+            write_varint(out, u64::from(interner.intern(&route.path)));
+            write_varint(out, route.handler as u64);
         }
     }
 
@@ -4810,10 +5713,20 @@ mod binary {
         let references = decode_polyglot_refs(reader, strings, definitions.len(), true, "foreign")?;
 
         let import_count = reader.read_usize()?;
-        let mut imports = Vec::with_capacity(import_count.min(reader.remaining() / 3));
+        let mut imports = Vec::with_capacity(import_count.min(reader.remaining() / 4));
         for _ in 0..import_count {
             let path = reader.read_interned(strings)?;
             let line = reader.read_usize()?;
+            let imp_flags = reader.read_u8()?;
+            ensure!(
+                imp_flags & !(IMPORT_REEXPORT | IMPORT_WILDCARD | IMPORT_NAMESPACE) == 0,
+                "invalid foreign import flags {imp_flags}"
+            );
+            let namespace = if imp_flags & IMPORT_NAMESPACE != 0 {
+                Some(reader.read_interned(strings)?)
+            } else {
+                None
+            };
             let binding_count = reader.read_usize()?;
             let mut bindings = BTreeMap::new();
             for _ in 0..binding_count {
@@ -4825,19 +5738,27 @@ mod binary {
                 path,
                 line,
                 bindings,
+                reexport: imp_flags & IMPORT_REEXPORT != 0,
+                wildcard: imp_flags & IMPORT_WILDCARD != 0,
+                namespace,
             });
         }
 
         let route_count = reader.read_usize()?;
-        let mut routes = Vec::with_capacity(route_count.min(reader.remaining() / 2));
+        let mut routes = Vec::with_capacity(route_count.min(reader.remaining() / 3));
         for _ in 0..route_count {
-            let route = reader.read_interned(strings)?;
+            let method = decode_opt_http_method(reader.read_u8()?)?;
+            let path = reader.read_interned(strings)?;
             let handler = reader.read_usize()?;
             ensure!(
                 handler < definitions.len(),
                 "invalid foreign route handler {handler}"
             );
-            routes.push((route, handler));
+            routes.push(polyglot::Route {
+                method,
+                path,
+                handler,
+            });
         }
 
         Ok(polyglot::Facts {
@@ -5260,6 +6181,22 @@ mod tests {
                             ReceiverStep::Method("run".into()),
                         ],
                     }],
+                    routes: vec![
+                        rust_syntax::RustRoute {
+                            method: Some(HttpMethod::Get),
+                            path: "/api/alpha".into(),
+                            handler: RouteHandler::Symbol(0),
+                        },
+                        rust_syntax::RustRoute {
+                            method: Some(HttpMethod::Post),
+                            path: "/api/alpha/:param".into(),
+                            handler: RouteHandler::Path {
+                                module: vec!["tests".into()],
+                                from: Some(1),
+                                path: vec!["super".into(), "alpha".into()],
+                            },
+                        },
+                    ],
                 },
                 error: None,
                 foreign: None,
@@ -5314,12 +6251,29 @@ mod tests {
                             kind: Kind::Data,
                         },
                     ],
-                    imports: vec![polyglot::Import {
-                        path: "./db".into(),
-                        line: 1,
-                        bindings: BTreeMap::from([("db".into(), "connect".into())]),
+                    imports: vec![
+                        polyglot::Import {
+                            path: "./db".into(),
+                            line: 1,
+                            bindings: BTreeMap::from([("db".into(), "connect".into())]),
+                            reexport: false,
+                            wildcard: false,
+                            namespace: None,
+                        },
+                        polyglot::Import {
+                            path: "./shared".into(),
+                            line: 2,
+                            bindings: BTreeMap::new(),
+                            reexport: true,
+                            wildcard: true,
+                            namespace: Some("shared".into()),
+                        },
+                    ],
+                    routes: vec![polyglot::Route {
+                        method: Some(HttpMethod::Post),
+                        path: "/orders".into(),
+                        handler: 0,
                     }],
-                    routes: vec![("/orders".into(), 0)],
                 }),
                 helm: None,
                 fingerprint: Fingerprint::default(),
@@ -5339,6 +6293,7 @@ mod tests {
         let (assembled, _) = Index::assemble(
             &original,
             &BTreeMap::new(),
+            &ProjectConfigs::default(),
             Refresh::default(),
             &Overlay::default(),
         );
@@ -5387,6 +6342,7 @@ mod tests {
         let (wrong_idx, _) = Index::assemble(
             &wrong_ver,
             &BTreeMap::new(),
+            &ProjectConfigs::default(),
             Refresh::default(),
             &Overlay::default(),
         );
@@ -6182,6 +7138,7 @@ mod tests {
         let (assembled, _) = Index::assemble(
             &helm_cache,
             &BTreeMap::new(),
+            &ProjectConfigs::default(),
             Refresh::default(),
             &Overlay::default(),
         );
@@ -6246,6 +7203,7 @@ mod tests {
         let (assembled_ref, _) = Index::assemble(
             &foreign_ref_cache,
             &BTreeMap::new(),
+            &ProjectConfigs::default(),
             Refresh::default(),
             &Overlay::default(),
         );
@@ -6287,7 +7245,11 @@ mod tests {
                         kind: Kind::Route,
                     }],
                     imports: Vec::new(),
-                    routes: vec![("/boom".into(), 9999)],
+                    routes: vec![polyglot::Route {
+                        method: Some(HttpMethod::Get),
+                        path: "/boom".into(),
+                        handler: 9999,
+                    }],
                 }),
                 helm: None,
                 fingerprint: Fingerprint::default(),
@@ -6297,6 +7259,7 @@ mod tests {
         let (assembled_route, _) = Index::assemble(
             &foreign_route_cache,
             &BTreeMap::new(),
+            &ProjectConfigs::default(),
             Refresh::default(),
             &Overlay::default(),
         );
@@ -6426,12 +7389,14 @@ mod tests {
         }
         let mut by_family = BTreeMap::new();
         by_family.insert(Grammar::Hcl, files.to_vec());
+        let configs = ProjectConfigs::default();
 
         assert_eq!(
             import_target(
                 "envs\\prod\\main.tf",
                 Grammar::Hcl,
                 "../../modules/vpc",
+                &configs,
                 &units,
                 &by_family
             ),
@@ -6442,6 +7407,7 @@ mod tests {
                 "envs/prod/main.tf",
                 Grammar::Hcl,
                 "../../modules/vpc",
+                &configs,
                 &units,
                 &by_family
             ),
@@ -6452,6 +7418,7 @@ mod tests {
                 "envs\\prod\\main.tf",
                 Grammar::Hcl,
                 "./modules/vpc",
+                &configs,
                 &units,
                 &by_family
             ),
@@ -6462,6 +7429,7 @@ mod tests {
                 "envs\\main.tf",
                 Grammar::Hcl,
                 "../shared",
+                &configs,
                 &units,
                 &by_family
             ),
@@ -6472,6 +7440,7 @@ mod tests {
                 "envs\\main.tf",
                 Grammar::Hcl,
                 "../../../outside",
+                &configs,
                 &units,
                 &by_family
             ),
@@ -6900,6 +7869,7 @@ mod rust_receiver_tests {
                         root: ReceiverRoot::Call(vec!["Owner".into(), "new".into()]),
                         steps: vec![ReceiverStep::Unwrap],
                     }],
+                    routes: Vec::new(),
                 },
                 error: None,
                 foreign: None,
@@ -6911,6 +7881,7 @@ mod rust_receiver_tests {
         let (assembled, _) = Index::assemble(
             &cache,
             &BTreeMap::new(),
+            &ProjectConfigs::default(),
             Refresh::default(),
             &Overlay::default(),
         );
@@ -6921,6 +7892,632 @@ mod rust_receiver_tests {
             .expect("corrupt receiver chain reference index must fail decode");
         assert!(
             err.to_string().contains("invalid receiver chain reference"),
+            "unexpected error: {err:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod polyglot_graph_and_routes_tests {
+    use super::*;
+
+    fn canonical_ws(root: &Path) -> Workspace {
+        let root = root.canonicalize().unwrap();
+        Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root,
+        }
+    }
+
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (rel, body) in files {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+    }
+
+    fn edges_from(index: &Index, from: &str) -> Vec<(String, Kind, bool)> {
+        let id = index.select(from).unwrap();
+        index
+            .outgoing(id)
+            .map(|e| {
+                (
+                    index.definitions[e.to].qualified.clone(),
+                    e.kind,
+                    e.inferred,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn go_method_owners_package_imports_siblings_and_gomod_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_tree(
+            root,
+            &[
+                ("go.mod", "module example.com/demo\n\ngo 1.22\n"),
+                (
+                    "billing/types.go",
+                    concat!(
+                        "package billing\n\n",
+                        "type Server struct{}\n",
+                        "type Client struct{}\n",
+                        "func Helper() int { return 1 }\n",
+                    ),
+                ),
+                (
+                    "billing/methods.go",
+                    concat!(
+                        "package billing\n\n",
+                        "func (s *Server) Save() int { return Helper() }\n",
+                        "func (c *Client) Save() int { return 2 }\n",
+                        "func (s *Server) Run() int { return s.Save() }\n",
+                    ),
+                ),
+                (
+                    "other/other.go",
+                    concat!(
+                        "package other\n\n",
+                        "func Helper() int { return 9 }\n",
+                        "func Println(s string) {}\n",
+                    ),
+                ),
+                (
+                    "main.go",
+                    concat!(
+                        "package main\n\n",
+                        "import (\n",
+                        "\t\"fmt\"\n",
+                        "\t\"example.com/demo/billing\"\n",
+                        ")\n\n",
+                        "func entry() {\n",
+                        "\ts := &billing.Server{}\n",
+                        "\ts.Save()\n",
+                        "\tc := billing.Client{}\n",
+                        "\tc.Save()\n",
+                        "\tbilling.Helper()\n",
+                        "\tfmt.Println(\"hi\")\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+        );
+        let ws = canonical_ws(root);
+        let index = Index::open(&ws).unwrap();
+
+        // Go methods are owner-qualified (`Server::Save` vs `Client::Save`) and do not collide.
+        assert!(index.select("billing/methods.go::Server::Save").is_ok());
+        assert!(index.select("billing/methods.go::Client::Save").is_ok());
+        assert!(index.select("Server::Save").is_ok());
+        assert!(index.select("Client::Save").is_ok());
+
+        // `s.Save()` inside `Server::Run` resolves ONLY to `Server::Save` as certain.
+        let run_edges = edges_from(&index, "Server::Run");
+        assert!(
+            run_edges.contains(&("billing/methods.go::Server::Save".into(), Kind::Call, false)),
+            "{run_edges:?}"
+        );
+        assert!(
+            !run_edges
+                .iter()
+                .any(|(to, _, _)| to.ends_with("Client::Save")),
+            "{run_edges:?}"
+        );
+
+        // Same-package sibling call disambiguates `billing/types.go::Helper` vs `other/other.go::Helper`.
+        let save_edges = edges_from(&index, "Server::Save");
+        assert!(
+            save_edges.contains(&("billing/types.go::Helper".into(), Kind::Call, true)),
+            "{save_edges:?}"
+        );
+
+        // `go.mod`-backed import resolves `billing.Helper()`, `billing.Server::Save`,
+        // `billing.Client::Save` as certain, and never links `fmt.Println` to `other/other.go::Println`.
+        let entry_edges = edges_from(&index, "main.go::entry");
+        for expected in [
+            ("billing/methods.go::Server::Save", Kind::Call, false),
+            ("billing/methods.go::Client::Save", Kind::Call, false),
+            ("billing/types.go::Helper", Kind::Call, false),
+        ] {
+            assert!(
+                entry_edges.contains(&(expected.0.into(), expected.1, expected.2)),
+                "missing {expected:?} in {entry_edges:?}"
+            );
+        }
+        assert!(
+            !entry_edges.iter().any(|(to, _, _)| to.ends_with("Println")),
+            "fmt.Println must not link to workspace Println: {entry_edges:?}"
+        );
+
+        // Warm open matches cold open.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(edges_from(&warm, "main.go::entry"), entry_edges);
+
+        // Editing `go.mod` module path invalidates `index.bin` and drops the stale module match.
+        fs::write(
+            root.join("go.mod"),
+            "module example.com/renamed\n\ngo 1.22\n",
+        )
+        .unwrap();
+        let after_edit = Index::open(&ws).unwrap();
+        let after_edges = edges_from(&after_edit, "main.go::entry");
+        assert!(
+            !after_edges
+                .iter()
+                .any(|(to, _, inf)| to == "billing/types.go::Helper" && !*inf),
+            "changing go.mod must invalidate cached go.mod resolution: {after_edges:?}"
+        );
+    }
+
+    #[test]
+    fn polyglot_method_receivers_and_negative_soundness() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_tree(
+            root,
+            &[
+                (
+                    "web/services.ts",
+                    concat!(
+                        "export class Repo { persist() {} }\n",
+                        "export class OrderService {\n",
+                        "  constructor() { this.repo = new Repo(); }\n",
+                        "  validate() {}\n",
+                        "  save() { this.validate(); this.repo.persist(); }\n",
+                        "  static create() {}\n",
+                        "}\n",
+                        "export class AuditService {\n",
+                        "  save() {}\n",
+                        "  onlyAudit() {}\n",
+                        "}\n",
+                        "export class Empty {}\n",
+                        "export function topOnly() {}\n",
+                        "export function run(raw: any) {\n",
+                        "  const svc = new OrderService();\n",
+                        "  svc.save();\n",
+                        "  OrderService.create();\n",
+                        "  const e = new Empty();\n",
+                        "  e.topOnly();\n",
+                        "  raw.save();\n",
+                        "  raw.onlyAudit();\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "py/services.py",
+                    concat!(
+                        "class Repo:\n",
+                        "    def persist(self): pass\n",
+                        "class OrderService:\n",
+                        "    def __init__(self):\n",
+                        "        self.repo = Repo()\n",
+                        "    def validate(self): pass\n",
+                        "    def save(self):\n",
+                        "        self.validate()\n",
+                        "        self.repo.persist()\n",
+                        "class AuditService:\n",
+                        "    def save(self): pass\n",
+                        "def run(raw):\n",
+                        "    svc = OrderService()\n",
+                        "    svc.save()\n",
+                        "    raw.save()\n",
+                    ),
+                ),
+            ],
+        );
+        let ws = canonical_ws(root);
+        let index = Index::open(&ws).unwrap();
+
+        let ts_save = edges_from(&index, "web/services.ts::OrderService::save");
+        assert!(
+            ts_save.contains(&(
+                "web/services.ts::OrderService::validate".into(),
+                Kind::Call,
+                false
+            )),
+            "{ts_save:?}"
+        );
+        assert!(
+            ts_save.contains(&("web/services.ts::Repo::persist".into(), Kind::Call, false)),
+            "{ts_save:?}"
+        );
+
+        let ts_run = edges_from(&index, "web/services.ts::run");
+        assert!(
+            ts_run.contains(&(
+                "web/services.ts::OrderService::save".into(),
+                Kind::Call,
+                false
+            )),
+            "{ts_run:?}"
+        );
+        assert!(
+            ts_run.contains(&(
+                "web/services.ts::OrderService::create".into(),
+                Kind::Call,
+                false
+            )),
+            "{ts_run:?}"
+        );
+        // Negative soundness: untyped `raw.save()` must NOT guess `AuditService::save`;
+        // `raw.onlyAudit()` must stay `inferred: true`; `e.topOnly()` must NEVER link to top-level `topOnly`.
+        assert!(
+            !ts_run
+                .iter()
+                .any(|(to, _, _)| to.ends_with("AuditService::save")),
+            "{ts_run:?}"
+        );
+        assert!(
+            ts_run.contains(&(
+                "web/services.ts::AuditService::onlyAudit".into(),
+                Kind::Call,
+                true
+            )),
+            "{ts_run:?}"
+        );
+        assert!(
+            !ts_run.iter().any(|(to, _, _)| to.ends_with("::topOnly")),
+            "qualified method call must never link to top-level function: {ts_run:?}"
+        );
+
+        let py_save = edges_from(&index, "py/services.py::OrderService::save");
+        assert!(
+            py_save.contains(&(
+                "py/services.py::OrderService::validate".into(),
+                Kind::Call,
+                false
+            )),
+            "{py_save:?}"
+        );
+        assert!(
+            py_save.contains(&("py/services.py::Repo::persist".into(), Kind::Call, false)),
+            "{py_save:?}"
+        );
+        let py_run = edges_from(&index, "py/services.py::run");
+        assert!(
+            py_run.contains(&(
+                "py/services.py::OrderService::save".into(),
+                Kind::Call,
+                false
+            )),
+            "{py_run:?}"
+        );
+        assert!(
+            !py_run
+                .iter()
+                .any(|(to, _, _)| to.ends_with("AuditService::save")),
+            "{py_run:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_barrels_namespaces_tsconfig_aliases_python_and_ruby_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_tree(
+            root,
+            &[
+                (
+                    "tsconfig.json",
+                    concat!(
+                        "{\n",
+                        "  // JSONC comment and trailing comma\n",
+                        "  \"compilerOptions\": {\n",
+                        "    \"baseUrl\": \"src\",\n",
+                        "    \"paths\": {\n",
+                        "      \"@/*\": [\"*\"],\n",
+                        "    },\n",
+                        "  }\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/core/impl.ts",
+                    "export function compute() { return 42; }\n",
+                ),
+                ("src/core/mid.ts", "export * from './impl';\n"),
+                (
+                    "src/barrel/index.ts",
+                    "export { compute as calc } from '../core/mid';\nexport * as coreNs from '../core/impl';\n",
+                ),
+                // Cyclic barrel must terminate cleanly without stack overflow.
+                ("src/cycle/a.ts", "export * from './b';\n"),
+                ("src/cycle/b.ts", "export * from './a';\n"),
+                (
+                    "src/app.ts",
+                    concat!(
+                        "import { calc, coreNs } from '@/barrel';\n",
+                        "import * as barrelNs from '@/barrel';\n",
+                        "import { missing } from './cycle/a';\n",
+                        "export function run() {\n",
+                        "  calc();\n",
+                        "  barrelNs.calc();\n",
+                        "  coreNs.compute();\n",
+                        "  missing();\n",
+                        "}\n",
+                    ),
+                ),
+                // Python `__init__.py` re-exports, `import pkg.sub as s`, `import pkg.sub`, `from pkg import *`.
+                ("pypkg/sub.py", "def helper():\n    return 1\n"),
+                ("pypkg/__init__.py", "from .sub import *\n"),
+                (
+                    "py_consumer.py",
+                    concat!(
+                        "from pypkg import helper\n",
+                        "import pypkg.sub as s\n",
+                        "import pypkg.sub\n",
+                        "def run_py():\n",
+                        "    helper()\n",
+                        "    s.helper()\n",
+                        "    pypkg.sub.helper()\n",
+                    ),
+                ),
+                (
+                    "py_star.py",
+                    "from pypkg import *\ndef run_star():\n    return helper()\n",
+                ),
+                // Ruby `require_relative`.
+                ("rb/helper.rb", "def rb_work\n  1\nend\n"),
+                (
+                    "rb/app.rb",
+                    "require_relative './helper'\ndef run_rb\n  rb_work\nend\n",
+                ),
+            ],
+        );
+
+        let ws = canonical_ws(root);
+        let index = Index::open(&ws).unwrap();
+
+        let ts_run = edges_from(&index, "src/app.ts::run");
+        let compute_hits: Vec<_> = ts_run
+            .iter()
+            .filter(|(to, kind, inf)| {
+                to == "src/core/impl.ts::compute" && *kind == Kind::Call && !*inf
+            })
+            .collect();
+        assert_eq!(
+            compute_hits.len(),
+            3,
+            "expected calc(), barrelNs.calc(), and coreNs.compute() to resolve as certain: {ts_run:?}"
+        );
+
+        let py_run = edges_from(&index, "py_consumer.py::run_py");
+        let py_hits = py_run
+            .iter()
+            .filter(|(to, kind, inf)| to == "pypkg/sub.py::helper" && *kind == Kind::Call && !*inf)
+            .count();
+        assert_eq!(py_hits, 3, "{py_run:?}");
+
+        let py_star = edges_from(&index, "py_star.py::run_star");
+        assert!(
+            py_star.contains(&("pypkg/sub.py::helper".into(), Kind::Call, false)),
+            "{py_star:?}"
+        );
+
+        let rb_run = edges_from(&index, "rb/app.rb::run_rb");
+        assert!(
+            rb_run.contains(&("rb/helper.rb::rb_work".into(), Kind::Call, false)),
+            "{rb_run:?}"
+        );
+
+        // Editing `tsconfig.json` invalidates `index.bin` and updates alias target.
+        write_tree(
+            root,
+            &[(
+                "alt/barrel/index.ts",
+                "export function calc() { return 99; }\n",
+            )],
+        );
+        fs::write(
+            root.join("tsconfig.json"),
+            "{\"compilerOptions\":{\"baseUrl\":\"alt\",\"paths\":{\"@/*\":[\"*\"]}}}\n",
+        )
+        .unwrap();
+        let after = Index::open(&ws).unwrap();
+        let after_run = edges_from(&after, "src/app.ts::run");
+        assert!(
+            after_run.contains(&("alt/barrel/index.ts::calc".into(), Kind::Call, false)),
+            "tsconfig.json edit must invalidate index.bin: {after_run:?}"
+        );
+    }
+
+    #[test]
+    fn cross_layer_http_routes_avoid_method_collision_and_link_across_frameworks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_tree(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    concat!(
+                        "pub async fn get_job() {}\n",
+                        "pub async fn del_job() {}\n",
+                        "#[actix_web::get(\"/api/tasks/{id}\")]\n",
+                        "pub async fn get_task() {}\n",
+                        "pub fn build_router() {\n",
+                        "    let _r = Router::new().route(\"/api/jobs/:id\", get(get_job).delete(del_job));\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "backend/orders.py",
+                    concat!(
+                        "from fastapi import APIRouter\n",
+                        "router = APIRouter(prefix=\"/api\")\n",
+                        "@router.get(\"/orders\")\n",
+                        "def list_orders(): return []\n",
+                        "@router.post(\"/orders\")\n",
+                        "def create_order(): return {}\n",
+                        "@router.get(\"/orders/{order_id}\")\n",
+                        "def get_order(order_id): return {}\n",
+                    ),
+                ),
+                (
+                    "server/express.ts",
+                    concat!(
+                        "export function getUser() {}\n",
+                        "export function register(app: any) {\n",
+                        "  app.get('/api/users/:id', getUser);\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "app/api/invoices/[id]/route.ts",
+                    concat!(
+                        "export async function GET() { return null; }\n",
+                        "export async function POST() { return null; }\n",
+                    ),
+                ),
+                (
+                    "goapi/routes.go",
+                    concat!(
+                        "package goapi\n",
+                        "func getItem() {}\n",
+                        "func mount(r *Router) {\n",
+                        "\tapi := r.Group(\"/api\")\n",
+                        "\tapi.GET(\"/items/:id\", getItem)\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "frontend/client.ts",
+                    concat!(
+                        "export async function loadAll(id: string, opts: any) {\n",
+                        "  await fetch('/api/orders');\n",
+                        "  await fetch('/api/orders', { method: 'POST' });\n",
+                        "  await axios.post('/api/orders', { total: 1 });\n",
+                        "  await fetch(`/api/orders/${id}?expand=1#top`);\n",
+                        "  await fetch('/api/orders', opts);\n",
+                        "  await fetch('/api/orders', { method: 'DELETE' });\n",
+                        "  await fetch(`/api/users/${id}`);\n",
+                        "  await fetch(`/api/items/${id}`);\n",
+                        "  await fetch(`/api/jobs/${id}`);\n",
+                        "  await axios.delete(`/api/jobs/${id}`);\n",
+                        "  await fetch(`/api/tasks/${id}`);\n",
+                        "  await fetch(`/api/invoices/${id}`);\n",
+                        "  await axios.post(`/api/invoices/${id}`, {});\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+        );
+
+        let ws = canonical_ws(root);
+        let index = Index::open(&ws).unwrap();
+        let route_edges: Vec<(String, usize, bool)> = {
+            let id = index.select("frontend/client.ts::loadAll").unwrap();
+            index
+                .outgoing(id)
+                .filter(|e| e.kind == Kind::Route)
+                .map(|e| {
+                    (
+                        index.definitions[e.to].qualified.clone(),
+                        e.location.start,
+                        e.inferred,
+                    )
+                })
+                .collect()
+        };
+
+        for expected in [
+            // GET and POST on `/api/orders` do NOT collide.
+            ("backend/orders.py::list_orders", 2, true),
+            ("backend/orders.py::create_order", 3, true),
+            ("backend/orders.py::create_order", 4, true),
+            // Parameterized template URL with `?expand=1#top` links to `{order_id}`.
+            ("backend/orders.py::get_order", 5, true),
+            // Express, Go Gin, Rust Axum GET & DELETE, Rust Actix, Next.js App Router GET & POST.
+            ("server/express.ts::getUser", 8, true),
+            ("goapi/routes.go::getItem", 9, true),
+            ("api::get_job", 10, true),
+            ("api::del_job", 11, true),
+            ("api::get_task", 12, true),
+            ("app/api/invoices/[id]/route.ts::GET", 13, true),
+            ("app/api/invoices/[id]/route.ts::POST", 14, true),
+        ] {
+            assert!(
+                route_edges.contains(&(expected.0.into(), expected.1, expected.2)),
+                "missing {expected:?} in {route_edges:?}"
+            );
+        }
+        // Negative soundness: unknown-method `fetch('/api/orders', opts)` on L6 does NOT guess
+        // between GET and POST, and `DELETE /api/orders` on L7 does NOT link to GET/POST.
+        assert!(
+            !route_edges
+                .iter()
+                .any(|(_, line, _)| *line == 6 || *line == 7),
+            "ambiguous or unmatched HTTP method must not link: {route_edges:?}"
+        );
+
+        // Warm reopen from `.justless/index.bin` preserves every Rust + polyglot route edge.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        let warm_edges: Vec<(String, usize, bool)> = {
+            let id = warm.select("frontend/client.ts::loadAll").unwrap();
+            warm.outgoing(id)
+                .filter(|e| e.kind == Kind::Route)
+                .map(|e| {
+                    (
+                        warm.definitions[e.to].qualified.clone(),
+                        e.location.start,
+                        e.inferred,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(warm_edges, route_edges);
+    }
+
+    #[test]
+    fn corrupt_rust_route_handler_and_import_flags_are_rejected_on_decode() {
+        let mut cache = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+        };
+        cache.files.insert(
+            "src/lib.rs".into(),
+            Parsed {
+                digest: "r1".into(),
+                syntax: Syntax {
+                    routes: vec![rust_syntax::RustRoute {
+                        method: Some(HttpMethod::Get),
+                        path: "/boom".into(),
+                        handler: RouteHandler::Symbol(999),
+                    }],
+                    ..Syntax::default()
+                },
+                error: None,
+                foreign: None,
+                helm: None,
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &cache,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        let encoded = binary::encode(&cache, &BTreeMap::new(), &assembled);
+        let sections = binary::split_sections(&encoded).unwrap();
+        let err = binary::decode_raw_cache(sections.raw)
+            .err()
+            .expect("corrupt rust route handler index must fail decode");
+        assert!(
+            err.to_string().contains("invalid rust route handler"),
             "unexpected error: {err:#}"
         );
     }

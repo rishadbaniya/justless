@@ -99,6 +99,196 @@ pub struct ReceiverChain {
     pub steps: Vec<ReceiverStep>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+impl HttpMethod {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("GET") {
+            Some(Self::Get)
+        } else if trimmed.eq_ignore_ascii_case("POST") {
+            Some(Self::Post)
+        } else if trimmed.eq_ignore_ascii_case("PUT") {
+            Some(Self::Put)
+        } else if trimmed.eq_ignore_ascii_case("PATCH") {
+            Some(Self::Patch)
+        } else if trimmed.eq_ignore_ascii_case("DELETE") {
+            Some(Self::Delete)
+        } else if trimmed.eq_ignore_ascii_case("HEAD") {
+            Some(Self::Head)
+        } else if trimmed.eq_ignore_ascii_case("OPTIONS") {
+            Some(Self::Options)
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+        }
+    }
+}
+
+/// Normalizes an HTTP route template or client URL path: strips `?query` and
+/// `#hash` fragments outside `${...}` interpolations, collapses redundant and
+/// trailing slashes, and canonicalizes parameter segments (`:id`, `{id}`,
+/// `<int:id>`, `[id]`, `*path`, `${expr}`) to `:param`.
+pub fn normalize_route_template(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut end = bytes.len();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                brace_depth += 1;
+                i += 2;
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'?' | b'#' if brace_depth == 0 => {
+                end = i;
+                break;
+            }
+            b'\n' | b'\r' | b'\t' | b'\\' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    if brace_depth != 0 {
+        return None;
+    }
+    let path_part = &trimmed[..end];
+    let mut segments: Vec<&str> = Vec::new();
+    let pbytes = path_part.as_bytes();
+    let mut seg_start = 0usize;
+    let mut depth = 0usize;
+    let mut j = 0usize;
+    while j <= pbytes.len() {
+        let is_sep = j == pbytes.len() || (pbytes[j] == b'/' && depth == 0);
+        if is_sep {
+            let seg = &path_part[seg_start..j];
+            if !seg.is_empty() {
+                if is_route_param_segment(seg) {
+                    segments.push(":param");
+                } else {
+                    if seg.bytes().any(|b| {
+                        b.is_ascii_whitespace()
+                            || b.is_ascii_control()
+                            || matches!(
+                                b,
+                                b'\\' | b'"' | b'\'' | b'`' | b'$' | b'{' | b'}' | b'<' | b'>'
+                            )
+                    }) {
+                        return None;
+                    }
+                    segments.push(seg);
+                }
+            }
+            seg_start = j + 1;
+            j += 1;
+            continue;
+        }
+        match pbytes[j] {
+            b'$' if pbytes.get(j + 1) == Some(&b'{') => {
+                depth += 1;
+                j += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        j += 1;
+    }
+    if segments.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", segments.join("/")))
+    }
+}
+
+fn is_route_param_segment(seg: &str) -> bool {
+    (seg.starts_with(':') && seg.len() > 1)
+        || seg.starts_with('*')
+        || (seg.starts_with('{') && seg.ends_with('}') && seg.len() >= 3)
+        || (seg.starts_with('<') && seg.ends_with('>') && seg.len() >= 3)
+        || (seg.starts_with('[') && seg.ends_with(']') && seg.len() >= 3)
+        || (seg.starts_with("${") && seg.ends_with('}') && seg.len() >= 4)
+}
+
+/// Joins an optional router/controller prefix with a sub-path and normalizes the
+/// resulting HTTP route template.
+pub fn join_route_paths(prefix: &str, subpath: &str) -> Option<String> {
+    let prefix = prefix.trim().trim_end_matches('/');
+    let subpath = subpath.trim();
+    if prefix.is_empty() {
+        if subpath.is_empty() {
+            return None;
+        }
+        let rooted = if subpath.starts_with('/') {
+            subpath.to_owned()
+        } else {
+            format!("/{subpath}")
+        };
+        return normalize_route_template(&rooted);
+    }
+    let rooted_prefix = if prefix.starts_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("/{prefix}")
+    };
+    let joined = if subpath.is_empty() || subpath == "/" {
+        rooted_prefix
+    } else if subpath.starts_with('/') {
+        format!("{rooted_prefix}{subpath}")
+    } else {
+        format!("{rooted_prefix}/{subpath}")
+    };
+    normalize_route_template(&joined)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RouteHandler {
+    /// A symbol declared directly in this file (e.g. `#[get("/...")] fn list()`).
+    Symbol(usize),
+    /// A Rust path expression referencing a handler (e.g. `.route("/...", get(handlers::list))`).
+    Path {
+        module: Vec<String>,
+        from: Option<usize>,
+        path: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RustRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<HttpMethod>,
+    pub path: String,
+    pub handler: RouteHandler,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Syntax {
     #[serde(skip)]
@@ -113,6 +303,8 @@ pub struct Syntax {
     pub fields: Vec<Field>,
     #[serde(default)]
     pub receivers: Vec<ReceiverChain>,
+    #[serde(default)]
+    pub routes: Vec<RustRoute>,
 }
 
 /// Delimiter nesting or a run of operators longer than this is reported as a
@@ -234,6 +426,7 @@ fn extract(text: &str, every_macro: bool) -> syn::Result<Syntax> {
             symbol_types: Vec::new(),
             fields: Vec::new(),
             receivers: Vec::new(),
+            routes: Vec::new(),
         },
         locals: Vec::with_capacity(32),
         scope_starts: Vec::with_capacity(16),
@@ -368,6 +561,8 @@ struct Extractor {
     every_macro: bool,
     /// Whether the pattern being bound may fail to match, as in a `match` arm.
     refutable: bool,
+    /// Enclosing Axum `.nest("/prefix", ...)` route prefixes.
+    route_prefixes: Vec<String>,
 }
 
 impl Extractor {
@@ -902,6 +1097,81 @@ impl Extractor {
         });
     }
 
+    fn combined_route_prefix(&self) -> String {
+        let mut out = String::new();
+        for part in &self.route_prefixes {
+            let trimmed = part.trim().trim_matches('/');
+            if !trimmed.is_empty() {
+                out.push('/');
+                out.push_str(trimmed);
+            }
+        }
+        out
+    }
+
+    fn record_attr_routes(&mut self, attrs: &[syn::Attribute], symbol: usize) {
+        let prefix = self.combined_route_prefix();
+        for attr in attrs {
+            let Some(last) = attr.path().segments.last() else {
+                continue;
+            };
+            let attr_name = raw_ident_str(&last.ident, &mut self.scratch).to_owned();
+            let direct_method = HttpMethod::parse(&attr_name);
+            let is_route_attr = attr_name == "route";
+            if direct_method.is_none() && !is_route_attr {
+                continue;
+            }
+            let syn::Meta::List(list) = &attr.meta else {
+                continue;
+            };
+            let Ok((raw_path, methods)) = parse_rust_route_attr(list.tokens.clone(), direct_method)
+            else {
+                continue;
+            };
+            let Some(normalized) = join_route_paths(&prefix, &raw_path) else {
+                continue;
+            };
+            if methods.is_empty() {
+                self.syntax.routes.push(RustRoute {
+                    method: None,
+                    path: normalized,
+                    handler: RouteHandler::Symbol(symbol),
+                });
+            } else {
+                for method in methods {
+                    self.syntax.routes.push(RustRoute {
+                        method: Some(method),
+                        path: normalized.clone(),
+                        handler: RouteHandler::Symbol(symbol),
+                    });
+                }
+            }
+        }
+    }
+
+    fn record_axum_routes(&mut self, raw_path: &str, router_expr: &Expr) {
+        let prefix = self.combined_route_prefix();
+        let Some(normalized) = join_route_paths(&prefix, raw_path) else {
+            return;
+        };
+        let mut pairs = Vec::new();
+        extract_axum_handlers(router_expr, &mut pairs);
+        for (method, path) in pairs {
+            let Some(expanded) = self.expand_self_parts(path) else {
+                continue;
+            };
+            self.syntax.routes.push(RustRoute {
+                method,
+                path: normalized.clone(),
+                handler: RouteHandler::Path {
+                    module: self.module.clone(),
+                    from: self.symbol,
+                    path: expanded,
+                },
+            });
+        }
+    }
+
     fn imports(&mut self, tree: &UseTree, prefix: &mut Vec<String>, span: Span) {
         let (alias, path) = match tree {
             UseTree::Path(part) => {
@@ -964,7 +1234,11 @@ impl<'ast> Visit<'ast> for Extractor {
                 "function",
                 item.span(),
                 is_test(&function.attrs),
-                |this| this.signature(&function.sig, |this| visit::visit_item_fn(this, function)),
+                |this| {
+                    let symbol = this.symbol.unwrap();
+                    this.record_attr_routes(&function.attrs, symbol);
+                    this.signature(&function.sig, |this| visit::visit_item_fn(this, function));
+                },
             ),
             Item::Mod(module) => {
                 self.with_symbol(&module.ident, "module", item.span(), false, |this| {
@@ -1099,6 +1373,8 @@ impl<'ast> Visit<'ast> for Extractor {
             method.span(),
             is_test(&method.attrs),
             |this| {
+                let symbol = this.symbol.unwrap();
+                this.record_attr_routes(&method.attrs, symbol);
                 this.signature(&method.sig, |this| visit::visit_impl_item_fn(this, method));
             },
         );
@@ -1277,12 +1553,12 @@ impl<'ast> Visit<'ast> for Extractor {
         let method = identifier(&call.method);
         match self.expr_type(&call.receiver) {
             Some(LocalType::Direct(mut owner)) => {
-                owner.push(method);
+                owner.push(method.clone());
                 self.reference(owner, Kind::Method, call.method.span(), false);
             }
             Some(LocalType::Chain { root, steps }) => {
                 let ref_idx = self.syntax.references.len();
-                self.reference(vec![method], Kind::Method, call.method.span(), true);
+                self.reference(vec![method.clone()], Kind::Method, call.method.span(), true);
                 if self.syntax.references.len() > ref_idx {
                     self.syntax.receivers.push(ReceiverChain {
                         reference: ref_idx,
@@ -1292,8 +1568,31 @@ impl<'ast> Visit<'ast> for Extractor {
                 }
             }
             None => {
-                self.reference(vec![method], Kind::Method, call.method.span(), true);
+                self.reference(vec![method.clone()], Kind::Method, call.method.span(), true);
             }
+        }
+        if method == "nest"
+            && call.args.len() == 2
+            && let Some(prefix) = expr_str_lit(&call.args[0])
+        {
+            for attr in &call.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&call.receiver);
+            if let Some(turbofish) = &call.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            self.visit_expr(&call.args[0]);
+            self.route_prefixes.push(prefix);
+            self.visit_expr(&call.args[1]);
+            self.route_prefixes.pop();
+            return;
+        }
+        if method == "route"
+            && call.args.len() == 2
+            && let Some(raw_path) = expr_str_lit(&call.args[0])
+        {
+            self.record_axum_routes(&raw_path, &call.args[1]);
         }
         visit::visit_expr_method_call(self, call);
     }
@@ -1544,6 +1843,105 @@ fn is_some_or_ok_path(path: &syn::Path) -> bool {
             )
         ),
         _ => false,
+    }
+}
+
+fn expr_str_lit(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Str(s) => Some(s.value()),
+            _ => None,
+        },
+        Expr::Paren(p) => expr_str_lit(&p.expr),
+        Expr::Group(g) => expr_str_lit(&g.expr),
+        _ => None,
+    }
+}
+
+fn parse_rust_route_attr(
+    tokens: proc_macro2::TokenStream,
+    direct_method: Option<HttpMethod>,
+) -> syn::Result<(String, Vec<HttpMethod>)> {
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream<'_>| {
+            let path: syn::LitStr = input.parse()?;
+            let mut methods = Vec::new();
+            if let Some(m) = direct_method {
+                methods.push(m);
+            }
+            while !input.is_empty() {
+                if input.peek(Token![,]) {
+                    let _: Token![,] = input.parse()?;
+                    continue;
+                }
+                if input.peek(syn::Ident) {
+                    let key: syn::Ident = input.parse()?;
+                    if key == "method" && input.peek(Token![=]) {
+                        let _: Token![=] = input.parse()?;
+                        if let Ok(lit) = input.parse::<syn::LitStr>()
+                            && let Some(m) = HttpMethod::parse(&lit.value())
+                        {
+                            methods.push(m);
+                        }
+                        continue;
+                    }
+                }
+                let _: proc_macro2::TokenTree = input.parse()?;
+            }
+            Ok((path.value(), methods))
+        },
+        tokens,
+    )
+}
+
+fn extract_axum_handlers(expr: &Expr, out: &mut Vec<(Option<HttpMethod>, Vec<String>)>) {
+    match expr {
+        Expr::Paren(p) => extract_axum_handlers(&p.expr, out),
+        Expr::Group(g) => extract_axum_handlers(&g.expr, out),
+        Expr::Call(call) => {
+            if let Expr::Path(func) = call.func.as_ref()
+                && func.qself.is_none()
+                && let Some(last) = func.path.segments.last()
+                && let Some(arg0) = call.args.first()
+            {
+                let name = identifier(&last.ident);
+                let method = if name == "any" {
+                    Some(None)
+                } else {
+                    HttpMethod::parse(&name).map(Some)
+                };
+                if let Some(method) = method
+                    && let Some(handler) = axum_handler_path(arg0)
+                {
+                    out.push((method, handler));
+                }
+            }
+        }
+        Expr::MethodCall(call) => {
+            extract_axum_handlers(&call.receiver, out);
+            let name = identifier(&call.method);
+            let method = if name == "any" {
+                Some(None)
+            } else {
+                HttpMethod::parse(&name).map(Some)
+            };
+            if let Some(method) = method
+                && let Some(arg0) = call.args.first()
+                && let Some(handler) = axum_handler_path(arg0)
+            {
+                out.push((method, handler));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn axum_handler_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Path(path) if path.qself.is_none() => Some(path_parts(&path.path)),
+        Expr::Paren(p) => axum_handler_path(&p.expr),
+        Expr::Group(g) => axum_handler_path(&g.expr),
+        _ => None,
     }
 }
 
@@ -1979,5 +2377,89 @@ mod tests {
         assert_eq!(b_chain.root, ReceiverRoot::Call(vec!["make".into()]));
         assert_eq!(b_chain.steps, [ReceiverStep::Unwrap]);
         assert!(receiver_for(27, "ping").is_none());
+    }
+
+    #[test]
+    fn extracts_axum_actix_and_rocket_http_routes_and_normalizes_templates() {
+        assert_eq!(
+            normalize_route_template("/api/orders/").as_deref(),
+            Some("/api/orders")
+        );
+        assert_eq!(
+            normalize_route_template("/api/orders/${id}?expand=1#top").as_deref(),
+            Some("/api/orders/:param")
+        );
+        assert_eq!(
+            normalize_route_template("/api/orders/{order_id}/items/<int:item_id>").as_deref(),
+            Some("/api/orders/:param/items/:param")
+        );
+        assert_eq!(
+            normalize_route_template("/api/orders/[...slug]").as_deref(),
+            Some("/api/orders/:param")
+        );
+        assert_eq!(normalize_route_template("//cdn.example.com/a"), None);
+        assert_eq!(normalize_route_template("relative/path"), None);
+
+        let src = concat!(
+            "#[actix_web::get(\"/api/orders/{id}\")]\n",
+            "async fn get_order() {}\n",
+            "#[rocket::post(\"/api/orders/<id>/cancel\")]\n",
+            "async fn cancel_order() {}\n",
+            "#[route(\"/api/orders\", method = \"DELETE\")]\n",
+            "async fn purge_orders() {}\n",
+            "fn router() {\n",
+            "    let _app = Router::new()\n",
+            "        .route(\"/api/orders\", get(list_orders).post(handlers::create_order))\n",
+            "        .nest(\"/api/v2\", Router::new().route(\"/items/:id\", delete(handlers::del_item)));\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+        assert_eq!(
+            syntax.routes,
+            vec![
+                RustRoute {
+                    method: Some(HttpMethod::Get),
+                    path: "/api/orders/:param".into(),
+                    handler: RouteHandler::Symbol(0),
+                },
+                RustRoute {
+                    method: Some(HttpMethod::Post),
+                    path: "/api/orders/:param/cancel".into(),
+                    handler: RouteHandler::Symbol(1),
+                },
+                RustRoute {
+                    method: Some(HttpMethod::Delete),
+                    path: "/api/orders".into(),
+                    handler: RouteHandler::Symbol(2),
+                },
+                RustRoute {
+                    method: Some(HttpMethod::Get),
+                    path: "/api/orders".into(),
+                    handler: RouteHandler::Path {
+                        module: Vec::new(),
+                        from: Some(3),
+                        path: vec!["list_orders".into()],
+                    },
+                },
+                RustRoute {
+                    method: Some(HttpMethod::Post),
+                    path: "/api/orders".into(),
+                    handler: RouteHandler::Path {
+                        module: Vec::new(),
+                        from: Some(3),
+                        path: vec!["handlers".into(), "create_order".into()],
+                    },
+                },
+                RustRoute {
+                    method: Some(HttpMethod::Delete),
+                    path: "/api/v2/items/:param".into(),
+                    handler: RouteHandler::Path {
+                        module: Vec::new(),
+                        from: Some(3),
+                        path: vec!["handlers".into(), "del_item".into()],
+                    },
+                },
+            ]
+        );
     }
 }
