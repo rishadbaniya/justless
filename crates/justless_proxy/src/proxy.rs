@@ -12,6 +12,7 @@
 
 mod compact;
 mod diff;
+mod html;
 mod http;
 mod ledger;
 mod observe;

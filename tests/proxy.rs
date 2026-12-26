@@ -1759,6 +1759,7 @@ fn extract_recall_id(compacted: &str) -> String {
     let (id, _) = rest
         .split_once(" · compacted ")
         .unwrap_or_else(|| panic!("missing compacted metadata in {footer:?}"));
+    let id = id.strip_suffix(" --from A --to B").unwrap_or(id);
     assert_eq!(id.len(), 64, "expected 64-hex observation id, got {id:?}");
     id.to_owned()
 }
@@ -3781,4 +3782,466 @@ fn live_zone_compacts_json_envelope_unified_diff_csv_buildkit_and_middle_failure
     assert_eq!(recall(root, &test_id).stdout, test_payload.as_bytes());
 
     proxy.stop();
+}
+
+#[test]
+fn live_zone_outlines_source_and_markdown_reads_sticky_across_turns_and_recalls_ranges() {
+    let (dir, mock, proxy) = session(|_| ok_json(), "--compact-live");
+    let root = dir.path();
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+        ("x-claude-code-session-id", "sess-source-outline"),
+    ];
+    let openai_headers = [
+        ("content-type", "application/json"),
+        ("authorization", "Bearer sk-test"),
+    ];
+
+    // Large Rust source file (raw + Claude Code `123→` guttered variant with starting offset L41).
+    let mut rust_src = String::from(concat!(
+        "use std::collections::HashMap;\n",
+        "use std::fmt;\n",
+        "use std::io;\n\n",
+        "pub struct LedgerAccount {\n",
+        "    pub id: String,\n",
+        "    pub balance_cents: i64,\n",
+        "}\n\n",
+    ));
+    for i in 0..28 {
+        rust_src.push_str(&format!(
+            "pub fn apply_ledger_entry_{i:02}(acct: &mut LedgerAccount, delta_cents: i64) -> i64 {{\n\
+                 let next = acct.balance_cents.saturating_add(delta_cents);\n\
+                 let fee = if delta_cents > 10_000 {{ {i} + 5 }} else {{ 0 }};\n\
+                 let settled = next.saturating_sub(fee);\n\
+                 let note = format!(\"acct={{}}#entry-{i:02}={{settled}}\", acct.id);\n\
+                 let _ = note.len();\n\
+                 acct.balance_cents = settled;\n\
+                 settled\n\
+             }}\n\n"
+        ));
+    }
+    assert!(rust_src.len() > 10_000);
+
+    let mut rust_arrow_offset = String::new();
+    for (idx, line) in rust_src.split_inclusive('\n').enumerate() {
+        rust_arrow_offset.push_str(&format!("{:>6}→{line}", 41 + idx));
+    }
+
+    // Large TypeScript source with `   123 | ` pipe gutter.
+    let mut ts_src = String::from(
+        "import { Router } from 'express';\n\
+         import { AuthContext } from './auth';\n\
+         import { AuditLog } from './audit';\n\n\
+         export interface PaymentIntent {\n\
+           intentId: string;\n\
+           amountCents: number;\n\
+         }\n\n",
+    );
+    for i in 0..26 {
+        ts_src.push_str(&format!(
+            "export async function handlePaymentStage{i:02}(ctx: AuthContext, intent: PaymentIntent): Promise<number> {{\n\
+               const gross = intent.amountCents + {i} * 15;\n\
+               const fee = Math.round(gross * 0.025) + 25;\n\
+               const refKey = `${{ctx.tenantId}}:${{intent.intentId}}:stage-{i:02}`;\n\
+               if (!refKey) {{ throw new Error('missing ref'); }}\n\
+               return gross + fee;\n\
+             }}\n\n"
+        ));
+    }
+    let mut ts_pipe = String::new();
+    for (idx, line) in ts_src.split_inclusive('\n').enumerate() {
+        ts_pipe.push_str(&format!("{:>5} | {line}", 1 + idx));
+    }
+    assert!(ts_pipe.len() > 9_000);
+
+    // Large Python source & large Markdown document.
+    let mut py_src = String::from(
+        "import json\n\
+         from dataclasses import dataclass\n\n\
+         @dataclass\n\
+         class SettlementBatch:\n\
+             batch_id: str\n\
+             total_cents: int\n\n",
+    );
+    for i in 0..28 {
+        py_src.push_str(&format!(
+            "def settle_partition_{i:02}(batches: list[SettlementBatch], fee_bps: int) -> int:\n\
+                 gross = sum(item.total_cents for item in batches)\n\
+                 fee = (gross * fee_bps) // 10000 + {i}\n\
+                 summary = json.dumps({{'partition': {i}, 'batches': len(batches)}})\n\
+                 if not summary:\n\
+                     raise RuntimeError('empty summary')\n\
+                 return gross - fee\n\n"
+        ));
+    }
+    assert!(py_src.len() > 8_500);
+
+    let mut md_doc =
+        String::from("# Deployment Runbook\n\nProduction checklist for local proxy rollouts.\n\n");
+    for i in 0..24 {
+        md_doc.push_str(&format!("## Phase {i:02}: Verification Gate {i:02}\n\n"));
+        for p in 0..5 {
+            md_doc.push_str(&format!(
+                "Step {p} of phase {i:02}: verify deterministic prefix alignment, zero outbound telemetry, and lossless observation archive round-trips before proceeding.\n\n"
+            ));
+        }
+    }
+    assert!(md_doc.len() > 16_000);
+
+    // Turn 1 (Anthropic): Read raw Rust + offset-guttered Rust (`41→`).
+    let anth_t1 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Inspect ledger implementation."},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_rs_raw", "name": "Read", "input": {"file_path": "src/ledger.rs"}},
+                {"type": "tool_use", "id": "toolu_rs_off", "name": "Read", "input": {"file_path": "src/ledger_window.rs"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_rs_raw", "content": rust_src},
+                {"type": "tool_result", "tool_use_id": "toolu_rs_off", "content": rust_arrow_offset}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t1 = mock.seen().pop().unwrap().json();
+    let rs_outline = sent_t1["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rs_off_outline = sent_t1["messages"][2]["content"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&rs_outline, "[outline: src/ledger.rs · ");
+    contains(&rs_outline, "struct LedgerAccount");
+    contains(&rs_outline, "apply_ledger_entry_00");
+    contains(&rs_outline, " --from A --to B · compacted ");
+    contains(&rs_off_outline, "[outline: src/ledger_window.rs · L41-L");
+    contains(&rs_off_outline, "L45-48 struct LedgerAccount");
+    assert!(rs_outline.len() <= 4096 && rs_off_outline.len() <= 4096);
+
+    let rs_id = extract_recall_id(&rs_outline);
+    let rs_off_id = extract_recall_id(&rs_off_outline);
+
+    // Turn 2 (Anthropic): Sticky replay of Turn 1 + live Markdown outline!
+    let mut anth_t2 = anth_t1.clone();
+    anth_t2["messages"][2]["content"][1]["cache_control"] = json!({"type": "ephemeral"});
+    anth_t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_md_doc", "name": "Read", "input": {"file_path": "docs/runbook.md"}}]
+    }));
+    anth_t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_md_doc", "content": md_doc}]
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t2 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_t2["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        rs_outline,
+        "Turn 2 must replay Turn 1's Rust outline byte-for-byte"
+    );
+    assert_eq!(
+        sent_t2["messages"][2]["content"][1]["content"]
+            .as_str()
+            .unwrap(),
+        rs_off_outline,
+        "Turn 2 must replay Turn 1's offset Rust outline byte-for-byte"
+    );
+    let md_outline = sent_t2["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&md_outline, "[outline: docs/runbook.md · ");
+    contains(&md_outline, "h1 Deployment Runbook");
+    contains(&md_outline, "h2 Phase 00: Verification Gate 00");
+    let md_id = extract_recall_id(&md_outline);
+
+    // OpenAI Chat: TypeScript read with `   123 | ` pipe gutter + `TargetFile`.
+    let chat_ts = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_ts_1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"TargetFile\":\"src/payments.ts\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_ts_1", "content": ts_pipe}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &openai_headers,
+                &serde_json::to_vec(&chat_ts).unwrap()
+            )
+            .status(),
+        200
+    );
+    let ts_outline = mock.seen().pop().unwrap().json()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&ts_outline, "[outline: src/payments.ts · ");
+    contains(&ts_outline, "interface PaymentIntent");
+    contains(&ts_outline, "handlePaymentStage00");
+    let ts_id = extract_recall_id(&ts_outline);
+
+    // OpenAI Responses: Python read with `AbsolutePath`.
+    let resp_py = json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "function_call", "call_id": "call_py_1", "name": "view_file", "arguments": "{\"AbsolutePath\":\"/workspace/src/settle.py\"}"},
+            {"type": "function_call_output", "call_id": "call_py_1", "output": py_src}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &openai_headers,
+                &serde_json::to_vec(&resp_py).unwrap()
+            )
+            .status(),
+        200
+    );
+    let py_outline = mock.seen().pop().unwrap().json()["input"][1]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&py_outline, "[outline: /workspace/src/settle.py · ");
+    contains(&py_outline, "class SettlementBatch");
+    contains(&py_outline, "settle_partition_00");
+    let py_id = extract_recall_id(&py_outline);
+
+    proxy.stop();
+
+    // Exact byte-for-byte recall round-trips (including original gutters!).
+    assert_eq!(recall(root, &rs_id).stdout, rust_src.as_bytes());
+    assert_eq!(
+        recall(root, &rs_off_id).stdout,
+        rust_arrow_offset.as_bytes()
+    );
+    assert_eq!(recall(root, &md_id).stdout, md_doc.as_bytes());
+    assert_eq!(recall(root, &ts_id).stdout, ts_pipe.as_bytes());
+    assert_eq!(recall(root, &py_id).stdout, py_src.as_bytes());
+
+    // Verify `justless recall <id> --from A --to B` retrieves exact symbol lines from `rs_outline`!
+    let struct_range = justless(root, &["recall", &rs_id, "--from", "5", "--to", "8"]);
+    assert!(
+        struct_range.status.success(),
+        "{}",
+        text(&struct_range.stderr)
+    );
+    assert_eq!(
+        text(&struct_range.stdout),
+        "pub struct LedgerAccount {\n    pub id: String,\n    pub balance_cents: i64,\n}\n"
+    );
+
+    // Zero prefix drift across Anthropic Turn 1 -> Turn 2!
+    let records = ledger(root);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}
+
+#[test]
+fn live_zone_compacts_playwright_html_dom_snapshots_and_rejects_non_html_code() {
+    let (dir, mock, proxy) = session(|_| ok_json(), "--compact-live");
+    let root = dir.path();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+    ];
+
+    let mut html_doc = String::from(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n\
+         <meta charset=\"utf-8\">\n<title>Playwright Checkout App</title>\n<style>\n",
+    );
+    for i in 0..95 {
+        html_doc.push_str(&format!(
+            ".tw-gen-{i:03} {{ display: flex; padding: {i}px; background: #0f172a; }}\n"
+        ));
+    }
+    html_doc.push_str("</style>\n<script>\n");
+    for i in 0..95 {
+        html_doc.push_str(&format!(
+            "window.__HYDRATE_{i:03}__ = (a, b) => a < b ? a + {i} : b;\n"
+        ));
+    }
+    let img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ".repeat(55);
+    html_doc.push_str(&format!(
+        "</script>\n</head>\n<body class=\"min-h-screen bg-slate-950 text-slate-100 antialiased\">\n\
+         <!-- hydration boundary -->\n\
+         <noscript>JavaScript required</noscript>\n\
+         <div class=\"flex flex-col min-h-screen max-w-6xl mx-auto px-6 py-8 gap-6\" style=\"background:#020617\" data-track-id=\"trk-99\">\n\
+           <header>\n\
+             <h1>Checkout App</h1>\n\
+             <nav aria-label=\"Main links\"><a href=\"/cart\" data-testid=\"nav-cart\">Cart</a></nav>\n\
+           </header>\n\
+           <main>\n\
+             <div role=\"alert\" class=\"error-banner\" data-testid=\"checkout-error\">Payment declined: expired card</div>\n\
+             <form action=\"/checkout\" method=\"post\" data-testid=\"checkout-form\">\n\
+               <input id=\"card\" name=\"card\" type=\"text\" placeholder=\"4242\" aria-label=\"Card number\" data-testid=\"card-input\" required>\n\
+               <button type=\"submit\" data-testid=\"pay-now\" aria-label=\"Pay now\"><svg viewBox=\"0 0 16 16\"><path d=\"M1 8h14\"/></svg>Pay $49.00</button>\n\
+             </form>\n\
+             <img alt=\"Brand mark\" src=\"data:image/png;base64,{img_b64}\">\n\
+           </main>\n\
+         </div>\n</body>\n</html>\n"
+    ));
+    assert!(html_doc.len() > 15_000);
+
+    // 1. Raw HTML snapshot (Playwright / browser MCP)
+    let raw_req = multi_turn_live_request("ok", "toolu_html_raw", &html_doc);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&raw_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_html = mock.seen().pop().unwrap().json()["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let saved_pct = (html_doc.len() - sent_html.len()) * 100 / html_doc.len();
+    assert!(
+        saved_pct > 70,
+        "expected >70% HTML savings, got {saved_pct}% ({} -> {})",
+        html_doc.len(),
+        sent_html.len()
+    );
+    contains(&sent_html, "[html: compact DOM]");
+    contains(&sent_html, "<title>Playwright Checkout App</title>");
+    contains(&sent_html, "<h1>Checkout App</h1>");
+    contains(&sent_html, "aria-label=\"Main links\"");
+    contains(&sent_html, "href=\"/cart\"");
+    contains(&sent_html, "data-testid=\"checkout-error\"");
+    contains(&sent_html, "Payment declined: expired card");
+    contains(&sent_html, "data-testid=\"card-input\"");
+    contains(&sent_html, "aria-label=\"Card number\"");
+    contains(&sent_html, "data-testid=\"pay-now\"");
+    contains(&sent_html, "[svg] Pay $49.00");
+    contains(&sent_html, "src=\"[data-uri]\"");
+    assert!(!sent_html.contains("__HYDRATE_000__"));
+    assert!(!sent_html.contains("tw-gen-"));
+    assert!(!sent_html.contains("iVBORw0KGgo"));
+    assert!(!sent_html.contains("data-track-id"));
+    assert!(!sent_html.contains("style="));
+    let raw_html_id = extract_recall_id(&sent_html);
+
+    // 2. JSON-wrapped HTML tool envelope `{"url": ..., "html": "<!DOCTYPE html>..."}`
+    let env_payload = serde_json::to_string(&json!({
+        "url": "https://shop.example/checkout",
+        "html": html_doc
+    }))
+    .unwrap();
+    let env_req = multi_turn_live_request("ok", "toolu_html_env", &env_payload);
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&env_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_env_str = mock.seen().pop().unwrap().json()["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let parsed_env: Value = serde_json::from_str(&sent_env_str).expect("valid JSON envelope");
+    assert_eq!(parsed_env["url"], "https://shop.example/checkout");
+    let inner_dom = parsed_env["html"].as_str().unwrap();
+    contains(inner_dom, "[html: compact DOM]");
+    contains(inner_dom, "Payment declined: expired card");
+    let env_html_id = extract_recall_id(inner_dom);
+
+    // 3. Non-HTML payloads (Rust generics, JSX/TSX, plain prose) are NEVER misclassified as HTML.
+    let mut rust_generics = String::new();
+    for i in 0..90 {
+        rust_generics.push_str(&format!(
+            "pub fn collect_{i:02}<T>(x: Vec<Option<Result<Box<T>, String>>>) -> Vec<Option<String>> {{ let _ = x; Vec::new() }}\n"
+        ));
+    }
+    let mut jsx_src = String::from(
+        "import React from 'react';\nexport function Panel() {\n  return (<section className=\"p-4\">\n",
+    );
+    for i in 0..160 {
+        jsx_src.push_str(&format!(
+            "    <div key={{row_{i}}} onClick={{() => select({i})}}><Badge label={{lbl_{i}}} /></div>\n"
+        ));
+    }
+    jsx_src.push_str("  </section>);\n}\n");
+    let prose = "Modern browsers parse <main>, <nav>, <section>, and <form> landmarks while keeping plain prose readable.\n".repeat(120);
+
+    for (id, payload) in [
+        ("toolu_nonhtml_rust", &rust_generics),
+        ("toolu_nonhtml_jsx", &jsx_src),
+        ("toolu_nonhtml_prose", &prose),
+    ] {
+        let req = multi_turn_live_request("ok", id, payload);
+        assert_eq!(
+            proxy
+                .send(
+                    "POST",
+                    "/v1/messages",
+                    &headers,
+                    &serde_json::to_vec(&req).unwrap()
+                )
+                .status(),
+            200
+        );
+        let compacted = mock.seen().pop().unwrap().json()["messages"][4]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            !compacted.contains("[html: compact DOM]"),
+            "{id} was misclassified as HTML:\n{compacted}"
+        );
+    }
+
+    proxy.stop();
+
+    // Exact byte-for-byte recall round-trips for both raw HTML and JSON-wrapped HTML!
+    assert_eq!(recall(root, &raw_html_id).stdout, html_doc.as_bytes());
+    assert_eq!(recall(root, &env_html_id).stdout, env_payload.as_bytes());
 }

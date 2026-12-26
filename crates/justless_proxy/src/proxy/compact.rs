@@ -25,9 +25,10 @@
 //!    stateful `previous_response_id`, strictly after any `cache_control`,
 //!    text-only, `>= min_bytes`, not already carrying a `[justless ` marker).
 //! 2. Compacted on its redacted text through Justless's content-aware compactors
-//!    (JSON envelope unwrapping, `jsonview`, unified diff index, `buildkit`,
-//!    `tableview`, `csvview`, `logview`, `stacktrace`, `floor` + failure-preserving
-//!    bounded preview).
+//!    (Tree-sitter/`syn` source-code & Markdown structural outlining, JSON
+//!    envelope unwrapping, `jsonview`, deterministic HTML/DOM compaction,
+//!    unified diff index, `buildkit`, `tableview`, `csvview`, `logview`,
+//!    `stacktrace`, `floor` + failure-preserving bounded preview).
 //! 3. Replaced **only** when the compacted text plus its exact recall footer fits
 //!    within `compact_live_budget` and saves at least 30% of the original bytes.
 //! 4. Archived verbatim via `justless_state::observations::archive` *before* replacement so
@@ -47,10 +48,13 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::diff;
+use super::html;
 use super::ledger::LiveCompacted;
 use super::plan::{self, Body, Options};
 use justless_core::workspace::Workspace;
 use justless_state::history::human_bytes;
+use justless_syntax::polyglot::Grammar;
+use justless_syntax::snapshot::Snapshot;
 
 /// Upper bound on text fed to structured compactors to keep latency bounded.
 const MAX_STRUCTURED_BYTES: usize = 2 * 1024 * 1024;
@@ -391,7 +395,7 @@ pub fn compact_live_zone(
 
     // 2. Compact eligible oversized results in the newest uncached live tail.
     if !live_blocks.is_empty() {
-        let retrieval_ids = anthropic_retrieval_ids(&messages[..last_idx]);
+        let call_ctx = anthropic_call_context(&messages[..last_idx]);
         let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
 
         for raw_block in live_blocks {
@@ -400,18 +404,21 @@ pub fn compact_live_zone(
             };
             if !member_str_eq(&block_members, "type", "tool_result")
                 || has_non_null_member(&block_members, "cache_control")
-                || is_retrieval_result(&block_members, "tool_use_id", &retrieval_ids)
+                || is_retrieval_result(&block_members, "tool_use_id", &call_ctx.retrieval_ids)
             {
                 continue;
             }
             let Some(content_raw) = member(&block_members, "content") else {
                 continue;
             };
-            let locator =
-                member_str(&block_members, "tool_use_id").map(|call_id| StickyLocator::CallId {
-                    call_id,
-                    field_key: None,
-                });
+            let call_id = member_str(&block_members, "tool_use_id");
+            let file_hint = call_id
+                .as_deref()
+                .and_then(|id| call_ctx.file_paths.get(id).map(String::as_str));
+            let locator = call_id.map(|call_id| StickyLocator::CallId {
+                call_id,
+                field_key: None,
+            });
             compact_field_raw(
                 ws,
                 body,
@@ -420,6 +427,7 @@ pub fn compact_live_zone(
                 options,
                 StickyEndpoint::Anthropic,
                 locator.as_ref(),
+                file_hint,
                 last_idx,
                 sticky,
                 None,
@@ -560,7 +568,7 @@ pub fn compact_openai_chat_live_zone(
 
     // 2. Compact eligible trailing live-zone `role: "tool"` messages.
     if has_live_run && live_start < messages.len() {
-        let retrieval_ids = openai_chat_retrieval_ids(&messages[..run_start]);
+        let call_ctx = openai_chat_call_context(&messages[..run_start]);
         let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
 
         for (offset, raw_msg) in messages[live_start..].iter().enumerate() {
@@ -568,18 +576,21 @@ pub fn compact_openai_chat_live_zone(
                 continue;
             };
             if has_non_null_member(&msg_members, "cache_control")
-                || is_retrieval_result(&msg_members, "tool_call_id", &retrieval_ids)
+                || is_retrieval_result(&msg_members, "tool_call_id", &call_ctx.retrieval_ids)
             {
                 continue;
             }
             let Some(content_raw) = member(&msg_members, "content") else {
                 continue;
             };
-            let locator =
-                member_str(&msg_members, "tool_call_id").map(|call_id| StickyLocator::CallId {
-                    call_id,
-                    field_key: None,
-                });
+            let call_id = member_str(&msg_members, "tool_call_id");
+            let file_hint = call_id
+                .as_deref()
+                .and_then(|id| call_ctx.file_paths.get(id).map(String::as_str));
+            let locator = call_id.map(|call_id| StickyLocator::CallId {
+                call_id,
+                field_key: None,
+            });
             compact_field_raw(
                 ws,
                 body,
@@ -588,6 +599,7 @@ pub fn compact_openai_chat_live_zone(
                 options,
                 StickyEndpoint::OpenAiChat,
                 locator.as_ref(),
+                file_hint,
                 live_start + offset,
                 sticky,
                 None,
@@ -713,7 +725,7 @@ pub fn compact_openai_responses_live_zone(
 
     // 2. Compact eligible trailing `function_call_output` items.
     if has_live_run && live_start < items.len() {
-        let retrieval_ids = openai_responses_retrieval_ids(&items[..run_start]);
+        let call_ctx = openai_responses_call_context(&items[..run_start]);
         let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
 
         for (offset, raw_item) in items[live_start..].iter().enumerate() {
@@ -721,18 +733,21 @@ pub fn compact_openai_responses_live_zone(
                 continue;
             };
             if has_non_null_member(&item_members, "cache_control")
-                || is_retrieval_result(&item_members, "call_id", &retrieval_ids)
+                || is_retrieval_result(&item_members, "call_id", &call_ctx.retrieval_ids)
             {
                 continue;
             }
             let Some(output_raw) = member(&item_members, "output") else {
                 continue;
             };
-            let locator =
-                member_str(&item_members, "call_id").map(|call_id| StickyLocator::CallId {
-                    call_id,
-                    field_key: None,
-                });
+            let call_id = member_str(&item_members, "call_id");
+            let file_hint = call_id
+                .as_deref()
+                .and_then(|id| call_ctx.file_paths.get(id).map(String::as_str));
+            let locator = call_id.map(|call_id| StickyLocator::CallId {
+                call_id,
+                field_key: None,
+            });
             compact_field_raw(
                 ws,
                 body,
@@ -741,6 +756,7 @@ pub fn compact_openai_responses_live_zone(
                 options,
                 StickyEndpoint::OpenAiResponses,
                 locator.as_ref(),
+                file_hint,
                 live_start + offset,
                 sticky,
                 None,
@@ -858,21 +874,24 @@ pub fn compact_gemini_live_zone(
 
     // 2. Compact eligible `functionResponse` parts in the final live turn.
     if !live_parts.is_empty() {
-        let guard = gemini_retrieval_guard(&contents[..last_idx]);
+        let guard = gemini_call_context(&contents[..last_idx]);
         let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
+        let mut fr_ordinal = count_gemini_function_responses(&earlier_last_parts);
 
         for raw_part in live_parts {
             let Some(part_members) = plan::parse_members(raw_part.get()) else {
                 continue;
             };
-            if has_non_null_member(&part_members, "cache_control") {
-                continue;
-            }
             let Some(fr_raw) = member(&part_members, "functionResponse")
                 .or_else(|| member(&part_members, "function_response"))
             else {
                 continue;
             };
+            let current_ordinal = fr_ordinal;
+            fr_ordinal += 1;
+            if has_non_null_member(&part_members, "cache_control") {
+                continue;
+            }
             let Some(fr_members) = plan::parse_members(fr_raw.get()) else {
                 continue;
             };
@@ -890,6 +909,10 @@ pub fn compact_gemini_live_zone(
             }
             let call_id = member_str(&fr_members, "id");
             let fn_name = member_str(&fr_members, "name").unwrap_or_default();
+            let resp_path_hint = envelope_file_hint(&resp_members);
+            let file_hint = guard
+                .file_path_for(&fr_members, current_ordinal)
+                .or(resp_path_hint.as_deref());
             let has_binary_mime = member_str(&resp_members, "mimeType")
                 .or_else(|| member_str(&resp_members, "mime_type"))
                 .is_some_and(|m| {
@@ -919,6 +942,7 @@ pub fn compact_gemini_live_zone(
                     options,
                     StickyEndpoint::Gemini,
                     locator.as_ref(),
+                    file_hint,
                     last_idx,
                     sticky,
                     Some(&earlier_raw_unkeyed),
@@ -1015,10 +1039,174 @@ fn is_retrieval_result(
         && member_str(members, id_key).is_some_and(|id| retrieval_ids.contains(&id))
 }
 
-/// Collects tool-call IDs from prior Anthropic assistant messages that invoke
-/// `justless recall|log|expand|search` (shell or MCP), preventing recall loops.
-fn anthropic_retrieval_ids(messages: &[&RawValue]) -> HashSet<String> {
-    let mut ids = HashSet::new();
+#[derive(Default)]
+struct CallContext {
+    retrieval_ids: HashSet<String>,
+    file_paths: HashMap<String, String>,
+}
+
+const FILE_PATH_KEYS: [&str; 9] = [
+    "file_path",
+    "path",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "filePath",
+    "target_file",
+    "absolute_path",
+    "notebook_path",
+];
+
+fn count_gemini_function_responses(parts: &[&RawValue]) -> usize {
+    parts
+        .iter()
+        .filter(|raw| {
+            plan::parse_members(raw.get()).is_some_and(|pm| {
+                member(&pm, "functionResponse").is_some()
+                    || member(&pm, "function_response").is_some()
+            })
+        })
+        .count()
+}
+
+fn is_non_read_tool_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit(['/', ':', '.']).next().unwrap_or(&lower);
+    if matches!(
+        base,
+        "bash"
+            | "shell"
+            | "exec"
+            | "terminal"
+            | "grep"
+            | "rg"
+            | "glob"
+            | "find"
+            | "search"
+            | "edit"
+            | "multiedit"
+            | "write"
+            | "patch"
+            | "diff"
+            | "delete"
+            | "remove"
+            | "move"
+            | "rename"
+            | "mkdir"
+            | "ls"
+            | "list"
+    ) {
+        return true;
+    }
+    [
+        "grep",
+        "glob",
+        "search",
+        "find_by_name",
+        "list_dir",
+        "listdir",
+        "edit",
+        "write",
+        "replace",
+        "patch",
+        "delete",
+        "remove",
+        "rename",
+        "move_file",
+        "run_command",
+        "run_shell",
+        "apply_patch",
+        "git_diff",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok))
+}
+
+fn valid_file_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.contains(['\0', '\n', '\r'])
+        || trimmed.ends_with(['/', '\\'])
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Extracts a paired file path from tool-call arguments (`file_path`, `path`,
+/// `Path`, `TargetFile`, `AbsolutePath`, etc.) when the call looks like a
+/// file-reading invocation (never search/grep/edit/write/shell commands).
+fn extract_file_path_from_args(tool_name: &str, args_raw: Option<&RawValue>) -> Option<String> {
+    if is_non_read_tool_name(tool_name) {
+        return None;
+    }
+    let raw = args_raw?.get();
+    if !FILE_PATH_KEYS
+        .iter()
+        .any(|k| raw.contains(k) || raw.contains("\\u"))
+    {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let owned_inner: Value;
+    let obj = match &val {
+        Value::Object(map) => map,
+        Value::String(s) => {
+            let trimmed = s.trim_start();
+            if !trimmed.starts_with('{') {
+                return None;
+            }
+            owned_inner = serde_json::from_str::<Value>(trimmed).ok()?;
+            owned_inner.as_object()?
+        }
+        _ => return None,
+    };
+    const NON_READ_ARG_KEYS: [&str; 15] = [
+        "old_string",
+        "new_string",
+        "old_str",
+        "new_str",
+        "patch",
+        "diff",
+        "command",
+        "cmd",
+        "pattern",
+        "regex",
+        "query",
+        "content",
+        "contents",
+        "new_content",
+        "replacement",
+    ];
+    if NON_READ_ARG_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    for key in FILE_PATH_KEYS {
+        if let Some(path) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(valid_file_hint)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn envelope_file_hint(members: &[(String, &RawValue)]) -> Option<String> {
+    for key in FILE_PATH_KEYS {
+        if let Some(path) = member_str(members, key).and_then(|s| valid_file_hint(&s)) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Collects retrieval call IDs and paired read file paths from prior Anthropic
+/// assistant `tool_use` / `mcp_tool_use` blocks.
+fn anthropic_call_context(messages: &[&RawValue]) -> CallContext {
+    let mut ctx = CallContext::default();
     for raw_msg in messages {
         let Some(msg_members) = plan::parse_members(raw_msg.get()) else {
             continue;
@@ -1043,25 +1231,29 @@ fn anthropic_retrieval_ids(messages: &[&RawValue]) -> HashSet<String> {
             if !is_use {
                 continue;
             }
+            let Some(id) = member_str(&bm, "id") else {
+                continue;
+            };
             let name = member_str(&bm, "name").unwrap_or_default();
+            let input_raw = member(&bm, "input");
             let is_mcp_justless_retrieval = block_type.as_deref() == Some("mcp_tool_use")
                 && member_str(&bm, "server_name")
                     .is_some_and(|server| server.to_ascii_lowercase().contains("justless"))
                 && is_retrieval_op_name(&name);
-            if (is_mcp_justless_retrieval || is_retrieval_call(&name, member(&bm, "input")))
-                && let Some(id) = member_str(&bm, "id")
-            {
-                ids.insert(id);
+            if is_mcp_justless_retrieval || is_retrieval_call(&name, input_raw) {
+                ctx.retrieval_ids.insert(id);
+            } else if let Some(path) = extract_file_path_from_args(&name, input_raw) {
+                ctx.file_paths.insert(id, path);
             }
         }
     }
-    ids
+    ctx
 }
 
-/// Collects `tool_calls[].id` values from prior OpenAI Chat assistant messages
-/// that invoke `justless recall|log|expand|search`.
-fn openai_chat_retrieval_ids(messages: &[&RawValue]) -> HashSet<String> {
-    let mut ids = HashSet::new();
+/// Collects retrieval call IDs and paired read file paths from prior OpenAI
+/// Chat assistant `tool_calls[]`.
+fn openai_chat_call_context(messages: &[&RawValue]) -> CallContext {
+    let mut ctx = CallContext::default();
     for raw_msg in messages {
         let Some(msg_members) = plan::parse_members(raw_msg.get()) else {
             continue;
@@ -1079,6 +1271,9 @@ fn openai_chat_retrieval_ids(messages: &[&RawValue]) -> HashSet<String> {
             let Some(cm) = plan::parse_members(call.get()) else {
                 continue;
             };
+            let Some(id) = member_str(&cm, "id") else {
+                continue;
+            };
             let Some(fn_raw) = member(&cm, "function") else {
                 continue;
             };
@@ -1086,20 +1281,21 @@ fn openai_chat_retrieval_ids(messages: &[&RawValue]) -> HashSet<String> {
                 continue;
             };
             let name = member_str(&fm, "name").unwrap_or_default();
-            if is_retrieval_call(&name, member(&fm, "arguments"))
-                && let Some(id) = member_str(&cm, "id")
-            {
-                ids.insert(id);
+            let args_raw = member(&fm, "arguments");
+            if is_retrieval_call(&name, args_raw) {
+                ctx.retrieval_ids.insert(id);
+            } else if let Some(path) = extract_file_path_from_args(&name, args_raw) {
+                ctx.file_paths.insert(id, path);
             }
         }
     }
-    ids
+    ctx
 }
 
-/// Collects `call_id` values from prior OpenAI Responses `function_call` items
-/// that invoke `justless recall|log|expand|search`.
-fn openai_responses_retrieval_ids(items: &[&RawValue]) -> HashSet<String> {
-    let mut ids = HashSet::new();
+/// Collects retrieval call IDs and paired read file paths from prior OpenAI
+/// Responses `function_call` items.
+fn openai_responses_call_context(items: &[&RawValue]) -> CallContext {
+    let mut ctx = CallContext::default();
     for raw_item in items {
         let Some(im) = plan::parse_members(raw_item.get()) else {
             continue;
@@ -1107,42 +1303,84 @@ fn openai_responses_retrieval_ids(items: &[&RawValue]) -> HashSet<String> {
         if !member_str_eq(&im, "type", "function_call") {
             continue;
         }
+        let Some(id) = member_str(&im, "call_id") else {
+            continue;
+        };
         let name = member_str(&im, "name").unwrap_or_default();
-        if is_retrieval_call(&name, member(&im, "arguments"))
-            && let Some(id) = member_str(&im, "call_id")
-        {
-            ids.insert(id);
+        let args_raw = member(&im, "arguments");
+        if is_retrieval_call(&name, args_raw) {
+            ctx.retrieval_ids.insert(id);
+        } else if let Some(path) = extract_file_path_from_args(&name, args_raw) {
+            ctx.file_paths.insert(id, path);
         }
     }
-    ids
+    ctx
 }
 
-struct GeminiRetrievalGuard {
-    ids: HashSet<String>,
-    last_model_names: HashSet<String>,
-    last_model_unkeyed_names: HashSet<String>,
+struct GeminiCallContext {
+    retrieval_ids: HashSet<String>,
+    last_model_retrieval_names: HashSet<String>,
+    last_model_unkeyed_retrieval_names: HashSet<String>,
+    file_paths_by_id: HashMap<String, String>,
+    /// Ordered `(fn_name, optional_file_path)` for every `functionCall` part in
+    /// the latest prior `model` turn so unkeyed `functionResponse` parts pair by
+    /// call ordinal and function name.
+    last_model_calls: Vec<(String, Option<String>)>,
 }
 
-impl GeminiRetrievalGuard {
+impl GeminiCallContext {
     fn is_skipped(&self, resp_members: &[(String, &RawValue)]) -> bool {
         let name = member_str(resp_members, "name").unwrap_or_default();
         if is_retrieval_tool_name(&name) {
             return true;
         }
         match member_str(resp_members, "id") {
-            Some(id) => self.ids.contains(&id) || self.last_model_unkeyed_names.contains(&name),
-            None => self.last_model_names.contains(&name),
+            Some(id) => {
+                self.retrieval_ids.contains(&id)
+                    || self.last_model_unkeyed_retrieval_names.contains(&name)
+            }
+            None => self.last_model_retrieval_names.contains(&name),
         }
+    }
+
+    fn file_path_for(
+        &self,
+        resp_members: &[(String, &RawValue)],
+        fr_ordinal: usize,
+    ) -> Option<&str> {
+        if let Some(id) = member_str(resp_members, "id") {
+            return self.file_paths_by_id.get(&id).map(String::as_str);
+        }
+        let name = member_str(resp_members, "name").unwrap_or_default();
+        if let Some((call_name, path)) = self.last_model_calls.get(fr_ordinal)
+            && *call_name == name
+        {
+            return path.as_deref();
+        }
+        // Fallback when response order differs: match only if there is a unique
+        // call with this function name in the latest prior model turn.
+        let mut matching = self
+            .last_model_calls
+            .iter()
+            .filter(|(call_name, _)| *call_name == name);
+        let first = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        first.1.as_deref()
     }
 }
 
-/// Collects Gemini `functionCall` retrieval identifiers from prior `model` turns
-/// (matching by `id` when present and by `name` on the latest prior `model` turn).
-fn gemini_retrieval_guard(contents: &[&RawValue]) -> GeminiRetrievalGuard {
-    let mut guard = GeminiRetrievalGuard {
-        ids: HashSet::new(),
-        last_model_names: HashSet::new(),
-        last_model_unkeyed_names: HashSet::new(),
+/// Collects Gemini `functionCall` retrieval guards and paired read file paths
+/// from prior `model` turns (matching by `id` when present, and by call
+/// index/name on the latest prior `model` turn).
+fn gemini_call_context(contents: &[&RawValue]) -> GeminiCallContext {
+    let mut ctx = GeminiCallContext {
+        retrieval_ids: HashSet::new(),
+        last_model_retrieval_names: HashSet::new(),
+        last_model_unkeyed_retrieval_names: HashSet::new(),
+        file_paths_by_id: HashMap::new(),
+        last_model_calls: Vec::new(),
     };
     let last_model_idx = contents.iter().rposition(|raw| {
         plan::parse_members(raw.get()).is_some_and(|m| member_str_eq(&m, "role", "model"))
@@ -1173,21 +1411,33 @@ fn gemini_retrieval_guard(contents: &[&RawValue]) -> GeminiRetrievalGuard {
                 continue;
             };
             let name = member_str(&fc_members, "name").unwrap_or_default();
-            if !is_retrieval_call(&name, member(&fc_members, "args")) {
+            let args_raw = member(&fc_members, "args");
+            let call_id = member_str(&fc_members, "id");
+            if is_retrieval_call(&name, args_raw) {
+                if let Some(id) = call_id {
+                    ctx.retrieval_ids.insert(id);
+                    if is_last_model {
+                        ctx.last_model_retrieval_names.insert(name.clone());
+                    }
+                } else if is_last_model {
+                    ctx.last_model_unkeyed_retrieval_names.insert(name.clone());
+                    ctx.last_model_retrieval_names.insert(name.clone());
+                }
+                if is_last_model {
+                    ctx.last_model_calls.push((name, None));
+                }
                 continue;
             }
-            if let Some(id) = member_str(&fc_members, "id") {
-                guard.ids.insert(id);
-                if is_last_model {
-                    guard.last_model_names.insert(name);
-                }
-            } else if is_last_model {
-                guard.last_model_unkeyed_names.insert(name.clone());
-                guard.last_model_names.insert(name);
+            let file_path = extract_file_path_from_args(&name, args_raw);
+            if let (Some(id), Some(path)) = (call_id, file_path.as_ref()) {
+                ctx.file_paths_by_id.insert(id, path.clone());
+            }
+            if is_last_model {
+                ctx.last_model_calls.push((name, file_path));
             }
         }
     }
-    guard
+    ctx
 }
 
 fn is_retrieval_call(name: &str, args_raw: Option<&RawValue>) -> bool {
@@ -1531,6 +1781,7 @@ fn compact_field_raw(
     options: &Options,
     endpoint: StickyEndpoint,
     locator: Option<&StickyLocator>,
+    file_hint: Option<&str>,
     turn_idx: usize,
     sticky: Option<&Mutex<StickyCache>>,
     earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
@@ -1547,6 +1798,7 @@ fn compact_field_raw(
             options,
             endpoint,
             locator,
+            file_hint,
             turn_idx,
             sticky,
             earlier_raw_unkeyed,
@@ -1587,6 +1839,7 @@ fn compact_field_raw(
                 options,
                 endpoint,
                 locator,
+                file_hint,
                 turn_idx,
                 sticky,
                 earlier_raw_unkeyed,
@@ -1683,6 +1936,7 @@ fn compact_string_raw(
     options: &Options,
     endpoint: StickyEndpoint,
     locator: Option<&StickyLocator>,
+    file_hint: Option<&str>,
     turn_idx: usize,
     sticky: Option<&Mutex<StickyCache>>,
     earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
@@ -1734,27 +1988,33 @@ fn compact_string_raw(
     // Try JSON tool-output envelope unwrapping first so the re-encoded payload
     // stays 100% valid JSON (embedding the recall footer inside the unwrapped
     // dominant string field while archiving the exact original JSON envelope).
-    let final_text = if let Some(envelope_json) =
-        compact_json_envelope_for_live(ws, &raw_text, safe.as_ref(), options, effective_target)
-    {
+    let final_text = if let Some(envelope_json) = compact_json_envelope_for_live(
+        ws,
+        &raw_text,
+        safe.as_ref(),
+        options,
+        effective_target,
+        file_hint,
+    ) {
         envelope_json
     } else {
         // Exact upper bound on the footer length so compacted body + footer fits cleanly.
-        let max_footer_len = footer_len_upper_bound(before, effective_target);
+        let max_footer_len = footer_len_upper_bound(before, effective_target, file_hint.is_some());
         let body_budget = effective_target.saturating_sub(max_footer_len);
         if body_budget < 128 {
             return None;
         }
 
-        let compacted_body = compact_payload(safe.as_ref(), body_budget, &ws.root)?;
-        let compacted_body = compacted_body.trim_end_matches('\n');
+        let compacted = compact_payload(safe.as_ref(), body_budget, &ws.root, file_hint)?;
+        let compacted_body = compacted.body.trim_end_matches('\n');
         if compacted_body.is_empty() {
             return None;
         }
 
         // Verify exact total size & >= 30% reduction BEFORE writing to the archive so
         // non-qualifying blocks never touch disk.
-        let expected_total = exact_total_len(compacted_body.len(), before)?;
+        let expected_total =
+            exact_total_len(compacted_body.len(), before, compacted.recall_range_hint)?;
         if expected_total > options.compact_live_budget || expected_total >= before {
             return None;
         }
@@ -1769,8 +2029,9 @@ fn compact_string_raw(
             return None;
         }
 
+        let range_hint = footer_range_hint(compacted.recall_range_hint);
         let text = format!(
-            "{compacted_body}\n[justless recall {id} · compacted {expected_total} of {before} bytes]"
+            "{compacted_body}\n[justless recall {id}{range_hint} · compacted {expected_total} of {before} bytes]"
         );
         debug_assert_eq!(text.len(), expected_total);
         text
@@ -1839,21 +2100,30 @@ fn already_justless_payload(text: &str) -> bool {
     false
 }
 
-/// Exact byte length of `"\n[justless recall <64-hex> · compacted <total> of <before> bytes]"`
+fn footer_range_hint(recall_range_hint: bool) -> &'static str {
+    if recall_range_hint {
+        " --from A --to B"
+    } else {
+        ""
+    }
+}
+
+/// Exact byte length of `"\n[justless recall <64-hex>[ --from A --to B] · compacted <total> of <before> bytes]"`
 /// excluding the decimal digits of `<total>`.
-fn footer_fixed_len(before: usize) -> usize {
+fn footer_fixed_len(before: usize, recall_range_hint: bool) -> usize {
     "\n[justless recall  · compacted  of  bytes]".len()
         + OBSERVATION_ID_LEN
+        + footer_range_hint(recall_range_hint).len()
         + before.to_string().len()
 }
 
-fn footer_len_upper_bound(before: usize, target: usize) -> usize {
-    footer_fixed_len(before) + target.max(1).to_string().len()
+fn footer_len_upper_bound(before: usize, target: usize, recall_range_hint: bool) -> usize {
+    footer_fixed_len(before, recall_range_hint) + target.max(1).to_string().len()
 }
 
-/// Solves `total == body_len + footer_fixed_len(before) + digits(total)` exactly.
-fn exact_total_len(body_len: usize, before: usize) -> Option<usize> {
-    let base = body_len.checked_add(footer_fixed_len(before))?;
+/// Solves `total == body_len + footer_fixed_len(before, recall_range_hint) + digits(total)` exactly.
+fn exact_total_len(body_len: usize, before: usize, recall_range_hint: bool) -> Option<usize> {
+    let base = body_len.checked_add(footer_fixed_len(before, recall_range_hint))?;
     for digits in 1..=20 {
         let candidate = base.checked_add(digits)?;
         if candidate.to_string().len() == digits {
@@ -1970,12 +2240,15 @@ fn compact_json_envelope_for_live(
     safe: &str,
     options: &Options,
     effective_target: usize,
+    file_hint: Option<&str>,
 ) -> Option<String> {
     let env = find_json_envelope(safe)?;
+    let env_path = envelope_file_hint(&env.members);
+    let inner_file_hint = file_hint.or(env_path.as_deref());
     let before = raw_text.len();
     let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
     // `\n` inside JSON encodes as `\\n` (+1 byte over raw footer length).
-    let footer_json_reserve = footer_len_upper_bound(before, effective_target) + 4;
+    let footer_json_reserve = footer_len_upper_bound(before, effective_target, false) + 4;
     let json_content_budget =
         effective_target.saturating_sub(empty_envelope.len() + footer_json_reserve);
     if json_content_budget < 128 {
@@ -1987,11 +2260,12 @@ fn compact_json_envelope_for_live(
     let mut accepted: Option<(String, usize)> = None;
 
     for _ in 0..3 {
-        let Some(compacted_inner) = compact_payload_depth(&env.inner, try_budget, &ws.root, 1)
+        let Some(compacted) =
+            compact_payload_depth(&env.inner, try_budget, &ws.root, 1, inner_file_hint)
         else {
             break;
         };
-        let compacted_inner = compacted_inner.trim_end_matches('\n');
+        let compacted_inner = compacted.body.trim_end_matches('\n');
         if compacted_inner.is_empty() {
             break;
         }
@@ -2059,11 +2333,14 @@ fn try_compact_json_envelope_inner(
     budget: usize,
     workspace_root: &Path,
     depth: usize,
+    file_hint: Option<&str>,
 ) -> Option<String> {
     if depth >= MAX_ENVELOPE_DEPTH {
         return None;
     }
     let env = find_json_envelope(text)?;
+    let env_path = envelope_file_hint(&env.members);
+    let inner_file_hint = file_hint.or(env_path.as_deref());
     let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
     let json_content_budget = budget.saturating_sub(empty_envelope.len());
     if json_content_budget < 128 {
@@ -2072,9 +2349,14 @@ fn try_compact_json_envelope_inner(
 
     let mut try_budget = (json_content_budget * 85 / 100).max(128);
     for _ in 0..3 {
-        let compacted_inner =
-            compact_payload_depth(&env.inner, try_budget, workspace_root, depth + 1)?;
-        let compacted_inner = compacted_inner.trim_end_matches('\n');
+        let compacted = compact_payload_depth(
+            &env.inner,
+            try_budget,
+            workspace_root,
+            depth + 1,
+            inner_file_hint,
+        )?;
+        let compacted_inner = compacted.body.trim_end_matches('\n');
         if compacted_inner.is_empty() {
             return None;
         }
@@ -2099,19 +2381,333 @@ fn try_compact_json_envelope_inner(
     None
 }
 
+// ---------------------------------------------------------------------------
+// Source code & Markdown structural outlining (Tree-sitter / syn / config)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GutterKind {
+    Arrow,      // `123→`
+    Tab,        // `123\t`
+    PipeSpaced, // `   123 | ` or `   123 |`
+    Pipe,       // `   123| ` or `   123|`
+    ColonSpace, // `123: ` or `123:`
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn parse_gutter_line(
+    line: &str,
+    expected_kind: Option<GutterKind>,
+    strip_bom: bool,
+) -> Option<(usize, GutterKind, &str, &str)> {
+    let line = if strip_bom {
+        line.strip_prefix('\u{feff}').unwrap_or(line)
+    } else {
+        line
+    };
+    let (body, ending) = split_line_ending(line);
+    let after_spaces = body.trim_start_matches(' ');
+    let digit_len = after_spaces.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 || digit_len > 8 {
+        return None;
+    }
+    let num: usize = after_spaces[..digit_len].parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    let rest = &after_spaces[digit_len..];
+    let (kind, content) = if let Some(after) = rest.strip_prefix('→') {
+        (GutterKind::Arrow, after)
+    } else if let Some(after) = rest.strip_prefix('\t') {
+        (GutterKind::Tab, after)
+    } else if let Some(after) = rest.strip_prefix(" | ") {
+        (GutterKind::PipeSpaced, after)
+    } else if rest == " |" {
+        (GutterKind::PipeSpaced, "")
+    } else if let Some(after) = rest.strip_prefix("| ") {
+        (GutterKind::Pipe, after)
+    } else if rest == "|" {
+        (GutterKind::Pipe, "")
+    } else if let Some(after) = rest.strip_prefix(": ") {
+        (GutterKind::ColonSpace, after)
+    } else if rest == ":" {
+        (GutterKind::ColonSpace, "")
+    } else {
+        return None;
+    };
+    if expected_kind.is_some_and(|k| k != kind) {
+        return None;
+    }
+    Some((num, kind, content, ending))
+}
+
+/// Detects and strips uniform sequential line-number gutters (`123→`, `123\t`,
+/// `   123 | `, `123: `) across the entire text, returning `(clean_text, start_line)`
+/// where `start_line` is 1-based so outline `L` ranges match the original file.
+fn strip_line_number_gutter(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.len() < 4 {
+        return (text.to_owned(), 1);
+    }
+    let Some((start_line, kind, first_content, first_ending)) =
+        parse_gutter_line(lines[0], None, true)
+    else {
+        return (text.to_owned(), 1);
+    };
+
+    let mut clean = String::with_capacity(text.len());
+    clean.push_str(first_content);
+    clean.push_str(first_ending);
+
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        let Some((num, _, content, ending)) = parse_gutter_line(line, Some(kind), false) else {
+            return (text.to_owned(), 1);
+        };
+        if num != start_line + idx {
+            return (text.to_owned(), 1);
+        }
+        clean.push_str(content);
+        clean.push_str(ending);
+    }
+
+    (clean, start_line)
+}
+
+fn is_outline_supported_path(path: &str) -> bool {
+    let p = Path::new(path);
+    let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let lower_name = file_name.to_ascii_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    // HTML/DOM payloads use our dedicated `html::compact_html` compactor instead
+    // of raw XML tag line outlines; plain JSON uses lossless `jsonview` first.
+    if matches!(ext.as_deref(), Some("html" | "htm" | "json")) {
+        return false;
+    }
+    if ext.as_deref() == Some("rs")
+        || matches!(ext.as_deref(), Some("md" | "markdown" | "mdx" | "ipynb"))
+        || Grammar::for_file(path).is_some()
+    {
+        return true;
+    }
+    if matches!(
+        lower_name.as_str(),
+        "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | ".justfile"
+            | "dockerfile"
+            | "containerfile"
+            | "caddyfile"
+            | "haproxy.cfg"
+            | "nginx.conf"
+            | ".editorconfig"
+            | "jenkinsfile"
+    ) || lower_name.starts_with("makefile.")
+        || lower_name.starts_with("dockerfile.")
+        || lower_name.starts_with("containerfile.")
+        || lower_name.starts_with("caddyfile.")
+        || (lower_name.starts_with("haproxy.") && matches!(ext.as_deref(), Some("cfg" | "conf")))
+        || (lower_name.starts_with("nginx.") && ext.as_deref() == Some("conf"))
+    {
+        return true;
+    }
+    matches!(
+        ext.as_deref(),
+        Some(
+            "mk" | "just"
+                | "dockerfile"
+                | "containerfile"
+                | "caddy"
+                | "haproxy"
+                | "nginx"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "jsonc"
+                | "tf"
+                | "tofu"
+                | "hcl"
+                | "tfvars"
+                | "nix"
+                | "conf"
+                | "cfg"
+                | "ini"
+                | "properties"
+                | "css"
+                | "scss"
+                | "less"
+                | "proto"
+                | "graphql"
+                | "gql"
+                | "prisma"
+                | "xml"
+                | "csproj"
+                | "fsproj"
+                | "props"
+                | "targets"
+        )
+    )
+}
+
+fn compact_display_path(path: &str, workspace_root: &Path) -> String {
+    let shown = Path::new(path)
+        .strip_prefix(workspace_root)
+        .ok()
+        .and_then(Path::to_str)
+        .filter(|rel| !rel.is_empty())
+        .unwrap_or(path);
+    if shown.len() <= 120 {
+        shown.to_owned()
+    } else {
+        let tail_start = shown.ceil_char_boundary(shown.len().saturating_sub(117));
+        format!("…{}", &shown[tail_start..])
+    }
+}
+
+/// Outlines a large source/Markdown/config tool result using `justless_syntax::snapshot::Snapshot`
+/// (Tree-sitter / `syn` / Markdown / config sections), shifting line ranges when a
+/// uniform line-number gutter was stripped so printed `L` ranges match the original file.
+fn compact_source_outline(
+    path: &str,
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+) -> Option<String> {
+    if text.is_empty()
+        || text.len() > MAX_STRUCTURED_BYTES
+        || budget < 160
+        || text.contains('\0')
+        || !is_outline_supported_path(path)
+    {
+        return None;
+    }
+
+    let (clean_text, start_line) = strip_line_number_gutter(text);
+    let line_offset = start_line.saturating_sub(1);
+
+    let mut snap = Snapshot::from_text(path, clean_text);
+    snap.index(path).ok()?;
+    if snap.parse_error.is_some()
+        || snap.entries.is_empty()
+        || snap.entries.iter().any(|e| e.kind == "text")
+    {
+        return None;
+    }
+
+    let display_path = compact_display_path(path, workspace_root);
+    let total_lines = snap.line_count();
+    let total_entries = snap.entries.len();
+    let header = if line_offset == 0 {
+        format!("[outline: {display_path} · {total_lines} lines · {total_entries} symbols]\n")
+    } else {
+        let end_line = line_offset + total_lines;
+        format!(
+            "[outline: {display_path} · L{start_line}-L{end_line} ({total_lines} lines) · {total_entries} symbols]\n"
+        )
+    };
+    if header.len() + 64 >= budget {
+        return None;
+    }
+
+    let page = snap.page("", None, 40, budget).ok()?;
+    if page.entries.is_empty() {
+        return None;
+    }
+
+    let shifted_rows: Vec<(usize, String)> = page
+        .entries
+        .into_iter()
+        .map(|mut row| {
+            row.first += line_offset;
+            row.last += line_offset;
+            let covered_id = row.end_id.unwrap_or(row.id);
+            (covered_id, row.display())
+        })
+        .collect();
+
+    let mut out = String::with_capacity(budget.min(text.len()));
+    out.push_str(&header);
+    let mut last_covered = 0usize;
+    let mut kept = 0usize;
+    for (idx, (covered_id, row_str)) in shifted_rows.iter().enumerate() {
+        let is_last_total = *covered_id >= total_entries && idx + 1 == shifted_rows.len();
+        let progress_reserve = if is_last_total {
+            0
+        } else {
+            let rem = total_entries.saturating_sub(*covered_id);
+            let noun = if rem == 1 { "entry" } else { "entries" };
+            format!("… {rem} more {noun} ({covered_id} of {total_entries})\n").len()
+        };
+        if out.len() + row_str.len() + progress_reserve > budget {
+            if kept == 0 {
+                return None;
+            }
+            break;
+        }
+        out.push_str(row_str);
+        last_covered = *covered_id;
+        kept += 1;
+    }
+    if kept == 0 {
+        return None;
+    }
+    let remaining = total_entries.saturating_sub(last_covered);
+    if remaining > 0 {
+        let noun = if remaining == 1 { "entry" } else { "entries" };
+        let line = format!("… {remaining} more {noun} ({last_covered} of {total_entries})\n");
+        if out.len() + line.len() <= budget {
+            out.push_str(&line);
+        }
+    }
+
+    (out.len() <= budget && out.len() < text.len()).then_some(out)
+}
+
+struct CompactedPayload {
+    body: String,
+    recall_range_hint: bool,
+}
+
+impl CompactedPayload {
+    fn plain(body: String) -> Self {
+        Self {
+            body,
+            recall_range_hint: false,
+        }
+    }
+}
+
 /// Runs Justless's content-aware compaction pipeline on `text` within `budget`:
+/// 0. Tree-sitter/`syn`/Markdown/config structural outline (when paired call names a supported path)
 /// 1. NDJSON structured logs → `logview::format` (error-first folding)
 /// 2. JSON objects/arrays/JSONL → `jsonview::views` (lossless table/compact), with
 ///    JSON tool-output envelope unwrapping before `bound_json_view`
-/// 3. Unified diffs (`diff --git` / `--- ` + `+++ ` + `@@ `) → per-file + hunk index with `[LA-LB]`
-/// 4. BuildKit / Docker / Podman build logs → `buildkit::format`
-/// 5. ASCII/Markdown/CLI tables → `tableview::format`
-/// 6. RFC 4180 CSV/TSV → `csvview::format`
-/// 7. Structured text logs → `logview::format`
-/// 8. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
-/// 9. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
-fn compact_payload(text: &str, budget: usize, workspace_root: &Path) -> Option<String> {
-    compact_payload_depth(text, budget, workspace_root, 0)
+/// 3. Deterministic HTML / browser DOM snapshot compaction → `html::compact_html`
+/// 4. Unified diffs (`diff --git` / `--- ` + `+++ ` + `@@ `) → per-file + hunk index with `[LA-LB]`
+/// 5. BuildKit / Docker / Podman build logs → `buildkit::format`
+/// 6. ASCII/Markdown/CLI tables → `tableview::format`
+/// 7. RFC 4180 CSV/TSV → `csvview::format`
+/// 8. Structured text logs → `logview::format`
+/// 9. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
+/// 10. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
+fn compact_payload(
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+    file_hint: Option<&str>,
+) -> Option<CompactedPayload> {
+    compact_payload_depth(text, budget, workspace_root, 0, file_hint)
 }
 
 fn compact_payload_depth(
@@ -2119,9 +2715,20 @@ fn compact_payload_depth(
     budget: usize,
     workspace_root: &Path,
     depth: usize,
-) -> Option<String> {
+    file_hint: Option<&str>,
+) -> Option<CompactedPayload> {
     if text.is_empty() || budget < 128 {
         return None;
+    }
+
+    // 0. Source code / Markdown / config structural outline via `justless_syntax::snapshot::Snapshot`.
+    if let Some(path) = file_hint
+        && let Some(outline) = compact_source_outline(path, text, budget, workspace_root)
+    {
+        return Some(CompactedPayload {
+            body: outline,
+            recall_range_hint: depth == 0,
+        });
     }
 
     // 1. JSON (NDJSON logs, lossless jsonview, and JSON tool-output envelope
@@ -2132,96 +2739,103 @@ fn compact_payload_depth(
             && let Some(folded) = justless_views::logview::format(text, "", budget)
             && folded.len() <= budget
         {
-            return Some(folded);
+            return Some(CompactedPayload::plain(folded));
         }
         if text.len() <= justless_views::jsonview::LIMIT {
             let views = justless_views::jsonview::views(text, true);
             if let Some(best) = views.into_iter().next() {
                 if best.len() <= budget {
-                    return Some(best);
+                    return Some(CompactedPayload::plain(best));
                 }
                 if let Some(unwrapped) =
-                    try_compact_json_envelope_inner(text, budget, workspace_root, depth)
+                    try_compact_json_envelope_inner(text, budget, workspace_root, depth, file_hint)
                 {
-                    return Some(unwrapped);
+                    return Some(CompactedPayload::plain(unwrapped));
                 }
                 if let Some(clipped) = bound_json_view(&best, budget) {
-                    return Some(clipped);
+                    return Some(CompactedPayload::plain(clipped));
                 }
             }
         }
         if let Some(unwrapped) =
-            try_compact_json_envelope_inner(text, budget, workspace_root, depth)
+            try_compact_json_envelope_inner(text, budget, workspace_root, depth, file_hint)
         {
-            return Some(unwrapped);
+            return Some(CompactedPayload::plain(unwrapped));
         }
     }
 
-    // 2. Unified diffs (`diff --git` or `--- ` + `+++ ` + `@@ `).
+    // 2. Deterministic HTML / browser DOM snapshot compactor (strictly fail-closed).
+    if let Some(compacted_html) = html::compact_html(text, budget)
+        && compacted_html.len() <= budget
+    {
+        return Some(CompactedPayload::plain(compacted_html));
+    }
+
+    // 3. Unified diffs (`diff --git` or `--- ` + `+++ ` + `@@ `).
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(summary) = diff::compact_unified_diff(text, budget, depth == 0)
         && summary.len() <= budget
     {
-        return Some(summary);
+        return Some(CompactedPayload::plain(summary));
     }
 
-    // 3. BuildKit / classic Docker / Podman image build logs.
+    // 4. BuildKit / classic Docker / Podman image build logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(build) = justless_views::buildkit::format(text, "", None, budget)
         && build.len() <= budget
     {
-        return Some(build);
+        return Some(CompactedPayload::plain(build));
     }
 
-    // 4. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
+    // 5. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
     if text.len() <= justless_views::tableview::LIMIT {
         if let Some(table) = justless_views::tableview::format(text, budget)
             && table.len() <= budget
         {
-            return Some(table);
+            return Some(CompactedPayload::plain(table));
         }
         if text.contains('\x1b') {
             let stripped = justless_core::text::ANSI.replace_all(text, "");
             if let Some(table) = justless_views::tableview::format(&stripped, budget)
                 && table.len() <= budget
             {
-                return Some(table);
+                return Some(CompactedPayload::plain(table));
             }
         }
     }
 
-    // 5. RFC 4180 CSV / TSV tables (run before structured logs so timestamped CSV
+    // 6. RFC 4180 CSV / TSV tables (run before structured logs so timestamped CSV
     //    keeps its column schema and sample rows).
     if text.len() <= justless_views::csvview::LIMIT
         && let Some(csv) = justless_views::csvview::format(text, budget)
         && csv.len() <= budget
     {
-        return Some(csv);
+        return Some(CompactedPayload::plain(csv));
     }
 
-    // 6. Structured container / timestamped / level-prefixed logs.
+    // 7. Structured container / timestamped / level-prefixed logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && looks_like_structured_logs(text)
         && let Some(folded) = justless_views::logview::format(text, "", budget)
         && folded.len() <= budget
     {
-        return Some(folded);
+        return Some(CompactedPayload::plain(folded));
     }
 
-    // 7. Multi-language stack traces / tracebacks (Python, Node, Rust, Go, Java).
+    // 8. Multi-language stack traces / tracebacks (Python, Node, Rust, Go, Java).
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(collapsed) =
             justless_views::stacktrace::collapse(text, Some(workspace_root), None)
     {
         if collapsed.len() <= budget {
-            return Some(collapsed);
+            return Some(CompactedPayload::plain(collapsed));
         }
         if let Some(bounded) = bounded_diagnostic_head_tail(&collapsed, budget) {
-            return Some(bounded);
+            return Some(CompactedPayload::plain(bounded));
         }
     }
 
-    // 8. Generic compaction floor (progress frames, hex/base64 runs, repeat folding
+    // 9. Generic compaction floor (progress frames, hex/base64 runs, repeat folding
     //    while keeping failure blocks untouched) + failure-preserving bounded preview.
     let floored = (text.len() <= MAX_STRUCTURED_BYTES)
         .then(|| {
@@ -2235,9 +2849,9 @@ fn compact_payload_depth(
         .flatten();
     let source = floored.as_deref().unwrap_or(text);
     if source.len() <= budget {
-        return Some(source.to_owned());
+        return Some(CompactedPayload::plain(source.to_owned()));
     }
-    bounded_diagnostic_head_tail(source, budget)
+    bounded_diagnostic_head_tail(source, budget).map(CompactedPayload::plain)
 }
 
 /// Bounds a `jsonview` table/compact view to `budget`, preserving the schema/header
@@ -3146,13 +3760,17 @@ mod tests {
 
     #[test]
     fn exact_total_len_always_matches_formatted_footer() {
-        for body_len in [100usize, 895, 896, 897, 898, 999, 1000, 3900] {
-            for before in [8192usize, 10_000, 99_999, 1_234_567] {
-                let total = exact_total_len(body_len, before).unwrap();
-                let id = "a".repeat(OBSERVATION_ID_LEN);
-                let footer =
-                    format!("\n[justless recall {id} · compacted {total} of {before} bytes]");
-                assert_eq!(body_len + footer.len(), total);
+        for range_hint in [false, true] {
+            let suffix = footer_range_hint(range_hint);
+            for body_len in [100usize, 895, 896, 897, 898, 999, 1000, 3900] {
+                for before in [8192usize, 10_000, 99_999, 1_234_567] {
+                    let total = exact_total_len(body_len, before, range_hint).unwrap();
+                    let id = "a".repeat(OBSERVATION_ID_LEN);
+                    let footer = format!(
+                        "\n[justless recall {id}{suffix} · compacted {total} of {before} bytes]"
+                    );
+                    assert_eq!(body_len + footer.len(), total);
+                }
             }
         }
     }
@@ -4111,6 +4729,472 @@ mod tests {
             let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
             let recovered: String = serde_json::from_slice(&archived).unwrap();
             assert_eq!(recovered, *payload, "{kind} recall mismatch");
+        }
+    }
+
+    fn large_rust_source() -> String {
+        let mut src = String::from(
+            "use std::collections::HashMap;\n\
+             use std::fmt;\n\
+             use std::io;\n\
+             use std::path::PathBuf;\n\n\
+             pub struct BillingLedger {\n\
+                 pub entries: HashMap<String, u64>,\n\
+                 pub root: PathBuf,\n\
+             }\n\n",
+        );
+        for i in 0..28 {
+            src.push_str(&format!(
+                "pub fn compute_invoice_total_{i:02}(subtotal_cents: u64, tax_bps: u64) -> u64 {{\n\
+                     let tax = subtotal_cents.saturating_mul(tax_bps) / 10_000;\n\
+                     let fee = (subtotal_cents + tax) / 100;\n\
+                     let discount = if subtotal_cents > 50_000 {{ {i} * 25 }} else {{ 0 }};\n\
+                     let net = subtotal_cents.saturating_add(tax).saturating_add(fee);\n\
+                     let adjusted = net.saturating_sub(discount);\n\
+                     let audit_tag = format!(\"inv-{i:02}-{{adjusted}}\");\n\
+                     let _ = audit_tag.len();\n\
+                     adjusted\n\
+                 }}\n\n"
+            ));
+        }
+        src
+    }
+
+    fn large_typescript_source() -> String {
+        let mut src = String::from(
+            "import { Request, Response } from 'express';\n\
+             import { Logger } from './logger';\n\
+             import { Metrics } from './metrics';\n\n\
+             export interface CheckoutPayload {\n\
+               customerId: string;\n\
+               amountCents: number;\n\
+               currency: string;\n\
+             }\n\n",
+        );
+        for i in 0..26 {
+            src.push_str(&format!(
+                "export async function processOrderStage{i:02}(req: Request, payload: CheckoutPayload): Promise<number> {{\n\
+                   const base = payload.amountCents + {i} * 10;\n\
+                   const fee = Math.floor(base * 0.029) + 30;\n\
+                   const label = `stage-{i:02}:${{payload.customerId}}:${{payload.currency}}`;\n\
+                   if (label.length === 0) {{ throw new Error('missing customer'); }}\n\
+                   const total = base + fee;\n\
+                   return total;\n\
+                 }}\n\n"
+            ));
+        }
+        src
+    }
+
+    fn large_python_source() -> String {
+        let mut src = String::from(
+            "import json\n\
+             import math\n\
+             from dataclasses import dataclass\n\n\
+             @dataclass\n\
+             class InvoiceRecord:\n\
+                 invoice_id: str\n\
+                 amount_cents: int\n\n",
+        );
+        for i in 0..28 {
+            src.push_str(&format!(
+                "def reconcile_batch_{i:02}(records: list[InvoiceRecord], rate_bps: int) -> int:\n\
+                     subtotal = sum(r.amount_cents for r in records)\n\
+                     tax = (subtotal * rate_bps) // 10000\n\
+                     fee = int(math.ceil(subtotal * 0.015)) + {i}\n\
+                     marker = json.dumps({{'batch': {i}, 'count': len(records)}})\n\
+                     if not marker:\n\
+                         raise ValueError('empty marker')\n\
+                     return subtotal + tax + fee\n\n"
+            ));
+        }
+        src
+    }
+
+    fn large_markdown_doc() -> String {
+        let mut md = String::from(
+            "# Proxy Architecture Specification\n\nOverview of local zero-network request-boundary compaction.\n\n",
+        );
+        for i in 0..22 {
+            md.push_str(&format!("## Section {i:02}: Pipeline Stage {i:02}\n\n"));
+            for p in 0..6 {
+                md.push_str(&format!(
+                    "Paragraph {p} for stage {i:02}: deterministic local transformations preserve byte-identical cache prefixes across turns while archiving exact original tool outputs for lossless recall.\n\n"
+                ));
+            }
+        }
+        md
+    }
+
+    fn add_gutter(text: &str, start_line: usize, style: &str) -> String {
+        let mut out = String::with_capacity(text.len() + text.lines().count() * 10);
+        for (idx, line) in text.split_inclusive('\n').enumerate() {
+            let n = start_line + idx;
+            match style {
+                "arrow" => out.push_str(&format!("{n:>6}→{line}")),
+                "tab" => out.push_str(&format!("{n:>6}\t{line}")),
+                "pipe" => out.push_str(&format!("{n:>5} | {line}")),
+                "colon" => out.push_str(&format!("{n}: {line}")),
+                _ => unreachable!(),
+            }
+        }
+        out
+    }
+
+    fn large_html_snapshot() -> String {
+        let mut html = String::from(
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n\
+             <title>Checkout Console</title>\n<style>\n",
+        );
+        for i in 0..90 {
+            html.push_str(&format!(
+                ".utility-rule-{i:03} {{ margin: {i}px; padding: {i}px; color: #334155; }}\n"
+            ));
+        }
+        html.push_str("</style>\n<script>\n");
+        for i in 0..90 {
+            html.push_str(&format!(
+                "window.__BUNDLE_{i:03}__ = function(x) {{ return x < 10 ? x + {i} : x; }};\n"
+            ));
+        }
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ".repeat(50);
+        html.push_str(&format!(
+            "</script>\n</head>\n<body>\n\
+             <!-- hydrated dom -->\n\
+             <noscript>Enable JS</noscript>\n\
+             <div class=\"min-h-screen flex flex-col bg-slate-950 text-slate-100 p-8 gap-6\" style=\"background:#000\" data-tracking=\"abc\">\n\
+               <header><h1>Checkout Console</h1><nav aria-label=\"Top\"><a href=\"/orders\" data-testid=\"nav-orders\">Orders</a></nav></header>\n\
+               <main>\n\
+                 <div role=\"alert\" data-testid=\"err-banner\" class=\"error-box\">Card declined: insufficient funds</div>\n\
+                 <form action=\"/charge\" method=\"post\" data-testid=\"charge-form\">\n\
+                   <input id=\"email\" name=\"email\" type=\"email\" placeholder=\"ops@acme.test\" aria-label=\"Email\" data-testid=\"email-field\">\n\
+                   <button type=\"submit\" data-testid=\"submit-btn\"><svg viewBox=\"0 0 16 16\"><path d=\"M0 0 L8 8\"/></svg>Charge</button>\n\
+                 </form>\n\
+                 <img alt=\"Hero\" src=\"data:image/png;base64,{b64}\">\n\
+               </main>\n\
+             </div>\n</body>\n</html>\n"
+        ));
+        html
+    }
+
+    #[test]
+    fn outlines_rust_ts_python_and_markdown_reads_with_gutters_offsets_and_sticky_alignment() {
+        let (_dir, ws) = workspace();
+        let rs = large_rust_source();
+        let ts = large_typescript_source();
+        let py = large_python_source();
+        let md = large_markdown_doc();
+        assert!(rs.len() > 9_000 && ts.len() > 8_500 && py.len() > 8_500 && md.len() > 16_000);
+
+        // 1. Anthropic `Read` with `file_path` — raw Rust & `123→` guttered Rust with offset L120.
+        let rs_gutter = add_gutter(&rs, 120, "arrow");
+        let sticky = Mutex::new(StickyCache::default());
+        let t1_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_rs_raw", "name": "Read", "input": {"file_path": "src/billing.rs"}},
+                    {"type": "tool_use", "id": "toolu_rs_off", "name": "Read", "input": {"file_path": "src/billing_slice.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_rs_raw", "content": rs},
+                    {"type": "tool_result", "tool_use_id": "toolu_rs_off", "content": rs_gutter}
+                ]}
+            ]
+        });
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("rust reads should outline");
+        assert_eq!(r1.stats.results, 2);
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let raw_outline = out1["messages"][1]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let off_outline = out1["messages"][1]["content"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(raw_outline.starts_with("[outline: src/billing.rs · "));
+        assert!(raw_outline.contains("struct BillingLedger"));
+        assert!(raw_outline.contains("compute_invoice_total_00"));
+        assert!(raw_outline.contains(" --from A --to B · compacted "));
+        assert!(off_outline.starts_with("[outline: src/billing_slice.rs · L120-L"));
+        assert!(
+            off_outline.contains("L125-128 struct BillingLedger"),
+            "{off_outline}"
+        );
+        assert!(off_outline.contains(" --from A --to B · compacted "));
+
+        // Verify exact unmutated archive recovery (including original `123→` gutter!).
+        for (compacted, orig) in [(&raw_outline, &rs), (&off_outline, &rs_gutter)] {
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" --from A --to B · compacted "))
+                .expect("outline recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(recovered, *orig);
+        }
+
+        // Commit Turn 1 -> Turn 2 replays exact outlined prefix byte-for-byte!
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+        let mut t2_req = t1_req.clone();
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_md", "name": "Read", "input": {"Path": "docs/spec.md"}}]
+        }));
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_md", "content": add_gutter(&md, 1, "colon")}]
+        }));
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("t2 should replay rust outlines and outline markdown");
+        assert_eq!(r2.sticky_replayed, 2);
+        assert_eq!(r2.stats.results, 1);
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(out2["messages"][1]["content"][0]["content"], raw_outline);
+        assert_eq!(out2["messages"][1]["content"][1]["content"], off_outline);
+        let md_outline = out2["messages"][3]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(md_outline.starts_with("[outline: docs/spec.md · "));
+        assert!(
+            md_outline.contains("h1 Proxy Architecture Specification"),
+            "{md_outline}"
+        );
+        assert!(
+            md_outline.contains("h2 Section 00: Pipeline Stage 00"),
+            "{md_outline}"
+        );
+
+        // 2. OpenAI Chat (`TargetFile` + pipe gutter `   123 | `) -> TypeScript Tree-sitter outline.
+        let ts_pipe = add_gutter(&ts, 50, "pipe");
+        let chat_req = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_ts",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"TargetFile\":\"src/checkout.ts\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_ts", "content": ts_pipe}
+            ]
+        });
+        let chat_res = compact_openai_chat_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&chat_req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("TS read should outline");
+        let chat_out: Value = serde_json::from_slice(&chat_res.body).unwrap();
+        let ts_outline = chat_out["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            ts_outline.starts_with("[outline: src/checkout.ts · L50-L"),
+            "{ts_outline}"
+        );
+        assert!(
+            ts_outline.contains("interface CheckoutPayload"),
+            "{ts_outline}"
+        );
+        assert!(ts_outline.contains("processOrderStage00"), "{ts_outline}");
+
+        // 3. OpenAI Responses (`AbsolutePath` + tab gutter `123\t`) -> Python Tree-sitter outline.
+        let py_tab = add_gutter(&py, 1, "tab");
+        let resp_req = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_py", "name": "view_file", "arguments": "{\"AbsolutePath\":\"/repo/billing/reconcile.py\"}"},
+                {"type": "function_call_output", "call_id": "call_py", "output": py_tab}
+            ]
+        });
+        let resp_res = compact_openai_responses_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&resp_req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("Python read should outline");
+        let resp_out: Value = serde_json::from_slice(&resp_res.body).unwrap();
+        let py_outline = resp_out["input"][1]["output"].as_str().unwrap();
+        assert!(
+            py_outline.starts_with("[outline: /repo/billing/reconcile.py · "),
+            "{py_outline}"
+        );
+        assert!(py_outline.contains("class InvoiceRecord"), "{py_outline}");
+        assert!(py_outline.contains("reconcile_batch_00"), "{py_outline}");
+
+        // 4. Gemini parallel unkeyed `read_file` calls paired by call index + function name.
+        let gem_req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {"path": "src/billing.rs"}}},
+                    {"functionCall": {"name": "read_file", "args": {"path": "src/reconcile.py"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"content": rs}}},
+                    {"functionResponse": {"name": "read_file", "response": {"content": py}}}
+                ]}
+            ]
+        });
+        let gem_res = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&gem_req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("Gemini parallel reads should outline");
+        let gem_out: Value = serde_json::from_slice(&gem_res.body).unwrap();
+        let gem_rs = gem_out["contents"][1]["parts"][0]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap();
+        let gem_py = gem_out["contents"][1]["parts"][1]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(gem_rs.starts_with("[outline: src/billing.rs · "));
+        assert!(gem_rs.contains("struct BillingLedger"));
+        assert!(gem_py.starts_with("[outline: src/reconcile.py · "));
+        assert!(gem_py.contains("class InvoiceRecord"));
+    }
+
+    #[test]
+    fn compacts_html_directly_and_inside_json_envelopes_without_misclassifying_code() {
+        let (_dir, ws) = workspace();
+        let html = large_html_snapshot();
+        assert!(html.len() > 14_000);
+
+        // 1. Direct HTML tool result
+        let direct_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t_dom", "name": "browser_snapshot", "input": {"url": "https://acme.test/checkout"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t_dom", "content": html}]}
+            ]
+        });
+        let direct_res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&direct_req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("direct HTML snapshot should compact");
+        let saved_pct = direct_res.stats.saved_bytes * 100 / direct_res.stats.bytes_before;
+        assert!(saved_pct > 70, "HTML saved only {saved_pct}%");
+        let direct_out: Value = serde_json::from_slice(&direct_res.body).unwrap();
+        let dom = direct_out["messages"][1]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(dom.starts_with("[html: compact DOM]\n"), "{dom}");
+        assert!(dom.contains("<title>Checkout Console</title>"));
+        assert!(dom.contains("Card declined: insufficient funds"));
+        assert!(dom.contains("data-testid=\"email-field\""));
+        assert!(dom.contains("[svg] Charge"));
+        assert!(dom.contains("src=\"[data-uri]\""));
+        assert!(!dom.contains("__BUNDLE_000__"));
+        assert!(!dom.contains("utility-rule-"));
+
+        // 2. Unwrapped JSON envelope `{"url": ..., "html": "<!DOCTYPE html>..."}`
+        let env_raw = serde_json::to_string(&json!({
+            "url": "https://acme.test/checkout",
+            "status": 200,
+            "html": html
+        }))
+        .unwrap();
+        let env_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t_env_dom", "name": "mcp__browser__fetch", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t_env_dom", "content": env_raw}]}
+            ]
+        });
+        let env_res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&env_req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("JSON-wrapped HTML should compact");
+        let env_out: Value = serde_json::from_slice(&env_res.body).unwrap();
+        let env_str = env_out["messages"][1]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(env_str).expect("must remain valid JSON");
+        assert_eq!(parsed["url"], "https://acme.test/checkout");
+        assert_eq!(parsed["status"], 200);
+        let inner_html = parsed["html"].as_str().unwrap();
+        assert!(
+            inner_html.starts_with("[html: compact DOM]\n"),
+            "{inner_html}"
+        );
+        assert!(inner_html.contains("data-testid=\"submit-btn\""));
+        let footer = inner_html.lines().last().unwrap();
+        let id = footer
+            .strip_prefix("[justless recall ")
+            .and_then(|s| s.split_once(" · compacted "))
+            .expect("recall footer")
+            .0;
+        let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+        let recovered: String = serde_json::from_slice(&archived).unwrap();
+        assert_eq!(recovered, env_raw);
+
+        // 3. Non-HTML payloads (Rust generics, TSX source without file_path, plain prose) NEVER hit HTML compactor!
+        let mut rust_generics = String::new();
+        for i in 0..80 {
+            rust_generics.push_str(&format!(
+                "pub fn map_{i:02}<T>(v: Vec<Option<Result<HashMap<String, T>, io::Error>>>) -> Option<Vec<T>> {{ let _ = v; None }}\n"
+            ));
+        }
+        let mut tsx_raw = String::from(
+            "import React from 'react';\nexport function App() {\n  return (<main className=\"flex\">\n",
+        );
+        for i in 0..160 {
+            tsx_raw.push_str(&format!(
+                "    <div key={{k_{i}}} onClick={{() => click({i})}}><Widget id={{{i}}} /></div>\n"
+            ));
+        }
+        tsx_raw.push_str("  </main>);\n}\n");
+        let prose = "Semantic tags like <main>, <nav>, and <div> organize HTML markup cleanly across accessible web pages.\n".repeat(120);
+
+        for (label, payload) in [
+            ("rust-generics", &rust_generics),
+            ("tsx-raw", &tsx_raw),
+            ("plain-prose", &prose),
+        ] {
+            assert!(payload.len() > 8192, "{label} too small");
+            let req = json!({
+                "model": "claude-opus-5-5",
+                "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": format!("t_{label}"), "name": "Bash", "input": {"command": "cat"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t_{label}"), "content": payload}]}
+                ]
+            });
+            let res = compact_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
+                &live_options(),
+                None,
+            )
+            .unwrap_or_else(|| panic!("{label} should still compact via floor/head-tail"));
+            let out: Value = serde_json::from_slice(&res.body).unwrap();
+            let text = out["messages"][1]["content"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !text.starts_with("[html: compact DOM]"),
+                "{label} was misclassified as HTML:\n{text}"
+            );
         }
     }
 }

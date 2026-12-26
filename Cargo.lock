@@ -532,6 +532,7 @@ dependencies = [
  "httparse",
  "justless_core",
  "justless_state",
+ "justless_syntax",
  "justless_views",
  "libc",
  "regex",
