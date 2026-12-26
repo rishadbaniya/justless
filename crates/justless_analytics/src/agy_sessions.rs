@@ -824,9 +824,10 @@ mod tests {
     #[test]
     fn scan_never_follows_symlinked_conversation_dirs() {
         let temp = tempfile::TempDir::new().unwrap();
-        let root = temp.path().join("repo");
-        let home = temp.path().join("agy");
-        let outside = temp.path().join("outside");
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let home = base.join("agy");
+        let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
         let transcript = [
             serde_json::json!({"type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:00Z","tool_calls":[

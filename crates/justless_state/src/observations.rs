@@ -2396,7 +2396,7 @@ mod tests {
 
     fn test_workspace() -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
+        let root = dir.path().canonicalize().unwrap();
         let ws = Workspace {
             state: root.join(".justless"),
             cwd: root.clone(),

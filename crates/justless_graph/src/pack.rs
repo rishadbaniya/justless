@@ -1598,7 +1598,8 @@ mod tests {
             }
             fs::write(path, body).unwrap();
         }
-        let workspace = Workspace::discover(Some(root)).unwrap();
+        let mut workspace = Workspace::discover(Some(root)).unwrap();
+        workspace.origin = workspace.root.clone();
         (dir, workspace)
     }
 

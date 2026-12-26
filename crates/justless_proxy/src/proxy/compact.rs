@@ -1403,11 +1403,12 @@ mod tests {
 
     fn workspace() -> (TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         let ws = Workspace {
-            root: dir.path().to_owned(),
-            cwd: dir.path().to_owned(),
-            state: dir.path().join(".justless"),
-            origin: dir.path().to_owned(),
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root,
         };
         (dir, ws)
     }

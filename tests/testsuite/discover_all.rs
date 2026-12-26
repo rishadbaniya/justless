@@ -720,10 +720,18 @@ fn discover_all_skips_hook_files_that_are_not_regular_files() {
     let settings = linked.join(".claude/settings.json");
     std::os::unix::fs::symlink(machine.base.join("settings.json"), settings).unwrap();
 
-    // Under a memory limit, so reading /dev/zero whole fails rather than filling memory.
-    let mut command = machine.command("/bin/sh");
-    let script = "ulimit -v 2000000 && exec \"$0\" discover --all --json";
-    command.args(["-c", script, BIN]);
+    // Under a memory limit where supported (macOS rejects `ulimit -v` with
+    // EINVAL), so reading /dev/zero whole fails rather than filling memory.
+    let mut command = if cfg!(target_vendor = "apple") {
+        let mut command = machine.command(BIN);
+        command.args(["discover", "--all", "--json"]);
+        command
+    } else {
+        let mut command = machine.command("/bin/sh");
+        let script = "ulimit -v 2000000 && exec \"$0\" discover --all --json";
+        command.args(["-c", script, BIN]);
+        command
+    };
     let output = finished(&mut command, 20).expect("discover --all blocked on a FIFO");
     assert!(output.status.success(), "{}", text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();

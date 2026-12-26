@@ -4181,17 +4181,19 @@ mod tests {
     #[test]
     fn type_graph_links_files_by_the_types_and_modules_they_name() {
         let (_dir, workspace, index) = write_repo(&[
-            // C#: a namespace directive names no type.
+            // C#: a namespace directive names no type. Placed under `dotnet/` so
+            // `dotnet/tests/` does not collide with Swift's `Tests/` on
+            // case-insensitive file systems (macOS APFS, Windows NTFS).
             (
-                "src/Calc.cs",
+                "dotnet/src/Calc.cs",
                 "namespace Acme;\n\npublic class Calc\n{\n    public int Add(int a, int b) => a + b;\n}\n",
             ),
             (
-                "src/Fee.cs",
+                "dotnet/src/Fee.cs",
                 "namespace Acme;\n\npublic class Fee\n{\n    public int Flat() => 1;\n}\n",
             ),
             (
-                "tests/CalcTests.cs",
+                "dotnet/tests/CalcTests.cs",
                 "using Xunit;\nusing Acme;\n\nnamespace Acme.Tests;\n\npublic class CalcTests\n{\n    [Fact]\n    public void Adds() => Assert.Equal(2, new Calc().Add(1, 1));\n}\n",
             ),
             // Swift: importing a module names none of its types.
@@ -4238,8 +4240,12 @@ mod tests {
             files.dedup();
             files
         };
-        assert_eq!(from("src/Calc.cs"), ["tests/CalcTests.cs"]);
-        assert!(from("src/Fee.cs").is_empty(), "{:?}", from("src/Fee.cs"));
+        assert_eq!(from("dotnet/src/Calc.cs"), ["dotnet/tests/CalcTests.cs"]);
+        assert!(
+            from("dotnet/src/Fee.cs").is_empty(),
+            "{:?}",
+            from("dotnet/src/Fee.cs")
+        );
         assert_eq!(
             from("Sources/Calc/Fee.swift"),
             ["Tests/CalcTests/FeeTests.swift"]

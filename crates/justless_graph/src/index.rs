@@ -4347,11 +4347,12 @@ mod tests {
     use super::*;
 
     fn test_workspace(root: &Path) -> Workspace {
+        let root = root.canonicalize().unwrap();
         Workspace {
-            root: root.to_path_buf(),
-            cwd: root.to_path_buf(),
             state: root.join(".justless"),
-            origin: root.to_path_buf(),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root,
         }
     }
 
