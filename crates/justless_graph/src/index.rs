@@ -18,7 +18,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 19;
+const FACTS_VERSION: u32 = 20;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -38,6 +38,11 @@ pub const VERSION: u32 = if justless_syntax::polyglot::ENABLED_GRAMMARS_MASK
 struct Cache {
     version: u32,
     files: BTreeMap<String, Parsed>,
+    /// Binary or non-UTF-8 workspace files (`<= max_file_bytes`) skipped during
+    /// indexing, keyed by workspace-relative path with their validated stamp so
+    /// warm `Index::open` skips them without re-reading the file body.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_binaries: BTreeMap<String, FileStamp>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,7 +64,7 @@ impl Parsed {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileStamp {
     pub device: u64,
     pub inode: u64,
@@ -491,32 +496,31 @@ impl Index {
             cache = Cache {
                 version: VERSION,
                 files: BTreeMap::new(),
+                skipped_binaries: BTreeMap::new(),
             };
         }
         let mut manifests = BTreeMap::new();
         let mut manifests_raw = BTreeMap::new();
         let mut configs = ProjectConfigs::default();
         let mut found = BTreeSet::new();
+        let mut found_binaries = BTreeSet::new();
         let mut changed = rebuild || migrated;
         let mut parsers = Parsers::default();
         let helm_manifests = eligible_helm_manifests(workspace, &candidates, max_bytes);
         let helm_charts = polyglot::helm_chart_roots(&helm_manifests);
+        let mut validator = FastPathValidator::new(workspace);
         for file in candidates {
-            let Ok(path) = workspace.source_path(&file) else {
-                continue;
-            };
-            // One unreadable file must not stop navigation for the whole project.
-            let metadata = match path.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => {
+            let (path, metadata) = match validator.validate(&file) {
+                FastPathCheck::File(path, metadata) => (path, metadata),
+                FastPathCheck::Skip => continue,
+                FastPathCheck::Unreadable(error) => {
                     refresh.skipped.insert(file, format!("unreadable: {error}"));
                     continue;
                 }
             };
             if metadata.len() > max_bytes {
                 // Large binaries such as media are not text, whatever the limit.
-                if !looks_binary(&path) {
+                if !looks_binary(&path) && workspace.source_path(&file).is_ok() {
                     refresh.skipped.insert(
                         file,
                         format!(
@@ -545,6 +549,18 @@ impl Index {
                 found.insert(file);
                 continue;
             }
+            if !config_file
+                && stamp.is_some()
+                && cache.skipped_binaries.get(&file).copied() == stamp
+            {
+                found_binaries.insert(file);
+                continue;
+            }
+            // Uncached, modified, or config file: validate exact workspace path
+            // (including macOS ASCII case matching) before reading it.
+            let Ok(path) = workspace.source_path(&file) else {
+                continue;
+            };
             let bytes = match fs::read(path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -554,9 +570,21 @@ impl Index {
                 }
             };
             let Ok(text) = std::str::from_utf8(&bytes) else {
+                if let Some(stamp) = stamp {
+                    if cache.skipped_binaries.insert(file.clone(), stamp) != Some(stamp) {
+                        changed = true;
+                    }
+                    found_binaries.insert(file);
+                }
                 continue;
             };
             if text.contains('\0') {
+                if let Some(stamp) = stamp {
+                    if cache.skipped_binaries.insert(file.clone(), stamp) != Some(stamp) {
+                        changed = true;
+                    }
+                    found_binaries.insert(file);
+                }
                 continue;
             }
             if cargo_manifest {
@@ -632,6 +660,13 @@ impl Index {
             refresh.removed += usize::from(is_rust(file) || parsed.structured());
             false
         });
+        let prev_skipped_binaries = cache.skipped_binaries.len();
+        cache
+            .skipped_binaries
+            .retain(|file, _| found_binaries.contains(file));
+        if cache.skipped_binaries.len() != prev_skipped_binaries {
+            changed = true;
+        }
         let (mut index, _) =
             Self::assemble(&cache, &manifests, &configs, refresh, &Overlay::default());
         if changed {
@@ -713,6 +748,7 @@ impl Index {
             cache: Cache {
                 version: VERSION,
                 files: overlay.files,
+                skipped_binaries: BTreeMap::new(),
             },
             manifests: BTreeMap::new(),
             configs: ProjectConfigs::default(),
@@ -4275,6 +4311,138 @@ fn read_bin_if_active(bin_path: &Path, json_path: &Path) -> Result<Option<Vec<u8
     }
 }
 
+enum FastPathCheck {
+    File(PathBuf, fs::Metadata),
+    Skip,
+    Unreadable(std::io::Error),
+}
+
+fn is_real_dir(meta: &fs::Metadata) -> bool {
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_real_file(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates workspace-relative candidate files without calling `Path::canonicalize()`
+/// on every file. Each ancestor directory under the canonical `workspace.root` is
+/// verified via `fs::symlink_metadata` at most once and cached, then each file takes
+/// a single `fs::symlink_metadata` call that both rejects symlinks/special files and
+/// returns the metadata needed for `FileStamp` validation.
+struct FastPathValidator<'a> {
+    workspace: &'a Workspace,
+    root_canonical: bool,
+    /// Relative parent path -> `true` if verified as a real non-symlink directory
+    /// chain under `workspace.root`, `false` if rejected.
+    validated_dirs: HashMap<PathBuf, bool>,
+}
+
+impl<'a> FastPathValidator<'a> {
+    fn new(workspace: &'a Workspace) -> Self {
+        let root_canonical = workspace
+            .root
+            .canonicalize()
+            .ok()
+            .is_some_and(|canonical| canonical == workspace.root);
+        let mut validated_dirs = HashMap::new();
+        if root_canonical {
+            validated_dirs.insert(PathBuf::new(), true);
+        }
+        Self {
+            workspace,
+            root_canonical,
+            validated_dirs,
+        }
+    }
+
+    fn validate_dir(&mut self, dir: &Path) -> bool {
+        if let Some(&ok) = self.validated_dirs.get(dir) {
+            return ok;
+        }
+        let mut rel = PathBuf::new();
+        let mut full = self.workspace.root.clone();
+        for part in dir.components() {
+            rel.push(part);
+            full.push(part);
+            if let Some(&ok) = self.validated_dirs.get(&rel) {
+                if !ok {
+                    self.validated_dirs.insert(dir.to_path_buf(), false);
+                    return false;
+                }
+                continue;
+            }
+            let ok = fs::symlink_metadata(&full).is_ok_and(|meta| is_real_dir(&meta));
+            self.validated_dirs.insert(rel.clone(), ok);
+            if !ok {
+                self.validated_dirs.insert(dir.to_path_buf(), false);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fallback(&self, file: &str) -> FastPathCheck {
+        let Ok(path) = self.workspace.source_path(file) else {
+            return FastPathCheck::Skip;
+        };
+        match path.metadata() {
+            Ok(metadata) => FastPathCheck::File(path, metadata),
+            Err(error) if error.kind() == ErrorKind::NotFound => FastPathCheck::Skip,
+            Err(error) => FastPathCheck::Unreadable(error),
+        }
+    }
+
+    fn validate(&mut self, file: &str) -> FastPathCheck {
+        if file.is_empty() {
+            return FastPathCheck::Skip;
+        }
+        let relative = Path::new(file);
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return FastPathCheck::Skip;
+        }
+        if !self.root_canonical {
+            return self.fallback(file);
+        }
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        if !self.validate_dir(parent) {
+            return FastPathCheck::Skip;
+        }
+        let full = self.workspace.root.join(relative);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if is_real_file(&meta) => FastPathCheck::File(full, meta),
+            Ok(_) => FastPathCheck::Skip,
+            Err(error) if error.kind() == ErrorKind::NotFound => FastPathCheck::Skip,
+            Err(_) => self.fallback(file),
+        }
+    }
+}
+
 /// Validates workspace files against Section 1 of `.justless/index.bin` and, if
 /// every file is unchanged, decodes the pre-assembled graph directly without
 /// decoding raw AST references or re-running the resolver.
@@ -4285,7 +4453,7 @@ fn try_fast_open(
     initial_skipped: &BTreeMap<String, String>,
     sections: binary::Sections<'_>,
 ) -> Option<Index> {
-    let (metas, graph_bytes) = binary::decode_file_metas(sections.fast).ok()?;
+    let (metas, skipped_binaries, graph_bytes) = binary::decode_file_metas(sections.fast).ok()?;
     let by_file: HashMap<&str, &binary::FileMeta> = metas
         .iter()
         .map(|meta| (meta.file.as_str(), meta))
@@ -4294,20 +4462,18 @@ fn try_fast_open(
     let mut skipped = initial_skipped.clone();
     let mut found_count = 0usize;
     let mut reused = 0usize;
+    let mut validator = FastPathValidator::new(workspace);
     for file in candidates {
-        let Ok(path) = workspace.source_path(file) else {
-            continue;
-        };
-        let metadata = match path.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => {
+        let (path, metadata) = match validator.validate(file) {
+            FastPathCheck::File(path, metadata) => (path, metadata),
+            FastPathCheck::Skip => continue,
+            FastPathCheck::Unreadable(error) => {
                 skipped.insert(file.clone(), format!("unreadable: {error}"));
                 continue;
             }
         };
         if metadata.len() > max_bytes {
-            if !looks_binary(&path) {
+            if !looks_binary(&path) && workspace.source_path(file).is_ok() {
                 skipped.insert(
                     file.clone(),
                     format!(
@@ -4339,6 +4505,16 @@ fn try_fast_open(
             }
             return None;
         }
+        // Previously skipped binary/non-UTF-8 file with an unchanged stamp: skip
+        // immediately without reading the file body.
+        if stamp.is_some() && skipped_binaries.get(file.as_str()).copied() == stamp {
+            continue;
+        }
+        // Uncached or changed candidate: confirm exact workspace path (including
+        // macOS ASCII case matching) before checking whether it is binary or source.
+        let Ok(path) = workspace.source_path(file) else {
+            continue;
+        };
         // Candidate is not in the cached text-file table: only valid if it is a
         // binary or non-UTF-8 file that the index skips.
         match fs::read(&path) {
@@ -4503,7 +4679,14 @@ mod binary {
     };
 
     const MAGIC: &[u8; 4] = b"JLIX";
-    const FORMAT_VERSION: u32 = 2;
+    const FORMAT_VERSION: u32 = 3;
+
+    /// Minimum serialized bytes for one `FileMeta` entry (flags + 2 string lengths).
+    const MIN_FILE_META_BYTES: usize = 3;
+    /// Fixed byte size of an encoded `FileStamp` (7 × 8-byte little-endian fields).
+    const STAMP_BYTES: usize = 56;
+    /// Minimum serialized bytes for one skipped-binary entry (non-empty path + `FileStamp`).
+    const MIN_SKIPPED_BINARY_ENTRY_BYTES: usize = 2 + STAMP_BYTES;
 
     const META_STRUCTURED: u8 = 1 << 0;
     const META_GRAMMAR: u8 = 1 << 1;
@@ -4641,6 +4824,12 @@ mod binary {
             }
         }
 
+        write_varint(&mut out, cache.skipped_binaries.len() as u64);
+        for (file, &stamp) in &cache.skipped_binaries {
+            write_raw_str(&mut out, file);
+            write_stamp(&mut out, stamp);
+        }
+
         // Pre-assembled graph body with its own compact string table for paths & kinds.
         let mut interner = Interner::default();
         let mut graph = Vec::with_capacity(index.definitions.len() * 24 + index.edges.len() * 6);
@@ -4750,10 +4939,16 @@ mod binary {
         out
     }
 
-    pub(super) fn decode_file_metas(bytes: &[u8]) -> Result<(Vec<FileMeta>, &[u8])> {
+    pub(super) type DecodedFastHeader<'a> = (Vec<FileMeta>, HashMap<String, FileStamp>, &'a [u8]);
+
+    pub(super) fn decode_file_metas(bytes: &[u8]) -> Result<DecodedFastHeader<'_>> {
         let mut reader = Reader::new(bytes);
         let count = reader.read_usize()?;
-        let mut metas = Vec::with_capacity(count.min(reader.remaining()));
+        ensure!(
+            count <= reader.remaining() / MIN_FILE_META_BYTES,
+            "file metadata count exceeds remaining bytes"
+        );
+        let mut metas = Vec::with_capacity(count);
         for _ in 0..count {
             let flags = reader.read_u8()?;
             let file = reader.read_raw_string()?;
@@ -4789,7 +4984,22 @@ mod binary {
                 stamp,
             });
         }
-        Ok((metas, &bytes[reader.pos..]))
+        let skipped_count = reader.read_usize()?;
+        ensure!(
+            skipped_count <= reader.remaining() / MIN_SKIPPED_BINARY_ENTRY_BYTES,
+            "skipped binary count exceeds remaining bytes"
+        );
+        let mut skipped_binaries = HashMap::with_capacity(skipped_count);
+        for _ in 0..skipped_count {
+            let file = reader.read_raw_string()?;
+            ensure!(!file.is_empty(), "empty skipped binary file path");
+            let stamp = read_stamp(&mut reader)?;
+            ensure!(
+                skipped_binaries.insert(file, stamp).is_none(),
+                "duplicate skipped binary entry in index cache"
+            );
+        }
+        Ok((metas, skipped_binaries, &bytes[reader.pos..]))
     }
 
     type DecodedGraph = (Vec<Definition>, Vec<Edge>, BTreeMap<String, Vec<usize>>);
@@ -4939,6 +5149,11 @@ mod binary {
             write_raw_str(&mut body, file);
             write_raw_str(&mut body, text);
         }
+        write_varint(&mut body, cache.skipped_binaries.len() as u64);
+        for (file, &stamp) in &cache.skipped_binaries {
+            write_raw_str(&mut body, file);
+            write_stamp(&mut body, stamp);
+        }
 
         let mut out = Vec::with_capacity(4 + interner.table_bytes + body.len());
         out.extend_from_slice(&cache.version.to_le_bytes());
@@ -4997,8 +5212,31 @@ mod binary {
                 }
             }
         }
+        let skipped_count = reader.read_usize()?;
+        ensure!(
+            skipped_count <= reader.remaining() / MIN_SKIPPED_BINARY_ENTRY_BYTES,
+            "skipped binary count exceeds remaining bytes"
+        );
+        let mut skipped_binaries = BTreeMap::new();
+        for _ in 0..skipped_count {
+            let file = reader.read_raw_string()?;
+            ensure!(!file.is_empty(), "empty skipped binary file path");
+            let stamp = read_stamp(&mut reader)?;
+            ensure!(
+                skipped_binaries.insert(file, stamp).is_none(),
+                "duplicate skipped binary entry in index cache"
+            );
+        }
         ensure!(reader.remaining() == 0, "trailing bytes in index cache");
-        Ok((Cache { version, files }, manifests, configs))
+        Ok((
+            Cache {
+                version,
+                files,
+                skipped_binaries,
+            },
+            manifests,
+            configs,
+        ))
     }
 
     fn common_prefix_len(a: &str, b: &str) -> usize {
@@ -6326,9 +6564,31 @@ mod tests {
                 stamp: None,
             },
         );
+        let mut skipped_binaries = BTreeMap::new();
+        skipped_binaries.insert(
+            "assets/logo.png".into(),
+            FileStamp {
+                device: 42,
+                inode: 101,
+                bytes: 4096,
+                modified: (1_700_000_010, 111_222),
+                changed: (1_700_000_010, 111_222),
+            },
+        );
+        skipped_binaries.insert(
+            "assets/font.woff2".into(),
+            FileStamp {
+                device: 42,
+                inode: 102,
+                bytes: 16384,
+                modified: (1_700_000_020, 333_444),
+                changed: (1_700_000_021, 555_666),
+            },
+        );
         Cache {
             version: VERSION,
             files,
+            skipped_binaries,
         }
     }
 
@@ -6351,12 +6611,57 @@ mod tests {
             serde_json::to_value(&decoded).unwrap(),
             serde_json::to_value(&original).unwrap()
         );
-        let (metas, graph_bytes) = binary::decode_file_metas(sections.fast).unwrap();
+        let (metas, skipped_binaries, graph_bytes) =
+            binary::decode_file_metas(sections.fast).unwrap();
         assert_eq!(metas.len(), original.files.len());
+        let expected_skipped: HashMap<String, FileStamp> = original
+            .skipped_binaries
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        assert_eq!(skipped_binaries, expected_skipped);
         let (defs, edges, by_name) = binary::decode_graph(graph_bytes).unwrap();
         assert_eq!(defs.len(), assembled.definitions.len());
         assert_eq!(edges.len(), assembled.edges.len());
         assert_eq!(by_name, assembled.by_name);
+
+        // Corrupt-bounds checks on Section 1 skipped-binary table:
+        // 1. Huge skipped_count with no remaining bytes must fail before allocating.
+        let mut huge_count = vec![0u8]; // 0 file metas
+        huge_count.extend_from_slice(&[0xff, 0xff, 0xff, 0x7f]); // varint 268_435_455
+        let err = binary::decode_file_metas(&huge_count)
+            .err()
+            .expect("oversized skipped binary count must fail");
+        assert!(err.to_string().contains("exceeds remaining"), "{err:#}");
+
+        // 2. Truncated FileStamp inside a skipped-binary entry must fail cleanly.
+        let mut truncated_stamp = vec![0u8, 1u8, 5u8]; // 0 metas, 1 skipped, len=5
+        truncated_stamp.extend_from_slice(b"a.png");
+        truncated_stamp.extend_from_slice(&[0u8; 20]); // only 20 of 56 stamp bytes
+        assert!(binary::decode_file_metas(&truncated_stamp).is_err());
+
+        // 3. Empty skipped-binary path must be rejected.
+        let mut empty_path = vec![0u8, 1u8, 0u8]; // 0 metas, 1 skipped, len=0
+        empty_path.extend_from_slice(&[0u8; 64]);
+        let err = binary::decode_file_metas(&empty_path)
+            .err()
+            .expect("empty skipped binary path must fail");
+        assert!(err.to_string().contains("empty skipped binary"), "{err:#}");
+
+        // 4. Duplicate skipped-binary path must be rejected.
+        let mut dup_path = vec![0u8, 2u8]; // 0 metas, 2 skipped
+        for _ in 0..2 {
+            dup_path.push(5);
+            dup_path.extend_from_slice(b"a.png");
+            dup_path.extend_from_slice(&[1u8; 56]);
+        }
+        let err = binary::decode_file_metas(&dup_path)
+            .err()
+            .expect("duplicate skipped binary path must fail");
+        assert!(
+            err.to_string().contains("duplicate skipped binary"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -6416,6 +6721,292 @@ mod tests {
             let warm = Index::open(&ws).unwrap();
             assert_eq!(warm.refresh.parsed, 0);
             assert_eq!(warm.refresh.reused, 1);
+        }
+    }
+
+    #[test]
+    fn warm_open_caches_binary_stamps_skips_reread_and_invalidates_on_source_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"bin_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn live() -> u32 { 1 }\n").unwrap();
+        // Binary file with NUL bytes (PNG header + payload) and invalid UTF-8 file.
+        fs::write(
+            root.join("assets/logo.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01\x02\x03",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/was_binary.rs"),
+            [0xff, 0xfe, 0xfd, 0x00, 0x01, 0x02],
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let fresh = Index::open(&ws).unwrap();
+        assert_eq!(fresh.refresh.parsed, 1);
+        assert!(fresh.select("live").is_ok());
+        assert!(!fresh.files.contains_key("assets/logo.png"));
+        assert!(!fresh.files.contains_key("src/was_binary.rs"));
+
+        let bin_path = ws.state.join("index.bin");
+        let saved_bytes = fs::read(&bin_path).unwrap();
+        let sections = binary::split_sections(&saved_bytes).unwrap();
+        let (_, skipped_binaries, _) = binary::decode_file_metas(sections.fast).unwrap();
+        let logo_stamp = file_stamp(&fs::symlink_metadata(root.join("assets/logo.png")).unwrap());
+        let bad_stamp = file_stamp(&fs::symlink_metadata(root.join("src/was_binary.rs")).unwrap());
+        if let (Some(logo_stamp), Some(bad_stamp)) = (logo_stamp, bad_stamp) {
+            assert_eq!(
+                skipped_binaries.get("assets/logo.png").copied(),
+                Some(logo_stamp)
+            );
+            assert_eq!(
+                skipped_binaries.get("src/was_binary.rs").copied(),
+                Some(bad_stamp)
+            );
+        }
+
+        // Warm reopen must not rewrite `index.bin` or trigger a dirty rebuild.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(warm.refresh.reused, 1);
+        assert!(warm.refresh.skipped.is_empty());
+        assert_eq!(fs::read(&bin_path).unwrap(), saved_bytes);
+
+        // Prove warm `try_fast_open` does ZERO `fs::read` on a cached binary file:
+        // create an unreadable (0o000) file and seed its exact `FileStamp` into
+        // Section 1 `skipped_binaries`. If `try_fast_open` tried to read it, it
+        // would record an `unreadable:` error in `refresh.skipped`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret_bin = root.join("assets/unreadable.bin");
+            fs::write(&secret_bin, b"\x00\xffsecret").unwrap();
+            fs::set_permissions(&secret_bin, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&secret_bin).is_err()
+                && let Some(secret_stamp) = file_stamp(&fs::symlink_metadata(&secret_bin).unwrap())
+            {
+                let mut seeded_cache = binary::decode_raw_cache(sections.raw).unwrap();
+                seeded_cache
+                    .skipped_binaries
+                    .insert("assets/unreadable.bin".into(), secret_stamp);
+                let seeded_bytes = binary::encode(&seeded_cache, &BTreeMap::new(), &fresh);
+                fs::write(&bin_path, &seeded_bytes).unwrap();
+
+                let warm_no_read = Index::open(&ws).unwrap();
+                assert_eq!(warm_no_read.refresh.parsed, 0);
+                assert_eq!(warm_no_read.refresh.reused, 1);
+                assert!(
+                    warm_no_read.refresh.skipped.is_empty(),
+                    "cached skipped binary must not be fs::read: {:?}",
+                    warm_no_read.refresh.skipped
+                );
+            }
+            fs::set_permissions(&secret_bin, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_file(&secret_bin).unwrap();
+            fs::write(&bin_path, &saved_bytes).unwrap();
+        }
+
+        // Replacing a previously skipped binary file with valid UTF-8 source must
+        // invalidate its skipped stamp, index the new symbol, and remove it from
+        // `skipped_binaries`.
+        fs::write(
+            root.join("src/was_binary.rs"),
+            "pub fn from_former_binary() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        let converted = Index::open(&ws).unwrap();
+        assert_eq!(converted.refresh.parsed, 1);
+        assert!(converted.files.contains_key("src/was_binary.rs"));
+        assert!(converted.select("from_former_binary").is_ok());
+        let after_convert = fs::read(&bin_path).unwrap();
+        let after_sections = binary::split_sections(&after_convert).unwrap();
+        let (_, skipped_after_convert, _) = binary::decode_file_metas(after_sections.fast).unwrap();
+        assert!(!skipped_after_convert.contains_key("src/was_binary.rs"));
+        if let Some(logo_stamp) = logo_stamp {
+            assert_eq!(
+                skipped_after_convert.get("assets/logo.png").copied(),
+                Some(logo_stamp)
+            );
+        }
+
+        // Deleting a cached binary file stays clean on warm open and is dropped on
+        // the next rebuild.
+        fs::remove_file(root.join("assets/logo.png")).unwrap();
+        let warm_after_delete = Index::open(&ws).unwrap();
+        assert_eq!(warm_after_delete.refresh.parsed, 0);
+        fs::write(root.join("src/lib.rs"), "pub fn live() -> u32 { 2 }\n").unwrap();
+        let rebuilt = Index::open(&ws).unwrap();
+        assert_eq!(rebuilt.refresh.parsed, 1);
+        let rebuilt_bytes = fs::read(&bin_path).unwrap();
+        let rebuilt_sections = binary::split_sections(&rebuilt_bytes).unwrap();
+        let (_, skipped_after_rebuild, _) =
+            binary::decode_file_metas(rebuilt_sections.fast).unwrap();
+        assert!(skipped_after_rebuild.is_empty());
+        let decoded_raw = binary::decode_raw_cache(rebuilt_sections.raw).unwrap();
+        assert!(decoded_raw.skipped_binaries.is_empty());
+    }
+
+    #[test]
+    fn fast_path_validator_rejects_symlinks_and_preserves_unicode_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let outside = base.join("outside");
+        let root = base.join("repo");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(
+            outside.join("secret.rs"),
+            "pub fn leaked_secret() -> u32 { 99 }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"sym_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn safe_fn() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            root.join("src/nested/mod_a.rs"),
+            "pub fn nested_fn() -> u32 { 3 }\n",
+        )
+        .unwrap();
+        let decomposed = "src/re\u{301}sume\u{301}.rs";
+        let precomposed = "src/r\u{e9}sum\u{e9}.rs";
+        fs::write(root.join(decomposed), "pub fn unicode_fn() -> u32 { 2 }\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+
+        let ws = test_workspace(&root);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.rs"), root.join("src/ext_link.rs"))
+                .unwrap();
+            std::os::unix::fs::symlink("lib.rs", root.join("src/int_link.rs")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("ext_dir")).unwrap();
+            std::os::unix::fs::symlink("src", root.join("int_dir")).unwrap();
+        }
+
+        // Direct FastPathValidator checks: accepts normal files & Unicode paths,
+        // caches validated dirs, and strictly rejects traversal and symlinks.
+        let mut validator = FastPathValidator::new(&ws);
+        assert!(matches!(
+            validator.validate("src/lib.rs"),
+            FastPathCheck::File(_, _)
+        ));
+        assert!(matches!(
+            validator.validate("src/nested/mod_a.rs"),
+            FastPathCheck::File(_, _)
+        ));
+        assert!(matches!(
+            validator.validate(decomposed),
+            FastPathCheck::File(_, _)
+        ));
+        if ws.source_path(precomposed).is_ok() {
+            assert!(matches!(
+                validator.validate(precomposed),
+                FastPathCheck::File(_, _)
+            ));
+        }
+        assert_eq!(validator.validated_dirs.get(Path::new("src")), Some(&true));
+        assert_eq!(
+            validator.validated_dirs.get(Path::new("src/nested")),
+            Some(&true)
+        );
+        for bad in [
+            "",
+            "../outside/secret.rs",
+            "./src/lib.rs",
+            "/etc/passwd",
+            "src",
+        ] {
+            assert!(
+                matches!(validator.validate(bad), FastPathCheck::Skip),
+                "expected reject for {bad:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            for sym in [
+                "src/ext_link.rs",
+                "src/int_link.rs",
+                "ext_dir/secret.rs",
+                "int_dir/lib.rs",
+            ] {
+                assert!(
+                    matches!(validator.validate(sym), FastPathCheck::Skip),
+                    "expected symlink reject for {sym:?}"
+                );
+            }
+            assert_eq!(
+                validator.validated_dirs.get(Path::new("ext_dir")),
+                Some(&false)
+            );
+            assert_eq!(
+                validator.validated_dirs.get(Path::new("int_dir")),
+                Some(&false)
+            );
+        }
+
+        // Cold + warm `Index::open` index normal & Unicode files and never follow symlinks.
+        let fresh = Index::open(&ws).unwrap();
+        assert_eq!(fresh.refresh.parsed, 3);
+        assert!(fresh.select("safe_fn").is_ok());
+        assert!(fresh.select("nested_fn").is_ok());
+        assert!(fresh.select("unicode_fn").is_ok());
+        assert!(fresh.select("leaked_secret").is_err());
+
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(warm.refresh.reused, 3);
+        assert!(warm.select("unicode_fn").is_ok());
+        assert!(warm.select("leaked_secret").is_err());
+
+        // Swapping a previously indexed regular file OR directory for a symlink must
+        // invalidate warm open and drop those paths on rebuild.
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("src/lib.rs")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.rs"), root.join("src/lib.rs")).unwrap();
+            let after_file_swap = Index::open(&ws).unwrap();
+            assert!(!after_file_swap.files.contains_key("src/lib.rs"));
+            assert!(after_file_swap.select("safe_fn").is_err());
+            assert!(after_file_swap.select("leaked_secret").is_err());
+
+            fs::remove_dir_all(root.join("src/nested")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("src/nested")).unwrap();
+            let after_dir_swap = Index::open(&ws).unwrap();
+            assert!(!after_dir_swap.files.contains_key("src/nested/mod_a.rs"));
+            assert!(after_dir_swap.select("nested_fn").is_err());
+            assert!(after_dir_swap.select("leaked_secret").is_err());
         }
     }
 
@@ -7138,6 +7729,7 @@ mod tests {
         let mut helm_cache = Cache {
             version: VERSION,
             files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
         };
         helm_cache.files.insert(
             "chart/values.yaml".into(),
@@ -7207,6 +7799,7 @@ mod tests {
         let mut foreign_ref_cache = Cache {
             version: VERSION,
             files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
         };
         foreign_ref_cache.files.insert(
             "app.py".into(),
@@ -7270,6 +7863,7 @@ mod tests {
         let mut foreign_route_cache = Cache {
             version: VERSION,
             files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
         };
         foreign_route_cache.files.insert(
             "routes.py".into(),
@@ -7897,6 +8491,7 @@ mod rust_receiver_tests {
         let mut cache = Cache {
             version: VERSION,
             files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
         };
         cache.files.insert(
             "src/lib.rs".into(),
@@ -8530,6 +9125,7 @@ mod polyglot_graph_and_routes_tests {
         let mut cache = Cache {
             version: VERSION,
             files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
         };
         cache.files.insert(
             "src/lib.rs".into(),

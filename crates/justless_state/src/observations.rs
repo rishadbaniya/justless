@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Arg, ArgGroup, ArgMatches, Command};
@@ -14,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::capture::{Counted, source_digest};
 use crate::history::{age, human_bytes, now_ms};
 use justless_core::view_util::strip_ansi_cow as strip_ansi;
-use justless_core::workspace::{Workspace, private_dir};
+use justless_core::workspace::{Settings, Workspace, private_dir};
 
 pub fn commands() -> Vec<Command<'static>> {
     vec![
@@ -72,18 +74,347 @@ fn verify_archived(ws: &Workspace, id: &str, meta: &fs::Metadata, expected: &[u8
     Ok(())
 }
 
-/// Archives pre-serialized JSON `bytes` under their SHA-256 ID.
+const OBS_PRUNE_STATE: &str = "observations-prune-state.json";
+/// Keep at least this many newest observations (and tool-use index entries) so
+/// active-session `recall` IDs stay available even under tight byte budgets.
+const MIN_KEEP_OBSERVATIONS: usize = 32;
+/// Small byte caps (tight budgets or tests) skip the amortized fast path and
+/// scan immediately so retention stays deterministic.
+const FAST_PRUNE_MIN_BYTES: u64 = 1024 * 1024;
+/// Re-audit exact disk usage at least this often even while estimated bytes stay
+/// under `max_archive_bytes`.
+const OBS_PRUNE_AUDIT_INTERVAL: usize = 64;
+
+#[derive(Default, Serialize, Deserialize)]
+struct ObsPruneState {
+    obs_upper_bytes: u64,
+    tool_use_upper_bytes: u64,
+    writes_since_audit: usize,
+}
+
+struct StoredArchiveFile {
+    id: String,
+    file_name: String,
+    path: PathBuf,
+    size: u64,
+    modified_ns: u128,
+}
+
+#[derive(Deserialize)]
+struct ToolUseObservationRef {
+    observation: String,
+}
+
+fn load_obs_prune_state(ws: &Workspace) -> Option<ObsPruneState> {
+    let bytes = justless_core::text::read_regular(&ws.state.join(OBS_PRUNE_STATE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_obs_prune_state(ws: &Workspace, state: &ObsPruneState) {
+    let Ok(bytes) = serde_json::to_vec(state) else {
+        return;
+    };
+    let path = ws.state.join(OBS_PRUNE_STATE);
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
+    let Ok(mut temporary) = tempfile::NamedTempFile::new_in(&ws.state) else {
+        return;
+    };
+    if temporary.write_all(&bytes).is_ok() {
+        let _ = temporary.persist(&path);
+    }
+}
+
+fn is_real_state_dir(path: &std::path::Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn is_real_regular_file(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn modified_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos())
+}
+
+/// Prunes the oldest `<64-hex>.json` files under `.justless/observations/` when
+/// total bytes exceed `max_bytes`, always keeping every ID in `keep_obs` and at
+/// least `MIN_KEEP_OBSERVATIONS` newest entries. Never follows symlinks, never
+/// deletes `.gitignore` or non-observation files, and ignores benign races.
+/// Returns `(surviving_bytes, removed_observation_ids)`.
+fn prune_observations_dir(
+    ws: &Workspace,
+    max_bytes: u64,
+    keep_obs: &HashSet<&str>,
+) -> (u64, HashSet<String>) {
+    let dir = ws.state.join("observations");
+    if !is_real_state_dir(&dir) {
+        return (0, HashSet::new());
+    }
+    let Ok(listing) = fs::read_dir(&dir) else {
+        return (0, HashSet::new());
+    };
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in listing.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !is_real_regular_file(&meta) {
+            continue;
+        }
+        let size = meta.len();
+        total_bytes = total_bytes.saturating_add(size);
+        entries.push(StoredArchiveFile {
+            id: id.to_owned(),
+            file_name: name.to_owned(),
+            path,
+            size,
+            modified_ns: modified_nanos(&meta),
+        });
+    }
+    if total_bytes <= max_bytes || entries.len() <= MIN_KEEP_OBSERVATIONS {
+        return (total_bytes, HashSet::new());
+    }
+    entries.sort_unstable_by(|a, b| {
+        a.modified_ns
+            .cmp(&b.modified_ns)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    let mut remaining = entries.len();
+    let mut removed = HashSet::new();
+    for entry in entries {
+        if total_bytes <= max_bytes || remaining <= MIN_KEEP_OBSERVATIONS {
+            break;
+        }
+        if keep_obs.contains(entry.id.as_str()) {
+            continue;
+        }
+        if !fs::symlink_metadata(&entry.path).is_ok_and(|meta| is_real_regular_file(&meta)) {
+            continue;
+        }
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.size);
+                remaining = remaining.saturating_sub(1);
+                removed.insert(entry.id);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(entry.size);
+                remaining = remaining.saturating_sub(1);
+                removed.insert(entry.id);
+            }
+            Err(_) => {}
+        }
+    }
+    (total_bytes, removed)
+}
+
+/// Removes `.justless/tool-uses/<64-hex>.json` entries whose referenced
+/// observation was just pruned, then enforces the same `max_bytes` /
+/// `MIN_KEEP_OBSERVATIONS` mtime cap on `.justless/tool-uses/`. Never deletes
+/// `keep_file`, `.gitignore`, non-JSON files, or symlinks.
+fn prune_tool_uses_dir(
+    ws: &Workspace,
+    max_bytes: u64,
+    keep_file: Option<&str>,
+    removed_obs: &HashSet<String>,
+) -> u64 {
+    let dir = ws.state.join("tool-uses");
+    if !is_real_state_dir(&dir) {
+        return 0;
+    }
+    let Ok(listing) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in listing.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !is_real_regular_file(&meta) {
+            continue;
+        }
+        if !removed_obs.is_empty()
+            && keep_file != Some(name)
+            && let Ok(bytes) = justless_core::text::read_regular(&path)
+            && let Ok(tu) = serde_json::from_slice::<ToolUseObservationRef>(&bytes)
+            && removed_obs.contains(&tu.observation)
+            && fs::symlink_metadata(&path).is_ok_and(|m| is_real_regular_file(&m))
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {}
+            }
+        }
+        let size = meta.len();
+        total_bytes = total_bytes.saturating_add(size);
+        entries.push(StoredArchiveFile {
+            id: id.to_owned(),
+            file_name: name.to_owned(),
+            path,
+            size,
+            modified_ns: modified_nanos(&meta),
+        });
+    }
+    if total_bytes <= max_bytes || entries.len() <= MIN_KEEP_OBSERVATIONS {
+        return total_bytes;
+    }
+    entries.sort_unstable_by(|a, b| {
+        a.modified_ns
+            .cmp(&b.modified_ns)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    let mut remaining = entries.len();
+    for entry in entries {
+        if total_bytes <= max_bytes || remaining <= MIN_KEEP_OBSERVATIONS {
+            break;
+        }
+        if keep_file == Some(entry.file_name.as_str()) {
+            continue;
+        }
+        if !fs::symlink_metadata(&entry.path).is_ok_and(|meta| is_real_regular_file(&meta)) {
+            continue;
+        }
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.size);
+                remaining = remaining.saturating_sub(1);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(entry.size);
+                remaining = remaining.saturating_sub(1);
+            }
+            Err(_) => {}
+        }
+    }
+    total_bytes
+}
+
+/// Amortized size-bounded retention across `.justless/observations/` and
+/// `.justless/tool-uses/`. Stays O(1) on normal calls via
+/// `.justless/observations-prune-state.json` and runs an exact scan whenever
+/// estimated bytes exceed `max_archive_bytes`, every `OBS_PRUNE_AUDIT_INTERVAL`
+/// writes, or under small caps (`< FAST_PRUNE_MIN_BYTES`). Fail-silent so a
+/// benign pruning race or unreadable settings file never fails `archive()`.
+fn maybe_prune_observations_keeping(
+    ws: &Workspace,
+    keep_obs: &HashSet<&str>,
+    keep_tool_use_file: Option<&str>,
+    added_obs_bytes: u64,
+    added_tool_use_bytes: u64,
+) {
+    let max_bytes = ws.settings().map_or_else(
+        |_| Settings::default().max_archive_bytes,
+        |settings| settings.max_archive_bytes,
+    );
+    if max_bytes >= FAST_PRUNE_MIN_BYTES
+        && let Some(mut state) = load_obs_prune_state(ws)
+        && state.writes_since_audit < OBS_PRUNE_AUDIT_INTERVAL
+    {
+        let next_obs = state.obs_upper_bytes.saturating_add(added_obs_bytes);
+        let next_tool_uses = state
+            .tool_use_upper_bytes
+            .saturating_add(added_tool_use_bytes);
+        if next_obs <= max_bytes && next_tool_uses <= max_bytes {
+            state.obs_upper_bytes = next_obs;
+            state.tool_use_upper_bytes = next_tool_uses;
+            state.writes_since_audit += 1;
+            save_obs_prune_state(ws, &state);
+            return;
+        }
+    }
+    let (obs_bytes, removed_obs) = prune_observations_dir(ws, max_bytes, keep_obs);
+    let tool_use_bytes = prune_tool_uses_dir(ws, max_bytes, keep_tool_use_file, &removed_obs);
+    save_obs_prune_state(
+        ws,
+        &ObsPruneState {
+            obs_upper_bytes: obs_bytes,
+            tool_use_upper_bytes: tool_use_bytes,
+            writes_since_audit: 0,
+        },
+    );
+}
+
+fn maybe_prune_observations(
+    ws: &Workspace,
+    keep_obs_id: Option<&str>,
+    keep_tool_use_file: Option<&str>,
+    added_obs_bytes: u64,
+    added_tool_use_bytes: u64,
+) {
+    let mut keep_obs = HashSet::new();
+    if let Some(id) = keep_obs_id {
+        keep_obs.insert(id);
+    }
+    maybe_prune_observations_keeping(
+        ws,
+        &keep_obs,
+        keep_tool_use_file,
+        added_obs_bytes,
+        added_tool_use_bytes,
+    );
+}
+
+/// Archives pre-serialized JSON `bytes` under their SHA-256 ID, returning
+/// `(id, newly_written_bytes)` without triggering retention pruning.
 ///
 /// Idempotent fast-path: when `<id>.json` already exists on disk, verifies its
 /// containment, size and exact bytes without rewriting or re-parsing JSON.
-fn archive_serialized(ws: &Workspace, bytes: &[u8]) -> Result<String> {
+fn archive_serialized_inner(ws: &Workspace, bytes: &[u8]) -> Result<(String, u64)> {
     let id = source_digest(bytes);
     let directory = ws.state.join("observations");
     let path = directory.join(format!("{id}.json"));
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
             verify_archived(ws, &id, &meta, bytes)?;
-            return Ok(id);
+            return Ok((id, 0));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -93,14 +424,26 @@ fn archive_serialized(ws: &Workspace, bytes: &[u8]) -> Result<String> {
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
     temporary.write_all(bytes)?;
     match temporary.persist_noclobber(&path) {
-        Ok(_) => Ok(id),
+        Ok(_) => Ok((id, bytes.len() as u64)),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(&path)?;
             verify_archived(ws, &id, &meta, bytes)?;
-            Ok(id)
+            Ok((id, 0))
         }
         Err(error) => Err(error.error.into()),
     }
+}
+
+/// Archives pre-serialized JSON `bytes` under their SHA-256 ID.
+///
+/// Idempotent fast-path: when `<id>.json` already exists on disk, verifies its
+/// containment, size and exact bytes without rewriting or re-parsing JSON.
+fn archive_serialized(ws: &Workspace, bytes: &[u8]) -> Result<String> {
+    let (id, added) = archive_serialized_inner(ws, bytes)?;
+    if added > 0 {
+        maybe_prune_observations(ws, Some(&id), None, added, 0);
+    }
+    Ok(id)
 }
 
 pub fn archive(ws: &Workspace, value: &Value) -> Result<String> {
@@ -275,10 +618,10 @@ pub fn archive_tool_use(
     let directory = ws.state.join("tool-uses");
     private_dir(&directory)?;
     let bytes = serde_json::to_vec(content)?;
-    let observation = archive_serialized(ws, &bytes)?;
+    let (observation, obs_added) = archive_serialized_inner(ws, &bytes)?;
     let entry = ToolUse {
         id: id.to_owned(),
-        observation,
+        observation: observation.clone(),
         tool: call.tool.to_owned(),
         call: call.summary.to_owned(),
         input: input_text(call.input),
@@ -286,11 +629,27 @@ pub fn archive_tool_use(
         is_error,
         first_seen_ms: now_ms(),
     };
+    let entry_bytes = serde_json::to_vec(&entry)?;
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-    serde_json::to_writer(&mut temporary, &entry)?;
+    temporary.write_all(&entry_bytes)?;
     match temporary.persist_noclobber(&path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Ok(_) => {
+            let keep_tool_use = path.file_name().and_then(|name| name.to_str());
+            maybe_prune_observations(
+                ws,
+                Some(&observation),
+                keep_tool_use,
+                obs_added,
+                entry_bytes.len() as u64,
+            );
+            Ok(true)
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            if obs_added > 0 {
+                maybe_prune_observations(ws, Some(&observation), None, obs_added, 0);
+            }
+            Ok(false)
+        }
         Err(error) => Err(error.error.into()),
     }
 }
@@ -2106,6 +2465,8 @@ fn mask_request(
     }
     let count = changes.len();
     let mut redactor: Option<Option<&justless_core::redact::Redactor>> = None;
+    let mut archived_bytes = 0u64;
+    let mut keep_obs_owned: Vec<String> = Vec::new();
     for (path, change) in changes {
         let original = request.pointer_mut(path).context("missing result field")?;
         let (before_bytes, next) = match change {
@@ -2118,7 +2479,9 @@ fn mask_request(
                 // Serialize once and archive BEFORE replacing so recall reproduces the exact original.
                 let serialized = serde_json::to_vec(original)?;
                 debug_assert_eq!(serialized.len(), bytes);
-                let id = archive_serialized(ws, &serialized)?;
+                let (id, added) = archive_serialized_inner(ws, &serialized)?;
+                archived_bytes = archived_bytes.saturating_add(added);
+                keep_obs_owned.push(id.clone());
                 let redactor =
                     *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
                 let stub = build_stub(original, kind, &id, bytes, redactor, superseded)?;
@@ -2127,6 +2490,10 @@ fn mask_request(
         };
         saved_bytes += before_bytes as i128 - json_len(&next)? as i128;
         *original = next;
+    }
+    if archived_bytes > 0 {
+        let keep_obs: HashSet<&str> = keep_obs_owned.iter().map(String::as_str).collect();
+        maybe_prune_observations_keeping(ws, &keep_obs, None, archived_bytes, 0);
     }
     Ok((count, saved_bytes))
 }
@@ -3671,5 +4038,311 @@ mod tests {
             req["messages"][1]["content"][3]["result"]["type"],
             "error-text"
         );
+    }
+
+    fn set_file_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    fn observation_files(ws: &Workspace) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        let Ok(listing) = fs::read_dir(ws.state.join("observations")) else {
+            return out;
+        };
+        for entry in listing.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id))
+                && let Ok(meta) = fs::symlink_metadata(entry.path())
+                && is_real_regular_file(&meta)
+            {
+                out.push((id.to_owned(), meta.len()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn tool_use_files(ws: &Workspace) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        let Ok(listing) = fs::read_dir(ws.state.join("tool-uses")) else {
+            return out;
+        };
+        for entry in listing.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.strip_suffix(".json").is_some_and(valid_id)
+                && let Ok(meta) = fs::symlink_metadata(entry.path())
+                && is_real_regular_file(&meta)
+            {
+                out.push((name, meta.len()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn observation_retention_prunes_oldest_within_budget_and_preserves_recent_and_non_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root: root.clone(),
+        };
+        // Each JSON string payload below serializes to ~100 bytes; 36 fit inside
+        // 3,700 bytes (> MIN_KEEP_OBSERVATIONS = 32), while 40 exceed it.
+        fs::write(root.join(".justless.toml"), "max_archive_bytes = 3700\n").unwrap();
+
+        let base_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let mut records: Vec<(String, Value)> = Vec::new();
+        for i in 0..40usize {
+            let payload = json!(format!("obs-{i:03}-{}", "x".repeat(88)));
+            let id = archive(&ws, &payload).unwrap();
+            let blob = ws.state.join("observations").join(format!("{id}.json"));
+            set_file_mtime(
+                &blob,
+                base_time + std::time::Duration::from_secs(i as u64 * 5),
+            );
+            records.push((id, payload));
+        }
+
+        // Plant non-observation files and a symlink inside `.justless/observations/`
+        // to ensure pruning never deletes non-JSON/.gitignore files or follows symlinks.
+        let obs_dir = ws.state.join("observations");
+        fs::write(obs_dir.join(".gitignore"), "*\n").unwrap();
+        fs::write(obs_dir.join("notes.txt"), "keep me").unwrap();
+        fs::write(obs_dir.join("custom.json"), "{\"keep\":true}").unwrap();
+        let outside = root.join("outside_target.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let fake_sym_name = format!("{}.json", "a".repeat(64));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, obs_dir.join(&fake_sym_name)).unwrap();
+
+        // Archive one more entry (newest) to trigger retention with deterministic mtimes.
+        let newest_payload = json!(format!("obs-newest-{}", "y".repeat(85)));
+        let newest_id = archive(&ws, &newest_payload).unwrap();
+        records.push((newest_id.clone(), newest_payload));
+
+        let survivors = observation_files(&ws);
+        let total_bytes: u64 = survivors.iter().map(|(_, len)| *len).sum();
+        assert!(
+            total_bytes <= 3700,
+            "surviving bytes ({total_bytes}) must fit within max_archive_bytes (3700)"
+        );
+        assert!(
+            survivors.len() >= MIN_KEEP_OBSERVATIONS,
+            "at least {MIN_KEEP_OBSERVATIONS} observations must survive, got {}",
+            survivors.len()
+        );
+        let survivor_ids: HashSet<&str> = survivors.iter().map(|(id, _)| id.as_str()).collect();
+        // Oldest entries were pruned, newly archived ID and recent entries survived.
+        assert!(!survivor_ids.contains(records[0].0.as_str()));
+        assert!(!survivor_ids.contains(records[1].0.as_str()));
+        assert!(survivor_ids.contains(newest_id.as_str()));
+        for (id, expected) in records.iter().rev().take(MIN_KEEP_OBSERVATIONS) {
+            assert!(survivor_ids.contains(id.as_str()), "missing recent {id}");
+            assert_eq!(&recover(&ws, id).unwrap(), expected);
+        }
+        // Every surviving observation recovers byte-exact.
+        let by_id: HashMap<&str, &Value> = records
+            .iter()
+            .map(|(id, value)| (id.as_str(), value))
+            .collect();
+        for (id, _) in &survivors {
+            assert_eq!(&recover(&ws, id).unwrap(), by_id[id.as_str()]);
+        }
+        // Non-observation files and symlinks remain untouched.
+        assert_eq!(
+            fs::read_to_string(obs_dir.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        assert_eq!(
+            fs::read_to_string(obs_dir.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(
+            fs::read_to_string(obs_dir.join("custom.json")).unwrap(),
+            "{\"keep\":true}"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(obs_dir.join(&fake_sym_name))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Even when `max_archive_bytes` is smaller than 32 entries, retention keeps
+        // the most recent `MIN_KEEP_OBSERVATIONS` (32) entries plus the newest ID.
+        fs::write(root.join(".justless.toml"), "max_archive_bytes = 500\n").unwrap();
+        let extra_payload = json!(format!("obs-extra-{}", "z".repeat(86)));
+        let extra_id = archive(&ws, &extra_payload).unwrap();
+        let after_tight = observation_files(&ws);
+        assert_eq!(after_tight.len(), MIN_KEEP_OBSERVATIONS);
+        assert_eq!(recover(&ws, &extra_id).unwrap(), extra_payload);
+    }
+
+    #[test]
+    fn tool_use_retention_cleans_dangling_entries_and_bounds_tool_uses_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root: root.clone(),
+        };
+        fs::write(root.join(".justless.toml"), "max_archive_bytes = 500\n").unwrap();
+
+        let base_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let mut archived: Vec<(String, String, Value)> = Vec::new();
+        for i in 0..38usize {
+            let tu_id = format!("toolu_ret_{i:03}");
+            let payload = json!(format!("tool-output-{i:03}-{}", "q".repeat(120)));
+            let call = ToolCall {
+                id: &tu_id,
+                tool: "Read",
+                summary: "src/lib.rs",
+                input: &json!({"file_path": "src/lib.rs", "index": i}),
+            };
+            assert!(archive_tool_use(&ws, &call, &payload, false).unwrap());
+            let obs_id = source_digest(&serde_json::to_vec(&payload).unwrap());
+            let when = base_time + std::time::Duration::from_secs(i as u64 * 5);
+            set_file_mtime(
+                &ws.state.join("observations").join(format!("{obs_id}.json")),
+                when,
+            );
+            set_file_mtime(&tool_use_path(&ws, &tu_id), when);
+            archived.push((tu_id, obs_id, payload));
+        }
+
+        // One final archive with current mtime triggers deterministic pruning.
+        let latest_tu = "toolu_ret_latest";
+        let latest_payload = json!(format!("tool-output-latest-{}", "w".repeat(120)));
+        let latest_call = ToolCall {
+            id: latest_tu,
+            tool: "Read",
+            summary: "src/main.rs",
+            input: &json!({"file_path": "src/main.rs"}),
+        };
+        assert!(archive_tool_use(&ws, &latest_call, &latest_payload, false).unwrap());
+
+        assert_eq!(observation_files(&ws).len(), MIN_KEEP_OBSERVATIONS);
+        assert_eq!(tool_use_files(&ws).len(), MIN_KEEP_OBSERVATIONS);
+        // No surviving `tool-use` points at a pruned observation.
+        let listed = tool_uses(&ws).unwrap();
+        assert_eq!(listed.len(), MIN_KEEP_OBSERVATIONS);
+        assert!(listed.iter().any(|entry| entry.id == latest_tu));
+        for entry in &listed {
+            recover(&ws, &entry.observation).unwrap();
+        }
+
+        // Deduplicated tool-uses (all referencing the same small observation) still
+        // get pruned cleanly when `.justless/tool-uses/` alone exceeds `max_archive_bytes`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().canonicalize().unwrap();
+        let ws2 = Workspace {
+            state: root2.join(".justless"),
+            cwd: root2.clone(),
+            origin: root2.clone(),
+            root: root2.clone(),
+        };
+        fs::write(root2.join(".justless.toml"), "max_archive_bytes = 512\n").unwrap();
+        let shared = json!("ok");
+        for i in 0..38usize {
+            let tu_id = format!("toolu_dup_{i:03}");
+            let call = ToolCall {
+                id: &tu_id,
+                tool: "Bash",
+                summary: "echo ok",
+                input: &json!({"command": format!("echo ok {i}")}),
+            };
+            assert!(archive_tool_use(&ws2, &call, &shared, false).unwrap());
+            set_file_mtime(
+                &tool_use_path(&ws2, &tu_id),
+                base_time + std::time::Duration::from_secs(i as u64 * 5),
+            );
+        }
+        let newest_dup = "toolu_dup_newest";
+        let call = ToolCall {
+            id: newest_dup,
+            tool: "Bash",
+            summary: "echo ok",
+            input: &json!({"command": "echo newest"}),
+        };
+        assert!(archive_tool_use(&ws2, &call, &shared, false).unwrap());
+        assert_eq!(observation_files(&ws2).len(), 1);
+        assert_eq!(tool_use_files(&ws2).len(), MIN_KEEP_OBSERVATIONS);
+        assert!(tool_uses(&ws2).unwrap().iter().any(|e| e.id == newest_dup));
+    }
+
+    #[test]
+    fn observation_pruning_throttles_in_o1_under_large_budget_and_survives_bad_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root: root.clone(),
+        };
+
+        // First write initializes `.justless/observations-prune-state.json`.
+        let v1 = json!("first payload");
+        let id1 = archive(&ws, &v1).unwrap();
+        let st1 = load_obs_prune_state(&ws).expect("prune state saved");
+        assert_eq!(st1.writes_since_audit, 0);
+        assert_eq!(
+            st1.obs_upper_bytes,
+            serde_json::to_vec(&v1).unwrap().len() as u64
+        );
+
+        // Next writes use the O(1) amortized counter without re-auditing.
+        let v2 = json!("second payload");
+        let id2 = archive(&ws, &v2).unwrap();
+        let st2 = load_obs_prune_state(&ws).unwrap();
+        assert_eq!(st2.writes_since_audit, 1);
+        assert_eq!(
+            st2.obs_upper_bytes,
+            st1.obs_upper_bytes + serde_json::to_vec(&v2).unwrap().len() as u64
+        );
+
+        // Reaching `OBS_PRUNE_AUDIT_INTERVAL` forces a fresh exact audit and resets to 0.
+        save_obs_prune_state(
+            &ws,
+            &ObsPruneState {
+                obs_upper_bytes: st2.obs_upper_bytes,
+                tool_use_upper_bytes: 0,
+                writes_since_audit: OBS_PRUNE_AUDIT_INTERVAL,
+            },
+        );
+        let v3 = json!("third payload");
+        let id3 = archive(&ws, &v3).unwrap();
+        let st3 = load_obs_prune_state(&ws).unwrap();
+        assert_eq!(st3.writes_since_audit, 0);
+        assert_eq!(
+            st3.obs_upper_bytes,
+            st2.obs_upper_bytes + serde_json::to_vec(&v3).unwrap().len() as u64
+        );
+
+        // Broken `.justless.toml` never fails `archive()`; falls back cleanly.
+        fs::write(
+            root.join(".justless.toml"),
+            "max_archive_bytes = \"oops\"\n",
+        )
+        .unwrap();
+        let v4 = json!("survives invalid settings");
+        let id4 = archive(&ws, &v4).unwrap();
+        assert_eq!(recover(&ws, &id1).unwrap(), v1);
+        assert_eq!(recover(&ws, &id2).unwrap(), v2);
+        assert_eq!(recover(&ws, &id3).unwrap(), v3);
+        assert_eq!(recover(&ws, &id4).unwrap(), v4);
     }
 }
