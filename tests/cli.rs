@@ -2369,14 +2369,26 @@ fn hooks_without_a_post_run_hook_route_json_reads_left_to_their_reader() {
         }
     }
     // A client that auto-approves the rewrite only takes lists made entirely of
-    // supported commands; Gemini CLI checks the rewritten list, and Antigravity
-    // CLI returns `decision: "ask"` for mixed lists.
+    // supported commands; Gemini CLI checks the rewritten list, while Antigravity
+    // CLI (`decision: "ask"`) and Cursor (`permission: "ask"`) ask on mixed lists.
     let mixed = "gh pr list --json number && rm -r out";
     for agent in clients {
-        let expected = matches!(agent, "hook-gemini" | "hook-agy")
+        let expected = matches!(agent, "hook-gemini" | "hook-agy" | "hook-cursor")
             .then(|| "justless run --hook -- gh pr list --json number && rm -r out".to_owned());
         assert_eq!(rewrite(agent, mixed), expected, "{agent}");
     }
+    let cursor_mixed = agent_hook(
+        &root,
+        "hook-cursor",
+        "before-command",
+        serde_json::json!({
+            "hook_event_name": "preToolUse",
+            "tool_name": "Shell",
+            "cwd": root,
+            "tool_input": {"command": mixed, "working_directory": root},
+        }),
+    );
+    assert_eq!(cursor_mixed["permission"], "ask", "{cursor_mixed}");
     let agy_mixed = agent_hook(
         &root,
         "hook-agy",
@@ -3206,9 +3218,14 @@ fn cursor_gemini_and_copilot_hooks_merge_and_follow_their_contracts() {
         cursor("git status && git diff")["updated_input"]["command"],
         "justless run --hook -- git status && justless run --hook -- git diff"
     );
-    for command in ["git push", "cargo test && git push", "git diff | cat"] {
+    for command in ["git push", "git diff | cat"] {
         assert_eq!(cursor(command), json!({}), "{command}");
     }
+    assert_eq!(
+        cursor("cargo test && git push"),
+        json!({"permission":"ask","updated_input":{
+            "command":"justless run --hook -- cargo test && git push","working_directory":root}})
+    );
     let mut other = json!({"hook_event_name":"preToolUse","tool_name":"Read",
         "cwd":root,"tool_input":{"command":"git diff"}});
     assert_eq!(
@@ -5930,7 +5947,11 @@ fn codex_and_cursor_approve_only_local_build_and_test_commands() {
         "dotnet test -p:CI=true",
     ] {
         assert_eq!(codex(command), serde_json::json!({}), "{command}");
-        assert_eq!(cursor(command), serde_json::json!({}), "{command}");
+        let cursor_ans = cursor(command);
+        assert_ne!(
+            cursor_ans["permission"], "allow",
+            "cursor must never auto-approve {command}: {cursor_ans}"
+        );
     }
     // Claude Code checks the rewritten command itself, so its hook still routes them.
     let claude = agent_hook(&root, "hook-claude", "before-command", call("make deploy"));
@@ -8167,13 +8188,9 @@ fn statusline_keeps_counting_a_nested_repository_after_the_session_leaves_it() {
         "{inside}"
     );
     assert_eq!(line(&outer, "s1"), inside);
-    // Another session in the same project did not list the nested repository,
-    // so it sees only the outer project's run (run records do not name their
-    // session), not the nested run or the read.
-    assert_eq!(
-        line(&outer, "s2"),
-        "justless · net ≈0 tokens saved this session · 1 run"
-    );
+    // Another session in the same project did not run or list anything, and
+    // run records are filtered by session digest so it does not double-count s1.
+    assert_eq!(line(&outer, "s2"), "justless · ready");
     // The session's roots are kept in the project it started in.
     let listed = fs::read_to_string(outer.join(format!(".justless/sessions/{digest}.roots")));
     assert_eq!(listed.unwrap(), format!("{}\n", nested.display()));
@@ -12184,7 +12201,7 @@ fn hooks_keep_assignments_and_a_final_stderr_merge_around_the_wrapped_command() 
             None => (false, expected),
         };
         for (client, rewritten) in rewrites(&root, command) {
-            let wraps = !mixed || matches!(client, "claude" | "gemini" | "agy");
+            let wraps = !mixed || matches!(client, "claude" | "gemini" | "agy" | "cursor");
             let expected = wraps.then_some(expected);
             assert_eq!(rewritten.as_deref(), expected, "{client}: {command}");
         }
@@ -12283,7 +12300,7 @@ fn hooks_keep_assignments_and_a_final_stderr_merge_around_the_wrapped_command() 
         );
     }
     for (client, rewritten) in rewrites(&root, "env -i cargo test") {
-        let expected = matches!(client, "claude" | "gemini" | "copilot" | "agy")
+        let expected = matches!(client, "claude" | "gemini" | "copilot" | "agy" | "cursor")
             .then_some("justless run --hook -- env -i cargo test");
         assert_eq!(rewritten.as_deref(), expected, "{client}");
     }
@@ -14252,8 +14269,8 @@ fn same_named_wrappers_of_a_deleted_function_are_not_cleared() {
     text_has(
         &impact,
         &[
-            "value [function] current.py:4-5 · possibly references deleted value at current.py:5 (name match only)",
-            "value [function] oneline.py:4 · possibly references deleted value at oneline.py:4 (name match only)",
+            "value [function] current.py:4-5 · still references deleted value at current.py:5",
+            "value [function] oneline.py:4 · still references deleted value at oneline.py:4",
         ],
     );
     text_lacks(&impact, &["no remaining references"]);

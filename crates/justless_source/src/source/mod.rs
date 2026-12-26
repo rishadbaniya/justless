@@ -3503,9 +3503,9 @@ mod tests {
             go_out.contains("function run  (id string) error\n"),
             "{go_out}"
         );
-        // Receiver `(i *Item)` is preserved untouched.
+        // Receiver `(i *Item)` is preserved untouched, and the method is qualified with its owner.
         assert!(
-            go_out.contains("method Save  func (i *Item) Save() error\n"),
+            go_out.contains("method Item::Save  func (i *Item) Save() error\n"),
             "{go_out}"
         );
     }

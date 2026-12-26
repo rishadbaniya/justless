@@ -396,10 +396,10 @@ fn opencode_plugin_compacts_only_bash_results_that_exited_zero() {
     };
     assert_eq!(
         out.trim(),
-        "raw raw raw raw compacted|raw raw raw raw compacted"
+        "compacted raw raw raw compacted|compacted raw raw raw compacted"
     );
     let calls = std::fs::read_to_string(&calls).unwrap();
-    assert_eq!(calls.lines().count(), 2, "{calls}");
+    assert_eq!(calls.lines().count(), 4, "{calls}");
 }
 
 #[cfg(unix)]

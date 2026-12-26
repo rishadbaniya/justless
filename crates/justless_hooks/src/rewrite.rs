@@ -442,6 +442,16 @@ pub fn explain(workspace: &Workspace, agent: Agent, mode: &str, command: &str) -
                         .into(),
                 )
             }
+            Agent::Cursor
+                if answer
+                    .as_ref()
+                    .and_then(|a| a["permission"].as_str())
+                    == Some("ask") =>
+            {
+                lines.push(
+                    "Permission: the hook asks Cursor to confirm the rewrite.".into(),
+                )
+            }
             Agent::Codex | Agent::Cursor | Agent::Agy => lines.push(format!(
                 "Permission: the hook allows the rewrite, and {client} runs it without asking."
             )),

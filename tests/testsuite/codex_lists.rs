@@ -375,8 +375,9 @@ fn codex_rewrites_lists_of_reads_and_supported_commands_only() {
     assert_eq!(lab.rewrite("claude", "cargo test 2>&1 | tail -n 20"), None);
     assert_eq!(lab.rewrite("claude", "rg -n fn src | head"), None);
     assert_eq!(
-        lab.rewrite("cursor", "cat notes.md && git status"),
-        None,
+        lab.rewrite("cursor", "cat notes.md && git status")
+            .as_deref(),
+        Some("cat notes.md && justless run --hook -- git status"),
         "cursor"
     );
 }

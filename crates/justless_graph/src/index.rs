@@ -1470,6 +1470,52 @@ impl Index {
                                                         .map(|id| (id, false))
                                                 })
                                                 .flatten()
+                                        })
+                                        .or_else(|| {
+                                            // Kotlin JVM file facade (`BillingKt.applyTax` -> `Billing.kt::applyTax`).
+                                            if family != Grammar::Java {
+                                                return None;
+                                            }
+                                            let seg =
+                                                qualifier.rsplit('.').next().unwrap_or(qualifier);
+                                            let stem = seg.strip_suffix("Kt")?;
+                                            if stem.is_empty() {
+                                                return None;
+                                            }
+                                            let mut found = Vec::new();
+                                            for &unit_file in units_by_family
+                                                .get(&Grammar::Java)
+                                                .into_iter()
+                                                .flatten()
+                                            {
+                                                let path = Path::new(unit_file);
+                                                if path.extension().and_then(|e| e.to_str())
+                                                    != Some("kt")
+                                                {
+                                                    continue;
+                                                }
+                                                let Some(file_stem) =
+                                                    path.file_stem().and_then(|s| s.to_str())
+                                                else {
+                                                    continue;
+                                                };
+                                                if !file_stem.eq_ignore_ascii_case(stem) {
+                                                    continue;
+                                                }
+                                                let Some(&(_, unit_origin, unit_facts)) =
+                                                    units.get(unit_file)
+                                                else {
+                                                    continue;
+                                                };
+                                                for (idx, def) in
+                                                    unit_facts.definitions.iter().enumerate()
+                                                {
+                                                    if def.name == name && def.path == name {
+                                                        found.push(unit_origin + idx);
+                                                    }
+                                                }
+                                            }
+                                            unique(found.into_iter()).map(|id| (id, false))
                                         });
                                         member.or_else(|| {
                                             if reference.kind == Kind::Reference {

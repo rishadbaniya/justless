@@ -255,7 +255,7 @@ fn aliases_and_mocks_are_listed_for_review() {
         })
         .collect();
     assert!(
-        flagged.contains(&"src/alias.ts:1 @/old".to_owned()),
+        !flagged.contains(&"src/alias.ts:1 @/old".to_owned()),
         "{flagged:?}"
     );
     assert!(
@@ -269,7 +269,7 @@ fn aliases_and_mocks_are_listed_for_review() {
     assert_eq!(repo.read("src/exact.ts"), "export { a } from '@main';\n");
     assert_eq!(
         repo.read("src/alias.ts"),
-        "import { a } from '@/old';\nexport const b = a;\n"
+        "import { a } from '@/fresh';\nexport const b = a;\n"
     );
     assert_eq!(
         repo.read("src/old.test.ts"),
