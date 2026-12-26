@@ -49,17 +49,22 @@ fn is_compacted(text: &str) -> bool {
         || (text.contains("[justless recall ") && RECALL_MARKER.is_match(text))
 }
 
-fn has_tool_error(metadata: &Value) -> bool {
+fn has_bash_tool_error(metadata: &Value) -> bool {
     let Some(map) = metadata.as_object() else {
         return false;
     };
-    if map.get("error").is_some_and(truthy)
+    map.get("error").is_some_and(truthy)
         || map.get("isError").is_some_and(truthy)
         || map.get("truncated") == Some(&Value::Bool(true))
-    {
+}
+
+fn has_tool_error(metadata: &Value) -> bool {
+    if has_bash_tool_error(metadata) {
         return true;
     }
-    map.get("exit")
+    metadata
+        .as_object()
+        .and_then(|map| map.get("exit"))
         .and_then(Value::as_i64)
         .is_some_and(|code| code != 0)
 }
@@ -116,16 +121,23 @@ fn after_bash(
     structured: &Value,
     session_id: Option<&str>,
 ) -> Option<String> {
-    if has_tool_error(metadata)
+    if has_bash_tool_error(metadata)
         || metadata["status"].as_str() == Some("running")
-        || structured["exitCode"]
-            .as_i64()
-            .is_some_and(|code| code != 0)
         || !structured["shellID"].is_null()
         || structured["truncated"] == Value::Bool(true)
     {
         return None;
     }
+    let parse_exit = |value: &Value| -> Option<Option<i32>> {
+        if value.is_null() {
+            return Some(None);
+        }
+        let code = value.as_i64().and_then(|n| i32::try_from(n).ok())?;
+        Some(Some(code))
+    };
+    let structured_exit = parse_exit(&structured["exitCode"])?;
+    let metadata_exit = parse_exit(&metadata["exit"])?;
+    let exit_code = structured_exit.or(metadata_exit);
     let command = args["command"].as_str()?;
     if runs_configured_justless(command) {
         return None;
@@ -136,16 +148,20 @@ fn after_bash(
         .filter(|s| !s.is_empty())
         .map(|dir| resolve_path(cwd, dir))
         .unwrap_or_else(|| cwd.to_path_buf());
+    let mut tool_response = json!({
+        "stdout": output,
+        "stderr": "",
+        "interrupted": false,
+        "isImage": false,
+    });
+    if let Some(code) = exit_code {
+        tool_response["exitCode"] = json!(code);
+    }
     let mut payload = json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
         "tool_input": { "command": command },
-        "tool_response": {
-            "stdout": output,
-            "stderr": "",
-            "interrupted": false,
-            "isImage": false,
-        },
+        "tool_response": tool_response,
         "cwd": bash_cwd.display().to_string(),
     });
     if let Some(id) = session_id {
@@ -852,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn after_bash_rejects_failed_running_or_truncated_metadata_and_honors_workdir() {
+    fn after_bash_rejects_tool_errors_and_compacts_failed_commands_with_exit_status() {
         let (_dir, ws) = test_ws();
         fs::create_dir_all(ws.root.join("sub")).unwrap();
         let mut matches = String::new();
@@ -863,11 +879,15 @@ mod tests {
             );
         }
 
+        // Tool/execution errors, running shells, truncated output, and malformed
+        // exit fields still pass through untouched.
         for (metadata, structured) in [
-            (json!({ "exit": 1 }), json!(null)),
             (json!({ "error": "failed" }), json!(null)),
+            (json!({ "isError": true }), json!(null)),
+            (json!({ "truncated": true }), json!(null)),
             (json!({ "status": "running" }), json!(null)),
-            (json!({}), json!({ "exitCode": 2 })),
+            (json!({ "exit": "bad" }), json!(null)),
+            (json!({}), json!({ "exitCode": "bad" })),
             (json!({}), json!({ "exitCode": 0, "shellID": "bg-1" })),
             (json!({}), json!({ "exitCode": 0, "truncated": true })),
         ] {
@@ -889,6 +909,92 @@ mod tests {
                 "metadata={metadata} structured={structured}"
             );
         }
+
+        // Non-zero shell exit codes with real stdout/stderr DO compact and preserve
+        // exact exit status in both the footer and the run record (v1 & v2).
+        let mut cargo_fail = String::from("running 180 tests\n");
+        for i in 1..=179 {
+            let _ = writeln!(cargo_fail, "test suite::case_{i:03} ... ok");
+        }
+        cargo_fail.push_str(
+            "test suite::fails_checkout ... FAILED\n\n\
+             failures:\n\n\
+             ---- suite::fails_checkout stdout ----\n\
+             thread 'suite::fails_checkout' panicked at src/big.rs:10:5:\n\
+             assertion `left == right` failed\n  left: 42\n right: 0\n\n\
+             failures:\n    suite::fails_checkout\n\n\
+             test result: FAILED. 179 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s\n",
+        );
+        assert!(cargo_fail.len() > 4_096);
+
+        // v1 shape (`metadata.exit = 101`)
+        let v1_fail = hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": ws.root,
+                "tool": "bash",
+                "input": { "command": "cargo test" },
+                "output": cargo_fail,
+                "metadata": { "exit": 101 },
+            }),
+        );
+        let v1_out = v1_fail["output"]
+            .as_str()
+            .expect("failing cargo test should compact in v1");
+        assert!(v1_out.contains("suite::fails_checkout"), "{v1_out}");
+        assert!(v1_out.contains("· exit 101]"), "{v1_out}");
+        assert!(v1_out.len() * 2 < cargo_fail.len(), "{v1_out}");
+
+        // v2 shape (`structured_output.exitCode = 1`) for failing pytest
+        let mut pytest_fail = String::new();
+        for i in 1..=140 {
+            let _ = writeln!(pytest_fail, "tests/test_item_{i:03}.py::test_ok PASSED");
+        }
+        pytest_fail.push_str(
+            "tests/test_billing.py::test_discount FAILED\n\n\
+             =================================== FAILURES ===================================\n\
+             ________________________________ test_discount _________________________________\n\n\
+             >       assert total == 100\n\
+             E       assert 90 == 100\n\n\
+             tests/test_billing.py:14: AssertionError\n\
+             =========================== short test summary info ============================\n\
+             FAILED tests/test_billing.py::test_discount - assert 90 == 100\n\
+             1 failed, 140 passed in 1.23s\n",
+        );
+        assert!(pytest_fail.len() > 4_096);
+        let v2_fail = hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": ws.root,
+                "tool": "shell",
+                "input": { "command": "pytest -v" },
+                "output": pytest_fail,
+                "metadata": { "exit": 1 },
+                "structured_output": { "exitCode": 1, "truncated": false },
+            }),
+        );
+        let v2_out = v2_fail["output"]
+            .as_str()
+            .expect("failing pytest should compact in v2");
+        assert!(v2_out.contains("test_discount"), "{v2_out}");
+        assert!(v2_out.contains("· exit 1]"), "{v2_out}");
+        assert!(v2_out.len() * 2 < pytest_fail.len(), "{v2_out}");
+
+        // `record.json` persists the exact non-zero exit status.
+        let run_id = v1_out
+            .split("[justless ")
+            .nth(1)
+            .unwrap()
+            .split([' ', ']'])
+            .next()
+            .unwrap();
+        let rec: Value = serde_json::from_slice(
+            &fs::read(ws.state.join("runs").join(run_id).join("record.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec["status"], 101, "{rec}");
 
         // `workdir` inside workspace compacts normally, while outside workspace passes through.
         let in_sub = hook(
@@ -923,5 +1029,14 @@ mod tests {
             }),
         );
         assert_eq!(out_of_ws, json!({}));
+    }
+
+    #[test]
+    fn opencode_plugin_exposes_review_in_readonly() {
+        let plugin = include_str!("../../../integrations/opencode.js");
+        assert!(
+            plugin.contains("\"review\""),
+            "integrations/opencode.js READONLY must include \"review\""
+        );
     }
 }

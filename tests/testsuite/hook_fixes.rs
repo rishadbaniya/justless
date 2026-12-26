@@ -631,18 +631,20 @@ fn safe_wrapper_unwrapping_and_strict_approval() {
             assert_wrapped(client, command, rewritten.as_deref(), &output);
         }
     }
-    // Non-auto-approvable safe `env` wrappers: Codex & Cursor reject; Claude, Gemini &
-    // Copilot route; and Antigravity CLI routes in Tier 2 (`decision: "ask"`, never `"allow"`).
+    // Non-auto-approvable safe `env` wrappers: Codex rejects; Claude, Gemini &
+    // Copilot route; Antigravity CLI (`decision: "ask"`) and Cursor
+    // (`permission: "ask"`) route in Tier 2 (never `"allow"`).
     for command in [
         "env -i cargo test",
         "env -u HOME cargo test",
         "env FOO=bar cargo test",
         "env TERM=dumb make test",
     ] {
-        for client in ["hook-codex", "hook-cursor"] {
-            let (rewritten, output) = project.client(client, command);
-            assert_eq!(rewritten, None, "{client} must reject {command}: {output}");
-        }
+        let (rewritten, output) = project.client("hook-codex", command);
+        assert_eq!(
+            rewritten, None,
+            "hook-codex must reject {command}: {output}"
+        );
         for client in ["hook-claude", "hook-gemini", "hook-copilot"] {
             let (rewritten, output) = project.client(client, command);
             assert_wrapped(client, command, rewritten.as_deref(), &output);
@@ -656,6 +658,16 @@ fn safe_wrapper_unwrapping_and_strict_approval() {
         assert_eq!(
             output["decision"], "ask",
             "agy must ask (not auto-allow) for {command}: {output}"
+        );
+        let (cursor_rewritten, cursor_output) = project.client("hook-cursor", command);
+        assert_eq!(
+            cursor_rewritten.as_deref(),
+            Some(format!("justless run --hook -- {command}").as_str()),
+            "cursor Tier 2: {command} -> {cursor_output}"
+        );
+        assert_eq!(
+            cursor_output["permission"], "ask",
+            "cursor must ask (not auto-allow) for {command}: {cursor_output}"
         );
     }
     // Unsafe inner commands inside wrappers must never bypass safety checks.
@@ -1432,8 +1444,20 @@ fn mixed_chains_with_vars_route_safely_execute_and_respect_permissions() {
         "claude: {claude_out}"
     );
 
-    // Approving / non-mixed clients (`codex`, `cursor`, `copilot`) stay 100% unchanged!
-    for strict_client in ["hook-codex", "hook-cursor", "hook-copilot"] {
+    // Cursor Tier 2 rewrites mixed chains with `permission: "ask"` (never `"allow"`).
+    let (cursor_rewritten, cursor_out) = project.client("hook-cursor", &chain);
+    assert_eq!(
+        cursor_rewritten.as_deref(),
+        Some(expected.as_str()),
+        "{cursor_out}"
+    );
+    assert_eq!(
+        cursor_out["permission"], "ask",
+        "cursor mixed var chain must use Tier 2 ask, never allow: {cursor_out}"
+    );
+
+    // Non-mixed clients (`codex`, `copilot`) stay 100% unchanged!
+    for strict_client in ["hook-codex", "hook-copilot"] {
         let (rewritten, out) = project.client(strict_client, &chain);
         assert_eq!(
             rewritten, None,
@@ -1472,7 +1496,7 @@ fn mixed_chains_with_vars_route_safely_execute_and_respect_permissions() {
     );
 
     // 2. Other real-world mixed chains with `$var` and redirections route for mixed
-    // clients only (`agy` Tier 2 `ask`, `gemini`, `claude`), never `codex`/`cursor`/`copilot`.
+    // clients (`agy` Tier 2 `ask`, `cursor` Tier 2 `ask`, `gemini`, `claude`), never `codex`/`copilot`.
     for (cmd, expected_agy) in [
         (
             r#"cargo build && ./target/debug/app "$ARG""#,
@@ -1490,6 +1514,16 @@ fn mixed_chains_with_vars_route_safely_execute_and_respect_permissions() {
         let (rewritten, out) = project.client("hook-agy", cmd);
         assert_eq!(rewritten.as_deref(), Some(expected_agy), "{cmd}: {out}");
         assert_eq!(out["decision"], "ask", "{cmd}: {out}");
+        let (cursor_rewritten, cursor_out) = project.client("hook-cursor", cmd);
+        assert_eq!(
+            cursor_rewritten.as_deref(),
+            Some(expected_agy),
+            "cursor: {cmd}: {cursor_out}"
+        );
+        assert_eq!(
+            cursor_out["permission"], "ask",
+            "cursor: {cmd}: {cursor_out}"
+        );
         assert_eq!(
             project.client("hook-gemini", cmd).0.as_deref(),
             Some(expected_agy),
@@ -1499,7 +1533,7 @@ fn mixed_chains_with_vars_route_safely_execute_and_respect_permissions() {
             project.client("hook-claude", cmd).0.is_some(),
             "claude: {cmd}"
         );
-        for strict_client in ["hook-codex", "hook-cursor", "hook-copilot"] {
+        for strict_client in ["hook-codex", "hook-copilot"] {
             assert_eq!(
                 project.client(strict_client, cmd).0,
                 None,
@@ -1654,14 +1688,24 @@ fn container_exec_routing_preserves_approval_and_compacts_output() {
             "agy must never auto-allow container exec {command}: {agy_out}"
         );
 
-        // Codex and Cursor auto-approve rewrites, so they MUST leave container exec untouched.
-        for approving in ["hook-codex", "hook-cursor"] {
-            let (rewritten, out) = project.client(approving, command);
-            assert_eq!(
-                rewritten, None,
-                "{approving} must not auto-approve container exec {command}: {out}"
-            );
-        }
+        // Cursor Tier 2 MUST route with `permission: "ask"` (never `"allow"`).
+        let (cursor_rewritten, cursor_out) = project.client("hook-cursor", command);
+        assert_eq!(
+            cursor_rewritten.as_deref(),
+            Some(format!("justless run --hook -- {command}").as_str()),
+            "cursor should wrap {command}: {cursor_out}"
+        );
+        assert_eq!(
+            cursor_out["permission"], "ask",
+            "cursor must never auto-allow container exec {command}: {cursor_out}"
+        );
+
+        // Codex auto-approves rewrites, so it MUST leave container exec untouched.
+        let (rewritten, out) = project.client("hook-codex", command);
+        assert_eq!(
+            rewritten, None,
+            "hook-codex must not auto-approve container exec {command}: {out}"
+        );
 
         // Claude Code (bypassPermissions), Gemini CLI, and Copilot preserve approval and route.
         let claude_ans = project.claude("bypassPermissions", command);
@@ -1845,4 +1889,475 @@ fn container_exec_routing_preserves_approval_and_compacts_output() {
             .0
             .is_some()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_client_parity_cursor_tier2_gemini_compact_copilot_routes_and_opencode() {
+    let project = project();
+    let root = &project.root;
+    fs::create_dir_all(root.join("sub")).unwrap();
+    project.write(
+        ".justless.toml",
+        concat!(
+            "route_commands = [\"python3 report.py\"]\n",
+            "[[filters]]\n",
+            "command = [\"just\", \"build\"]\n",
+            "omit = \"^Downloading \"\n",
+        ),
+    );
+
+    // 1. Cursor Tier-1 ("allow") vs Tier-2 ("ask") vs unsafe rejections.
+    let (t1_cmd, t1_out) = project.client("hook-cursor", "cargo test");
+    assert_eq!(t1_cmd.as_deref(), Some("justless run --hook -- cargo test"));
+    assert_eq!(t1_out["permission"], "allow", "{t1_out}");
+
+    for cmd in [
+        "docker exec -w /app web pnpm exec playwright test",
+        "terraform plan",
+        "npx eslint src",
+        "uv run pytest -q",
+        "poetry run pytest -q",
+        "git -C sub status",
+        "python3 report.py --fast",
+        "just build --release",
+        "cargo test && git push",
+    ] {
+        let (rewritten, out) = project.client("hook-cursor", cmd);
+        let expected = if cmd == "cargo test && git push" {
+            "justless run --hook -- cargo test && git push".to_owned()
+        } else {
+            format!("justless run --hook -- {cmd}")
+        };
+        assert_eq!(
+            rewritten.as_deref(),
+            Some(expected.as_str()),
+            "{cmd}: {out}"
+        );
+        assert_eq!(
+            out["permission"], "ask",
+            "Cursor Tier 2 must require confirmation for {cmd}: {out}"
+        );
+    }
+    for unsafe_cmd in [
+        "rg --hostname-bin=./evil.sh foo",
+        "go vet -vettool=./evil ./...",
+        "cargo test --config build.rustc-wrapper=/tmp/x",
+    ] {
+        assert_eq!(
+            project.client("hook-cursor", unsafe_cmd).0,
+            None,
+            "Cursor must reject unsafe {unsafe_cmd}"
+        );
+    }
+
+    // 2. Copilot CLI routes `route_commands` and `[[filters]]`, rejects unsafe flags.
+    for cmd in ["python3 report.py --fast", "just build --release"] {
+        let (rewritten, out) = project.client("hook-copilot", cmd);
+        assert_eq!(
+            rewritten.as_deref(),
+            Some(format!("justless run --hook -- {cmd}").as_str()),
+            "Copilot should route {cmd}: {out}"
+        );
+    }
+    assert_eq!(
+        project
+            .client("hook-copilot", "rg --hostname-bin=./evil.sh foo")
+            .0,
+        None
+    );
+
+    // 3. Gemini CLI `SessionStart` with `source: "compact"` forgets `seen::Memory`
+    //    and returns the pre-compaction activity handoff.
+    let lib_src = "pub fn fn_0(n: usize) -> usize {\n\
+         \x20   let s1 = n + 1;\n\
+         \x20   let s2 = s1 * 2;\n\
+         \x20   let s3 = s2 + 3;\n\
+         \x20   let s4 = s3 * 4;\n\
+         \x20   let s5 = s4 + 5;\n\
+         \x20   let s6 = s5 * 6;\n\
+         \x20   let s7 = s6 + 7;\n\
+         \x20   let s8 = s7 * 8;\n\
+         \x20   let s9 = s8 + 9;\n\
+         \x20   s9\n\
+         }\n";
+    project.write("src/lib.rs", lib_src);
+    // Run `justless context` via Gemini's session injection to populate `seen::Memory`.
+    let before_ctx = json!({
+        "hook_event_name": "BeforeTool",
+        "tool_name": "run_shell_command",
+        "session_id": "gem-sess-99",
+        "cwd": root,
+        "tool_input": {"command": "justless context --symbol fn_0"}
+    });
+    let ctx_hook = project.hook(&["hook-gemini", "before-command"], &before_ctx);
+    let ctx_cmd = ctx_hook["hookSpecificOutput"]["tool_input"]["command"]
+        .as_str()
+        .expect("gemini should attach --session to justless context");
+    let sess_token = ctx_cmd.rsplit_once(" --session ").unwrap().1;
+    let first_ctx = project.success(&["context", "--symbol", "fn_0", "--session", sess_token]);
+    assert!(first_ctx.contains("pub fn fn_0("), "{first_ctx}");
+    let second_ctx = project.success(&["context", "--symbol", "fn_0", "--session", sess_token]);
+    assert!(
+        second_ctx.contains("unchanged since you read it"),
+        "{second_ctx}"
+    );
+
+    // Record a run so the handoff has activity to report.
+    project.success(&["run", "--", "rustc", "--version"]);
+
+    let compact_in = json!({
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "session_id": "gem-sess-99",
+        "cwd": root,
+    });
+    let compact_out = project.hook(&["hook-gemini", "session-start"], &compact_in);
+    let handoff = compact_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("Gemini source=compact should inject compaction handoff");
+    assert!(
+        handoff.starts_with("Justless activity from before compaction."),
+        "{handoff}"
+    );
+    assert!(
+        handoff.contains("rustc") && handoff.contains("src/lib.rs"),
+        "{handoff}"
+    );
+
+    // After `/compress`, `seen::Memory` was forgotten so reading `fn_0` prints full body again.
+    let after_ctx = project.success(&["context", "--symbol", "fn_0", "--session", sess_token]);
+    assert!(
+        after_ctx.contains("let s5 = s4 + 5;")
+            && !after_ctx.contains("unchanged since you read it"),
+        "{after_ctx}"
+    );
+
+    // 4. OpenCode plugin (`integrations/opencode.js`): `review` in `READONLY` and
+    //    failing bash/shell output compaction preserving exit code in metadata & footer.
+    if Command::new("node").arg("--version").output().is_ok() {
+        let plugin_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("integrations/opencode.js");
+        let plugin_url = format!("file://{}", plugin_path.display());
+
+        // Initialize a git repo so `justless review` succeeds through the OpenCode tool.
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "Test"],
+            &["add", "."],
+            &["commit", "-qm", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        project.write(
+            "src/lib.rs",
+            &format!("{lib_src}pub fn added_for_review() -> usize {{ 99 }}\n"),
+        );
+
+        let js = r#"
+            const plugin = (await import(process.env.PLUGIN)).default;
+            let addedTool;
+            let afterHook;
+            await plugin.setup({
+              location: { directory: process.env.PROJECT },
+              tool: {
+                hook: async (name, cb) => { if (name === "execute.after") afterHook = cb; },
+                transform: async (cb) => { cb({ add: (t) => { addedTool = t; } }); },
+              },
+              session: { hook: async () => {} },
+            });
+
+            // Check `review` is in the tool enum and executes cleanly.
+            const hasReview = addedTool.input.properties.command.enum.includes("review");
+            const reviewRes = await addedTool.execute({ command: "review", args: [] }, {});
+
+            // Build failing cargo test output (> 4 KB) for v1 & v2 after-tool hooks.
+            let failText = "running 180 tests\n";
+            for (let i = 1; i <= 179; i++) {
+              failText += `test suite::case_${String(i).padStart(3, "0")} ... ok\n`;
+            }
+            failText +=
+              "test suite::fails_checkout ... FAILED\n\nfailures:\n\n" +
+              "---- suite::fails_checkout stdout ----\n" +
+              "thread 'suite::fails_checkout' panicked at src/lib.rs:1:1:\n" +
+              "assertion `left == right` failed\n  left: 42\n right: 0\n\n" +
+              "failures:\n    suite::fails_checkout\n\n" +
+              "test result: FAILED. 179 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s\n";
+
+            // v1 failing bash (`metadata.exit = 101`)
+            const v1Hooks = await plugin.server({ directory: process.env.PROJECT });
+            const v1Out = { output: failText, metadata: { exit: 101 } };
+            await v1Hooks["tool.execute.after"](
+              { tool: "bash", sessionID: "oc-1", args: { command: "cargo test" } },
+              v1Out,
+            );
+
+            // v2 failing shell (`output.exitCode = 101`)
+            const v2Event = {
+              status: "completed",
+              tool: "shell",
+              sessionID: "oc-2",
+              input: { command: "cargo test" },
+              result: {
+                content: failText,
+                metadata: { exit: 101 },
+                output: { exitCode: 101, truncated: false },
+              },
+            };
+            await afterHook(v2Event);
+
+            // v2 tool error (`status: "error"`) stays untouched
+            const v2Err = {
+              status: "error",
+              tool: "shell",
+              sessionID: "oc-3",
+              input: { command: "cargo test" },
+              result: { content: failText, metadata: { error: "spawn failed" }, output: {} },
+            };
+            await afterHook(v2Err);
+
+            console.log(JSON.stringify({
+              hasReview,
+              reviewContent: reviewRes.content,
+              rawLen: failText.length,
+              v1Output: v1Out.output,
+              v1Exit: v1Out.metadata.exit,
+              v2Output: v2Event.result.content,
+              v2ExitCode: v2Event.result.output.exitCode,
+              v2MetaExit: v2Event.result.metadata.exit,
+              v2ErrUnchanged: v2Err.result.content === failText,
+            }));
+        "#;
+        let out = Command::new("node")
+            .args(["--input-type=module", "-e", js])
+            .env("PLUGIN", &plugin_url)
+            .env("PROJECT", root)
+            .env("JUSTLESS_BIN", env!("CARGO_BIN_EXE_justless"))
+            .env("HOME", project.home())
+            .env("XDG_STATE_HOME", project.home().join(".local/state"))
+            .env_remove("JUSTLESS_DISABLE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(res["hasReview"], true, "{res}");
+        assert!(
+            res["reviewContent"]
+                .as_str()
+                .unwrap()
+                .contains("added_for_review"),
+            "{res}"
+        );
+        let raw_len = res["rawLen"].as_u64().unwrap() as usize;
+        let v1_out = res["v1Output"].as_str().unwrap();
+        assert!(v1_out.len() * 2 < raw_len, "{v1_out}");
+        assert!(v1_out.contains("suite::fails_checkout"), "{v1_out}");
+        assert!(v1_out.contains("· exit 101]"), "{v1_out}");
+        assert_eq!(res["v1Exit"], 101);
+
+        let v2_out = res["v2Output"].as_str().unwrap();
+        assert!(v2_out.len() * 2 < raw_len, "{v2_out}");
+        assert!(v2_out.contains("suite::fails_checkout"), "{v2_out}");
+        assert!(v2_out.contains("· exit 101]"), "{v2_out}");
+        assert_eq!(res["v2ExitCode"], 101);
+        assert_eq!(res["v2MetaExit"], 101);
+        assert_eq!(res["v2ErrUnchanged"], true);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_batch_expand_and_readonly_flags_work_end_to_end() {
+    let project = project();
+    let root = &project.root;
+    project.write(
+        "src/a.rs",
+        "pub fn alpha_fn() -> i32 {\n    111\n}\n\npub fn helper_a() -> i32 {\n    alpha_fn()\n}\n",
+    );
+    project.write(
+        "src/b.rs",
+        "pub fn beta_fn() -> i32 {\n    222\n}\n\npub fn call_alpha() -> i32 {\n    crate::a::alpha_fn()\n}\n",
+    );
+    project.write("src/nested/deep/c.rs", "pub fn deep_fn() -> i32 { 333 }\n");
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-qm", "init"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // Stage a change in `src/a.rs` and leave an unstaged edit in `src/b.rs`.
+    project.write(
+        "src/a.rs",
+        "pub fn alpha_fn() -> i32 {\n    112\n}\n\npub fn helper_a() -> i32 {\n    alpha_fn()\n}\n",
+    );
+    assert!(
+        Command::new("git")
+            .args(["add", "src/a.rs"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    project.write(
+        "src/b.rs",
+        "pub fn beta_fn() -> i32 {\n    223\n}\n\npub fn call_alpha() -> i32 {\n    crate::a::alpha_fn()\n}\n",
+    );
+
+    let req = |id: &str, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+        .to_string()
+    };
+    let lines = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}
+            }
+        })
+        .to_string(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+        json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list", "params": {}}).to_string(),
+        req(
+            "batch-expand",
+            "expand",
+            json!({"targets": ["src/a.rs:alpha_fn", "src/b.rs:L1-3"]}),
+        ),
+        req(
+            "bad-expand",
+            "expand",
+            json!({"targets": ["../outside.rs:L1-2"]}),
+        ),
+        req(
+            "query-ex",
+            "query",
+            json!({"symbol": "alpha_fn", "exclude": ["src/b.rs"]}),
+        ),
+        req("read-depth", "read", json!({"file": "src", "depth": 1})),
+        req(
+            "aff-staged",
+            "affected",
+            json!({"changes": true, "staged": true}),
+        ),
+        req("rev-staged", "review", json!({"staged": true})),
+        req("stats-days", "stats", json!({"days": 14, "sessions": true})),
+    ];
+
+    let mut child = project
+        .command(&["mcp", "--root", root.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for line in &lines {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let get = |id: &str| replies.iter().find(|r| r["id"] == id).unwrap();
+    let ok_text = |id: &str| {
+        let r = get(id);
+        assert_eq!(r["result"]["isError"], false, "{id}: {r:#}");
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let list_bytes = serde_json::to_string(&get("list")["result"]["tools"])
+        .unwrap()
+        .len();
+    assert!(
+        list_bytes < 6_200,
+        "tools/list must stay < 6,200 B, got {list_bytes}"
+    );
+
+    let expanded = ok_text("batch-expand");
+    assert!(
+        expanded.contains("src/a.rs")
+            && expanded.contains("112")
+            && expanded.contains("src/b.rs")
+            && expanded.contains("223"),
+        "{expanded}"
+    );
+    let bad = get("bad-expand");
+    assert_eq!(bad["result"]["isError"], true, "{bad:#}");
+    assert!(
+        bad["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("workspace-relative"),
+        "{bad:#}"
+    );
+
+    let queried = ok_text("query-ex");
+    assert!(queried.contains("src/a.rs"), "{queried}");
+    assert!(
+        !queried.contains("call_alpha"),
+        "query --exclude src/b.rs should omit src/b.rs caller: {queried}"
+    );
+
+    let read_d1 = ok_text("read-depth");
+    assert!(
+        read_d1.contains("a.rs") && read_d1.contains("alpha_fn"),
+        "{read_d1}"
+    );
+    assert!(
+        !read_d1.contains("deep_fn"),
+        "read --depth 1 should not recurse into src/nested/deep/c.rs: {read_d1}"
+    );
+
+    let aff = ok_text("aff-staged");
+    assert!(aff.contains("alpha_fn"), "{aff}");
+    assert!(!aff.contains("beta_fn"), "staged only: {aff}");
+
+    let rev = ok_text("rev-staged");
+    assert!(rev.contains("src/a.rs"), "{rev}");
+    assert!(!rev.contains("src/b.rs"), "staged only: {rev}");
+
+    let _stats = ok_text("stats-days");
 }

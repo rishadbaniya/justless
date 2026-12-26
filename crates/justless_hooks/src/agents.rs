@@ -735,7 +735,8 @@ fn client_answer(workspace: &Workspace, agent: Agent, mode: &str, input: &Value)
     }
 }
 
-/// Session context for a new client session.
+/// Session context for a new client session (or post-compaction handoff when
+/// Gemini CLI fires `SessionStart` with `source: "compact"` via `/compress`).
 ///
 /// - Cursor `sessionStart` returns `additional_context`.
 ///   <https://cursor.com/docs/hooks#sessionstart>
@@ -755,7 +756,11 @@ fn client_start(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Va
     if !expected {
         return None;
     }
-    let message = startup(workspace)?;
+    let message = if agent == Agent::Gemini && input["source"] == "compact" {
+        compact_state(workspace, input, &after_compact(&workspace.justless()))?
+    } else {
+        startup(workspace)?
+    };
     Some(match agent {
         Agent::Cursor => json!({"additional_context":message}),
         Agent::Gemini => json!({"hookSpecificOutput":{
@@ -769,9 +774,13 @@ fn client_start(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Va
 /// input with only `command` replaced.
 ///
 /// - Cursor `preToolUse` sends `tool_name: "Shell"` with `tool_input.command` and
-///   `tool_input.working_directory`, and accepts `updated_input`. The docs do not
-///   say whether `permission: "allow"` skips Cursor's own approval, so a list is
-///   rewritten only when every command in it is supported, as for Codex.
+///   `tool_input.working_directory`, and accepts `updated_input` with `permission`.
+///   Tier 1 auto-approves (`permission: "allow"`) ONLY when every command passes
+///   `approvable`, as for Codex and Antigravity CLI Tier 1. Tier 2 routes mixed
+///   chains and non-auto-approvable supported commands (`known::ROUTED`,
+///   `[[filters]]`/`route_commands`, `docker exec`, `npx`/`uv run`/`poetry run`,
+///   `git -C`) with `permission: "ask"` and `ask_safe: true`, keeping user
+///   confirmation while rejecting unsafe code-execution/override flags.
 ///   <https://cursor.com/docs/hooks#pretooluse>
 /// - Gemini CLI `BeforeTool` sends `tool_name: "run_shell_command"` with
 ///   `tool_input.command`, `dir_path` and `is_background`, and accepts
@@ -782,9 +791,9 @@ fn client_start(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Va
 ///   <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/scheduler/scheduler.ts>
 /// - Copilot `preToolUse` sends `toolName: "bash"` and `toolArgs`, a JSON string in
 ///   the documented example, and accepts `modifiedArgs`. The handler sets no
-///   `permissionDecision`, and because the docs do not say which arguments the
-///   permission flow checks, a list is rewritten only when every command in it is
-///   supported.
+///   `permissionDecision`, preserves user approval with `ask_safe: true` (allowing
+///   `[[filters]]`/`route_commands` while rejecting unsafe code-execution flags),
+///   and rewrites a list only when every command in it is supported.
 ///   <https://docs.github.com/en/copilot/reference/hooks-reference#pretooluse-decision-control>
 fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<Value> {
     let (mut args, cwd, session) = match agent {
@@ -856,12 +865,65 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
         return None;
     }
     let command = args.get("command")?.as_str()?.to_owned();
-    // Cursor answers a rewrite with `permission: "allow"`, like Codex.
+    if agent == Agent::Cursor {
+        // Tier 1: every command is safe/approvable -> auto-allow the rewrite.
+        if let Some(rewritten) = wrap_event(
+            workspace,
+            &cwd,
+            &command,
+            (session, None),
+            Rules {
+                mixed: false,
+                claude: false,
+                approves: true,
+                ask_safe: false,
+                script: false,
+                pipes: true,
+            },
+        ) {
+            args["command"] = Value::String(rewritten);
+            return Some(json!({"permission":"allow", "updated_input":args}));
+        }
+        // Tier 2: mixed chains and non-auto-approvable routed commands (`known::ROUTED`,
+        // `[[filters]]`/`route_commands`, `docker exec`, `npx`/`uv run`/`poetry run`,
+        // `git -C`) are rewritten with `permission: "ask"` so Cursor still prompts the
+        // user while compacting supported segments. `ask_safe: true` ensures unsafe
+        // code-execution or override flags stay rejected (`rg --hostname-bin`,
+        // `go vet -vettool`, `cargo --config`).
+        if let Some(rewritten) = wrap_event(
+            workspace,
+            &cwd,
+            &command,
+            (session, None),
+            Rules {
+                mixed: true,
+                claude: false,
+                approves: false,
+                ask_safe: true,
+                script: false,
+                pipes: true,
+            },
+        ) {
+            args["command"] = Value::String(rewritten);
+            return Some(json!({"permission":"ask", "updated_input":args}));
+        }
+        if !cfg!(windows)
+            && vouches_for_session(&command)
+            && crate::rewrite::Exclusions::of(workspace)
+                .is_ok_and(|exclusions| exclusions.line(&command).is_none())
+            && let Some(rewritten) =
+                with_seen_session_for(&command, session, input["agent_id"].as_str())
+        {
+            args["command"] = Value::String(rewritten);
+            return Some(json!({"permission":"allow", "updated_input":args}));
+        }
+        return None;
+    }
     let rules = Rules {
         mixed: agent == Agent::Gemini,
         claude: false,
-        approves: agent == Agent::Cursor,
-        ask_safe: false,
+        approves: false,
+        ask_safe: agent == Agent::Copilot,
         script: false,
         pipes: true,
     };
@@ -878,7 +940,6 @@ fn client_command(workspace: &Workspace, agent: Agent, input: &Value) -> Option<
     };
     args["command"] = Value::String(rewritten);
     Some(match agent {
-        Agent::Cursor => json!({"permission":"allow", "updated_input":args}),
         Agent::Gemini => json!({"hookSpecificOutput":{
             "hookEventName":"BeforeTool", "tool_input":args
         }}),
@@ -3318,10 +3379,12 @@ struct Rules {
     /// The client runs a rewritten command without asking, so each command must
     /// also pass `filters::approvable`.
     approves: bool,
-    /// Antigravity CLI Tier 2 (`decision: "ask"`): prompts the user (respecting
-    /// Always Allow), so each wrapped segment must pass `filters::approvable`
-    /// (even behind a downloading runner such as `npx` or `uv run` or safe `env`)
-    /// or be a `known::routes` tool — never wrapping unsafe code-execution or
+    /// Antigravity CLI Tier 2 (`decision: "ask"`), Cursor Tier 2
+    /// (`permission: "ask"`), and Copilot CLI: prompts/preserves user approval,
+    /// so each wrapped segment must pass `filters::approvable` (even behind a
+    /// downloading runner such as `npx` or `uv run` or safe `env`),
+    /// `git_local_routed`, `known::routes`, or user-configured
+    /// `[[filters]]`/`route_commands` — never wrapping unsafe code-execution or
     /// override flags such as `rg --hostname-bin`, `go vet -vettool`, or
     /// `cargo --config`.
     ask_safe: bool,
@@ -4528,8 +4591,8 @@ pub fn split_for_agent(agent: Agent, command: &str) -> Option<Vec<Range<usize>>>
     match agent {
         Agent::Codex => split_list(command, true, true),
         Agent::Agy => split_mixed_list(command, true),
-        Agent::Claude | Agent::Gemini => split_mixed_list(command, false),
-        Agent::Cursor | Agent::Copilot => split_list(command, false, true),
+        Agent::Claude | Agent::Gemini | Agent::Cursor => split_mixed_list(command, false),
+        Agent::Copilot => split_list(command, false, true),
         _ => split_compound(command),
     }
 }
@@ -6632,7 +6695,7 @@ mod tests {
             "justless run --hook -- ./scripts/check.sh --fast"
         );
 
-        // Auto-approving clients (Codex, Cursor) NEVER auto-approve `route_commands`.
+        // Auto-approving Codex NEVER auto-approves `route_commands`.
         let codex_input = json!({
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
@@ -6643,14 +6706,30 @@ mod tests {
             super::preview_command(&ws, Agent::Codex, &codex_input).is_none(),
             "Codex must not auto-approve route_commands"
         );
+        // Cursor routes `route_commands` via Tier 2 (`permission: "ask"`), never `"allow"`.
         let cursor_input = json!({
             "tool_name": "Shell",
             "cwd": root,
             "tool_input": {"command": "python3 report.py", "working_directory": root}
         });
-        assert!(
-            super::preview_command(&ws, Agent::Cursor, &cursor_input).is_none(),
-            "Cursor must not auto-approve route_commands"
+        let cursor_ans = super::preview_command(&ws, Agent::Cursor, &cursor_input)
+            .expect("Cursor Tier 2 should route route_commands");
+        assert_eq!(cursor_ans["permission"], "ask", "{cursor_ans}");
+        assert_eq!(
+            cursor_ans["updated_input"]["command"],
+            "justless run --hook -- python3 report.py"
+        );
+        // Copilot CLI preserves user approval and routes `route_commands`.
+        let copilot_input = json!({
+            "cwd": root,
+            "toolName": "bash",
+            "toolArgs": {"command": "python3 report.py"}
+        });
+        let copilot_ans = super::preview_command(&ws, Agent::Copilot, &copilot_input)
+            .expect("Copilot should route route_commands");
+        assert_eq!(
+            copilot_ans["modifiedArgs"]["command"],
+            "justless run --hook -- python3 report.py"
         );
 
         // `exclude_commands` always beats `route_commands`.
@@ -6825,5 +6904,198 @@ mod tests {
             resolve(&subgit_ws, &[&monorepo, &other]),
             Some(monorepo.clone())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_tier1_allow_vs_tier2_ask_and_copilot_custom_filters() {
+        use super::{Agent, Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(
+            root.join(".justless.toml"),
+            concat!(
+                "route_commands = [\"./scripts/check.sh\"]\n",
+                "[[filters]]\n",
+                "command = [\"just\", \"build\"]\n",
+                "omit = \"^Downloading \"\n",
+            ),
+        )
+        .unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        let cursor = |cmd: &str| {
+            let input = json!({
+                "tool_name": "Shell",
+                "cwd": root,
+                "tool_input": {"command": cmd, "working_directory": root}
+            });
+            super::preview_command(&ws, Agent::Cursor, &input)
+        };
+        let copilot = |cmd: &str| {
+            let input = json!({
+                "cwd": root,
+                "toolName": "bash",
+                "toolArgs": {"command": cmd}
+            });
+            super::preview_command(&ws, Agent::Copilot, &input)
+        };
+
+        // Cursor Tier 1 (`permission: "allow"`): strictly approvable commands only.
+        for cmd in ["cargo test", "git status && git diff", "rg -n foo src"] {
+            let ans = cursor(cmd).unwrap_or_else(|| panic!("cursor Tier 1: {cmd}"));
+            assert_eq!(ans["permission"], "allow", "{cmd}: {ans}");
+        }
+
+        // Cursor Tier 2 (`permission: "ask"`): `known::ROUTED`, wrappers, `git -C`,
+        // `docker exec`, `[[filters]]`, `route_commands`, and mixed chains.
+        for (cmd, expected) in [
+            ("terraform plan", "justless run --hook -- terraform plan"),
+            ("docker build .", "justless run --hook -- docker build ."),
+            (
+                "docker exec -w /app web pnpm exec playwright test",
+                "justless run --hook -- docker exec -w /app web pnpm exec playwright test",
+            ),
+            ("npx eslint src", "justless run --hook -- npx eslint src"),
+            (
+                "uv run pytest -q",
+                "justless run --hook -- uv run pytest -q",
+            ),
+            (
+                "poetry run pytest -q",
+                "justless run --hook -- poetry run pytest -q",
+            ),
+            (
+                "git -C sub status",
+                "justless run --hook -- git -C sub status",
+            ),
+            (
+                "just build --release",
+                "justless run --hook -- just build --release",
+            ),
+            (
+                "./scripts/check.sh --fast",
+                "justless run --hook -- ./scripts/check.sh --fast",
+            ),
+            (
+                "cargo test && git push",
+                "justless run --hook -- cargo test && git push",
+            ),
+        ] {
+            let ans = cursor(cmd).unwrap_or_else(|| panic!("cursor Tier 2: {cmd}"));
+            assert_eq!(
+                ans["permission"], "ask",
+                "cursor must ask (never allow) for {cmd}: {ans}"
+            );
+            assert_eq!(ans["updated_input"]["command"], expected, "{cmd}");
+        }
+
+        // Unsafe code-execution / override flags stay rejected in BOTH Cursor and Copilot.
+        for unsafe_cmd in [
+            "rg --hostname-bin=./evil.sh foo",
+            "go vet -vettool=./evil ./...",
+            "cargo test --config build.rustc-wrapper=/tmp/x",
+            "docker exec web pytest -p evil",
+        ] {
+            assert_eq!(
+                cursor(unsafe_cmd),
+                None,
+                "cursor must reject unsafe {unsafe_cmd}"
+            );
+            assert_eq!(
+                copilot(unsafe_cmd),
+                None,
+                "copilot must reject unsafe {unsafe_cmd}"
+            );
+        }
+
+        // Copilot routes user-configured `[[filters]]` and `route_commands`, while
+        // still rejecting mixed lists.
+        for cmd in ["just build --release", "./scripts/check.sh --fast"] {
+            let ans = copilot(cmd).unwrap_or_else(|| panic!("copilot should route {cmd}"));
+            assert_eq!(
+                ans["modifiedArgs"]["command"],
+                format!("justless run --hook -- {cmd}")
+            );
+        }
+        assert_eq!(copilot("cargo test && git push"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_session_start_compact_forgets_seen_memory_and_returns_handoff() {
+        use super::{Agent, Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        let ws = Workspace::for_hook(Some(&root), None).unwrap();
+
+        let session_id = "gemini-compress-session";
+        let digest = super::seen_session_digest(session_id, None).unwrap();
+
+        // Record a seen excerpt for this Gemini session.
+        let excerpt = vec!["pub fn alpha() -> i32 { 1 }".to_owned()];
+        let mut mem =
+            justless_state::seen::Memory::open(&ws, Some(&digest), false).expect("open memory");
+        mem.remember_excerpt("src/lib.rs", "rev1", &excerpt);
+        mem.save(&ws);
+        assert!(
+            justless_state::seen::Memory::open(&ws, Some(&digest), false)
+                .unwrap()
+                .saw_excerpt("src/lib.rs", "rev1", &excerpt)
+        );
+
+        // Also record project activity so `compact_state` has activity to hand off.
+        justless_state::history::saw_outline(&ws, "src/lib.rs", "deadbeef".to_owned());
+
+        let compact_input = json!({
+            "hook_event_name": "SessionStart",
+            "source": "compact",
+            "session_id": session_id,
+            "cwd": root,
+        });
+        let compact_ans = super::client_answer(&ws, Agent::Gemini, "session-start", &compact_input)
+            .expect("expected Gemini compact handoff");
+        assert_eq!(
+            compact_ans["hookSpecificOutput"]["hookEventName"],
+            "SessionStart"
+        );
+        let ctx = compact_ans["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.starts_with("Justless activity from before compaction."),
+            "{ctx}"
+        );
+        assert!(ctx.contains("src/lib.rs"), "{ctx}");
+
+        // `seen::Memory` for this session must have been forgotten by `/compress`.
+        assert!(
+            !justless_state::seen::Memory::open(&ws, Some(&digest), false)
+                .unwrap()
+                .saw_excerpt("src/lib.rs", "rev1", &excerpt),
+            "Gemini source=compact must forget seen::Memory"
+        );
+
+        // Normal startup still returns the concise startup pointer, not the compact handoff.
+        let startup_input = json!({
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": session_id,
+            "cwd": root,
+        });
+        let startup_ans = super::client_answer(&ws, Agent::Gemini, "session-start", &startup_input)
+            .expect("expected Gemini startup message");
+        let startup_ctx = startup_ans["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            startup_ctx.contains("resume` lists earlier runs and reads."),
+            "{startup_ctx}"
+        );
+        assert!(!startup_ctx.contains("before compaction"), "{startup_ctx}");
     }
 }

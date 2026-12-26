@@ -437,7 +437,10 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         .map(|(_, bytes)| String::from_utf8_lossy(bytes))
         .collect();
     let archive_complete = shown.run.produced_bytes.is_empty();
-    let is_json_view = text.starts_with("[JSON ");
+    let is_structured_view = text.starts_with("[JSON ")
+        || text.starts_with("[table: ")
+        || text.starts_with("[CSV ")
+        || text.starts_with("[TSV ");
     let was_clipped = text.contains("[output clipped. Full log retained.]");
     let cmd_refs: Vec<&str> = plan.source_words().iter().map(String::as_str).collect();
     let is_log_cmd = is_log_command(&cmd_refs);
@@ -445,9 +448,12 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         || run_ws.settings().is_ok_and(|s| s.lossless_only);
     let mut replaced = false;
     let mut used_logview =
-        is_log_cmd && shown.report && shown.run.summary.kind.is_empty() && !is_json_view;
-    let will_try_replace =
-        !lossless_only && archive_complete && !shown.report && !is_json_view && !clipped_columns;
+        is_log_cmd && shown.report && shown.run.summary.kind.is_empty() && !is_structured_view;
+    let will_try_replace = !lossless_only
+        && archive_complete
+        && !shown.report
+        && !is_structured_view
+        && !clipped_columns;
     let will_try_floor = !lossless_only && plan.strict() && !shown.report;
     let will_scan_errors =
         !(shown.footer.is_empty() || shown.run.summary.kind == "lint" || used_logview);
@@ -580,6 +586,18 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         {
             replacement = Some((view, false, None));
         }
+        // 2f. Universal bijective / bounded CSV & TSV views (`psql --csv`,
+        //     `duckdb -csv`, `sqlite3 -csv`, CSV/TSV command outputs).
+        if replacement.is_none()
+            && !justless_views::floor::prints_file(&cmd_refs)
+            && redacted_text.len() <= justless_views::csvview::LIMIT
+            && let Some(view) = justless_views::csvview::format(&redacted_text, budget)
+            && view.len() <= budget
+            && view.len() < output.len()
+            && (was_clipped || view.len() + 64 < text.len())
+        {
+            replacement = Some((view, false, None));
+        }
         // 3. Structured or container/JSON/systemd log streams via `logview`.
         if replacement.is_none()
             && (is_log_cmd
@@ -642,7 +660,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             used_logview = logview;
         }
     }
-    if unknown_persisted && !shown.report && !is_json_view {
+    if unknown_persisted && !shown.report && !is_structured_view {
         let _ = fs::remove_dir_all(&archive);
         return None;
     }
@@ -3984,5 +4002,126 @@ data:
                 "claude_bash must not compact excluded command: {excluded_cmd}"
             );
         }
+    }
+
+    #[test]
+    fn post_run_csvview_compacts_csv_and_tsv_with_redaction_and_skips_file_readers() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. Large CSV export exceeding budget -> Tier-2 bounded schema + head/tail
+        //    + `[stdout:A-B]` elision, with secret redaction and exact archive replay.
+        let token = format!("{}{}Ab3Cd4Ef5Gh6Ij7Kl8Mn9Op0Qr1St2Uv3Wx4", "gh", "p_");
+        let mut large_csv = String::from("id,region,env,status,latency_ms,amount_usd,note\n");
+        for i in 1..=260 {
+            let note = if i == 2 {
+                format!("token={token}")
+            } else {
+                format!("order-{i:04}-processed-successfully")
+            };
+            large_csv.push_str(&format!(
+                "{i},us-east-1,prod,ok,{},{:.2},{note}\n",
+                12 + (i % 80),
+                10.5 + (i as f64) * 0.25
+            ));
+        }
+        assert!(large_csv.len() > 12_000);
+
+        let shown = post_bash(&ws, "psql --csv -c 'SELECT * FROM orders'", &large_csv)
+            .expect("large CSV command output should compact via csvview");
+        assert!(
+            shown.starts_with("[CSV 260 rows × 7 cols · exact data in full log]\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("[stdout:"), "{shown}");
+        assert!(shown.contains("region=us-east-1"), "{shown}");
+        assert!(shown.contains("[justless run-"), "{shown}");
+        assert!(
+            !shown.contains(&token),
+            "secret must be redacted in csvview output: {shown}"
+        );
+        assert!(shown.len() * 3 < large_csv.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &large_csv);
+
+        // 2. Medium CSV with constant/default columns -> Tier-1 bijective CSV view.
+        let mut medium_csv = String::from(
+            "\"id\",\"region\",\"environment\",\"service\",\"tier\",\"status\",\"note\"\n",
+        );
+        for i in 1..=70 {
+            medium_csv.push_str(&format!(
+                "\"{i}\",\"us-east-1\",\"production\",\"billing-api\",\"gold\",\"ok\",\"item-{i:02}\"\n"
+            ));
+        }
+        assert!(medium_csv.len() > 4_096);
+        let tier1 = post_bash(&ws, "duckdb -csv -c 'SELECT * FROM items'", &medium_csv)
+            .expect("medium CSV command output should compact via Tier-1 csvview");
+        assert!(tier1.starts_with("[CSV 70 rows × 7 cols"), "{tier1}");
+        assert!(tier1.contains("region=us-east-1"), "{tier1}");
+        assert!(tier1.len() * 2 < medium_csv.len(), "{tier1}");
+        assert_archive_exact_and_accounted(&ws, &tier1, &medium_csv);
+
+        // 3. Large TSV output -> `[TSV ...]` compaction.
+        let mut large_tsv = String::from("id\tregion\tenv\tstatus\towner\tnotes\n");
+        for i in 1..=260 {
+            large_tsv.push_str(&format!(
+                "{i}\tus-west-2\tstaging\tready\tplatform\trecord-payload-{i:04}-ok\n"
+            ));
+        }
+        let tsv_shown = post_bash(&ws, "sqlite3 -tabs app.db 'SELECT * FROM jobs'", &large_tsv)
+            .expect("large TSV command output should compact via csvview");
+        assert!(
+            tsv_shown.starts_with("[TSV 260 rows × 6 cols · exact data in full log]\n"),
+            "{tsv_shown}"
+        );
+        assert!(tsv_shown.contains("[stdout:"), "{tsv_shown}");
+        assert_archive_exact_and_accounted(&ws, &tsv_shown, &large_tsv);
+
+        // 4. Persisted unknown CSV command output (saved to `tool-results/`) still
+        //    compacts via csvview within Claude Code's 2,000-char preview budget.
+        let tr_dir = ws.root.join("tool-results");
+        fs::create_dir_all(&tr_dir).unwrap();
+        let persisted = tr_dir.join("csv_dump.txt");
+        fs::write(&persisted, &large_csv).unwrap();
+        let preview_head: String = large_csv.chars().take(PREVIEW_CHARS).collect();
+        let persisted_input = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "session_id": "unit-csv-persisted",
+            "cwd": ws.root,
+            "tool_input": { "command": "psql --csv -c 'SELECT * FROM orders'" },
+            "tool_response": {
+                "stdout": preview_head,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "persistedOutputPath": persisted,
+                "persistedOutputSize": large_csv.len(),
+            }
+        });
+        let persisted_reply = claude_bash(&ws, &persisted_input)
+            .expect("persisted CSV output should compact via csvview");
+        let persisted_out = persisted_reply["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            .as_str()
+            .unwrap();
+        assert!(
+            persisted_out.starts_with("[CSV 260 rows × 7 cols"),
+            "{persisted_out}"
+        );
+        assert!(
+            persisted_out.len() <= PREVIEW_CHARS,
+            "{} > {PREVIEW_CHARS}",
+            persisted_out.len()
+        );
+        assert!(
+            !persisted_out.contains(&token),
+            "persisted csvview must redact secrets: {persisted_out}"
+        );
+
+        // 5. Direct file readers (`cat data.csv`) must NOT be routed through csvview.
+        fs::write(ws.root.join("data.csv"), &large_csv).unwrap();
+        assert_eq!(
+            post_bash(&ws, "cat data.csv", &large_csv),
+            None,
+            "file reader `cat data.csv` must not be replaced by csvview"
+        );
     }
 }

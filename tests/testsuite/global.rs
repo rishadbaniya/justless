@@ -2035,12 +2035,29 @@ fn global_cursor_hooks_serve_each_project_once_and_remove_cleanly() {
     assert_eq!(before(&lab.home, Some(&src), "cargo test"), wrapped);
     assert_eq!(before(&loose, Some(&plain), "cargo test"), wrapped);
     assert_eq!(before(&plain, Some(&opted), "cargo test"), None);
-    // Cursor runs a rewrite without asking, so a list with a command the hook does
-    // not route stays as written, and a list of routed commands is wrapped.
-    assert_eq!(before(&plain, None, "cargo test && git push"), None);
+    // Cursor Tier 1 auto-allows (`permission: "allow"`) lists of approvable commands,
+    // while Tier 2 wraps mixed lists with `permission: "ask"` so the user confirms.
+    let mixed_answer: Value = serde_json::from_str(&ask(
+        "before-command",
+        &cursor_shell(&plain, None, "cargo test && git push"),
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(mixed_answer["permission"], "ask", "{mixed_answer}");
     assert_eq!(
-        before(&plain, None, "git status && git diff").as_deref(),
-        Some("justless run --hook -- git status && justless run --hook -- git diff")
+        mixed_answer["updated_input"]["command"],
+        "justless run --hook -- cargo test && git push"
+    );
+    let pure_answer: Value = serde_json::from_str(&ask(
+        "before-command",
+        &cursor_shell(&plain, None, "git status && git diff"),
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(pure_answer["permission"], "allow", "{pure_answer}");
+    assert_eq!(
+        pure_answer["updated_input"]["command"],
+        "justless run --hook -- git status && justless run --hook -- git diff"
     );
     // Every reason to leave the same call alone: opted out, unreadable settings,
     // the project's own Cursor hooks, the home folder, no project, Cursor's folder.
@@ -2969,4 +2986,150 @@ fn global_opencode_plugin_serves_projects_once_and_removes_cleanly() {
         );
         assert!(!link_refused.status.success());
     }
+}
+
+#[test]
+fn mcp_install_global_supports_claude_cursor_codex_and_gemini() {
+    let lab = Lab::new();
+    let project = lab.project("app", "");
+
+    // Seed existing user configs with unrelated keys & comments to verify preservation.
+    let claude_cfg = lab.home.join(".claude/.claude.json");
+    let cursor_cfg = lab.home.join(".cursor/mcp.json");
+    let codex_cfg = lab.home.join(".codex/config.toml");
+    let gemini_cfg = lab.home.join(".gemini/settings.json");
+    for path in [&claude_cfg, &cursor_cfg, &codex_cfg, &gemini_cfg] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(
+        &claude_cfg,
+        r#"{"numStartups":7,"mcpServers":{"other":{"command":"other-claude"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &cursor_cfg,
+        r#"{"extra":true,"mcpServers":{"other":{"command":"other-cursor"}}}"#,
+    )
+    .unwrap();
+    let codex_before = "# User Codex config\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other-codex\"\nargs = [\"serve\"]\n";
+    fs::write(&codex_cfg, codex_before).unwrap();
+    fs::write(
+        &gemini_cfg,
+        r#"{"theme":"Dark","mcpServers":{"other":{"command":"other-gemini"}}}"#,
+    )
+    .unwrap();
+
+    // 1. Install all four with `--global` (CLAUDE_CONFIG_DIR points to lab.home/.claude).
+    let out = lab.run(
+        &project,
+        &words("mcp --install claude cursor codex gemini --global"),
+    );
+    assert_eq!(out.matches("added justless").count(), 4, "{out}");
+    assert!(
+        !project.join(".justless").exists(),
+        "--global MCP install must not create project .justless/"
+    );
+    for local in [
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+    ] {
+        assert!(!project.join(local).exists(), "unexpected local {local}");
+    }
+
+    let read_json =
+        |p: &Path| -> Value { serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap() };
+    let claude = read_json(&claude_cfg);
+    assert_eq!(claude["numStartups"], 7);
+    assert_eq!(claude["mcpServers"]["other"]["command"], "other-claude");
+    assert_eq!(
+        claude["mcpServers"]["justless"],
+        json!({"command": "justless", "args": ["mcp"]})
+    );
+
+    let cursor = read_json(&cursor_cfg);
+    assert_eq!(cursor["extra"], true);
+    assert_eq!(cursor["mcpServers"]["other"]["command"], "other-cursor");
+    assert_eq!(
+        cursor["mcpServers"]["justless"],
+        json!({"type": "stdio", "command": "justless", "args": ["mcp", "--root", "${workspaceFolder}"]})
+    );
+
+    let codex = fs::read_to_string(&codex_cfg).unwrap();
+    starts(&codex, codex_before);
+    has(
+        &codex,
+        "[mcp_servers.justless]\ncommand = \"justless\"\nargs = [\"mcp\"]\n",
+    );
+
+    let gemini = read_json(&gemini_cfg);
+    assert_eq!(gemini["theme"], "Dark");
+    assert_eq!(gemini["mcpServers"]["other"]["command"], "other-gemini");
+    assert_eq!(
+        gemini["mcpServers"]["justless"],
+        json!({"command": "justless", "args": ["mcp"]})
+    );
+
+    // 2. Second install is idempotent.
+    let again = lab.run(
+        &project,
+        &words("mcp --install claude cursor codex gemini --global"),
+    );
+    assert_eq!(
+        again.matches("already lists justless").count(),
+        4,
+        "{again}"
+    );
+
+    // 3. `doctor` reports all four global MCP configs without errors.
+    let doctor = String::from_utf8(lab.output(&project, &["doctor"], None, &[]).stdout).unwrap();
+    for expected in [
+        "Claude Code:",
+        "Cursor:",
+        "Codex:",
+        "Gemini CLI:",
+        ".claude.json",
+        "mcp.json",
+        "config.toml",
+        "settings.json",
+    ] {
+        has(&doctor, expected);
+    }
+
+    // 4. Without `CLAUDE_CONFIG_DIR`, `claude --global` writes `~/.claude.json`.
+    let mut cmd = lab.command(&project, &words("mcp --install claude --global"), &[]);
+    cmd.env_remove("CLAUDE_CONFIG_DIR");
+    let home_out = cmd.output().unwrap();
+    assert!(home_out.status.success(), "{}", text(&home_out.stderr));
+    let home_claude = lab.home.join(".claude.json");
+    assert!(home_claude.is_file());
+    assert_eq!(
+        read_json(&home_claude)["mcpServers"]["justless"],
+        json!({"command": "justless", "args": ["mcp"]})
+    );
+
+    // 5. `GEMINI_CLI_HOME` overrides Gemini's `--global` target cleanly.
+    let gemini_alt = lab.base.join("gemini-alt-home");
+    let alt_out = lab.output(
+        &project,
+        &words("mcp --install gemini --global"),
+        None,
+        &[("GEMINI_CLI_HOME", gemini_alt.to_str().unwrap())],
+    );
+    assert!(alt_out.status.success(), "{}", text(&alt_out.stderr));
+    let alt_settings = gemini_alt.join(".gemini/settings.json");
+    assert!(alt_settings.is_file());
+    assert_eq!(
+        read_json(&alt_settings)["mcpServers"]["justless"],
+        json!({"command": "justless", "args": ["mcp"]})
+    );
+
+    // 6. Clients without user-level MCP support (e.g. `vscode`) still error clearly.
+    let unsupported = lab.output(&project, &words("mcp --install vscode --global"), None, &[]);
+    assert!(!unsupported.status.success());
+    has(
+        &text(&unsupported.stderr),
+        "does not have a user-level MCP config supported by --global",
+    );
 }

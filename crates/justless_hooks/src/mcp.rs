@@ -82,7 +82,7 @@ pub fn command() -> Command<'static> {
             Arg::new("global")
                 .long("global")
                 .requires("install")
-                .help("With --install, write to the client's user-level MCP config where supported (e.g. ~/.kiro/settings/mcp.json)"),
+                .help("With --install, write to the client's user-level MCP config where supported (claude, cursor, codex, gemini, kiro, agy, windsurf)"),
         )
 }
 
@@ -711,6 +711,8 @@ enum Kind {
     File,
     /// One or more workspace-relative file paths passed as positionals.
     Files,
+    /// One or more `FILE:SELECTOR` batch expand targets passed as positionals.
+    ExpandTargets,
     /// `PATH:LINE` or `PATH:START-END`.
     Location,
     RunId,
@@ -797,7 +799,7 @@ const BUDGET: Param = option("budget", "budget", Kind::Count(128, 1_000_000), ""
 const FILE: Param = positional("file", Kind::File, "");
 const RUN_ID: Param = positional("run_id", Kind::RunId, "");
 const STREAM: Param = option("stream", "stream", Kind::Choice(STREAMS), "");
-const BASE: Param = option("base", "base", Kind::GitRef, "Base ref");
+const BASE: Param = option("base", "base", Kind::GitRef, "");
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -819,6 +821,7 @@ const TOOLS: &[Tool] = &[
                 ]),
                 "",
             ),
+            option("exclude", "exclude", Kind::Texts, ""),
             BUDGET,
         ],
         check: None,
@@ -873,7 +876,7 @@ const TOOLS: &[Tool] = &[
             option("run_id", "run", Kind::RunId, ""),
             option("staged", "staged", Kind::Flag, ""),
             BASE,
-            option("fresh", "fresh", Kind::Flag, "Skip dedup"),
+            option("fresh", "fresh", Kind::Flag, ""),
             BUDGET,
         ],
         check: Some(context_input),
@@ -906,11 +909,12 @@ const TOOLS: &[Tool] = &[
                 required: false,
                 ..positional("files", Kind::Files, "")
             },
-            option("outline", "outline", Kind::Flag, "Force outline"),
+            option("outline", "outline", Kind::Flag, ""),
             option("match", "match", Kind::Text, "Filter (a|b)"),
+            option("depth", "depth", Kind::Count(1, 32), ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
             option("after", "after", Kind::Text, "REV#ROW"),
-            option("fresh", "fresh", Kind::Flag, "Skip dedup"),
+            option("fresh", "fresh", Kind::Flag, ""),
             BUDGET,
         ],
         check: Some(read_input),
@@ -920,12 +924,22 @@ const TOOLS: &[Tool] = &[
         command: "expand",
         description: "Exact source of symbol, section, REV#ROW or L10-20 range.",
         params: &[
-            FILE,
-            positional("selector", Kind::Text, "Symbol, REV#ROW,#ROW or L10-20"),
-            option("revision", "revision", Kind::Text, "Rev check"),
-            option("fresh", "fresh", Kind::Flag, "Skip dedup"),
+            Param {
+                required: false,
+                ..FILE
+            },
+            Param {
+                required: false,
+                ..positional("selector", Kind::Text, "Symbol, REV#ROW,#ROW or L10-20")
+            },
+            Param {
+                required: false,
+                ..positional("targets", Kind::ExpandTargets, "FILE:SEL list")
+            },
+            option("revision", "revision", Kind::Text, ""),
+            option("fresh", "fresh", Kind::Flag, ""),
         ],
-        check: None,
+        check: Some(expand_input),
     },
     Tool {
         name: "pack",
@@ -933,7 +947,7 @@ const TOOLS: &[Tool] = &[
         description: "Task pack: ranked symbols, callers & excerpts before raw reads.",
         params: &[
             positional("question", Kind::Text, ""),
-            option("fresh", "fresh", Kind::Flag, "Skip dedup"),
+            option("fresh", "fresh", Kind::Flag, ""),
             BUDGET,
         ],
         check: None,
@@ -943,7 +957,7 @@ const TOOLS: &[Tool] = &[
         command: "map",
         description: "Start here to orient: PageRank hubs, communities.",
         params: &[
-            option("explain", "explain", Kind::Text, "Symbol"),
+            option("explain", "explain", Kind::Text, ""),
             option("cycles", "cycles", Kind::Flag, ""),
             BUDGET,
         ],
@@ -959,8 +973,9 @@ const TOOLS: &[Tool] = &[
                 ..positional("target", Kind::Text, "Symbol or file")
             },
             option("changes", "changes", Kind::Flag, ""),
+            option("staged", "staged", Kind::Flag, ""),
             BASE,
-            option("depth", "depth", Kind::Count(1, 32), "Max hops"),
+            option("depth", "depth", Kind::Count(1, 32), ""),
             BUDGET,
         ],
         check: Some(affected_input),
@@ -970,11 +985,12 @@ const TOOLS: &[Tool] = &[
         command: "review",
         description: "Blast-radius PR review: risk, callers & untested gaps.",
         params: &[
+            option("staged", "staged", Kind::Flag, ""),
             BASE,
             option("depth", "depth", Kind::Count(1, 5), ""),
             BUDGET,
         ],
-        check: None,
+        check: Some(review_input),
     },
     Tool {
         name: "log",
@@ -1026,9 +1042,9 @@ const TOOLS: &[Tool] = &[
             },
             option("from", "from", Kind::Count(1, MAX_LINE), ""),
             option("to", "to", Kind::Count(1, MAX_LINE), ""),
-            option("grep", "grep", Kind::Text, "Filter lines"),
+            option("grep", "grep", Kind::Text, ""),
             option("limit", "limit", Kind::Count(1, MAX_LIMIT as u64), ""),
-            option("list", "list", Kind::Flag, "List IDs"),
+            option("list", "list", Kind::Flag, ""),
         ],
         check: Some(recall_input),
     },
@@ -1043,7 +1059,10 @@ const TOOLS: &[Tool] = &[
         name: "stats",
         command: "stats",
         description: "Context bytes/tokens saved by day and command.",
-        params: &[],
+        params: &[
+            option("days", "days", Kind::Count(1, 3650), ""),
+            option("sessions", "sessions", Kind::Flag, ""),
+        ],
         check: None,
     },
 ];
@@ -1079,6 +1098,33 @@ fn read_input(arguments: &Map<String, Value>) -> Result<(), String> {
         } else {
             "missing required argument `file` or `files`".into()
         });
+    }
+    Ok(())
+}
+
+fn expand_input(arguments: &Map<String, Value>) -> Result<(), String> {
+    let file = arguments.get("file").is_some_and(|value| !value.is_null());
+    let selector = arguments
+        .get("selector")
+        .is_some_and(|value| !value.is_null());
+    let targets = arguments
+        .get("targets")
+        .is_some_and(|value| !value.is_null());
+    if targets && (file || selector) {
+        return Err("pass `targets` or `file` + `selector`, not both".into());
+    }
+    if !targets && (!file || !selector) {
+        return Err("pass `file` + `selector`, or `targets`".into());
+    }
+    if targets
+        && arguments
+            .get("revision")
+            .is_some_and(|value| !value.is_null())
+    {
+        return Err(
+            "`revision` applies to `file` + `selector`, not `targets`; embed REV#ROW in each target"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1120,11 +1166,26 @@ fn base_input(arguments: &Map<String, Value>) -> Result<bool, String> {
 
 fn affected_input(arguments: &Map<String, Value>) -> Result<(), String> {
     let changes = base_input(arguments)?;
+    let staged = arguments.get("staged") == Some(&Value::Bool(true));
     let target = arguments
         .get("target")
         .is_some_and(|value| !value.is_null());
     if changes == target {
         return Err("pass exactly one of `target` or `changes: true`".into());
+    }
+    if staged && !changes {
+        return Err("`staged` requires `changes: true`".into());
+    }
+    if staged && arguments.get("base").is_some_and(|value| !value.is_null()) {
+        return Err("pass `staged` or `base`, not both".into());
+    }
+    Ok(())
+}
+
+fn review_input(arguments: &Map<String, Value>) -> Result<(), String> {
+    let staged = arguments.get("staged") == Some(&Value::Bool(true));
+    if staged && arguments.get("base").is_some_and(|value| !value.is_null()) {
+        return Err("pass `staged` or `base`, not both".into());
     }
     Ok(())
 }
@@ -1148,7 +1209,7 @@ impl Tool {
                 Kind::Count(..) => json!({"type": "integer"}),
                 Kind::Flag => json!({"type": "boolean"}),
                 Kind::Choice(values) => json!({"type": "string", "enum": values}),
-                Kind::Paths | Kind::Texts | Kind::Files => {
+                Kind::Paths | Kind::Texts | Kind::Files | Kind::ExpandTargets => {
                     json!({"type": "array", "items": {"type": "string"}})
                 }
             };
@@ -1205,7 +1266,7 @@ impl Tool {
                 }
                 continue;
             };
-            if let Kind::Paths | Kind::Texts | Kind::Files = param.kind {
+            if let Kind::Paths | Kind::Texts | Kind::Files | Kind::ExpandTargets = param.kind {
                 let items = match value {
                     Value::String(_) => std::slice::from_ref(value),
                     Value::Array(items) => items.as_slice(),
@@ -1216,7 +1277,7 @@ impl Tool {
                         ));
                     }
                 };
-                if matches!(param.kind, Kind::Files) && items.is_empty() {
+                if matches!(param.kind, Kind::Files | Kind::ExpandTargets) && items.is_empty() {
                     return Err(format!("`{}` must not be empty", param.name));
                 }
                 if items.len() > MAX_LIST_ITEMS {
@@ -1275,6 +1336,24 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
     ensure_text(name, text)?;
     let normalized = match param.kind {
         Kind::File | Kind::Files => normalize_relative(text, false),
+        Kind::ExpandTargets => {
+            let bytes = text.as_bytes();
+            let drive = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'/' | b'\\');
+            let touches_state = Path::new(text)
+                .components()
+                .any(|part| matches!(part, Component::Normal(seg) if seg == ".justless"));
+            (!drive && !touches_state)
+                .then(|| text.split_once(':'))
+                .flatten()
+                .and_then(|(file, selector)| {
+                    let file = normalize_relative(file, false)?;
+                    (!selector.is_empty() && !selector.starts_with(':'))
+                        .then(|| format!("{file}:{selector}"))
+                })
+        }
         Kind::Paths => normalize_relative(text, true),
         Kind::Location => text.rsplit_once(':').and_then(|(file, lines)| {
             let file = normalize_relative(file, false)?;
@@ -1323,6 +1402,11 @@ fn validate(param: &Param, value: &Value) -> Result<String, String> {
         Kind::File => format!("`{name}` must be a workspace-relative path such as src/main.rs"),
         Kind::Files => {
             format!("`{name}` must be workspace-relative paths such as src/main.rs")
+        }
+        Kind::ExpandTargets => {
+            format!(
+                "`{name}` entries must look like src/a.rs:foo or src/b.rs:L10-30 with workspace-relative paths"
+            )
         }
         Kind::Paths => format!(
             "`{name}` must be a workspace-relative path or a list of them, such as src or src/main.rs"
@@ -1404,6 +1488,12 @@ fn kiro_mcp_path(kiro_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Pa
     kiro_home
         .or_else(|| home.map(|home| home.join(".kiro")))
         .map(|dir| dir.join("settings").join("mcp.json"))
+}
+
+fn claude_mcp_path(claude_config_dir: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    claude_config_dir
+        .or(home)
+        .map(|dir| dir.join(".claude.json"))
 }
 
 impl Client {
@@ -1511,6 +1601,30 @@ impl Client {
     /// User-level MCP config path for clients that support `--global` (or are always global).
     pub fn user_path(self) -> Option<Result<PathBuf>> {
         match self {
+            Self::Claude => {
+                let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from);
+                Some(
+                    claude_mcp_path(claude_config_dir, home_dir())
+                        .context("no home directory to find Claude Code MCP config in"),
+                )
+            }
+            Self::Cursor => Some(
+                crate::global::config_dir(crate::agents::Agent::Cursor)
+                    .context("no home directory to find Cursor MCP config in")
+                    .map(|dir| dir.join("mcp.json")),
+            ),
+            Self::Codex => Some(
+                crate::global::config_dir(crate::agents::Agent::Codex)
+                    .context("no home directory to find Codex MCP config in")
+                    .map(|dir| dir.join("config.toml")),
+            ),
+            Self::Gemini => Some(
+                crate::global::config_dir(crate::agents::Agent::Gemini)
+                    .context("no home directory to find Gemini CLI MCP config in")
+                    .map(|dir| dir.join("settings.json")),
+            ),
             Self::Agy => Some(
                 crate::global::config_dir(crate::agents::Agent::Agy)
                     .context("no home directory to find Antigravity MCP config in")
@@ -2488,6 +2602,215 @@ mod tests {
                 .handle(req.to_string().as_bytes())
                 .expect("JSON-RPC error reply");
             assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{req} -> {reply}");
+        }
+    }
+
+    #[test]
+    fn expand_targets_and_new_readonly_flags_validate_and_build_argv() {
+        // 1. Cross-file batch `expand` (`targets`).
+        let expand_def = tool("expand").definition();
+        assert!(expand_def["inputSchema"].get("required").is_none());
+        let eprops = expand_def["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(eprops["targets"]["type"], "array");
+        assert_eq!(eprops["targets"]["items"]["type"], "string");
+
+        assert_eq!(
+            tool("expand")
+                .argv(&map(json!({
+                    "targets": ["./src/a.rs:foo", "src/b.rs:L10-30", "src/c.rs:Mod::bar"],
+                    "fresh": true
+                })))
+                .unwrap(),
+            [
+                "expand",
+                "--fresh",
+                "--",
+                "src/a.rs:foo",
+                "src/b.rs:L10-30",
+                "src/c.rs:Mod::bar"
+            ]
+        );
+        // Single string or 1-element target list works too.
+        assert_eq!(
+            tool("expand")
+                .argv(&map(json!({"targets": ["src/a.rs:REV#1,#2"]})))
+                .unwrap(),
+            ["expand", "--", "src/a.rs:REV#1,#2"]
+        );
+        // Mutual exclusion, missing args, revision with targets, and empty targets.
+        for bad in [
+            json!({}),
+            json!({"file": "src/a.rs"}),
+            json!({"selector": "foo"}),
+            json!({"file": "src/a.rs", "selector": "foo", "targets": ["src/b.rs:bar"]}),
+            json!({"file": "src/a.rs", "targets": ["src/b.rs:bar"]}),
+            json!({"selector": "foo", "targets": ["src/b.rs:bar"]}),
+            json!({"targets": ["src/a.rs:foo"], "revision": "abc123"}),
+            json!({"targets": []}),
+        ] {
+            assert!(
+                tool("expand").argv(&map(bad.clone())).is_err(),
+                "expand should reject {bad}"
+            );
+        }
+        // Path traversal, absolute paths, `.justless/` state, and malformed targets rejected.
+        for bad_target in [
+            "../outside.rs:foo",
+            "src/../../outside.rs:L1-5",
+            "/etc/passwd:L1-5",
+            "C:\\Windows\\win.ini:L1-5",
+            "C:/etc/passwd:L1-5",
+            ".justless/runs/r1/stdout:L1-5",
+            "./.justless/index.bin:L1-5",
+            "sub/.justless/runs/r1/stdout:L1-5",
+            ".:foo",
+            "src/a.rs",
+            "src/a.rs:",
+            ":foo",
+            "src/a.rs::foo",
+        ] {
+            assert!(
+                tool("expand")
+                    .argv(&map(json!({"targets": [bad_target]})))
+                    .is_err(),
+                "expand targets must reject {bad_target:?}"
+            );
+        }
+
+        // 2. New read-only flags on `query`, `read`, `affected`, `review`, `stats`.
+        assert_eq!(
+            tool("query")
+                .argv(&map(json!({
+                    "symbol": "parse",
+                    "exclude": ["tests/**", "*.spec.ts"],
+                    "budget": 1200
+                })))
+                .unwrap(),
+            [
+                "query",
+                "--exclude=tests/**",
+                "--exclude=*.spec.ts",
+                "--budget=1200",
+                "--",
+                "parse"
+            ]
+        );
+        assert_eq!(
+            tool("read")
+                .argv(&map(json!({"file": "src", "depth": 2})))
+                .unwrap(),
+            ["read", "--depth=2", "--", "src"]
+        );
+        assert!(
+            tool("read")
+                .argv(&map(json!({"file": "src", "depth": 0})))
+                .is_err()
+        );
+        assert!(
+            tool("read")
+                .argv(&map(json!({"file": "src", "depth": 33})))
+                .is_err()
+        );
+
+        assert_eq!(
+            tool("affected")
+                .argv(&map(json!({"changes": true, "staged": true, "depth": 2})))
+                .unwrap(),
+            ["affected", "--changes", "--staged", "--depth=2"]
+        );
+        assert!(
+            tool("affected")
+                .argv(&map(json!({"target": "foo", "staged": true})))
+                .is_err()
+        );
+        assert!(
+            tool("affected")
+                .argv(&map(
+                    json!({"changes": true, "staged": true, "base": "main"})
+                ))
+                .is_err()
+        );
+
+        assert_eq!(
+            tool("review")
+                .argv(&map(json!({"staged": true, "depth": 3, "budget": 2048})))
+                .unwrap(),
+            ["review", "--staged", "--depth=3", "--budget=2048"]
+        );
+        assert!(
+            tool("review")
+                .argv(&map(json!({"staged": true, "base": "main"})))
+                .is_err()
+        );
+
+        assert_eq!(tool("stats").argv(&map(json!({}))).unwrap(), ["stats"]);
+        assert_eq!(
+            tool("stats")
+                .argv(&map(json!({"days": 30, "sessions": true})))
+                .unwrap(),
+            ["stats", "--days=30", "--sessions"]
+        );
+        assert!(tool("stats").argv(&map(json!({"days": 0}))).is_err());
+        assert!(tool("stats").argv(&map(json!({"days": 9999}))).is_err());
+        assert!(tool("stats").argv(&map(json!({"all": true}))).is_err());
+    }
+
+    #[test]
+    fn user_paths_support_claude_cursor_codex_and_gemini_global_install() {
+        assert_eq!(
+            claude_mcp_path(
+                Some(PathBuf::from("/custom/claude")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from("/custom/claude/.claude.json"))
+        );
+        assert_eq!(
+            claude_mcp_path(None, Some(PathBuf::from("/home/u"))),
+            Some(PathBuf::from("/home/u/.claude.json"))
+        );
+
+        for client in [
+            Client::Claude,
+            Client::Cursor,
+            Client::Codex,
+            Client::Gemini,
+            Client::Kiro,
+            Client::Agy,
+            Client::Windsurf,
+        ] {
+            let path = client
+                .user_path()
+                .unwrap_or_else(|| panic!("{client:?} should have a user_path"))
+                .unwrap();
+            let expected_suffix = match client {
+                Client::Claude => ".claude.json",
+                Client::Cursor | Client::Kiro => "mcp.json",
+                Client::Codex => "config.toml",
+                Client::Gemini => "settings.json",
+                Client::Agy | Client::Windsurf => "mcp_config.json",
+                _ => unreachable!(),
+            };
+            assert!(
+                path.ends_with(expected_suffix),
+                "{client:?}: expected suffix {expected_suffix}, got {}",
+                path.display()
+            );
+        }
+        for project_only in [Client::VsCode, Client::Cline, Client::Roo, Client::Kilo] {
+            assert!(
+                project_only.user_path().is_none(),
+                "{project_only:?} should remain project-local"
+            );
+        }
+        // None of Claude/Cursor/Codex/Gemini should flip `is_global()` — project
+        // installs without `--global` must keep targeting project-local files.
+        for client in [
+            Client::Claude,
+            Client::Cursor,
+            Client::Codex,
+            Client::Gemini,
+        ] {
+            assert!(!client.is_global(), "{client:?}");
         }
     }
 }

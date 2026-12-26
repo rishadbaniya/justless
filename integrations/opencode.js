@@ -4,8 +4,8 @@ import { execFile } from "node:child_process";
 const GLOBAL = false;
 const READONLY = [
   "affected", "code", "context", "discover", "expand", "find", "history", "log",
-  "lookup", "map", "pack", "path", "query", "read", "recall", "resume", "search",
-  "stats",
+  "lookup", "map", "pack", "path", "query", "read", "recall", "resume", "review",
+  "search", "stats",
 ];
 const TOOL_DESCRIPTION =
   "Read this repository through Justless before reading files blindly. Pack builds " +
@@ -14,7 +14,7 @@ const TOOL_DESCRIPTION =
   "or tests, path traces a relationship between two names, read with --outline shows " +
   "a file's structure, expand prints an exact span, code prints a source range, log " +
   "and search read an archived command run, recall restores a retired tool result, " +
-  "affected lists dependents, stats and discover report measured savings.";
+  "affected lists dependents, review builds a PR review pack, stats and discover report measured savings.";
 
 function binary() {
   return process.env.JUSTLESS_BIN || "justless";
@@ -129,9 +129,16 @@ async function createV1({ directory }) {
       try {
         if (disabled() || typeof output?.output !== "string" || !output.output) return;
         const tool = String(input?.tool ?? "").toLowerCase();
-        if ((tool === "bash" || tool === "shell")
-            && (typeof input?.args?.command !== "string" || output.metadata?.exit !== 0)) {
-          return;
+        if (tool === "bash" || tool === "shell") {
+          const exit = output.metadata?.exit;
+          if (typeof input?.args?.command !== "string"
+              || !Number.isInteger(exit)
+              || output.metadata?.truncated === true
+              || output.metadata?.status === "running"
+              || Boolean(output.metadata?.error)
+              || Boolean(output.metadata?.isError)) {
+            return;
+          }
         }
         const next = await compactTool(directory, {
           tool,
@@ -236,10 +243,14 @@ async function setupV2(ctx) {
       const tool = String(event.tool ?? "").toLowerCase();
       if (tool === "shell" || tool === "bash") {
         const exit = event.result.output?.exitCode ?? event.result.metadata?.exit;
-        if (typeof event.input?.command !== "string" || exit !== 0
+        if (typeof event.input?.command !== "string"
+            || !Number.isInteger(exit)
             || event.result.output?.shellID != null
             || event.result.output?.truncated === true
-            || event.result.metadata?.status === "running") {
+            || event.result.metadata?.truncated === true
+            || event.result.metadata?.status === "running"
+            || Boolean(event.result.metadata?.error)
+            || Boolean(event.result.metadata?.isError)) {
           return;
         }
       } else if (tool === "read" && event.result.output?.type !== "text") {
