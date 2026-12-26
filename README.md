@@ -40,14 +40,14 @@ Instead of gluing together separate shell wrappers, repo-map tools, AST servers,
 
 | Capability | Replaces / consolidates | Key commands |
 | --- | --- | --- |
-| **Command compaction & custom filters** | **RTK**, ad-hoc shell wrappers | Auto hooks for 12 agents, `run`, `log`, `search`, `exec --intent`; grouped views for tests, linters, builds, diffs, 18 lockfiles, K8s/Docker/Terraform, CSV & bijective JSON; sub-4 KB compaction, rerun diffs, global & project `[[filters]]` |
-| **26-language code graph & visual map** | **graphify**, **Aider Repo-Map**, **codebase-memory-mcp**, **ctags** | `query`, `path`, `map`, `map --explain`, `map --cycles`, offline zero-CDN `map --html`, `lookup --graph` (`syn` + Tree-sitter, worktree cache sharing) |
-| **Outlines, verified edits & AST refactoring** | **Serena** *(static AST, no LSP)*, **ast-grep** *(symbol/import refactors)* | 48+ format `read --outline` (code, Markdown, `.ipynb`, K8s/Compose/HCL/OpenAPI), exact `expand`, revision-verified syntax-gated `edit`, workspace-wide `rename`, atomic `move` with import rewrites & rollback |
+| **Command compaction & custom filters** | **RTK**, **tokf**, ad-hoc shell wrappers | Auto hooks for 12 agents, `run`, `log`, `search`, `exec --intent`; grouped views for tests (including container `exec`), linters, builds, diffs, 18 lockfiles, K8s/Docker/Terraform, CSV & bijective JSON; sub-4 KB compaction, rerun diffs, exit-code-aware `[[filters]]` |
+| **26-language code graph & visual map** | **graphify**, **Aider Repo-Map**, **codebase-memory-mcp**, **ctags** | `query`, `path`, `map`, `map --explain`, `map --cycles`, offline zero-CDN `map --html`, `lookup --graph` (`syn` + Tree-sitter, cross-layer REST routes, worktree cache sharing) |
+| **Outlines, verified edits & AST refactoring** | **Serena** *(static AST, no LSP)*, **ast-grep** *(symbol/import refactors)* | 48+ format `read --outline` (code, Markdown, `.ipynb`, K8s/Compose/HCL/OpenAPI), exact `expand`, revision-verified syntax-gated `edit`, workspace-wide `rename`, atomic `move` with import/alias rewrites & rollback |
 | **PR blast-radius review** | **code-review-graph** | `review [--base REF]` (semantic diff, lockfiles, reverse dependents, PageRank hubs/bridges, test gaps) and `map --html --changed` |
 | **Repo skeletons & task packs** | **Repomix**, **gitingest**, **code2prompt** | Budgeted `read DIR --outline`, `pack TASK`, `context --changes`, paginated `find` |
 | **Affected tests & regression diff** | **pytest-testmon**, **Jest `--onlyChanged`**, monorepo scripts | `test --affected` across **18 test runners**, `test --compare REF` (isolates new vs. pre-existing failures), `test --why` |
-| **Cache-safe API proxy & recall** | **Headroom**, **context-mode** | `wrap claude\|codex\|gemini`, `proxy --compact-live` (Anthropic, OpenAI Chat/Responses, Gemini) with prefix-drift detection, `mask` / `recall` |
-| **Built-in secret redaction** | **gitleaks** / output DLP wrappers | Keyed redaction across previews, logs, hooks, handoffs, and MCP before secrets reach model context (`--unredacted` on demand) |
+| **Cache-safe API proxy & recall** | **Headroom**, **context-mode** | `wrap claude\|codex\|gemini`, sticky multi-turn `proxy --compact-live` (Anthropic, OpenAI Chat/Responses, Gemini) with outbound prefix-drift detection, `mask` / `recall` |
+| **Built-in secret redaction** | **gitleaks** / output DLP wrappers | 40-rule keyed redaction across previews, logs, hooks, handoffs, and MCP before secrets reach model context (`--unredacted` on demand) |
 | **Analytics, status line & rule learning** | **ccusage**, manual prompt audits | Calibrated `stats` (`--sessions`, `--all`), Claude Code `statusline`, `discover --all --plan`, `learn --apply`, `doctor --fix` |
 
 <sub>Detailed flags and workflows: [Command reference](docs/reference.md) · [Worked examples](docs/examples.md) · [Honest trade-offs vs. each tool](docs/comparison.md)</sub>
@@ -133,7 +133,7 @@ Offline release-binary measurements ([full 26-workload suite &amp; methodology](
 | Live source search (`rg -n "fn " src`) | 438.0 KB | 4.0 KB | **111x** |
 | Code-graph query (`justless query X`, 13 functions) | 1,095.3 KB | 14.9 KB | **71x** median |
 | Failing Rust test (`cargo test`, 380 -> 9 lines) | 18.0 KB | 517 B | **35x** |
-| Full 26-workload compactor suite (`scripts/suite_benchmark.py`) | 1,544.5 KB | 59.6 KB | **25.9x** (96.1%) |
+| Full 26-workload compactor suite (`scripts/suite_benchmark.py`) | 1,982.9 KB | 63.2 KB | **31.4x** (96.8%) |
 | Three-turn repair task (provider input tokens) | 22.4-22.8k | ~2.85k | **8x** |
 
 **Latency:** ~1.5 ms hook rewrite · ~3 ms `run` overhead · 17-26 ms warm `query` · 34-50 ms warm `map`. On short tasks where tool output stays under ~9 KB, controlled runs show no net difference; Justless pays off on noisy commands, large files, and long sessions.

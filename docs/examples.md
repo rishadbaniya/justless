@@ -1,6 +1,6 @@
 # Justless examples
 
-Every example here runs on a fixture or on this repository, so you can reproduce it from a checkout. The output was captured at commit `5e96988` on Linux x86_64 with a release build (Rust 1.99.0-nightly, ripgrep 13.0.0). Run IDs and thread IDs differ on every run. Revisions are hashes of the file path and content, so yours will match. Byte counts for runs that print a `Compiling` line depend on the length of the directory path, and absolute paths are shortened to `…`.
+Every example here runs on a fixture or on this repository, so you can reproduce it from a checkout. The earlier examples were captured at commit `5e96988` on Linux x86_64 with a release build (Rust 1.99.0-nightly, ripgrep 13.0.0), and the last four examples (exit-code-aware filters, containerized tests, cross-file MCP `expand`, and `move` with `tsconfig.json` aliases and `.vue` `<script>` blocks) were captured at HEAD (`e4eb95f`). Run IDs and thread IDs differ on every run. Revisions are hashes of the file path and content, so yours will match. Byte counts for runs that print a `Compiling` line depend on the length of the directory path, and absolute paths are shortened to `…`.
 
 Build the checkout binary and put it on your `PATH` first:
 
@@ -604,3 +604,204 @@ Codex is not supported. It uses the OpenAI Responses API, including a WebSocket 
 
 The model is `--model ID` when given, else the request's `model`. Provider prefixes and suffixes such as `openrouter/anthropic/`, `us.anthropic.`, `databricks-`, `anthropic:`, `@20251101`, `-v1:0` and `[1m]` are ignored, and any other name that mentions Claude counts as a Claude model. `--stats` reports why a request was held, and `--restore` always expands references. The OpenCode plugin passes the session's selected model. Run `justless init --hooks --agent opencode` again to update an installed plugin, which leaves every request unchanged until then.
 ```
+
+## Shape custom output with exit-code-aware `[[filters]]`
+
+A custom `[[filters]]` entry in `.justless.toml` (or `~/.config/justless/filters.toml`) can deduplicate noisy progress lines, trim output differently on exit `0` (`[filters.on_success]`) versus nonzero exit (`[filters.on_failure]`), and suppress `on_empty` on failure so a broken command never prints `"ok"`. Try it in a temporary workspace:
+
+```sh
+filter_repo=$(mktemp -d)
+cat > "$filter_repo/.justless.toml" <<'TOML'
+[[filters]]
+command = ["sh", "build.sh"]
+omit = '^\[debug\] '
+strip_empty = true
+dedupe = "normalized"
+on_empty = "build ok"
+
+[filters.on_success]
+head = 2
+tail = 1
+
+[filters.on_failure]
+dedupe = false
+tail = 4
+TOML
+
+cat > "$filter_repo/build.sh" <<'SH'
+#!/bin/sh
+echo "[debug] loading cache"
+echo "[debug] checking graph"
+for i in 101 102 103 104 105 106 107 108; do
+  echo "compile chunk $i in ${i}ms"
+done
+echo ""
+echo "step 2: bundle assets"
+echo "step 3: verify manifest"
+echo "step 4: write dist/app.js"
+if [ "$1" = "fail" ]; then
+  echo "error: missing asset dist/icon.svg" >&2
+  exit 1
+fi
+echo "done in 0.4s"
+SH
+
+cd "$filter_repo"
+justless run -- sh build.sh
+justless run -- sh build.sh fail
+```
+
+On success (`exit 0`), `dedupe = "normalized"` collapses all eight `compile chunk N in Nms` lines into one plus 7 repeats, `omit` and `strip_empty` drop the three noise lines, and `[filters.on_success]` keeps `head = 2` and `tail = 1`:
+
+```text
+[5 retained lines, 3 filtered, 7 repeats]
+compile chunk 101 in 101ms
+step 2: bundle assets
+[… 2 lines omitted …]
+done in 0.4s
+
+[justless run-nSad5xzkAzL7] exit 0 · 130 of 347 output bytes · justless log run-nSad5xzkAzL7
+```
+
+On failure (`exit 1`), `[filters.on_failure]` disables deduplication and keeps the last 4 retained stdout lines alongside the full stderr error:
+
+```text
+[11 retained lines, 3 filtered, 0 repeats]
+[… 7 earlier lines omitted …]
+compile chunk 108 in 108ms
+step 2: bundle assets
+step 3: verify manifest
+step 4: write dist/app.js
+error: missing asset dist/icon.svg
+
+[justless run-yqoB2o8Qtuve] exit 1 · 211 of 369 output bytes · justless log run-yqoB2o8Qtuve
+```
+
+If every line is filtered out (for example a quiet script printing only `[debug]` lines), `on_empty` prints on exit `0` and is suppressed automatically on nonzero exit unless `[filters.on_failure]` configures `on_empty` explicitly.
+
+## Route containerized test runs while keeping approval
+
+Direct test invocations under `docker exec`, `podman exec`, `docker compose exec`, and `podman compose exec` (with safe flags such as `-T`, `-w`, `--index`, and display `-e` variables) route to each runner's structured test report in approval-preserving hooks while never auto-approving in Codex or Tier-1 allow paths. Check what each hook does with `justless rewrite`:
+
+```sh
+justless rewrite "docker compose exec -T -w /app web pnpm exec playwright test" --agent claude --mode bypassPermissions
+justless rewrite "docker compose exec -T -w /app web pnpm exec playwright test" --agent cursor
+justless rewrite "docker compose exec -T -w /app web pnpm exec playwright test" --agent codex
+```
+
+```text
+Claude Code hook, bypassPermissions mode: rewritten
+  justless run --hook -- docker compose exec -T -w /app web pnpm exec playwright test
+Why: it runs a supported command through `justless run`, which archives the full output and prints a compact preview.
+Permission: no rule allows it in bypassPermissions mode, so Claude Code judges the rewritten command itself.
+
+Cursor hook: rewritten
+  justless run --hook -- docker compose exec -T -w /app web pnpm exec playwright test
+Why: it runs a supported command through `justless run`, which archives the full output and prints a compact preview.
+Permission: the hook asks Cursor to confirm the rewrite.
+
+Codex hook: unchanged
+Why: Codex runs a rewritten command without asking, so its hook leaves one with an option or assignment it does not approve, such as an option that runs another program, a build target other than a conventional one, or a path outside the working tree.
+```
+
+When the command runs through `justless run`, the inner `pnpm exec playwright test` output uses the Playwright test compactor, folding passing tests and keeping the failing assertion with exact `[stdout:A-B]` archive pointers:
+
+```text
+1 reported failing test(s)
+1 test(s): [chromium] › tests/checkout.spec.ts:14:5 › applies tax [stdout:7-14]
+  Error: expect(received).toBe(expected)
+  Expected: 105
+  Received: 106
+playwright: 3 passed test(s) [stdout:2-4]
+1 failed
+11 passed (2.1s)
+
+[justless run-xeb3QyIgoqFx] exit 1 · 252 of 667 output bytes · justless log run-xeb3QyIgoqFx
+```
+
+## Batch-expand spans across files over MCP
+
+The MCP `expand` tool accepts `targets` — an array of workspace-relative `FILE:SELECTOR` entries — so an agent can retrieve exact symbols and line ranges across several files in a single tool call. On `fixtures/mixed`:
+
+```sh
+printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"expand","arguments":{"targets":["frontend/orders.ts:fetchOrders","backend/orders.py:list_orders","db/schema.sql:L1-3"]}}}' \
+  | justless --root fixtures/mixed mcp
+```
+
+The `result.content[0].text` payload returns each target's exact bytes under its workspace-relative header:
+
+```text
+=== frontend/orders.ts ===
+export async function fetchOrders() {
+  const response = await fetch('/api/orders');
+  const orders = await response.json() as string[];
+  return orders.map(formatOrder);
+}
+=== backend/orders.py ===
+@router.get("/api/orders")
+def list_orders():
+    return database.execute("SELECT order_id FROM purchase_orders")
+=== db/schema.sql ===
+CREATE TABLE purchase_orders (
+  order_id INTEGER PRIMARY KEY
+);
+```
+
+## Move a file with `tsconfig.json` `@/*` aliases and `.vue` `<script>` imports
+
+`justless move` rewrites deterministic single-target wildcard `tsconfig.json` / `jsconfig.json` path aliases (verifying each rewritten specifier round-trips back to the moved file) and parses, rewrites, and syntax-checks `<script>` blocks in `.vue`, `.svelte`, and `.astro` files:
+
+```sh
+move_repo=$(mktemp -d)
+mkdir -p "$move_repo/src/billing" "$move_repo/src/components"
+cat > "$move_repo/tsconfig.json" <<'JSON'
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] }
+  }
+}
+JSON
+cat > "$move_repo/src/billing/tax.ts" <<'TS'
+export function calcTax(cents: number): number {
+  return Math.floor(cents * 0.2);
+}
+TS
+cat > "$move_repo/src/checkout.ts" <<'TS'
+import { calcTax } from '@/billing/tax';
+export const due = calcTax(500);
+TS
+cat > "$move_repo/src/components/Total.vue" <<'VUE'
+<template>
+  <p>{{ total }}</p>
+</template>
+<script setup lang="ts">
+import { calcTax } from '@/billing/tax';
+const total = calcTax(1000);
+</script>
+VUE
+
+cd "$move_repo"
+justless move src/billing/tax.ts src/pricing/tax.ts --dry-run
+justless move src/billing/tax.ts src/pricing/tax.ts
+```
+
+```text
+[move dry-run] src/billing/tax.ts -> src/pricing/tax.ts (TypeScript · 2 files, 2 edits planned)
+creates src/pricing/
+src/checkout.ts
+  L1: @/billing/tax → @/pricing/tax
+src/components/Total.vue
+  L5: @/billing/tax → @/pricing/tax
+
+[move] src/billing/tax.ts -> src/pricing/tax.ts (TypeScript · 2 files, 2 edits)
+creates src/pricing/
+src/checkout.ts · rev 99bd0e17a5d0dde9ab41b890
+  L1: @/billing/tax → @/pricing/tax
+src/components/Total.vue · rev a68a63cce8eff30567f1696f
+  L5: @/billing/tax → @/pricing/tax
+```
+
+Both `src/checkout.ts` and the `<script setup lang="ts">` block in `src/components/Total.vue` now import `@/pricing/tax`, verified under the edit lock with a syntax check and atomic rollback on any failure.
