@@ -856,8 +856,8 @@ fn has_project_state(root: &Path) -> bool {
             || state.join("archive-recalls.jsonl").is_file())
 }
 
-/// Aggregated proxy request-boundary clearing totals across registered projects
-/// for `stats --all`.
+/// Aggregated proxy request-boundary clearing and live-zone compaction totals
+/// across registered projects for `stats --all`.
 #[derive(Default)]
 struct ProxyAllSummary {
     projects: u64,
@@ -871,6 +871,12 @@ struct ProxyAllSummary {
     tokens_not_sent: u64,
     archived_results: u64,
     archived_bytes: u64,
+    live_compacted_results: u64,
+    live_compacted_bytes_before: u64,
+    live_compacted_bytes_after: u64,
+    live_compacted_saved_bytes: u64,
+    live_compacted_est_tokens: u64,
+    prefix_drifts: u64,
 }
 
 impl ProxyAllSummary {
@@ -893,6 +899,13 @@ impl ProxyAllSummary {
         self.tokens_not_sent += report["tokens_not_sent"].as_u64().unwrap_or(0);
         self.archived_results += report["archived_results"].as_u64().unwrap_or(0);
         self.archived_bytes += report["archived_bytes"].as_u64().unwrap_or(0);
+        let live = &report["live_compacted"];
+        self.live_compacted_results += live["results"].as_u64().unwrap_or(0);
+        self.live_compacted_bytes_before += live["bytes_before"].as_u64().unwrap_or(0);
+        self.live_compacted_bytes_after += live["bytes_after"].as_u64().unwrap_or(0);
+        self.live_compacted_saved_bytes += live["saved_bytes"].as_u64().unwrap_or(0);
+        self.live_compacted_est_tokens += live["est_tokens"].as_u64().unwrap_or(0);
+        self.prefix_drifts += report["prefix_drifts"].as_u64().unwrap_or(0);
     }
 
     fn json(&self) -> serde_json::Value {
@@ -910,21 +923,54 @@ impl ProxyAllSummary {
             "tokens_not_sent": self.tokens_not_sent,
             "archived_results": self.archived_results,
             "archived_bytes": self.archived_bytes,
+            "live_compacted": {
+                "results": self.live_compacted_results,
+                "bytes_before": self.live_compacted_bytes_before,
+                "bytes_after": self.live_compacted_bytes_after,
+                "saved_bytes": self.live_compacted_saved_bytes,
+                "est_tokens": self.live_compacted_est_tokens,
+            },
+            "prefix_drifts": self.prefix_drifts,
             "token_estimate": "UTF-8 bytes / 4",
             "token_source": "API usage",
         })
     }
 
     fn line(&self, days: u64) -> String {
+        let has_clearing = self.cleared_requests > 0
+            || self.newly_cleared_results > 0
+            || self.newly_cleared_bytes > 0
+            || self.recalled_bytes > 0
+            || self.tokens_not_sent > 0;
+        let mut parts = Vec::new();
+        if has_clearing || self.live_compacted_results == 0 {
+            parts.push(format!(
+                "{} cleared ({} net after {} recalled; ≈{} tokens estimated, {} API tokens not sent)",
+                human_bytes(self.newly_cleared_bytes),
+                signed_bytes(self.net_cleared_bytes),
+                human_bytes(self.recalled_bytes),
+                self.newly_cleared_est_tokens,
+                self.tokens_not_sent,
+            ));
+        }
+        if self.live_compacted_results > 0 {
+            parts.push(format!(
+                "{} live-compacted ({} → {}, {} saved; ≈{} tokens estimated)",
+                self.live_compacted_results,
+                human_bytes(self.live_compacted_bytes_before),
+                human_bytes(self.live_compacted_bytes_after),
+                human_bytes(self.live_compacted_saved_bytes),
+                self.live_compacted_est_tokens,
+            ));
+        }
+        if self.prefix_drifts > 0 {
+            parts.push(format!("{} prefix drift(s)", self.prefix_drifts));
+        }
         format!(
-            "Request boundary (justless proxy), last {days} day(s): {} request(s) across {} project(s) · {} cleared ({} net after {} recalled; ≈{} tokens estimated, {} API tokens not sent)",
+            "Request boundary (justless proxy), last {days} day(s): {} request(s) across {} project(s) · {}",
             self.requests,
             self.projects,
-            human_bytes(self.newly_cleared_bytes),
-            signed_bytes(self.net_cleared_bytes),
-            human_bytes(self.recalled_bytes),
-            self.newly_cleared_est_tokens,
-            self.tokens_not_sent,
+            parts.join(" · "),
         )
     }
 }
@@ -1519,6 +1565,78 @@ mod tests {
         assert!(line.contains("tokens estimated"), "{line}");
         assert!(line.contains("4700 API tokens not sent"), "{line}");
         assert!(!line.contains("÷ 4"), "{line}");
+    }
+
+    #[test]
+    fn proxy_all_summary_aggregates_live_compacted_and_prefix_drifts() {
+        // 1. Live-compaction-only workspaces (wrap codex / wrap gemini / --compact-live)
+        //    must report actual live-compacted bytes instead of `0 B cleared`.
+        let mut live_only = ProxyAllSummary::default();
+        live_only.add_report(&json!({
+            "requests": 5,
+            "cleared_requests": 0,
+            "newly_cleared": {"results": 0, "bytes": 0, "est_tokens": 0},
+            "live_compacted": {
+                "results": 3,
+                "bytes_before": 48_000,
+                "bytes_after": 6_000,
+                "saved_bytes": 42_000,
+                "est_tokens": 10_500,
+            },
+            "prefix_drifts": 2,
+        }));
+        live_only.add_report(&json!({
+            "requests": 4,
+            "cleared_requests": 0,
+            "newly_cleared": {"results": 0, "bytes": 0, "est_tokens": 0},
+            "live_compacted": {
+                "results": 2,
+                "bytes_before": 20_000,
+                "bytes_after": 4_000,
+                "saved_bytes": 16_000,
+                "est_tokens": 4_000,
+            },
+            "prefix_drifts": 1,
+        }));
+
+        let json = live_only.json();
+        assert_eq!(json["projects"], 2);
+        assert_eq!(json["requests"], 9);
+        assert_eq!(json["live_compacted"]["results"], 5);
+        assert_eq!(json["live_compacted"]["bytes_before"], 68_000);
+        assert_eq!(json["live_compacted"]["bytes_after"], 10_000);
+        assert_eq!(json["live_compacted"]["saved_bytes"], 58_000);
+        assert_eq!(json["live_compacted"]["est_tokens"], 14_500);
+        assert_eq!(json["prefix_drifts"], 3);
+
+        let line = live_only.line(7);
+        assert!(!line.contains("0 B cleared"), "{line}");
+        assert!(line.contains("9 request(s) across 2 project(s)"), "{line}");
+        assert!(line.contains("5 live-compacted"), "{line}");
+        assert!(line.contains("saved; ≈14500 tokens estimated"), "{line}");
+        assert!(line.contains("3 prefix drift(s)"), "{line}");
+
+        // 2. Mixed workspace combining Anthropic clearing and live compaction shows both.
+        let mut mixed = ProxyAllSummary::default();
+        mixed.add_report(&json!({
+            "requests": 3,
+            "cleared_requests": 1,
+            "newly_cleared": {"results": 4, "bytes": 16_000, "est_tokens": 4_000},
+            "recalled_bytes": 0,
+            "tokens_not_sent": 3_800,
+            "live_compacted": {
+                "results": 2,
+                "bytes_before": 24_000,
+                "bytes_after": 4_000,
+                "saved_bytes": 20_000,
+                "est_tokens": 5_000,
+            },
+            "prefix_drifts": 1,
+        }));
+        let mixed_line = mixed.line(7);
+        assert!(mixed_line.contains("cleared ("), "{mixed_line}");
+        assert!(mixed_line.contains("2 live-compacted"), "{mixed_line}");
+        assert!(mixed_line.contains("1 prefix drift(s)"), "{mixed_line}");
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! has not seen.
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -600,9 +600,11 @@ fn brief_in(id: &str, directory: &mut PathBuf, record: &[u8]) -> Option<(String,
 
 /// Briefs of finished runs, cached in `.justless/budget-runs.json`. `seen` lists
 /// every run already read, one ID per line, so a `run` lists the runs directory
-/// and reads only new records. `runs` keeps the newest `KEEP` briefs of each key.
-/// A cache written by another version, or one that lists a deleted run, is
-/// rebuilt.
+/// and reads only new records. `runs` keeps the newest `KEEP` briefs of each key,
+/// and `truncated` remembers keys that dropped older runs past `KEEP`. Deleted
+/// runs are evicted incrementally; a cache written by another version, a corrupt
+/// cache, or a truncated family whose cached list shrinks below `WINDOW` while
+/// older uncached runs still sit on disk triggers a full rebuild.
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     version: u32,
@@ -610,6 +612,8 @@ struct Index {
     seen: String,
     #[serde(default)]
     runs: BTreeMap<String, Vec<Brief>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    truncated: BTreeSet<String>,
 }
 
 const INDEX: &str = "budget-runs.json";
@@ -627,7 +631,7 @@ fn load_index(workspace: &Workspace, save: bool) -> Option<Index> {
         .filter(|index| index.version == INDEX_VERSION);
     let (mut index, changed) = match cached.map(|index| refresh(&directory, index)) {
         Some(Some(refreshed)) => refreshed,
-        // A run was deleted, or there was no usable cache.
+        // No usable cache, corrupt cache, or a truncated family needs recovery.
         _ => match refresh(&directory, Index::default()) {
             Some((index, _)) => (index, true),
             None => return None,
@@ -652,28 +656,38 @@ fn recorded_all(workspace: &Workspace, save: bool) -> BTreeMap<String, Vec<Brief
         .unwrap_or_default()
 }
 
-/// Adds the runs in `directory` that `index` has not seen, and whether any were
-/// added or cleaned up. `None` when the directory cannot be listed or a seen
-/// run is gone. Corrupt or empty lines in `index.seen` are skipped cleanly.
+/// Incrementally updates `index` from `directory`: evicts deleted run IDs from
+/// `seen` and `runs` and parses only newly added runs. Returns `None` when the
+/// directory cannot be listed, the cache holds a ghost brief absent from `seen`,
+/// or a truncated family shrinks below `WINDOW` while older uncached runs still
+/// exist on disk (prompting `load_index` to perform a full rebuild). Corrupt or
+/// empty lines in `index.seen` are skipped cleanly.
 fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
     let entries = fs::read_dir(directory).ok()?;
     let before_runs = index.runs.len();
     index.runs.retain(|key, _| !key.trim().is_empty());
-    let mut changed = index.runs.len() != before_runs;
+    let before_truncated = index.truncated.len();
+    index.truncated.retain(|key| !key.trim().is_empty());
+    let mut changed = index.runs.len() != before_runs || index.truncated.len() != before_truncated;
     let seen_text = std::mem::take(&mut index.seen);
-    let mut seen = HashSet::new();
+    let mut seen: HashMap<&str, bool> = HashMap::new();
     let mut seen_dirty = !seen_text.is_empty() && !seen_text.ends_with('\n');
     for line in seen_text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("run-") && trimmed.len() > "run-".len() {
-            if trimmed.len() != line.len() || !seen.insert(trimmed) {
+            if trimmed.len() != line.len() || seen.insert(trimmed, false).is_some() {
                 seen_dirty = true;
             }
         } else {
             seen_dirty = true;
         }
     }
-    let mut found = 0usize;
+    if index.runs.values().any(|list| {
+        list.iter()
+            .any(|brief| !seen.contains_key(brief.id.as_str()))
+    }) {
+        return None;
+    }
     let mut added = Vec::new();
     let mut path = directory.to_path_buf();
     let mut record_buf = Vec::new();
@@ -685,8 +699,8 @@ fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
         if !(id.starts_with("run-") && id.len() > "run-".len()) {
             continue;
         }
-        if !seen.is_empty() && seen.contains(id) {
-            found += 1;
+        if let Some(present) = seen.get_mut(id) {
+            *present = true;
             continue;
         }
         path.push(id);
@@ -699,21 +713,35 @@ fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
         }
         path.pop();
     }
-    if found < seen.len() {
-        return None;
-    }
-    if index
-        .runs
-        .values()
-        .any(|list| list.iter().any(|brief| !seen.contains(brief.id.as_str())))
-    {
-        return None;
+    let present_seen = seen.values().filter(|&&present| present).count();
+    let deleted = present_seen < seen.len();
+    let mut shrank_truncated = Vec::new();
+    if deleted {
+        seen_dirty = true;
+        for (key, list) in &mut index.runs {
+            let before_len = list.len();
+            let was_truncated = before_len >= KEEP || index.truncated.contains(key);
+            if before_len >= KEEP {
+                index.truncated.insert(key.clone());
+            }
+            list.retain(|brief| seen.get(brief.id.as_str()).copied().unwrap_or(false));
+            if list.len() < before_len && was_truncated {
+                shrank_truncated.push(key.clone());
+            }
+        }
+        index.runs.retain(|_, list| !list.is_empty());
     }
     let mut seen_text = if seen_dirty {
         let mut rebuilt = String::with_capacity(seen_text.len());
-        for id in &seen {
-            rebuilt.push_str(id);
-            rebuilt.push('\n');
+        for line in seen_text.lines() {
+            let trimmed = line.trim();
+            if let Some(present) = seen.get_mut(trimmed)
+                && *present
+            {
+                *present = false;
+                rebuilt.push_str(trimmed);
+                rebuilt.push('\n');
+            }
         }
         drop(seen);
         rebuilt
@@ -721,7 +749,8 @@ fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
         drop(seen);
         seen_text
     };
-    changed |= seen_dirty || !added.is_empty();
+    let added_count = added.len();
+    changed |= seen_dirty || added_count > 0;
     let mut keys = HashSet::new();
     for (id, brief) in added {
         seen_text.push_str(&id);
@@ -743,8 +772,23 @@ fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
     for key in keys {
         let list = index.runs.get_mut(&key).expect("key was just added");
         list.sort_by_key(|a| std::cmp::Reverse(a.completed_ms));
-        list.truncate(KEEP);
+        if list.len() > KEEP {
+            list.truncate(KEEP);
+            index.truncated.insert(key);
+        }
     }
+    if deleted && !shrank_truncated.is_empty() {
+        let total_cached: usize = index.runs.values().map(Vec::len).sum();
+        let total_present = present_seen + added_count;
+        if total_present > total_cached
+            && shrank_truncated
+                .iter()
+                .any(|key| index.runs.get(key).map_or(0, Vec::len) < WINDOW)
+        {
+            return None;
+        }
+    }
+    index.truncated.retain(|key| index.runs.contains_key(key));
     index.seen = seen_text;
     Some((index, changed))
 }
@@ -1603,9 +1647,14 @@ mod tests {
         assert!(changed);
         let ids: Vec<_> = index.runs["gen.sh"].iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["run-later", "run-large"]);
-        // A deleted run makes the caller rebuild the cache.
+        // A deleted run is evicted incrementally without discarding the cache.
         fs::remove_dir_all(runs.join("run-small")).unwrap();
-        assert!(refresh(runs, index).is_none());
+        let (index, changed) = refresh(runs, index).expect("incremental eviction succeeds");
+        assert!(changed);
+        assert_eq!(index.seen.lines().count(), 2);
+        assert!(!index.seen.contains("run-small"));
+        let ids: Vec<_> = index.runs["gen.sh"].iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["run-later", "run-large"]);
     }
 
     #[test]
@@ -1890,6 +1939,7 @@ mod tests {
             version: INDEX_VERSION,
             seen: "\n  \ncorrupt-line\nrun-\n  run-ok  \nrun-ok".into(),
             runs: BTreeMap::from([("".into(), Vec::new())]),
+            truncated: BTreeSet::new(),
         };
         let (cleaned, changed) = refresh(runs, dirty).expect("valid seen run still exists");
         assert!(changed);
@@ -1989,6 +2039,7 @@ mod tests {
             version: INDEX_VERSION,
             seen: "run-live\n".into(),
             runs: BTreeMap::from([("gen.sh".into(), vec![ghost])]),
+            truncated: BTreeSet::new(),
         };
         assert!(
             refresh(&runs, corrupt_cache).is_none(),
@@ -2020,6 +2071,7 @@ mod tests {
                         explicit: false,
                     }],
                 )]),
+                truncated: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -2036,6 +2088,7 @@ mod tests {
             version: INDEX_VERSION,
             seen: "run-live\n".into(),
             runs: BTreeMap::from([("   ".into(), Vec::new())]),
+            truncated: BTreeSet::new(),
         };
         let (cleaned, changed) = refresh(&runs, blank_only).expect("valid seen run exists");
         assert!(changed);
@@ -2069,5 +2122,127 @@ mod tests {
         // Neither replay recording nor baseline invalidation may block on a FIFO.
         note_replay(&run_dir, "stdout");
         forget_baselines(&workspace, "cargo test").unwrap();
+    }
+
+    #[test]
+    fn incremental_eviction_skips_reparsing_kept_runs_and_rebuilds_only_when_truncated_underflows()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join(".justless");
+        let runs = state.join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        let write_run = |id: &str, label: &str, size: usize, done: u64| {
+            let dir = runs.join(id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("stdout"), "x".repeat(size)).unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+            fs::write(
+                dir.join("record.json"),
+                serde_json::json!({
+                    "id": id,
+                    "status": 0,
+                    "raw_bytes": size,
+                    "preview_bytes": size.min(2000),
+                    "completed_ms": done,
+                    "family": "other",
+                    "label": label,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        // 1. Steady-state eviction: deleting 1 old run and adding 1 new run evicts
+        //    only the deleted ID and parses ONLY the newly added run.
+        for i in 1..=25 {
+            write_run(&format!("run-{i:03}"), "gen.sh", 8_000, i as u64);
+        }
+        write_run("run-tiny", "gen.sh", 64, 26);
+        let (index, changed) = refresh(&runs, Index::default()).unwrap();
+        assert!(changed);
+        assert_eq!(index.runs["gen.sh"].len(), 25);
+
+        // Corrupt an already-cached run's `record.json` so any full rebuild would
+        // drop it; incremental eviction must never re-open it.
+        fs::write(runs.join("run-010/record.json"), "{corrupt").unwrap();
+        fs::remove_dir_all(runs.join("run-001")).unwrap();
+        write_run("run-026", "gen.sh", 8_000, 27);
+        let (index, changed) = refresh(&runs, index).expect("incremental refresh");
+        assert!(changed);
+        assert!(!index.seen.contains("run-001\n"));
+        assert!(index.seen.contains("run-026\n"));
+        assert_eq!(index.runs["gen.sh"].len(), 25);
+        assert_eq!(index.runs["gen.sh"][0].id, "run-026");
+        assert!(
+            index.runs["gen.sh"].iter().any(|b| b.id == "run-010"),
+            "kept run must stay cached without re-reading record.json"
+        );
+        assert!(!index.runs["gen.sh"].iter().any(|b| b.id == "run-001"));
+
+        // Non-truncated small family shrinking below WINDOW while unrelated tiny
+        // runs exist on disk still evicts incrementally without rebuilding.
+        for i in 2..=15 {
+            fs::remove_dir_all(runs.join(format!("run-{i:03}"))).unwrap();
+        }
+        let (index, changed) = refresh(&runs, index).expect("non-truncated shrink stays cached");
+        assert!(changed);
+        assert_eq!(index.runs["gen.sh"].len(), 11);
+
+        // 2. Truncated family shrinking below WINDOW while older uncached runs
+        //    still sit on disk falls back to a full rebuild and recovers them.
+        let trunc_temp = tempfile::tempdir().unwrap();
+        let trunc_root = trunc_temp.path().canonicalize().unwrap();
+        let trunc_state = trunc_root.join(".justless");
+        let trunc_runs = trunc_state.join("runs");
+        fs::create_dir_all(&trunc_runs).unwrap();
+        for i in 1..=(KEEP + 5) {
+            let id = format!("run-{i:04}");
+            let dir = trunc_runs.join(&id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("stdout"), "x".repeat(8_000)).unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+            fs::write(
+                dir.join("record.json"),
+                serde_json::json!({
+                    "id": id,
+                    "status": 0,
+                    "raw_bytes": 8_000,
+                    "preview_bytes": 2_000,
+                    "completed_ms": i as u64,
+                    "family": "other",
+                    "label": "gen.sh",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let workspace = Workspace {
+            root: trunc_root.clone(),
+            cwd: trunc_root,
+            state: trunc_state.clone(),
+            origin: trunc_state.parent().unwrap().to_path_buf(),
+        };
+        let index = load_index(&workspace, true).expect("initial build");
+        assert_eq!(index.runs["gen.sh"].len(), KEEP);
+        assert!(index.truncated.contains("gen.sh"));
+
+        // Steady-state pruning of 1 oldest run does NOT trigger full rebuild.
+        fs::remove_dir_all(trunc_runs.join("run-0001")).unwrap();
+        let (after_one, changed) = refresh(&trunc_runs, index).expect("1 deletion stays cached");
+        assert!(changed);
+        assert_eq!(after_one.runs["gen.sh"].len(), KEEP);
+
+        // Removing enough newest cached runs to shrink the truncated family below
+        // WINDOW while older runs (run-0002..=run-0005) remain on disk returns
+        // `None` from `refresh`, and `load_index` rebuilds to recover them.
+        write_json(&trunc_state.join(INDEX), &after_one).unwrap();
+        for i in (6 + WINDOW - 1)..=(KEEP + 5) {
+            fs::remove_dir_all(trunc_runs.join(format!("run-{i:04}"))).unwrap();
+        }
+        assert!(refresh(&trunc_runs, after_one).is_none());
+        let recovered = load_index(&workspace, true).expect("rebuild recovers older runs");
+        assert_eq!(recovered.runs["gen.sh"].len(), 4 + WINDOW - 1);
+        assert!(recovered.runs["gen.sh"].iter().any(|b| b.id == "run-0002"));
     }
 }

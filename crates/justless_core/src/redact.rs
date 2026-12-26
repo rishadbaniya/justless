@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::workspace::Workspace;
 
 /// Bump whenever a built-in rule changes, so archives scanned clean are scanned again.
-const RULES_VERSION: &str = "5";
+const RULES_VERSION: &str = "6";
 const READ_SIZE: usize = 64 * 1024;
 /// Lines longer than this are redacted in windows instead of being held whole.
 const WINDOW: usize = 1024 * 1024;
@@ -82,6 +82,33 @@ const TRIGGERS: &[&str] = &[
     "hf_",
     "pypi-Ag",
     "eyJ",
+    "whsec_",
+    "sbp_",
+    "sb_secret_",
+    "vcp_",
+    "vck_",
+    "vca_",
+    "vercel_",
+    "gsk_",
+    "xai-",
+    "pplx-",
+    "r8_",
+    "fw_",
+    "ya29.",
+    "SG.",
+    "dapi",
+    "dop_v1_",
+    "doo_v1_",
+    "dor_v1_",
+    "tskey-",
+    "lin_api_",
+    "cio",
+    "dp.st.",
+    "dp.pt.",
+    "dp.ct.",
+    "dp.sa.",
+    "pscale_",
+    "AGE-SECRET-KEY-1",
     "://",
     "-----BEGIN",
     // A footer can end key body lines whose header is out of view.
@@ -105,6 +132,30 @@ const KEYWORDS: &[&str] = &[
     "private-key",
     "private.key",
     "privatekey",
+    "signing_key",
+    "signing-key",
+    "signing.key",
+    "signingkey",
+    "encryption_key",
+    "encryption-key",
+    "encryption.key",
+    "encryptionkey",
+    "master_key",
+    "master-key",
+    "master.key",
+    "masterkey",
+    "service_role_key",
+    "service-role-key",
+    "service.role.key",
+    "servicerolekey",
+    "role_key",
+    "role-key",
+    "role.key",
+    "rolekey",
+    "auth_key",
+    "auth-key",
+    "auth.key",
+    "authkey",
     "credential",
     "authorization",
     "bearer",
@@ -233,6 +284,120 @@ const SPECS: &[Spec] = &[
         check: Check::Entropy(3.0),
         tail: r"[A-Za-z0-9_-]",
     },
+    Spec {
+        kind: "webhook-secret",
+        pattern: r"(?-u)\b(?P<s>whsec_[A-Za-z0-9+/=_-]{24,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9+/=_-]",
+    },
+    Spec {
+        kind: "supabase-key",
+        pattern: r"(?-u)\b(?P<s>sbp_[a-f0-9]{40}\b|sb_secret_[A-Za-z0-9_-]{20,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "vercel-token",
+        pattern: r"(?-u)\b(?P<s>vc[pka]_[A-Za-z0-9]{20,}|vercel_[A-Za-z0-9_-]{20,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "openrouter-key",
+        pattern: r"(?-u)\b(?P<s>sk-or-v1-[a-f0-9]{64})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[a-f0-9]",
+    },
+    Spec {
+        kind: "groq-key",
+        pattern: r"(?-u)\b(?P<s>gsk_[A-Za-z0-9]{48,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "xai-key",
+        pattern: r"(?-u)\b(?P<s>xai-[A-Za-z0-9]{40,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "perplexity-key",
+        pattern: r"(?-u)\b(?P<s>pplx-[A-Za-z0-9]{40,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "replicate-token",
+        pattern: r"(?-u)\b(?P<s>r8_[A-Za-z0-9]{36,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "fireworks-key",
+        pattern: r"(?-u)\b(?P<s>fw_[A-Za-z0-9]{20,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "google-oauth-token",
+        pattern: r"(?-u)\b(?P<s>ya29\.[A-Za-z0-9._-]{50,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9._-]",
+    },
+    Spec {
+        kind: "sendgrid-key",
+        pattern: r"(?-u)\b(?P<s>SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9._-]",
+    },
+    Spec {
+        kind: "databricks-token",
+        pattern: r"(?-u)\b(?P<s>dapi[a-f0-9]{32}(?:-[0-9])?)\b",
+        check: Check::Entropy(3.0),
+        tail: r"[a-f0-9-]",
+    },
+    Spec {
+        kind: "digitalocean-token",
+        pattern: r"(?-u)\b(?P<s>do[por]_v1_[a-f0-9]{64})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[a-f0-9]",
+    },
+    Spec {
+        kind: "tailscale-key",
+        pattern: r"(?-u)\b(?P<s>tskey-(?:auth|api|client)-[A-Za-z0-9_-]{14,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "linear-key",
+        pattern: r"(?-u)\b(?P<s>lin_api_[A-Za-z0-9]{40})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "crates-io-token",
+        pattern: r"(?-u)\b(?P<s>cio[A-Za-z0-9]{32})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "doppler-token",
+        pattern: r"(?-u)\b(?P<s>dp\.(?:st|pt|ct|sa)\.[A-Za-z0-9_-]{40,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "planetscale-token",
+        pattern: r"(?-u)\b(?P<s>pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_-]{32,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "age-secret-key",
+        pattern: r"(?-u)\b(?P<s>AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]",
+    },
     // An image reference such as `docker://ubuntu:22.04@sha256:…` has a tag, not a
     // password, before its digest.
     Spec {
@@ -258,13 +423,13 @@ const SPECS: &[Spec] = &[
     // `q` an opening quote; `Check::Generic` reads them.
     Spec {
         kind: "secret",
-        pattern: r#"(?i-u)(?:password|passwd|pass[_.-]?phrase|secret|token|api[_.-]?key|apikey|access[_.-]?key|private[_.-]?key|credentials?)(?P<n>[A-Za-z0-9_.-]{0,20})(?:\\?["'])?\s{0,3}(?P<sep>:=|=>|=|:)\s{0,3}(?P<q>\\?["'`])?(?P<s>[^\s"'`\\]{12,})"#,
+        pattern: r#"(?i-u)(?:password|passwd|pass[_.-]?phrase|secret|token|api[_.-]?key|apikey|access[_.-]?key|private[_.-]?key|signing[_.-]?key|encryption[_.-]?key|master[_.-]?key|service[_.-]?role[_.-]?key|auth[_.-]?key|credentials?)(?P<n>[A-Za-z0-9_.-]{0,20})(?:\\?["'])?\s{0,3}(?P<sep>:=|=>|=|:)\s{0,3}(?P<q>\\?["'`])?(?P<s>[^\s"'`\\]{12,})"#,
         check: Check::Generic(3.5),
         tail: r#"[^\s"'`\\]"#,
     },
     Spec {
         kind: "secret",
-        pattern: r#"(?i-u)--[a-z0-9-]{0,30}(?:password|pass-?phrase|secret|token|api-key)[a-z0-9-]{0,20}\s{1,3}(?P<q>["'])?(?P<s>[^\s"'`\\]{12,})"#,
+        pattern: r#"(?i-u)--[a-z0-9-]{0,30}(?:password|pass-?phrase|secret|token|api-key|signing-key|encryption-key|master-key|service-role-key|auth-key)[a-z0-9-]{0,20}\s{1,3}(?P<q>["'])?(?P<s>[^\s"'`\\]{12,})"#,
         check: Check::Generic(3.5),
         tail: r#"[^\s"'`\\]"#,
     },
@@ -336,31 +501,59 @@ fn contains_any_ascii_icase(hay: &[u8], needles_lower: &[&[u8]]) -> bool {
         .any(|needle| find_ascii_icase(hay, needle).is_some())
 }
 
+#[inline]
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Whether `hay` holds `needle` at an ASCII word boundary with at least
+/// `min_len` bytes remaining from the start of `needle`. Sound superset of
+/// `(?-u)\b<needle>...` even when `hay` begins mid-line (`pos == 0` passes).
+#[inline]
+fn has_word_prefix(hay: &[u8], needle: &[u8], min_len: usize) -> bool {
+    if hay.len() < min_len {
+        return false;
+    }
+    let limit = hay.len() - min_len;
+    let mut i = 0;
+    while i <= limit {
+        let Some(off) = find_bytes(&hay[i..limit + needle.len()], needle) else {
+            return false;
+        };
+        let pos = i + off;
+        if pos == 0 || !is_word_byte(hay[pos - 1]) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
 /// Bitmask of rules in [`SPECS`] that could possibly match `tail`. Every check
 /// is a mathematically sound necessary condition (strict superset) of its rule's
 /// regex, so a zero bit guarantees the regex cannot match anywhere in `tail`.
-fn candidate_rules(tail: &[u8]) -> u32 {
-    debug_assert!(SPECS.len() <= 32);
+fn candidate_rules(tail: &[u8]) -> u64 {
+    debug_assert!(SPECS.len() <= 64);
     let len = tail.len();
     if len < 11 {
         return 0;
     }
-    let mut mask = 0u32;
+    let mut mask = 0u64;
 
     // 0, 1: Single-line PEM private keys (require `-----BEGIN` and `PRIVATE KEY`).
     if len >= 27 && contains_bytes(tail, b"-----BEGIN") && contains_bytes(tail, b"PRIVATE KEY") {
-        mask |= 1 << 1;
+        mask |= 1u64 << 1;
         if len >= 51 && contains_bytes(tail, b"-----END") {
-            mask |= 1 << 0;
+            mask |= 1u64 << 0;
         }
     }
     // 2: Base64-encoded PEM private key (`LS0tLS1CRUdJTi` + >=40 base64 chars).
     if len >= 54 && contains_bytes(tail, b"LS0tLS1CRUdJTi") {
-        mask |= 1 << 2;
+        mask |= 1u64 << 2;
     }
     // 3: AWS access key (`A3T.|AKIA|ASIA|ABIA|ACCA` + 16 chars).
     if len >= 20 && contains_any_bytes(tail, &[b"AKIA", b"ASIA", b"ABIA", b"ACCA", b"A3T"]) {
-        mask |= 1 << 3;
+        mask |= 1u64 << 3;
     }
     // 4: GitHub token (`gh[pousr]_` + >=36 or `github_pat_` + >=82).
     if len >= 40
@@ -369,51 +562,54 @@ fn candidate_rules(tail: &[u8]) -> u32 {
             &[b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"],
         )
     {
-        mask |= 1 << 4;
+        mask |= 1u64 << 4;
     }
     // 5: GitLab token (`gl(pat|dt|rt|ptt)-` + >=20).
     if len >= 25 && contains_any_bytes(tail, &[b"glpat-", b"gldt-", b"glrt-", b"glptt-"]) {
-        mask |= 1 << 5;
+        mask |= 1u64 << 5;
     }
     // 6: Slack token (`xox[abposre]-` + >=10 or `xapp-N-` + >=10).
     if len >= 15 && (contains_bytes(tail, b"xox") || contains_bytes(tail, b"xapp-")) {
-        mask |= 1 << 6;
+        mask |= 1u64 << 6;
     }
     // 7: Slack webhook (`hooks.slack.com/` + `services|workflows|triggers/` + >=20).
     if len >= 45 && contains_bytes(tail, b"hooks.slack.com/") {
-        mask |= 1 << 7;
+        mask |= 1u64 << 7;
     }
     // 8: Stripe key (`[rs]k_live_` + >=20).
     if len >= 28 && contains_bytes(tail, b"k_live_") {
-        mask |= 1 << 8;
+        mask |= 1u64 << 8;
     }
-    // 9, 10: Anthropic and OpenAI keys (both require `sk-`).
+    // 9, 10, 19: Anthropic, OpenAI, and OpenRouter keys (all require `sk-`).
     if len >= 28 && contains_bytes(tail, b"sk-") {
         if len >= 32 && contains_bytes(tail, b"sk-ant-") {
-            mask |= 1 << 9;
+            mask |= 1u64 << 9;
         }
         if contains_any_bytes(
             tail,
             &[b"sk-proj-", b"sk-svcacct-", b"sk-admin-", b"T3BlbkFJ"],
         ) {
-            mask |= 1 << 10;
+            mask |= 1u64 << 10;
+        }
+        if len >= 73 && contains_bytes(tail, b"sk-or-v1-") {
+            mask |= 1u64 << 19;
         }
     }
     // 11: Google API key (`AIza` + 35 chars).
     if len >= 39 && contains_bytes(tail, b"AIza") {
-        mask |= 1 << 11;
+        mask |= 1u64 << 11;
     }
     // 12: npm token (`npm_` + 36 chars).
     if len >= 40 && contains_bytes(tail, b"npm_") {
-        mask |= 1 << 12;
+        mask |= 1u64 << 12;
     }
     // 13: PyPI token (`pypi-AgEIcHlwaS5vcmc` + >=50).
     if len >= 70 && contains_bytes(tail, b"pypi-AgEIcHlwaS5vcmc") {
-        mask |= 1 << 13;
+        mask |= 1u64 << 13;
     }
     // 14: Hugging Face token (`hf_` + 34 letters).
     if len >= 37 && contains_bytes(tail, b"hf_") {
-        mask |= 1 << 14;
+        mask |= 1u64 << 14;
     }
     // 15: JWT (`eyJ` + >=8 + `.eyJ` + >=8 + `.` + >=8 -> >=32 bytes).
     if len >= 32
@@ -421,32 +617,106 @@ fn candidate_rules(tail: &[u8]) -> u32 {
         && len - p >= 32
         && contains_bytes(&tail[p + 11..], b".eyJ")
     {
-        mask |= 1 << 15;
+        mask |= 1u64 << 15;
     }
-    // 16: URL password (`scheme://user:pass@`: requires `://`, then `:`, >=4 bytes, `@`).
+    // 16: Webhook secret (`whsec_` + >=24 chars).
+    if len >= 30 && contains_bytes(tail, b"whsec_") {
+        mask |= 1u64 << 16;
+    }
+    // 17: Supabase key (`sbp_` + 40 hex or `sb_secret_` + >=20 chars).
+    if len >= 30
+        && (contains_bytes(tail, b"sb_secret_") || (len >= 44 && contains_bytes(tail, b"sbp_")))
+    {
+        mask |= 1u64 << 17;
+    }
+    // 18: Vercel token (`vc[pka]_` + >=20 or `vercel_` + >=20).
+    if len >= 24 && contains_any_bytes(tail, &[b"vcp_", b"vck_", b"vca_", b"vercel_"]) {
+        mask |= 1u64 << 18;
+    }
+    // 20: Groq key (`gsk_` + >=48 chars).
+    if len >= 52 && contains_bytes(tail, b"gsk_") {
+        mask |= 1u64 << 20;
+    }
+    // 21: xAI key (`xai-` + >=40 chars).
+    if len >= 44 && contains_bytes(tail, b"xai-") {
+        mask |= 1u64 << 21;
+    }
+    // 22: Perplexity key (`pplx-` + >=40 chars).
+    if len >= 45 && contains_bytes(tail, b"pplx-") {
+        mask |= 1u64 << 22;
+    }
+    // 23: Replicate token (`r8_` + >=36 chars).
+    if has_word_prefix(tail, b"r8_", 39) {
+        mask |= 1u64 << 23;
+    }
+    // 24: Fireworks key (`fw_` + >=20 chars).
+    if has_word_prefix(tail, b"fw_", 23) {
+        mask |= 1u64 << 24;
+    }
+    // 25: Google OAuth2 access token (`ya29.` + >=50 chars).
+    if len >= 55 && contains_bytes(tail, b"ya29.") {
+        mask |= 1u64 << 25;
+    }
+    // 26: SendGrid key (`SG.` + 22 + `.` + 43 = 69 chars).
+    if has_word_prefix(tail, b"SG.", 69) {
+        mask |= 1u64 << 26;
+    }
+    // 27: Databricks token (`dapi` + 32 hex + optional `-N`).
+    if has_word_prefix(tail, b"dapi", 36) {
+        mask |= 1u64 << 27;
+    }
+    // 28: DigitalOcean token (`do[por]_v1_` + 64 hex = 71 chars).
+    if len >= 71 && contains_any_bytes(tail, &[b"dop_v1_", b"doo_v1_", b"dor_v1_"]) {
+        mask |= 1u64 << 28;
+    }
+    // 29: Tailscale key (`tskey-(auth|api|client)-` + >=14 -> >=24 chars).
+    if len >= 24 && contains_bytes(tail, b"tskey-") {
+        mask |= 1u64 << 29;
+    }
+    // 30: Linear API key (`lin_api_` + 40 chars = 48 chars).
+    if len >= 48 && contains_bytes(tail, b"lin_api_") {
+        mask |= 1u64 << 30;
+    }
+    // 31: Crates.io token (`cio` + 32 alnum = 35 chars, anchored at word start).
+    if has_word_prefix(tail, b"cio", 35) {
+        mask |= 1u64 << 31;
+    }
+    // 32: Doppler token (`dp.(st|pt|ct|sa).` + >=40 -> >=46 chars).
+    if len >= 46 && contains_any_bytes(tail, &[b"dp.st.", b"dp.pt.", b"dp.ct.", b"dp.sa."]) {
+        mask |= 1u64 << 32;
+    }
+    // 33: PlanetScale token (`pscale_(tkn|pw|oauth)_` + >=32 -> >=42 chars).
+    if len >= 42 && contains_bytes(tail, b"pscale_") {
+        mask |= 1u64 << 33;
+    }
+    // 34: Age secret key (`AGE-SECRET-KEY-1` + 58 bech32 = 74 chars).
+    if len >= 74 && contains_bytes(tail, b"AGE-SECRET-KEY-1") {
+        mask |= 1u64 << 34;
+    }
+    // 35: URL password (`scheme://user:pass@`: requires `://`, then `:`, >=4 bytes, `@`).
     if let Some(p) = find_bytes(tail, b"://")
         && let Some(at) = tail[p + 3..].iter().rposition(|&b| b == b'@')
         && at >= 5
         && tail[p + 3..p + 3 + at - 4].contains(&b':')
     {
-        mask |= 1 << 16;
+        mask |= 1u64 << 35;
     }
-    // 17: Authorization header (case-insensitive `authorization`, then `:`/`=`, scheme, >=8).
+    // 36: Authorization header (case-insensitive `authorization`, then `:`/`=`, scheme, >=8).
     if len >= 28
         && let Some(p) = find_ascii_icase(tail, b"authorization")
         && len - p >= 28
         && tail[p + 13..].iter().any(|&b| b == b':' || b == b'=')
     {
-        mask |= 1 << 17;
+        mask |= 1u64 << 36;
     }
-    // 18: Standalone Bearer token (`bearer` + whitespace + >=16 bytes).
+    // 37: Standalone Bearer token (`bearer` + whitespace + >=16 bytes).
     if len >= 23
         && let Some(p) = find_ascii_icase(tail, b"bearer")
         && len - p >= 23
     {
-        mask |= 1 << 18;
+        mask |= 1u64 << 37;
     }
-    // 19: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
+    // 38: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
     if len >= 18
         && let Some(r) = tail[5..len - 12]
             .iter()
@@ -456,18 +726,18 @@ fn candidate_rules(tail: &[u8]) -> u32 {
             &[b"token", b"secret", b"pass", b"key", b"credential"],
         )
     {
-        mask |= 1 << 19;
+        mask |= 1u64 << 38;
     }
-    // 20: CLI secret flag (`--...keyword... <12+ chars>`).
+    // 39: CLI secret flag (`--...keyword... <12+ chars>`).
     if len >= 20
         && let Some(p) = find_bytes(tail, b"--")
         && len - p >= 20
         && contains_any_ascii_icase(
             &tail[p + 2..len - 13],
-            &[b"token", b"secret", b"pass", b"api-key"],
+            &[b"token", b"secret", b"pass", b"-key"],
         )
     {
-        mask |= 1 << 20;
+        mask |= 1u64 << 39;
     }
 
     mask
@@ -1931,6 +2201,27 @@ fn line_end(data: &[u8]) -> usize {
         .map_or(data.len(), |index| index + 1)
 }
 
+/// Whether `start` begins a URL or form query parameter name following `?` or `&`
+/// (allowing a prefix such as `access_` in `?access_token=…`, and never `&&`).
+fn is_query_param(hay: &[u8], start: usize) -> bool {
+    let floor = start.saturating_sub(64);
+    let mut i = start;
+    while i > floor {
+        let byte = hay[i - 1];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    i > 0
+        && match hay[i - 1] {
+            b'?' => true,
+            b'&' => i == 1 || hay[i - 2] != b'&',
+            _ => false,
+        }
+}
+
 /// Visit every rule match from `from` in rule order, stopping early when `visit`
 /// returns `true`. Shared by [`hits`] and [`has_accepted_hit`] so fast-path
 /// screening and full redaction stay strictly identical.
@@ -1959,24 +2250,37 @@ fn scan_hits(
             let found = captures.name("s").expect("secret group");
             let quoted = captures.name("q").is_some();
             let name = captures.name("n").map_or(&b""[..], |name| name.as_bytes());
-            let colon = captures
-                .name("sep")
-                .is_some_and(|sep| sep.as_bytes() == b":");
+            let sep = captures.name("sep").map(|sep| sep.as_bytes());
+            let colon = sep == Some(b":");
+            let eq = sep == Some(b"=");
             let mut start = found.start();
+            let mut found_end = found.end();
+            let mut hit_end = whole.end();
             if generic && colon && !quoted && file_name(hay, whole.start(), name) {
                 // After a file name, as in `src/token.rs:107:` from a search, the value
                 // is the line's text, so its line number is not part of it.
-                start += line_number(&hay[start..found.end()]);
+                start += line_number(&hay[start..found_end]);
+            } else if generic
+                && eq
+                && !quoted
+                && is_query_param(hay, whole.start())
+                && let Some(amp) = hay[start..found_end].iter().position(|&b| b == b'&')
+            {
+                // In a URL query string (`?key=VALUE&limit=50`), stop before `&` so
+                // trailing non-secret parameters stay visible and subsequent secret
+                // parameters are matched separately.
+                found_end = start + amp;
+                hit_end = found_end;
             }
-            let secret = if generic && !(open_end && found.end() == hay.len()) {
-                trim(hay, start..found.end(), quoted)
+            let secret = if generic && !(open_end && found_end == hay.len()) {
+                trim(hay, start..found_end, quoted)
             } else {
-                start..found.end()
+                start..found_end
             };
             let context = Context {
                 quoted,
                 colon,
-                untrimmed: &hay[start..found.end()],
+                untrimmed: &hay[start..found_end],
             };
             let value = &hay[secret.clone()];
             // An `x` group marks a match to leave alone, such as an image digest.
@@ -1988,7 +2292,7 @@ fn scan_hits(
                 && !(generic && hex_digest(value) && SOURCE_FILE.is_match(name));
             if visit(Hit {
                 start: whole.start(),
-                end: whole.end(),
+                end: hit_end,
                 secret,
                 rule: index,
                 ok,
@@ -1998,11 +2302,12 @@ fn scan_hits(
             // A rejected value can hold another assignment, as in
             // `token_url=https://h/?token=…`, so look inside it, within a budget
             // that keeps a long run of keywords linear.
-            let next = if generic && !ok && found.len() <= rescan {
-                rescan -= found.len();
+            let span_len = found_end.saturating_sub(found.start());
+            let next = if generic && !ok && span_len <= rescan {
+                rescan -= span_len;
                 found.start()
             } else {
-                whole.end()
+                hit_end
             };
             at = next.max(whole.start() + 1);
         }
@@ -2421,6 +2726,36 @@ mod tests {
             .collect()
     }
 
+    fn hex_lower(seed: &str, length: usize) -> String {
+        const ALPHABET: &[u8] = b"0123456789abcdef";
+        let mut output = String::new();
+        let mut block = Sha256::digest(seed.as_bytes());
+        while output.len() < length {
+            for byte in block {
+                if output.len() < length {
+                    output.push(ALPHABET[usize::from(byte) % 16] as char);
+                }
+            }
+            block = Sha256::digest(block);
+        }
+        output
+    }
+
+    fn age_bech32(seed: &str, length: usize) -> String {
+        const ALPHABET: &[u8] = b"QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
+        let mut output = String::new();
+        let mut block = Sha256::digest(seed.as_bytes());
+        while output.len() < length {
+            for byte in block {
+                if output.len() < length {
+                    output.push(ALPHABET[usize::from(byte) % 32] as char);
+                }
+            }
+            block = Sha256::digest(block);
+        }
+        output
+    }
+
     fn letters(seed: &str, length: usize) -> String {
         base62(seed, length * 2)
             .chars()
@@ -2489,6 +2824,31 @@ mod tests {
         let pypi = format!("{}{}", "pypi-", "AgEIcHlwaS5vcmc") + &base62("pypi", 60);
         let huggingface = format!("{}{}", "h", "f_") + &letters("hf", 34);
         let token = jwt("jwt");
+        let whsec = format!("{}{}", "wh", "sec_") + &base62("whsec", 32);
+        let supabase = format!("{}{}", "sb", "p_") + &hex_lower("supabase", 40);
+        let vercel = format!("{}{}", "vc", "p_") + &base62("vercel", 24);
+        let openrouter = format!("{}{}", "sk-or-", "v1-") + &hex_lower("openrouter", 64);
+        let groq = format!("{}{}", "gs", "k_") + &base62("groq", 52);
+        let xai = format!("{}{}", "xa", "i-") + &base62("xai", 44);
+        let perplexity = format!("{}{}", "pp", "lx-") + &base62("pplx", 44);
+        let replicate = format!("{}{}", "r", "8_") + &base62("replicate", 40);
+        let fireworks = format!("{}{}", "f", "w_") + &base62("fireworks", 24);
+        let google_oauth = format!("{}{}", "ya", "29.") + &base62("google-oauth", 56);
+        let sendgrid = format!(
+            "{}{}.{}.{}",
+            "S",
+            "G",
+            base62("sg-part1", 22),
+            base62("sg-part2", 43)
+        );
+        let databricks = format!("{}{}{}-2", "da", "pi", hex_lower("databricks", 32));
+        let digitalocean = format!("{}{}", "dop_", "v1_") + &hex_lower("digitalocean", 64);
+        let tailscale = format!("{}{}", "tskey-", "auth-") + &base62("tailscale", 20);
+        let linear = format!("{}{}", "lin_", "api_") + &base62("linear", 40);
+        let crates_io = format!("{}{}", "ci", "o") + &base62("cratesio", 32);
+        let doppler = format!("{}{}", "dp.", "st.") + &base62("doppler", 44);
+        let planetscale = format!("{}{}", "pscale_", "tkn_") + &base62("pscale", 36);
+        let age_key = format!("{}{}", "AGE-SECRET-", "KEY-1") + &age_bech32("age-secret", 58);
         let password = base62("url", 10);
         let bearer = base62("bearer", 32);
         let generic = base62("generic", 24);
@@ -2512,6 +2872,25 @@ mod tests {
             ("pypi-token", pypi, "password = $"),
             ("huggingface-token", huggingface, "HF $"),
             ("jwt", token, "cookie: session=$; Path=/"),
+            ("webhook-secret", whsec, "STRIPE_WEBHOOK_SECRET=$"),
+            ("supabase-key", supabase, "SUPABASE_ACCESS_TOKEN=$"),
+            ("vercel-token", vercel, "VERCEL_TOKEN=$"),
+            ("openrouter-key", openrouter, "OPENROUTER_API_KEY=$"),
+            ("groq-key", groq, "GROQ_API_KEY=$"),
+            ("xai-key", xai, "XAI_API_KEY=$"),
+            ("perplexity-key", perplexity, "PERPLEXITY_API_KEY=$"),
+            ("replicate-token", replicate, "REPLICATE_API_TOKEN=$"),
+            ("fireworks-key", fireworks, "FIREWORKS_API_KEY=$"),
+            ("google-oauth-token", google_oauth, "access_token=$"),
+            ("sendgrid-key", sendgrid, "SENDGRID_API_KEY=$"),
+            ("databricks-token", databricks, "DATABRICKS_TOKEN=$"),
+            ("digitalocean-token", digitalocean, "DIGITALOCEAN_TOKEN=$"),
+            ("tailscale-key", tailscale, "TS_AUTHKEY=$"),
+            ("linear-key", linear, "LINEAR_API_KEY=$"),
+            ("crates-io-token", crates_io, "CARGO_REGISTRY_TOKEN=$"),
+            ("doppler-token", doppler, "DOPPLER_TOKEN=$"),
+            ("planetscale-token", planetscale, "PSCALE_TOKEN=$"),
+            ("age-secret-key", age_key, "SOPS_AGE_KEY=$"),
             ("url-password", password, url.as_str()),
             ("authorization", bearer, authorization.as_str()),
             ("secret", generic, "API_KEY=\"$\""),
@@ -3046,7 +3425,7 @@ mod tests {
         let mut output = Vec::new();
         reader.read_to_end(&mut output).unwrap();
         assert_eq!(output, whole);
-        assert_eq!(reader.found().count, 20);
+        assert_eq!(reader.found().count, samples().len() as u64 + 4);
         assert_eq!(reader.found().rules, redactor.fingerprint());
     }
 
@@ -3197,7 +3576,7 @@ mod tests {
         assert_eq!(redact(&allowed, line.as_bytes()).1, 0);
         assert_eq!(redact(&redactor(), line.as_bytes()).1, 1);
         assert_ne!(allowed.fingerprint(), redactor().fingerprint());
-        assert!(redactor().fingerprint().starts_with("r5-"));
+        assert!(redactor().fingerprint().starts_with("r6-"));
 
         let error = Redactor::build(&["[".to_owned()], KeySource::Fixed(None))
             .err()
@@ -3218,7 +3597,9 @@ mod tests {
     fn every_positive_holds_a_trigger() {
         for (kind, _, line) in samples() {
             assert!(PREFILTER.is_match(line.as_bytes()), "{kind}");
+            assert_ne!(candidate_rules(line.as_bytes()), 0, "{kind}");
         }
+        assert!(SPECS.len() > 32 && SPECS.len() <= 64);
         for spec in SPECS {
             // Each rule names its trigger literally, so the prefilter cannot miss it.
             let lowered = spec.pattern.to_ascii_lowercase();
@@ -3232,6 +3613,8 @@ mod tests {
                     || spec.pattern.contains("xox[")
                     || spec.pattern.contains("(?:ghp|gho")
                     || spec.pattern.contains("[rs]k_live_")
+                    || spec.pattern.contains("do[por]_v1_")
+                    || spec.pattern.contains(r"dp\.(?:st|pt|ct|sa)\.")
                     || spec.pattern.contains("api[_.-]?key"),
                 "{}",
                 spec.kind
@@ -3583,5 +3966,204 @@ mod tests {
             );
             assert!(matches!(redactor.bytes(input.as_bytes()), Cow::Borrowed(_)));
         }
+    }
+
+    #[test]
+    fn modern_vendor_rules_env_keywords_and_query_param_boundaries() {
+        let redactor = redactor();
+
+        // 1. Additional vendor prefix variants (Supabase sb_secret_, Vercel vck_/vca_/vercel_,
+        //    DigitalOcean doo_/dor_, Tailscale api/client, Doppler pt/ct/sa, PlanetScale pw/oauth,
+        //    Databricks without suffix).
+        let variants = [
+            (
+                "supabase-key",
+                format!("{}{}", "sb_", "secret_") + &base62("sb-sec", 24),
+            ),
+            (
+                "vercel-token",
+                format!("{}{}", "vc", "k_") + &base62("vck", 24),
+            ),
+            (
+                "vercel-token",
+                format!("{}{}", "vc", "a_") + &base62("vca", 24),
+            ),
+            (
+                "vercel-token",
+                format!("{}{}", "ver", "cel_") + &base62("vercel-long", 24),
+            ),
+            (
+                "digitalocean-token",
+                format!("{}{}", "doo_", "v1_") + &hex_lower("do-oauth", 64),
+            ),
+            (
+                "digitalocean-token",
+                format!("{}{}", "dor_", "v1_") + &hex_lower("do-refresh", 64),
+            ),
+            (
+                "tailscale-key",
+                format!("{}{}", "tskey-", "api-") + &base62("ts-api", 18),
+            ),
+            (
+                "tailscale-key",
+                format!("{}{}", "tskey-", "client-") + &base62("ts-client", 18),
+            ),
+            (
+                "doppler-token",
+                format!("{}{}", "dp.", "pt.") + &base62("dp-pt", 42),
+            ),
+            (
+                "doppler-token",
+                format!("{}{}", "dp.", "ct.") + &base62("dp-ct", 42),
+            ),
+            (
+                "doppler-token",
+                format!("{}{}", "dp.", "sa.") + &base62("dp-sa", 42),
+            ),
+            (
+                "planetscale-token",
+                format!("{}{}", "pscale_", "pw_") + &base62("ps-pw", 34),
+            ),
+            (
+                "planetscale-token",
+                format!("{}{}", "pscale_", "oauth_") + &base62("ps-oauth", 34),
+            ),
+            (
+                "databricks-token",
+                format!("{}{}", "da", "pi") + &hex_lower("dapi-nosuffix", 32),
+            ),
+        ];
+        for (kind, secret) in variants {
+            let line = format!("value={secret}\n");
+            let (out, count) = redact(&redactor, line.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{kind}: {shown}");
+            assert!(shown.contains(&format!("[redacted:{kind}:")), "{shown}");
+            assert!(!shown.contains(&secret), "{shown}");
+            // Fast path matches streaming Engine byte-for-byte.
+            assert_eq!(redactor.bytes(line.as_bytes()).as_ref(), shown.as_bytes());
+        }
+
+        // Verify u64 bitmask exercises rules at indices >= 32 (Doppler=32, PlanetScale=33,
+        // Age=34, generic=38, CLI=39).
+        let age = format!("{}{}", "AGE-SECRET-", "KEY-1") + &age_bech32("u64-bit", 58);
+        assert_ne!(candidate_rules(age.as_bytes()) & (1u64 << 34), 0);
+        // Normal code containing short substrings (`cio`, `dapi`, `fw_`, `dp.`) stays untouched.
+        for clean in [
+            "import asyncio; asyncio.run(main()) # precious suspicious spacious\n",
+            "let fw_update_status = dp.table[0]; // dapi_client_config\n",
+            "const r8_register = vcp_short;\n",
+            "SIGNING_KEY=alllowercaseletterswithoutanydigitsoruppercase\n",
+            "MASTER_KEY=ALLUPPERCASELETTERSWITHOUTANYDIGITSORLOWER\n",
+            "ENCRYPTION_KEY=config/keys/master-encryption.pem\n",
+        ] {
+            let (out, count) = redact(&redactor, clean.as_bytes());
+            assert_eq!(
+                count,
+                0,
+                "false positive on: {clean:?} -> {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(
+                matches!(redactor.bytes(clean.as_bytes()), Cow::Borrowed(_)),
+                "{clean:?}"
+            );
+        }
+        assert_eq!(
+            candidate_rules(b"import asyncio; # suspiciously precious sociology"),
+            0
+        );
+
+        // 2. Extended `.env` secret keywords (signing_key, encryption_key, master_key,
+        //    service_role_key, auth_key) redact high-entropy values while obeying Round 14.
+        let secret = base62("env-keywords", 24);
+        for key_name in [
+            "SIGNING_KEY",
+            "signing-key",
+            "signing.key",
+            "signingkey",
+            "ENCRYPTION_KEY",
+            "encryption-key",
+            "MASTER_KEY",
+            "master.key",
+            "SUPABASE_SERVICE_ROLE_KEY",
+            "service-role-key",
+            "service.role.key",
+            "AUTH_KEY",
+            "auth-key",
+            "authkey",
+        ] {
+            let line = format!("{key_name}={secret}\n");
+            let (out, count) = redact(&redactor, line.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{key_name}: {shown}");
+            assert!(shown.contains("[redacted:secret:"), "{key_name}: {shown}");
+            assert!(!shown.contains(&secret), "{key_name}: {shown}");
+            assert_eq!(redactor.bytes(line.as_bytes()).as_ref(), shown.as_bytes());
+        }
+
+        // 3. URL query-param over-redaction fix: unquoted `?key=` and `&key=` stop
+        //    before `&` so trailing non-secret query params stay visible and multiple
+        //    secret query params redact independently.
+        let s1 = base62("query-secret-1", 22);
+        let s2 = base62("query-secret-2", 22);
+        let m1 = String::from_utf8(redactor.marker("secret", s1.as_bytes())).unwrap();
+        let m2 = String::from_utf8(redactor.marker("secret", s2.as_bytes())).unwrap();
+
+        let cases = [
+            (
+                format!("https://api.example.com/v1/items?api_key={s1}&limit=50&format=json\n"),
+                format!("https://api.example.com/v1/items?api_key={m1}&limit=50&format=json\n"),
+                1u64,
+            ),
+            (
+                format!("https://api.example.com/v1?page=1&token={s1}&limit=50&format=json\n"),
+                format!("https://api.example.com/v1?page=1&token={m1}&limit=50&format=json\n"),
+                1u64,
+            ),
+            (
+                format!(
+                    "https://api.example.com/v1?access_token={s1}&client_secret={s2}&limit=50\n"
+                ),
+                format!(
+                    "https://api.example.com/v1?access_token={m1}&client_secret={m2}&limit=50\n"
+                ),
+                2u64,
+            ),
+            (
+                format!("https://api.example.com/v1?token=short&api_key={s1}&limit=50\n"),
+                format!("https://api.example.com/v1?token=short&api_key={m1}&limit=50\n"),
+                1u64,
+            ),
+            (
+                format!("curl \"https://api.example.com/v1?api_key={s1}&limit=50\"\n"),
+                format!("curl \"https://api.example.com/v1?api_key={m1}&limit=50\"\n"),
+                1u64,
+            ),
+            (
+                format!("token_url=https://h/?token={s1}&format=json\n"),
+                format!("token_url=https://h/?token={m1}&format=json\n"),
+                1u64,
+            ),
+        ];
+        for (input, expected, expected_count) in cases {
+            let (out, count) = redact(&redactor, input.as_bytes());
+            assert_eq!(count, expected_count, "{input}");
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{input}");
+            assert_eq!(
+                redactor.bytes(input.as_bytes()).as_ref(),
+                expected.as_bytes(),
+                "{input}"
+            );
+        }
+
+        // Non-query-param password containing `&` still redacts in full.
+        let pw_with_amp = format!("{}&{}", &s1[..8], &s1[8..]);
+        let env_line = format!("PASSWORD={pw_with_amp} next\n");
+        let (out, count) = redact(&redactor, env_line.as_bytes());
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(count, 1, "{shown}");
+        assert!(shown.ends_with("] next\n"), "{shown}");
+        assert!(!shown.contains(&s1[8..]), "{shown}");
     }
 }

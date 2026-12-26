@@ -4,10 +4,10 @@
 //! creates `.justless/`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc;
@@ -22,7 +22,7 @@ use justless_core::workspace::{PROJECT_MARKERS, Settings, Workspace};
 use justless_hooks::agents::{self, AGENTS, Agent};
 use justless_hooks::claude_permissions;
 use justless_hooks::mcp::Client;
-use justless_state::history::{human_bytes, now_ms};
+use justless_state::history::{human_bytes, now_ms, utc_date};
 
 pub fn command() -> Command<'static> {
     Command::new("doctor")
@@ -41,11 +41,19 @@ pub const REVISION: &str = env!("JUSTLESS_REVISION");
 const SCANNED_RUNS: usize = 500;
 /// Run directories measured for the archive size.
 const MEASURED_RUNS: usize = 20_000;
+/// Recent window (days) scanned in `.justless/proxy/requests-*.jsonl`.
+const PROXY_RECENT_DAYS: u64 = 7;
+/// Maximum bytes scanned from the tail of a recent monthly proxy ledger.
+const PROXY_SCAN_BYTES: u64 = 8 << 20;
+/// Maximum recent monthly proxy ledgers scanned (7 days spans at most 2 months).
+const PROXY_MAX_FILES: usize = 2;
 /// Directories in `.justless/` that Justless creates files in.
 const STATE_DIRECTORIES: &[&str] = &[
     "",
     "runs",
     "observations",
+    "tool-uses",
+    "proxy",
     "baselines",
     "sessions",
     "seen",
@@ -58,6 +66,8 @@ const LOCK_FILES: &[&str] = &[
     "edit.lock",
     "index.lock",
     "setup.lock",
+    "proxy/ledger.lock",
+    "proxy/conversations.lock",
 ];
 /// Executable suffixes tried for a program name on PATH.
 const SUFFIXES: &[&str] = if cfg!(windows) {
@@ -1687,6 +1697,9 @@ impl Doctor<'_> {
             if facts.runs > 0 || facts.observations > 0 {
                 checks.push(facts.archive_check(limits));
             }
+            if let Some(proxy) = facts.proxy_check(&self.justless()) {
+                checks.push(proxy);
+            }
         }
         if let Some(shared_dir) = self.workspace.shared_worktree_state_dir() {
             let shared_bin = shared_dir.join("index.bin");
@@ -2602,6 +2615,12 @@ struct Facts {
     /// Commands the Claude Code command hook left as written for the permission
     /// rules, by the permission mode the session reported.
     left: BTreeMap<String, u64>,
+    /// Recent proxy ledger activity from the last `PROXY_RECENT_DAYS` days.
+    proxy_requests: u64,
+    proxy_prefix_drifts: u64,
+    proxy_drift_causes: BTreeMap<(String, String), u64>,
+    proxy_refusals: u64,
+    proxy_refused_models: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -2720,7 +2739,156 @@ impl Facts {
             .unwrap_or_default();
         facts.passed_through = activity.bypasses.values().sum();
         facts.left = activity.permission_leaves;
+        facts.collect_proxy(state);
         facts
+    }
+
+    /// Bounded read-only scan of recent `.justless/proxy/requests-*.jsonl` files
+    /// for prompt-cache prefix drifts and clearing refusals. Never acquires locks
+    /// or creates files.
+    fn collect_proxy(&mut self, state: &Path) {
+        #[derive(Deserialize)]
+        struct ProxyDrift {
+            #[serde(default)]
+            section: String,
+            #[serde(default)]
+            reason: String,
+        }
+        #[derive(Deserialize)]
+        struct ProxyRecord<'a> {
+            #[serde(default)]
+            ts: u64,
+            #[serde(default, borrow)]
+            mode: Cow<'a, str>,
+            #[serde(default, borrow)]
+            model: Option<Cow<'a, str>>,
+            #[serde(default)]
+            prefix_drift: Option<ProxyDrift>,
+        }
+        let proxy_dir = state.join("proxy");
+        let Ok(listing) = fs::read_dir(&proxy_dir) else {
+            return;
+        };
+        let since_ms = now_ms().saturating_sub(PROXY_RECENT_DAYS * 86_400_000);
+        let first_file = format!("requests-{}.jsonl", &utc_date(since_ms)[..7]);
+        let mut files: Vec<String> = listing
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (name.starts_with("requests-")
+                    && name.ends_with(".jsonl")
+                    && name.as_str() >= first_file.as_str())
+                .then_some(name)
+            })
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        files.sort_unstable();
+        let skip = files.len().saturating_sub(PROXY_MAX_FILES);
+        let mut line_buf = Vec::new();
+        for name in files.into_iter().skip(skip) {
+            let Ok(mut file) = justless_core::text::open_regular(&proxy_dir.join(&name)) else {
+                continue;
+            };
+            let len = file.metadata().map_or(0, |meta| meta.len());
+            let mut skipped_partial = false;
+            if len > PROXY_SCAN_BYTES {
+                if file.seek(SeekFrom::Start(len - PROXY_SCAN_BYTES)).is_err() {
+                    continue;
+                }
+                skipped_partial = true;
+            }
+            let mut reader = BufReader::new(file.take(PROXY_SCAN_BYTES));
+            if skipped_partial {
+                line_buf.clear();
+                if reader.read_until(b'\n', &mut line_buf).is_err() {
+                    continue;
+                }
+            }
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(record) = serde_json::from_slice::<ProxyRecord<'_>>(&line_buf) else {
+                    continue;
+                };
+                if record.ts < since_ms {
+                    continue;
+                }
+                self.proxy_requests = self.proxy_requests.saturating_add(1);
+                if matches!(record.mode.as_ref(), "fallback" | "refused") {
+                    self.proxy_refusals = self.proxy_refusals.saturating_add(1);
+                    if let Some(model) = record.model.as_deref().filter(|m| !m.is_empty()) {
+                        self.proxy_refused_models.insert(model.to_owned());
+                    }
+                }
+                if let Some(drift) = record.prefix_drift {
+                    self.proxy_prefix_drifts = self.proxy_prefix_drifts.saturating_add(1);
+                    *self
+                        .proxy_drift_causes
+                        .entry((drift.section, drift.reason))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    fn proxy_check(&self, justless: &str) -> Option<Check> {
+        if self.proxy_prefix_drifts == 0 && self.proxy_refusals == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.proxy_prefix_drifts > 0 {
+            let mut causes: Vec<(&(String, String), &u64)> =
+                self.proxy_drift_causes.iter().collect();
+            causes.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let top: Vec<String> = causes
+                .into_iter()
+                .take(3)
+                .filter_map(|((section, reason), count)| {
+                    let label = match (section.is_empty(), reason.is_empty()) {
+                        (false, false) => format!("{section} {reason}"),
+                        (false, true) => section.clone(),
+                        (true, false) => reason.clone(),
+                        (true, true) => return None,
+                    };
+                    Some(format!("{label} ×{count}"))
+                })
+                .collect();
+            let detail = if top.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", top.join(", "))
+            };
+            parts.push(format!(
+                "{} in the last {PROXY_RECENT_DAYS} days{detail}",
+                plural(self.proxy_prefix_drifts as usize, "prefix drift"),
+            ));
+        }
+        if self.proxy_refusals > 0 {
+            let models = if self.proxy_refused_models.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<&str> = self
+                    .proxy_refused_models
+                    .iter()
+                    .take(3)
+                    .map(String::as_str)
+                    .collect();
+                format!(" ({})", names.join(", "))
+            };
+            parts.push(format!(
+                "{} in the last {PROXY_RECENT_DAYS} days{models}",
+                plural(self.proxy_refusals as usize, "clearing refusal"),
+            ));
+        }
+        Some(Check::warn(format!(
+            "Proxy: {} — run `{justless} stats` for details.",
+            parts.join("; ")
+        )))
     }
 
     fn runs_check(&self) -> Check {
@@ -2786,19 +2954,26 @@ impl Facts {
                 human_bytes(self.run_bytes)
             )),
             Some((max_runs, max_bytes)) => {
-                let over = self.runs > max_runs || self.run_bytes > max_bytes;
+                let over_runs = self.runs > max_runs || self.run_bytes > max_bytes;
+                let over_obs = self.observation_bytes > max_bytes;
+                let over = over_runs || over_obs;
+                let note = match (over_runs, over_obs) {
+                    (true, true) => {
+                        ". The next run removes the oldest runs over the limit; .justless/observations/ also exceeds max_archive_bytes — remove old files under .justless/observations/ to reclaim space."
+                    }
+                    (true, false) => ". The next run removes the oldest runs over the limit.",
+                    (false, true) => {
+                        ". .justless/observations/ exceeds max_archive_bytes; remove old files under .justless/observations/ to reclaim space."
+                    }
+                    (false, false) => "",
+                };
                 Check::new(
                     if over { Status::Warn } else { Status::Ok },
                     format!(
-                        "Archive: {} of max_runs {max_runs}, {at_least}{} of max_archive_bytes {}{observations}{}",
+                        "Archive: {} of max_runs {max_runs}, {at_least}{} of max_archive_bytes {}{observations}{note}",
                         plural(self.runs, "run"),
                         human_bytes(self.run_bytes),
                         human_bytes(max_bytes),
-                        if over {
-                            ". The next run removes the oldest runs over the limit."
-                        } else {
-                            ""
-                        }
                     ),
                 )
             }
@@ -2823,6 +2998,9 @@ impl Facts {
             "index_bytes": self.index_bytes,
             "index_saved_ms": self.index_saved,
             "index_format": self.index_format,
+            "proxy_requests": self.proxy_requests,
+            "proxy_prefix_drifts": self.proxy_prefix_drifts,
+            "proxy_refusals": self.proxy_refusals,
         })
     }
 }
@@ -3802,5 +3980,161 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(entries_before, entries_after);
+    }
+
+    #[test]
+    fn state_checks_cover_tool_uses_proxy_locks_observations_cap_and_proxy_warnings() {
+        // 1. `tool-uses` and `proxy` are checked as state directories.
+        for name in ["tool-uses", "proxy"] {
+            assert!(STATE_DIRECTORIES.contains(&name), "{name}");
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let state = root.join(".justless");
+            fs::create_dir_all(&state).unwrap();
+            fs::write(state.join(".gitignore"), "*\n").unwrap();
+            fs::write(state.join(name), "not a dir").unwrap();
+            let ws = Workspace::discover_from(&root).unwrap();
+            let doctor = Doctor {
+                workspace: &ws,
+                explicit_root: false,
+                at_root: true,
+            };
+            let checks = doctor.state_checks(&Facts::default());
+            assert!(
+                checks.iter().any(|c| {
+                    c.status == Status::Fail
+                        && c.message.contains(&format!(".justless/{name}"))
+                        && c.message.contains("is a file")
+                }),
+                "{name}: {:?}",
+                checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Proxy lock files are listed in `LOCK_FILES`.
+        assert!(LOCK_FILES.contains(&"proxy/ledger.lock"));
+        assert!(LOCK_FILES.contains(&"proxy/conversations.lock"));
+
+        // 3. `.justless/observations/` exceeding `max_archive_bytes` warns even
+        //    when runs are under the limit.
+        let obs_facts = Facts {
+            runs: 2,
+            measured: 2,
+            run_bytes: 1_000,
+            observations: 3,
+            observation_bytes: 512 << 20,
+            ..Facts::default()
+        };
+        let obs_check = obs_facts.archive_check(Some((500, 256 << 20)));
+        assert!(obs_check.status == Status::Warn, "{}", obs_check.message);
+        assert!(
+            obs_check
+                .message
+                .contains(".justless/observations/ exceeds max_archive_bytes"),
+            "{}",
+            obs_check.message
+        );
+
+        // 4. Recent proxy `prefix_drifts` and refusals surface as warnings without
+        //    creating locks or modifying `.justless/proxy/`.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join(".justless");
+        let proxy = state.join("proxy");
+        fs::create_dir_all(&proxy).unwrap();
+        fs::write(state.join(".gitignore"), "*\n").unwrap();
+        let now = now_ms();
+        let month = &utc_date(now)[..7];
+        let old_ts = now.saturating_sub(30 * 86_400_000);
+        let ledger = [
+            json!({
+                "ts": old_ts,
+                "mode": "fallback",
+                "model": "claude-old",
+                "prefix_drift": {"section": "system", "reason": "changed"},
+            })
+            .to_string(),
+            json!({
+                "ts": now.saturating_sub(1_000),
+                "mode": "cleared",
+                "model": "claude-opus-4-6",
+                "prefix_drift": {"section": "tools", "reason": "reordered"},
+            })
+            .to_string(),
+            json!({
+                "ts": now.saturating_sub(500),
+                "mode": "fallback",
+                "model": "claude-opus-4-6",
+            })
+            .to_string(),
+            "{bad-json".to_owned(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(proxy.join(format!("requests-{month}.jsonl")), ledger).unwrap();
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: false,
+            at_root: true,
+        };
+        let facts = Facts::collect(&ws.state);
+        assert_eq!(facts.proxy_requests, 2);
+        assert_eq!(facts.proxy_prefix_drifts, 1);
+        assert_eq!(facts.proxy_refusals, 1);
+        assert_eq!(facts.json()["proxy_prefix_drifts"], json!(1));
+        assert_eq!(facts.json()["proxy_refusals"], json!(1));
+
+        let checks = doctor.state_checks(&facts);
+        assert!(
+            checks.iter().any(|c| {
+                c.status == Status::Warn
+                    && c.message.contains("1 prefix drift")
+                    && c.message.contains("tools reordered ×1")
+                    && c.message.contains("1 clearing refusal")
+                    && c.message.contains("claude-opus-4-6")
+            }),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        // Strictly read-only: no lock files created.
+        assert!(!proxy.join("ledger.lock").exists());
+        assert!(!proxy.join("conversations.lock").exists());
+
+        // A named pipe in `.justless/proxy/` must never block `doctor`, and an
+        // unwritable `proxy/ledger.lock` is flagged without acquiring the lock.
+        #[cfg(unix)]
+        {
+            let fifo = proxy.join("requests-2099-12.jsonl");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let with_fifo = Facts::collect(&ws.state);
+            assert_eq!(with_fifo.proxy_prefix_drifts, 1);
+            assert_eq!(with_fifo.proxy_refusals, 1);
+
+            if unsafe { libc::geteuid() } != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let lock = proxy.join("ledger.lock");
+                fs::write(&lock, "").unwrap();
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+                let lock_checks = doctor.state_checks(&with_fifo);
+                assert!(
+                    lock_checks.iter().any(|c| {
+                        c.status == Status::Fail
+                            && c.message.contains(".justless/proxy/ledger.lock")
+                            && c.message
+                                .contains("cannot be opened for reading and writing")
+                    }),
+                    "{:?}",
+                    lock_checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

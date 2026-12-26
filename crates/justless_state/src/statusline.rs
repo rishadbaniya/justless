@@ -30,7 +30,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,7 +39,7 @@ use clap::Command;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::history::{net_bytes, now_ms};
+use crate::history::{net_bytes, now_ms, utc_date};
 use justless_core::text::{open_regular, read_regular, read_regular_to_string};
 use justless_core::tokens_core::Content;
 use justless_core::workspace::{Workspace, lock_state, private_dir, write_text};
@@ -61,6 +61,10 @@ const LEDGER_DAYS: u64 = 30;
 const LOCAL: &str = ".claude/settings.local.json";
 /// How much of a session's root list is read.
 const ROOTS_SCAN: u64 = 64 << 10;
+/// Maximum bytes read from the tail of each monthly proxy ledger file.
+const PROXY_SCAN: u64 = 8 << 20;
+/// Maximum recent monthly proxy ledger files scanned per workspace.
+const PROXY_MAX_FILES: usize = 6;
 
 pub fn command() -> Command<'static> {
     Command::new("statusline").about(
@@ -116,6 +120,11 @@ struct Tally {
     /// Bytes of archived tool results that `justless recall` printed during the
     /// session, such as the original of a grouped Grep result.
     recalled: u64,
+    /// Tool results cleared or live-compacted for this session by `justless proxy`.
+    proxy_results: u64,
+    proxy_raw: u64,
+    proxy_shown: u64,
+    proxy_recalled: u64,
 }
 
 #[inline]
@@ -135,10 +144,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn line(root: Option<&Path>, input: &Value, now: u64, width: Option<usize>) -> Option<String> {
-    let digest = input["session_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(session_digest);
+    let raw_session = input["session_id"].as_str().filter(|id| !id.is_empty());
+    let digest = raw_session.map(session_digest);
     let workspaces = workspaces(root, input, digest.as_deref());
     if workspaces.is_empty() {
         return None;
@@ -157,12 +164,32 @@ fn line(root: Option<&Path>, input: &Value, now: u64, width: Option<usize>) -> O
         if !has_state {
             continue;
         }
+        let mut workspace_proxy_saved = false;
+        if let (Some(raw_session), Some(digest)) = (raw_session, digest.as_deref()) {
+            workspace_proxy_saved = tally.add_proxy(
+                workspace,
+                raw_session,
+                digest,
+                start,
+                &mut path_buf,
+                &mut read_buf,
+            );
+        }
         if let Some(start) = start {
-            tally.add_runs(workspace, start, &mut path_buf, &mut read_buf);
+            tally.add_runs(
+                workspace,
+                start,
+                digest.as_deref(),
+                &mut path_buf,
+                &mut read_buf,
+            );
             let recalls = crate::history::archive_recalls(&workspace.state, start);
             tally.recalled = tally
                 .recalled
                 .saturating_add(recalls.bytes.saturating_sub(recalls.proxy_bytes));
+            if workspace_proxy_saved {
+                tally.proxy_recalled = tally.proxy_recalled.saturating_add(recalls.proxy_bytes);
+            }
         }
         if let Some(ledger_name) = &ledger_name {
             tally.add_tools(workspace, ledger_name, &mut path_buf, &mut read_buf);
@@ -403,13 +430,14 @@ fn millis(time: SystemTime) -> u64 {
 }
 
 impl Tally {
-    /// Adds hook-routed runs that finished after `start`. Run records do not
-    /// name their session, so a concurrent session in the same project counts
-    /// here too.
+    /// Adds hook-routed runs that finished after `start` and belong to this
+    /// session (`cost.session == digest`), falling back to timestamp-only only
+    /// for legacy records that carry an empty `session` field.
     fn add_runs(
         &mut self,
         workspace: &Workspace,
         start: u64,
+        digest: Option<&str>,
         path: &mut PathBuf,
         buf: &mut Vec<u8>,
     ) {
@@ -426,6 +454,8 @@ impl Tally {
             footer_bytes: u64,
             #[serde(default)]
             hook: bool,
+            #[serde(default)]
+            session: String,
         }
         path.clear();
         path.push(&workspace.state);
@@ -457,7 +487,9 @@ impl Tally {
                 } else {
                     modified
                 };
-                (cost.hook && completed >= start).then_some(cost)
+                let same_session =
+                    cost.session.is_empty() || digest.is_none_or(|digest| cost.session == digest);
+                (cost.hook && completed >= start && same_session).then_some(cost)
             })();
             path.pop();
             if let Some(cost) = matched {
@@ -472,6 +504,154 @@ impl Tally {
             }
             path.pop();
         }
+    }
+
+    /// Folds matching-session savings from `.justless/proxy/requests-*.jsonl`
+    /// using a bounded, strictly read-only tail scan. Returns `true` if any
+    /// matching-session proxy savings were added from `workspace`.
+    fn add_proxy(
+        &mut self,
+        workspace: &Workspace,
+        raw_session: &str,
+        digest: &str,
+        start: Option<u64>,
+        path: &mut PathBuf,
+        buf: &mut Vec<u8>,
+    ) -> bool {
+        #[derive(Deserialize)]
+        struct ProxyCleared {
+            #[serde(default)]
+            results: u64,
+            #[serde(default)]
+            bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct ProxyLiveCompacted {
+            #[serde(default)]
+            results: u64,
+            #[serde(default)]
+            bytes_before: u64,
+            #[serde(default)]
+            saved_bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct ProxyRecord<'a> {
+            #[serde(default)]
+            ts: u64,
+            #[serde(default, borrow)]
+            session: Option<Cow<'a, str>>,
+            #[serde(default, borrow)]
+            path: Cow<'a, str>,
+            #[serde(default)]
+            status: u16,
+            #[serde(default)]
+            newly_cleared: Option<ProxyCleared>,
+            #[serde(default)]
+            live_compacted: Option<ProxyLiveCompacted>,
+        }
+
+        path.clear();
+        path.push(&workspace.state);
+        path.push("proxy");
+        let Ok(listing) = fs::read_dir(&*path) else {
+            return false;
+        };
+        let first_file = start.map(|ms| format!("requests-{}.jsonl", &utc_date(ms)[..7]));
+        let mut files: Vec<String> = listing
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (name.starts_with("requests-")
+                    && name.ends_with(".jsonl")
+                    && first_file
+                        .as_deref()
+                        .is_none_or(|first| name.as_str() >= first))
+                .then_some(name)
+            })
+            .collect();
+        if files.is_empty() {
+            return false;
+        }
+        files.sort_unstable();
+        let skip = files.len().saturating_sub(PROXY_MAX_FILES);
+        let prefilter_raw = raw_session
+            .bytes()
+            .all(|byte| byte >= 0x20 && byte != b'"' && byte != b'\\');
+        let mut added = false;
+        for name in files.into_iter().skip(skip) {
+            path.push(&name);
+            let opened = open_regular(&*path);
+            path.pop();
+            let Ok(mut file) = opened else {
+                continue;
+            };
+            let len = file.metadata().map_or(0, |meta| meta.len());
+            let mut skipped_partial = false;
+            if len > PROXY_SCAN {
+                if file.seek(SeekFrom::Start(len - PROXY_SCAN)).is_err() {
+                    continue;
+                }
+                skipped_partial = true;
+            }
+            let mut reader = BufReader::new(file.take(PROXY_SCAN));
+            if skipped_partial {
+                buf.clear();
+                if reader.read_until(b'\n', buf).is_err() {
+                    continue;
+                }
+            }
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if !(contains_bytes(buf, b"newly_cleared")
+                    || contains_bytes(buf, b"live_compacted"))
+                {
+                    continue;
+                }
+                if prefilter_raw
+                    && !contains_bytes(buf, raw_session.as_bytes())
+                    && !contains_bytes(buf, digest.as_bytes())
+                {
+                    continue;
+                }
+                let Ok(record) = serde_json::from_slice::<ProxyRecord<'_>>(buf) else {
+                    continue;
+                };
+                if start.is_some_and(|s| record.ts < s) {
+                    continue;
+                }
+                if !record
+                    .session
+                    .as_deref()
+                    .is_some_and(|s| s == raw_session || s == digest)
+                {
+                    continue;
+                }
+                if let Some(cleared) = record.newly_cleared
+                    && (cleared.results > 0 || cleared.bytes > 0)
+                {
+                    self.proxy_results = self.proxy_results.saturating_add(cleared.results.max(1));
+                    self.proxy_raw = self.proxy_raw.saturating_add(cleared.bytes);
+                    added = true;
+                }
+                if let Some(live) = record.live_compacted
+                    && (matches!(record.path.as_ref(), "messages" | "count_tokens")
+                        || (200..300).contains(&record.status))
+                    && (live.results > 0 || live.saved_bytes > 0)
+                {
+                    let raw = live.bytes_before.max(live.saved_bytes);
+                    let shown = raw.saturating_sub(live.saved_bytes);
+                    self.proxy_results = self.proxy_results.saturating_add(live.results.max(1));
+                    self.proxy_raw = self.proxy_raw.saturating_add(raw);
+                    self.proxy_shown = self.proxy_shown.saturating_add(shown);
+                    added = true;
+                }
+            }
+        }
+        added
     }
 
     /// Adds the Read, Grep and Glob results this session's hooks replaced.
@@ -518,6 +698,7 @@ impl Tally {
         self.run_raw
             .saturating_add(self.read_raw)
             .saturating_add(self.search_raw)
+            .saturating_add(self.proxy_raw)
     }
 
     /// Savings net of what came back later, as in `stats`: everything the agent
@@ -527,19 +708,20 @@ impl Tally {
         let runs = net_bytes(self.run_raw, self.run_shown, self.run_replayed);
         let reads = net_bytes(self.read_raw, self.read_shown, 0);
         let searches = net_bytes(self.search_raw, self.search_shown, self.recalled);
-        runs.saturating_add(reads).saturating_add(searches)
+        let proxy = net_bytes(self.proxy_raw, self.proxy_shown, self.proxy_recalled);
+        runs.saturating_add(reads)
+            .saturating_add(searches)
+            .saturating_add(proxy)
     }
 
     /// Estimated tokens saved at first preview, before replays and recalls:
     /// `Read` source bytes use the calibrated code ratio (2.57 B/tok) and
-    /// command/search bytes use the logs ratio (2.21 B/tok), matching `stats`.
+    /// command/search/proxy bytes use the logs ratio (2.21 B/tok), matching `stats`.
     fn initial_tokens(&self) -> i64 {
         let code = net_bytes(self.read_raw, self.read_shown, 0);
-        let logs = net_bytes(self.run_raw, self.run_shown, 0).saturating_add(net_bytes(
-            self.search_raw,
-            self.search_shown,
-            0,
-        ));
+        let logs = net_bytes(self.run_raw, self.run_shown, 0)
+            .saturating_add(net_bytes(self.search_raw, self.search_shown, 0))
+            .saturating_add(net_bytes(self.proxy_raw, self.proxy_shown, 0));
         Content::Code
             .tokens_signed(code)
             .saturating_add(Content::Logs.tokens_signed(logs))
@@ -549,7 +731,12 @@ impl Tally {
     fn net_tokens(&self) -> i64 {
         let code = net_bytes(self.read_raw, self.read_shown, 0);
         let logs = net_bytes(self.run_raw, self.run_shown, self.run_replayed)
-            .saturating_add(net_bytes(self.search_raw, self.search_shown, self.recalled));
+            .saturating_add(net_bytes(self.search_raw, self.search_shown, self.recalled))
+            .saturating_add(net_bytes(
+                self.proxy_raw,
+                self.proxy_shown,
+                self.proxy_recalled,
+            ));
         Content::Code
             .tokens_signed(code)
             .saturating_add(Content::Logs.tokens_signed(logs))
@@ -606,7 +793,7 @@ fn short_number(n: u64) -> String {
 
 /// The status line, shortened from the end to fit `width` columns.
 fn render(tally: &Tally, width: Option<usize>) -> String {
-    if tally.runs == 0 && tally.reads == 0 && tally.searches == 0 {
+    if tally.runs == 0 && tally.reads == 0 && tally.searches == 0 && tally.proxy_results == 0 {
         return "justless · ready".into();
     }
     let net = tally.net_tokens();
@@ -623,7 +810,7 @@ fn render(tally: &Tally, width: Option<usize>) -> String {
         .map(|pct| format!("{saved_plain} ({pct}%)"));
     let saved = saved_pct.as_deref().unwrap_or(&saved_plain);
 
-    let mut counts: [(u64, &str, &str); 3] = [(0, "", ""); 3];
+    let mut counts: [(u64, &str, &str); 4] = [(0, "", ""); 4];
     let mut count_len = 0;
     if tally.runs > 0 {
         counts[count_len] = (tally.runs, "run", "runs");
@@ -637,11 +824,15 @@ fn render(tally: &Tally, width: Option<usize>) -> String {
         counts[count_len] = (tally.searches, "search", "searches");
         count_len += 1;
     }
+    if tally.proxy_results > 0 {
+        counts[count_len] = (tally.proxy_results, "proxy result", "proxy results");
+        count_len += 1;
+    }
 
     let fits = |text: &str| width.is_none_or(|limit| text.chars().count() <= limit);
     let mut candidate = String::with_capacity(128);
 
-    if tally.run_replayed > 0 || tally.recalled > 0 {
+    if tally.run_replayed > 0 || tally.recalled > 0 || tally.proxy_recalled > 0 {
         let initial = tally.initial_tokens();
         let mut initial_part = String::with_capacity(48);
         initial_part.push_str("justless · initially ≈");
@@ -1717,5 +1908,184 @@ mod tests {
         std::os::unix::fs::symlink(&pipe_target, &link).unwrap();
         let err = read_settings(&link, true).unwrap_err().to_string();
         assert!(err.contains("must be a regular file"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_sessions_isolate_tagged_runs_keep_legacy_fallback_and_fold_proxy_savings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+        let start = 1_767_323_045_678u64; // 2026-01-02T03:04:05.678Z
+        let transcript = root.join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"timestamp\":\"2026-01-02T03:04:05.678Z\"}\n",
+        )
+        .unwrap();
+
+        let d1 = session_digest("sess-a");
+        let d2 = session_digest("sess-b");
+        let runs = root.join(".justless/runs");
+        fs::create_dir_all(runs.join("run-a")).unwrap();
+        fs::create_dir_all(runs.join("run-b")).unwrap();
+        fs::create_dir_all(runs.join("run-legacy")).unwrap();
+
+        fs::write(
+            runs.join("run-a/record.json"),
+            json!({
+                "completed_ms": start + 1_000,
+                "raw_bytes": 20_000,
+                "preview_bytes": 2_000,
+                "footer_bytes": 0,
+                "hook": true,
+                "session": d1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            runs.join("run-b/record.json"),
+            json!({
+                "completed_ms": start + 1_500,
+                "raw_bytes": 50_000,
+                "preview_bytes": 5_000,
+                "footer_bytes": 0,
+                "hook": true,
+                "session": d2,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Legacy record without `session` counts for both via timestamp fallback.
+        fs::write(
+            runs.join("run-legacy/record.json"),
+            json!({
+                "completed_ms": start + 2_000,
+                "raw_bytes": 10_000,
+                "preview_bytes": 1_000,
+                "footer_bytes": 0,
+                "hook": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Proxy ledger: sess-a gets a clearing move + a live compaction; sess-b gets
+        // an unrelated clearing move; older month & corrupt lines are skipped cleanly.
+        let proxy = root.join(".justless/proxy");
+        fs::create_dir_all(&proxy).unwrap();
+        fs::write(
+            proxy.join("requests-2025-12.jsonl"),
+            b"\xff corrupt old month\n",
+        )
+        .unwrap();
+        let ledger_lines = [
+            json!({
+                "ts": start + 3_000,
+                "session": "sess-a",
+                "path": "messages",
+                "status": 200,
+                "newly_cleared": {"results": 3, "bytes": 15_000, "est_tokens": 3_750},
+            })
+            .to_string(),
+            json!({
+                "ts": start + 4_000,
+                "session": "sess-a",
+                "path": "messages",
+                "status": 200,
+                "live_compacted": {
+                    "results": 2,
+                    "bytes_before": 12_000,
+                    "bytes_after": 2_000,
+                    "saved_bytes": 10_000,
+                    "est_tokens": 2_500,
+                },
+            })
+            .to_string(),
+            json!({
+                "ts": start + 4_500,
+                "session": "sess-b",
+                "path": "messages",
+                "status": 200,
+                "newly_cleared": {"results": 5, "bytes": 40_000, "est_tokens": 10_000},
+            })
+            .to_string(),
+            "{broken-json".to_owned(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(proxy.join("requests-2026-01.jsonl"), ledger_lines).unwrap();
+
+        let input_for = |session: &str| {
+            json!({
+                "session_id": session,
+                "transcript_path": transcript,
+                "cwd": root,
+                "workspace": {"current_dir": root, "project_dir": root},
+            })
+        };
+
+        // sess-a: run-a + run-legacy (2 runs: 30,000 -> 3,000) + proxy (5 results: 27,000 -> 2,000).
+        let expected_a = Tally {
+            runs: 2,
+            run_raw: 30_000,
+            run_shown: 3_000,
+            proxy_results: 5,
+            proxy_raw: 27_000,
+            proxy_shown: 2_000,
+            ..Tally::default()
+        };
+        assert_eq!(
+            line(None, &input_for("sess-a"), start + 10_000, None).as_deref(),
+            Some(render(&expected_a, None).as_str())
+        );
+
+        // sess-b: run-b + run-legacy (2 runs: 60,000 -> 6,000) + proxy (5 results: 40,000 -> 0).
+        let expected_b = Tally {
+            runs: 2,
+            run_raw: 60_000,
+            run_shown: 6_000,
+            proxy_results: 5,
+            proxy_raw: 40_000,
+            proxy_shown: 0,
+            ..Tally::default()
+        };
+        assert_eq!(
+            line(None, &input_for("sess-b"), start + 10_000, None).as_deref(),
+            Some(render(&expected_b, None).as_str())
+        );
+
+        // sess-c (concurrent session with no runs/proxy of its own) sees ONLY run-legacy.
+        let expected_c = Tally {
+            runs: 1,
+            run_raw: 10_000,
+            run_shown: 1_000,
+            ..Tally::default()
+        };
+        assert_eq!(
+            line(None, &input_for("sess-c"), start + 10_000, None).as_deref(),
+            Some(render(&expected_c, None).as_str())
+        );
+
+        // Status line must remain strictly read-only (no lock files created).
+        assert!(!proxy.join("ledger.lock").exists());
+        assert!(!proxy.join("conversations.lock").exists());
+
+        // A named pipe in `.justless/proxy/` must never block `statusline`.
+        #[cfg(unix)]
+        {
+            let fifo = proxy.join("requests-2026-02.jsonl");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                line(None, &input_for("sess-a"), start + 10_000, None).as_deref(),
+                Some(render(&expected_a, None).as_str())
+            );
+        }
     }
 }

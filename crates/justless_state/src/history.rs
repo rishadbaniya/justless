@@ -2231,6 +2231,8 @@ const FAST_PRUNE_MIN_RUNS: usize = 16;
 const FAST_PRUNE_MIN_BYTES: u64 = 1024 * 1024;
 /// Re-audit exact disk usage at least this often even while under the limits.
 const PRUNE_AUDIT_INTERVAL: usize = 64;
+/// Maximum oldest removable runs cached in `prune-state.json` for O(1) steady-state eviction.
+const PRUNE_QUEUE_CAP: usize = PRUNE_AUDIT_INTERVAL;
 /// Per-run upper-bound headroom for metadata files (`record.json`, `replays.json`,
 /// `recalls.json`) beyond raw stream lengths.
 const PRUNE_META_HEADROOM: u64 = 4096;
@@ -2241,6 +2243,21 @@ struct PruneState {
     known_dirs: usize,
     runs_since_audit: usize,
     in_flight: bool,
+    /// Bounded tail of oldest removable kept `(id, exclusive_bytes)` from the
+    /// last full `prune()`, stored newest-to-oldest so `.pop()` yields the single
+    /// oldest removable candidate in O(1). Only non-`current`, non-baseline runs
+    /// enter this queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    oldest: Vec<(String, u64)>,
+}
+
+fn valid_run_dir_name(id: &str) -> bool {
+    if !id.starts_with("run-") || id.len() <= "run-".len() {
+        return false;
+    }
+    let mut components = std::path::Path::new(id).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 fn load_prune_state(workspace: &Workspace) -> Option<PruneState> {
@@ -2255,9 +2272,16 @@ fn save_prune_state(workspace: &Workspace, state: &PruneState) {
 }
 
 /// Amortized retention check called after recording a single run under
-/// `capture.lock`. Skips the O(N_runs + N_baselines) disk scan when the run
-/// count, directory delta, and upper-bound byte counter guarantee nothing can
-/// exceed `max_runs` or `max_bytes`.
+/// `capture.lock`. Skips the O(N_runs + N_baselines) disk scan when:
+/// - `dir_count <= max_runs` and `next_bytes <= max_bytes`, or
+/// - `dir_count == max_runs + 1` and `next_bytes <= max_bytes`, evicting the
+///   single oldest cached removable run in O(1) syscalls after verifying it is
+///   not `current`, is a real directory, and is not in-flight (non-baseline was
+///   verified at the last audit, and `capture` only ever points baselines at
+///   newly created runs).
+///
+/// Falls back to a full `prune()` every `PRUNE_AUDIT_INTERVAL` runs, whenever
+/// the cached queue empties, or whenever any bound or check cannot be verified.
 pub fn prune_after_run(
     workspace: &Workspace,
     current: &str,
@@ -2266,13 +2290,14 @@ pub fn prune_after_run(
     max_runs: usize,
     max_bytes: u64,
 ) -> usize {
+    let runs = workspace.state.join("runs");
     if !drained
         && max_runs >= FAST_PRUNE_MIN_RUNS
         && max_bytes >= FAST_PRUNE_MIN_BYTES
         && let Some(mut state) = load_prune_state(workspace)
         && !state.in_flight
         && state.runs_since_audit < PRUNE_AUDIT_INTERVAL
-        && let Ok(entries) = fs::read_dir(workspace.state.join("runs"))
+        && let Ok(entries) = fs::read_dir(&runs)
     {
         let dir_count = entries
             .flatten()
@@ -2295,6 +2320,31 @@ pub fn prune_after_run(
             state.runs_since_audit += 1;
             save_prune_state(workspace, &state);
             return 0;
+        }
+        if dir_count == max_runs.saturating_add(1)
+            && dir_count == state.known_dirs.saturating_add(1)
+            && next_bytes <= max_bytes
+            && let Some((evict_id, evict_bytes)) = state.oldest.pop()
+            && evict_id != current
+            && valid_run_dir_name(&evict_id)
+        {
+            let candidate = runs.join(&evict_id);
+            if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+                let now = now_ms();
+                let modified = fs::metadata(candidate.join("record.json"))
+                    .or_else(|_| fs::metadata(&candidate))
+                    .and_then(|meta| meta.modified())
+                    .map_or(now, millis);
+                if !in_flight(&candidate, now.saturating_sub(modified))
+                    && fs::remove_dir_all(&candidate).is_ok()
+                {
+                    state.upper_bytes = next_bytes.saturating_sub(evict_bytes);
+                    state.known_dirs = max_runs;
+                    state.runs_since_audit += 1;
+                    save_prune_state(workspace, &state);
+                    return 1;
+                }
+            }
         }
     }
     prune(workspace, current, max_runs, max_bytes)
@@ -2365,7 +2415,8 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
     // any kept run links it, so it counts once, against the first run kept with it.
     // A deleted run holds nothing, so an older run that shares its file pays for it.
     let mut held = std::collections::BTreeSet::new();
-    let (mut count, mut bytes, mut deleted) = (0, 0, 0);
+    let mut removable = Vec::new();
+    let (mut count, mut bytes, mut deleted) = (0usize, 0u64, 0usize);
     for run in stored {
         let added: Vec<_> = run
             .files
@@ -2373,7 +2424,8 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
             .filter(|(device, inode, _)| *inode == 0 || !held.contains(&(*device, *inode)))
             .collect();
         let size: u64 = added.iter().map(|(_, _, size)| size).sum();
-        let keep = run.id == current || (count < max_runs && bytes + size <= max_bytes);
+        let keep =
+            run.id == current || (count < max_runs && bytes.saturating_add(size) <= max_bytes);
         if !keep && fs::remove_dir_all(runs.join(&run.id)).is_ok() {
             deleted += 1;
             for baseline in baselines.get(&run.id).into_iter().flatten() {
@@ -2382,9 +2434,14 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
             continue;
         }
         count += 1;
-        bytes += size;
+        bytes = bytes.saturating_add(size);
         held.extend(added.iter().map(|(device, inode, _)| (*device, *inode)));
+        if keep && run.id != current && !run.referenced {
+            removable.push((run.id, size));
+        }
     }
+    let start = removable.len().saturating_sub(PRUNE_QUEUE_CAP);
+    let oldest = removable.split_off(start);
     save_prune_state(
         workspace,
         &PruneState {
@@ -2392,6 +2449,7 @@ pub fn prune(workspace: &Workspace, current: &str, max_runs: usize, max_bytes: u
             known_dirs: count + in_flight_count,
             runs_since_audit: 0,
             in_flight: in_flight_count > 0,
+            oldest,
         },
     );
     deleted
@@ -2910,5 +2968,143 @@ mod tests {
             ),
             alpha.len() as u64
         );
+    }
+
+    #[test]
+    fn prune_after_run_evicts_steady_state_in_o1_and_respects_baselines_and_invariants() {
+        let (_dir, ws) = temp_workspace();
+        ws.prepare_state().unwrap();
+        let runs = ws.state.join("runs");
+        let baselines = ws.state.join("baselines");
+        fs::create_dir_all(&runs).unwrap();
+        fs::create_dir_all(&baselines).unwrap();
+
+        let max_runs = 20usize;
+        let max_bytes = 2 * 1024 * 1024u64;
+        let make_run = |idx: usize, payload_len: usize| -> String {
+            let id = format!("run-{idx:04}");
+            let dir = runs.join(&id);
+            fs::create_dir_all(&dir).unwrap();
+            let rec = dir.join("record.json");
+            fs::write(&rec, format!(r#"{{"id":"{id}","status":0}}"#)).unwrap();
+            fs::write(dir.join("stdout"), vec![b'a'; payload_len]).unwrap();
+            // Space mtimes distinctly (oldest first) using filetime via touch-like order:
+            // use File::set_modified (std in Rust 1.75+) for deterministic oldest ordering.
+            let stamp =
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + idx as u64);
+            fs::File::options()
+                .write(true)
+                .open(&rec)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            id
+        };
+
+        // Populate exactly `max_runs` runs, marking run-0001 as a baseline so it
+        // must never be queued or evicted before unreferenced runs.
+        for i in 1..=max_runs {
+            make_run(i, 1024);
+        }
+        fs::write(baselines.join("b1"), "run-0001\n").unwrap();
+
+        // Seed PruneState with a full audit.
+        assert_eq!(prune(&ws, "run-0020", max_runs, max_bytes), 0);
+        let state = load_prune_state(&ws).expect("prune state saved");
+        assert_eq!(state.known_dirs, max_runs);
+        assert_eq!(state.runs_since_audit, 0);
+        // run-0001 (baseline) and run-0020 (current) must not be in the queue;
+        // oldest removable at the back of `oldest` must be run-0002.
+        assert!(!state.oldest.iter().any(|(id, _)| id == "run-0001"));
+        assert!(!state.oldest.iter().any(|(id, _)| id == "run-0020"));
+        assert_eq!(state.oldest.last().unwrap().0, "run-0002");
+
+        // 1. Steady-state 1-for-1 eviction: adding 1 run hits `max_runs + 1`,
+        //    evicts run-0002 via the O(1) fast path (runs_since_audit -> 1), and
+        //    preserves baseline run-0001.
+        let r21 = make_run(21, 1024);
+        assert_eq!(
+            prune_after_run(&ws, &r21, 1024, false, max_runs, max_bytes),
+            1
+        );
+        assert!(!runs.join("run-0002").exists());
+        assert!(runs.join("run-0001").exists());
+        let state = load_prune_state(&ws).unwrap();
+        assert_eq!(state.runs_since_audit, 1);
+        assert_eq!(state.known_dirs, max_runs);
+        assert_eq!(state.oldest.last().unwrap().0, "run-0003");
+
+        // 2. If the next queued candidate is now in-flight (unfinished recent
+        //    record), fast eviction refuses to delete it and falls back to full
+        //    `prune()` (which resets `runs_since_audit` to 0 and protects it).
+        let now_stamp = SystemTime::now();
+        let rec3 = runs.join("run-0003/record.json");
+        fs::write(&rec3, r#"{"id":"run-0003","unfinished":true}"#).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&rec3)
+            .unwrap()
+            .set_modified(now_stamp)
+            .unwrap();
+        let r22 = make_run(22, 1024);
+        // With 1 in-flight run + 20 finished runs, fast eviction refuses to
+        // delete `run-0003` and falls back to full `prune()`, which protects
+        // `run-0003`, keeps the 20 finished runs, and records `in_flight = true`.
+        assert_eq!(
+            prune_after_run(&ws, &r22, 1024, false, max_runs, max_bytes),
+            0
+        );
+        assert!(runs.join("run-0003").exists(), "in-flight run must be kept");
+        let state = load_prune_state(&ws).unwrap();
+        assert_eq!(state.runs_since_audit, 0);
+        assert!(state.in_flight);
+
+        // Finish run-0003 and re-audit so all 21 are finished (1 evicted -> 20 kept).
+        fs::write(&rec3, r#"{"id":"run-0003","status":0}"#).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&rec3)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_003))
+            .unwrap();
+        assert_eq!(prune(&ws, &r22, max_runs, max_bytes), 1);
+        assert!(!runs.join("run-0003").exists());
+
+        // 3. Audit interval trigger: when `runs_since_audit == PRUNE_AUDIT_INTERVAL`,
+        //    `prune_after_run` falls back to full `prune()` and resets to 0.
+        let mut st = load_prune_state(&ws).unwrap();
+        st.runs_since_audit = PRUNE_AUDIT_INTERVAL;
+        save_prune_state(&ws, &st);
+        let r23 = make_run(23, 1024);
+        assert_eq!(
+            prune_after_run(&ws, &r23, 1024, false, max_runs, max_bytes),
+            1
+        );
+        let st = load_prune_state(&ws).unwrap();
+        assert_eq!(st.runs_since_audit, 0);
+        assert_eq!(st.known_dirs, max_runs);
+
+        // 4. Empty queue trigger: falls back to full `prune()` and refills queue.
+        let mut st = load_prune_state(&ws).unwrap();
+        st.oldest.clear();
+        st.runs_since_audit = 5;
+        save_prune_state(&ws, &st);
+        let r24 = make_run(24, 1024);
+        assert_eq!(
+            prune_after_run(&ws, &r24, 1024, false, max_runs, max_bytes),
+            1
+        );
+        let st = load_prune_state(&ws).unwrap();
+        assert_eq!(st.runs_since_audit, 0);
+        assert!(!st.oldest.is_empty());
+
+        // 5. Exceeding `max_bytes` forces full `prune()` so byte cap always holds.
+        let r25 = make_run(25, 1_500_000);
+        let removed = prune_after_run(&ws, &r25, 1_500_000, false, max_runs, 1_510_000);
+        assert!(removed >= 1);
+        let st = load_prune_state(&ws).unwrap();
+        assert_eq!(st.runs_since_audit, 0);
+        assert!(st.upper_bytes <= 1_510_000);
+        assert!(st.known_dirs <= max_runs);
     }
 }
