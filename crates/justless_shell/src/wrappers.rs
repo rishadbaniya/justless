@@ -55,8 +55,10 @@ pub struct HookEffective {
     /// Whether an unwrapped toolchain runner (`uv run`, `mise exec`/`x`,
     /// `asdf exec`, `direnv exec`, `pixi run`, `fvm`, `volta run`, `fnm exec`,
     /// `pyenv`/`rbenv exec`, `pdm run`, `poetry run`, `pipenv run`, `corepack`)
+    /// or container exec wrapper (`docker`/`podman` `exec` and `compose exec`)
     /// may sync tools, evaluate `.env`/`.envrc`/hooks, run repo-defined scripts,
-    /// or switch toolchains, so auto-approving clients must ask first.
+    /// switch toolchains, or execute outside the client workspace, so
+    /// auto-approving clients must ask first.
     pub runner_unapprovable: bool,
 }
 
@@ -432,8 +434,71 @@ pub fn pipenv_run_rest<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
     (!rest.is_empty() && !rest[0].is_empty() && !rest[0].starts_with('-')).then_some(rest)
 }
 
-/// Recognize direct Playwright invocations without interpreting a container shell.
-fn docker_exec_playwright<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_container_env(spec: &str) -> bool {
+    let Some((key, val)) = spec.split_once('=') else {
+        return false;
+    };
+    if !assignment(spec) || crate::shell_form::steers(key) {
+        return false;
+    }
+    crate::shell_form::display_assignment(key, val)
+        || (key == "CI" && matches!(val, "0" | "1" | "true" | "false"))
+}
+
+/// Whether the unwrapped inner command of `docker`/`podman` `exec` or
+/// `compose exec` is an allowlisted direct test runner with a structured
+/// Justless report (never a shell wrapper or remote-infra mutator).
+fn is_container_exec_test_command(command: &[&str]) -> bool {
+    let tool = crate::filters::unwrap_tool(command);
+    let Some((&program, args)) = tool.split_first() else {
+        return false;
+    };
+    let Some(base) = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    match (base, args) {
+        ("playwright", ["test", ..]) => true,
+        ("pytest", _) => true,
+        ("python" | "python3", ["-m", "pytest" | "unittest", ..]) => true,
+        ("jest", _) => true,
+        ("vitest", ["run", ..]) => true,
+        ("vitest", rest)
+            if !matches!(
+                rest.first().copied(),
+                Some("watch" | "dev" | "bench" | "init" | "list")
+            ) && rest
+                .iter()
+                .take_while(|a| **a != "--")
+                .any(|a| *a == "--run") =>
+        {
+            true
+        }
+        ("bun", ["test", ..]) => true,
+        ("node", ["--test", ..]) => true,
+        ("go", ["test", ..]) => true,
+        ("cargo", rest) => matches!(
+            crate::filters::cargo_args(rest),
+            ["test", ..] | ["nextest", "run", ..]
+        ),
+        ("rspec" | "phpunit" | "paratest" | "pest" | "ctest", _) => true,
+        ("php", ["artisan", "test", ..]) => true,
+        ("mix" | "deno" | "dotnet" | "swift", ["test", ..]) => true,
+        _ => false,
+    }
+}
+
+/// Recognize allowlisted direct test invocations under `docker exec`,
+/// `podman exec`, `docker compose exec`, and `podman compose exec` without
+/// interpreting a container shell or allowing interactive/detached/privileged
+/// sessions.
+fn container_exec_rest<'a, 'b>(mut args: &'a [&'b str], is_compose: bool) -> Option<&'a [&'b str]> {
     let valid_dir = |path: &str| !path.is_empty() && !path.starts_with('-');
     while let Some((&word, rest)) = args.split_first() {
         match word {
@@ -441,10 +506,52 @@ fn docker_exec_playwright<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b st
                 args = rest;
                 break;
             }
-            "-w" | "--workdir" if rest.first().is_some_and(|path| valid_dir(path)) => {
-                args = &rest[1..];
+            "-T" | "--no-TTY" if is_compose => args = rest,
+            "--index" if is_compose => {
+                let (&value, tail) = rest.split_first()?;
+                if !is_digits(value) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if is_compose && word.strip_prefix("--index=").is_some_and(is_digits) => {
+                args = rest;
+            }
+            "-w" | "--workdir" => {
+                let (&path, tail) = rest.split_first()?;
+                if !valid_dir(path) {
+                    return None;
+                }
+                args = tail;
             }
             _ if word.strip_prefix("--workdir=").is_some_and(valid_dir) => args = rest,
+            _ if word
+                .strip_prefix("-w")
+                .filter(|path| !path.is_empty() && !path.starts_with('='))
+                .is_some_and(valid_dir) =>
+            {
+                args = rest;
+            }
+            "-e" | "--env" => {
+                let (&spec, tail) = rest.split_first()?;
+                if !is_safe_container_env(spec) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word
+                .strip_prefix("--env=")
+                .is_some_and(is_safe_container_env) =>
+            {
+                args = rest;
+            }
+            _ if word
+                .strip_prefix("-e")
+                .filter(|spec| !spec.is_empty())
+                .is_some_and(is_safe_container_env) =>
+            {
+                args = rest;
+            }
             _ if word.starts_with('-') => return None,
             _ => break,
         }
@@ -454,18 +561,15 @@ fn docker_exec_playwright<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b st
     if container.is_empty() || container.starts_with('-') {
         return None;
     }
-    let [program, "test", ..] = crate::filters::unwrap_tool(command) else {
-        return None;
-    };
-    (std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("playwright")))
-        .then_some(command)
+    is_container_exec_test_command(command).then_some(command)
 }
 
 /// Strictly unwrap ONLY `timeout`, `nice`, `stdbuf`, `env`, and validated
 /// toolchain runner wrappers (`uv run`, `mise exec`/`x`, `asdf exec`,
 /// `direnv exec`, `pixi run`, `fvm flutter`/`dart`, `volta run`, `fnm exec`,
 /// `pyenv`/`rbenv exec`, `pdm run`, `poetry run`, `pipenv run`, `corepack`)
-/// and direct Playwright tests under `docker exec` for routing and profile selection.
+/// and allowlisted direct test commands under `docker`/`podman` `exec` and
+/// `compose exec` for routing and profile selection.
 /// Never unwraps `bash -c`, `sh -c`, `time`, `nohup`, `command`, `sudo`, `su`,
 /// `eval`, `exec`, `make`, `just`, `task`, or relative scripts.
 pub fn hook_effective(words: &[&str]) -> Option<Vec<String>> {
@@ -512,10 +616,19 @@ fn unwrap_hook_slice<'a, 'b>(
         let &first = refs.first()?;
         let program = program_name(first);
         let rest = match program {
-            "docker" if refs.get(1) == Some(&"exec") => {
+            "docker" | "podman" if refs.get(1) == Some(&"exec") => {
                 // A container can run code outside the client workspace.
                 runner_unapprovable = true;
-                docker_exec_playwright(&refs[2..])?
+                container_exec_rest(&refs[2..], false)?
+            }
+            "docker" | "podman" if refs.get(1) == Some(&"compose") => {
+                let Some(["exec", tail @ ..]) = crate::filters::compose_subcommand(&refs[2..])
+                else {
+                    break;
+                };
+                // A container can run code outside the client workspace.
+                runner_unapprovable = true;
+                container_exec_rest(tail, true)?
             }
             "timeout" => {
                 let mut i = 1;
@@ -806,7 +919,16 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
         let &first = refs.first()?;
         let program = program_name(first);
         let rest = match program {
-            "docker" if refs.get(1) == Some(&"exec") => docker_exec_playwright(&refs[2..])?,
+            "docker" | "podman" if refs.get(1) == Some(&"exec") => {
+                container_exec_rest(&refs[2..], false)?
+            }
+            "docker" | "podman" if refs.get(1) == Some(&"compose") => {
+                let Some(["exec", tail @ ..]) = crate::filters::compose_subcommand(&refs[2..])
+                else {
+                    break;
+                };
+                container_exec_rest(tail, true)?
+            }
             "env" => env_rest_slice(refs)?,
             "time" | "nohup" | "command" => match refs.get(1).copied() {
                 Some("-p") | Some("--") => slice_tail(refs, 2)?,
@@ -1044,34 +1166,259 @@ mod tests {
     }
 
     #[test]
-    fn docker_exec_recognizes_playwright_without_granting_auto_approval() {
-        for command in [
-            "docker exec web playwright test",
-            "docker exec -w /development web pnpm exec playwright test",
-            "docker exec --workdir=/app -- web node_modules/.bin/playwright test",
+    fn container_exec_recognizes_direct_test_runners_without_granting_auto_approval() {
+        // Known-routed test runners under docker/podman exec and compose exec.
+        for (command, expected_label) in [
+            ("docker exec web playwright test", "playwright test"),
+            (
+                "docker exec -w /development web pnpm exec playwright test",
+                "playwright test",
+            ),
+            (
+                "docker exec -w/app -- web node_modules/.bin/playwright test",
+                "playwright test",
+            ),
+            (
+                "docker exec --workdir=/app -e CI=1 -e NO_COLOR=1 --env FORCE_COLOR=0 --env=TERM=dumb -eLC_ALL=C.UTF-8 web playwright test",
+                "playwright test",
+            ),
+            (
+                "podman exec -w /app -e CI=true web npx playwright test --project=chromium",
+                "playwright test",
+            ),
+            (
+                "docker compose exec -T -w /app web pnpm exec playwright test",
+                "playwright test",
+            ),
+            (
+                "docker compose -f compose.yml -p myproj --profile test --ansi never exec --no-TTY --index 2 -w /app -e CI=0 web playwright test",
+                "playwright test",
+            ),
+            (
+                "podman compose -f compose.yml exec -T --index=1 -- web playwright test",
+                "playwright test",
+            ),
+            ("docker exec web bundle exec rspec", "rspec"),
+            ("podman exec -w /srv/app web vendor/bin/phpunit", "phpunit"),
+            ("docker compose exec -T web ./vendor/bin/pest", "pest"),
+            ("docker compose exec -T web paratest", "paratest"),
+            ("docker exec web php artisan test", "php artisan"),
+            ("docker compose exec -T web mix test", "mix test"),
+            ("podman exec web deno test", "deno test"),
+            ("docker exec web python3 -m unittest discover", "python3"),
+            ("docker exec web ctest --output-on-failure", "ctest"),
+            (
+                "timeout 60 docker compose exec -T -w /app web pnpm exec playwright test",
+                "playwright test",
+            ),
         ] {
             let words = shlex::split(command).unwrap();
             let refs: Vec<_> = words.iter().map(String::as_str).collect();
+            let detail = super::hook_effective_detail(&refs).expect(command);
+            assert!(detail.runner_unapprovable, "{command}");
             assert!(crate::known::routes(&refs), "{command}");
             assert!(!crate::filters::approvable(&refs), "{command}");
             assert_eq!(effective_words(command), hook_effective_words(command));
+            assert_eq!(
+                crate::filters::tool_label_words(&refs),
+                expected_label,
+                "{command}"
+            );
         }
 
+        // Legacy-hook test runners under docker/podman exec and compose exec.
+        for (command, expected_label) in [
+            ("docker exec web pytest", "pytest"),
+            (
+                "docker exec -w /app -e PYTHONUNBUFFERED=1 web python3 -m pytest -q",
+                "python3",
+            ),
+            ("docker exec web python -m pytest", "python"),
+            ("podman exec -w/app web uv run pytest", "pytest"),
+            (
+                "docker compose exec -T -w /app web poetry run pytest tests/",
+                "pytest",
+            ),
+            ("docker compose exec -T web go test ./...", "go test"),
+            (
+                "podman compose -f compose.yml exec -T -e RUST_BACKTRACE=1 web cargo test",
+                "cargo test",
+            ),
+            (
+                "docker exec web cargo +nightly nextest run",
+                "cargo nextest",
+            ),
+            ("docker exec web dotnet test", "dotnet test"),
+            ("docker exec web swift test", "swift test"),
+            ("env NO_COLOR=1 docker compose exec -T web pytest", "pytest"),
+        ] {
+            let words = shlex::split(command).unwrap();
+            let refs: Vec<_> = words.iter().map(String::as_str).collect();
+            let detail = super::hook_effective_detail(&refs).expect(command);
+            assert!(detail.runner_unapprovable, "{command}");
+            assert!(crate::filters::legacy_hook(&refs), "{command}");
+            assert!(!crate::filters::approvable(&refs), "{command}");
+            assert_eq!(effective_words(command), hook_effective_words(command));
+            assert_eq!(
+                crate::filters::tool_label_words(&refs),
+                expected_label,
+                "{command}"
+            );
+        }
+
+        // Profile::JsTests runners under docker/podman exec and compose exec.
+        for (command, expected_label) in [
+            ("docker exec web jest", "jest"),
+            ("docker exec -w /app web pnpm exec jest", "jest"),
+            ("docker compose exec -T web vitest run", "vitest run"),
+            ("docker compose exec -T web vitest --run", "vitest"),
+            ("podman exec web bun test", "bun test"),
+            ("docker exec -e CI=false web node --test", "node"),
+        ] {
+            let words = shlex::split(command).unwrap();
+            let refs: Vec<_> = words.iter().map(String::as_str).collect();
+            let detail = super::hook_effective_detail(&refs).expect(command);
+            assert!(detail.runner_unapprovable, "{command}");
+            assert_eq!(
+                crate::filters::profile(&refs),
+                Some(crate::filters::Profile::JsTests),
+                "{command}"
+            );
+            assert!(!crate::filters::approvable(&refs), "{command}");
+            assert_eq!(effective_words(command), hook_effective_words(command));
+            assert_eq!(
+                crate::filters::tool_label_words(&refs),
+                expected_label,
+                "{command}"
+            );
+        }
+
+        // Non-exec compose subcommands keep their normal profiles and labels.
+        assert_eq!(
+            crate::filters::profile(&["docker", "compose", "-f", "compose.yml", "ps"]),
+            Some(crate::filters::Profile::ComposeContainers)
+        );
+        assert_eq!(
+            crate::filters::profile(&["podman", "compose", "logs", "web"]),
+            Some(crate::filters::Profile::Logs)
+        );
+        assert!(crate::known::routes(&[
+            "docker",
+            "compose",
+            "-f",
+            "compose.yml",
+            "build"
+        ]));
+
+        // Rejected exec options, shells, non-test commands, and non-display modes.
         for command in [
-            "docker exec web env",
+            "docker exec secret-svc env",
+            "docker exec secret-svc bash",
+            "docker exec secret-svc cat /etc/passwd",
+            "docker compose exec -T secret-svc env",
+            "podman exec secret-svc env",
+            "podman compose exec -T secret-svc bash",
+            "docker exec -i web playwright test",
+            "docker exec -t web playwright test",
             "docker exec -it web playwright test",
+            "docker exec -ti web pytest",
+            "docker exec --interactive web pytest",
+            "docker exec --tty web pytest",
+            "docker compose exec -it web pytest",
+            "docker compose exec -Ti web pytest",
             "docker exec -d web playwright test",
+            "docker exec --detach web pytest",
+            "docker compose exec -d web pytest",
             "docker exec --privileged web playwright test",
+            "docker compose exec --privileged web pytest",
+            "docker exec -u root web pytest",
+            "docker exec --user=root web pytest",
+            "docker exec --env-file .env web pytest",
+            "docker exec --env-file=.env web playwright test",
+            "docker compose exec --env-file .env web pytest",
+            "docker exec --unknown web pytest",
+            "docker exec -T web pytest",
+            "docker exec --no-TTY web pytest",
+            "docker exec --index 1 web pytest",
+            "podman exec -T web pytest",
+            "docker compose exec --index abc web pytest",
+            "docker compose exec --index=-1 web pytest",
+            "docker compose exec --index= web pytest",
+            "docker compose exec --index web",
             "docker exec --workdir web",
+            "docker exec -w -it web pytest",
+            "docker exec --workdir= web pytest",
+            "docker exec --workdir=-bad web pytest",
+            "docker exec -w-bad web pytest",
+            "docker exec -w=/app web pytest",
+            "docker exec -e SECRET=abc web pytest",
+            "docker exec --env API_KEY=123 web pytest",
+            "docker exec --env=DATABASE_URL=postgres://x web pytest",
+            "docker exec -e PATH=/tmp web pytest",
+            "docker exec -e LD_PRELOAD=/tmp/x.so web pytest",
+            "docker exec -e DYLD_INSERT_LIBRARIES=/tmp/x.dylib web pytest",
+            "docker exec -e JUSTLESS_DISABLE=1 web pytest",
+            "docker exec -e NODE_OPTIONS=--require=/x.js web jest",
+            "docker exec -e PYTEST_ADDOPTS=-p web pytest",
+            "docker exec -e CI web pytest",
+            "docker exec -e NO_COLOR web pytest",
+            "docker exec -e CI=secret web pytest",
+            "docker exec -e=CI=1 web pytest",
+            "docker exec --env=TERM=dumb;id web pytest",
+            "docker exec -- -web pytest",
             "docker exec web sh -c 'playwright test'",
+            "docker exec web bash -c 'pytest'",
+            "docker compose exec -T web sh -c 'pytest'",
+            "docker exec web vitest",
+            "docker exec web vitest watch",
+            "docker exec web vitest dev --run",
+            "docker exec web vitest -- --run",
+            "docker exec web node script.js",
+            "docker exec web python3 -c 'import pytest'",
+            "docker exec web npm test",
+            "docker exec web cargo build",
+            "docker exec web docker exec web2 pytest",
+            "docker exec web uv run --with evil pytest",
+            "docker compose -f ../outside.yml exec -T web pytest",
+            "docker compose --project-directory /etc exec -T web pytest",
+            "./docker exec web pytest",
+            "./podman exec web pytest",
             "docker exec web playwright test --ui",
             "docker exec web playwright test --debug",
             "docker exec web playwright test --headed",
+            "docker compose exec -T web playwright test --ui",
+            "docker exec web jest --watch",
+            "docker exec web jest --json",
+            "docker exec web vitest run --watch",
+            "docker exec web bun test --watch",
+            "docker exec web node --test --watch",
         ] {
             let words = shlex::split(command).unwrap();
             let refs: Vec<_> = words.iter().map(String::as_str).collect();
             assert!(!crate::known::routes(&refs), "{command}");
+            assert!(!crate::filters::legacy_hook(&refs), "{command}");
+            assert_eq!(crate::filters::profile(&refs), None, "{command}");
             assert!(!crate::filters::approvable(&refs), "{command}");
+            let label = crate::filters::tool_label_words(&refs);
+            assert!(
+                !label.contains("secret-svc") && !label.contains("/app"),
+                "label leaked container/workdir for {command}: {label}"
+            );
+        }
+
+        // Non-matching container exec returns None from hook_effective & effective_words.
+        for raw_none in [
+            "docker exec web env",
+            "docker exec web bash",
+            "docker compose exec web sh -c 'pytest'",
+            "docker exec -it web pytest",
+            "docker exec -d web playwright test",
+            "docker exec --privileged web playwright test",
+            "podman exec -it web pytest",
+            "podman compose exec -T web env",
+        ] {
+            assert_eq!(hook_effective_words(raw_none), None, "{raw_none}");
+            assert_eq!(effective_words(raw_none), None, "effective: {raw_none}");
         }
     }
 

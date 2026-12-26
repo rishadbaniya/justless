@@ -1613,3 +1613,236 @@ fn mixed_chains_with_vars_route_safely_execute_and_respect_permissions() {
     );
     assert_eq!(dyn_out["decision"], "ask");
 }
+
+#[cfg(unix)]
+#[test]
+fn container_exec_routing_preserves_approval_and_compacts_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project();
+
+    // 1. Direct container test runs route in approval-preserving clients
+    // (Antigravity Tier 2 `ask`, Claude Code, Gemini CLI, Copilot) and NEVER
+    // auto-approve in Codex, Cursor, or Antigravity Tier 1 `allow`.
+    for command in [
+        "docker exec -w /app web pnpm exec playwright test",
+        "docker compose exec -T -w /app web pnpm exec playwright test",
+        "docker compose -f compose.yml exec --no-TTY --index=1 -e CI=1 web playwright test",
+        "podman exec -w/app -e NO_COLOR=1 web pytest",
+        "podman compose exec -T web python3 -m pytest -q",
+        "docker exec web jest",
+        "docker compose exec -T web vitest run",
+        "podman exec web bun test",
+        "docker exec -e CI=true web node --test",
+        "docker compose exec -T web go test ./...",
+        "docker exec web cargo test",
+        "docker exec web cargo nextest run",
+        "podman exec web bundle exec rspec",
+        "docker compose exec -T web vendor/bin/phpunit",
+        "docker exec web mix test",
+        "docker exec web deno test",
+    ] {
+        // Antigravity CLI MUST route with `decision: "ask"` (never `"allow"`).
+        let (agy_rewritten, agy_out) = project.client("hook-agy", command);
+        assert_eq!(
+            agy_rewritten.as_deref(),
+            Some(format!("justless run --hook -- {command}").as_str()),
+            "agy should wrap {command}: {agy_out}"
+        );
+        assert_eq!(
+            agy_out["decision"], "ask",
+            "agy must never auto-allow container exec {command}: {agy_out}"
+        );
+
+        // Codex and Cursor auto-approve rewrites, so they MUST leave container exec untouched.
+        for approving in ["hook-codex", "hook-cursor"] {
+            let (rewritten, out) = project.client(approving, command);
+            assert_eq!(
+                rewritten, None,
+                "{approving} must not auto-approve container exec {command}: {out}"
+            );
+        }
+
+        // Claude Code (bypassPermissions), Gemini CLI, and Copilot preserve approval and route.
+        let claude_ans = project.claude("bypassPermissions", command);
+        assert!(
+            routed(&claude_ans).is_some_and(|c| c.starts_with("justless run --hook --session ")
+                && c.ends_with(&format!(" -- {command}"))),
+            "claude should route {command}: {claude_ans}"
+        );
+        for non_approving in ["hook-gemini", "hook-copilot"] {
+            let (rewritten, out) = project.client(non_approving, command);
+            assert_eq!(
+                rewritten.as_deref(),
+                Some(format!("justless run --hook -- {command}").as_str()),
+                "{non_approving} should wrap {command}: {out}"
+            );
+        }
+    }
+
+    // `justless rewrite` explains the exact approval contract for Agy vs Codex.
+    let agy_report = project.success(&[
+        "rewrite",
+        "--agent",
+        "agy",
+        "docker compose exec -T -w /app web pnpm exec playwright test",
+    ]);
+    assert!(
+        agy_report.contains("Antigravity CLI hook: rewritten")
+            && agy_report.contains("asks Antigravity CLI to confirm the rewrite"),
+        "{agy_report}"
+    );
+    let codex_report = project.success(&[
+        "rewrite",
+        "--agent",
+        "codex",
+        "docker compose exec -T -w /app web pnpm exec playwright test",
+    ]);
+    assert!(
+        codex_report.starts_with("Codex hook: unchanged"),
+        "{codex_report}"
+    );
+
+    // 2. Rejected container exec flags, shells, secrets, and non-test commands stay raw everywhere.
+    for rejected in [
+        "docker exec web env",
+        "docker exec web bash",
+        "docker compose exec -T web sh -c 'pytest'",
+        "docker exec -it web playwright test",
+        "docker exec -d web playwright test",
+        "docker exec --privileged web playwright test",
+        "docker exec --env-file .env web pytest",
+        "docker exec -e SECRET=token web pytest",
+        "docker exec -e PATH=/tmp web pytest",
+        "docker exec -T web pytest",
+        "docker exec web playwright test --ui",
+        "docker exec web jest --watch",
+        "docker exec web vitest",
+        "docker compose -f ../outside.yml exec -T web pytest",
+    ] {
+        for &client in ALL_CLIENTS {
+            let (rewritten, out) = project.client(client, rejected);
+            assert_eq!(
+                rewritten, None,
+                "{client} must reject container exec {rejected:?}: {out}"
+            );
+        }
+    }
+
+    // 3. Unsafe code-execution inner flags stay rejected by Agy Tier 2 (`ask_safe`), Codex, and Cursor.
+    for unsafe_inner in [
+        "docker exec web pytest -p evil",
+        "docker compose exec -T web go test -vettool=./evil ./...",
+        "docker exec web jest --setupFiles=./evil.js",
+        "docker exec web node --test --import=data:text/javascript,1",
+    ] {
+        for client in ["hook-agy", "hook-codex", "hook-cursor"] {
+            let (rewritten, out) = project.client(client, unsafe_inner);
+            assert_eq!(
+                rewritten, None,
+                "{client} must reject unsafe inner flag {unsafe_inner:?}: {out}"
+            );
+        }
+    }
+
+    // 4. End-to-end `justless run` with a stub `docker` binary compacts synthetic
+    // container Playwright output and preserves the child's nonzero exit status.
+    let bin_dir = project.base.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let pw_fixture = project.base.join("playwright_out.txt");
+    let mut pw_raw = String::from("Running 60 tests using 4 workers\n\n");
+    for i in 1..=59 {
+        pw_raw.push_str(&format!(
+            "  ✓  {i:02} [chromium] › tests/suite_{i:02}.spec.ts:10:5 › Feature {i:02} › renders dashboard cleanly (42ms)\n"
+        ));
+    }
+    pw_raw.push_str(
+        "  ✘  60 [chromium] › tests/nav.spec.ts:18:5 › Nav › opens dashboard (120ms)\n\n\
+  1) [chromium] › tests/nav.spec.ts:18:5 › Nav › opens dashboard ──────────────────────\n\n\
+    Error: expect(locator).toHaveText(expected) failed\n\n\
+    Locator:  getByRole('heading')\n\
+    Expected string: \"Dashboard\"\n\
+    Received string: \"Login\"\n\n\
+      at /app/tests/nav.spec.ts:25:43\n\n\
+  1 failed\n\
+    [chromium] › tests/nav.spec.ts:18:5 › Nav › opens dashboard ───────────────────────\n\
+  59 passed (6.1s)\n",
+    );
+    fs::write(&pw_fixture, &pw_raw).unwrap();
+
+    let docker_stub = bin_dir.join("docker");
+    fs::write(
+        &docker_stub,
+        format!("#!/bin/sh\ncat '{}'\nexit 1\n", pw_fixture.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&docker_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_out = project
+        .command(&[
+            "run",
+            "--",
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "-w",
+            "/app",
+            "web",
+            "pnpm",
+            "exec",
+            "playwright",
+            "test",
+        ])
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert_eq!(run_out.status.code(), Some(1), "must preserve exit 1");
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        stdout.len() < pw_raw.len() / 2,
+        "expected Playwright report compaction ({} vs {} bytes):\n{stdout}",
+        stdout.len(),
+        pw_raw.len()
+    );
+    assert!(
+        stdout.contains("playwright:")
+            && stdout.contains("Expected string: \"Dashboard\"")
+            && stdout.contains("[stdout:"),
+        "expected structured Playwright report:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("[justless run-"),
+        "expected run footer on stderr:\n{stderr}"
+    );
+
+    // 5. `exclude_commands` matches both container exec prefixes and the unwrapped inner tool.
+    project.write(
+        ".justless.toml",
+        "exclude_commands = [\"docker compose exec\"]\n",
+    );
+    assert_eq!(
+        project
+            .client(
+                "hook-agy",
+                "docker compose exec -T -w /app web pnpm exec playwright test",
+            )
+            .0,
+        None
+    );
+    assert!(
+        project
+            .client(
+                "hook-agy",
+                "docker exec -w /app web pnpm exec playwright test"
+            )
+            .0
+            .is_some()
+    );
+}

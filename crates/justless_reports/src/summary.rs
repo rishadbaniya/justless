@@ -4851,22 +4851,204 @@ mod tests {
     const SHOW: &str = include_str!("../../../fixtures/patches/git_show.txt");
 
     #[test]
-    fn docker_exec_uses_the_playwright_summary_family() {
-        let args = [
-            "docker",
-            "exec",
-            "-w",
-            "/app",
-            "web",
-            "pnpm",
-            "exec",
-            "playwright",
-            "test",
+    fn container_exec_selects_the_inner_test_summary_family() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "docker",
+                    "exec",
+                    "-w",
+                    "/app",
+                    "web",
+                    "pnpm",
+                    "exec",
+                    "playwright",
+                    "test",
+                ],
+                "playwright test",
+            ),
+            (
+                &[
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "-w",
+                    "/app",
+                    "web",
+                    "pnpm",
+                    "exec",
+                    "playwright",
+                    "test",
+                ],
+                "playwright test",
+            ),
+            (
+                &[
+                    "docker",
+                    "compose",
+                    "-f",
+                    "compose.yml",
+                    "exec",
+                    "--no-TTY",
+                    "--index=2",
+                    "-e",
+                    "CI=1",
+                    "web",
+                    "playwright",
+                    "test",
+                    "--reporter=list",
+                ],
+                "playwright test",
+            ),
+            (
+                &[
+                    "podman",
+                    "exec",
+                    "-w/app",
+                    "-e",
+                    "NO_COLOR=1",
+                    "web",
+                    "pnpm",
+                    "exec",
+                    "playwright",
+                    "test",
+                ],
+                "playwright test",
+            ),
+            (&["docker", "exec", "web", "pytest"], "pytest"),
+            (
+                &[
+                    "docker",
+                    "exec",
+                    "-e",
+                    "PYTHONUNBUFFERED=1",
+                    "web",
+                    "python3",
+                    "-m",
+                    "pytest",
+                    "-q",
+                ],
+                "pytest",
+            ),
+            (
+                &["podman", "compose", "exec", "-T", "web", "pytest", "-q"],
+                "pytest",
+            ),
+            (
+                &[
+                    "docker", "exec", "web", "python3", "-m", "unittest", "discover",
+                ],
+                "unittest",
+            ),
+            (
+                &[
+                    "docker", "compose", "exec", "-T", "web", "go", "test", "./...",
+                ],
+                "go test",
+            ),
+            (
+                &["docker", "exec", "web", "cargo", "test", "--lib"],
+                "cargo test",
+            ),
+            (
+                &[
+                    "podman", "exec", "web", "cargo", "+nightly", "nextest", "run",
+                ],
+                "cargo nextest",
+            ),
+            (
+                &["podman", "exec", "web", "bundle", "exec", "rspec"],
+                "rspec",
+            ),
+            (
+                &[
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "web",
+                    "vendor/bin/phpunit",
+                ],
+                "phpunit",
+            ),
+            (
+                &["docker", "exec", "web", "php", "artisan", "test"],
+                "phpunit",
+            ),
+            (&["docker", "exec", "web", "mix", "test"], "mix test"),
+            (&["docker", "exec", "web", "deno", "test"], "deno test"),
+            (&["docker", "exec", "web", "dotnet", "test"], "dotnet test"),
+            (&["docker", "exec", "web", "swift", "test"], "swift test"),
+            (&["docker", "exec", "web", "ctest"], "ctest"),
+            // Non-display or rejected container exec invocations fall back to "other".
+            (
+                &["docker", "exec", "web", "playwright", "test", "--ui"],
+                "other",
+            ),
+            (
+                &[
+                    "docker",
+                    "exec",
+                    "web",
+                    "playwright",
+                    "test",
+                    "--reporter=json",
+                ],
+                "other",
+            ),
+            (&["docker", "exec", "-it", "web", "pytest"], "other"),
+            (
+                &["docker", "exec", "-d", "web", "playwright", "test"],
+                "other",
+            ),
+            (
+                &[
+                    "docker",
+                    "exec",
+                    "--privileged",
+                    "web",
+                    "playwright",
+                    "test",
+                ],
+                "other",
+            ),
+            (
+                &["docker", "exec", "-e", "SECRET=abc", "web", "pytest"],
+                "other",
+            ),
+            (&["docker", "exec", "web", "env"], "other"),
+            (
+                &[
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "web",
+                    "sh",
+                    "-c",
+                    "pytest -q",
+                ],
+                "other",
+            ),
+            (
+                &[
+                    "docker",
+                    "compose",
+                    "-f",
+                    "../outside.yml",
+                    "exec",
+                    "-T",
+                    "web",
+                    "pytest",
+                ],
+                "other",
+            ),
         ];
-        assert_eq!(
-            super::family(&args.map(std::ffi::OsString::from)),
-            "playwright test"
-        );
+        for (argv, expected) in cases {
+            let args: Vec<_> = argv.iter().map(std::ffi::OsString::from).collect();
+            assert_eq!(super::family(&args), *expected, "{argv:?}");
+        }
     }
 
     fn parse(family: &str, text: &str) -> Summary {
