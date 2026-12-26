@@ -1060,6 +1060,528 @@ fn global_agy_hooks_parent_workspace_keeps_state_in_nested_project() {
 }
 
 #[test]
+fn global_agy_hooks_home_markers_do_not_shadow_unmarked_parent_workspace() {
+    let lab = Lab::new();
+    let parent = lab.home.join("personal");
+    let repo = parent.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let big: String = (0..700)
+        .map(|i| format!("pub fn f{i}() -> usize {{ {i} }}\n"))
+        .collect();
+    let file = repo.join("src/lib.rs");
+
+    let ask = |mode: &str, input: &Value| {
+        let out = lab.hook(&lab.base, &["hook-agy", mode, "--global"], input, &[]);
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+
+    // Even when `$HOME` itself has `package.json`, `.justless.toml`, or `.git`,
+    // an unmarked parent workspace (`$HOME/personal`) resolves down to the nested
+    // marked repository instead of treating `$HOME/personal` as its own project.
+    for (idx, marker) in ["package.json", ".justless.toml", ".git"]
+        .iter()
+        .enumerate()
+    {
+        let marker_path = lab.home.join(marker);
+        if *marker == ".git" {
+            fs::create_dir_all(&marker_path).unwrap();
+        } else {
+            fs::write(&marker_path, "{}\n").unwrap();
+        }
+        fs::write(&file, &big).unwrap();
+
+        let conv = format!("conv-shadow-{idx}");
+        let call = format!("call-shadow-{idx}");
+
+        let cmd_out = ask(
+            "before-command",
+            &json!({
+                "conversationId": conv,
+                "cwd": repo,
+                "workspacePaths": [parent],
+                "toolCall": {"id": format!("c-{idx}"), "name": "run_command", "args": {"CommandLine": "cargo test"}}
+            }),
+        );
+        assert_eq!(cmd_out["decision"], "allow", "marker={marker}");
+        let rewritten = cmd_out["overwrite"]["CommandLine"].as_str().unwrap();
+        has(rewritten, "justless run --hook");
+        has(rewritten, "-- cargo test");
+        lacks(rewritten, "--root");
+
+        let read_out = ask(
+            "before-read",
+            &json!({
+                "conversationId": conv,
+                "cwd": parent,
+                "workspacePaths": [parent],
+                "stepIdx": (idx as u64) * 20 + 1,
+                "toolCall": {"id": format!("r-{idx}"), "name": "read_file", "args": {"Path": file}}
+            }),
+        );
+        assert_eq!(read_out["decision"], "deny", "marker={marker}: {read_out}");
+        has(
+            read_out["reason"].as_str().unwrap(),
+            "Justless outline of src/lib.rs",
+        );
+
+        let edit_payload = json!({
+            "conversationId": conv,
+            "cwd": parent,
+            "workspacePaths": [parent],
+            "toolCall": {"id": call, "name": "edit_file", "args": {"Path": file}}
+        });
+        assert_eq!(
+            ask("before-edit", &edit_payload),
+            json!({"decision": "allow"})
+        );
+        fs::write(&file, "pub fn broken( -> usize {\n").unwrap();
+        assert_eq!(ask("after-edit", &edit_payload), json!({}));
+
+        let post = ask(
+            "post-invocation",
+            &json!({
+                "conversationId": conv,
+                "cwd": parent,
+                "workspacePaths": [parent]
+            }),
+        );
+        let msg = post["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("marker={marker}: expected parse-check note, got {post}"));
+        has(msg, "Justless parse check: after this edit_file");
+        has(msg, "src/lib.rs");
+        assert_eq!(
+            ask(
+                "post-invocation",
+                &json!({"conversationId": conv, "cwd": parent, "workspacePaths": [parent]})
+            ),
+            json!({})
+        );
+
+        assert!(
+            !parent.join(".justless").exists(),
+            "marker={marker}: unmarked parent must never get .justless"
+        );
+        assert!(
+            !lab.home.join(".justless").exists(),
+            "marker={marker}: $HOME must never get .justless"
+        );
+
+        if *marker == ".git" {
+            fs::remove_dir_all(&marker_path).unwrap();
+        } else {
+            fs::remove_file(&marker_path).unwrap();
+        }
+    }
+
+    // Marked non-outside workspaces must stay anchored at `ws_root` and not
+    // shift state down into a nested repository or package.
+    let monorepo = lab.home.join("work/monorepo");
+    let subgit = monorepo.join("packages/subgit");
+    fs::create_dir_all(monorepo.join(".git")).unwrap();
+    fs::create_dir_all(subgit.join(".git")).unwrap();
+    fs::create_dir_all(subgit.join("src")).unwrap();
+    let sub_file = subgit.join("src/lib.rs");
+    fs::write(&sub_file, "pub fn ok() -> usize { 1 }\n").unwrap();
+
+    let cmd_out = ask(
+        "before-command",
+        &json!({
+            "conversationId": "conv-mono",
+            "cwd": subgit,
+            "workspacePaths": [monorepo],
+            "toolCall": {"id": "mc1", "name": "run_command", "args": {"CommandLine": "cargo test"}}
+        }),
+    );
+    assert_eq!(cmd_out["decision"], "allow");
+    let rewritten = cmd_out["overwrite"]["CommandLine"].as_str().unwrap();
+    has(rewritten, "--root");
+    has(rewritten, &monorepo.display().to_string());
+
+    assert_eq!(
+        ask(
+            "before-edit",
+            &json!({
+                "conversationId": "conv-mono",
+                "cwd": monorepo,
+                "workspacePaths": [monorepo],
+                "toolCall": {"id": "me1", "name": "edit_file", "args": {"Path": sub_file}}
+            }),
+        ),
+        json!({"decision": "allow"})
+    );
+    assert!(monorepo.join(".justless/agy-edits").is_dir());
+    assert!(!subgit.join(".justless").exists());
+}
+
+#[test]
+fn agy_multi_root_session_resolves_nested_repo_without_cwd() {
+    let lab = Lab::new();
+    // Put a marker in `$HOME` to also exercise shadow resistance.
+    fs::write(lab.home.join("package.json"), "{}\n").unwrap();
+
+    let parent = lab.home.join("personal");
+    let repo = parent.join("repo");
+    let other = lab.home.join("other");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let file = repo.join("src/lib.rs");
+    fs::write(&file, "pub fn ok() -> usize { 1 }\n").unwrap();
+    run_id(&lab, &repo, "true");
+
+    let hook = |cwd: &Path, mode: &str, input: &Value| {
+        let out = lab.hook(cwd, &["hook-agy", mode], input, &[]);
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+
+    // Multi-root parent workspaces with `cwd` absent resolve `current.root` (`repo`)
+    // via deepest prefix match and `agy_project_root`.
+    let start = hook(
+        &repo,
+        "session-start",
+        &json!({"workspacePaths": [parent, other]}),
+    );
+    has(
+        start["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "resume` lists earlier runs and reads.",
+    );
+    assert!(!parent.join(".justless").exists());
+    assert!(!other.join(".justless").exists());
+    assert!(!lab.home.join(".justless").exists());
+
+    // Exact root match also works alongside its parent root.
+    let exact = hook(
+        &repo,
+        "session-start",
+        &json!({"workspacePaths": [parent, repo, other]}),
+    );
+    has(
+        exact["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "resume` lists earlier runs and reads.",
+    );
+
+    // Multi-root containing `$HOME` resolves `repo` when invoked inside `repo`,
+    // and never returns `$HOME` or creates `$HOME/.justless` when invoked in `$HOME`.
+    let from_repo = hook(
+        &repo,
+        "session-start",
+        &json!({"workspacePaths": [lab.home, other]}),
+    );
+    has(
+        from_repo["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "resume` lists earlier runs and reads.",
+    );
+    assert_eq!(
+        hook(
+            &lab.home,
+            "session-start",
+            &json!({"workspacePaths": [lab.home, other]}),
+        ),
+        json!({})
+    );
+    assert_eq!(
+        hook(
+            &other,
+            "session-start",
+            &json!({"workspacePaths": [lab.home, other]}),
+        ),
+        json!({})
+    );
+    assert!(!lab.home.join(".justless").exists());
+    assert!(!other.join(".justless").exists());
+
+    // Multi-root `post-invocation` without `cwd` invoked from `repo` delivers the note.
+    let edit = json!({
+        "conversationId": "conv-multi-session",
+        "workspacePaths": [parent, other],
+        "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": file}}
+    });
+    assert_eq!(
+        hook(&repo, "before-edit", &edit),
+        json!({"decision": "allow"})
+    );
+    fs::write(&file, "pub fn broken( -> usize {\n").unwrap();
+    assert_eq!(hook(&repo, "after-edit", &edit), json!({}));
+    let post = hook(
+        &repo,
+        "post-invocation",
+        &json!({"conversationId": "conv-multi-session", "workspacePaths": [parent, other]}),
+    );
+    has(
+        post["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "Justless parse check: after this edit_file",
+    );
+    assert!(!parent.join(".justless").exists());
+    assert!(!lab.home.join(".justless").exists());
+
+    // Marked non-outside multi-root stays anchored at `monorepo` even when invoked
+    // from a nested checkout inside it.
+    let monorepo = lab.home.join("work/monorepo");
+    let subgit = monorepo.join("packages/subgit");
+    fs::create_dir_all(monorepo.join(".git")).unwrap();
+    fs::create_dir_all(subgit.join(".git")).unwrap();
+    run_id(&lab, &monorepo, "true");
+    let mono_start = hook(
+        &subgit,
+        "session-start",
+        &json!({"workspacePaths": [monorepo, other]}),
+    );
+    has(
+        mono_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "resume` lists earlier runs and reads.",
+    );
+    assert!(!subgit.join(".justless").exists());
+}
+
+#[test]
+fn global_agy_post_invocation_delivers_nested_notes_from_home_and_parent_workspaces() {
+    let lab = Lab::new();
+    let parent = lab.home.join("personal");
+    let repo = parent.join("repo");
+    let repo2 = parent.join("repo2");
+    let opted = parent.join("opted");
+    let own = parent.join("own");
+    let sibling_parent = lab.home.join("other");
+    let sibling = sibling_parent.join("sibling");
+
+    for dir in [&repo, &repo2, &opted, &own, &sibling] {
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+    }
+    fs::write(opted.join(".justless.toml"), "global_hooks = false\n").unwrap();
+    lab.run(&own, &words("init --hooks --agent agy"));
+
+    let ask = |mode: &str, input: &Value| {
+        let out = lab.hook(&lab.base, &["hook-agy", mode, "--global"], input, &[]);
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+
+    // 1. Full `before-edit` -> syntax error -> `after-edit` -> `post-invocation --global`
+    //    launched from `$HOME` (`cwd = $HOME`, `workspacePaths = [$HOME]`).
+    let file = repo.join("src/lib.rs");
+    let edit_home = json!({
+        "conversationId": "conv-home-edit",
+        "cwd": lab.home,
+        "workspacePaths": [lab.home],
+        "toolCall": {"id": "he1", "name": "edit_file", "args": {"Path": file}}
+    });
+    assert_eq!(ask("before-edit", &edit_home), json!({"decision": "allow"}));
+    fs::write(&file, "pub fn broken( -> usize {\n").unwrap();
+    assert_eq!(ask("after-edit", &edit_home), json!({}));
+    assert!(!lab.home.join(".justless").exists());
+
+    let post_home = json!({
+        "conversationId": "conv-home-edit",
+        "cwd": lab.home,
+        "workspacePaths": [lab.home]
+    });
+    let delivered = ask("post-invocation", &post_home);
+    let msg = delivered["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected parse-check note from $HOME, got {delivered}"));
+    has(msg, "Justless parse check: after this edit_file");
+    has(msg, "src/lib.rs");
+    assert_eq!(ask("post-invocation", &post_home), json!({}));
+    assert!(!lab.home.join(".justless").exists());
+
+    // 2. `before-command --global` running `grep` inside `repo` while launched from `$HOME`
+    //    queues the code-graph tip in `repo`, and `post-invocation --global` from `$HOME` delivers it.
+    let _ = ask(
+        "before-command",
+        &json!({
+            "conversationId": "conv-home-grep",
+            "cwd": repo,
+            "workspacePaths": [lab.home],
+            "toolCall": {"id": "hg1", "name": "run_command", "args": {"CommandLine": "grep -rn fn src | head -n 5"}}
+        }),
+    );
+    let grep_post = ask(
+        "post-invocation",
+        &json!({"conversationId": "conv-home-grep", "cwd": lab.home, "workspacePaths": [lab.home]}),
+    );
+    let tip = grep_post["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected grep tip from $HOME, got {grep_post}"));
+    has(tip, "query NAME");
+    has(tip, "find TEXT");
+    assert_eq!(
+        ask(
+            "post-invocation",
+            &json!({"conversationId": "conv-home-grep", "cwd": lab.home, "workspacePaths": [lab.home]})
+        ),
+        json!({})
+    );
+    assert!(!lab.home.join(".justless").exists());
+
+    // 3. Opted-out (`global_hooks = false`) and project-hooked (`.agents/hooks.json`) repos
+    //    under `$HOME` are never read, cleared, or injected by `post-invocation --global`.
+    fs::write(&file, "pub fn ok() -> usize { 1 }\n").unwrap();
+    // Register `opted` in the project registry and give `own` a real project-hook note.
+    run_id(&lab, &opted, "true");
+    let own_file = own.join("src/lib.rs");
+    let own_edit = json!({
+        "conversationId": "conv-guarded",
+        "cwd": own,
+        "workspacePaths": [own],
+        "toolCall": {"id": "oe1", "name": "edit_file", "args": {"Path": own_file}}
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(&lab.hook(
+            &own,
+            &["hook-agy", "before-edit"],
+            &own_edit,
+            &[]
+        ))
+        .unwrap(),
+        json!({"decision": "allow"})
+    );
+    fs::write(&own_file, "pub fn own_broken( -> usize {\n").unwrap();
+    let _ = lab.hook(&own, &["hook-agy", "after-edit"], &own_edit, &[]);
+    let own_note_file = fs::read_dir(own.join(".justless/agy-notes"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let note_name = own_note_file.file_name().unwrap().to_os_string();
+    // Seed a note with the exact same conversation key in `opted`.
+    let opted_notes_dir = opted.join(".justless/agy-notes");
+    fs::create_dir_all(&opted_notes_dir).unwrap();
+    let opted_note_file = opted_notes_dir.join(&note_name);
+    fs::write(
+        &opted_note_file,
+        r#"{"notes":["OPTED_OUT_SENTINEL_MUST_NOT_APPEAR"]}"#,
+    )
+    .unwrap();
+    // Queue a real note in `repo` for the same conversation via global hooks.
+    let repo_guarded = json!({
+        "conversationId": "conv-guarded",
+        "cwd": lab.home,
+        "workspacePaths": [lab.home],
+        "toolCall": {"id": "rg1", "name": "edit_file", "args": {"Path": file}}
+    });
+    assert_eq!(
+        ask("before-edit", &repo_guarded),
+        json!({"decision": "allow"})
+    );
+    fs::write(&file, "pub fn repo_broken( -> usize {\n").unwrap();
+    assert_eq!(ask("after-edit", &repo_guarded), json!({}));
+
+    let guarded_post = ask(
+        "post-invocation",
+        &json!({"conversationId": "conv-guarded", "cwd": lab.home, "workspacePaths": [lab.home]}),
+    );
+    let guarded_msg = guarded_post["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected repo note only, got {guarded_post}"));
+    has(guarded_msg, "Justless parse check: after this edit_file");
+    lacks(guarded_msg, "OPTED_OUT_SENTINEL_MUST_NOT_APPEAR");
+    lacks(guarded_msg, "own_broken");
+    assert!(
+        opted_note_file.is_file(),
+        "opted-out repo note must remain untouched"
+    );
+    assert!(
+        own_note_file.is_file(),
+        "project-hooked repo note must remain untouched"
+    );
+    // `own`'s own project-level `post-invocation` still delivers its note.
+    let own_post: Value = serde_json::from_str(&lab.hook(
+        &own,
+        &["hook-agy", "post-invocation"],
+        &json!({"conversationId": "conv-guarded", "cwd": own, "workspacePaths": [own]}),
+        &[],
+    ))
+    .unwrap();
+    has(
+        own_post["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "Justless parse check: after this edit_file",
+    );
+
+    // 4. Registered projects outside `workspacePaths` are never drained.
+    let sib_file = sibling.join("src/lib.rs");
+    let sib_edit = json!({
+        "conversationId": "conv-scope",
+        "cwd": sibling_parent,
+        "workspacePaths": [sibling_parent],
+        "toolCall": {"id": "se1", "name": "edit_file", "args": {"Path": sib_file}}
+    });
+    assert_eq!(ask("before-edit", &sib_edit), json!({"decision": "allow"}));
+    fs::write(&sib_file, "pub fn sib_broken( -> usize {\n").unwrap();
+    assert_eq!(ask("after-edit", &sib_edit), json!({}));
+    // Firing `post-invocation` for `$HOME/personal` must not drain `$HOME/other/sibling`.
+    assert_eq!(
+        ask(
+            "post-invocation",
+            &json!({"conversationId": "conv-scope", "cwd": parent, "workspacePaths": [parent]})
+        ),
+        json!({})
+    );
+    // Firing for `$HOME/other` delivers `sibling`'s note.
+    let sib_post = ask(
+        "post-invocation",
+        &json!({"conversationId": "conv-scope", "cwd": sibling_parent, "workspacePaths": [sibling_parent]}),
+    );
+    has(
+        sib_post["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or(""),
+        "Justless parse check: after this edit_file",
+    );
+
+    // 5. Multi-root `workspacePaths = [repo, repo2]` delivers a note queued in `repo2`
+    //    even when `post-invocation --global` reports `cwd = repo` or omits `cwd`.
+    for (conv, post_payload) in [
+        (
+            "conv-multi-cwd",
+            json!({"conversationId": "conv-multi-cwd", "cwd": repo, "workspacePaths": [repo, repo2]}),
+        ),
+        (
+            "conv-multi-nocwd",
+            json!({"conversationId": "conv-multi-nocwd", "workspacePaths": [repo, repo2]}),
+        ),
+    ] {
+        let r2_file = repo2.join("src/lib.rs");
+        fs::write(&r2_file, "pub fn ok() -> usize { 1 }\n").unwrap();
+        let edit_r2 = json!({
+            "conversationId": conv,
+            "cwd": repo,
+            "workspacePaths": [repo, repo2],
+            "toolCall": {"id": format!("id-{conv}"), "name": "edit_file", "args": {"Path": r2_file}}
+        });
+        assert_eq!(ask("before-edit", &edit_r2), json!({"decision": "allow"}));
+        fs::write(&r2_file, "pub fn broken_r2( -> usize {\n").unwrap();
+        assert_eq!(ask("after-edit", &edit_r2), json!({}));
+        let post = ask("post-invocation", &post_payload);
+        has(
+            post["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{conv}: expected note, got {post}")),
+            "Justless parse check: after this edit_file",
+        );
+    }
+
+    assert!(!lab.home.join(".justless").exists());
+    assert!(!parent.join(".justless").exists());
+    assert!(!sibling_parent.join(".justless").exists());
+}
+
+#[test]
 fn discover_and_stats_read_antigravity_cli_transcripts() {
     let lab = Lab::new();
     let root = lab.project("work", "exclude_commands = [\"cargo build\"]\n");

@@ -437,6 +437,14 @@ pub fn run_hook(agent: Agent, mode: &str) {
     let workspace = std::panic::catch_unwind(|| project(agent, mode, &input))
         .ok()
         .flatten();
+    if agent == Agent::Agy && mode == "post-invocation" {
+        let answer = std::panic::catch_unwind(|| agy_post_invocation(workspace.as_ref(), &input))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| serde_json::json!({}));
+        println!("{answer}");
+        return;
+    }
     let answered = workspace.is_some_and(|workspace| {
         std::panic::catch_unwind(|| agents::answer_hook(&workspace, agent, mode, &input))
             .is_ok_and(|result| result.is_ok())
@@ -444,6 +452,25 @@ pub fn run_hook(agent: Agent, mode: &str) {
     if !answered && let Some(answer) = crate::rewrite::noop(agent, mode) {
         println!("{answer}");
     }
+}
+
+/// Delivers queued Antigravity `post-invocation` notes for `--global`, including
+/// when Antigravity was launched from `$HOME`, an unmarked parent folder, or a
+/// multi-root workspace so `post-invocation` carries no edited file path.
+/// Never creates `.justless/`, never touches opted-out or project-hooked repos,
+/// and never scans the filesystem beyond registered projects under `workspacePaths`.
+fn agy_post_invocation(workspace: Option<&Workspace>, input: &Value) -> Option<Value> {
+    let primary = workspace.and_then(|ws| agents::agy_post_invocation_primary(ws, input));
+    let hook_cwd = agents::hook_cwd(Agent::Agy, "post-invocation", input)
+        .filter(|cwd| cwd.is_absolute())
+        .and_then(|cwd| justless_core::workspace::existing_dir(&cwd));
+    agents::agy_drain_post_invocation_notes(primary.as_deref(), true, input, |root, ws| {
+        let check_cwd = hook_cwd
+            .as_deref()
+            .filter(|cwd| cwd.starts_with(root))
+            .unwrap_or(root);
+        skip(Agent::Agy, Some("post-invocation"), check_cwd, ws).is_none()
+    })
 }
 
 /// The project a global hook serves for this call, if any.

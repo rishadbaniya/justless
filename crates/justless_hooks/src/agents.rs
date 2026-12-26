@@ -1696,20 +1696,45 @@ pub fn agy_input_cwd<'a>(mode: &str, input: &'a Value) -> Option<&'a Path> {
     Some(Path::new(path))
 }
 
+/// Whether `ws_root` is an outside directory (such as `$HOME` or `/`) or an
+/// unmarked parent folder (including one shadowed by an outside ancestor marker
+/// such as `$HOME/.git`, `$HOME/package.json`, or `$HOME/.justless.toml`), so
+/// hooks resolve down to nested marked projects inside it.
+fn agy_is_parent_workspace(ws_root: &Path) -> bool {
+    crate::global::outside(ws_root)
+        || justless_core::workspace::marked_root(ws_root).is_none_or(crate::global::outside)
+}
+
+/// Canonical directories from `input["workspacePaths"]`.
+fn agy_workspace_roots(input: &Value) -> Option<Vec<PathBuf>> {
+    let paths = input["workspacePaths"].as_array()?;
+    Some(
+        paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|raw| Path::new(strip_file_uri(raw)))
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| path.canonicalize().ok())
+            .collect(),
+    )
+}
+
 /// Resolves the project root for an Antigravity hook call when `ws_root` is an
-/// outside directory (such as `$HOME` or `/`) or an unmarked parent folder that
-/// contains a deeper marked project around `target`.
+/// outside directory (such as `$HOME` or `/`) or an unmarked parent folder
+/// (including one whose nearest ancestor marker is an outside directory such as
+/// `$HOME`) that contains a deeper marked project around `target`.
 ///
 /// Never returns an `outside` root: when `ws_root` is outside (e.g. `$HOME`),
 /// a target not inside a marked project under `ws_root` returns `None` so hooks
-/// never create `.justless/` in `$HOME`.
+/// never create `.justless/` in `$HOME`. Marked non-outside workspaces stay
+/// anchored at `ws_root`.
 fn agy_project_root(ws_root: &Path, target: &Path) -> Option<PathBuf> {
     let target_marked = justless_core::workspace::marked_root(target)
         .filter(|marked| marked.starts_with(ws_root) && !crate::global::outside(marked));
     if crate::global::outside(ws_root) {
         return target_marked.map(Path::to_path_buf);
     }
-    if justless_core::workspace::marked_root(ws_root).is_none()
+    if justless_core::workspace::marked_root(ws_root).is_none_or(crate::global::outside)
         && let Some(marked) = target_marked
         && marked != ws_root
     {
@@ -1752,12 +1777,17 @@ fn agy_session_root(
             .filter(|root| cwd.starts_with(root))
             .max_by_key(|root| root.components().count())?
     } else {
-        roots.find(|root| root == &current.root)?
+        roots
+            .filter(|root| current.root.starts_with(root))
+            .max_by_key(|root| root.components().count())?
     };
-    let target = cwd
-        .as_deref()
-        .filter(|c| c.starts_with(&ws_root))
-        .unwrap_or(&ws_root);
+    let target = match cwd.as_deref() {
+        Some(cwd) if cwd.starts_with(&ws_root) => cwd,
+        None if explicit_cwd.is_none() && current.root.starts_with(&ws_root) => {
+            current.root.as_path()
+        }
+        _ => &ws_root,
+    };
     agy_project_root(&ws_root, target)
 }
 
@@ -2887,34 +2917,28 @@ fn agy_after_edit(
     write_json(&note_path, &queued).ok()
 }
 
-/// PostInvocation (`post-invocation`): fast `NotFound` check; when a parse-error
-/// note was queued by `after-edit` for this conversation, removes it and injects
-/// it as a system message step.
-fn agy_post_invocation(
-    current: &Workspace,
-    roots: impl Iterator<Item = PathBuf>,
-    paths: &[Value],
-    input: &Value,
-) -> Option<Value> {
-    let conv_id = input
-        .get("conversationId")
-        .and_then(explicit_value)
-        .and_then(Value::as_str)?;
-    let root = agy_session_root(current, roots, paths, input)?;
-    let base_ws = Workspace::for_hook(Some(&root), None).ok()?;
-    let note_path = base_ws
-        .state
+/// Reads and removes `.justless/agy-notes/<conv-key>.json` under `root`,
+/// returning any non-empty notes. Never creates directories or files.
+fn drain_agy_notes_at(root: &Path, conv_id: &str) -> Vec<String> {
+    let note_path = root
+        .join(".justless")
         .join("agy-notes")
         .join(format!("{}.json", agy_key(conv_id)));
-    let bytes = justless_core::text::read_regular(&note_path).ok()?;
+    let Ok(bytes) = justless_core::text::read_regular(&note_path) else {
+        return Vec::new();
+    };
     let _ = fs::remove_file(&note_path);
-    let queued: AgyNotes = serde_json::from_slice(&bytes).ok()?;
-    let notes: Vec<&str> = queued
+    let Ok(queued) = serde_json::from_slice::<AgyNotes>(&bytes) else {
+        return Vec::new();
+    };
+    queued
         .notes
-        .iter()
-        .map(String::as_str)
+        .into_iter()
         .filter(|note| !note.is_empty())
-        .collect();
+        .collect()
+}
+
+fn format_agy_notes(notes: Vec<String>) -> Option<Value> {
     if notes.is_empty() {
         return None;
     }
@@ -2925,6 +2949,140 @@ fn agy_post_invocation(
             }
         }]
     }))
+}
+
+/// Resolves the primary session root for an Antigravity `post-invocation` hook.
+pub(crate) fn agy_post_invocation_primary(current: &Workspace, input: &Value) -> Option<PathBuf> {
+    let paths = input["workspacePaths"].as_array()?;
+    let roots = agy_workspace_roots(input)?;
+    agy_session_root(current, roots.into_iter(), paths, input)
+}
+
+/// Drains queued `agy-notes` for `input`'s conversation from `primary` (if any),
+/// direct workspace roots (when `check_all_roots` is true), and — when any
+/// workspace root is `$HOME`/outside or an unmarked parent folder — registered
+/// projects under those parent roots.
+///
+/// Only candidate roots approved by `allow` are read or cleared. Never scans the
+/// filesystem, never acquires a lock, and never creates `.justless/` anywhere.
+pub(crate) fn agy_drain_post_invocation_notes(
+    primary: Option<&Path>,
+    check_all_roots: bool,
+    input: &Value,
+    mut allow: impl FnMut(&Path, &Workspace) -> bool,
+) -> Option<Value> {
+    let conv_id = input
+        .get("conversationId")
+        .and_then(explicit_value)
+        .and_then(Value::as_str)?;
+    let ws_roots = agy_workspace_roots(input)?;
+    if ws_roots.is_empty() {
+        return None;
+    }
+    let parent_roots: Vec<&Path> = ws_roots
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|root| agy_is_parent_workspace(root))
+        .collect();
+    let note_file = format!("{}.json", agy_key(conv_id));
+    let mut checked = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut notes = Vec::new();
+
+    let matches_workspace = |canonical: &Path| {
+        ws_roots.iter().any(|root| root == canonical)
+            || parent_roots
+                .iter()
+                .any(|parent| canonical.starts_with(parent))
+    };
+
+    let mut try_root = |candidate: &Path, notes: &mut Vec<String>| {
+        if notes.len() >= AGY_MAX_NOTES || !checked.insert(candidate.to_path_buf()) {
+            return;
+        }
+        // Fast `NotFound` check via `symlink_metadata`: never follows symlinks,
+        // never blocks on FIFOs, and avoids touching `.justless.toml` or hook
+        // configs for projects with no queued note for this conversation.
+        let note_path = candidate
+            .join(".justless")
+            .join("agy-notes")
+            .join(&note_file);
+        if !fs::symlink_metadata(&note_path).is_ok_and(|meta| meta.is_file()) {
+            return;
+        }
+        let Ok(canonical) = candidate.canonicalize() else {
+            return;
+        };
+        if !matches_workspace(&canonical) || !seen.insert(canonical.clone()) {
+            return;
+        }
+        let state_dir = canonical.join(".justless");
+        let notes_dir = state_dir.join("agy-notes");
+        if !fs::symlink_metadata(&state_dir).is_ok_and(|meta| meta.is_dir())
+            || !fs::symlink_metadata(&notes_dir).is_ok_and(|meta| meta.is_dir())
+            || (candidate != canonical
+                && !fs::symlink_metadata(notes_dir.join(&note_file))
+                    .is_ok_and(|meta| meta.is_file()))
+        {
+            return;
+        }
+        let Ok(ws) = Workspace::for_hook(Some(&canonical), None) else {
+            return;
+        };
+        if !allow(&canonical, &ws) {
+            return;
+        }
+        notes.extend(drain_agy_notes_at(&ws.root, conv_id));
+        notes.truncate(AGY_MAX_NOTES);
+    };
+
+    if let Some(root) = primary {
+        try_root(root, &mut notes);
+    }
+    if check_all_roots {
+        for root in &ws_roots {
+            if !parent_roots.contains(&root.as_path()) {
+                try_root(root, &mut notes);
+            }
+        }
+    }
+    if !parent_roots.is_empty() && notes.len() < AGY_MAX_NOTES {
+        for entry in justless_core::registry::projects() {
+            if !parent_roots
+                .iter()
+                .any(|parent| entry.root.starts_with(parent))
+            {
+                continue;
+            }
+            try_root(&entry.root, &mut notes);
+            if notes.len() >= AGY_MAX_NOTES {
+                break;
+            }
+        }
+    }
+    format_agy_notes(notes)
+}
+
+/// PostInvocation (`post-invocation`): fast `NotFound` check; when a parse-error
+/// or grep-hint note was queued for this conversation, removes it and injects it
+/// as a system message step.
+fn agy_post_invocation(
+    current: &Workspace,
+    roots: impl Iterator<Item = PathBuf>,
+    paths: &[Value],
+    input: &Value,
+) -> Option<Value> {
+    let primary = agy_session_root(current, roots, paths, input);
+    agy_drain_post_invocation_notes(
+        primary.as_deref(),
+        primary.is_none(),
+        input,
+        |canonical, _| {
+            !crate::global::outside(canonical)
+                && (primary.as_deref() == Some(canonical)
+                    || justless_core::workspace::marked_root(canonical).is_some())
+        },
+    )
 }
 
 /// `record` is false for `justless rewrite`, which previews the answer and writes nothing.
@@ -6622,6 +6780,50 @@ mod tests {
         assert!(
             super::preview_command(&ws, Agent::Codex, &codex_in).is_none(),
             "Codex must never auto-approve [[filters]] commands"
+        );
+    }
+
+    #[test]
+    fn agy_session_root_resolves_multi_root_nested_and_marked_workspaces() {
+        use super::{Workspace, fs, json};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let parent = base.join("personal");
+        let repo = parent.join("repo");
+        let other = base.join("other");
+        let monorepo = base.join("monorepo");
+        let subgit = monorepo.join("packages/subgit");
+        let unrelated = base.join("unrelated");
+
+        for d in [&repo, &monorepo, &subgit] {
+            fs::create_dir_all(d.join(".git")).unwrap();
+        }
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+
+        let repo_ws = Workspace::for_hook(Some(&repo), None).unwrap();
+        let subgit_ws = Workspace::for_hook(Some(&subgit), None).unwrap();
+        let unrelated_ws = Workspace::for_hook(Some(&unrelated), None).unwrap();
+
+        let resolve = |ws: &Workspace, ws_paths: &[&std::path::Path]| {
+            let paths: Vec<serde_json::Value> = ws_paths.iter().map(|p| json!(p)).collect();
+            let input = json!({"workspacePaths": paths});
+            super::agy_session_root(ws, ws_paths.iter().map(|p| p.to_path_buf()), &paths, &input)
+        };
+
+        // Unmarked parent multi-root without `cwd` resolves down to nested `repo`.
+        assert_eq!(resolve(&repo_ws, &[&parent, &other]), Some(repo.clone()));
+        // Exact root wins over shallower parent root.
+        assert_eq!(
+            resolve(&repo_ws, &[&parent, &repo, &other]),
+            Some(repo.clone())
+        );
+        // Unrelated `current.root` returns `None`.
+        assert_eq!(resolve(&unrelated_ws, &[&parent, &other]), None);
+        // Marked non-outside multi-root stays anchored at `monorepo`.
+        assert_eq!(
+            resolve(&subgit_ws, &[&monorepo, &other]),
+            Some(monorepo.clone())
         );
     }
 }
