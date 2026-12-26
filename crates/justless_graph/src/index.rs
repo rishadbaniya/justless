@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use justless_core::text::source_digest;
 use justless_core::workspace::{Location, Workspace, display_path, lock_state};
 use justless_syntax::polyglot::{self, Grammar, Parsers};
-use justless_syntax::rust_syntax::{self, Import, Kind, Reference, Syntax};
+use justless_syntax::rust_syntax::{
+    self, Import, Kind, ReceiverChain, ReceiverRoot, ReceiverStep, Reference, Syntax, TypeRef,
+};
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 17;
+const FACTS_VERSION: u32 = 18;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -561,6 +563,9 @@ impl Index {
         let mut precise = HashMap::<usize, HashMap<Vec<&str>, Vec<usize>>>::new();
         let mut origins = Vec::with_capacity(units.len());
         let mut owners = Vec::new();
+        let mut def_namespace = Vec::new();
+        let mut def_path = Vec::new();
+        let mut def_module_len = Vec::new();
         for unit in &units {
             origins.push(index.definitions.len());
             for (position, symbol) in parsed(&unit.file).syntax.symbols.iter().enumerate() {
@@ -569,9 +574,12 @@ impl Index {
                     restored.push((entry, id));
                 }
                 owners.push(unit.target);
+                def_namespace.push(unit.namespace());
                 let mut path = Vec::with_capacity(unit.module.len() + symbol.path.len());
                 path.extend(unit.module.iter().map(String::as_str));
                 path.extend(symbol.path.iter().map(String::as_str));
+                def_module_len.push(unit.module.len() + symbol.path.len().saturating_sub(1));
+                def_path.push(path.clone());
                 let prefix = unit
                     .target
                     .map(|target| targets[target].name.as_str())
@@ -599,6 +607,29 @@ impl Index {
                     .entry(path)
                     .or_default()
                     .push(id);
+            }
+        }
+
+        let mut def_returns: Vec<Option<&TypeRef>> = vec![None; index.definitions.len()];
+        let mut struct_fields: HashMap<usize, HashMap<&str, &TypeRef>> = HashMap::new();
+        for (unit, &origin) in units.iter().zip(&origins) {
+            let syntax = &parsed(&unit.file).syntax;
+            for entry in &syntax.symbol_types {
+                if let Some(symbol) = syntax.symbols.get(entry.symbol)
+                    && entry.module_len <= symbol.path.len()
+                {
+                    let id = origin + entry.symbol;
+                    def_returns[id] = Some(&entry.ty);
+                    def_module_len[id] = unit.module.len() + entry.module_len;
+                }
+            }
+            for field in &syntax.fields {
+                if field.owner < syntax.symbols.len() {
+                    struct_fields
+                        .entry(origin + field.owner)
+                        .or_default()
+                        .insert(field.name.as_str(), &field.ty);
+                }
             }
         }
 
@@ -634,6 +665,11 @@ impl Index {
             libraries,
             reach: reachable_packages(&targets),
             owners,
+            def_namespace,
+            def_path,
+            def_module_len,
+            def_returns,
+            struct_fields,
             targets: &targets,
             definitions: &index.definitions,
             by_name: index
@@ -650,13 +686,25 @@ impl Index {
         for (unit, origin) in units.iter().zip(&origins) {
             unit_module.clear();
             unit_module.extend(unit.module.iter().map(String::as_str));
-            for reference in &parsed(&unit.file).syntax.references {
+            let syntax = &parsed(&unit.file).syntax;
+            let mut receiver_cursor = 0usize;
+            for (ref_idx, reference) in syntax.references.iter().enumerate() {
+                while receiver_cursor < syntax.receivers.len()
+                    && syntax.receivers[receiver_cursor].reference < ref_idx
+                {
+                    receiver_cursor += 1;
+                }
+                let receiver = syntax
+                    .receivers
+                    .get(receiver_cursor)
+                    .filter(|chain| chain.reference == ref_idx);
                 let from = reference.from.map(|id| origin + id);
                 resolver.resolve(
                     unit,
                     &unit_module,
                     from,
                     reference,
+                    receiver,
                     &mut ref_path,
                     &mut ref_module,
                     &mut resolved,
@@ -2127,16 +2175,112 @@ struct Resolver<'a> {
     reach: Vec<BTreeSet<&'a str>>,
     /// The target that defines each Rust definition, by definition.
     owners: Vec<Option<usize>>,
+    /// The namespace (`unit.namespace()`) of each Rust definition.
+    def_namespace: Vec<usize>,
+    /// Full module+symbol path of each Rust definition inside its namespace.
+    def_path: Vec<Vec<&'a str>>,
+    /// Length of the module prefix inside `def_path[id]`.
+    def_module_len: Vec<usize>,
+    /// Return/declared type of each Rust function, method, alias, const, or static.
+    def_returns: Vec<Option<&'a TypeRef>>,
+    /// Named/tuple fields of each Rust struct/union, indexed by struct `def_id`.
+    struct_fields: HashMap<usize, HashMap<&'a str, &'a TypeRef>>,
     targets: &'a [Target],
     definitions: &'a [Definition],
     by_name: HashMap<&'a str, &'a [usize]>,
+}
+
+/// The evaluated type of a deferred receiver expression.
+#[derive(Clone, Eq, PartialEq)]
+enum EvalType<'a> {
+    Workspace {
+        def_id: usize,
+        wrap: u8,
+        is_async: bool,
+    },
+    External {
+        namespace: usize,
+        module: Vec<&'a str>,
+        path: Vec<&'a str>,
+        wrap: u8,
+        is_async: bool,
+    },
+}
+
+impl<'a> EvalType<'a> {
+    fn wrap(&self) -> u8 {
+        match self {
+            Self::Workspace { wrap, .. } | Self::External { wrap, .. } => *wrap,
+        }
+    }
+
+    fn is_async(&self) -> bool {
+        match self {
+            Self::Workspace { is_async, .. } | Self::External { is_async, .. } => *is_async,
+        }
+    }
+
+    fn with_wrap(self, new_wrap: u8) -> Self {
+        match self {
+            Self::Workspace {
+                def_id, is_async, ..
+            } => Self::Workspace {
+                def_id,
+                wrap: new_wrap,
+                is_async,
+            },
+            Self::External {
+                namespace,
+                module,
+                path,
+                is_async,
+                ..
+            } => Self::External {
+                namespace,
+                module,
+                path,
+                wrap: new_wrap,
+                is_async,
+            },
+        }
+    }
+
+    fn with_async(self, new_async: bool) -> Self {
+        match self {
+            Self::Workspace { def_id, wrap, .. } => Self::Workspace {
+                def_id,
+                wrap,
+                is_async: new_async,
+            },
+            Self::External {
+                namespace,
+                module,
+                path,
+                wrap,
+                ..
+            } => Self::External {
+                namespace,
+                module,
+                path,
+                wrap,
+                is_async: new_async,
+            },
+        }
+    }
 }
 
 /// Import hops one reference may follow. A glob such as `use super::*` spends a
 /// hop and can reach the imports of the module it names. A named import ends the chain.
 const IMPORT_HOPS: u8 = 3;
 
+/// Maximum type-alias hops followed during receiver evaluation.
+const ALIAS_HOPS: usize = 4;
+
 impl<'a> Resolver<'a> {
+    fn def_module(&self, id: usize) -> &[&'a str] {
+        &self.def_path[id][..self.def_module_len[id]]
+    }
+
     /// Whether code in `unit` can call a method that definition `id` declares.
     /// A crate can only hold values of its own types and its dependencies', so
     /// `thread::Builder::new().name(…)` in one crate is not a call to a `name`
@@ -2164,6 +2308,7 @@ impl<'a> Resolver<'a> {
         unit_module: &[&'a str],
         from: Option<usize>,
         reference: &'a Reference,
+        receiver: Option<&'a ReceiverChain>,
         ref_path: &mut Vec<&'a str>,
         ref_module: &mut Vec<&'a str>,
         resolved: &mut Vec<(usize, Kind, bool)>,
@@ -2171,9 +2316,30 @@ impl<'a> Resolver<'a> {
         resolved.clear();
         let path = &reference.path;
         if reference.inferred_receiver {
-            if let Some(name) = path.first() {
-                self.resolve_by_method_name(unit, from, reference, name, resolved);
+            let Some(name) = path.first() else { return };
+            if let Some(chain) = receiver {
+                let module = if reference.module.is_empty() {
+                    unit_module
+                } else {
+                    ref_module.clear();
+                    ref_module.extend_from_slice(unit_module);
+                    ref_module.extend(reference.module.iter().map(String::as_str));
+                    ref_module.as_slice()
+                };
+                if let Some(eval) = self.eval_receiver(unit, module, from, chain) {
+                    self.resolve_method_on_eval(
+                        unit,
+                        module,
+                        from,
+                        reference,
+                        eval,
+                        name.as_str(),
+                        resolved,
+                    );
+                    return;
+                }
             }
+            self.resolve_by_method_name(unit, from, reference, name, resolved);
             return;
         }
         // Every resolution keeps the last segment, unless a single-segment path
@@ -2199,10 +2365,13 @@ impl<'a> Resolver<'a> {
             ref_module.extend(reference.module.iter().map(String::as_str));
             ref_module.as_slice()
         };
+        let mut found_full = false;
         if want_full && let Some(ids) = self.lookup(unit, module, from, reference, ref_path) {
+            found_full = true;
             let inferred = ids.len() > 1;
             resolved.extend(ids.iter().map(|&id| (id, reference.kind, inferred)));
         }
+        let mut parent_alias: Option<usize> = None;
         if want_parent
             && let Some(ids) = self.lookup(
                 unit,
@@ -2212,6 +2381,16 @@ impl<'a> Resolver<'a> {
                 &ref_path[..ref_path.len() - 1],
             )
         {
+            if !found_full
+                && reference.kind == Kind::Method
+                && let [only] = ids
+                && matches!(
+                    self.definitions[*only].kind.as_str(),
+                    "type" | "associated type"
+                )
+            {
+                parent_alias = Some(*only);
+            }
             let kind = if reference.kind == Kind::Import {
                 Kind::Import
             } else {
@@ -2229,6 +2408,23 @@ impl<'a> Resolver<'a> {
                     .map(|&id| (id, kind, inferred)),
             );
         }
+        if !found_full
+            && reference.kind == Kind::Method
+            && let Some(alias_id) = parent_alias
+            && let Some(target) = self.expand_alias_once(alias_id)
+            && let Some(name) = path.last()
+        {
+            self.resolve_method_on_eval(
+                unit,
+                module,
+                from,
+                reference,
+                target,
+                name.as_str(),
+                resolved,
+            );
+            return;
+        }
         // A method on a declared `Box<Widget>`, `Rc<Widget>`, `Arc<Widget>` or
         // generic `T` that resolved to nothing can deref to a workspace type, so
         // it is matched by name as a call on an untyped receiver is. Any other
@@ -2242,6 +2438,447 @@ impl<'a> Resolver<'a> {
         {
             self.resolve_by_method_name(unit, from, reference, name, resolved);
         }
+    }
+
+    fn eval_receiver(
+        &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        chain: &'a ReceiverChain,
+    ) -> Option<EvalType<'a>> {
+        let mut cur = self.eval_root(unit, module, from, &chain.root)?;
+        for step in &chain.steps {
+            cur = self.apply_step(cur, step, 0)?;
+        }
+        Some(cur)
+    }
+
+    fn eval_root(
+        &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        root: &'a ReceiverRoot,
+    ) -> Option<EvalType<'a>> {
+        match root {
+            ReceiverRoot::Type { path, wrap } => {
+                let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
+                self.resolve_type_slices(unit.namespace(), module, from, slices, *wrap, false)
+            }
+            ReceiverRoot::Call(path) => {
+                let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
+                if let Some(ids) = self.lookup_value_path(unit, module, from, &slices) {
+                    return self.resolve_call_return(ids);
+                }
+                let (&last, parent) = slices.split_last()?;
+                if parent.is_empty() {
+                    return None;
+                }
+                let parent_ids = self.lookup_value_path(unit, module, from, parent)?;
+                let [parent_id] = parent_ids else {
+                    return None;
+                };
+                let concrete = match self.peel_aliases(EvalType::Workspace {
+                    def_id: *parent_id,
+                    wrap: 0,
+                    is_async: false,
+                }) {
+                    EvalType::Workspace {
+                        def_id,
+                        wrap: 0,
+                        is_async: false,
+                    } => def_id,
+                    _ => return None,
+                };
+                if concrete != *parent_id
+                    && let Some(ids) = self.lookup_method_on_def(concrete, last)
+                {
+                    return self.resolve_call_return(ids);
+                }
+                let kind = self.definitions[concrete].kind.as_str();
+                if kind == "enum" && last.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    return Some(EvalType::Workspace {
+                        def_id: concrete,
+                        wrap: 0,
+                        is_async: false,
+                    });
+                }
+                if matches!(kind, "struct" | "enum" | "union") {
+                    return match last {
+                        "default" | "from" | "clone" => Some(EvalType::Workspace {
+                            def_id: concrete,
+                            wrap: 0,
+                            is_async: false,
+                        }),
+                        "try_from" | "from_str" => Some(EvalType::Workspace {
+                            def_id: concrete,
+                            wrap: 1,
+                            is_async: false,
+                        }),
+                        _ => None,
+                    };
+                }
+                None
+            }
+            ReceiverRoot::Value(path) => {
+                let slices: Vec<&'a str> = path.iter().map(String::as_str).collect();
+                if let Some(ids) = self.lookup_value_path(unit, module, from, &slices) {
+                    if let [only] = ids
+                        && self.definitions[*only].kind == "struct"
+                    {
+                        return Some(EvalType::Workspace {
+                            def_id: *only,
+                            wrap: 0,
+                            is_async: false,
+                        });
+                    }
+                    let mut agreed: Option<EvalType<'a>> = None;
+                    for &id in ids {
+                        if !matches!(
+                            self.definitions[id].kind.as_str(),
+                            "constant" | "static" | "associated constant"
+                        ) {
+                            return None;
+                        }
+                        let ty = self.def_returns.get(id).copied().flatten()?;
+                        let eval = self.resolve_type_ref(
+                            self.def_namespace[id],
+                            self.def_module(id),
+                            None,
+                            ty,
+                        )?;
+                        match &agreed {
+                            Some(prev) if prev != &eval => return None,
+                            None => agreed = Some(eval),
+                            Some(_) => {}
+                        }
+                    }
+                    return agreed;
+                }
+                let (&last, parent) = slices.split_last()?;
+                if parent.is_empty() || !last.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    return None;
+                }
+                let [parent_id] = self.lookup_value_path(unit, module, from, parent)? else {
+                    return None;
+                };
+                match self.peel_aliases(EvalType::Workspace {
+                    def_id: *parent_id,
+                    wrap: 0,
+                    is_async: false,
+                }) {
+                    EvalType::Workspace {
+                        def_id,
+                        wrap: 0,
+                        is_async: false,
+                    } if self.definitions[def_id].kind == "enum" => Some(EvalType::Workspace {
+                        def_id,
+                        wrap: 0,
+                        is_async: false,
+                    }),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn apply_step(
+        &self,
+        cur: EvalType<'a>,
+        step: &'a ReceiverStep,
+        alias_depth: usize,
+    ) -> Option<EvalType<'a>> {
+        match step {
+            ReceiverStep::Await => cur.is_async().then(|| cur.with_async(false)),
+            ReceiverStep::Unwrap => {
+                if cur.is_async() {
+                    return None;
+                }
+                let wrap = cur.wrap();
+                if wrap > 0 {
+                    return Some(cur.with_wrap(wrap - 1));
+                }
+                let peeled = self.peel_aliases(cur);
+                let peeled_wrap = peeled.wrap();
+                (peeled_wrap > 0 && !peeled.is_async()).then(|| peeled.with_wrap(peeled_wrap - 1))
+            }
+            ReceiverStep::Field(name) => {
+                if cur.is_async() || cur.wrap() > 0 {
+                    return None;
+                }
+                let EvalType::Workspace {
+                    def_id,
+                    wrap: 0,
+                    is_async: false,
+                } = self.peel_aliases(cur)
+                else {
+                    return None;
+                };
+                let field_ty = self.struct_fields.get(&def_id)?.get(name.as_str())?;
+                self.resolve_type_ref(
+                    self.def_namespace[def_id],
+                    self.def_module(def_id),
+                    None,
+                    field_ty,
+                )
+            }
+            ReceiverStep::Method(name) => {
+                if cur.is_async() {
+                    return None;
+                }
+                let method = name.as_str();
+                if cur.wrap() > 0 {
+                    return apply_fallible_method(cur, method);
+                }
+                match cur {
+                    EvalType::Workspace { def_id, .. } => {
+                        if let Some(ids) = self.lookup_method_on_def(def_id, method) {
+                            return self.resolve_call_return(ids);
+                        }
+                        if alias_depth < ALIAS_HOPS
+                            && let Some(next) = self.expand_alias_once(def_id)
+                        {
+                            return self.apply_step(next, step, alias_depth + 1);
+                        }
+                        (method == "clone").then_some(EvalType::Workspace {
+                            def_id,
+                            wrap: 0,
+                            is_async: false,
+                        })
+                    }
+                    EvalType::External {
+                        namespace,
+                        module,
+                        path,
+                        ..
+                    } => {
+                        let mut full = Vec::with_capacity(path.len() + 1);
+                        full.extend_from_slice(&path);
+                        full.push(method);
+                        if let Some(ids) =
+                            self.resolve_path(namespace, &module, None, &full, IMPORT_HOPS, 0)
+                        {
+                            return self.resolve_call_return(ids);
+                        }
+                        (method == "clone").then_some(EvalType::External {
+                            namespace,
+                            module,
+                            path,
+                            wrap: 0,
+                            is_async: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_method_on_eval(
+        &self,
+        unit: &'a Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        reference: &'a Reference,
+        mut eval: EvalType<'a>,
+        method: &'a str,
+        resolved: &mut Vec<(usize, Kind, bool)>,
+    ) {
+        for _ in 0..=ALIAS_HOPS {
+            if eval.is_async() || eval.wrap() > 0 {
+                return;
+            }
+            match eval {
+                EvalType::Workspace { def_id, .. } => {
+                    if let Some(ids) = self.lookup_method_on_def(def_id, method) {
+                        let inferred = ids.len() > 1;
+                        resolved.extend(ids.iter().map(|&id| (id, reference.kind, inferred)));
+                        return;
+                    }
+                    if let Some(next) = self.expand_alias_once(def_id) {
+                        eval = next;
+                        continue;
+                    }
+                    return;
+                }
+                EvalType::External {
+                    namespace,
+                    module: ext_module,
+                    path,
+                    ..
+                } => {
+                    let mut full = Vec::with_capacity(path.len() + 1);
+                    full.extend_from_slice(&path);
+                    full.push(method);
+                    let found = self
+                        .resolve_path(namespace, &ext_module, None, &full, IMPORT_HOPS, 0)
+                        .or_else(|| {
+                            ((namespace, ext_module.as_slice()) != (unit.namespace(), module))
+                                .then(|| {
+                                    self.resolve_path(
+                                        unit.namespace(),
+                                        module,
+                                        from,
+                                        &full,
+                                        IMPORT_HOPS,
+                                        0,
+                                    )
+                                })
+                                .flatten()
+                        });
+                    if let Some(ids) = found {
+                        let inferred = ids.len() > 1;
+                        resolved.extend(ids.iter().map(|&id| (id, reference.kind, inferred)));
+                        return;
+                    }
+                    if path
+                        .last()
+                        .is_some_and(|owner| may_deref_to_workspace_type(owner))
+                    {
+                        self.resolve_by_method_name(unit, from, reference, method, resolved);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn resolve_type_ref(
+        &self,
+        namespace: usize,
+        module: &[&'a str],
+        from: Option<usize>,
+        ty: &'a TypeRef,
+    ) -> Option<EvalType<'a>> {
+        let slices: Vec<&'a str> = ty.path.iter().map(String::as_str).collect();
+        self.resolve_type_slices(namespace, module, from, slices, ty.wrap, ty.is_async)
+    }
+
+    fn resolve_type_slices(
+        &self,
+        namespace: usize,
+        module: &[&'a str],
+        from: Option<usize>,
+        slices: Vec<&'a str>,
+        wrap: u8,
+        is_async: bool,
+    ) -> Option<EvalType<'a>> {
+        match self.resolve_path(namespace, module, from, &slices, IMPORT_HOPS, 0) {
+            Some([id]) => matches!(
+                self.definitions[*id].kind.as_str(),
+                "struct" | "enum" | "union" | "trait" | "type" | "associated type"
+            )
+            .then_some(EvalType::Workspace {
+                def_id: *id,
+                wrap,
+                is_async,
+            }),
+            Some(_) => None,
+            None => Some(EvalType::External {
+                namespace,
+                module: module.to_vec(),
+                path: slices,
+                wrap,
+                is_async,
+            }),
+        }
+    }
+
+    fn expand_alias_once(&self, def_id: usize) -> Option<EvalType<'a>> {
+        if !matches!(
+            self.definitions[def_id].kind.as_str(),
+            "type" | "associated type"
+        ) {
+            return None;
+        }
+        let ty = self.def_returns.get(def_id).copied().flatten()?;
+        self.resolve_type_ref(
+            self.def_namespace[def_id],
+            self.def_module(def_id),
+            None,
+            ty,
+        )
+    }
+
+    fn peel_aliases(&self, mut ty: EvalType<'a>) -> EvalType<'a> {
+        for _ in 0..ALIAS_HOPS {
+            let EvalType::Workspace {
+                def_id,
+                wrap,
+                is_async,
+            } = ty
+            else {
+                break;
+            };
+            let Some(next) = self.expand_alias_once(def_id) else {
+                break;
+            };
+            let combined_wrap = wrap.saturating_add(next.wrap()).min(3);
+            let combined_async = is_async || next.is_async();
+            ty = next.with_wrap(combined_wrap).with_async(combined_async);
+        }
+        ty
+    }
+
+    fn lookup_method_on_def(&self, def_id: usize, method: &'a str) -> Option<&[usize]> {
+        self.exact(
+            self.def_namespace[def_id],
+            &self.def_path[def_id],
+            &[method],
+        )
+    }
+
+    fn resolve_call_return(&self, ids: &[usize]) -> Option<EvalType<'a>> {
+        let mut agreed: Option<EvalType<'a>> = None;
+        for &id in ids {
+            let eval = match self.definitions[id].kind.as_str() {
+                "function" | "method" => {
+                    let ty = self.def_returns.get(id).copied().flatten()?;
+                    self.resolve_type_ref(self.def_namespace[id], self.def_module(id), None, ty)?
+                }
+                "struct" | "union" => EvalType::Workspace {
+                    def_id: id,
+                    wrap: 0,
+                    is_async: false,
+                },
+                _ => return None,
+            };
+            match &agreed {
+                Some(prev) if prev != &eval => return None,
+                None => agreed = Some(eval),
+                Some(_) => {}
+            }
+        }
+        agreed
+    }
+
+    fn lookup_value_path(
+        &self,
+        unit: &Unit,
+        module: &[&'a str],
+        from: Option<usize>,
+        path: &[&'a str],
+    ) -> Option<&[usize]> {
+        let namespace = unit.namespace();
+        if let Some(from) = from
+            && path.len() == 1
+        {
+            let definition = &self.definitions[from];
+            let mut scope: Vec<&'a str> = definition.qualified.split("::").skip(1).collect();
+            if definition.kind == "function"
+                && let Some(ids) = self.exact(namespace, &scope, path)
+            {
+                return Some(ids);
+            }
+            if scope.pop().is_some()
+                && scope.len() > module.len()
+                && let Some(ids) = self.exact(namespace, &scope, path)
+            {
+                return Some(ids);
+            }
+        }
+        self.resolve_path(namespace, module, from, path, IMPORT_HOPS, 0)
     }
 
     /// Links a method call whose receiver type is unknown to the one reachable
@@ -2372,22 +3009,27 @@ impl<'a> Resolver<'a> {
         }
         // A path through a module reaches what that module imports, as
         // `pub use base::text::human_bytes;` in `history` makes
-        // `history::human_bytes` name it. A named import there is followed even
-        // with no hops left, as Rust refuses named imports in a cycle. Entering
-        // the module spends a hop for globs, and each glob one more, so globs
-        // that import each other stop. A module that imports the name from two
-        // paths, as `#[cfg]` twins do, is not entered, so each step follows at
-        // most one named import.
-        if let Some((last, prefix)) = path.split_last()
-            && !prefix.is_empty()
-        {
+        // `history::human_bytes` name it, and `pub use base::Thing;` or
+        // `pub use base::text;` makes `history::Thing::build` and
+        // `history::text::human_bytes` reach it too. A named import there is
+        // followed even with no hops left, as Rust refuses named imports in a
+        // cycle. Entering the module spends a hop for globs, and each glob one
+        // more, so globs that import each other stop. A module that imports the
+        // name from two paths, as `#[cfg]` twins do, is not entered, so each
+        // step follows at most one named import.
+        for split in (1..path.len()).rev() {
+            let (prefix, tail) = path.split_at(split);
             let inner: Vec<&'a str> = module.iter().chain(prefix).copied().collect();
-            if self.imports_once(namespace, &inner, last)
+            if self
+                .imports
+                .get(&namespace)
+                .is_some_and(|table| table.contains_key(&inner))
+                && self.imports_once(namespace, &inner, tail[0])
                 && let Some(ids) = self.through_imports(
                     namespace,
                     &inner,
                     None,
-                    std::slice::from_ref(last),
+                    tail,
                     hops.saturating_sub(1),
                     depth,
                 )
@@ -2514,6 +3156,30 @@ impl<'a> Resolver<'a> {
                         })
                 }
             })
+    }
+}
+
+/// Applies a standard `Option<T>` / `Result<T, E>` method step when the
+/// current value has `wrap > 0`.
+fn apply_fallible_method<'a>(cur: EvalType<'a>, method: &str) -> Option<EvalType<'a>> {
+    let wrap = cur.wrap();
+    match method {
+        "unwrap"
+        | "expect"
+        | "unwrap_or"
+        | "unwrap_or_else"
+        | "unwrap_or_default"
+        | "unwrap_unchecked"
+        | "get_or_insert"
+        | "get_or_insert_with"
+        | "get_or_insert_default"
+        | "insert" => Some(cur.with_wrap(wrap - 1)),
+        "flatten" if wrap >= 2 => Some(cur.with_wrap(wrap - 1)),
+        "transpose" if wrap >= 2 => Some(cur),
+        "ok" | "context" | "with_context" | "map_err" | "inspect" | "inspect_err" | "as_ref"
+        | "as_mut" | "cloned" | "copied" | "ok_or" | "ok_or_else" | "or" | "or_else" | "filter"
+        | "take" | "replace" => Some(cur),
+        _ => None,
     }
 }
 
@@ -2982,7 +3648,10 @@ mod binary {
     use super::{Cache, Definition, Edge, FileStamp, Fingerprint, Index, Parsed, is_rust};
     use justless_core::workspace::Location;
     use justless_syntax::polyglot::{self, Grammar};
-    use justless_syntax::rust_syntax::{Import, Kind, ModuleFile, Reference, Symbol, Syntax};
+    use justless_syntax::rust_syntax::{
+        Field, Import, Kind, ModuleFile, ReceiverChain, ReceiverRoot, ReceiverStep, Reference,
+        Symbol, SymbolType, Syntax, TypeRef,
+    };
 
     const MAGIC: &[u8; 4] = b"JLIX";
     const FORMAT_VERSION: u32 = 2;
@@ -3535,7 +4204,10 @@ mod binary {
         let has_syntax = !parsed.syntax.symbols.is_empty()
             || !parsed.syntax.references.is_empty()
             || !parsed.syntax.imports.is_empty()
-            || !parsed.syntax.modules.is_empty();
+            || !parsed.syntax.modules.is_empty()
+            || !parsed.syntax.symbol_types.is_empty()
+            || !parsed.syntax.fields.is_empty()
+            || !parsed.syntax.receivers.is_empty();
         let has_fingerprint = parsed.fingerprint.0.iter().any(|&word| word != 0);
         let mut flags = 0u8;
         if has_syntax {
@@ -3729,6 +4401,71 @@ mod binary {
             write_opt_interned(out, interner, module.override_path.as_deref());
             write_interned_slice(out, interner, &module.path);
         }
+
+        write_varint(out, syntax.symbol_types.len() as u64);
+        for entry in &syntax.symbol_types {
+            write_varint(out, entry.symbol as u64);
+            write_varint(out, entry.module_len as u64);
+            encode_type_ref(out, interner, &entry.ty);
+        }
+
+        write_varint(out, syntax.fields.len() as u64);
+        for field in &syntax.fields {
+            write_varint(out, field.owner as u64);
+            write_varint(out, u64::from(interner.intern(&field.name)));
+            encode_type_ref(out, interner, &field.ty);
+        }
+
+        write_varint(out, syntax.receivers.len() as u64);
+        for chain in &syntax.receivers {
+            write_varint(out, chain.reference as u64);
+            match &chain.root {
+                ReceiverRoot::Type { path, wrap } => {
+                    out.push(0);
+                    out.push(*wrap);
+                    write_interned_slice(out, interner, path);
+                }
+                ReceiverRoot::Call(path) => {
+                    out.push(1);
+                    write_interned_slice(out, interner, path);
+                }
+                ReceiverRoot::Value(path) => {
+                    out.push(2);
+                    write_interned_slice(out, interner, path);
+                }
+            }
+            write_varint(out, chain.steps.len() as u64);
+            for step in &chain.steps {
+                match step {
+                    ReceiverStep::Unwrap => out.push(0),
+                    ReceiverStep::Await => out.push(1),
+                    ReceiverStep::Field(name) => {
+                        out.push(2);
+                        write_varint(out, u64::from(interner.intern(name)));
+                    }
+                    ReceiverStep::Method(name) => {
+                        out.push(3);
+                        write_varint(out, u64::from(interner.intern(name)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_type_ref<'a>(out: &mut Vec<u8>, interner: &mut Interner<'a>, ty: &'a TypeRef) {
+        let flags = (ty.wrap & 0x7f) | if ty.is_async { 0x80 } else { 0 };
+        out.push(flags);
+        write_interned_slice(out, interner, &ty.path);
+    }
+
+    fn decode_type_ref(reader: &mut Reader<'_>, strings: &[String]) -> Result<TypeRef> {
+        let flags = reader.read_u8()?;
+        let path = reader.read_interned_slice(strings)?;
+        Ok(TypeRef {
+            path,
+            wrap: flags & 0x7f,
+            is_async: flags & 0x80 != 0,
+        })
     }
 
     fn decode_syntax(reader: &mut Reader<'_>, strings: &[String]) -> Result<Syntax> {
@@ -3845,12 +4582,80 @@ mod binary {
             });
         }
 
+        let type_count = reader.read_usize()?;
+        let mut symbol_types = Vec::with_capacity(type_count.min(reader.remaining() / 3));
+        for _ in 0..type_count {
+            let symbol = reader.read_usize()?;
+            ensure!(symbol < symbols.len(), "invalid symbol type owner {symbol}");
+            let module_len = reader.read_usize()?;
+            ensure!(
+                module_len <= symbols[symbol].path.len(),
+                "invalid symbol type module length {module_len}"
+            );
+            let ty = decode_type_ref(reader, strings)?;
+            symbol_types.push(SymbolType {
+                symbol,
+                module_len,
+                ty,
+            });
+        }
+
+        let field_count = reader.read_usize()?;
+        let mut fields = Vec::with_capacity(field_count.min(reader.remaining() / 3));
+        for _ in 0..field_count {
+            let owner = reader.read_usize()?;
+            ensure!(owner < symbols.len(), "invalid field owner {owner}");
+            let name = reader.read_interned(strings)?;
+            let ty = decode_type_ref(reader, strings)?;
+            fields.push(Field { owner, name, ty });
+        }
+
+        let receiver_count = reader.read_usize()?;
+        let mut receivers = Vec::with_capacity(receiver_count.min(reader.remaining() / 3));
+        for _ in 0..receiver_count {
+            let reference = reader.read_usize()?;
+            ensure!(
+                reference < references.len(),
+                "invalid receiver chain reference {reference}"
+            );
+            let root = match reader.read_u8()? {
+                0 => {
+                    let wrap = reader.read_u8()?;
+                    let path = reader.read_interned_slice(strings)?;
+                    ReceiverRoot::Type { path, wrap }
+                }
+                1 => ReceiverRoot::Call(reader.read_interned_slice(strings)?),
+                2 => ReceiverRoot::Value(reader.read_interned_slice(strings)?),
+                other => bail!("invalid receiver root tag {other}"),
+            };
+            let step_count = reader.read_usize()?;
+            let mut steps = Vec::with_capacity(step_count.min(reader.remaining()));
+            for _ in 0..step_count {
+                let step = match reader.read_u8()? {
+                    0 => ReceiverStep::Unwrap,
+                    1 => ReceiverStep::Await,
+                    2 => ReceiverStep::Field(reader.read_interned(strings)?),
+                    3 => ReceiverStep::Method(reader.read_interned(strings)?),
+                    other => bail!("invalid receiver step tag {other}"),
+                };
+                steps.push(step);
+            }
+            receivers.push(ReceiverChain {
+                reference,
+                root,
+                steps,
+            });
+        }
+
         Ok(Syntax {
             use_ranges: Vec::new(),
             symbols,
             references,
             imports,
             modules,
+            symbol_types,
+            fields,
+            receivers,
         })
     }
 
@@ -4426,6 +5231,34 @@ mod tests {
                     modules: vec![rust_syntax::ModuleFile {
                         path: vec!["sub".into()],
                         override_path: Some("alt/sub.rs".into()),
+                    }],
+                    symbol_types: vec![rust_syntax::SymbolType {
+                        symbol: 0,
+                        module_len: 0,
+                        ty: TypeRef {
+                            path: vec!["alpha".into()],
+                            wrap: 1,
+                            is_async: true,
+                        },
+                    }],
+                    fields: vec![rust_syntax::Field {
+                        owner: 0,
+                        name: "inner".into(),
+                        ty: TypeRef {
+                            path: vec!["alpha".into()],
+                            wrap: 0,
+                            is_async: false,
+                        },
+                    }],
+                    receivers: vec![ReceiverChain {
+                        reference: 1,
+                        root: ReceiverRoot::Call(vec!["alpha".into()]),
+                        steps: vec![
+                            ReceiverStep::Await,
+                            ReceiverStep::Unwrap,
+                            ReceiverStep::Field("inner".into()),
+                            ReceiverStep::Method("run".into()),
+                        ],
                     }],
                 },
                 error: None,
@@ -5643,6 +6476,452 @@ mod tests {
                 &by_family
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod rust_receiver_tests {
+    use super::*;
+
+    fn canonical_workspace(root: &Path) -> Workspace {
+        let root = root.canonicalize().unwrap();
+        Workspace {
+            state: root.join(".justless"),
+            cwd: root.clone(),
+            origin: root.clone(),
+            root,
+        }
+    }
+
+    fn method_edges_from(index: &Index, caller: &str) -> Vec<(String, usize, bool)> {
+        let from_id = index.select(caller).unwrap();
+        index
+            .outgoing(from_id)
+            .filter(|edge| edge.kind == Kind::Method)
+            .map(|edge| {
+                (
+                    index.definitions[edge.to].qualified.clone(),
+                    edge.location.start,
+                    edge.inferred,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resolves_constructors_chains_fields_patterns_aliases_and_reexports_as_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("core_pkg/src")).unwrap();
+        fs::create_dir_all(root.join("mid_pkg/src")).unwrap();
+        fs::create_dir_all(root.join("app_pkg/src")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core_pkg\", \"mid_pkg\", \"app_pkg\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("core_pkg/Cargo.toml"),
+            "[package]\nname = \"core_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("core_pkg/src/lib.rs"),
+            concat!(
+                "#[derive(Clone, Default)]\n",
+                "pub struct Owner {\n",
+                "    pub helper: Helper,\n",
+                "    pub opt: Option<Helper>,\n",
+                "}\n",
+                "pub struct Helper;\n",
+                "pub struct Builder;\n",
+                "pub struct Wrapper(pub Owner);\n",
+                "pub enum Status { Open, Closed }\n",
+                "pub type OwnerAlias = Owner;\n",
+                "pub type OwnerResult = Result<Owner, ()>;\n",
+                "pub type SharedOwner = std::sync::Arc<Owner>;\n",
+                "pub const DEFAULT_OWNER: Owner = Owner { helper: Helper, opt: None };\n",
+                "\n",
+                "impl Helper {\n",
+                "    pub fn run(&self) {}\n",
+                "}\n",
+                "impl Builder {\n",
+                "    pub fn step(self) -> Self { self }\n",
+                "    pub fn build(self) -> Owner { Owner::new() }\n",
+                "}\n",
+                "impl Status {\n",
+                "    pub fn is_open(&self) -> bool { true }\n",
+                "}\n",
+                "impl From<u32> for Owner {\n",
+                "    fn from(_: u32) -> Self { Self::new() }\n",
+                "}\n",
+                "impl From<&str> for Owner {\n",
+                "    fn from(_: &str) -> Self { Self::new() }\n",
+                "}\n",
+                "impl Owner {\n",
+                "    pub fn new() -> Self { Self { helper: Helper, opt: None } }\n",
+                "    pub fn open() -> Result<Self, ()> { Ok(Self::new()) }\n",
+                "    pub fn parse() -> Option<Self> { Some(Self::new()) }\n",
+                "    pub async fn load() -> Result<Self, ()> { Ok(Self::new()) }\n",
+                "    pub fn builder() -> Builder { Builder }\n",
+                "    pub fn run(&self) {}\n",
+                "    pub fn unique_launch(&self) {}\n",
+                "    pub fn call_fields(&self) -> Option<()> {\n",
+                "        self.helper.run();\n",
+                "        self.opt.as_ref()?.run();\n",
+                "        if let Some(h) = &self.opt {\n",
+                "            h.run();\n",
+                "        }\n",
+                "        Some(())\n",
+                "    }\n",
+                "}\n",
+                "impl Wrapper {\n",
+                "    pub fn forward(&self) {\n",
+                "        self.0.run();\n",
+                "    }\n",
+                "}\n",
+                "pub fn make_owner() -> Owner { Owner::new() }\n",
+                "pub fn try_make_owner() -> Result<Owner, ()> { Ok(Owner::new()) }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("mid_pkg/Cargo.toml"),
+            concat!(
+                "[package]\nname = \"mid_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "[dependencies]\ncore_pkg = { path = \"../core_pkg\" }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("mid_pkg/src/lib.rs"),
+            "pub mod reexport {\n    pub use core_pkg::Owner;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app_pkg/Cargo.toml"),
+            concat!(
+                "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "[dependencies]\n",
+                "core_pkg = { path = \"../core_pkg\" }\n",
+                "mid_pkg = { path = \"../mid_pkg\" }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app_pkg/src/lib.rs"),
+            concat!(
+                "use core_pkg::{DEFAULT_OWNER, Owner, OwnerAlias, OwnerResult, SharedOwner, Status, Wrapper};\n",
+                "pub fn constructors() -> Result<(), ()> {\n",
+                "    let a = Owner::new();\n",
+                "    a.run();\n",
+                "    let b = Owner::open()?;\n",
+                "    b.run();\n",
+                "    let c = Owner::parse().unwrap();\n",
+                "    c.run();\n",
+                "    let d = Owner::open().expect(\"ok\");\n",
+                "    d.run();\n",
+                "    let e = Owner::open().context(\"ctx\")?;\n",
+                "    e.run();\n",
+                "    let f = Owner::parse().unwrap_or_default();\n",
+                "    f.run();\n",
+                "    let g = Owner::default();\n",
+                "    g.run();\n",
+                "    let h = Owner::from(1u32);\n",
+                "    h.run();\n",
+                "    let i = Owner::try_from(\"x\")?;\n",
+                "    i.run();\n",
+                "    let j = Owner::new().clone();\n",
+                "    j.run();\n",
+                "    Ok(())\n",
+                "}\n",
+                "pub fn ok_unwrap() -> Option<()> {\n",
+                "    let x = Owner::open().ok()?;\n",
+                "    x.run();\n",
+                "    Some(())\n",
+                "}\n",
+                "pub async fn async_ctor() -> Result<(), ()> {\n",
+                "    let a = Owner::load().await?;\n",
+                "    a.run();\n",
+                "    Ok(())\n",
+                "}\n",
+                "pub fn free_fns_without_importing_return_type() -> Result<(), ()> {\n",
+                "    let a = core_pkg::make_owner();\n",
+                "    a.run();\n",
+                "    let b = core_pkg::try_make_owner()?;\n",
+                "    b.run();\n",
+                "    Ok(())\n",
+                "}\n",
+                "pub fn chains_and_values() {\n",
+                "    Owner::builder().step().build().run();\n",
+                "    Wrapper(Owner::new()).forward();\n",
+                "    let s = Status::Open;\n",
+                "    let _ = s.is_open();\n",
+                "    DEFAULT_OWNER.run();\n",
+                "    mid_pkg::reexport::Owner::new().run();\n",
+                "}\n",
+                "pub fn patterns() -> Option<()> {\n",
+                "    let Some(a) = Owner::parse() else { return None };\n",
+                "    a.run();\n",
+                "    if let Ok(b) = Owner::open() {\n",
+                "        b.run();\n",
+                "    }\n",
+                "    match Owner::open() {\n",
+                "        Ok(c) => c.run(),\n",
+                "        Err(_) => {}\n",
+                "    }\n",
+                "    let d = match Owner::open() {\n",
+                "        Ok(v) => v,\n",
+                "        Err(_) => return None,\n",
+                "    };\n",
+                "    d.run();\n",
+                "    Some(())\n",
+                "}\n",
+                "pub fn aliases(a: &OwnerAlias, r: OwnerResult, s: &SharedOwner) {\n",
+                "    a.run();\n",
+                "    r.unwrap().run();\n",
+                "    s.unique_launch();\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = canonical_workspace(root);
+        let index = Index::open(&ws).unwrap();
+
+        // Notice `Owner::run` and `Helper::run` share the method name `run`!
+        // Every call must resolve to the exact owner as certain (`inferred == false`).
+        let ctor_edges = method_edges_from(&index, "app_pkg::constructors");
+        let owner_run_lines: Vec<usize> = ctor_edges
+            .iter()
+            .filter(|(to, _, inf)| to == "core_pkg::Owner::run" && !*inf)
+            .map(|(_, line, _)| *line)
+            .collect();
+        assert_eq!(
+            owner_run_lines,
+            vec![4, 6, 8, 10, 12, 14, 16, 18, 20, 22],
+            "expected all 10 constructor patterns to resolve as certain: {ctor_edges:?}"
+        );
+
+        let ok_edges = method_edges_from(&index, "app_pkg::ok_unwrap");
+        assert!(
+            ok_edges.contains(&("core_pkg::Owner::run".into(), 27, false)),
+            "{ok_edges:?}"
+        );
+
+        let async_edges = method_edges_from(&index, "app_pkg::async_ctor");
+        assert!(
+            async_edges.contains(&("core_pkg::Owner::run".into(), 32, false)),
+            "{async_edges:?}"
+        );
+
+        let free_edges =
+            method_edges_from(&index, "app_pkg::free_fns_without_importing_return_type");
+        assert!(
+            free_edges.contains(&("core_pkg::Owner::run".into(), 37, false))
+                && free_edges.contains(&("core_pkg::Owner::run".into(), 39, false)),
+            "{free_edges:?}"
+        );
+
+        let chain_edges = method_edges_from(&index, "app_pkg::chains_and_values");
+        for expected in [
+            ("core_pkg::Builder::step", 43, false),
+            ("core_pkg::Builder::build", 43, false),
+            ("core_pkg::Owner::run", 43, false),
+            ("core_pkg::Wrapper::forward", 44, false),
+            ("core_pkg::Status::is_open", 46, false),
+            ("core_pkg::Owner::run", 47, false),
+            ("core_pkg::Owner::run", 48, false),
+        ] {
+            assert!(
+                chain_edges.contains(&(expected.0.into(), expected.1, expected.2)),
+                "missing {expected:?} in {chain_edges:?}"
+            );
+        }
+
+        let pat_edges = method_edges_from(&index, "app_pkg::patterns");
+        let pat_lines: Vec<usize> = pat_edges
+            .iter()
+            .filter(|(to, _, inf)| to == "core_pkg::Owner::run" && !*inf)
+            .map(|(_, line, _)| *line)
+            .collect();
+        assert_eq!(pat_lines, vec![52, 54, 57, 64], "{pat_edges:?}");
+
+        let field_edges = method_edges_from(&index, "core_pkg::Owner::call_fields");
+        let helper_lines: Vec<usize> = field_edges
+            .iter()
+            .filter(|(to, _, inf)| to == "core_pkg::Helper::run" && !*inf)
+            .map(|(_, line, _)| *line)
+            .collect();
+        assert_eq!(helper_lines, vec![40, 41, 43], "{field_edges:?}");
+
+        let tuple_edges = method_edges_from(&index, "core_pkg::Wrapper::forward");
+        assert!(
+            tuple_edges.contains(&("core_pkg::Owner::run".into(), 50, false)),
+            "{tuple_edges:?}"
+        );
+
+        let alias_edges = method_edges_from(&index, "app_pkg::aliases");
+        assert!(
+            alias_edges.contains(&("core_pkg::Owner::run".into(), 68, false))
+                && alias_edges.contains(&("core_pkg::Owner::run".into(), 69, false))
+                && alias_edges.contains(&("core_pkg::Owner::unique_launch".into(), 70, true)),
+            "{alias_edges:?}"
+        );
+
+        // Warm reopen from `.justless/index.bin` matches cold open identically.
+        let warm = Index::open(&ws).unwrap();
+        assert_eq!(warm.refresh.parsed, 0);
+        assert_eq!(
+            method_edges_from(&warm, "app_pkg::constructors"),
+            ctor_edges
+        );
+        assert_eq!(
+            method_edges_from(&warm, "app_pkg::chains_and_values"),
+            chain_edges
+        );
+    }
+
+    #[test]
+    fn negative_cases_produce_zero_false_positive_certain_method_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"neg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "pub struct Owner;\n",
+                "pub struct Other;\n",
+                "pub struct T;\n",
+                "pub struct Boxed<T>(pub T);\n",
+                "impl Owner {\n",
+                "    pub fn new() -> Self { Owner }\n",
+                "    pub fn open() -> Result<Self, ()> { Ok(Owner) }\n",
+                "    pub fn parse() -> Option<Self> { Some(Owner) }\n",
+                "    pub async fn load() -> Result<Self, ()> { Ok(Owner) }\n",
+                "    pub fn into_other() -> Other { Other }\n",
+                "    pub fn count() -> usize { 1 }\n",
+                "    pub fn run(&self) {}\n",
+                "    pub fn solo(&self) {}\n",
+                "}\n",
+                "impl Other {\n",
+                "    pub fn new() -> Self { Other }\n",
+                "    pub fn run(&self) {}\n",
+                "}\n",
+                "impl T {\n",
+                "    pub fn run(&self) {}\n",
+                "}\n",
+                "impl<T> Boxed<T> {\n",
+                "    pub fn get_inner(&self) -> &T { &self.0 }\n",
+                "}\n",
+                "pub fn make_owner() -> Owner { Owner }\n",
+                "pub fn check_all(b: &Boxed<u32>) {\n",
+                "    let o = Owner::into_other();\n",
+                "    o.run();\n",
+                "    let n = Owner::count();\n",
+                "    n.solo();\n",
+                "    let res = Owner::open();\n",
+                "    res.solo();\n",
+                "    let fut = Owner::load();\n",
+                "    fut.solo();\n",
+                "    let err = Owner::open().unwrap_err();\n",
+                "    err.run();\n",
+                "    let mapped = Owner::parse().map(|_| 1u32);\n",
+                "    mapped.unwrap().run();\n",
+                "    b.get_inner().run();\n",
+                "    let make_owner = || Other;\n",
+                "    let shadowed = make_owner();\n",
+                "    shadowed.run();\n",
+                "    let fn_item = make_owner;\n",
+                "    fn_item.run();\n",
+                "    let a = Owner::new();\n",
+                "    let from_block = {\n",
+                "        let a = Other::new();\n",
+                "        a\n",
+                "    };\n",
+                "    from_block.run();\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = canonical_workspace(root);
+        let index = Index::open(&ws).unwrap();
+        let edges = method_edges_from(&index, "neg::check_all");
+
+        // `Owner::into_other()` MUST resolve to `Other::run` (certain), never `Owner::run`.
+        assert!(
+            edges.contains(&("neg::Other::run".into(), 28, false)),
+            "expected Other::run on line 28: {edges:?}"
+        );
+        // None of the negative calls may produce ANY link to `Owner::run`, `Owner::solo`, or `T::run`!
+        let bad: Vec<_> = edges
+            .iter()
+            .filter(|(to, _, _)| {
+                matches!(
+                    to.as_str(),
+                    "neg::Owner::run" | "neg::Owner::solo" | "neg::T::run"
+                )
+            })
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "unexpected false-positive method links: {bad:?} (all: {edges:?})"
+        );
+    }
+
+    #[test]
+    fn corrupt_rust_receiver_cache_indices_are_rejected_on_decode() {
+        let mut cache = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+        };
+        cache.files.insert(
+            "src/lib.rs".into(),
+            Parsed {
+                digest: "d1".into(),
+                syntax: Syntax {
+                    use_ranges: Vec::new(),
+                    symbols: Vec::new(),
+                    references: Vec::new(),
+                    imports: Vec::new(),
+                    modules: Vec::new(),
+                    symbol_types: Vec::new(),
+                    fields: Vec::new(),
+                    receivers: vec![ReceiverChain {
+                        reference: 999,
+                        root: ReceiverRoot::Call(vec!["Owner".into(), "new".into()]),
+                        steps: vec![ReceiverStep::Unwrap],
+                    }],
+                },
+                error: None,
+                foreign: None,
+                helm: None,
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &cache,
+            &BTreeMap::new(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        let encoded = binary::encode(&cache, &BTreeMap::new(), &assembled);
+        let sections = binary::split_sections(&encoded).unwrap();
+        let err = binary::decode_raw_cache(sections.raw)
+            .err()
+            .expect("corrupt receiver chain reference index must fail decode");
+        assert!(
+            err.to_string().contains("invalid receiver chain reference"),
+            "unexpected error: {err:#}"
         );
     }
 }

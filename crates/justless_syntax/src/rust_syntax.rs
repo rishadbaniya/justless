@@ -54,6 +54,51 @@ pub struct ModuleFile {
     pub override_path: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TypeRef {
+    pub path: Vec<String>,
+    #[serde(default)]
+    pub wrap: u8,
+    #[serde(default)]
+    pub is_async: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SymbolType {
+    pub symbol: usize,
+    pub module_len: usize,
+    pub ty: TypeRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    pub owner: usize,
+    pub name: String,
+    pub ty: TypeRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ReceiverRoot {
+    Type { path: Vec<String>, wrap: u8 },
+    Call(Vec<String>),
+    Value(Vec<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ReceiverStep {
+    Unwrap,
+    Await,
+    Field(String),
+    Method(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReceiverChain {
+    pub reference: usize,
+    pub root: ReceiverRoot,
+    pub steps: Vec<ReceiverStep>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Syntax {
     #[serde(skip)]
@@ -62,6 +107,12 @@ pub struct Syntax {
     pub references: Vec<Reference>,
     pub imports: Vec<Import>,
     pub modules: Vec<ModuleFile>,
+    #[serde(default)]
+    pub symbol_types: Vec<SymbolType>,
+    #[serde(default)]
+    pub fields: Vec<Field>,
+    #[serde(default)]
+    pub receivers: Vec<ReceiverChain>,
 }
 
 /// Delimiter nesting or a run of operators longer than this is reported as a
@@ -180,6 +231,9 @@ fn extract(text: &str, every_macro: bool) -> syn::Result<Syntax> {
             references: Vec::with_capacity(item_count.saturating_mul(4)),
             imports: Vec::new(),
             modules: Vec::new(),
+            symbol_types: Vec::new(),
+            fields: Vec::new(),
+            receivers: Vec::new(),
         },
         locals: Vec::with_capacity(32),
         scope_starts: Vec::with_capacity(16),
@@ -237,6 +291,61 @@ pub fn first_error(text: &str) -> Option<(std::ops::Range<usize>, String)> {
     Some((start..end, message))
 }
 
+/// Cap on postfix steps tracked in one deferred receiver chain, so deeply
+/// chained builder expressions stay bounded in memory and index cache size.
+const MAX_CHAIN_STEPS: usize = 12;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LocalType {
+    /// Concrete type path with `wrap == 0`, resolved directly without a chain.
+    Direct(Vec<String>),
+    /// Deferred receiver chain evaluated against whole-workspace facts.
+    Chain {
+        root: ReceiverRoot,
+        steps: Vec<ReceiverStep>,
+    },
+}
+
+impl LocalType {
+    fn with_step(self, step: ReceiverStep) -> Option<Self> {
+        match self {
+            Self::Direct(path) => Some(Self::Chain {
+                root: ReceiverRoot::Type { path, wrap: 0 },
+                steps: vec![step],
+            }),
+            Self::Chain { root, mut steps } => {
+                if steps.len() >= MAX_CHAIN_STEPS {
+                    return None;
+                }
+                steps.push(step);
+                Some(Self::Chain { root, steps })
+            }
+        }
+    }
+
+    fn unwrap_once(self) -> Option<Self> {
+        match self {
+            Self::Chain {
+                root: ReceiverRoot::Type { path, wrap },
+                steps,
+            } if steps.is_empty() && wrap > 0 => {
+                if wrap == 1 {
+                    Some(Self::Direct(path))
+                } else {
+                    Some(Self::Chain {
+                        root: ReceiverRoot::Type {
+                            path,
+                            wrap: wrap - 1,
+                        },
+                        steps,
+                    })
+                }
+            }
+            other => other.with_step(ReceiverStep::Unwrap),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Extractor {
     syntax: Syntax,
@@ -244,11 +353,15 @@ struct Extractor {
     symbol: Option<usize>,
     owner: Option<Vec<String>>,
     /// Flat stack of local bindings across nested lexical scopes.
-    locals: Vec<(String, Option<Vec<String>>)>,
+    locals: Vec<(String, Option<LocalType>)>,
     scope_starts: Vec<usize>,
     /// Start index in `locals` visible to the current item (nested items cannot
     /// capture outer function locals).
     locals_floor: usize,
+    /// Flat stack of generic type parameters in scope for the current item/fn.
+    generics: Vec<String>,
+    /// Start index in `generics` visible to the current item.
+    generics_floor: usize,
     /// Reusable buffer for allocation-free `Ident` formatting during lookups.
     scratch: String,
     /// Whether to read the body of any macro call, not only the standard ones.
@@ -384,12 +497,313 @@ impl Extractor {
         });
     }
 
-    fn local(&self, name: &str) -> Option<&Option<Vec<String>>> {
+    fn local(&self, name: &str) -> Option<&Option<LocalType>> {
         self.locals[self.locals_floor..]
             .iter()
             .rev()
             .find(|(local, _)| local == name)
             .map(|(_, ty)| ty)
+    }
+
+    fn with_generics(&mut self, generics: &syn::Generics, walk: impl FnOnce(&mut Self)) {
+        let saved = self.generics.len();
+        for param in &generics.params {
+            if let syn::GenericParam::Type(ty) = param {
+                self.generics.push(identifier(&ty.ident));
+            }
+        }
+        walk(self);
+        self.generics.truncate(saved);
+    }
+
+    fn is_generic(&self, name: &str) -> bool {
+        self.generics[self.generics_floor..]
+            .iter()
+            .any(|generic| generic == name)
+    }
+
+    fn expand_self_parts(&self, parts: Vec<String>) -> Option<Vec<String>> {
+        if parts.first().is_some_and(|first| first == "Self") {
+            let owner = self.owner.as_ref()?;
+            let mut resolved = Vec::with_capacity(owner.len() + parts.len() - 1);
+            resolved.extend(owner.iter().cloned());
+            resolved.extend(parts.into_iter().skip(1));
+            Some(resolved)
+        } else if parts.is_empty() {
+            None
+        } else {
+            Some(parts)
+        }
+    }
+
+    fn expand_self_path(&self, path: &syn::Path) -> Option<Vec<String>> {
+        self.expand_self_parts(path_parts(path))
+    }
+
+    fn extract_type_ref(
+        &self,
+        ty: &Type,
+        filter_generics: bool,
+        is_async: bool,
+    ) -> Option<TypeRef> {
+        let (path, wrap) = self.extract_type_inner(ty, filter_generics, 0)?;
+        Some(TypeRef {
+            path,
+            wrap,
+            is_async,
+        })
+    }
+
+    fn extract_type_inner(
+        &self,
+        ty: &Type,
+        filter_generics: bool,
+        wrap: u8,
+    ) -> Option<(Vec<String>, u8)> {
+        match ty {
+            Type::Reference(reference) => {
+                self.extract_type_inner(&reference.elem, filter_generics, wrap)
+            }
+            Type::Paren(paren) => self.extract_type_inner(&paren.elem, filter_generics, wrap),
+            Type::Group(group) => self.extract_type_inner(&group.elem, filter_generics, wrap),
+            Type::Path(path) if path.qself.is_none() => {
+                if wrap < 3
+                    && let Some(last) = path.path.segments.last()
+                    && (last.ident == "Option" || last.ident == "Result")
+                    && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+                    && let Some(inner) = args.args.iter().find_map(|arg| match arg {
+                        syn::GenericArgument::Type(inner) => Some(inner),
+                        _ => None,
+                    })
+                {
+                    return self.extract_type_inner(inner, filter_generics, wrap + 1);
+                }
+                let expanded = self.expand_self_path(&path.path)?;
+                if filter_generics && expanded.len() == 1 && self.is_generic(&expanded[0]) {
+                    return None;
+                }
+                Some((expanded, wrap))
+            }
+            _ => None,
+        }
+    }
+
+    fn local_type_from_syn(&self, ty: &Type) -> Option<LocalType> {
+        let extracted = self.extract_type_ref(ty, false, false)?;
+        if extracted.wrap == 0 {
+            Some(LocalType::Direct(extracted.path))
+        } else {
+            Some(LocalType::Chain {
+                root: ReceiverRoot::Type {
+                    path: extracted.path,
+                    wrap: extracted.wrap,
+                },
+                steps: Vec::new(),
+            })
+        }
+    }
+
+    fn record_symbol_type(&mut self, symbol: usize, ty: &Type, is_async: bool) {
+        if let Some(ty) = self.extract_type_ref(ty, true, is_async) {
+            self.syntax.symbol_types.push(SymbolType {
+                symbol,
+                module_len: self.module.len(),
+                ty,
+            });
+        }
+    }
+
+    fn record_struct_fields(&mut self, owner: usize, fields: &syn::Fields) {
+        match fields {
+            syn::Fields::Named(named) => {
+                for field in &named.named {
+                    if let Some(ident) = &field.ident
+                        && let Some(ty) = self.extract_type_ref(&field.ty, true, false)
+                    {
+                        self.syntax.fields.push(Field {
+                            owner,
+                            name: identifier(ident),
+                            ty,
+                        });
+                    }
+                }
+            }
+            syn::Fields::Unnamed(unnamed) => {
+                for (index, field) in unnamed.unnamed.iter().enumerate() {
+                    if let Some(ty) = self.extract_type_ref(&field.ty, true, false) {
+                        self.syntax.fields.push(Field {
+                            owner,
+                            name: index.to_string(),
+                            ty,
+                        });
+                    }
+                }
+            }
+            syn::Fields::Unit => {}
+        }
+    }
+
+    fn if_then_type(&mut self, branch: &syn::ExprIf) -> Option<LocalType> {
+        if !contains_expr_let(&branch.cond) {
+            return tail_expr_without_bindings(&branch.then_branch)
+                .and_then(|tail| self.expr_type(tail));
+        }
+        if let Expr::Let(let_expr) = branch.cond.as_ref() {
+            let val_ty = self.expr_type(&let_expr.expr);
+            self.push_scope();
+            self.bind_refutable_with(&let_expr.pat, val_ty);
+            let ty = tail_expr_without_bindings(&branch.then_branch)
+                .and_then(|tail| self.expr_type(tail));
+            self.pop_scope();
+            return ty;
+        }
+        None
+    }
+
+    fn expr_type(&mut self, expr: &Expr) -> Option<LocalType> {
+        match expr {
+            Expr::Paren(paren) => self.expr_type(&paren.expr),
+            Expr::Group(group) => self.expr_type(&group.expr),
+            Expr::Reference(reference) => self.expr_type(&reference.expr),
+            Expr::Block(block) if block.label.is_none() => {
+                tail_expr_without_bindings(&block.block).and_then(|tail| self.expr_type(tail))
+            }
+            Expr::Unsafe(block) => {
+                tail_expr_without_bindings(&block.block).and_then(|tail| self.expr_type(tail))
+            }
+            Expr::Struct(value) => self.expand_self_path(&value.path).map(LocalType::Direct),
+            Expr::Path(path) if path.qself.is_none() => {
+                if path.path.is_ident("self") {
+                    return self.owner.clone().map(LocalType::Direct);
+                }
+                if let Some(ident) = path.path.get_ident() {
+                    let name = ident_str(ident, &mut self.scratch);
+                    if let Some((_, ty)) = self.locals[self.locals_floor..]
+                        .iter()
+                        .rev()
+                        .find(|(local, _)| local == name)
+                    {
+                        return ty.clone();
+                    }
+                    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        return Some(LocalType::Chain {
+                            root: ReceiverRoot::Value(vec![name.to_owned()]),
+                            steps: Vec::new(),
+                        });
+                    }
+                    return None;
+                }
+                self.expand_self_path(&path.path)
+                    .map(|path| LocalType::Chain {
+                        root: ReceiverRoot::Value(path),
+                        steps: Vec::new(),
+                    })
+            }
+            Expr::Call(call) => {
+                let Expr::Path(path) = call.func.as_ref() else {
+                    return None;
+                };
+                if let Some(qself) = &path.qself {
+                    let owner = self.extract_type_ref(&qself.ty, false, false)?;
+                    if owner.wrap != 0 {
+                        return None;
+                    }
+                    let last = path.path.segments.last()?;
+                    let mut full = owner.path;
+                    full.push(identifier(&last.ident));
+                    return Some(LocalType::Chain {
+                        root: ReceiverRoot::Call(full),
+                        steps: Vec::new(),
+                    });
+                }
+                if path.path.segments.len() == 1 {
+                    let name = ident_str(&path.path.segments[0].ident, &mut self.scratch);
+                    if self.locals[self.locals_floor..]
+                        .iter()
+                        .rev()
+                        .any(|(local, _)| local == name)
+                    {
+                        return None;
+                    }
+                }
+                if call.args.len() == 1 && is_some_or_ok_path(&path.path) {
+                    return match self.expr_type(&call.args[0])? {
+                        LocalType::Direct(p) => Some(LocalType::Chain {
+                            root: ReceiverRoot::Type { path: p, wrap: 1 },
+                            steps: Vec::new(),
+                        }),
+                        LocalType::Chain {
+                            root: ReceiverRoot::Type { path: p, wrap },
+                            steps,
+                        } if steps.is_empty() && wrap < 3 => Some(LocalType::Chain {
+                            root: ReceiverRoot::Type {
+                                path: p,
+                                wrap: wrap + 1,
+                            },
+                            steps,
+                        }),
+                        _ => None,
+                    };
+                }
+                self.expand_self_path(&path.path)
+                    .map(|path| LocalType::Chain {
+                        root: ReceiverRoot::Call(path),
+                        steps: Vec::new(),
+                    })
+            }
+            Expr::Try(tried) => self.expr_type(&tried.expr)?.unwrap_once(),
+            Expr::Await(awaited) => self
+                .expr_type(&awaited.base)?
+                .with_step(ReceiverStep::Await),
+            Expr::Field(field) => {
+                let name = match &field.member {
+                    syn::Member::Named(ident) => identifier(ident),
+                    syn::Member::Unnamed(index) => index.index.to_string(),
+                };
+                self.expr_type(&field.base)?
+                    .with_step(ReceiverStep::Field(name))
+            }
+            Expr::MethodCall(call) => self
+                .expr_type(&call.receiver)?
+                .with_step(ReceiverStep::Method(identifier(&call.method))),
+            Expr::If(branch) => {
+                let (_, else_expr) = branch.else_branch.as_ref()?;
+                let then_div = block_diverges(&branch.then_branch);
+                let else_div = expr_diverges(else_expr);
+                if then_div && !else_div {
+                    self.expr_type(else_expr)
+                } else if else_div && !then_div {
+                    self.if_then_type(branch)
+                } else if !then_div && !else_div {
+                    let then_ty = self.if_then_type(branch)?;
+                    let else_ty = self.expr_type(else_expr)?;
+                    (then_ty == else_ty).then_some(then_ty)
+                } else {
+                    None
+                }
+            }
+            Expr::Match(matched) => {
+                let scrutinee = self.expr_type(&matched.expr);
+                let mut agreed: Option<LocalType> = None;
+                for arm in &matched.arms {
+                    if expr_diverges(&arm.body) {
+                        continue;
+                    }
+                    self.push_scope();
+                    self.bind_refutable_with(&arm.pat, scrutinee.clone());
+                    let arm_ty = self.expr_type(&arm.body);
+                    self.pop_scope();
+                    let arm_ty = arm_ty?;
+                    match &agreed {
+                        Some(prev) if prev != &arm_ty => return None,
+                        None => agreed = Some(arm_ty),
+                        Some(_) => {}
+                    }
+                }
+                agreed
+            }
+            _ => None,
+        }
     }
 
     fn push_scope(&mut self) {
@@ -401,7 +815,7 @@ impl Extractor {
         self.locals.truncate(start);
     }
 
-    fn bind(&mut self, pattern: &Pat, ty: Option<Vec<String>>) {
+    fn bind(&mut self, pattern: &Pat, ty: Option<LocalType>) {
         match pattern {
             Pat::Ident(binding) => {
                 // A plain uppercase name in a pattern that may fail to match is a
@@ -427,9 +841,23 @@ impl Extractor {
                     self.bind(subpat, ty);
                 }
             }
-            Pat::Type(annotated) => self.bind(&annotated.pat, type_path(&annotated.ty)),
+            Pat::Type(annotated) => {
+                let annotated_ty = if matches!(annotated.ty.as_ref(), Type::Infer(_)) {
+                    ty
+                } else {
+                    self.local_type_from_syn(&annotated.ty)
+                };
+                self.bind(&annotated.pat, annotated_ty);
+            }
             Pat::Tuple(tuple) => tuple.elems.iter().for_each(|item| self.bind(item, None)),
-            Pat::TupleStruct(tuple) => tuple.elems.iter().for_each(|item| self.bind(item, None)),
+            Pat::TupleStruct(tuple) => {
+                if tuple.elems.len() == 1 && is_some_or_ok_path(&tuple.path) {
+                    let inner = ty.and_then(LocalType::unwrap_once);
+                    self.bind(&tuple.elems[0], inner);
+                } else {
+                    tuple.elems.iter().for_each(|item| self.bind(item, None));
+                }
+            }
             Pat::Struct(record) => record
                 .fields
                 .iter()
@@ -446,20 +874,32 @@ impl Extractor {
     }
 
     fn bind_refutable(&mut self, pattern: &Pat) {
+        self.bind_refutable_with(pattern, None);
+    }
+
+    fn bind_refutable_with(&mut self, pattern: &Pat, ty: Option<LocalType>) {
         self.refutable = true;
-        self.bind(pattern, None);
+        self.bind(pattern, ty);
         self.refutable = false;
     }
 
     fn signature(&mut self, signature: &syn::Signature, walk: impl FnOnce(&mut Self)) {
-        self.push_scope();
-        for parameter in &signature.inputs {
-            if let syn::FnArg::Typed(parameter) = parameter {
-                self.bind(&parameter.pat, type_path(&parameter.ty));
+        self.with_generics(&signature.generics, |this| {
+            if let Some(symbol) = this.symbol
+                && let syn::ReturnType::Type(_, ty) = &signature.output
+            {
+                this.record_symbol_type(symbol, ty, signature.asyncness.is_some());
             }
-        }
-        walk(self);
-        self.pop_scope();
+            this.push_scope();
+            for parameter in &signature.inputs {
+                if let syn::FnArg::Typed(parameter) = parameter {
+                    let ty = this.local_type_from_syn(&parameter.ty);
+                    this.bind(&parameter.pat, ty);
+                }
+            }
+            walk(this);
+            this.pop_scope();
+        });
     }
 
     fn imports(&mut self, tree: &UseTree, prefix: &mut Vec<String>, span: Span) {
@@ -516,6 +956,8 @@ impl Extractor {
 impl<'ast> Visit<'ast> for Extractor {
     fn visit_item(&mut self, item: &'ast Item) {
         let previous_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        let previous_generics_floor =
+            std::mem::replace(&mut self.generics_floor, self.generics.len());
         match item {
             Item::Fn(function) => self.with_symbol(
                 &function.sig.ident,
@@ -552,14 +994,20 @@ impl<'ast> Visit<'ast> for Extractor {
                 if let Some((_, path, _)) = &implementation.trait_ {
                     self.reference_path(path, Kind::Reference, path.span(), false);
                 }
-                let previous =
-                    std::mem::replace(&mut self.owner, type_path(&implementation.self_ty));
-                visit::visit_item_impl(self, implementation);
-                self.owner = previous;
+                self.with_generics(&implementation.generics, |this| {
+                    let previous =
+                        std::mem::replace(&mut this.owner, type_path(&implementation.self_ty));
+                    visit::visit_item_impl(this, implementation);
+                    this.owner = previous;
+                });
             }
             Item::Struct(value) => {
                 self.with_symbol(&value.ident, "struct", item.span(), false, |this| {
-                    visit::visit_item_struct(this, value)
+                    let owner = this.symbol.unwrap();
+                    this.with_generics(&value.generics, |this| {
+                        this.record_struct_fields(owner, &value.fields);
+                        visit::visit_item_struct(this, value);
+                    });
                 })
             }
             Item::Enum(value) => {
@@ -569,15 +1017,31 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             Item::Union(value) => {
                 self.with_symbol(&value.ident, "union", item.span(), false, |this| {
-                    visit::visit_item_union(this, value)
+                    let owner = this.symbol.unwrap();
+                    this.with_generics(&value.generics, |this| {
+                        for field in &value.fields.named {
+                            if let Some(ident) = &field.ident
+                                && let Some(ty) = this.extract_type_ref(&field.ty, true, false)
+                            {
+                                this.syntax.fields.push(Field {
+                                    owner,
+                                    name: identifier(ident),
+                                    ty,
+                                });
+                            }
+                        }
+                        visit::visit_item_union(this, value);
+                    });
                 })
             }
             Item::Trait(value) => {
                 self.with_symbol(&value.ident, "trait", item.span(), false, |this| {
-                    let trait_name = this.syntax.symbols[this.symbol.unwrap()].name.clone();
-                    let previous = this.owner.replace(vec![trait_name]);
-                    visit::visit_item_trait(this, value);
-                    this.owner = previous;
+                    this.with_generics(&value.generics, |this| {
+                        let trait_name = this.syntax.symbols[this.symbol.unwrap()].name.clone();
+                        let previous = this.owner.replace(vec![trait_name]);
+                        visit::visit_item_trait(this, value);
+                        this.owner = previous;
+                    });
                 })
             }
             Item::TraitAlias(value) => {
@@ -596,17 +1060,25 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             Item::Type(value) => {
                 self.with_symbol(&value.ident, "type", item.span(), false, |this| {
-                    visit::visit_item_type(this, value)
+                    let symbol = this.symbol.unwrap();
+                    this.with_generics(&value.generics, |this| {
+                        this.record_symbol_type(symbol, &value.ty, false);
+                        visit::visit_item_type(this, value);
+                    });
                 })
             }
             Item::Const(value) => {
                 self.with_symbol(&value.ident, "constant", item.span(), false, |this| {
-                    visit::visit_item_const(this, value)
+                    let symbol = this.symbol.unwrap();
+                    this.record_symbol_type(symbol, &value.ty, false);
+                    visit::visit_item_const(this, value);
                 })
             }
             Item::Static(value) => {
                 self.with_symbol(&value.ident, "static", item.span(), false, |this| {
-                    visit::visit_item_static(this, value)
+                    let symbol = this.symbol.unwrap();
+                    this.record_symbol_type(symbol, &value.ty, false);
+                    visit::visit_item_static(this, value);
                 })
             }
             Item::Use(value) => {
@@ -616,6 +1088,7 @@ impl<'ast> Visit<'ast> for Extractor {
             }
             _ => visit::visit_item(self, item),
         }
+        self.generics_floor = previous_generics_floor;
         self.locals_floor = previous_floor;
     }
 
@@ -633,7 +1106,11 @@ impl<'ast> Visit<'ast> for Extractor {
 
     fn visit_impl_item_type(&mut self, item: &'ast syn::ImplItemType) {
         self.with_symbol(&item.ident, "associated type", item.span(), false, |this| {
-            visit::visit_impl_item_type(this, item)
+            let symbol = this.symbol.unwrap();
+            this.with_generics(&item.generics, |this| {
+                this.record_symbol_type(symbol, &item.ty, false);
+                visit::visit_impl_item_type(this, item);
+            });
         });
     }
 
@@ -643,7 +1120,11 @@ impl<'ast> Visit<'ast> for Extractor {
             "associated constant",
             item.span(),
             false,
-            |this| visit::visit_impl_item_const(this, item),
+            |this| {
+                let symbol = this.symbol.unwrap();
+                this.record_symbol_type(symbol, &item.ty, false);
+                visit::visit_impl_item_const(this, item);
+            },
         );
     }
 
@@ -665,7 +1146,11 @@ impl<'ast> Visit<'ast> for Extractor {
             "associated constant",
             item.span(),
             false,
-            |this| visit::visit_trait_item_const(this, item),
+            |this| {
+                let symbol = this.symbol.unwrap();
+                this.record_symbol_type(symbol, &item.ty, false);
+                visit::visit_trait_item_const(this, item);
+            },
         );
     }
 
@@ -680,13 +1165,10 @@ impl<'ast> Visit<'ast> for Extractor {
         if matches!(local.pat, Pat::Wild(_)) {
             return;
         }
-        let inferred = local.init.as_ref().and_then(|init| {
-            if let Expr::Struct(value) = init.expr.as_ref() {
-                Some(path_parts(&value.path))
-            } else {
-                None
-            }
-        });
+        let inferred = local
+            .init
+            .as_ref()
+            .and_then(|init| self.expr_type(&init.expr));
         self.bind(&local.pat, inferred);
     }
 
@@ -721,6 +1203,27 @@ impl<'ast> Visit<'ast> for Extractor {
         self.pop_scope();
     }
 
+    fn visit_expr_match(&mut self, matched: &'ast syn::ExprMatch) {
+        for attr in &matched.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&matched.expr);
+        let scrutinee = self.expr_type(&matched.expr);
+        for arm in &matched.arms {
+            for attr in &arm.attrs {
+                self.visit_attribute(attr);
+            }
+            self.push_scope();
+            self.visit_pat(&arm.pat);
+            self.bind_refutable_with(&arm.pat, scrutinee.clone());
+            if let Some((_, guard)) = &arm.guard {
+                self.visit_expr(guard);
+            }
+            self.visit_expr(&arm.body);
+            self.pop_scope();
+        }
+    }
+
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         self.push_scope();
         self.visit_pat(&arm.pat);
@@ -735,8 +1238,9 @@ impl<'ast> Visit<'ast> for Extractor {
     /// Binds into the scope of the enclosing `if` or `while`.
     fn visit_expr_let(&mut self, value: &'ast syn::ExprLet) {
         self.visit_expr(&value.expr);
+        let expr_ty = self.expr_type(&value.expr);
         self.visit_pat(&value.pat);
-        self.bind_refutable(&value.pat);
+        self.bind_refutable_with(&value.pat, expr_ty);
     }
 
     fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
@@ -770,44 +1274,27 @@ impl<'ast> Visit<'ast> for Extractor {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let (path, inferred) = match call.receiver.as_ref() {
-            Expr::Path(path) if path.path.is_ident("self") => match &self.owner {
-                Some(owner) => {
-                    let mut full = Vec::with_capacity(owner.len() + 1);
-                    full.extend(owner.iter().cloned());
-                    full.push(identifier(&call.method));
-                    (full, false)
-                }
-                None => (vec![identifier(&call.method)], true),
-            },
-            Expr::Path(path) => {
-                let resolved = path.path.get_ident().and_then(|ident| {
-                    let name = ident_str(ident, &mut self.scratch);
-                    self.locals[self.locals_floor..]
-                        .iter()
-                        .rev()
-                        .find(|(local, _)| local == name)
-                        .and_then(|(_, ty)| ty.as_deref())
-                });
-                match resolved {
-                    Some(owner) => {
-                        let mut full = Vec::with_capacity(owner.len() + 1);
-                        full.extend(owner.iter().cloned());
-                        full.push(identifier(&call.method));
-                        (full, false)
-                    }
-                    None => (vec![identifier(&call.method)], true),
+        let method = identifier(&call.method);
+        match self.expr_type(&call.receiver) {
+            Some(LocalType::Direct(mut owner)) => {
+                owner.push(method);
+                self.reference(owner, Kind::Method, call.method.span(), false);
+            }
+            Some(LocalType::Chain { root, steps }) => {
+                let ref_idx = self.syntax.references.len();
+                self.reference(vec![method], Kind::Method, call.method.span(), true);
+                if self.syntax.references.len() > ref_idx {
+                    self.syntax.receivers.push(ReceiverChain {
+                        reference: ref_idx,
+                        root,
+                        steps,
+                    });
                 }
             }
-            Expr::Struct(value) => {
-                let mut full = Vec::with_capacity(value.path.segments.len() + 1);
-                full.extend(value.path.segments.iter().map(|s| identifier(&s.ident)));
-                full.push(identifier(&call.method));
-                (full, false)
+            None => {
+                self.reference(vec![method], Kind::Method, call.method.span(), true);
             }
-            _ => (vec![identifier(&call.method)], true),
-        };
-        self.reference(path, Kind::Method, call.method.span(), inferred);
+        }
         visit::visit_expr_method_call(self, call);
     }
 
@@ -905,9 +1392,10 @@ impl<'ast> Visit<'ast> for Extractor {
                 },
             ) {
                 self.visit_expr(&expr);
+                let expr_ty = self.expr_type(&expr);
                 self.push_scope();
                 self.visit_pat(&pat);
-                self.bind_refutable(&pat);
+                self.bind_refutable_with(&pat, expr_ty);
                 if let Some(guard) = &guard {
                     self.visit_expr(guard);
                 }
@@ -978,6 +1466,84 @@ fn type_path(ty: &Type) -> Option<Vec<String>> {
         Type::Reference(reference) => type_path(&reference.elem),
         Type::Paren(paren) => type_path(&paren.elem),
         _ => None,
+    }
+}
+
+fn tail_expr_without_bindings(block: &syn::Block) -> Option<&Expr> {
+    let (last, init) = block.stmts.split_last()?;
+    let syn::Stmt::Expr(tail, None) = last else {
+        return None;
+    };
+    if init
+        .iter()
+        .any(|stmt| !matches!(stmt, syn::Stmt::Expr(_, Some(_))))
+    {
+        return None;
+    }
+    Some(tail)
+}
+
+fn expr_diverges(expr: &Expr) -> bool {
+    match expr {
+        Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
+        Expr::Block(block) if block.label.is_none() => block_diverges(&block.block),
+        Expr::Unsafe(block) => block_diverges(&block.block),
+        Expr::Macro(mac) => mac.mac.path.segments.last().is_some_and(|seg| {
+            let name = seg.ident.to_string();
+            matches!(
+                name.as_str(),
+                "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn block_diverges(block: &syn::Block) -> bool {
+    matches!(
+        block.stmts.last(),
+        Some(syn::Stmt::Expr(expr, _)) if expr_diverges(expr)
+    )
+}
+
+fn contains_expr_let(expr: &Expr) -> bool {
+    match expr {
+        Expr::Let(_) => true,
+        Expr::Binary(bin) => contains_expr_let(&bin.left) || contains_expr_let(&bin.right),
+        Expr::Paren(paren) => contains_expr_let(&paren.expr),
+        Expr::Group(group) => contains_expr_let(&group.expr),
+        _ => false,
+    }
+}
+
+fn is_some_or_ok_path(path: &syn::Path) -> bool {
+    let mut parts = path.segments.iter().map(|s| s.ident.to_string());
+    match path.segments.len() {
+        1 => matches!(parts.next().as_deref(), Some("Some" | "Ok")),
+        2 => matches!(
+            (parts.next().as_deref(), parts.next().as_deref()),
+            (Some("Option"), Some("Some")) | (Some("Result"), Some("Ok"))
+        ),
+        4 => matches!(
+            (
+                parts.next().as_deref(),
+                parts.next().as_deref(),
+                parts.next().as_deref(),
+                parts.next().as_deref(),
+            ),
+            (
+                Some("std" | "core"),
+                Some("option"),
+                Some("Option"),
+                Some("Some")
+            ) | (
+                Some("std" | "core"),
+                Some("result"),
+                Some("Result"),
+                Some("Ok")
+            )
+        ),
+        _ => false,
     }
 }
 
@@ -1283,5 +1849,135 @@ mod tests {
             "pattern-bound `helper` in matches! guard must stay shadowed: {:?}",
             syntax.references
         );
+    }
+
+    #[test]
+    fn extracts_return_types_struct_fields_and_deferred_receiver_chains() {
+        let src = concat!(
+            "pub struct T;\n",
+            "pub struct Inner;\n",
+            "pub struct Holder<T> {\n",
+            "    pub inner: Inner,\n",
+            "    pub generic: T,\n",
+            "    pub maybe: Option<Inner>,\n",
+            "}\n",
+            "pub struct Newtype(pub Inner);\n",
+            "pub type Alias = Inner;\n",
+            "impl<T> Holder<T> {\n",
+            "    pub fn new(generic: T) -> Self { Self { inner: Inner, generic, maybe: None } }\n",
+            "    pub async fn load() -> Result<Self, ()> { Err(()) }\n",
+            "    pub fn generic_ref(&self) -> &T { &self.generic }\n",
+            "    pub fn work(&self) {\n",
+            "        self.inner.ping();\n",
+            "        self.maybe.as_ref().unwrap().ping();\n",
+            "    }\n",
+            "}\n",
+            "fn make() -> Option<Inner> { Some(Inner) }\n",
+            "fn use_all() -> Result<(), ()> {\n",
+            "    let a = Holder::load().await?;\n",
+            "    a.work();\n",
+            "    let Some(b) = make() else { return Ok(()) };\n",
+            "    b.ping();\n",
+            "    let make = || 1;\n",
+            "    let c = make();\n",
+            "    c.ping();\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        let syntax = parse(src).unwrap();
+
+        // Struct fields include `inner`, `maybe` (wrap=1), and tuple field `0`,
+        // while generic type parameter `T` on `Holder<T>` is filtered out.
+        let holder_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "Holder")
+            .unwrap();
+        let holder_fields: Vec<_> = syntax
+            .fields
+            .iter()
+            .filter(|f| f.owner == holder_idx)
+            .map(|f| (f.name.as_str(), f.ty.path.join("::"), f.ty.wrap))
+            .collect();
+        assert_eq!(
+            holder_fields,
+            [("inner", "Inner".into(), 0), ("maybe", "Inner".into(), 1),]
+        );
+        let newtype_idx = syntax
+            .symbols
+            .iter()
+            .position(|s| s.name == "Newtype")
+            .unwrap();
+        assert!(
+            syntax
+                .fields
+                .iter()
+                .any(|f| f.owner == newtype_idx && f.name == "0" && f.ty.path == ["Inner"])
+        );
+
+        // Return types capture `Self` expansion, `async` + `Result` wrapping,
+        // and omit generic `-> &T` so it cannot collide with `struct T`.
+        let sym_ty = |qualified: &str| {
+            let idx = syntax
+                .symbols
+                .iter()
+                .position(|s| s.path.join("::") == qualified)
+                .unwrap();
+            syntax
+                .symbol_types
+                .iter()
+                .find(|st| st.symbol == idx)
+                .map(|st| &st.ty)
+        };
+        assert_eq!(
+            sym_ty("Holder::new"),
+            Some(&TypeRef {
+                path: vec!["Holder".into()],
+                wrap: 0,
+                is_async: false,
+            })
+        );
+        assert_eq!(
+            sym_ty("Holder::load"),
+            Some(&TypeRef {
+                path: vec!["Holder".into()],
+                wrap: 1,
+                is_async: true,
+            })
+        );
+        assert_eq!(sym_ty("Holder::generic_ref"), None);
+        assert_eq!(
+            sym_ty("Alias"),
+            Some(&TypeRef {
+                path: vec!["Inner".into()],
+                wrap: 0,
+                is_async: false,
+            })
+        );
+
+        // `a.work()` records `[Call(Holder::load), Await, Unwrap]`,
+        // `b.ping()` records `[Call(make), Unwrap]`, and shadowed closure `c = make()`
+        // produces NO receiver chain pointing at top-level `make`.
+        let receiver_for = |line: usize, method: &str| {
+            let ref_idx = syntax
+                .references
+                .iter()
+                .position(|r| r.line == line && r.kind == Kind::Method && r.path == [method])
+                .unwrap();
+            syntax.receivers.iter().find(|rc| rc.reference == ref_idx)
+        };
+        let work_chain = receiver_for(22, "work").unwrap();
+        assert_eq!(
+            work_chain.root,
+            ReceiverRoot::Call(vec!["Holder".into(), "load".into()])
+        );
+        assert_eq!(
+            work_chain.steps,
+            [ReceiverStep::Await, ReceiverStep::Unwrap]
+        );
+        let b_chain = receiver_for(24, "ping").unwrap();
+        assert_eq!(b_chain.root, ReceiverRoot::Call(vec!["make".into()]));
+        assert_eq!(b_chain.steps, [ReceiverStep::Unwrap]);
+        assert!(receiver_for(27, "ping").is_none());
     }
 }

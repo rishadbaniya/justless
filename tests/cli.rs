@@ -10307,7 +10307,7 @@ fn affected_tests_run_a_labeled_subset_with_the_runners_own_status() {
         &stderr(&failing),
         &[
             "Subset failed (cargo): 3 of 3 tests that ran failed, exit 101 (7 of 20 indexed tests selected, 13 not run); the full suite was not run",
-            "  tests::invoice_total_adds_vat · possible · call at api/src/lib.rs:18 → invoice_total",
+            "  tests::invoice_total_adds_vat · exact · call at api/src/lib.rs:18 → invoice_total",
         ],
     );
     assert_no_suite_claim(&failing);
@@ -10844,7 +10844,7 @@ fn affected_tests_from_a_member_directory_keep_what_dependencies_reach() {
         "cents * RATE / 100 + 1",
     );
     let text = plan("--no-fallback");
-    text_has(&text, &["cargo · low-confidence subset (inferred-only"]);
+    text_has(&text, &["cargo · low-confidence subset (too-broad)"]);
     has_line(
         &text,
         "  Run (whole targets): cargo test --offline -p api --test cli",
