@@ -114,11 +114,89 @@ pub const PROJECT_MARKERS: &[&str] = &[
     "CMakeLists.txt",
 ];
 
+/// How a custom `[[filters]]` rule collapses consecutive duplicate lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DedupeMode {
+    #[default]
+    Off,
+    Exact,
+    Normalized,
+}
+
+impl<'de> Deserialize<'de> for DedupeMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = DedupeMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("false, true, or \"normalized\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                value: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(if value {
+                    DedupeMode::Exact
+                } else {
+                    DedupeMode::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                match value {
+                    "normalized" => Ok(DedupeMode::Normalized),
+                    "exact" => Ok(DedupeMode::Exact),
+                    "off" | "none" | "false" => Ok(DedupeMode::Off),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceRule {
     pub pattern: String,
     pub with: String,
+}
+
+/// Optional exit-code-specific override sub-table (`on_success` / `on_failure`)
+/// for a custom `[[filters]]` rule.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutcomeRule {
+    pub omit: Option<String>,
+    pub keep: Option<String>,
+    pub replace: Option<Vec<ReplaceRule>>,
+    pub max_line_bytes: Option<usize>,
+    pub on_empty: Option<String>,
+    pub dedupe: Option<DedupeMode>,
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
+    pub strip_empty: Option<bool>,
+}
+
+#[derive(Clone)]
+pub struct CompiledOutcome {
+    pub omit: Option<Regex>,
+    pub keep: Option<Regex>,
+    pub replace: Option<Vec<(Regex, String)>>,
+    pub max_line_bytes: Option<usize>,
+    pub on_empty: Option<String>,
+    pub dedupe: Option<DedupeMode>,
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
+    pub strip_empty: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -135,14 +213,110 @@ pub struct Rule {
     pub max_line_bytes: Option<usize>,
     #[serde(default)]
     pub on_empty: Option<String>,
+    #[serde(default)]
+    pub dedupe: Option<DedupeMode>,
+    #[serde(default)]
+    pub head: Option<usize>,
+    #[serde(default)]
+    pub tail: Option<usize>,
+    #[serde(default)]
+    pub strip_empty: bool,
+    #[serde(default)]
+    pub on_success: Option<OutcomeRule>,
+    #[serde(default)]
+    pub on_failure: Option<OutcomeRule>,
 }
 
+#[derive(Clone)]
 pub struct CompiledRule {
     pub omit: Option<Regex>,
     pub keep: Option<Regex>,
     pub replace: Vec<(Regex, String)>,
     pub max_line_bytes: Option<usize>,
     pub on_empty: Option<String>,
+    pub dedupe: DedupeMode,
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
+    pub strip_empty: bool,
+    pub on_success: Option<CompiledOutcome>,
+    pub on_failure: Option<CompiledOutcome>,
+}
+
+fn compile_non_empty_regex(pattern: &str, field: &str) -> Result<Regex> {
+    let regex = Regex::new(pattern).with_context(|| format!("invalid {field} regex"))?;
+    ensure!(!regex.is_match(""), "{field} must not match empty text");
+    Ok(regex)
+}
+
+fn compile_replace_rules(entries: &[ReplaceRule], field: &str) -> Result<Vec<(Regex, String)>> {
+    let mut replace = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let regex = compile_non_empty_regex(&entry.pattern, field)?;
+        replace.push((regex, entry.with.clone()));
+    }
+    Ok(replace)
+}
+
+fn check_filter_limits(
+    max_line_bytes: Option<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    prefix: &str,
+) -> Result<()> {
+    if let Some(limit) = max_line_bytes {
+        ensure!(limit >= 16, "{prefix}.max_line_bytes must be at least 16");
+    }
+    if let Some(lines) = head {
+        ensure!(lines > 0, "{prefix}.head must be positive");
+    }
+    if let Some(lines) = tail {
+        ensure!(lines > 0, "{prefix}.tail must be positive");
+    }
+    Ok(())
+}
+
+impl OutcomeRule {
+    fn has_action(&self) -> bool {
+        self.omit.is_some()
+            || self.keep.is_some()
+            || self.replace.is_some()
+            || self.max_line_bytes.is_some()
+            || self.on_empty.is_some()
+            || self.dedupe.is_some()
+            || self.head.is_some()
+            || self.tail.is_some()
+            || self.strip_empty.is_some()
+    }
+
+    fn compile(&self, section: &str) -> Result<CompiledOutcome> {
+        let omit = self
+            .omit
+            .as_deref()
+            .map(|p| compile_non_empty_regex(p, &format!("{section}.omit")))
+            .transpose()?;
+        let keep = self
+            .keep
+            .as_deref()
+            .map(|p| compile_non_empty_regex(p, &format!("{section}.keep")))
+            .transpose()?;
+        let replace = self
+            .replace
+            .as_deref()
+            .map(|r| compile_replace_rules(r, &format!("{section}.replace.pattern")))
+            .transpose()?;
+        check_filter_limits(self.max_line_bytes, self.head, self.tail, section)?;
+        Ok(CompiledOutcome {
+            omit,
+            keep,
+            replace,
+            max_line_bytes: self.max_line_bytes,
+            on_empty: self.on_empty.clone(),
+            dedupe: self.dedupe,
+            head: self.head,
+            tail: self.tail,
+            strip_empty: self.strip_empty,
+        })
+    }
 }
 
 impl Rule {
@@ -151,55 +325,61 @@ impl Rule {
             !self.command.is_empty() && self.command.iter().all(|s| !s.is_empty()),
             "filters.command needs a nonempty argv prefix"
         );
+        let has_base = self.omit.is_some()
+            || self.keep.is_some()
+            || !self.replace.is_empty()
+            || self.max_line_bytes.is_some()
+            || self.on_empty.is_some()
+            || self.dedupe.is_some_and(|mode| mode != DedupeMode::Off)
+            || self.head.is_some()
+            || self.tail.is_some()
+            || self.strip_empty;
+        let has_outcome = self
+            .on_success
+            .as_ref()
+            .is_some_and(OutcomeRule::has_action)
+            || self
+                .on_failure
+                .as_ref()
+                .is_some_and(OutcomeRule::has_action);
         ensure!(
-            self.omit.is_some()
-                || self.keep.is_some()
-                || !self.replace.is_empty()
-                || self.max_line_bytes.is_some()
-                || self.on_empty.is_some(),
-            "filters entry needs at least one of omit, keep, replace, max_line_bytes or on_empty"
+            has_base || has_outcome,
+            "filters entry needs at least one action (omit, keep, replace, max_line_bytes, on_empty, dedupe, head, tail, strip_empty, on_success or on_failure)"
         );
-        let omit = match &self.omit {
-            Some(pattern) => {
-                let regex = Regex::new(pattern).context("invalid filters.omit regex")?;
-                ensure!(
-                    !regex.is_match(""),
-                    "filters.omit must not match empty text"
-                );
-                Some(regex)
-            }
-            None => None,
-        };
-        let keep = match &self.keep {
-            Some(pattern) => {
-                let regex = Regex::new(pattern).context("invalid filters.keep regex")?;
-                ensure!(
-                    !regex.is_match(""),
-                    "filters.keep must not match empty text"
-                );
-                Some(regex)
-            }
-            None => None,
-        };
-        let mut replace = Vec::with_capacity(self.replace.len());
-        for entry in &self.replace {
-            let regex =
-                Regex::new(&entry.pattern).context("invalid filters.replace.pattern regex")?;
-            ensure!(
-                !regex.is_match(""),
-                "filters.replace.pattern must not match empty text"
-            );
-            replace.push((regex, entry.with.clone()));
-        }
-        if let Some(limit) = self.max_line_bytes {
-            ensure!(limit >= 16, "filters.max_line_bytes must be at least 16");
-        }
+        let omit = self
+            .omit
+            .as_deref()
+            .map(|p| compile_non_empty_regex(p, "filters.omit"))
+            .transpose()?;
+        let keep = self
+            .keep
+            .as_deref()
+            .map(|p| compile_non_empty_regex(p, "filters.keep"))
+            .transpose()?;
+        let replace = compile_replace_rules(&self.replace, "filters.replace.pattern")?;
+        check_filter_limits(self.max_line_bytes, self.head, self.tail, "filters")?;
+        let on_success = self
+            .on_success
+            .as_ref()
+            .map(|rule| rule.compile("filters.on_success"))
+            .transpose()?;
+        let on_failure = self
+            .on_failure
+            .as_ref()
+            .map(|rule| rule.compile("filters.on_failure"))
+            .transpose()?;
         Ok(CompiledRule {
             omit,
             keep,
             replace,
             max_line_bytes: self.max_line_bytes,
             on_empty: self.on_empty.clone(),
+            dedupe: self.dedupe.unwrap_or(DedupeMode::Off),
+            head: self.head,
+            tail: self.tail,
+            strip_empty: self.strip_empty,
+            on_success,
+            on_failure,
         })
     }
 }
@@ -865,6 +1045,9 @@ impl Workspace {
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for rule in &user_filters {
+                    rule.compile()?;
+                }
                 return Ok(Settings {
                     filters: user_filters,
                     ..Settings::default()
@@ -880,6 +1063,9 @@ impl Workspace {
             let mut merged = user_filters;
             merged.extend(settings.filters);
             settings.filters = merged;
+        }
+        for rule in &settings.filters {
+            rule.compile()?;
         }
         ensure!(
             settings.context_budget >= 128,
@@ -1457,6 +1643,103 @@ mod tests {
             std::os::unix::fs::symlink(base.join("nowhere"), base.join("project/dangling"))
                 .unwrap();
             assert_eq!(existing_dir(&base.join("project/dangling/sub")), None);
+        }
+    }
+
+    #[test]
+    fn settings_validate_custom_filters_at_load_time_and_support_outcome_subtables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = workspace(&root, &root);
+
+        // Valid exit-code-aware filter with dedupe, head, tail, strip_empty, on_success & on_failure.
+        fs::write(
+            root.join(".justless.toml"),
+            r#"
+[[filters]]
+command = ["mytool"]
+omit = "^TRACE "
+dedupe = "normalized"
+strip_empty = true
+on_empty = "all green"
+
+[filters.on_success]
+head = 5
+dedupe = true
+
+[filters.on_failure]
+tail = 20
+dedupe = false
+strip_empty = false
+on_empty = "failed cleanly"
+"#,
+        )
+        .unwrap();
+        let settings = ws.settings().expect("valid exit-code-aware filter");
+        assert_eq!(settings.filters.len(), 1);
+        let rule = &settings.filters[0];
+        assert_eq!(rule.dedupe, Some(DedupeMode::Normalized));
+        assert!(rule.strip_empty);
+        assert_eq!(rule.on_success.as_ref().unwrap().head, Some(5));
+        assert_eq!(
+            rule.on_success.as_ref().unwrap().dedupe,
+            Some(DedupeMode::Exact)
+        );
+        assert_eq!(rule.on_failure.as_ref().unwrap().tail, Some(20));
+        assert_eq!(
+            rule.on_failure.as_ref().unwrap().dedupe,
+            Some(DedupeMode::Off)
+        );
+        assert_eq!(rule.on_failure.as_ref().unwrap().strip_empty, Some(false));
+
+        // Legacy minimal filter stays 100% backwards-compatible.
+        fs::write(
+            root.join(".justless.toml"),
+            "[[filters]]\ncommand = [\"make\"]\nomit = \"^Entering\"\n",
+        )
+        .unwrap();
+        let legacy = ws.settings().expect("legacy filter");
+        assert_eq!(legacy.filters.len(), 1);
+        assert!(!legacy.filters[0].strip_empty);
+        assert_eq!(legacy.filters[0].dedupe, None);
+        assert!(legacy.filters[0].on_success.is_none());
+        assert!(legacy.filters[0].on_failure.is_none());
+
+        // Broken regexes, empty commands, zero head/tail, and no-action rules fail at settings() load time.
+        for (toml, needle) in [
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\nomit = \"(\"\n",
+                "invalid filters.omit regex",
+            ),
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\nomit = \".*\"\n",
+                "must not match empty text",
+            ),
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\n[filters.on_failure]\nkeep = \"[\"\n",
+                "invalid filters.on_failure.keep regex",
+            ),
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\n[filters.on_success]\nhead = 0\n",
+                "head must be positive",
+            ),
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\ntail = 0\n",
+                "tail must be positive",
+            ),
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\n",
+                "needs at least one action",
+            ),
+            (
+                "[[filters]]\ncommand = [\"mytool\"]\ndedupe = \"bogus\"\n",
+                "read .justless.toml",
+            ),
+        ] {
+            fs::write(root.join(".justless.toml"), toml).unwrap();
+            let err = ws.settings().err().expect(toml);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
         }
     }
 }

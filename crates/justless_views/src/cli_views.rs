@@ -241,34 +241,37 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                 _ => None,
             }
         }
-        prog @ ("npm" | "pnpm" | "yarn") => match args {
-            ["audit", tail @ ..] => {
-                if tail.contains(&"fix")
-                    || has_flag(tail, &["--fix", "--json", "--parseable", "-p"])
-                {
-                    return None;
+        prog @ ("npm" | "pnpm" | "yarn") => {
+            let args = justless_shell::filters::js_workspace_args(prog, args)?;
+            match args {
+                ["audit", tail @ ..] => {
+                    if tail.contains(&"fix")
+                        || has_flag(tail, &["--fix", "--json", "--parseable", "-p"])
+                    {
+                        return None;
+                    }
+                    let label = match prog {
+                        "npm" => "npm audit",
+                        "pnpm" => "pnpm audit",
+                        _ => "yarn audit",
+                    };
+                    Some(ViewKind::SecurityAudit(label))
                 }
-                let label = match prog {
-                    "npm" => "npm audit",
-                    "pnpm" => "pnpm audit",
-                    _ => "yarn audit",
-                };
-                Some(ViewKind::SecurityAudit(label))
-            }
-            ["outdated", tail @ ..] => {
-                if has_flag(tail, &["--json", "--parseable", "-p"]) {
-                    return None;
+                ["outdated", tail @ ..] => {
+                    if has_flag(tail, &["--json", "--parseable", "-p"]) {
+                        return None;
+                    }
+                    let label = match prog {
+                        "npm" => "npm outdated",
+                        "pnpm" => "pnpm outdated",
+                        _ => "yarn outdated",
+                    };
+                    Some(ViewKind::Outdated(label))
                 }
-                let label = match prog {
-                    "npm" => "npm outdated",
-                    "pnpm" => "pnpm outdated",
-                    _ => "yarn outdated",
-                };
-                Some(ViewKind::Outdated(label))
+                _ => None,
             }
-            _ => None,
-        },
-        "cargo" => match args {
+        }
+        "cargo" => match justless_shell::filters::cargo_args(args) {
             ["audit", tail @ ..] => {
                 if tail.contains(&"fix") || has_flag(tail, &["--fix", "--json"]) {
                     return None;
@@ -5615,5 +5618,69 @@ Containers:
             tight.contains("X Fatal assertion in suite 01"),
             "ANNOTATIONS lost under tight budget:\n{tight}"
         );
+    }
+
+    #[test]
+    fn monorepo_workspace_and_cargo_toolchain_flags_route_into_cli_views() {
+        for (cmd, expected) in [
+            ("pnpm -F web audit", Some("security_audit")),
+            ("pnpm --filter @acme/web audit", Some("security_audit")),
+            ("pnpm -C packages/web outdated", Some("outdated")),
+            ("pnpm -r outdated", Some("outdated")),
+            ("npm -w web outdated", Some("outdated")),
+            ("npm --workspace @acme/web audit", Some("security_audit")),
+            ("npm --prefix packages/api audit", Some("security_audit")),
+            ("yarn workspace web audit", Some("security_audit")),
+            ("yarn --cwd apps/web outdated", Some("outdated")),
+            ("cargo +nightly audit", Some("security_audit")),
+            ("cargo +1.91 outdated", Some("outdated")),
+            ("uv pip freeze", Some("pip_freeze")),
+            // Unsafe/machine-formatted forms still fail closed.
+            ("pnpm -C /tmp audit", None),
+            ("pnpm -F web audit --fix", None),
+            ("npm -w web audit fix", None),
+            ("npm -w web outdated --json", None),
+            ("yarn --cwd ../outside outdated", None),
+            ("cargo +nightly audit --json", None),
+            ("cargo +nightly audit fix", None),
+            ("cargo +../bad audit", None),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(kind_tag(&words), expected, "{cmd}");
+        }
+
+        // End-to-end formatting through monorepo and toolchain invocations.
+        let mut cargo_audit = String::new();
+        for i in 0..8 {
+            let _ = write!(
+                cargo_audit,
+                "Crate:     dep-{i:02}\nVersion:   0.1.{i}\nWarning:   unmaintained\nTitle:     Unmaintained crate {i:02}\nID:        RUSTSEC-2024-{i:04}\nDependency tree:\ndep-{i:02} 0.1.{i}\n└── app 1.0.0\n\n"
+            );
+        }
+        cargo_audit.push_str(
+            "Crate:     tls-core\nVersion:   2.0.0\nTitle:     Certificate validation bypass\nID:        RUSTSEC-2026-0001\nSeverity:  9.1\nSolution:  Upgrade to >=2.0.1\nDependency tree:\ntls-core 2.0.0\n└── app 1.0.0\n\nerror: 1 vulnerability found!\nwarning: 8 allowed warnings found\n",
+        );
+        let view = format(&["cargo", "+nightly", "audit"], &cargo_audit, 1200)
+            .expect("cargo +nightly audit must compact");
+        assert!(
+            view.contains("tls-core 2.0.0 (RUSTSEC-2026-0001)"),
+            "{view}"
+        );
+        assert!(view.len() < cargo_audit.len());
+
+        let mut npm_outdated =
+            String::from("Package                 Current  Wanted  Latest  Location\n");
+        for i in 0..20 {
+            let _ = writeln!(
+                npm_outdated,
+                "pkg-minor-{i:02}            1.0.0    1.0.5   1.0.9   node_modules/pkg-minor-{i:02}"
+            );
+        }
+        npm_outdated
+            .push_str("react                   18.2.0   18.3.1  19.0.0  node_modules/react\n");
+        let outdated_view = format(&["npm", "-w", "web", "outdated"], &npm_outdated, 1200)
+            .expect("npm -w web outdated must compact");
+        assert!(outdated_view.contains("react"), "{outdated_view}");
+        assert!(outdated_view.len() < npm_outdated.len());
     }
 }

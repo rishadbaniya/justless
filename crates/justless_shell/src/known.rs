@@ -70,6 +70,12 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["ng", "lint"], &[]),
     (&["next", "build"], &[]),
     (&["next", "lint"], &[]),
+    (&["vite", "build"], &["-w", "--watch"]),
+    (&["svelte-check"], &["-w", "--watch", "--output"]),
+    (&["astro", "build"], &[]),
+    (&["astro", "check"], &["-w", "--watch"]),
+    (&["nuxt", "build"], &[]),
+    (&["tsup"], &["-w", "--watch"]),
     (&["playwright", "test"], &["--ui", "--debug", "--headed"]),
     (&["prisma", "generate"], &[]),
     (&["prisma", "validate"], &[]),
@@ -111,8 +117,15 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["uv", "sync"], &[]),
     (&["uv", "lock"], &[]),
     (&["uv", "add"], &[]),
+    (&["uv", "tree"], &[]),
     (&["uv", "pip", "install"], &[]),
     (&["uv", "pip", "list"], &[]),
+    (&["uv", "pip", "tree"], &[]),
+    (&["uv", "pip", "freeze"], &[]),
+    (
+        &["pip-audit"],
+        &["--fix", "-f", "--format", "-o", "--output"],
+    ),
     (&["poetry", "install"], &[]),
     (&["poetry", "lock"], &[]),
     (&["poetry", "update"], &[]),
@@ -236,6 +249,8 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["podman", "build"], &["--push"]),
     (&["kubectl", "describe"], &[]),
     (&["kubectl", "diff"], &[]),
+    (&["kubectl", "top"], &["-w", "--watch"]),
+    (&["kubectl", "rollout", "status"], &["-w", "--watch"]),
     (
         &["kubectl", "get", "events"],
         &["-w", "--watch", "-o", "--output"],
@@ -1187,6 +1202,62 @@ mod tests {
         ] {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert!(!routes(&words), "must not route: {rejected}");
+        }
+    }
+
+    #[test]
+    fn modern_dev_cli_tools_route_safely_and_never_auto_approve() {
+        for allowed in [
+            "vite build",
+            "npx vite build --mode staging",
+            "pnpm exec svelte-check --tsconfig ./tsconfig.json",
+            "svelte-check",
+            "astro build",
+            "astro check",
+            "nuxt build",
+            "tsup src/index.ts --dts",
+            "uv tree",
+            "uv tree --depth 2",
+            "uv pip tree",
+            "uv pip freeze",
+            "pip-audit",
+            "pip-audit -r requirements.txt",
+            "uvx pip-audit",
+            "kubectl top pods",
+            "kubectl -n prod top pods",
+            "kubectl top nodes",
+            "kubectl rollout status deploy/web",
+            "kubectl -n prod rollout status deploy/web",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+        }
+
+        for rejected in [
+            "vite build --watch",
+            "vite build -w",
+            "vite dev",
+            "svelte-check --watch",
+            "svelte-check --output machine",
+            "astro dev",
+            "astro check --watch",
+            "nuxt dev",
+            "tsup --watch",
+            "tsup -w",
+            "pip-audit --fix",
+            "pip-audit -f json",
+            "pip-audit --format=json",
+            "pip-audit -o report.json",
+            "kubectl top pods --watch",
+            "kubectl top pods -w",
+            "kubectl rollout status deploy/web -w",
+            "kubectl rollout status deploy/web --watch",
+            "kubectl rollout restart deploy/web",
+            "kubectl rollout undo deploy/web",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
         }
     }
 }

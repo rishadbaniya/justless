@@ -1555,6 +1555,8 @@ impl Capture<'_> {
             redaction: redactor.map(|r| justless_core::redact::Found::new(r.fingerprint())),
             ..Run::unfinished(archive.id(), &family, "", hook)
         };
+        let resolved_selection = selection.for_status(status);
+        let selection = resolved_selection.as_ref();
         // A file's content, as `git show REV:PATH` prints it, is no patch or commit
         // whatever it holds.
         let prints_file = justless_views::floor::prints_file(words);
@@ -1565,14 +1567,30 @@ impl Capture<'_> {
         if ends_early {
             parser.ends_early();
         }
+        let task_runner = (!lossless_only && !selection.custom && !prints_file)
+            .then(|| task_runner_kind(words))
+            .flatten();
+        let mut lint_fallback = false;
         let mut lint = if lossless_only {
             None
         } else if selection.profile == Some(justless_shell::filters::Profile::Lint) {
             Some(justless_reports::lint::Lint::new(&workspace.root))
+        } else if let Some(tool) = known_lint_tool(words) {
+            Some(justless_reports::lint::Lint::for_tool(
+                &workspace.root,
+                tool,
+            ))
+        } else if task_runner.is_some() {
+            lint_fallback = true;
+            Some(justless_reports::lint::Lint::new(&workspace.root))
         } else {
-            known_lint_tool(words)
-                .map(|tool| justless_reports::lint::Lint::for_tool(&workspace.root, tool))
+            None
         };
+        let mut js_fallback = (!lossless_only
+            && !selection.custom
+            && selection.profile.is_none()
+            && task_runner == Some(TaskRunnerKind::TestOrLint))
+        .then(justless_reports::js_tests::Scan::default);
         let mut grouping = if lossless_only {
             (!merged && origin.is_none() && !ends_early)
                 .then(|| justless_reports::gitview::View::select(words, max_bytes))
@@ -1625,6 +1643,7 @@ impl Capture<'_> {
                     parser: &mut parser,
                     selection,
                     lint: &mut lint,
+                    js_fallback: &mut js_fallback,
                     grouping: &mut grouping,
                     locations: &mut locations,
                 },
@@ -1655,6 +1674,92 @@ impl Capture<'_> {
             run.summary.cargo = None;
             run.summary.js = None;
             run.summary.xcodebuild = None;
+        }
+        if run.summary.kind.is_empty()
+            && run.produced_bytes.is_empty()
+            && let Some(js_report) = js_fallback.and_then(|scan| scan.finish())
+            && (status == 0 || !js_report.failures.is_empty())
+        {
+            run.summary.kind = "tests".into();
+            run.summary.items = js_report.summary_items();
+            run.summary.outcomes = js_report.totals.clone();
+            run.summary.js = Some(js_report);
+        }
+        let shown: usize = previews.iter().map(|(_, bytes)| bytes.len()).sum();
+        let read_stdout = |limit: u64| {
+            read_redacted_text(
+                &archive.readers[0],
+                lengths[0],
+                limit,
+                redactor,
+                secrets[0] > 0,
+            )
+        };
+        let read_pair = |check_sum: bool| {
+            read_redacted_pair(
+                &archive.readers,
+                &lengths,
+                redactor,
+                &secrets,
+                VIEW_LIMIT,
+                check_sum,
+            )
+        };
+        let polyglot_report = {
+            use justless_reports::polyglot_tests::Runner as PR;
+            if !lossless_only
+                && run.produced_bytes.is_empty()
+                && selection.profile.is_none()
+                && let Some(runner) = justless_reports::polyglot_tests::runner_for_words(words)
+                && (!merged
+                    || matches!(
+                        runner,
+                        PR::Pytest
+                            | PR::Unittest
+                            | PR::GoTest
+                            | PR::Dotnet
+                            | PR::Maven
+                            | PR::Gradle
+                            | PR::Swift
+                            | PR::Ctest
+                            | PR::Mix
+                            | PR::Deno
+                            | PR::DartTest
+                    ))
+            {
+                read_pair(true).and_then(|[out, err]| {
+                    justless_reports::polyglot_tests::format(
+                        runner,
+                        &out,
+                        &err,
+                        Some(run.status),
+                        max_bytes,
+                    )
+                })
+            } else if !lossless_only
+                && !selection.custom
+                && run.produced_bytes.is_empty()
+                && run.summary.js.is_none()
+                && (task_runner == Some(TaskRunnerKind::TestOrLint)
+                    || selection.profile == Some(justless_shell::filters::Profile::JsTests))
+            {
+                read_pair(true).and_then(|[out, err]| {
+                    auto_detect_polyglot_tests(&out, &err, run.status, max_bytes)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(poly) = &polyglot_report {
+            run.summary.kind = "tests".to_owned();
+            run.summary.items = poly
+                .items
+                .iter()
+                .map(justless_reports::polyglot_tests::FailureItem::to_summary_item)
+                .collect();
+        }
+        if lint_fallback && (run.summary.js.is_some() || polyglot_report.is_some()) {
+            lint = None;
         }
         let mut key = Sha256::new();
         for field in std::iter::once(workspace.cwd.as_os_str().as_encoded_bytes())
@@ -1698,11 +1803,20 @@ impl Capture<'_> {
             .filter(|_| status == 0 && run.produced_bytes.is_empty())
             .and_then(|lint| lint.clean(&justless_shell::filters::tool_label(args)));
         let lint = lint.and_then(|lint| {
-            lint.finish(
+            let (findings, summary) = lint.finish(
                 &justless_shell::filters::tool_label(args),
                 max_bytes,
                 previous.as_ref().map(|r| (r.id.as_str(), &r.summary)),
-            )
+            )?;
+            if lint_fallback {
+                let fitted = fit_redacted(findings.clone(), max_bytes, redactor);
+                if (fitted.len() as u64) >= run.raw_bytes
+                    || (!fit_whole.contains(&false) && fitted.len() >= shown)
+                {
+                    return None;
+                }
+            }
+            Some((findings, summary))
         });
         if let Some((_, summary)) = &lint {
             run.summary = summary.clone();
@@ -1740,7 +1854,6 @@ impl Capture<'_> {
         if let Some((_, Some(summary))) = &grouped {
             run.summary = summary.clone();
         }
-        let shown: usize = previews.iter().map(|(_, bytes)| bytes.len()).sum();
         // `cargo test` totals, structured JS/TS test reports, and `xcodebuild`
         // summaries account for every line of stdout, and of stderr when they
         // cover it, so they replace what they cover.
@@ -1818,68 +1931,6 @@ impl Capture<'_> {
                         .1
                         .windows("[output clipped.".len())
                         .any(|w| w == "[output clipped.".as_bytes())));
-        let read_stdout = |limit: u64| {
-            read_redacted_text(
-                &archive.readers[0],
-                lengths[0],
-                limit,
-                redactor,
-                secrets[0] > 0,
-            )
-        };
-        let read_pair = |check_sum: bool| {
-            read_redacted_pair(
-                &archive.readers,
-                &lengths,
-                redactor,
-                &secrets,
-                VIEW_LIMIT,
-                check_sum,
-            )
-        };
-        let polyglot_report = {
-            use justless_reports::polyglot_tests::Runner as PR;
-            if !lossless_only
-                && run.produced_bytes.is_empty()
-                && selection.profile.is_none()
-                && let Some(runner) = justless_reports::polyglot_tests::runner_for_words(words)
-                && (!merged
-                    || matches!(
-                        runner,
-                        PR::Pytest
-                            | PR::Unittest
-                            | PR::GoTest
-                            | PR::Dotnet
-                            | PR::Maven
-                            | PR::Gradle
-                            | PR::Swift
-                            | PR::Ctest
-                            | PR::Mix
-                            | PR::Deno
-                            | PR::DartTest
-                    ))
-            {
-                read_pair(true).and_then(|[out, err]| {
-                    justless_reports::polyglot_tests::format(
-                        runner,
-                        &out,
-                        &err,
-                        Some(run.status),
-                        max_bytes,
-                    )
-                })
-            } else {
-                None
-            }
-        };
-        if let Some(poly) = &polyglot_report {
-            run.summary.kind = "tests".to_owned();
-            run.summary.items = poly
-                .items
-                .iter()
-                .map(justless_reports::polyglot_tests::FailureItem::to_summary_item)
-                .collect();
-        }
         if lossless_only {
             let stdout_over_budget =
                 previews[0].1.len() > max_bytes || lengths[0] > max_bytes as u64;
@@ -2076,10 +2127,12 @@ impl Capture<'_> {
                 v.filter(|s| better(s.len()))
                     .map(|s| (s.into_bytes(), true))
             };
-            // JSON/tables reformatted for reading would break a program that parses them, so
+            // JSON/tables/CSV reformatted for reading would break a program that parses them, so
             // only output that reaches the agent directly, or that is clipped anyway, is shown
-            // as tables. A stream that fits takes a view only when it saves more than the footer.
-            let can_data = origin.is_none_or(|o| o.outline.is_none()) && (direct || !stdout_fits);
+            // as tables/CSV. A stream that fits takes a view only when it saves more than the footer.
+            let can_data = !selection.custom
+                && origin.is_none_or(|o| o.outline.is_none())
+                && (direct || !stdout_fits);
             let picked = try_rep(
                 justless_views::deptree::is_supported(words)
                     .then(|| {
@@ -2124,6 +2177,16 @@ impl Capture<'_> {
                     .then(|| {
                         read_stdout(justless_views::tableview::LIMIT as u64)
                             .and_then(|t| justless_views::tableview::format(&t, max_bytes))
+                            .filter(|v| better(v.len()))
+                            .map(|v| (v.into_bytes(), false))
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                (can_data && !prints_file)
+                    .then(|| {
+                        read_stdout(justless_views::csvview::LIMIT as u64)
+                            .and_then(|t| justless_views::csvview::format(&t, max_bytes))
                             .filter(|v| better(v.len()))
                             .map(|v| (v.into_bytes(), false))
                     })
@@ -2557,6 +2620,386 @@ fn known_lint_tool(words: &[&str]) -> Option<justless_reports::lint::Tool> {
     }
 }
 
+/// Classification of task/script runners eligible for fail-closed auto-detected
+/// lint and/or test compaction in `capture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskRunnerKind {
+    LintOnly,
+    TestOrLint,
+}
+
+fn is_task_watch_or_dev_suffix(rest: &str) -> bool {
+    rest.split([':', '-', '_', '.']).any(|part| {
+        matches!(
+            part.to_ascii_lowercase().as_str(),
+            "watch" | "ui" | "debug" | "inspect" | "interactive" | "dev" | "serve" | "headed"
+        )
+    })
+}
+
+fn is_task_lint_script(script: &str) -> bool {
+    if matches!(script, "build" | "lint" | "typecheck" | "check") {
+        return true;
+    }
+    for prefix in [
+        "build:",
+        "build-",
+        "lint:",
+        "lint-",
+        "typecheck:",
+        "typecheck-",
+        "check:",
+        "check-",
+    ] {
+        if let Some(rest) = script.strip_prefix(prefix) {
+            return !rest.is_empty() && !is_task_watch_or_dev_suffix(rest);
+        }
+    }
+    false
+}
+
+fn is_task_test_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "test" | "tests" | "check") {
+        return true;
+    }
+    for prefix in ["test:", "test-", "test_"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return !rest.is_empty() && !is_task_watch_or_dev_suffix(rest);
+        }
+    }
+    if let Some(before) = lower
+        .strip_suffix(":test")
+        .or_else(|| lower.strip_suffix("-test"))
+        .or_else(|| lower.strip_suffix("_test"))
+    {
+        return !before.is_empty();
+    }
+    false
+}
+
+fn has_task_non_display_flag(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(
+            flag,
+            "-h" | "--help"
+                | "-V"
+                | "--version"
+                | "--json"
+                | "--watch"
+                | "-w"
+                | "--ui"
+                | "--debug"
+                | "--headed"
+                | "--dry-run"
+                | "--dry"
+                | "--summarize"
+                | "--graph"
+                | "--output-format"
+                | "--formatter"
+                | "--reporter"
+        ) {
+            return true;
+        }
+        if matches!(flag, "-f" | "--format" | "-o" | "--output") {
+            let val = inline.or_else(|| iter.next()).unwrap_or("");
+            if matches!(
+                val.to_ascii_lowercase().as_str(),
+                "json" | "machine" | "machine-verbose" | "xml" | "junit" | "sarif" | "yaml"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn task_runner_kind(words: &[&str]) -> Option<TaskRunnerKind> {
+    let owned = justless_shell::wrappers::effective(words);
+    let refs: Vec<&str> = match &owned {
+        Some(w) => w.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = justless_shell::filters::unwrap_tool(&refs);
+    let (&program, args) = tool.split_first()?;
+    let base = justless_core::view_util::program_name(program);
+    match base {
+        "npm" => {
+            let rest = justless_shell::filters::js_workspace_args("npm", args)?;
+            match rest {
+                ["run", script, tail @ ..]
+                    if is_task_lint_script(script) && !has_task_non_display_flag(tail) =>
+                {
+                    Some(TaskRunnerKind::LintOnly)
+                }
+                _ => None,
+            }
+        }
+        "pnpm" | "yarn" => {
+            let rest = justless_shell::filters::js_workspace_args(base, args)?;
+            match rest {
+                ["run", script, tail @ ..] | [script, tail @ ..]
+                    if is_task_lint_script(script) && !has_task_non_display_flag(tail) =>
+                {
+                    Some(TaskRunnerKind::LintOnly)
+                }
+                _ => None,
+            }
+        }
+        "bun" => match args {
+            ["run", script, tail @ ..] | [script, tail @ ..]
+                if is_task_lint_script(script) && !has_task_non_display_flag(tail) =>
+            {
+                Some(TaskRunnerKind::LintOnly)
+            }
+            _ => None,
+        },
+        "next" | "ng" => match args {
+            ["build" | "lint", tail @ ..] if !has_task_non_display_flag(tail) => {
+                Some(TaskRunnerKind::LintOnly)
+            }
+            _ => None,
+        },
+        "vite" | "nuxt" => match args {
+            ["build", tail @ ..] if !has_task_non_display_flag(tail) => {
+                Some(TaskRunnerKind::LintOnly)
+            }
+            _ => None,
+        },
+        "astro" => match args {
+            ["build" | "check", tail @ ..] if !has_task_non_display_flag(tail) => {
+                Some(TaskRunnerKind::LintOnly)
+            }
+            _ => None,
+        },
+        "svelte-check" | "tsup" => {
+            (!has_task_non_display_flag(args)).then_some(TaskRunnerKind::LintOnly)
+        }
+        "turbo" => {
+            if has_task_non_display_flag(args) {
+                return None;
+            }
+            let rest = match args {
+                ["run", tail @ ..] => tail,
+                _ => args,
+            };
+            let mut has_test = false;
+            let mut has_lint = false;
+            let mut iter = rest.iter().copied();
+            while let Some(arg) = iter.next() {
+                if arg == "--" {
+                    break;
+                }
+                if matches!(
+                    arg,
+                    "-F" | "--filter"
+                        | "--concurrency"
+                        | "--cwd"
+                        | "--env-mode"
+                        | "--output-logs"
+                        | "--log-order"
+                        | "--log-prefix"
+                        | "--cache"
+                        | "--cache-dir"
+                        | "--framework-inference"
+                ) {
+                    iter.next();
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    continue;
+                }
+                if is_task_test_name(arg) {
+                    has_test = true;
+                } else if is_task_lint_script(arg) {
+                    has_lint = true;
+                }
+            }
+            if has_test {
+                Some(TaskRunnerKind::TestOrLint)
+            } else if has_lint {
+                Some(TaskRunnerKind::LintOnly)
+            } else {
+                None
+            }
+        }
+        "nx" => {
+            if has_task_non_display_flag(args) {
+                return None;
+            }
+            match args {
+                [sub, ..] if is_task_test_name(sub) => Some(TaskRunnerKind::TestOrLint),
+                [sub, ..] if is_task_lint_script(sub) => Some(TaskRunnerKind::LintOnly),
+                ["run", spec, ..] => {
+                    let target = spec.rsplit(':').next().unwrap_or("");
+                    if is_task_test_name(target) {
+                        Some(TaskRunnerKind::TestOrLint)
+                    } else if is_task_lint_script(target) {
+                        Some(TaskRunnerKind::LintOnly)
+                    } else {
+                        None
+                    }
+                }
+                ["run-many" | "affected", tail @ ..] => {
+                    let mut target: Option<&str> = None;
+                    let mut iter = tail.iter().copied();
+                    while let Some(arg) = iter.next() {
+                        if let Some(val) = arg
+                            .strip_prefix("--target=")
+                            .or_else(|| arg.strip_prefix("-t="))
+                            .or_else(|| arg.strip_prefix("--targets="))
+                        {
+                            target = Some(val);
+                        } else if matches!(arg, "-t" | "--target" | "--targets") {
+                            target = iter.next();
+                        }
+                    }
+                    let t = target?;
+                    if t.split(',').any(is_task_test_name) {
+                        Some(TaskRunnerKind::TestOrLint)
+                    } else if t.split(',').any(is_task_lint_script) {
+                        Some(TaskRunnerKind::LintOnly)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        "make" | "gmake" => {
+            if has_task_non_display_flag(args) {
+                return None;
+            }
+            let mut has_test = false;
+            let mut iter = args.iter().copied();
+            while let Some(arg) = iter.next() {
+                let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+                if matches!(
+                    flag,
+                    "-n" | "--just-print"
+                        | "--recon"
+                        | "-q"
+                        | "--question"
+                        | "-p"
+                        | "--print-data-base"
+                ) {
+                    return None;
+                }
+                if matches!(
+                    flag,
+                    "-C" | "--directory"
+                        | "-f"
+                        | "--file"
+                        | "--makefile"
+                        | "-I"
+                        | "--include-dir"
+                        | "-o"
+                        | "-W"
+                        | "--eval"
+                        | "-O"
+                ) && !arg.contains('=')
+                {
+                    iter.next();
+                    continue;
+                }
+                if !arg.starts_with('-') && !arg.contains('=') && is_task_test_name(arg) {
+                    has_test = true;
+                }
+            }
+            Some(if has_test {
+                TaskRunnerKind::TestOrLint
+            } else {
+                TaskRunnerKind::LintOnly
+            })
+        }
+        "just" | "task" => {
+            if has_task_non_display_flag(args) {
+                return None;
+            }
+            let mut has_test = false;
+            let mut iter = args.iter().copied();
+            while let Some(arg) = iter.next() {
+                if arg == "--" {
+                    break;
+                }
+                let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+                if matches!(
+                    flag,
+                    "-n" | "-l"
+                        | "--list"
+                        | "--list-all"
+                        | "-a"
+                        | "--summary"
+                        | "--dump"
+                        | "--evaluate"
+                        | "--show"
+                        | "--choose"
+                        | "--fmt"
+                        | "--init"
+                        | "--status"
+                ) {
+                    return None;
+                }
+                if matches!(
+                    flag,
+                    "-f" | "--justfile"
+                        | "-d"
+                        | "--working-directory"
+                        | "-t"
+                        | "--taskfile"
+                        | "--dir"
+                        | "--set"
+                ) && !arg.contains('=')
+                {
+                    iter.next();
+                    continue;
+                }
+                if !arg.starts_with('-') && !arg.contains('=') && is_task_test_name(arg) {
+                    has_test = true;
+                }
+            }
+            Some(if has_test {
+                TaskRunnerKind::TestOrLint
+            } else {
+                TaskRunnerKind::LintOnly
+            })
+        }
+        _ => None,
+    }
+}
+
+fn auto_detect_polyglot_tests(
+    stdout: &str,
+    stderr: &str,
+    status: i32,
+    max_bytes: usize,
+) -> Option<justless_reports::polyglot_tests::CompactReport> {
+    use justless_reports::polyglot_tests::Runner as PR;
+    const RUNNERS: &[PR] = &[
+        PR::Pytest,
+        PR::Unittest,
+        PR::GoTest,
+        PR::Dotnet,
+        PR::Maven,
+        PR::Gradle,
+        PR::Swift,
+        PR::Ctest,
+        PR::Mix,
+        PR::Deno,
+        PR::DartTest,
+    ];
+    RUNNERS.iter().find_map(|&runner| {
+        justless_reports::polyglot_tests::format(runner, stdout, stderr, Some(status), max_bytes)
+    })
+}
+
 /// Stdout shown as JSON tables or compact JSON, optionally clipped at whole
 /// lines to `max_bytes` (or unclipped bijective lossless when `max_bytes` is
 /// `None`), when a view is smaller and decodes to the same data. See `jsonview`.
@@ -2721,6 +3164,7 @@ struct Observers<'a> {
     parser: &'a mut Parser,
     selection: &'a justless_shell::filters::Selection,
     lint: &'a mut Option<justless_reports::lint::Lint>,
+    js_fallback: &'a mut Option<justless_reports::js_tests::Scan>,
     grouping: &'a mut Option<Grouping>,
     locations: &'a mut Locations,
 }
@@ -2751,6 +3195,7 @@ fn scan(
         parser,
         selection,
         lint,
+        js_fallback,
         grouping,
         locations,
     } = observers;
@@ -2805,6 +3250,13 @@ fn scan(
         filter.observe(&text, line_no);
         if let Some(lint) = lint.as_mut() {
             lint.observe(&text, line_no, stream);
+        }
+        if let Some(js) = js_fallback.as_mut() {
+            if text.len() >= SCAN_LINE_LIMIT || text.contains('\0') {
+                **js_fallback = None;
+            } else {
+                js.observe(text.trim_end_matches('\n'), line_no, stream);
+            }
         }
         if matches!(stream, Stream::Stdout) {
             parser.observe(&text, line_no);
@@ -2951,7 +3403,7 @@ fn scan(
     // other lines still do not fit, the ordinary preview, which puts failures
     // before warnings (and now omits progress lines from head/tail too), is shown.
     if !lossless_only
-        && let Some((filtered, whole)) = filter.finish()
+        && let Some((filtered, whole)) = filter.finish(run.status)
         && (filtered.len() < preview.len() || truncated && filtered.len() <= max_bytes)
         && (whole || !selection.built_in)
     {
@@ -5559,6 +6011,521 @@ done"#,
                 "2026-11-26T10:00:01.000Z INFO 同期完了✨ node=α\n[similar line repeated 7 more time(s) with different timestamps]\n"
             ),
             "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_capture_mode_compacts_csv_via_csvview_and_fails_closed_on_prose() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        assert!(!ws.settings().unwrap().lossless_only);
+
+        // 1. Tier 1 bijective CSV compaction under budget (default mode, not lossless_only).
+        let mut csv_t1 = String::from("id,service,region,env,status\n");
+        for i in 1..=25 {
+            csv_t1.push_str(&format!(
+                "{i},\"api-{i:02}\",\"us-east-1\",\"prod\",\"ok\"\n"
+            ));
+        }
+        assert!(csv_t1.len() < 4096);
+        let origin_t1 = Origin {
+            command: "export-csv --small".into(),
+            label: "export-csv".into(),
+            note: String::new(),
+            outline: None,
+        };
+        let args = vec![OsString::from("export-csv")];
+        let rec_t1 = record_cut(
+            &ws,
+            &args,
+            csv_t1.as_bytes(),
+            0,
+            4096,
+            "csv-default-t1",
+            (&origin_t1, &[], false),
+        )
+        .unwrap();
+        let shown_t1 = String::from_utf8(rec_t1.previews[0].1.clone()).unwrap();
+        assert_eq!(rec_t1.run.replaced.as_deref(), Some("stdout"));
+        assert!(shown_t1.len() + 64 < csv_t1.len(), "{shown_t1}");
+        assert!(
+            shown_t1.contains("region=us-east-1") && shown_t1.contains("env=prod"),
+            "expected constant columns hoisted in Tier 1:\n{shown_t1}"
+        );
+        assert!(
+            shown_t1.contains("api-01") && shown_t1.contains("api-25"),
+            "Tier 1 must preserve every row:\n{shown_t1}"
+        );
+
+        // 2. Tier 2 bounded CSV compaction over budget preserves exact [stdout:A-B] pointer.
+        let mut csv_t2 = String::from("id,service,region,env,latency_ms,status\n");
+        for i in 1..=200 {
+            csv_t2.push_str(&format!(
+                "{i},\"api-{i:03}\",\"us-east-1\",\"prod\",{},\"ok\"\n",
+                10 + (i % 50)
+            ));
+        }
+        assert!(csv_t2.len() > 2048);
+        let origin_t2 = Origin {
+            command: "export-csv --large".into(),
+            label: "export-csv".into(),
+            note: String::new(),
+            outline: None,
+        };
+        let rec_t2 = record_cut(
+            &ws,
+            &args,
+            csv_t2.as_bytes(),
+            0,
+            1536,
+            "csv-default-t2",
+            (&origin_t2, &[], false),
+        )
+        .unwrap();
+        let shown_t2 = String::from_utf8(rec_t2.previews[0].1.clone()).unwrap();
+        assert_eq!(rec_t2.run.replaced.as_deref(), Some("stdout"));
+        assert!(shown_t2.len() <= 1536, "len={}: {shown_t2}", shown_t2.len());
+        assert!(shown_t2.contains("[CSV 200 rows"), "{shown_t2}");
+        assert!(shown_t2.contains("[stdout:"), "{shown_t2}");
+
+        // 3. Non-CSV prose fails closed untouched.
+        let prose = "The quick brown fox jumps over the lazy dog, and then rests.\n".repeat(12);
+        let origin_prose = Origin {
+            command: "emit-prose".into(),
+            label: "emit-prose".into(),
+            note: String::new(),
+            outline: None,
+        };
+        let rec_prose = record_cut(
+            &ws,
+            &[OsString::from("emit-prose")],
+            prose.as_bytes(),
+            0,
+            4096,
+            "csv-default-prose",
+            (&origin_prose, &[], false),
+        )
+        .unwrap();
+        assert_eq!(rec_prose.run.replaced, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_runners_auto_detect_lint_and_test_reports_and_fail_closed_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+
+        // `just` and `task` stay unrouted in hooks while still recognized by capture's task runner fallback.
+        assert!(!justless_shell::known::routes(&["just", "lint"]));
+        assert!(!justless_shell::known::routes(&["task", "test"]));
+        assert_eq!(justless_shell::filters::profile(&["just", "lint"]), None);
+        assert_eq!(justless_shell::filters::profile(&["task", "test"]), None);
+        assert_eq!(
+            task_runner_kind(&["just", "lint"]),
+            Some(TaskRunnerKind::LintOnly)
+        );
+        assert_eq!(
+            task_runner_kind(&["task", "test"]),
+            Some(TaskRunnerKind::TestOrLint)
+        );
+
+        // 1. `pnpm lint` auto-detects ESLint findings and groups them by rule.
+        let mut eslint_out = String::from("\n/repo/src/a.ts\n");
+        for i in 1..=20 {
+            eslint_out.push_str(&format!(
+                "  {i}:5  error  'x{i}' is assigned a value but never used  @typescript-eslint/no-unused-vars\n"
+            ));
+        }
+        eslint_out.push_str("\n✖ 20 problems (20 errors, 0 warnings)\n");
+        let rec_lint = record_cut(
+            &ws,
+            &[OsString::from("pnpm"), OsString::from("lint")],
+            eslint_out.as_bytes(),
+            1,
+            4096,
+            "task-lint",
+            (
+                &Origin {
+                    command: "pnpm lint".into(),
+                    label: "pnpm lint".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(
+            rec_lint.report,
+            "pnpm lint must produce grouped lint report"
+        );
+        let lint_shown = std::str::from_utf8(&rec_lint.previews[0].1).unwrap();
+        assert!(lint_shown.len() < eslint_out.len(), "{lint_shown}");
+        assert!(
+            lint_shown.contains("@typescript-eslint/no-unused-vars ×20"),
+            "{lint_shown}"
+        );
+        assert!(lint_shown.contains("[stdout:"), "{lint_shown}");
+
+        // 2. `npm run typecheck` auto-detects `tsc` diagnostics and groups them by TS code.
+        let mut tsc_out = String::from("\n> app@1.0.0 typecheck\n> tsc --noEmit\n\n");
+        for i in 1..=18 {
+            tsc_out.push_str(&format!(
+                "src/mod_{i:02}.ts({i},5): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            ));
+        }
+        let rec_tsc = record_cut(
+            &ws,
+            &[
+                OsString::from("npm"),
+                OsString::from("run"),
+                OsString::from("typecheck"),
+            ],
+            tsc_out.as_bytes(),
+            2,
+            4096,
+            "task-tsc",
+            (
+                &Origin {
+                    command: "npm run typecheck".into(),
+                    label: "npm run typecheck".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(rec_tsc.report, "npm run typecheck must group tsc findings");
+        let tsc_shown = std::str::from_utf8(&rec_tsc.previews[0].1).unwrap();
+        assert!(tsc_shown.len() < tsc_out.len(), "{tsc_shown}");
+        assert!(tsc_shown.contains("TS2322 ×18"), "{tsc_shown}");
+
+        // 3. `turbo run test` auto-detects Vitest output into a structured test report.
+        let mut vitest_out =
+            String::from("• Packages in scope: @acme/web\n• Running test in 1 packages\n\n");
+        for i in 1..=35 {
+            vitest_out.push_str(&format!(" ✓ src/mod_{i:02}.test.ts (4 tests) 10ms\n"));
+        }
+        vitest_out.push_str(concat!(
+            " ❯ src/checkout.test.ts (2 tests | 1 failed) 15ms\n",
+            "   × applies coupon discount 4ms\n",
+            "\n",
+            " FAIL  src/checkout.test.ts > applies coupon discount\n",
+            "AssertionError: expected 100 to be 80\n",
+            " ❯ src/checkout.test.ts:24:17\n",
+            "\n",
+            " Test Files  1 failed | 35 passed (36)\n",
+            "      Tests  1 failed | 141 passed (142)\n",
+            "   Duration  1.84s\n",
+        ));
+        let rec_turbo = record_cut(
+            &ws,
+            &[
+                OsString::from("turbo"),
+                OsString::from("run"),
+                OsString::from("test"),
+            ],
+            vitest_out.as_bytes(),
+            1,
+            4096,
+            "task-turbo-test",
+            (
+                &Origin {
+                    command: "turbo run test".into(),
+                    label: "turbo run".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(
+            rec_turbo.report,
+            "turbo run test must compact Vitest report"
+        );
+        let turbo_shown = std::str::from_utf8(&rec_turbo.previews[0].1).unwrap();
+        assert!(turbo_shown.len() < vitest_out.len(), "{turbo_shown}");
+        assert!(
+            turbo_shown.contains("applies coupon discount"),
+            "{turbo_shown}"
+        );
+        assert!(
+            turbo_shown.contains("Test Files  1 failed | 35 passed (36)"),
+            "{turbo_shown}"
+        );
+        assert!(turbo_shown.contains("[stdout:"), "{turbo_shown}");
+
+        // 4. `nx test` running pytest auto-detects polyglot pytest output.
+        let mut pytest_out = String::from(
+            "============================= test session starts ==============================\n",
+        );
+        for i in 1..=40 {
+            pytest_out.push_str(&format!("tests/test_api.py::test_endpoint_{i:02} PASSED\n"));
+        }
+        pytest_out.push_str(concat!(
+            "tests/test_billing.py::test_charge FAILED\n",
+            "=================================== FAILURES ===================================\n",
+            "_________________________________ test_charge __________________________________\n",
+            "tests/test_billing.py:18: AssertionError: assert 500 == 200\n",
+            "=========================== short test summary info ============================\n",
+            "FAILED tests/test_billing.py::test_charge - AssertionError: assert 500 == 200\n",
+            "========================= 1 failed, 40 passed in 0.42s =========================\n",
+        ));
+        let rec_nx = record_cut(
+            &ws,
+            &[
+                OsString::from("nx"),
+                OsString::from("test"),
+                OsString::from("api"),
+            ],
+            pytest_out.as_bytes(),
+            1,
+            4096,
+            "task-nx-pytest",
+            (
+                &Origin {
+                    command: "nx test api".into(),
+                    label: "nx test".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(rec_nx.report, "nx test must compact pytest report");
+        let nx_shown = std::str::from_utf8(&rec_nx.previews[0].1).unwrap();
+        assert!(nx_shown.len() < pytest_out.len(), "{nx_shown}");
+        assert!(nx_shown.contains("test_charge"), "{nx_shown}");
+        assert!(nx_shown.contains("[stdout:"), "{nx_shown}");
+
+        // 4b. `npm run test:unit` routes through Profile::JsTests -> structured Jest report.
+        let mut jest_out = String::new();
+        for i in 1..=30 {
+            jest_out.push_str(&format!("PASS src/unit_{i:02}.test.ts\n"));
+        }
+        jest_out.push_str(
+            "\nTest Suites: 30 passed, 30 total\nTests:       90 passed, 90 total\nSnapshots:   0 total\nTime:        1.12 s\n",
+        );
+        let rec_unit = record_cut(
+            &ws,
+            &[
+                OsString::from("npm"),
+                OsString::from("run"),
+                OsString::from("test:unit"),
+            ],
+            jest_out.as_bytes(),
+            0,
+            4096,
+            "task-npm-test-unit",
+            (
+                &Origin {
+                    command: "npm run test:unit".into(),
+                    label: "npm run".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(
+            rec_unit.report,
+            "npm run test:unit must compact Jest report"
+        );
+        let unit_shown = std::str::from_utf8(&rec_unit.previews[0].1).unwrap();
+        assert!(unit_shown.len() < jest_out.len(), "{unit_shown}");
+        assert!(
+            unit_shown.contains("Test Suites: 30 passed, 30 total"),
+            "{unit_shown}"
+        );
+
+        // 5. Unrecognized output from a task runner fails closed untouched.
+        let plain = "Running custom build step...\nWrote dist/bundle.js\nDone in 0.4s\n";
+        let rec_plain = record_cut(
+            &ws,
+            &[OsString::from("pnpm"), OsString::from("build")],
+            plain.as_bytes(),
+            0,
+            4096,
+            "task-plain",
+            (
+                &Origin {
+                    command: "pnpm build".into(),
+                    label: "pnpm build".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(!rec_plain.report);
+        assert_eq!(rec_plain.previews[0].1, plain.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_filters_enforce_exit_code_outcomes_and_never_mask_failures_with_on_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        fs::write(
+            ws.root.join(".justless.toml"),
+            r#"
+[[filters]]
+command = ["mytool"]
+omit = "^DEBUG "
+on_empty = "all green"
+
+[filters.on_success]
+head = 2
+
+[filters.on_failure]
+tail = 2
+"#,
+        )
+        .unwrap();
+
+        let args = vec![
+            OsString::from("uv"),
+            OsString::from("run"),
+            OsString::from("mytool"),
+        ];
+
+        // 1. Exit 0 with only omitted lines emits base `on_empty`.
+        let only_debug = "DEBUG step 1\nDEBUG step 2\nDEBUG step 3\nDEBUG step 4\n";
+        let ok_empty = record_cut(
+            &ws,
+            &args,
+            only_debug.as_bytes(),
+            0,
+            4096,
+            "filter-ok-empty",
+            (
+                &Origin {
+                    command: "uv run mytool".into(),
+                    label: "uv run".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&ok_empty.previews[0].1).unwrap(),
+            "all green\n"
+        );
+
+        // 2. Exit 1 with only omitted lines suppresses base `on_empty` and shows raw output.
+        let fail_empty = record_cut(
+            &ws,
+            &args,
+            only_debug.as_bytes(),
+            1,
+            4096,
+            "filter-fail-empty",
+            (
+                &Origin {
+                    command: "uv run mytool".into(),
+                    label: "uv run".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let fail_empty_text = std::str::from_utf8(&fail_empty.previews[0].1).unwrap();
+        assert!(
+            !fail_empty_text.contains("all green"),
+            "nonzero exit must never emit base on_empty:\n{fail_empty_text}"
+        );
+        assert!(
+            fail_empty_text.contains("DEBUG step 1"),
+            "failing output must stay visible:\n{fail_empty_text}"
+        );
+
+        // 3. Exit 0 vs exit 1 applies `on_success.head` vs `on_failure.tail`.
+        let mut many_lines = String::new();
+        for i in 1..=12 {
+            many_lines.push_str(&format!(
+                "payload line {i:02} with plenty of context text\n"
+            ));
+        }
+        let ok_head = record_cut(
+            &ws,
+            &args,
+            many_lines.as_bytes(),
+            0,
+            4096,
+            "filter-ok-head",
+            (
+                &Origin {
+                    command: "uv run mytool".into(),
+                    label: "uv run".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let ok_head_text = std::str::from_utf8(&ok_head.previews[0].1).unwrap();
+        assert!(
+            ok_head_text.contains("payload line 01") && ok_head_text.contains("payload line 02"),
+            "{ok_head_text}"
+        );
+        assert!(!ok_head_text.contains("payload line 12"), "{ok_head_text}");
+        assert!(
+            ok_head_text.contains("[… 10 more lines omitted …]"),
+            "{ok_head_text}"
+        );
+
+        let fail_tail = record_cut(
+            &ws,
+            &args,
+            many_lines.as_bytes(),
+            1,
+            4096,
+            "filter-fail-tail",
+            (
+                &Origin {
+                    command: "uv run mytool".into(),
+                    label: "uv run".into(),
+                    note: String::new(),
+                    outline: None,
+                },
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let fail_tail_text = std::str::from_utf8(&fail_tail.previews[0].1).unwrap();
+        assert!(
+            fail_tail_text.contains("payload line 11")
+                && fail_tail_text.contains("payload line 12"),
+            "{fail_tail_text}"
+        );
+        assert!(
+            !fail_tail_text.contains("payload line 01"),
+            "{fail_tail_text}"
+        );
+        assert!(
+            fail_tail_text.contains("[… 10 earlier lines omitted …]"),
+            "{fail_tail_text}"
         );
     }
 }

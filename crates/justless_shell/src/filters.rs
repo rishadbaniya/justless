@@ -872,13 +872,12 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         }
         ("docker" | "podman", ["compose", rest @ ..]) => match compose_subcommand(rest)? {
             ["ps", tail @ ..]
-                if program == "docker"
-                    && display_options(
-                        tail,
-                        &["-a", "--all", "--no-trunc", "--orphans"],
-                        &["--status", "--filter"],
-                        true,
-                    ) =>
+                if display_options(
+                    tail,
+                    &["-a", "--all", "--no-trunc", "--orphans"],
+                    &["--status", "--filter"],
+                    true,
+                ) =>
             {
                 Some(Profile::ComposeContainers)
             }
@@ -943,6 +942,16 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         }
         ("pnpm" | "npm" | "yarn", rest) => match js_workspace_args(program, rest)? {
             sub @ (["test", ..] | ["run", "test", ..]) if js_display(sub) => Some(Profile::JsTests),
+            sub @ ["run", script, ..] if is_js_test_script(script) && js_display(sub) => {
+                Some(Profile::JsTests)
+            }
+            sub @ [script, ..]
+                if matches!(program, "pnpm" | "yarn")
+                    && is_js_test_script(script)
+                    && js_display(sub) =>
+            {
+                Some(Profile::JsTests)
+            }
             _ => None,
         },
         ("bun", ["test", ..] | ["run", "test", ..])
@@ -950,6 +959,11 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         | ("vitest", ["run", ..])
         | ("node", ["--test", ..])
             if js_display(args) =>
+        {
+            Some(Profile::JsTests)
+        }
+        ("bun", ["run", script, ..] | [script, ..])
+            if is_js_test_script(script) && js_display(args) =>
         {
             Some(Profile::JsTests)
         }
@@ -967,6 +981,27 @@ pub fn profile(words: &[&str]) -> Option<Profile> {
         }
         _ => None,
     }
+}
+
+/// Whether `script` names a JS test script variant such as `test:unit`,
+/// `test:e2e`, `test-unit`, or `test-integration` (never watch/interactive/UI).
+fn is_js_test_script(script: &str) -> bool {
+    let Some(rest) = script
+        .strip_prefix("test:")
+        .or_else(|| script.strip_prefix("test-"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+        && !rest.split([':', '-', '_', '.']).any(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "watch" | "ui" | "debug" | "inspect" | "interactive" | "dev" | "serve" | "headed"
+            )
+        })
 }
 
 fn js_display(args: &[&str]) -> bool {
@@ -2189,7 +2224,13 @@ pub fn approvable(words: &[&str]) -> bool {
             )
         }),
         "oxlint" => !args.iter().any(|arg| flag_name(arg).starts_with("--fix")),
-        "pnpm" | "npm" | "yarn" => js_workspace_args(program, args).is_some(),
+        // Only standard `test` / `run test` scripts auto-approve; custom
+        // `test:*` / `test-*` package scripts always run only when asked.
+        "pnpm" | "npm" | "yarn" => matches!(
+            js_workspace_args(program, args),
+            Some(["test", ..] | ["run", "test", ..])
+        ),
+        "bun" => matches!(args, ["test", ..] | ["run", "test", ..]),
         "docker" | "podman" => {
             args.first() != Some(&"compose") || compose_subcommand(&args[1..]).is_some()
         }
@@ -2601,8 +2642,11 @@ fn local_argument(arg: &str) -> bool {
         && !is_local_value(chars.as_str()))
 }
 
-pub use justless_core::workspace::{CompiledRule, ReplaceRule, Rule};
+pub use justless_core::workspace::{
+    CompiledOutcome, CompiledRule, DedupeMode, OutcomeRule, ReplaceRule, Rule,
+};
 
+#[derive(Clone)]
 pub struct Selection {
     pub profile: Option<Profile>,
     pub omit: Option<Regex>,
@@ -2610,44 +2654,71 @@ pub struct Selection {
     pub replace: Vec<(Regex, String)>,
     pub max_line_bytes: Option<usize>,
     pub on_empty: Option<String>,
+    pub dedupe: DedupeMode,
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
+    pub strip_empty: bool,
+    pub on_success: Option<CompiledOutcome>,
+    pub on_failure: Option<CompiledOutcome>,
     /// Whether `omit` holds a tool's built-in progress lines, not a rule from the
     /// settings. Such a preview replaces the ordinary one only when it shows
     /// every other line.
     pub built_in: bool,
+    /// Whether a project or user `[[filters]]` rule matched this command.
+    pub custom: bool,
+    /// Whether `on_empty` came explicitly from an `on_failure` sub-table (so it
+    /// is permitted to emit on a nonzero exit status).
+    pub on_empty_on_failure: bool,
 }
 
 impl Selection {
     pub fn for_run(args: &[OsString], rules: &[Rule]) -> Result<Self> {
         let raw: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
         let slice = crate::wrappers::hook_effective_slice(&raw).unwrap_or(&raw);
-        let normalized_vec;
-        let words: &[&str] = match slice.first() {
-            Some(&first)
-                if first == ".." || first.as_bytes().iter().any(|&b| b == b'/' || b == b'\\') =>
-            {
-                let mut v = slice.to_vec();
-                v[0] = Path::new(first)
-                    .file_name()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("");
-                normalized_vec = v;
-                &normalized_vec
+        fn normalize_first<'a>(input: &[&'a str]) -> Option<Vec<&'a str>> {
+            match input.first() {
+                Some(&first)
+                    if first == ".."
+                        || first.as_bytes().iter().any(|&b| b == b'/' || b == b'\\') =>
+                {
+                    let mut v = input.to_vec();
+                    v[0] = Path::new(first)
+                        .file_name()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or("");
+                    Some(v)
+                }
+                _ => None,
             }
-            _ => slice,
+        }
+        let normalized_vec = normalize_first(slice);
+        let words: &[&str] = normalized_vec.as_deref().unwrap_or(slice);
+        let unwrapped_raw = unwrap_tool(words);
+        let unwrapped_vec = normalize_first(unwrapped_raw);
+        let unwrapped: &[&str] = unwrapped_vec.as_deref().unwrap_or(unwrapped_raw);
+        let matches_prefix = |haystack: &[&str], prefix: &[String]| {
+            haystack.len() >= prefix.len()
+                && haystack
+                    .iter()
+                    .zip(prefix)
+                    .all(|(word, expected)| *word == expected.as_str())
         };
         let rule = rules
             .iter()
-            .filter(|r| {
-                words.len() >= r.command.len()
-                    && words
-                        .iter()
-                        .zip(&r.command)
-                        .all(|(word, expected)| *word == expected.as_str())
+            .filter_map(|r| {
+                if matches_prefix(words, &r.command) {
+                    Some((r, r.command.len(), 1u8))
+                } else if unwrapped != words && matches_prefix(unwrapped, &r.command) {
+                    Some((r, r.command.len(), 0u8))
+                } else {
+                    None
+                }
             })
-            .max_by_key(|r| r.command.len());
+            .max_by_key(|&(_, len, direct)| (len, direct))
+            .map(|(r, _, _)| r);
         // A rule from the settings replaces the tool's built-in progress lines.
-        let (compiled, built_in) = match rule {
-            Some(rule) => (rule.compile()?, false),
+        let (compiled, built_in, custom) = match rule {
+            Some(rule) => (rule.compile()?, false, true),
             None => {
                 let omit = crate::known::progress(words)
                     .map(Regex::new)
@@ -2661,8 +2732,15 @@ impl Selection {
                         replace: Vec::new(),
                         max_line_bytes: None,
                         on_empty: None,
+                        dedupe: DedupeMode::Off,
+                        head: None,
+                        tail: None,
+                        strip_empty: false,
+                        on_success: None,
+                        on_failure: None,
                     },
                     built_in,
+                    false,
                 )
             }
         };
@@ -2673,8 +2751,92 @@ impl Selection {
             replace: compiled.replace,
             max_line_bytes: compiled.max_line_bytes,
             on_empty: compiled.on_empty,
+            dedupe: compiled.dedupe,
+            head: compiled.head,
+            tail: compiled.tail,
+            strip_empty: compiled.strip_empty,
+            on_success: compiled.on_success,
+            on_failure: compiled.on_failure,
             built_in,
+            custom,
+            on_empty_on_failure: false,
         })
+    }
+
+    /// Resolve exit-code-specific overrides (`on_success` when `status == 0`,
+    /// `on_failure` when `status != 0`). On nonzero exit, a base-level
+    /// `on_empty` is suppressed unless explicitly configured under `on_failure`.
+    pub fn for_status(&self, status: i32) -> Cow<'_, Self> {
+        if !self.custom {
+            return Cow::Borrowed(self);
+        }
+        let outcome = if status == 0 {
+            self.on_success.as_ref()
+        } else {
+            self.on_failure.as_ref()
+        };
+        let (on_empty, on_empty_on_failure) = if status == 0 {
+            (
+                outcome
+                    .and_then(|o| o.on_empty.clone())
+                    .or_else(|| self.on_empty.clone()),
+                false,
+            )
+        } else {
+            let explicit = outcome.and_then(|o| o.on_empty.clone());
+            let flag = explicit.is_some();
+            (explicit, flag)
+        };
+        let resolved = match outcome {
+            Some(sub) => Self {
+                profile: self.profile,
+                omit: sub.omit.clone().or_else(|| self.omit.clone()),
+                keep: sub.keep.clone().or_else(|| self.keep.clone()),
+                replace: sub.replace.clone().unwrap_or_else(|| self.replace.clone()),
+                max_line_bytes: sub.max_line_bytes.or(self.max_line_bytes),
+                on_empty,
+                dedupe: sub.dedupe.unwrap_or(self.dedupe),
+                head: sub.head.or(self.head),
+                tail: sub.tail.or(self.tail),
+                strip_empty: sub.strip_empty.unwrap_or(self.strip_empty),
+                on_success: None,
+                on_failure: None,
+                built_in: self.built_in,
+                custom: self.custom,
+                on_empty_on_failure,
+            },
+            None => Self {
+                profile: self.profile,
+                omit: self.omit.clone(),
+                keep: self.keep.clone(),
+                replace: self.replace.clone(),
+                max_line_bytes: self.max_line_bytes,
+                on_empty,
+                dedupe: self.dedupe,
+                head: self.head,
+                tail: self.tail,
+                strip_empty: self.strip_empty,
+                on_success: None,
+                on_failure: None,
+                built_in: self.built_in,
+                custom: self.custom,
+                on_empty_on_failure,
+            },
+        };
+        Cow::Owned(resolved)
+    }
+
+    /// Whether any line-level filter or profile is active on this selection.
+    pub fn has_line_filter(&self) -> bool {
+        self.omit.is_some()
+            || self.keep.is_some()
+            || !self.replace.is_empty()
+            || self.max_line_bytes.is_some()
+            || self.dedupe != DedupeMode::Off
+            || self.head.is_some()
+            || self.tail.is_some()
+            || self.strip_empty
+            || matches!(self.profile, Some(Profile::JsTests | Profile::Logs))
     }
 }
 
@@ -2687,6 +2849,10 @@ pub struct LineFilter<'a> {
     evidence: String,
     tail: std::collections::VecDeque<String>,
     tail_bytes: usize,
+    window_head: Vec<(usize, String)>,
+    window_head_bytes: usize,
+    window_tail: std::collections::VecDeque<(usize, String)>,
+    window_tail_bytes: usize,
     retained: usize,
     omitted: usize,
     duplicate: usize,
@@ -2706,6 +2872,10 @@ impl<'a> LineFilter<'a> {
             evidence: String::new(),
             tail: Default::default(),
             tail_bytes: 0,
+            window_head: Vec::new(),
+            window_head_bytes: 0,
+            window_tail: Default::default(),
+            window_tail_bytes: 0,
             retained: 0,
             omitted: 0,
             duplicate: 0,
@@ -2718,13 +2888,7 @@ impl<'a> LineFilter<'a> {
     }
 
     pub fn observe(&mut self, text: &str, n: usize) {
-        if self.invalid
-            || (self.config.omit.is_none()
-                && self.config.keep.is_none()
-                && self.config.replace.is_empty()
-                && self.config.max_line_bytes.is_none()
-                && !matches!(self.config.profile, Some(Profile::JsTests | Profile::Logs)))
-        {
+        if self.invalid || !self.config.has_line_filter() {
             return;
         }
         if text.len() >= 256 * 1024 || text.contains(['\0', '\u{fffd}']) {
@@ -2732,13 +2896,16 @@ impl<'a> LineFilter<'a> {
             return;
         }
         let line = text.trim();
+        if self.config.strip_empty && line.is_empty() {
+            self.omitted += 1;
+            return;
+        }
         let js = self.config.profile == Some(Profile::JsTests);
         let error = diagnostic(line);
         let context = n <= self.evidence_until;
         if error {
             self.evidence_until = n.saturating_add(4);
         }
-        let log_key = (self.config.profile == Some(Profile::Logs)).then(|| log_dedup_key(line));
         if !error && !context {
             let success = js
                 && (line.starts_with("PASS ")
@@ -2757,38 +2924,45 @@ impl<'a> LineFilter<'a> {
                 self.last.clear();
                 return;
             }
-            if let Some(key) = log_key
-                && !key.is_empty()
-                && key == self.last
-            {
-                self.duplicate += 1;
-                return;
-            }
-        }
-        if let Some(key) = log_key {
-            self.last.clear();
-            self.last.push_str(key);
         }
         let mut owned: Cow<'_, str> = Cow::Borrowed(text);
+        let mut replaced_changed = false;
         if !self.config.replace.is_empty() {
             let has_nl = owned.ends_with('\n');
             let body = owned.strip_suffix('\n').unwrap_or(&owned);
             let mut current: Cow<'_, str> = Cow::Borrowed(body);
-            let mut changed = false;
             for (re, with) in &self.config.replace {
                 if let Cow::Owned(replaced) = re.replace_all(&current, with.as_str()) {
                     current = Cow::Owned(replaced);
-                    changed = true;
+                    replaced_changed = true;
                 }
             }
-            if changed {
+            if replaced_changed {
                 let mut rebuilt = current.into_owned();
                 if has_nl {
                     rebuilt.push('\n');
                 }
                 owned = Cow::Owned(rebuilt);
-                self.transformed += 1;
             }
+        }
+        let dedup_key: Option<Cow<'_, str>> = match self.config.dedupe {
+            DedupeMode::Normalized => Some(normalized_dedup_key(owned.trim())),
+            DedupeMode::Exact => Some(Cow::Borrowed(owned.trim())),
+            DedupeMode::Off if self.config.profile == Some(Profile::Logs) => {
+                Some(Cow::Borrowed(log_dedup_key(owned.trim())))
+            }
+            DedupeMode::Off => None,
+        };
+        if let Some(key) = dedup_key {
+            if !error && !context && !key.is_empty() && key.as_ref() == self.last {
+                self.duplicate += 1;
+                return;
+            }
+            self.last.clear();
+            self.last.push_str(key.as_ref());
+        }
+        if replaced_changed {
+            self.transformed += 1;
         }
         if let Some(max_line) = self.config.max_line_bytes {
             let has_nl = owned.ends_with('\n');
@@ -2807,6 +2981,30 @@ impl<'a> LineFilter<'a> {
         }
         let shown = owned.as_ref();
         self.retained += 1;
+        let retained_idx = self.retained;
+        if self.config.head.is_some() || self.config.tail.is_some() {
+            let window_cap = self.limit.max(4096);
+            if let Some(head_limit) = self.config.head
+                && self.window_head.len() < head_limit
+                && self.window_head_bytes + shown.len() <= window_cap
+            {
+                self.window_head_bytes += shown.len();
+                self.window_head.push((retained_idx, shown.to_owned()));
+            }
+            if let Some(tail_limit) = self.config.tail {
+                let mut item = String::new();
+                append(&mut item, shown, self.limit);
+                if !item.is_empty() {
+                    self.window_tail_bytes += item.len();
+                    self.window_tail.push_back((retained_idx, item));
+                    while self.window_tail.len() > tail_limit
+                        || (self.window_tail.len() > 1 && self.window_tail_bytes > window_cap)
+                    {
+                        self.window_tail_bytes -= self.window_tail.pop_front().unwrap().1.len();
+                    }
+                }
+            }
+        }
         if !self.clipped && self.prefix.len() + shown.len() <= self.limit {
             self.prefix.push_str(shown);
         } else {
@@ -2826,20 +3024,51 @@ impl<'a> LineFilter<'a> {
     }
 
     /// The filtered preview, and whether it shows every line the filter kept.
-    pub fn finish(self) -> Option<(Vec<u8>, bool)> {
-        if self.invalid || self.omitted + self.duplicate + self.transformed == 0 {
+    /// `status` is the child exit status: `on_empty` is suppressed when
+    /// `status != 0` unless explicitly configured under `on_failure`.
+    pub fn finish(self, status: i32) -> Option<(Vec<u8>, bool)> {
+        if self.invalid {
             return None;
         }
-        if self.retained == 0
-            && self.omitted > 0
-            && !self.config.built_in
-            && let Some(empty) = self.config.on_empty.as_deref()
-        {
-            let mut out = empty.to_owned();
-            if !out.ends_with('\n') {
-                out.push('\n');
+        let has_window = self.config.head.is_some() || self.config.tail.is_some();
+        let head_max = self.config.head.unwrap_or(0);
+        let tail_max = self.config.tail.unwrap_or(0);
+        let window_active = has_window && self.retained > head_max.saturating_add(tail_max);
+        if self.omitted + self.duplicate + self.transformed == 0 && !window_active {
+            return None;
+        }
+        if self.retained == 0 && self.omitted > 0 {
+            if status == 0 {
+                if !self.config.built_in
+                    && let Some(empty) = self.config.on_empty.as_deref()
+                {
+                    let mut out = empty.to_owned();
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    return Some((out.into_bytes(), true));
+                }
+            } else {
+                let failure_empty = if self.config.on_empty_on_failure {
+                    self.config.on_empty.as_deref()
+                } else {
+                    self.config
+                        .on_failure
+                        .as_ref()
+                        .and_then(|f| f.on_empty.as_deref())
+                };
+                if !self.config.built_in
+                    && let Some(empty) = failure_empty
+                {
+                    let mut out = empty.to_owned();
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    return Some((out.into_bytes(), true));
+                }
+                // Never mask a failing command's output with an empty filter result.
+                return None;
             }
-            return Some((out.into_bytes(), true));
         }
         let mut report = if self.omitted + self.duplicate > 0 {
             format!(
@@ -2849,6 +3078,63 @@ impl<'a> LineFilter<'a> {
         } else {
             String::new()
         };
+        if window_active {
+            let last_head_idx = self.window_head.last().map_or(0, |&(idx, _)| idx);
+            let tail_items: Vec<&str> = self
+                .window_tail
+                .iter()
+                .filter(|&&(idx, _)| idx > last_head_idx)
+                .map(|(_, line)| line.as_str())
+                .collect();
+            let head_shown = self.window_head.len();
+            let tail_shown = tail_items.len();
+            let omitted_window = self.retained.saturating_sub(head_shown + tail_shown);
+            let marker = if omitted_window == 0 {
+                String::new()
+            } else if head_shown > 0 && tail_shown > 0 {
+                format!("[… {omitted_window} lines omitted …]\n")
+            } else if head_shown > 0 {
+                format!("[… {omitted_window} more lines omitted …]\n")
+            } else {
+                format!("[… {omitted_window} earlier lines omitted …]\n")
+            };
+            if head_shown > 0 && tail_shown > 0 {
+                let avail = self.limit.saturating_sub(report.len() + marker.len());
+                let tail_target = tail_items
+                    .iter()
+                    .map(|l| l.len())
+                    .sum::<usize>()
+                    .min(avail / 2);
+                let head_budget = report.len() + avail.saturating_sub(tail_target);
+                for (_, line) in &self.window_head {
+                    if report.len() >= head_budget {
+                        break;
+                    }
+                    append(&mut report, line, head_budget);
+                }
+                if !report.is_empty() && !report.ends_with('\n') {
+                    report.push('\n');
+                }
+                report.push_str(&marker);
+                append_tail_lines(&mut report, &tail_items, self.limit);
+            } else if head_shown > 0 {
+                let head_budget = self.limit.saturating_sub(marker.len());
+                for (_, line) in &self.window_head {
+                    if report.len() >= head_budget {
+                        break;
+                    }
+                    append(&mut report, line, head_budget);
+                }
+                if !report.is_empty() && !report.ends_with('\n') {
+                    report.push('\n');
+                }
+                report.push_str(&marker);
+            } else {
+                report.push_str(&marker);
+                append_tail_lines(&mut report, &tail_items, self.limit);
+            }
+            return Some((report.into_bytes(), false));
+        }
         let whole = !self.clipped && report.len() + self.prefix.len() <= self.limit;
         if whole {
             report.push_str(&self.prefix);
@@ -2864,6 +3150,44 @@ impl<'a> LineFilter<'a> {
         }
         Some((report.into_bytes(), whole))
     }
+}
+
+/// Append the newest suffix of `lines` that fits into `budget` on `out`.
+fn append_tail_lines(out: &mut String, lines: &[&str], budget: usize) {
+    let room = budget.saturating_sub(out.len());
+    if room == 0 || lines.is_empty() {
+        return;
+    }
+    let mut used = 0usize;
+    let mut start = lines.len();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        if used + line.len() > room {
+            break;
+        }
+        used += line.len();
+        start = idx;
+    }
+    if start == lines.len() {
+        append(out, lines[lines.len() - 1], budget);
+    } else {
+        for line in &lines[start..] {
+            out.push_str(line);
+        }
+    }
+}
+
+/// Normalized deduplication key: strips leading timestamps and replaces UUIDs,
+/// hex addresses, and numbers with `#` so structurally identical progress/log
+/// lines fold consecutively under `dedupe = "normalized"`.
+fn normalized_dedup_key(line: &str) -> Cow<'_, str> {
+    let base = log_dedup_key(line);
+    static VOLATILE_TOKEN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i-u)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?",
+        )
+        .unwrap()
+    });
+    VOLATILE_TOKEN.replace_all(base, "#")
 }
 
 /// Key used to detect consecutive repeated lines in `Profile::Logs` (`docker logs`
@@ -3456,7 +3780,7 @@ mod tests {
         for (i, line) in lines.iter().enumerate() {
             filter.observe(line, i + 1);
         }
-        let (bytes, whole) = filter.finish().unwrap();
+        let (bytes, whole) = filter.finish(0).unwrap();
         assert!(whole);
         let text = String::from_utf8(bytes).unwrap();
         assert!(
@@ -3487,7 +3811,7 @@ mod tests {
         for (i, line) in bun_lines.iter().enumerate() {
             filter.observe(line, i + 1);
         }
-        let (bytes, _) = filter.finish().unwrap();
+        let (bytes, _) = filter.finish(0).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("2 filtered"), "{text}");
         assert!(text.contains("(fail) billing > charges card"), "{text}");
@@ -3930,6 +4254,7 @@ mod tests {
             }],
             max_line_bytes: Some(24),
             on_empty: Some("ok".into()),
+            ..Default::default()
         }];
         let selection = Selection::for_run(&args, &rules).unwrap();
         let mut filter = LineFilter::new(&selection, 4096);
@@ -3940,7 +4265,7 @@ mod tests {
             3,
         );
         filter.observe("error: real failure must survive keep\n", 4);
-        let (bytes, whole) = filter.finish().expect("filtered output");
+        let (bytes, whole) = filter.finish(0).expect("filtered output");
         assert!(whole);
         let text = String::from_utf8(bytes).unwrap();
         assert!(
@@ -3958,12 +4283,222 @@ mod tests {
             "{text}"
         );
 
-        // When every line is filtered out, `on_empty` replaces the empty result.
+        // When every line is filtered out on exit 0, `on_empty` replaces the empty result.
         let mut empty_filter = LineFilter::new(&selection, 4096);
         empty_filter.observe("DEBUG noise 1\n", 1);
         empty_filter.observe("chatter 2\n", 2);
-        let (empty_bytes, empty_whole) = empty_filter.finish().expect("on_empty output");
+        let (empty_bytes, empty_whole) = empty_filter.finish(0).expect("on_empty output");
         assert!(empty_whole);
         assert_eq!(String::from_utf8(empty_bytes).unwrap(), "ok\n");
+
+        // On nonzero exit, base `on_empty` MUST be suppressed so failures are never masked.
+        let mut failed_empty = LineFilter::new(&selection, 4096);
+        failed_empty.observe("DEBUG noise 1\n", 1);
+        failed_empty.observe("chatter 2\n", 2);
+        assert!(failed_empty.finish(1).is_none());
+    }
+
+    #[test]
+    fn podman_compose_ps_and_js_test_variant_scripts_respect_profile_and_approval_contracts() {
+        for (cmd, expected_profile, expected_approvable) in [
+            ("podman compose ps", Some(Profile::ComposeContainers), true),
+            (
+                "podman compose -f compose.yml ps -a",
+                Some(Profile::ComposeContainers),
+                true,
+            ),
+            ("podman compose -f /tmp/compose.yml ps", None, false),
+            // `test:*` / `test-*` JS scripts route to `Profile::JsTests` and NEVER auto-approve.
+            ("npm run test:unit", Some(Profile::JsTests), false),
+            ("npm -w web run test:e2e", Some(Profile::JsTests), false),
+            ("npm run test-integration", Some(Profile::JsTests), false),
+            ("pnpm test:e2e", Some(Profile::JsTests), false),
+            ("pnpm run test:unit", Some(Profile::JsTests), false),
+            ("pnpm -F web test:unit", Some(Profile::JsTests), false),
+            ("pnpm test-unit", Some(Profile::JsTests), false),
+            ("yarn test:unit", Some(Profile::JsTests), false),
+            ("yarn workspace web test:e2e", Some(Profile::JsTests), false),
+            ("yarn run test-unit", Some(Profile::JsTests), false),
+            ("bun run test:unit", Some(Profile::JsTests), false),
+            ("bun test:e2e", Some(Profile::JsTests), false),
+            // Standard `test` still auto-approves as before.
+            ("npm test", Some(Profile::JsTests), true),
+            ("pnpm test", Some(Profile::JsTests), true),
+            ("yarn test", Some(Profile::JsTests), true),
+            ("bun test", Some(Profile::JsTests), true),
+            // Watch/UI/machine variants stay unrouted.
+            ("npm run test:watch", None, false),
+            ("pnpm test:ui", None, false),
+            ("yarn test-watch", None, false),
+            ("npm run test:unit -- --watch", None, false),
+            ("pnpm test:e2e --json", None, false),
+            ("npm test:unit", None, false),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), expected_profile, "profile: {cmd}");
+            assert_eq!(approvable(&words), expected_approvable, "approvable: {cmd}");
+        }
+    }
+
+    #[test]
+    fn custom_filter_matches_after_unwrap_tool_and_supports_exit_outcomes_dedupe_head_tail() {
+        let rules = [Rule {
+            command: vec!["mytool".into()],
+            omit: Some("^TRACE ".into()),
+            strip_empty: true,
+            on_empty: Some("all green".into()),
+            on_success: Some(OutcomeRule {
+                dedupe: Some(DedupeMode::Normalized),
+                head: Some(2),
+                ..Default::default()
+            }),
+            on_failure: Some(OutcomeRule {
+                dedupe: Some(DedupeMode::Off),
+                tail: Some(2),
+                on_empty: Some("failed with trace only".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+
+        // Matches behind `uv run`, `npx`, `pnpm exec`, `pnpm -F web exec`.
+        for invoked in [
+            &["mytool", "run"][..],
+            &["uv", "run", "mytool", "run"][..],
+            &["npx", "mytool", "run"][..],
+            &["pnpm", "exec", "mytool", "run"][..],
+            &["pnpm", "-F", "web", "exec", "mytool", "run"][..],
+        ] {
+            let args: Vec<OsString> = invoked.iter().map(OsString::from).collect();
+            let sel = Selection::for_run(&args, &rules).unwrap();
+            assert!(sel.custom, "expected rule match for {invoked:?}");
+            assert!(!sel.built_in);
+            assert!(sel.omit.is_some());
+        }
+
+        let args: Vec<OsString> = ["uv", "run", "mytool"].iter().map(OsString::from).collect();
+        let sel = Selection::for_run(&args, &rules).unwrap();
+
+        // Exit 0 applies `on_success`: normalized dedupe + head = 2 + strip_empty.
+        let ok_sel = sel.for_status(0);
+        assert_eq!(ok_sel.dedupe, DedupeMode::Normalized);
+        assert_eq!(ok_sel.head, Some(2));
+        assert_eq!(ok_sel.tail, None);
+        let mut ok_filter = LineFilter::new(&ok_sel, 4096);
+        for (idx, line) in [
+            "TRACE init\n",
+            "\n",
+            "2026-11-25T10:00:01Z INFO synced item 1 in 10ms\n",
+            "2026-11-25T10:00:02Z INFO synced item 2 in 12ms\n",
+            "2026-11-25T10:00:03Z INFO synced item 3 in 14ms\n",
+            "INFO step alpha\n",
+            "INFO step beta\n",
+            "INFO step gamma\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ok_filter.observe(line, idx + 1);
+        }
+        let (ok_bytes, ok_whole) = ok_filter.finish(0).expect("success filter output");
+        assert!(!ok_whole);
+        let ok_text = String::from_utf8(ok_bytes).unwrap();
+        assert!(
+            ok_text.contains("[4 retained lines, 2 filtered, 2 repeats]"),
+            "{ok_text}"
+        );
+        assert!(ok_text.contains("synced item 1"), "{ok_text}");
+        assert!(ok_text.contains("INFO step alpha"), "{ok_text}");
+        assert!(!ok_text.contains("INFO step gamma"), "{ok_text}");
+        assert!(ok_text.contains("[… 2 more lines omitted …]"), "{ok_text}");
+
+        // Exit 1 applies `on_failure`: dedupe = Off + tail = 2.
+        let fail_sel = sel.for_status(1);
+        assert_eq!(fail_sel.dedupe, DedupeMode::Off);
+        assert_eq!(fail_sel.head, None);
+        assert_eq!(fail_sel.tail, Some(2));
+        let mut fail_filter = LineFilter::new(&fail_sel, 4096);
+        for (idx, line) in [
+            "step 1\n",
+            "step 1\n",
+            "step 2\n",
+            "step 3\n",
+            "fatal crash\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fail_filter.observe(line, idx + 1);
+        }
+        let (fail_bytes, _) = fail_filter.finish(1).expect("failure filter output");
+        let fail_text = String::from_utf8(fail_bytes).unwrap();
+        assert!(
+            fail_text.contains("[… 3 earlier lines omitted …]"),
+            "{fail_text}"
+        );
+        assert!(
+            fail_text.contains("step 3\nfatal crash\n"),
+            "expected last 2 lines:\n{fail_text}"
+        );
+        assert!(!fail_text.contains("step 1"), "{fail_text}");
+
+        // Explicit `on_failure.on_empty` IS emitted on exit 1.
+        let mut explicit_fail_empty = LineFilter::new(&fail_sel, 4096);
+        explicit_fail_empty.observe("TRACE only\n", 1);
+        let (bytes, whole) = explicit_fail_empty
+            .finish(1)
+            .expect("explicit on_failure.on_empty");
+        assert!(whole);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "failed with trace only\n"
+        );
+
+        // Exact dedupe collapses identical consecutive lines without collapsing different numbers.
+        let exact_rules = [Rule {
+            command: vec!["pinger".into()],
+            dedupe: Some(DedupeMode::Exact),
+            ..Default::default()
+        }];
+        let pinger_args: Vec<OsString> = ["pinger"].iter().map(OsString::from).collect();
+        let exact_sel = Selection::for_run(&pinger_args, &exact_rules).unwrap();
+        let mut exact_filter = LineFilter::new(&exact_sel, 4096);
+        exact_filter.observe("ping 1\n", 1);
+        exact_filter.observe("ping 1\n", 2);
+        exact_filter.observe("ping 2\n", 3);
+        let (bytes, whole) = exact_filter.finish(0).expect("exact dedupe");
+        assert!(whole);
+        let exact_text = String::from_utf8(bytes).unwrap();
+        assert!(
+            exact_text.contains("[2 retained lines, 0 filtered, 1 repeats]\nping 1\nping 2\n"),
+            "{exact_text}"
+        );
+
+        // Combined `head` + `tail` keeps both ends without overlap when over window,
+        // and leaves short output untouched when `retained <= head + tail`.
+        let both_rules = [Rule {
+            command: vec!["win".into()],
+            head: Some(2),
+            tail: Some(2),
+            ..Default::default()
+        }];
+        let win_args: Vec<OsString> = ["win"].iter().map(OsString::from).collect();
+        let win_sel = Selection::for_run(&win_args, &both_rules).unwrap();
+        let mut short_win = LineFilter::new(&win_sel, 4096);
+        for i in 1..=4 {
+            short_win.observe(&format!("line {i}\n"), i);
+        }
+        assert!(short_win.finish(0).is_none());
+
+        let mut long_win = LineFilter::new(&win_sel, 4096);
+        for i in 1..=10 {
+            long_win.observe(&format!("line {i:02}\n"), i);
+        }
+        let (win_bytes, win_whole) = long_win.finish(0).expect("head+tail window");
+        assert!(!win_whole);
+        assert_eq!(
+            String::from_utf8(win_bytes).unwrap(),
+            "line 01\nline 02\n[… 6 lines omitted …]\nline 09\nline 10\n"
+        );
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Compacts verbose dependency listings from `cargo tree` (forward, `-i`
 //! inverted, and `-d` duplicates), `npm ls`, `pnpm list`/`ls`, `yarn list`,
-//! `pipdeptree`, `go mod graph`, `mvn dependency:tree`, `gradle
-//! dependencies`, and `dart pub deps` / `flutter pub deps`.
+//! `pipdeptree`, `uv tree`, `uv pip tree`, `go mod graph`, `mvn dependency:tree`,
+//! `gradle dependencies`, and `dart pub deps` / `flutter pub deps`.
 //!
 //! Contracts preserved:
 //! - Fail closed (return `None`) on JSON, custom tables, machine-oriented
@@ -107,6 +107,14 @@ pub fn format(tool: &str, args: &[String], stdout: &str, budget: usize) -> Optio
                 render_forward_tree(&tree, raw_len, budget)?
             }
         }
+        ToolKind::UvTree { pip, inverted } => {
+            let tree = parse_uv_tree(stdout, pip, inverted)?;
+            if inverted {
+                render_inverted_tree(&tree, raw_len, budget)?
+            } else {
+                render_forward_tree(&tree, raw_len, budget)?
+            }
+        }
         ToolKind::MvnDependencyTree => {
             let tree = parse_mvn_tree(stdout)?;
             render_forward_tree(&tree, raw_len, budget)?
@@ -136,6 +144,10 @@ enum ToolKind {
     Pipdeptree {
         reverse: bool,
     },
+    UvTree {
+        pip: bool,
+        inverted: bool,
+    },
     GoModGraph,
     MvnDependencyTree,
     GradleDependencies,
@@ -149,6 +161,7 @@ enum DisplayStyle {
     Cargo,
     Js,
     Pip,
+    Uv,
     Maven,
     Gradle,
     Pub,
@@ -250,6 +263,7 @@ fn detect_tool(tool: &str, args: &[String]) -> Option<ToolKind> {
         "pnpm" => detect_pnpm_list(rest),
         "yarn" => detect_yarn_list(rest),
         "pipdeptree" => detect_pipdeptree(rest),
+        "uv" => detect_uv_tree(rest),
         "go" => detect_go_mod_graph(rest),
         "mvn" | "mvnw" | "mvnd" => detect_mvn_tree(rest),
         "gradle" | "gradlew" => detect_gradle_deps(rest),
@@ -432,6 +446,7 @@ fn is_non_tree_cargo_format(fmt: &str) -> bool {
 }
 
 fn detect_npm_ls(args: &[&str]) -> Option<ToolKind> {
+    let args = justless_shell::filters::js_workspace_args("npm", args)?;
     let (&sub, rest) = args.split_first()?;
     if !matches!(sub, "ls" | "list") {
         return None;
@@ -442,30 +457,20 @@ fn detect_npm_ls(args: &[&str]) -> Option<ToolKind> {
     Some(ToolKind::NpmLs)
 }
 
-fn detect_pnpm_list(mut args: &[&str]) -> Option<ToolKind> {
-    // Allow global pnpm options before `list`/`ls` (e.g. `pnpm -r list`, `pnpm --filter app ls`).
-    while let Some((&arg, tail)) = args.split_first() {
-        if matches!(arg, "list" | "ls") {
-            if has_js_machine_flag(tail) {
-                return None;
-            }
-            return Some(ToolKind::PnpmList);
-        }
-        if matches!(arg, "-r" | "--recursive")
-            || arg.starts_with("--filter=")
-            || arg.starts_with("--dir=")
-        {
-            args = tail;
-        } else if matches!(arg, "--filter" | "-F" | "--dir" | "-C") && !tail.is_empty() {
-            args = &tail[1..];
-        } else {
-            return None;
-        }
+fn detect_pnpm_list(args: &[&str]) -> Option<ToolKind> {
+    let args = justless_shell::filters::js_workspace_args("pnpm", args)?;
+    let (&sub, tail) = args.split_first()?;
+    if !matches!(sub, "list" | "ls") {
+        return None;
     }
-    None
+    if has_js_machine_flag(tail) {
+        return None;
+    }
+    Some(ToolKind::PnpmList)
 }
 
 fn detect_yarn_list(args: &[&str]) -> Option<ToolKind> {
+    let args = justless_shell::filters::js_workspace_args("yarn", args)?;
     let (&sub, rest) = args.split_first()?;
     if !matches!(sub, "list" | "ls") {
         return None;
@@ -477,6 +482,66 @@ fn detect_yarn_list(args: &[&str]) -> Option<ToolKind> {
         return None;
     }
     Some(ToolKind::YarnList)
+}
+
+fn detect_uv_tree(mut args: &[&str]) -> Option<ToolKind> {
+    while let Some((&arg, tail)) = args.split_first() {
+        if matches!(arg, "tree" | "pip") {
+            break;
+        }
+        if matches!(
+            arg,
+            "-q" | "--quiet"
+                | "-v"
+                | "--verbose"
+                | "--offline"
+                | "--no-progress"
+                | "--no-config"
+                | "--native-tls"
+                | "--no-cache"
+                | "-n"
+                | "--managed-python"
+                | "--no-managed-python"
+                | "--no-python-downloads"
+        ) || arg.starts_with("--directory=")
+            || arg.starts_with("--project=")
+            || arg.starts_with("--config-file=")
+            || arg.starts_with("--cache-dir=")
+            || arg.starts_with("--color=")
+        {
+            args = tail;
+        } else if matches!(
+            arg,
+            "--directory" | "--project" | "--config-file" | "--cache-dir" | "--color"
+        ) && !tail.is_empty()
+        {
+            args = &tail[1..];
+        } else {
+            return None;
+        }
+    }
+    let (pip, tail) = match args {
+        ["tree", tail @ ..] => (false, tail),
+        ["pip", "tree", tail @ ..] => (true, tail),
+        _ => return None,
+    };
+    let mut inverted = false;
+    for &arg in tail {
+        if arg == "--" {
+            break;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if matches!(
+            flag,
+            "-h" | "--help" | "-V" | "--version" | "--json" | "--outdated" | "--show-sizes"
+        ) {
+            return None;
+        }
+        if flag == "--invert" {
+            inverted = true;
+        }
+    }
+    Some(ToolKind::UvTree { pip, inverted })
 }
 
 fn has_js_machine_flag(args: &[&str]) -> bool {
@@ -1741,6 +1806,171 @@ fn is_valid_pip_name(s: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Parser 3b: uv tree / uv pip tree
+// ---------------------------------------------------------------------------
+
+fn parse_uv_tree(stdout: &str, pip: bool, inverted: bool) -> Option<ParsedTree> {
+    let mut b = TreeBuilder::default();
+
+    for (idx, raw) in stdout.lines().enumerate() {
+        if idx >= MAX_LINES {
+            return None;
+        }
+        let line_no = idx + 1;
+        let clean = strip_ansi_cow(raw);
+        let line = clean.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            b.clear_stack();
+            continue;
+        }
+
+        if trimmed.starts_with("(*) ")
+            || trimmed.starts_with("Using Python ")
+            || trimmed.starts_with("Resolved ")
+        {
+            continue;
+        }
+
+        if trimmed.starts_with("warning:")
+            || trimmed.starts_with("Warning:")
+            || trimmed.starts_with("WARNING:")
+            || trimmed.starts_with("error:")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("ERROR:")
+            || trimmed.starts_with("× ")
+        {
+            b.problem(trimmed, line_no);
+            continue;
+        }
+
+        if let Some((col, rest)) = split_tree_prefix(line, false) {
+            if b.stack.is_empty() {
+                b.unparsed += 1;
+                continue;
+            }
+            if let Some(node) = parse_uv_node(rest.trim(), line_no) {
+                b.push(col as isize, node);
+                b.tree_lines += 1;
+                b.connector_lines += 1;
+                continue;
+            }
+            b.unparsed += 1;
+            continue;
+        }
+
+        if !line.starts_with(' ')
+            && let Some(node) = parse_uv_node(trimmed, line_no)
+        {
+            b.clear_stack();
+            b.push(-1, node);
+            b.tree_lines += 1;
+            continue;
+        }
+
+        b.unparsed += 1;
+    }
+
+    if b.roots.is_empty()
+        || (b.connector_lines == 0 && (!pip || b.roots.len() < 3))
+        || b.unparsed > (b.tree_lines / 15).max(2)
+    {
+        return None;
+    }
+
+    let label = match (pip, inverted) {
+        (false, false) => "uv tree",
+        (false, true) => "uv tree --invert",
+        (true, false) => "uv pip tree",
+        (true, true) => "uv pip tree --invert",
+    };
+    Some(b.into_tree(label, DisplayStyle::Uv, false, pip && !inverted, None, 0))
+}
+
+fn parse_uv_node(raw: &str, line: usize) -> Option<TreeNode> {
+    if raw.contains('\t') {
+        return None;
+    }
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut deduped = false;
+    let mut section: Option<String> = None;
+    let mut workspace_path: Option<String> = None;
+
+    loop {
+        if let Some(before) = s.strip_suffix(" (*)") {
+            deduped = true;
+            s = before.trim_end();
+        } else if s.ends_with(']')
+            && let Some(open) = s.rfind(" [")
+            && (s[open + 2..].starts_with("required:") || s[open + 2..].starts_with("requires:"))
+        {
+            s = s[..open].trim_end();
+        } else if s.ends_with(')')
+            && let Some(open) = s.rfind(" (")
+        {
+            let inner = &s[open + 2..s.len() - 1];
+            if let Some(group) = inner.strip_prefix("group:") {
+                section = Some(group.trim().to_owned());
+                s = s[..open].trim_end();
+            } else if let Some(extra) = inner.strip_prefix("extra:") {
+                section = Some(format!("extra:{}", extra.trim()));
+                s = s[..open].trim_end();
+            } else if inner == "editable"
+                || inner.starts_with("file://")
+                || inner.contains('/')
+                || inner.contains('\\')
+            {
+                workspace_path = Some(inner.to_owned());
+                s = s[..open].trim_end();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let mut parts = s.split_whitespace();
+    let name = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() || !is_valid_uv_name(name) || !is_uv_version(version) {
+        return None;
+    }
+    Some(TreeNode {
+        section,
+        deduped,
+        workspace_path,
+        ..TreeNode::new(name, version, line)
+    })
+}
+
+fn is_valid_uv_name(s: &str) -> bool {
+    if let Some((base, rest)) = s.split_once('[') {
+        let Some(extras) = rest.strip_suffix(']') else {
+            return false;
+        };
+        is_valid_pip_name(base)
+            && !extras.is_empty()
+            && extras.split(',').all(|e| is_valid_pip_name(e.trim()))
+    } else {
+        is_valid_pip_name(s)
+    }
+}
+
+fn is_uv_version(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('v') else {
+        return false;
+    };
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_' | b'!'))
+}
+
+// ---------------------------------------------------------------------------
 // Parser 4: mvn dependency:tree
 // ---------------------------------------------------------------------------
 
@@ -2595,8 +2825,9 @@ fn collect_tree_duplicates(tree: &ParsedTree) -> Vec<DuplicateEntry> {
         if node.version.is_empty() || node.constraint {
             continue;
         }
-        let key: Cow<'_, str> = if tree.style == DisplayStyle::Pip {
-            Cow::Owned(node.name.to_ascii_lowercase().replace('_', "-"))
+        let key: Cow<'_, str> = if matches!(tree.style, DisplayStyle::Pip | DisplayStyle::Uv) {
+            let base = node.name.split('[').next().unwrap_or(&node.name);
+            Cow::Owned(base.to_ascii_lowercase().replace('_', "-"))
         } else {
             Cow::Borrowed(node.name.as_str())
         };
@@ -2718,7 +2949,7 @@ fn format_pkg_ver(name: &str, version: &str, style: DisplayStyle) -> String {
         return name.to_owned();
     }
     match style {
-        DisplayStyle::Cargo | DisplayStyle::Pub => format!("{name} {version}"),
+        DisplayStyle::Cargo | DisplayStyle::Pub | DisplayStyle::Uv => format!("{name} {version}"),
         DisplayStyle::Js => format!("{name}@{version}"),
         DisplayStyle::Pip => format!("{name}=={version}"),
         DisplayStyle::Maven | DisplayStyle::Gradle => format!("{name}:{version}"),
@@ -5350,5 +5581,161 @@ my_app 1.0.0
         assert_eq!(leaf_a_nodes.len(), 2);
         assert!(leaf_a_nodes[1].deduped);
         assert!(leaf_a_nodes[1].children.is_empty());
+    }
+
+    #[test]
+    fn monorepo_workspace_flags_and_uv_tree_format_cleanly() {
+        // JS monorepo workspace flags route into deptree and reject unsafe/machine invocations.
+        for supported in [
+            &["npm", "-w", "web", "ls"][..],
+            &["npm", "--prefix", "packages/api", "list"][..],
+            &["npm", "--workspaces", "ls"][..],
+            &["pnpm", "-F", "web", "list"][..],
+            &["pnpm", "--filter", "@acme/web", "ls"][..],
+            &["pnpm", "-r", "list"][..],
+            &["yarn", "workspace", "web", "list"][..],
+            &["yarn", "--cwd", "apps/web", "list"][..],
+            &["uv", "tree"][..],
+            &["uv", "tree", "--depth", "3"][..],
+            &["uv", "tree", "--invert", "--package", "certifi"][..],
+            &["uv", "pip", "tree"][..],
+            &["uv", "pip", "tree", "--show-version-specifiers"][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for unsupported in [
+            &["npm", "--prefix", "/tmp", "ls"][..],
+            &["npm", "-w", "web", "ls", "--json"][..],
+            &["pnpm", "-C", "../outside", "list"][..],
+            &["yarn", "--cwd", "/etc", "list"][..],
+            &["yarn", "workspace", "web", "list", "--json"][..],
+            &["uv", "tree", "--help"][..],
+            &["uv", "tree", "--outdated"][..],
+            &["uv", "tree", "--show-sizes"][..],
+            &["uv", "pip", "list"][..],
+        ] {
+            assert!(
+                !is_supported(unsupported),
+                "expected unsupported: {unsupported:?}"
+            );
+        }
+
+        // End-to-end `npm -w web ls` formatting.
+        let npm_raw = "\
+web@1.0.0 /repo/apps/web
+├── express@4.21.1
+│   ├── accepts@1.3.8
+│   │   ├── mime-types@2.1.35
+│   │   │   └── mime-db@1.52.0
+│   │   └── negotiator@0.6.3
+│   ├── body-parser@1.20.3
+│   │   ├── bytes@3.1.2
+│   │   ├── content-type@1.0.5
+│   │   └── debug@2.6.9
+│   │       └── ms@2.0.0
+│   └── cookie@0.7.1
+└── react@18.3.1
+    └── loose-envify@1.4.0
+        └── js-tokens@4.0.0
+";
+        let npm_out = format_words(&["npm", "-w", "web", "ls"], npm_raw, 4000)
+            .expect("npm -w web ls must compact");
+        assert!(npm_out.len() < npm_raw.len(), "{npm_out}");
+        assert!(npm_out.contains("express@4.21.1"), "{npm_out}");
+
+        // End-to-end `uv tree` forward with deduped markers, extras, groups, and legend.
+        let uv_raw = "\
+my-service v0.1.0
+├── fastapi v0.115.4
+│   ├── pydantic[email] v2.9.2
+│   │   ├── annotated-types v0.7.0
+│   │   ├── pydantic-core v2.23.4
+│   │   │   └── typing-extensions v4.12.2
+│   │   └── typing-extensions v4.12.2 (*)
+│   ├── starlette v0.41.2
+│   │   └── anyio v4.6.2
+│   │       ├── idna v3.10
+│   │       └── sniffio v1.3.1
+│   └── typing-extensions v4.12.2 (*)
+├── httpx v0.27.2
+│   ├── anyio v4.6.2 (*)
+│   ├── certifi v2024.8.30
+│   ├── httpcore v1.0.6
+│   │   ├── certifi v2024.8.30 (*)
+│   │   └── h11 v0.14.0
+│   ├── idna v3.10 (*)
+│   └── sniffio v1.3.1 (*)
+└── pytest v8.3.3 (group: dev)
+    ├── iniconfig v2.0.0
+    ├── packaging v24.1
+    └── pluggy v1.5.0
+(*) Package tree already displayed
+";
+        let uv_out = format_words(&["uv", "tree"], uv_raw, 4000).expect("uv tree must compact");
+        assert!(uv_out.len() < uv_raw.len(), "{uv_out}");
+        assert!(uv_out.starts_with("uv tree: my-service v0.1.0"), "{uv_out}");
+        assert!(uv_out.contains("fastapi v0.115.4"), "{uv_out}");
+        assert!(uv_out.contains("pytest v8.3.3 [dev]"), "{uv_out}");
+        assert!(uv_out.contains("[stdout:"), "{uv_out}");
+
+        // End-to-end `uv tree --invert`.
+        let mut uv_inv_raw = String::from("certifi v2024.8.30\n");
+        for i in 1..=8 {
+            let branch = if i == 8 { "└──" } else { "├──" };
+            let bar = if i == 8 { " " } else { "│" };
+            let _ = write!(
+                uv_inv_raw,
+                "{branch} client-{i:02} v1.{i}.0\n\
+                 {bar}   └── httpx v0.27.2\n\
+                 {bar}       ├── api-gateway v0.1.0\n\
+                 {bar}       ├── billing-worker v0.1.0\n\
+                 {bar}       └── my-service v0.1.0\n"
+            );
+        }
+        let uv_inv_out = format_words(
+            &["uv", "tree", "--invert", "--package", "certifi"],
+            &uv_inv_raw,
+            4000,
+        )
+        .expect("uv tree --invert must compact");
+        assert!(uv_inv_out.len() < uv_inv_raw.len(), "{uv_inv_out}");
+        assert!(
+            uv_inv_out.starts_with("uv tree --invert: certifi v2024.8.30"),
+            "{uv_inv_out}"
+        );
+
+        // End-to-end `uv pip tree --show-version-specifiers` forest.
+        let uv_pip_raw = "\
+Using Python 3.12.7 environment at: .venv
+fastapi v0.115.4
+├── pydantic v2.9.2 [required: >=2.7.0]
+│   ├── annotated-types v0.7.0 [required: >=0.6.0]
+│   ├── pydantic-core v2.23.4 [required: ==2.23.4]
+│   │   └── typing-extensions v4.12.2 [required: >=4.6.0]
+│   └── typing-extensions v4.12.2 [required: >=4.6.1] (*)
+└── starlette v0.41.2 [required: >=0.40.0]
+    └── anyio v4.6.2 [required: >=3.4.0]
+        ├── idna v3.10 [required: >=2.8]
+        └── sniffio v1.3.1 [required: >=1.1]
+httpx v0.27.2
+├── anyio v4.6.2 [required: Any] (*)
+├── certifi v2024.8.30 [required: Any]
+└── httpcore v1.0.6 [required: ==1.*]
+    ├── certifi v2024.8.30 [required: Any] (*)
+    └── h11 v0.14.0 [required: >=0.13]
+(*) Package tree already displayed
+";
+        let uv_pip_out = format_words(
+            &["uv", "pip", "tree", "--show-version-specifiers"],
+            uv_pip_raw,
+            4000,
+        )
+        .expect("uv pip tree must compact");
+        assert!(uv_pip_out.len() < uv_pip_raw.len(), "{uv_pip_out}");
+        assert!(uv_pip_out.starts_with("uv pip tree:"), "{uv_pip_out}");
+        assert!(
+            uv_pip_out.contains("fastapi v0.115.4") && uv_pip_out.contains("httpx v0.27.2"),
+            "{uv_pip_out}"
+        );
     }
 }
