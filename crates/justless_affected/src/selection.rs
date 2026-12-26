@@ -4,7 +4,7 @@
 //!
 //! The plan is deterministic and runs nothing. `testrun` executes it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -313,6 +313,8 @@ struct Seed {
     files: BTreeMap<String, Hit>,
     /// Non-test definitions reached, with their distance.
     dependents: BTreeMap<usize, usize>,
+    /// Non-test definitions reached through at least one non-inferred link.
+    exact_dependents: BTreeSet<usize>,
     /// Whether the walk stopped at a cap.
     capped: Option<String>,
     /// The definition did not exist at the base revision.
@@ -331,6 +333,7 @@ impl Seed {
             tests: BTreeMap::new(),
             files: BTreeMap::new(),
             dependents: BTreeMap::new(),
+            exact_dependents: BTreeSet::new(),
             capped: None,
             new: false,
             unused: false,
@@ -362,7 +365,7 @@ fn record_direct_hits(
     hits: impl IntoIterator<Item = (String, String)>,
 ) {
     for (file, why) in hits {
-        map.entry(file).or_insert_with(|| Hit::direct(why));
+        insert_better_hit(map, file, Hit::direct(why));
     }
 }
 
@@ -1198,7 +1201,8 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
             kind == Kind::Vitest
         }
         _ if name.starts_with("playwright.config.") => kind == Kind::Playwright,
-        _ if (name.starts_with("tsconfig") && name.ends_with(".json"))
+        _ if ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+            && name.ends_with(".json"))
             || name.starts_with("babel.config.")
             || name.starts_with(".babelrc")
             || is_shared_js_config_or_setup(file) =>
@@ -1256,7 +1260,8 @@ fn file_trigger(
             has_dir_segment(file, ".cargo/config")
                 || (name.starts_with("build.") && name.ends_with(".yaml"))
                 || name.ends_with(".gemspec")
-                || (name.starts_with("tsconfig") && name.ends_with(".json"))
+                || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+                    && name.ends_with(".json"))
                 || name.starts_with("babel.config.")
                 || name.starts_with(".babelrc")
         }
@@ -2304,6 +2309,7 @@ fn analyze(
         target.tests = seed.tests;
         target.files = seed.files;
         target.dependents = seed.dependents;
+        target.exact_dependents = seed.exact_dependents;
         target.capped = seed.capped;
     }
 
@@ -2688,6 +2694,9 @@ fn collect(
                 Dependent::Symbol(id) => {
                     let distance = seed.dependents.entry(id).or_insert(hops);
                     *distance = (*distance).min(hops);
+                    if !possible {
+                        seed.exact_dependents.insert(id);
+                    }
                 }
                 Dependent::Scope(file) => {
                     if is_any_test_file(file) {
@@ -3049,7 +3058,7 @@ fn plan_runner(
     // and duplicate-name calls still link cleanly without affecting other JS
     // runners' per-block semantics.
     let mut deno_seed_files = HashMap::<usize, BTreeMap<String, Hit>>::new();
-    let mut deno_extra_files = BTreeMap::<String, Hit>::new();
+    let mut extra_files = BTreeMap::<String, Hit>::new();
     if runner.kind == Kind::DenoTest
         && let Some(js_graph) = &analysis.js_graph
     {
@@ -3064,7 +3073,7 @@ fn plan_runner(
                 for (test_file, (_line, why)) in reached {
                     map.entry(test_file.clone())
                         .or_insert_with(|| Hit::direct(why.clone()));
-                    deno_extra_files
+                    extra_files
                         .entry(test_file)
                         .or_insert_with(|| Hit::direct(why));
                 }
@@ -3078,12 +3087,143 @@ fn plan_runner(
             .collect();
         if !changed_js.is_empty() {
             record_direct_hits(
-                &mut deno_extra_files,
+                &mut extra_files,
                 js_graph
                     .reach_deno_tests(index, &changed_js)
                     .into_iter()
                     .map(|(f, (_, why))| (f, why)),
             );
+        }
+    }
+
+    // For `pytest`, trace transitive `__init__.py` re-exports (bounded hops,
+    // cycle-safe) so tests importing re-exported symbols via package namespaces
+    // (`from pkg import changed_fn`, `from pkg import *`, `import pkg`) are
+    // selected accurately while dynamic `__all__`, `importlib`, and ambiguous
+    // star-imports conservatively fall back to the full suite.
+    let mut py_seed_files = HashMap::<usize, BTreeMap<String, Hit>>::new();
+    if runner.kind == Kind::Pytest {
+        let changed_py: Vec<String> = analysis
+            .files
+            .iter()
+            .filter(|(f, _)| {
+                f.ends_with(".py") && runner.contains(f) && !analysis.deleted.contains(f)
+            })
+            .map(|(f, _)| f.clone())
+            .collect();
+        if !changed_py.is_empty() {
+            let py_graph = PyReexportGraph::build(workspace, index, runner);
+            for (idx, seed) in analysis.seeds.iter().enumerate() {
+                let seed_def = &definitions[seed.id];
+                if seed_def.test {
+                    continue;
+                }
+                let mut exact_starts = Vec::<(String, Option<String>)>::new();
+                let mut possible_starts = Vec::<(String, Option<String>)>::new();
+                let push_def =
+                    |id: usize, allow_file: bool, out: &mut Vec<(String, Option<String>)>| {
+                        let def = &definitions[id];
+                        if !def.location.file.ends_with(".py")
+                            || !runner.contains(&def.location.file)
+                            || def.test
+                        {
+                            return;
+                        }
+                        let sym = if matches!(def.kind.as_str(), "file" | "module") {
+                            if !allow_file {
+                                return;
+                            }
+                            None
+                        } else {
+                            name(def)
+                                .split("::")
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        out.push((def.location.file.clone(), sym));
+                    };
+                push_def(seed.id, true, &mut exact_starts);
+                for &dep in seed.dependents.keys() {
+                    if seed.exact_dependents.contains(&dep) {
+                        push_def(dep, false, &mut exact_starts);
+                    } else {
+                        push_def(dep, false, &mut possible_starts);
+                    }
+                }
+                if !exact_starts.is_empty() {
+                    let reach = py_graph.reach(index, &exact_starts);
+                    reasons.extend(reach.reasons);
+                    if !reach.test_files.is_empty() {
+                        let map = py_seed_files.entry(idx).or_default();
+                        for (test_file, why) in reach.test_files {
+                            insert_better_hit(map, test_file.clone(), Hit::direct(why.clone()));
+                            insert_better_hit(&mut extra_files, test_file, Hit::direct(why));
+                        }
+                    }
+                }
+                if !possible_starts.is_empty() {
+                    let reach = py_graph.reach(index, &possible_starts);
+                    reasons.extend(reach.reasons);
+                    if !reach.test_files.is_empty() {
+                        let map = py_seed_files.entry(idx).or_default();
+                        for (test_file, why) in reach.test_files {
+                            let hit = Hit {
+                                hops: 1,
+                                possible: true,
+                                why: why.clone(),
+                            };
+                            insert_better_hit(map, test_file.clone(), hit);
+                            insert_better_hit(
+                                &mut extra_files,
+                                test_file,
+                                Hit {
+                                    hops: 1,
+                                    possible: true,
+                                    why,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            // Also check file-level re-exports and package dynamic guards for
+            // changed Python files (e.g. top-level constants, edited `__init__.py`,
+            // or non-test `.py` files whose ancestor `__init__.py` uses `importlib`).
+            let seeded_non_file: HashSet<&str> = analysis
+                .seeds
+                .iter()
+                .map(|s| &definitions[s.id])
+                .filter(|d| !matches!(d.kind.as_str(), "file" | "module"))
+                .map(|d| d.location.file.as_str())
+                .collect();
+            let mut file_starts = Vec::<(String, Option<String>)>::new();
+            for file in &changed_py {
+                if runner.pytest_collects(file) {
+                    continue;
+                }
+                if analysis.compile_files.contains(file)
+                    || !seeded_non_file.contains(file.as_str())
+                    || file_name(file) == "__init__.py"
+                {
+                    file_starts.push((file.clone(), None));
+                }
+            }
+            if !file_starts.is_empty() {
+                let reach = py_graph.reach(index, &file_starts);
+                reasons.extend(reach.reasons);
+                for (test_file, why) in reach.test_files {
+                    insert_better_hit(&mut extra_files, test_file, Hit::direct(why));
+                }
+            }
+            // Check ancestor package `__init__.py` dynamic guards for every
+            // changed non-test Python file even when only a single function changed.
+            let non_test_changed_py: Vec<String> = changed_py
+                .iter()
+                .filter(|f| !runner.pytest_collects(f))
+                .cloned()
+                .collect();
+            reasons.extend(py_graph.ancestor_dynamic_reasons(&non_test_changed_py));
         }
     }
 
@@ -3108,6 +3248,14 @@ fn plan_runner(
             )
             .chain(
                 deno_seed_files
+                    .get(&seed_idx)
+                    .into_iter()
+                    .flat_map(|map| map.iter())
+                    .filter(|(file, _)| runnable(file))
+                    .map(|(_, hit)| hit),
+            )
+            .chain(
+                py_seed_files
                     .get(&seed_idx)
                     .into_iter()
                     .flat_map(|map| map.iter())
@@ -3334,7 +3482,7 @@ fn plan_runner(
             &package_scope,
             &whole_targets,
         ),
-        Kind::Pytest => file_plan(workspace, index, runner, analysis, true, &deno_extra_files),
+        Kind::Pytest => file_plan(workspace, index, runner, analysis, true, &extra_files),
         Kind::Jest
         | Kind::Vitest
         | Kind::Bun
@@ -3342,10 +3490,10 @@ fn plan_runner(
         | Kind::Playwright
         | Kind::DenoTest
         | Kind::DartTest
-        | Kind::Rspec => file_plan(workspace, index, runner, analysis, false, &deno_extra_files),
+        | Kind::Rspec => file_plan(workspace, index, runner, analysis, false, &extra_files),
         Kind::Go => go_plan(workspace, index, runner, analysis),
         Kind::Phpunit | Kind::Mix => {
-            file_plan(workspace, index, runner, analysis, false, &deno_extra_files)
+            file_plan(workspace, index, runner, analysis, false, &extra_files)
         }
         Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Swift => {
             match class_plan(workspace, index, runner, analysis) {
@@ -4334,6 +4482,1227 @@ fn dotted(relative: &str) -> Option<String> {
     (!stem.is_empty()).then(|| stem.replace('/', "."))
 }
 
+/// Maximum transitive `__init__.py` re-export hops before conservatively falling back.
+const MAX_PY_REEXPORT_HOPS: usize = 8;
+
+#[derive(Clone, Debug)]
+enum PyReexportKind {
+    /// `from .mod import orig [as exported]`
+    Symbol { orig: String, exported: String },
+    /// `from . import mod [as exported]` or `import pkg.mod [as exported]`
+    Submodule { exported: String },
+    /// `from .mod import *`
+    Star,
+}
+
+#[derive(Clone, Debug)]
+struct PyReexportEdge {
+    package: String,
+    init_file: String,
+    line: usize,
+    kind: PyReexportKind,
+}
+
+#[derive(Default)]
+struct PyInitInfo {
+    file: String,
+    /// Dynamic `__all__` / `importlib` / `__import__` / PEP 562 `__getattr__` found in this `__init__.py`.
+    dynamic_reasons: Vec<Reason>,
+    /// `(line, raw_source)` for `from <source> import *` whose source could not be resolved in workspace.
+    unresolved_star: Vec<(usize, String)>,
+    /// `(line, target_module)` for resolved `from <source> import *`.
+    star_sources: Vec<(usize, String)>,
+}
+
+#[derive(Default)]
+struct PyFileImports {
+    /// `(resolved_module, imported_original_names, has_star)` from `from ... import ...`.
+    from_imports: Vec<(String, Vec<String>, bool)>,
+    /// `resolved_module` from `import ...`.
+    module_imports: Vec<String>,
+}
+
+#[derive(Default)]
+struct PyReach {
+    /// `collectable_test_file -> why`.
+    test_files: BTreeMap<String, String>,
+    /// Conservative fallback reasons (dynamic `__all__`, `importlib`, star-import ambiguity, hop cap).
+    reasons: Vec<Reason>,
+}
+
+struct PyReexportGraph {
+    file_by_module: HashMap<String, String>,
+    module_by_file: HashMap<String, String>,
+    /// Package dotted name -> `.../__init__.py` parsed facts.
+    inits: BTreeMap<String, PyInitInfo>,
+    /// `source_module -> [re-export edges in __init__.py files]`.
+    edges: HashMap<String, Vec<PyReexportEdge>>,
+    /// Non-test, non-`__init__.py` files containing `from <target_mod> import *`.
+    star_importers: HashMap<String, Vec<(String, usize)>>,
+    /// Non-`__init__.py` `.py` files defining dynamic `__all__` (`file -> line`).
+    dynamic_all_files: HashMap<String, usize>,
+    /// Parsed imports & cached full text for collectable pytest test files.
+    test_candidates: Vec<(String, PyFileImports, String)>,
+}
+
+impl PyReexportGraph {
+    fn build(workspace: &Workspace, index: &Index, runner: &Runner) -> Self {
+        let mut texts = Texts::new(workspace);
+        let mut file_by_module = HashMap::<String, String>::new();
+        let mut module_by_file = HashMap::<String, String>::new();
+        let mut py_files: Vec<String> = index
+            .files
+            .keys()
+            .filter(|f| f.ends_with(".py") && runner.contains(f))
+            .cloned()
+            .collect();
+        py_files.sort();
+        for file in &py_files {
+            let rel = runner.relative(file);
+            let Some(mod_name) = dotted(rel) else {
+                continue;
+            };
+            if file_name(file) == "__init__.py" && !rel.ends_with("/__init__.py") {
+                continue;
+            }
+            let is_init = file_name(file) == "__init__.py";
+            if is_init || !file_by_module.contains_key(&mod_name) {
+                file_by_module.insert(mod_name.clone(), file.clone());
+            }
+            module_by_file.insert(file.clone(), mod_name);
+        }
+
+        let mut inits = BTreeMap::<String, PyInitInfo>::new();
+        let mut edges = HashMap::<String, Vec<PyReexportEdge>>::new();
+        let mut star_importers = HashMap::<String, Vec<(String, usize)>>::new();
+        let mut dynamic_all_files = HashMap::<String, usize>::new();
+        let mut test_candidates = Vec::new();
+
+        for file in &py_files {
+            let Some(text) = texts.get(file).map(str::to_owned) else {
+                continue;
+            };
+            let rel = runner.relative(file);
+            let is_init = file_name(file) == "__init__.py" && rel.ends_with("/__init__.py");
+            let file_mod = module_by_file.get(file).map(String::as_str);
+            let pkg_context = if is_init {
+                file_mod.unwrap_or("")
+            } else {
+                file_mod
+                    .and_then(|m| m.rsplit_once('.').map(|(pkg, _)| pkg))
+                    .unwrap_or("")
+            };
+            let stmts = py_logical_statements(&text);
+
+            if is_init && let Some(pkg) = file_mod {
+                let mut info = PyInitInfo {
+                    file: file.clone(),
+                    ..PyInitInfo::default()
+                };
+                let mut bound_submodules = HashMap::<String, String>::new();
+                for (line, at_col_zero, raw_stmt) in &stmts {
+                    let code = strip_py_strings(raw_stmt);
+                    let trimmed = code.trim();
+                    if let Some(reason) =
+                        py_dynamic_import_reason(file, *line, *at_col_zero, trimmed)
+                    {
+                        info.dynamic_reasons.push(reason);
+                    }
+                    if let Some(reason) = py_dynamic_all_reason(file, *line, raw_stmt.trim()) {
+                        info.dynamic_reasons.push(reason);
+                    }
+                    if let Some(parsed) = parse_py_import_stmt(trimmed) {
+                        match parsed {
+                            PyImportStmt::From { source, items } => {
+                                let resolved = resolve_py_module(pkg_context, &source);
+                                match items {
+                                    PyFromItems::Star => {
+                                        if let Some(target_mod) =
+                                            resolved.filter(|m| file_by_module.contains_key(m))
+                                        {
+                                            info.star_sources.push((*line, target_mod.clone()));
+                                            edges.entry(target_mod).or_default().push(
+                                                PyReexportEdge {
+                                                    package: pkg.to_owned(),
+                                                    init_file: file.clone(),
+                                                    line: *line,
+                                                    kind: PyReexportKind::Star,
+                                                },
+                                            );
+                                        } else {
+                                            info.unresolved_star.push((*line, source));
+                                        }
+                                    }
+                                    PyFromItems::Named(pairs) => {
+                                        for (orig, exported) in pairs {
+                                            let sub_candidate = resolved.as_ref().map(|base| {
+                                                if base.is_empty() {
+                                                    orig.clone()
+                                                } else {
+                                                    format!("{base}.{orig}")
+                                                }
+                                            });
+                                            if let Some(sub_mod) = sub_candidate
+                                                .filter(|m| file_by_module.contains_key(m))
+                                            {
+                                                bound_submodules
+                                                    .insert(exported.clone(), sub_mod.clone());
+                                                edges.entry(sub_mod).or_default().push(
+                                                    PyReexportEdge {
+                                                        package: pkg.to_owned(),
+                                                        init_file: file.clone(),
+                                                        line: *line,
+                                                        kind: PyReexportKind::Submodule {
+                                                            exported: exported.clone(),
+                                                        },
+                                                    },
+                                                );
+                                            }
+                                            if let Some(target_mod) = resolved
+                                                .as_ref()
+                                                .filter(|m| file_by_module.contains_key(*m))
+                                            {
+                                                edges.entry(target_mod.clone()).or_default().push(
+                                                    PyReexportEdge {
+                                                        package: pkg.to_owned(),
+                                                        init_file: file.clone(),
+                                                        line: *line,
+                                                        kind: PyReexportKind::Symbol {
+                                                            orig,
+                                                            exported,
+                                                        },
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PyImportStmt::Import(pairs) => {
+                                for (mod_path, alias_opt) in pairs {
+                                    if !file_by_module.contains_key(&mod_path) {
+                                        continue;
+                                    }
+                                    if let Some(alias) = alias_opt {
+                                        bound_submodules.insert(alias.clone(), mod_path.clone());
+                                        edges.entry(mod_path).or_default().push(PyReexportEdge {
+                                            package: pkg.to_owned(),
+                                            init_file: file.clone(),
+                                            line: *line,
+                                            kind: PyReexportKind::Submodule { exported: alias },
+                                        });
+                                    } else if let Some(rest) =
+                                        mod_path.strip_prefix(pkg).and_then(|s| s.strip_prefix('.'))
+                                    {
+                                        let child =
+                                            rest.split('.').next().unwrap_or(rest).to_owned();
+                                        edges.entry(mod_path).or_default().push(PyReexportEdge {
+                                            package: pkg.to_owned(),
+                                            init_file: file.clone(),
+                                            line: *line,
+                                            kind: PyReexportKind::Submodule { exported: child },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if *at_col_zero
+                        && let Some((lhs, obj, attr)) = parse_py_attr_alias(trimmed)
+                        && let Some(source_mod) = bound_submodules.get(obj)
+                    {
+                        edges
+                            .entry(source_mod.clone())
+                            .or_default()
+                            .push(PyReexportEdge {
+                                package: pkg.to_owned(),
+                                init_file: file.clone(),
+                                line: *line,
+                                kind: PyReexportKind::Symbol {
+                                    orig: attr.to_owned(),
+                                    exported: lhs.to_owned(),
+                                },
+                            });
+                    }
+                }
+                inits.insert(pkg.to_owned(), info);
+                continue;
+            }
+
+            let is_test = runner.pytest_collects(file);
+            let mut file_imports = PyFileImports::default();
+            for (line, _, raw_stmt) in &stmts {
+                if !is_test && py_dynamic_all_reason(file, *line, raw_stmt.trim()).is_some() {
+                    dynamic_all_files.entry(file.clone()).or_insert(*line);
+                }
+                let code = strip_py_strings(raw_stmt);
+                let trimmed = code.trim();
+                let Some(parsed) = parse_py_import_stmt(trimmed) else {
+                    continue;
+                };
+                match parsed {
+                    PyImportStmt::From { source, items } => {
+                        let Some(target_mod) = resolve_py_module(pkg_context, &source) else {
+                            continue;
+                        };
+                        match items {
+                            PyFromItems::Star => {
+                                if is_test {
+                                    file_imports
+                                        .from_imports
+                                        .push((target_mod, Vec::new(), true));
+                                } else if file_by_module.contains_key(&target_mod) {
+                                    star_importers
+                                        .entry(target_mod)
+                                        .or_default()
+                                        .push((file.clone(), *line));
+                                }
+                            }
+                            PyFromItems::Named(pairs) if is_test => {
+                                let names: Vec<String> =
+                                    pairs.into_iter().map(|(orig, _)| orig).collect();
+                                file_imports.from_imports.push((target_mod, names, false));
+                            }
+                            PyFromItems::Named(_) => {}
+                        }
+                    }
+                    PyImportStmt::Import(pairs) if is_test => {
+                        for (mod_path, alias_opt) in pairs {
+                            if alias_opt.is_none() {
+                                let mut cur = mod_path.as_str();
+                                while let Some((parent, _)) = cur.rsplit_once('.') {
+                                    file_imports.module_imports.push(parent.to_owned());
+                                    cur = parent;
+                                }
+                            }
+                            file_imports.module_imports.push(mod_path);
+                        }
+                    }
+                    PyImportStmt::Import(_) => {}
+                }
+            }
+            if is_test {
+                test_candidates.push((file.clone(), file_imports, text));
+            }
+        }
+
+        Self {
+            file_by_module,
+            module_by_file,
+            inits,
+            edges,
+            star_importers,
+            dynamic_all_files,
+            test_candidates,
+        }
+    }
+
+    /// Dynamic `__all__`, `importlib`, or relative unresolved `*` guards on
+    /// ancestor package `__init__.py` files of changed non-test Python files.
+    fn ancestor_dynamic_reasons(&self, changed_py: &[String]) -> Vec<Reason> {
+        let mut reasons = Vec::new();
+        let mut checked = HashSet::<&str>::new();
+        for file in changed_py {
+            let Some(mod_name) = self.module_by_file.get(file) else {
+                continue;
+            };
+            let mut cur = mod_name.as_str();
+            loop {
+                if let Some(info) = self.inits.get(cur)
+                    && checked.insert(cur)
+                {
+                    reasons.extend(info.dynamic_reasons.iter().cloned());
+                    for (line, source) in &info.unresolved_star {
+                        if source.starts_with('.') {
+                            reasons.push(Reason::new(
+                                "reexport",
+                                format!(
+                                    "{}:{line} has unresolved star import 'from {source} import *'",
+                                    info.file
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let Some((parent, _)) = cur.rsplit_once('.') else {
+                    break;
+                };
+                cur = parent;
+            }
+        }
+        reasons
+    }
+
+    fn reach(&self, index: &Index, starts: &[(String, Option<String>)]) -> PyReach {
+        #[derive(Default)]
+        struct ReachedMod {
+            is_start: bool,
+            whole: Option<String>,
+            symbols: BTreeMap<String, String>,
+            submodules: BTreeMap<String, String>,
+        }
+
+        let mut out = PyReach::default();
+        let mut start_files = HashSet::<&str>::new();
+        let mut reached = BTreeMap::<String, ReachedMod>::new();
+        let mut touched_inits = BTreeSet::<String>::new();
+        let mut visited = HashSet::<(String, Option<String>)>::new();
+        let mut queue = VecDeque::<(String, Option<String>, usize, String)>::new();
+
+        for (file, sym) in starts {
+            start_files.insert(file.as_str());
+            let Some(mod_name) = self.module_by_file.get(file) else {
+                continue;
+            };
+            let entry = reached.entry(mod_name.clone()).or_default();
+            entry.is_start = true;
+            let why = match sym {
+                Some(s) => {
+                    let w = format!("{s} changed in {file}");
+                    entry.symbols.entry(s.clone()).or_insert_with(|| w.clone());
+                    w
+                }
+                None => {
+                    let w = format!("{mod_name} changed in {file}");
+                    entry.whole.get_or_insert_with(|| w.clone());
+                    w
+                }
+            };
+            if self.inits.contains_key(mod_name) {
+                touched_inits.insert(mod_name.clone());
+            }
+            if visited.insert((mod_name.clone(), sym.clone())) {
+                queue.push_back((mod_name.clone(), sym.clone(), 0, why));
+            }
+        }
+
+        while let Some((cur_mod, cur_sym, hops, cur_why)) = queue.pop_front() {
+            let Some(outgoing) = self.edges.get(&cur_mod) else {
+                continue;
+            };
+            for edge in outgoing {
+                let next_state: Option<(Option<String>, bool, String)> = match (
+                    &cur_sym, &edge.kind,
+                ) {
+                    (Some(sym), PyReexportKind::Symbol { orig, exported }) if orig == sym => {
+                        let why = format!(
+                            "re-exported as {exported} via {}:{} · {cur_why}",
+                            edge.init_file, edge.line
+                        );
+                        Some((Some(exported.clone()), false, why))
+                    }
+                    (None, PyReexportKind::Symbol { exported, .. }) => {
+                        let why = format!(
+                            "re-exported as {exported} via {}:{} · {cur_why}",
+                            edge.init_file, edge.line
+                        );
+                        Some((Some(exported.clone()), false, why))
+                    }
+                    (Some(sym), PyReexportKind::Star) => {
+                        if let Some(src_file) = self.file_by_module.get(&cur_mod)
+                            && let Some(&all_line) = self.dynamic_all_files.get(src_file)
+                        {
+                            out.reasons.push(Reason::new(
+                                "dynamic-all",
+                                format!(
+                                    "{src_file}:{all_line} defines dynamic __all__ re-exported by 'from ... import *' in {}:{}",
+                                    edge.init_file, edge.line
+                                ),
+                            ));
+                        }
+                        if let Some(cur_file) = self.file_by_module.get(&cur_mod)
+                            && py_file_defines_top_level(index, cur_file, sym)
+                            && let Some(init_info) = self.inits.get(&edge.package)
+                        {
+                            for (_, other_mod) in &init_info.star_sources {
+                                if other_mod != &cur_mod
+                                    && let Some(other_file) = self.file_by_module.get(other_mod)
+                                    && py_file_defines_top_level(index, other_file, sym)
+                                {
+                                    out.reasons.push(Reason::new(
+                                        "reexport",
+                                        format!(
+                                            "{}:{} star-imports from {cur_mod} and {other_mod}, both of which define {sym}",
+                                            edge.init_file, edge.line
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        let why = format!(
+                            "re-exported via star import at {}:{} · {cur_why}",
+                            edge.init_file, edge.line
+                        );
+                        Some((Some(sym.clone()), false, why))
+                    }
+                    (None, PyReexportKind::Star) => {
+                        if let Some(src_file) = self.file_by_module.get(&cur_mod)
+                            && let Some(&all_line) = self.dynamic_all_files.get(src_file)
+                        {
+                            out.reasons.push(Reason::new(
+                                "dynamic-all",
+                                format!(
+                                    "{src_file}:{all_line} defines dynamic __all__ re-exported by 'from ... import *' in {}:{}",
+                                    edge.init_file, edge.line
+                                ),
+                            ));
+                        }
+                        let why = format!(
+                            "re-exported via star import at {}:{} · {cur_why}",
+                            edge.init_file, edge.line
+                        );
+                        Some((None, false, why))
+                    }
+                    (_, PyReexportKind::Submodule { exported }) => {
+                        let why = format!(
+                            "submodule {exported} re-exported via {}:{} · {cur_why}",
+                            edge.init_file, edge.line
+                        );
+                        Some((Some(exported.clone()), true, why))
+                    }
+                    _ => None,
+                };
+                let Some((next_sym, is_submodule, next_why)) = next_state else {
+                    continue;
+                };
+                touched_inits.insert(edge.package.clone());
+                if hops >= MAX_PY_REEXPORT_HOPS {
+                    out.reasons.push(Reason::new(
+                        "walk-capped",
+                        format!(
+                            "Python __init__.py re-export chain from {cur_mod} through {} exceeded {MAX_PY_REEXPORT_HOPS} hops",
+                            edge.init_file
+                        ),
+                    ));
+                    continue;
+                }
+                let entry = reached.entry(edge.package.clone()).or_default();
+                match (&next_sym, is_submodule) {
+                    (Some(sub), true) => {
+                        entry
+                            .submodules
+                            .entry(sub.clone())
+                            .or_insert_with(|| next_why.clone());
+                        if let Some(orig_sym) = &cur_sym {
+                            entry
+                                .symbols
+                                .entry(orig_sym.clone())
+                                .or_insert_with(|| next_why.clone());
+                        }
+                    }
+                    (Some(sym), false) => {
+                        entry
+                            .symbols
+                            .entry(sym.clone())
+                            .or_insert_with(|| next_why.clone());
+                    }
+                    (None, _) => {
+                        entry.whole.get_or_insert_with(|| next_why.clone());
+                    }
+                }
+                if visited.insert((edge.package.clone(), next_sym.clone())) {
+                    queue.push_back((edge.package.clone(), next_sym, hops + 1, next_why));
+                }
+            }
+        }
+
+        // Conservative guards on every touched `__init__.py` and non-test star importer.
+        for pkg in &touched_inits {
+            if let Some(info) = self.inits.get(pkg) {
+                out.reasons.extend(info.dynamic_reasons.iter().cloned());
+                for (line, source) in &info.unresolved_star {
+                    out.reasons.push(Reason::new(
+                        "reexport",
+                        format!(
+                            "{}:{line} has unresolved star import 'from {source} import *'",
+                            info.file
+                        ),
+                    ));
+                }
+            }
+        }
+        for mod_name in reached.keys() {
+            if let Some(importers) = self.star_importers.get(mod_name) {
+                for (importer_file, line) in importers {
+                    out.reasons.push(Reason::new(
+                        "reexport",
+                        format!(
+                            "{importer_file}:{line} star-imports 'from {mod_name} import *', which cannot be traced transitively"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Match collectable pytest test files against all reached packages/modules.
+        for (reached_mod, state) in &reached {
+            let parent_leaf = reached_mod.rsplit_once('.');
+            for (candidate, imports, text) in &self.test_candidates {
+                if start_files.contains(candidate.as_str()) {
+                    continue;
+                }
+                if out.test_files.contains_key(candidate) {
+                    continue;
+                }
+                let mut matched_why: Option<String> = None;
+
+                // 1. `from <reached_mod> import ...`
+                for (imp_mod, imp_names, has_star) in &imports.from_imports {
+                    if imp_mod == reached_mod {
+                        if let Some(why) = &state.whole {
+                            matched_why = Some(format!("imports from {reached_mod} ({why})"));
+                            break;
+                        }
+                        if *has_star
+                            && let Some((_, why)) =
+                                state.symbols.iter().chain(state.submodules.iter()).next()
+                        {
+                            matched_why = Some(format!("imports * from {reached_mod} ({why})"));
+                            break;
+                        }
+                        for name in imp_names {
+                            if let Some(why) = state
+                                .symbols
+                                .get(name)
+                                .or_else(|| state.submodules.get(name))
+                            {
+                                matched_why =
+                                    Some(format!("imports {name} from {reached_mod} ({why})"));
+                                break;
+                            }
+                        }
+                        if matched_why.is_some() {
+                            break;
+                        }
+                    } else if let Some((parent, leaf)) = parent_leaf
+                        && imp_mod == parent
+                        && imp_names.iter().any(|n| n == leaf)
+                    {
+                        if let Some(why) = &state.whole {
+                            matched_why = Some(format!("imports {leaf} from {parent} ({why})"));
+                            break;
+                        }
+                        if let Some((sym, why)) = state
+                            .symbols
+                            .iter()
+                            .chain(state.submodules.iter())
+                            .find(|(sym, _)| has_word(text, sym))
+                        {
+                            matched_why = Some(format!(
+                                "imports {leaf} from {parent} and references {sym} ({why})"
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                // 2. `import <reached_mod>` (or `import <reached_mod> as ...`)
+                if matched_why.is_none() && imports.module_imports.iter().any(|m| m == reached_mod)
+                {
+                    if let Some(why) = &state.whole {
+                        matched_why = Some(format!("imports {reached_mod} ({why})"));
+                    } else if let Some((sym, why)) = state
+                        .symbols
+                        .iter()
+                        .chain(state.submodules.iter())
+                        .find(|(sym, _)| has_word(text, sym))
+                    {
+                        matched_why = Some(format!(
+                            "imports {reached_mod} and references {sym} ({why})"
+                        ));
+                    }
+                }
+
+                // 3. String-targeted patches like `mock.patch("pkg.changed_fn")` for
+                //    transitively re-exported symbols on a package.
+                if matched_why.is_none()
+                    && !state.is_start
+                    && let Some((sym, why)) = state
+                        .symbols
+                        .iter()
+                        .find(|(sym, _)| text.contains(&format!("{reached_mod}.{sym}")))
+                {
+                    matched_why = Some(format!("references {reached_mod}.{sym} ({why})"));
+                }
+
+                if let Some(why) = matched_why {
+                    out.test_files.insert(candidate.clone(), why);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn py_file_defines_top_level(index: &Index, file: &str, sym: &str) -> bool {
+    index.definitions.iter().any(|def| {
+        def.location.file == file
+            && !matches!(def.kind.as_str(), "file" | "module" | "import" | "imports")
+            && name(def).split("::").next() == Some(sym)
+    })
+}
+
+fn is_py_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .enumerate()
+            .all(|(i, c)| c == '_' || c.is_alphabetic() || (i > 0 && c.is_numeric()))
+}
+
+fn resolve_py_module(pkg_context: &str, source: &str) -> Option<String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let dots = source.bytes().take_while(|&b| b == b'.').count();
+    let tail = &source[dots..];
+    if dots == 0 {
+        return (!tail.is_empty()).then(|| tail.to_owned());
+    }
+    if pkg_context.is_empty() {
+        return None;
+    }
+    let pkg_parts: Vec<&str> = pkg_context.split('.').collect();
+    if dots > pkg_parts.len() {
+        return None;
+    }
+    let mut parts: Vec<&str> = pkg_parts[..pkg_parts.len() - (dots - 1)].to_vec();
+    if !tail.is_empty() {
+        parts.extend(tail.split('.').filter(|s| !s.is_empty()));
+    }
+    Some(parts.join("."))
+}
+
+enum PyFromItems {
+    Star,
+    Named(Vec<(String, String)>),
+}
+
+enum PyImportStmt {
+    From { source: String, items: PyFromItems },
+    Import(Vec<(String, Option<String>)>),
+}
+
+fn parse_py_import_stmt(stmt: &str) -> Option<PyImportStmt> {
+    let stmt = stmt.trim();
+    if let Some(after_from) = stmt.strip_prefix("from")
+        && after_from
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '.')
+    {
+        let after_from = after_from.trim_start();
+        let import_at = after_from
+            .match_indices("import")
+            .find(|&(at, _)| {
+                let before_ok = at == 0
+                    || after_from[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_whitespace());
+                let after = &after_from[at + "import".len()..];
+                let after_ok = after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '(' || c == '*');
+                before_ok && after_ok
+            })
+            .map(|(at, _)| at)?;
+        let source = after_from[..import_at].trim().to_owned();
+        if source.is_empty() {
+            return None;
+        }
+        let mut rest = after_from[import_at + "import".len()..].trim();
+        if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            rest = inner.trim();
+        }
+        if rest == "*" {
+            return Some(PyImportStmt::From {
+                source,
+                items: PyFromItems::Star,
+            });
+        }
+        let mut pairs = Vec::new();
+        for part in rest.split(',') {
+            let tokens: Vec<&str> = part.split_whitespace().collect();
+            match tokens.as_slice() {
+                [orig] if is_py_ident(orig) => {
+                    pairs.push(((*orig).to_owned(), (*orig).to_owned()));
+                }
+                [orig, "as", alias] if is_py_ident(orig) && is_py_ident(alias) => {
+                    pairs.push(((*orig).to_owned(), (*alias).to_owned()));
+                }
+                _ => {}
+            }
+        }
+        return (!pairs.is_empty()).then_some(PyImportStmt::From {
+            source,
+            items: PyFromItems::Named(pairs),
+        });
+    }
+    if let Some(after_import) = stmt.strip_prefix("import")
+        && after_import.chars().next().is_some_and(char::is_whitespace)
+    {
+        let mut pairs = Vec::new();
+        for part in after_import.split(',') {
+            let tokens: Vec<&str> = part.split_whitespace().collect();
+            match tokens.as_slice() {
+                [mod_path] if mod_path.split('.').all(is_py_ident) => {
+                    pairs.push(((*mod_path).to_owned(), None));
+                }
+                [mod_path, "as", alias]
+                    if mod_path.split('.').all(is_py_ident) && is_py_ident(alias) =>
+                {
+                    pairs.push(((*mod_path).to_owned(), Some((*alias).to_owned())));
+                }
+                _ => {}
+            }
+        }
+        return (!pairs.is_empty()).then_some(PyImportStmt::Import(pairs));
+    }
+    None
+}
+
+/// Parses a top-level attribute re-export assignment such as `fn = mod.fn`.
+fn parse_py_attr_alias(stmt: &str) -> Option<(&str, &str, &str)> {
+    let (lhs, rhs) = stmt.split_once('=')?;
+    if rhs.starts_with('=')
+        || lhs.ends_with(['!', '<', '>', '+', '-', '*', '/', '%', '&', '|', '^'])
+    {
+        return None;
+    }
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if !is_py_ident(lhs) || lhs == "__all__" {
+        return None;
+    }
+    let (obj, attr) = rhs.split_once('.')?;
+    (is_py_ident(obj) && is_py_ident(attr)).then_some((lhs, obj, attr))
+}
+
+fn py_dynamic_import_reason(
+    file: &str,
+    line: usize,
+    at_col_zero: bool,
+    code_trimmed: &str,
+) -> Option<Reason> {
+    if code_trimmed.is_empty() {
+        return None;
+    }
+    let uses_importlib = (code_trimmed.starts_with("import ") || code_trimmed.starts_with("from "))
+        && has_word(code_trimmed, "importlib");
+    if uses_importlib || code_trimmed.contains("importlib.") {
+        return Some(Reason::new(
+            "dynamic-import",
+            format!("{file}:{line} uses importlib for dynamic module loading"),
+        ));
+    }
+    if has_word(code_trimmed, "__import__") {
+        return Some(Reason::new(
+            "dynamic-import",
+            format!("{file}:{line} calls __import__ for dynamic module loading"),
+        ));
+    }
+    if code_trimmed.contains("pkgutil.iter_modules")
+        || code_trimmed.contains("pkgutil.walk_packages")
+    {
+        return Some(Reason::new(
+            "dynamic-import",
+            format!("{file}:{line} uses pkgutil for dynamic module discovery"),
+        ));
+    }
+    if at_col_zero && code_trimmed.starts_with("def __getattr__(") {
+        return Some(Reason::new(
+            "dynamic-import",
+            format!("{file}:{line} defines module __getattr__ for dynamic attribute exports"),
+        ));
+    }
+    None
+}
+
+fn py_dynamic_all_reason(file: &str, line: usize, raw_stmt: &str) -> Option<Reason> {
+    let rest = raw_stmt.strip_prefix("__all__")?;
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let after = rest.trim_start();
+    if after.starts_with("+=")
+        || after.starts_with(".extend(")
+        || after.starts_with(".append(")
+        || after.starts_with(".insert(")
+        || after.starts_with(".remove(")
+        || after.starts_with(".pop(")
+    {
+        return Some(Reason::new(
+            "dynamic-all",
+            format!("{file}:{line} mutates __all__ dynamically"),
+        ));
+    }
+    let rhs = if let Some(after_eq) = after.strip_prefix('=') {
+        if after_eq.starts_with('=') {
+            return None;
+        }
+        after_eq.trim()
+    } else if let Some(after_colon) = after.strip_prefix(':') {
+        let (_, rhs) = after_colon.split_once('=')?;
+        rhs.trim()
+    } else {
+        return None;
+    };
+    if !is_static_py_all_rhs(rhs) {
+        return Some(Reason::new(
+            "dynamic-all",
+            format!("{file}:{line} defines dynamic __all__"),
+        ));
+    }
+    None
+}
+
+/// Returns whether `rhs` of `__all__ = <rhs>` is a literal list/tuple of
+/// static string constants (rejecting comprehensions, `+`, f-strings, variables).
+fn is_static_py_all_rhs(rhs: &str) -> bool {
+    let bytes = rhs.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let (open, close) = match bytes[0] {
+        b'[' => (b'[', b']'),
+        b'(' => (b'(', b')'),
+        _ => return false,
+    };
+    if *bytes.last().unwrap() != close {
+        return false;
+    }
+    // Verify the opening delimiter stays open until the final byte (rejects `["a"] + ["b"]`).
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            x if x == open => depth += 1,
+            x if x == close => {
+                depth -= 1;
+                if depth == 0 && i + 1 < bytes.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || quote.is_some() {
+        return false;
+    }
+    let inner = rhs[1..rhs.len() - 1].trim();
+    if inner.is_empty() {
+        return true;
+    }
+    // Walk comma-separated static string items.
+    let ib = inner.as_bytes();
+    let mut pos = 0;
+    let mut expect_item = true;
+    while pos < ib.len() {
+        while pos < ib.len() && ib[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= ib.len() {
+            break;
+        }
+        if !expect_item && ib[pos] == b',' {
+            pos += 1;
+            expect_item = true;
+            continue;
+        }
+        // Adjacent string literal concatenation (`"a" "b"`) is allowed when `!expect_item`.
+        // Optional static string prefix `r`, `u`, `b` (never `f`/`F`!).
+        let prefix_start = pos;
+        while pos < ib.len() && ib[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        let prefix = &inner[prefix_start..pos];
+        if !matches!(
+            prefix,
+            "" | "r"
+                | "R"
+                | "u"
+                | "U"
+                | "b"
+                | "B"
+                | "rb"
+                | "br"
+                | "RB"
+                | "BR"
+                | "rB"
+                | "Rb"
+                | "bR"
+                | "Br"
+        ) {
+            return false;
+        }
+        if pos >= ib.len() || !matches!(ib[pos], b'\'' | b'"') {
+            return false;
+        }
+        let q = ib[pos];
+        pos += 1;
+        let mut closed = false;
+        while pos < ib.len() {
+            if ib[pos] == b'\\' {
+                pos += 2;
+                continue;
+            }
+            if ib[pos] == q {
+                pos += 1;
+                closed = true;
+                break;
+            }
+            pos += 1;
+        }
+        if !closed {
+            return false;
+        }
+        expect_item = false;
+    }
+    true
+}
+
+/// Replaces the interior of single/double-quoted string literals with empty
+/// quotes so keyword checks (`importlib`, `__import__`, etc.) ignore strings.
+fn strip_py_strings(stmt: &str) -> String {
+    let bytes = stmt.as_bytes();
+    let mut out = String::with_capacity(stmt.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            out.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    out.push(q as char);
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            let ch = stmt[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Joins Python logical statements across `(...)`/`[...]`/`{...}` and `\` line
+/// continuations, strips `#` comments outside strings, collapses triple-quoted
+/// strings to `""`, and splits `;`-separated statements.
+/// Returns `(start_line_1based, started_at_column_zero, statement)`.
+fn py_logical_statements(text: &str) -> Vec<(usize, bool, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut stmt_line = 1usize;
+    let mut stmt_col_zero = true;
+    let mut has_content = false;
+    let mut line = 1usize;
+    let mut col = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0;
+
+    let flush = |out: &mut Vec<(usize, bool, String)>,
+                 cur: &mut String,
+                 stmt_line: usize,
+                 stmt_col_zero: bool,
+                 has_content: &mut bool| {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            out.push((stmt_line, stmt_col_zero, trimmed.to_owned()));
+        }
+        cur.clear();
+        *has_content = false;
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Triple-quoted strings (`"""..."""` or `'''...'''`): collapse to `""` so
+        // docstrings never trigger import/importlib checks.
+        if (b == b'"' || b == b'\'') && bytes.get(i..i + 3) == Some(&[b, b, b]) {
+            if !has_content {
+                stmt_line = line;
+                stmt_col_zero = col == 0;
+                has_content = true;
+            }
+            cur.push_str("\"\"");
+            i += 3;
+            col += 3;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                        col = 0;
+                    } else {
+                        col += 2;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes.get(i..i + 3) == Some(&[b, b, b]) {
+                    i += 3;
+                    col += 3;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    col = 0;
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                    col += 1;
+                }
+            }
+            continue;
+        }
+        // Single/double-quoted string literal: preserve verbatim (handles `#` & brackets inside).
+        if b == b'"' || b == b'\'' {
+            if !has_content {
+                stmt_line = line;
+                stmt_col_zero = col == 0;
+                has_content = true;
+            }
+            let q = b;
+            cur.push(q as char);
+            i += 1;
+            col += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    cur.push('\\');
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                        col = 0;
+                        i += 2;
+                        continue;
+                    }
+                    let next = text[i + 1..].chars().next().unwrap();
+                    cur.push(next);
+                    i += 1 + next.len_utf8();
+                    col += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    // Unterminated single-line string; stop string mode cleanly.
+                    break;
+                }
+                let ch = text[i..].chars().next().unwrap();
+                cur.push(ch);
+                i += ch.len_utf8();
+                col += 1;
+                if ch as u32 == q as u32 {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Comment to end of line.
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Explicit line continuation `\` + newline.
+        if b == b'\\'
+            && (bytes.get(i + 1) == Some(&b'\n') || bytes.get(i + 1..i + 3) == Some(b"\r\n"))
+        {
+            i += if bytes.get(i + 1) == Some(&b'\r') {
+                3
+            } else {
+                2
+            };
+            line += 1;
+            col = 0;
+            cur.push(' ');
+            continue;
+        }
+        if b == b'\n' {
+            if depth == 0 {
+                flush(
+                    &mut out,
+                    &mut cur,
+                    stmt_line,
+                    stmt_col_zero,
+                    &mut has_content,
+                );
+            } else {
+                cur.push(' ');
+            }
+            line += 1;
+            col = 0;
+            i += 1;
+            continue;
+        }
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b == b';' && depth == 0 {
+            flush(
+                &mut out,
+                &mut cur,
+                stmt_line,
+                stmt_col_zero,
+                &mut has_content,
+            );
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth = depth.saturating_sub(1);
+        }
+        if !has_content && !matches!(b, b' ' | b'\t') {
+            stmt_line = line;
+            stmt_col_zero = col == 0;
+            has_content = true;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+        col += 1;
+    }
+    flush(
+        &mut out,
+        &mut cur,
+        stmt_line,
+        stmt_col_zero,
+        &mut has_content,
+    );
+    out
+}
+
 /// pytest collects functions named test* at module level or in Test* classes.
 fn pytest_node(definition: &Definition) -> Option<String> {
     let parts: Vec<&str> = name(definition).split("::").collect();
@@ -4945,6 +6314,134 @@ fn go_test_like(definition: &Definition) -> bool {
             .any(|prefix| short(definition).starts_with(prefix))
 }
 
+fn is_go_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .enumerate()
+            .all(|(i, c)| c == '_' || c.is_alphabetic() || (i > 0 && c.is_numeric()))
+}
+
+/// Whether `definition` is a top-level `func TestX(t *testing.T)` that
+/// `go test -run` can select directly, including multi-line signatures.
+fn is_go_top_level_test(texts: &mut Texts, definition: &Definition) -> bool {
+    let fn_name = name(definition);
+    if definition.kind != "function"
+        || fn_name.contains("::")
+        || !fn_name.starts_with("Test")
+        || fn_name
+            .strip_prefix("Test")
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_lowercase)
+    {
+        return false;
+    }
+    let start_line = definition.declaration.max(1);
+    let max_line = definition.location.end.min(start_line.saturating_add(16));
+    let mut header = String::new();
+    let mut param_buf = String::new();
+    let mut in_block_comment = false;
+    let mut found_open = false;
+    let mut closed = false;
+    let mut depth = 0usize;
+
+    for line_no in start_line..=max_line {
+        let Some(raw) = texts.line(&definition.location.file, line_no) else {
+            break;
+        };
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if bytes.get(i..i + 2) == Some(b"*/") {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"//") {
+                break;
+            }
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            let ch = raw[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if !found_open {
+                if ch == '(' {
+                    // Reject methods (`func (r T)`) and generic functions (`func TestX[T](...)`).
+                    let prefix = header.trim();
+                    if !prefix.starts_with("func") || prefix.contains('[') {
+                        return false;
+                    }
+                    let after_func = prefix["func".len()..].trim();
+                    if after_func != fn_name {
+                        return false;
+                    }
+                    found_open = true;
+                    depth = 1;
+                } else if ch == '{' {
+                    return false;
+                } else {
+                    header.push(ch);
+                }
+            } else if !closed {
+                match ch {
+                    '(' => {
+                        depth += 1;
+                        param_buf.push(ch);
+                    }
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                        } else {
+                            param_buf.push(ch);
+                        }
+                    }
+                    '{' => return false,
+                    _ => param_buf.push(ch),
+                }
+            } else {
+                // After closing `)`, require no return type before `{`.
+                if ch.is_whitespace() {
+                    continue;
+                }
+                if ch == '{' {
+                    break;
+                }
+                return false;
+            }
+        }
+        if closed {
+            break;
+        }
+        if !found_open {
+            header.push(' ');
+        } else {
+            param_buf.push(' ');
+        }
+    }
+    if !closed {
+        return false;
+    }
+    let param = param_buf.trim().trim_end_matches(',').trim();
+    if param.is_empty() || param.contains(',') {
+        return false;
+    }
+    let Some(before_type) = param.strip_suffix("testing.T") else {
+        return false;
+    };
+    let Some(before_star) = before_type.trim_end().strip_suffix('*') else {
+        return false;
+    };
+    let param_name = before_star.trim();
+    param_name.is_empty() || is_go_ident(param_name)
+}
+
 /// Go's command for some packages: the base command with `./...` replaced,
 /// and `-v` so the tests that ran are named and can be checked.
 pub fn go_argv(base: &[String], packages: &[String]) -> Vec<String> {
@@ -4986,13 +6483,8 @@ fn go_plan(
     };
     // `-run` matches only top-level `func TestX(t *testing.T)`; a suite method
     // such as `func (s *CartSuite) TestCount()` runs as a subtest of another.
-    let top_level = |texts: &mut Texts, definition: &Definition| {
-        definition.kind == "function"
-            && !name(definition).contains("::")
-            && texts
-                .line(&definition.location.file, definition.declaration.max(1))
-                .is_some_and(|line| line.contains("*testing.T"))
-    };
+    let top_level =
+        |texts: &mut Texts, definition: &Definition| is_go_top_level_test(texts, definition);
     let package_of = |file: &str| -> String {
         match runner.relative(file).rsplit_once('/') {
             Some((directory, _)) => format!("./{directory}"),
@@ -6888,6 +8380,510 @@ mod tests {
                 "--tests",
                 "com.acme.TaxTest"
             ]
+        );
+    }
+
+    fn canonical_git_repo(
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, std::path::PathBuf, Workspace) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for (rel, content) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "init"]);
+        let workspace = Workspace::discover(Some(&root)).unwrap();
+        (dir, root, workspace)
+    }
+
+    fn commit_all(root: &Path, msg: &str) {
+        for args in [&["add", "-A"][..], &["commit", "-qm", msg][..]] {
+            let status = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[test]
+    fn js_tsconfig_path_aliases_select_subset_through_barrels_and_preserve_fallbacks() {
+        let (_dir, root, workspace) = canonical_git_repo(&[
+            ("package.json", r#"{"devDependencies":{"vitest":"2.0.0"}}"#),
+            (
+                "tsconfig.base.json",
+                "{\n  // shared alias config\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\"],\n    },\n  }\n}\n",
+            ),
+            (
+                "tsconfig.json",
+                "{\n  \"extends\": \"./tsconfig.base.json\",\n}\n",
+            ),
+            (
+                "src/services/orders.ts",
+                "export function computeOrder(n: number) {\n  return n * 2;\n}\n",
+            ),
+            (
+                "src/services/index.ts",
+                "export * from '@/services/orders';\n",
+            ),
+            (
+                "tests/orders.test.ts",
+                "import { computeOrder } from '@/services';\ntest('orders', () => { computeOrder(5); });\n",
+            ),
+            ("tests/a.test.ts", "test('a', () => {});\n"),
+            ("tests/b.test.ts", "test('b', () => {});\n"),
+            ("tests/c.test.ts", "test('c', () => {});\n"),
+        ]);
+
+        let orders = root.join("src/services/orders.ts");
+        let orig_orders = fs::read_to_string(&orders).unwrap();
+        fs::write(&orders, orig_orders.replace("n * 2", "n * 3")).unwrap();
+
+        let subset = plan_for(&workspace, Some(&["vitest", "run"]), false);
+        assert_eq!(
+            subset.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&subset.runners[0])
+        );
+        assert_eq!(
+            step_lines(&subset.runners[0]),
+            ["vitest run tests/orders.test.ts"]
+        );
+
+        // Unconfigured alias (removing tsconfig.json while barrel uses relative re-export)
+        // must fall back conservatively with `barrel-reexport`.
+        fs::write(&orders, &orig_orders).unwrap();
+        fs::remove_file(root.join("tsconfig.json")).unwrap();
+        fs::write(
+            root.join("src/services/index.ts"),
+            "export * from './orders';\n",
+        )
+        .unwrap();
+        commit_all(&root, "remove tsconfig");
+        fs::write(&orders, orig_orders.replace("n * 2", "n * 4")).unwrap();
+        let unconfigured = plan_for(&workspace, Some(&["vitest", "run"]), false);
+        assert_eq!(unconfigured.runners[0].mode, Mode::Full);
+        assert!(
+            unconfigured.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "barrel-reexport"),
+            "{:?}",
+            reason_lines(&unconfigured.runners[0])
+        );
+
+        // Restore tsconfig.json, add an unresolved re-export to the barrel -> must fall back.
+        fs::write(&orders, &orig_orders).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            "{\"extends\":\"./tsconfig.base.json\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/services/index.ts"),
+            "export * from '@/services/orders';\nexport * from '@/missing';\n",
+        )
+        .unwrap();
+        commit_all(&root, "unresolved barrel reexport");
+        fs::write(&orders, orig_orders.replace("n * 2", "n * 5")).unwrap();
+        let unresolved = plan_for(&workspace, Some(&["vitest", "run"]), false);
+        assert_eq!(unresolved.runners[0].mode, Mode::Full);
+        assert!(
+            unresolved.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "barrel-reexport" && r.message.contains("@/missing")),
+            "{:?}",
+            reason_lines(&unresolved.runners[0])
+        );
+    }
+
+    #[test]
+    fn go_multiline_test_signatures_select_exact_run_filter_and_keep_unsafe_signatures_wide() {
+        let (_dir, root, workspace) = canonical_git_repo(&[
+            ("go.mod", "module example.com/shop\n\ngo 1.22\n"),
+            (
+                "cart/cart_test.go",
+                concat!(
+                    "package cart\n\n",
+                    "import \"testing\"\n\n",
+                    "func TestComputeTotal(\n",
+                    "\tt *testing.T,\n",
+                    ") {\n",
+                    "\t_ = t\n",
+                    "}\n\n",
+                    "func TestBlankParam(\n",
+                    "\t// comment before param\n",
+                    "\t_ *testing.T, // trailing comment\n",
+                    ") {\n",
+                    "\t_ = 1\n",
+                    "}\n\n",
+                    "func TestUntouched(t *testing.T) {}\n",
+                    "func TestOtherA(t *testing.T) {}\n",
+                    "func TestOtherB(t *testing.T) {}\n",
+                    "func TestOtherC(t *testing.T) {}\n",
+                ),
+            ),
+            (
+                "helpers/helpers_test.go",
+                concat!(
+                    "package helpers\n\n",
+                    "import \"testing\"\n\n",
+                    "func TestCommentFake(\n",
+                    "\t// t *testing.T\n",
+                    "\tx int,\n",
+                    ") {\n",
+                    "\t_ = x\n",
+                    "}\n\n",
+                    "func TestTwoParams(\n",
+                    "\tt *testing.T,\n",
+                    "\textra int,\n",
+                    ") {\n",
+                    "\t_, _ = t, extra\n",
+                    "}\n\n",
+                    "func TestWithReturn(\n",
+                    "\tt *testing.T,\n",
+                    ") error {\n",
+                    "\t_ = t\n",
+                    "\treturn nil\n",
+                    "}\n\n",
+                    "type Suite struct{}\n\n",
+                    "func (s *Suite) TestSuiteMethod(\n",
+                    "\tt *testing.T,\n",
+                    ") {\n",
+                    "\t_ = t\n",
+                    "}\n\n",
+                    "func TestPlain(t *testing.T) {}\n",
+                ),
+            ),
+        ]);
+
+        // Edit both multi-line top-level tests: must select exact `-run` regex, NOT whole `./cart`.
+        let cart_test = root.join("cart/cart_test.go");
+        let orig_cart = fs::read_to_string(&cart_test).unwrap();
+        fs::write(
+            &cart_test,
+            orig_cart
+                .replace("_ = t", "t.Log(\"total\")")
+                .replace("_ = 1", "_ = 2"),
+        )
+        .unwrap();
+        let planned = plan_for(&workspace, Some(&["go", "test", "./..."]), false);
+        let runner = &planned.runners[0];
+        assert_eq!(runner.mode, Mode::Subset, "{:?}", reason_lines(runner));
+        assert_eq!(
+            step_lines(runner),
+            ["go test -v ./cart -run ^(TestBlankParam|TestComputeTotal)$"]
+        );
+
+        // Verify unsafe signatures are NEVER accepted as top-level `-run` tests.
+        let index = Index::open(&workspace).unwrap();
+        let mut texts = Texts::new(&workspace);
+        let check = |texts: &mut Texts, sym: &str| {
+            let def = index
+                .definitions
+                .iter()
+                .find(|d| name(d) == sym)
+                .unwrap_or_else(|| panic!("missing def {sym}"));
+            is_go_top_level_test(texts, def)
+        };
+        assert!(check(&mut texts, "TestComputeTotal"));
+        assert!(check(&mut texts, "TestBlankParam"));
+        assert!(!check(&mut texts, "TestCommentFake"));
+        assert!(!check(&mut texts, "TestTwoParams"));
+        assert!(!check(&mut texts, "TestWithReturn"));
+        assert!(!check(&mut texts, "Suite::TestSuiteMethod"));
+
+        // Editing a malformed/helper TestTwoParams widens its package safely.
+        fs::write(&cart_test, &orig_cart).unwrap();
+        let helpers_test = root.join("helpers/helpers_test.go");
+        let orig_helpers = fs::read_to_string(&helpers_test).unwrap();
+        fs::write(
+            &helpers_test,
+            orig_helpers.replace("_, _ = t, extra", "_ = extra"),
+        )
+        .unwrap();
+        let wide = plan_for(&workspace, Some(&["go", "test", "./..."]), false);
+        assert_eq!(
+            wide.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&wide.runners[0])
+        );
+        assert_eq!(step_lines(&wide.runners[0]), ["go test -v ./helpers"]);
+    }
+
+    #[test]
+    fn python_transitive_init_reexports_select_reaching_pytest_tests_and_fall_back_on_dynamic_patterns()
+     {
+        let (_dir, root, workspace) = canonical_git_repo(&[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            (
+                "pkg/__init__.py",
+                concat!(
+                    "\"\"\"Docstring mentioning importlib and from .fake import *.\"\"\"\n",
+                    "from .sub import *\n",
+                    "__all__ = [\n",
+                    "    \"changed_fn\",\n",
+                    "    \"TAX_RATE\",\n",
+                    "]\n",
+                ),
+            ),
+            (
+                "pkg/sub/__init__.py",
+                "from .mod import *\nfrom .constants import TAX_RATE\n",
+            ),
+            ("pkg/sub/mod.py", "def changed_fn(x):\n    return x + 1\n"),
+            ("pkg/sub/constants.py", "TAX_RATE = 20\n"),
+            (
+                "aliaspkg/__init__.py",
+                "from . import impl\npublic_fn = impl.compute_alias\n",
+            ),
+            (
+                "aliaspkg/impl.py",
+                "def compute_alias(x):\n    return x * 3\n",
+            ),
+            (
+                "tests/test_pkg.py",
+                concat!(
+                    "from pkg import (\n",
+                    "    changed_fn,\n",
+                    ")\n\n",
+                    "FUNCS = [changed_fn]\n\n",
+                    "def test_public():\n",
+                    "    assert FUNCS[0](1) == 2\n",
+                ),
+            ),
+            (
+                "tests/test_alias.py",
+                concat!(
+                    "from aliaspkg import public_fn\n\n",
+                    "HANDLERS = [public_fn]\n\n",
+                    "def test_alias():\n",
+                    "    assert HANDLERS[0](2) == 6\n",
+                ),
+            ),
+            (
+                "tests/test_const.py",
+                "from pkg import TAX_RATE\n\n\ndef test_rate():\n    assert TAX_RATE == 20\n",
+            ),
+            ("tests/test_o1.py", "def test_o1():\n    assert True\n"),
+            ("tests/test_o2.py", "def test_o2():\n    assert True\n"),
+            ("tests/test_o3.py", "def test_o3():\n    assert True\n"),
+            ("tests/test_o4.py", "def test_o4():\n    assert True\n"),
+        ]);
+
+        // 1. Multi-hop `__init__.py` star re-export (`from .mod import *` -> `from .sub import *`)
+        //    with static `__all__` and docstring mentioning `importlib` selects the `pkg` tests
+        //    as a subset without falling back or pulling in `aliaspkg` / unrelated tests.
+        let mod_path = root.join("pkg/sub/mod.py");
+        let orig_mod = fs::read_to_string(&mod_path).unwrap();
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 2")).unwrap();
+        let p = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(
+            p.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p.runners[0])
+        );
+        assert_eq!(
+            step_lines(&p.runners[0]),
+            ["pytest tests/test_const.py tests/test_pkg.py"]
+        );
+        fs::write(&mod_path, &orig_mod).unwrap();
+
+        // 2. Attribute re-export (`from . import impl; public_fn = impl.compute_alias`)
+        //    selects ONLY `tests/test_alias.py` even without a direct call edge.
+        let impl_path = root.join("aliaspkg/impl.py");
+        let orig_impl = fs::read_to_string(&impl_path).unwrap();
+        fs::write(&impl_path, orig_impl.replace("x * 3", "x * 4")).unwrap();
+        let pa = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(
+            pa.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&pa.runners[0])
+        );
+        assert_eq!(step_lines(&pa.runners[0]), ["pytest tests/test_alias.py"]);
+        fs::write(&impl_path, &orig_impl).unwrap();
+
+        // 3. Module-level constant re-exported transitively selects `tests/test_const.py`.
+        let const_path = root.join("pkg/sub/constants.py");
+        let orig_const = fs::read_to_string(&const_path).unwrap();
+        fs::write(&const_path, "TAX_RATE = 25\n").unwrap();
+        let pc = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(
+            pc.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&pc.runners[0])
+        );
+        assert!(
+            step_lines(&pc.runners[0])[0].contains("tests/test_const.py"),
+            "{:?}",
+            step_lines(&pc.runners[0])
+        );
+        fs::write(&const_path, &orig_const).unwrap();
+
+        // 4. Dynamic `__all__` in `pkg/__init__.py` must fall back conservatively.
+        let init_path = root.join("pkg/__init__.py");
+        let orig_init = fs::read_to_string(&init_path).unwrap();
+        fs::write(
+            &init_path,
+            "from .sub import changed_fn\n__all__ = [k for k in dir() if not k.startswith('_')]\n",
+        )
+        .unwrap();
+        commit_all(&root, "dynamic __all__");
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 3")).unwrap();
+        let dyn_all = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(dyn_all.runners[0].mode, Mode::Full);
+        assert!(
+            dyn_all.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "dynamic-all"),
+            "{:?}",
+            reason_lines(&dyn_all.runners[0])
+        );
+
+        // 5. `importlib` in `pkg/__init__.py` must fall back conservatively.
+        fs::write(&mod_path, &orig_mod).unwrap();
+        fs::write(
+            &init_path,
+            "import importlib\nfrom .sub import changed_fn\n",
+        )
+        .unwrap();
+        commit_all(&root, "importlib in init");
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 4")).unwrap();
+        let dyn_imp = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(dyn_imp.runners[0].mode, Mode::Full);
+        assert!(
+            dyn_imp.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "dynamic-import"),
+            "{:?}",
+            reason_lines(&dyn_imp.runners[0])
+        );
+
+        // 6. Unresolved star-import ambiguity in `pkg/__init__.py` must fall back conservatively.
+        fs::write(&mod_path, &orig_mod).unwrap();
+        fs::write(
+            &init_path,
+            "from .sub import changed_fn\nfrom .generated import *\n",
+        )
+        .unwrap();
+        commit_all(&root, "unresolved star import");
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 5")).unwrap();
+        let star_ambig = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(star_ambig.runners[0].mode, Mode::Full);
+        assert!(
+            star_ambig.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "reexport"),
+            "{:?}",
+            reason_lines(&star_ambig.runners[0])
+        );
+
+        // 7. Non-test, non-`__init__.py` wildcard importer (`from pkg import *`) must fall back.
+        fs::write(&mod_path, &orig_mod).unwrap();
+        fs::write(&init_path, &orig_init).unwrap();
+        fs::write(root.join("app_facade.py"), "from pkg import *\n").unwrap();
+        commit_all(&root, "non-init star importer");
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 6")).unwrap();
+        let non_init_star = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(non_init_star.runners[0].mode, Mode::Full);
+        assert!(
+            non_init_star.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "reexport" && r.message.contains("app_facade.py")),
+            "{:?}",
+            reason_lines(&non_init_star.runners[0])
+        );
+
+        // 8. Shadowing star imports (`from .mod import *` + `from .shadow import *` both
+        //    defining `changed_fn`) must fall back conservatively.
+        fs::write(&mod_path, &orig_mod).unwrap();
+        fs::remove_file(root.join("app_facade.py")).unwrap();
+        fs::write(
+            root.join("pkg/sub/shadow.py"),
+            "def changed_fn(x):\n    return x\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/sub/__init__.py"),
+            "from .mod import *\nfrom .shadow import *\n",
+        )
+        .unwrap();
+        commit_all(&root, "shadowing star imports");
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 7")).unwrap();
+        let shadow = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(shadow.runners[0].mode, Mode::Full);
+        assert!(
+            shadow.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "reexport" && r.message.contains("both of which define")),
+            "{:?}",
+            reason_lines(&shadow.runners[0])
+        );
+
+        // 9. Cyclic `__init__.py` re-exports terminate cleanly without looping.
+        fs::write(&mod_path, &orig_mod).unwrap();
+        fs::remove_file(root.join("pkg/sub/shadow.py")).unwrap();
+        fs::write(
+            root.join("pkg/sub/__init__.py"),
+            "from .mod import *\nfrom .. import *\n",
+        )
+        .unwrap();
+        commit_all(&root, "cyclic init reexports");
+        fs::write(&mod_path, orig_mod.replace("x + 1", "x + 8")).unwrap();
+        let cyclic = plan_for(&workspace, Some(&["pytest"]), false);
+        assert_eq!(
+            cyclic.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&cyclic.runners[0])
+        );
+        assert!(
+            step_lines(&cyclic.runners[0])[0].contains("tests/test_pkg.py"),
+            "{:?}",
+            step_lines(&cyclic.runners[0])
+        );
+        assert!(
+            !step_lines(&cyclic.runners[0])[0].contains("tests/test_alias.py"),
+            "{:?}",
+            step_lines(&cyclic.runners[0])
         );
     }
 }

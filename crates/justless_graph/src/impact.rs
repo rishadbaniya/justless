@@ -1984,9 +1984,383 @@ impl ComputedImport {
     }
 }
 
+const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 8;
+
+#[derive(Clone, Debug)]
+struct JsPathRule {
+    prefix: String,
+    suffix: Option<String>,
+    targets: Vec<String>,
+    /// Workspace-relative directory of the config file declaring `paths`.
+    origin_dir: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct JsTsConfig {
+    /// Workspace-relative directory of `compilerOptions.baseUrl`, when set.
+    base_url_dir: Option<String>,
+    /// Workspace-relative directory of the leaf `tsconfig.json` / `jsconfig.json`.
+    leaf_dir: String,
+    /// Path rules sorted exact-first, then longest wildcard prefix first.
+    paths: Vec<JsPathRule>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct JsConfigs {
+    /// Config directory (`""` for workspace root) -> `(is_tsconfig, parsed config)`.
+    by_dir: BTreeMap<String, (bool, JsTsConfig)>,
+}
+
+impl JsConfigs {
+    fn build(workspace: &Workspace, index: &Index) -> Self {
+        let mut configs = Self::default();
+        for file in index.files.keys() {
+            let name = file_name(file);
+            if !matches!(name, "tsconfig.json" | "jsconfig.json") {
+                continue;
+            }
+            let is_ts = name == "tsconfig.json";
+            let dir = file_dir(file).to_owned();
+            if !is_ts
+                && configs
+                    .by_dir
+                    .get(&dir)
+                    .is_some_and(|(existing_ts, _)| *existing_ts)
+            {
+                continue;
+            }
+            let mut visited = HashSet::new();
+            if let Some(cfg) = load_js_ts_config(workspace, file, &dir, 0, &mut visited) {
+                configs.by_dir.insert(dir, (is_ts, cfg));
+            }
+        }
+        configs
+    }
+
+    fn config_for(&self, file: &str) -> Option<&JsTsConfig> {
+        let dir = file_dir(file);
+        self.by_dir
+            .iter()
+            .filter(|(cfg_dir, _)| under(dir, cfg_dir))
+            .max_by_key(|(cfg_dir, _)| cfg_dir.len())
+            .map(|(_, (_, cfg))| cfg)
+    }
+
+    fn matches_configured_path(&self, from_file: &str, spec: &str) -> bool {
+        let Some(cfg) = self.config_for(from_file) else {
+            return false;
+        };
+        cfg.paths
+            .iter()
+            .any(|rule| match_path_rule(rule, spec).is_some())
+    }
+
+    fn resolve(&self, index: &Index, from_file: &str, spec: &str) -> Option<String> {
+        let cfg = self.config_for(from_file)?;
+        for rule in &cfg.paths {
+            let Some(mid) = match_path_rule(rule, spec) else {
+                continue;
+            };
+            for target in &rule.targets {
+                let expanded = if rule.suffix.is_some() {
+                    target.replacen('*', mid, 1)
+                } else {
+                    target.clone()
+                };
+                if let Some(norm) = expand_tsconfig_target(cfg, rule, &expanded)
+                    && let Some(resolved) = resolve_js_candidate_path(index, &norm)
+                {
+                    return Some(resolved);
+                }
+            }
+        }
+        if let Some(base_dir) = cfg.base_url_dir.as_deref()
+            && let Some(norm) = normalize_workspace_join(base_dir, spec)
+            && let Some(resolved) = resolve_js_candidate_path(index, &norm)
+        {
+            return Some(resolved);
+        }
+        None
+    }
+
+    /// Resolves the static directory prefix of a computed alias template import
+    /// such as `` import(`@/plugins/${name}`) `` to a workspace-relative prefix
+    /// ending in `/` (or `""` for workspace root).
+    fn resolve_prefix(&self, from_file: &str, before_expr: &str) -> Option<String> {
+        let cfg = self.config_for(from_file)?;
+        let dir_part = before_expr.rsplit_once('/').map_or(before_expr, |(d, _)| d);
+        let probe = if before_expr.contains('/') {
+            format!("{dir_part}/")
+        } else {
+            before_expr.to_owned()
+        };
+        for rule in &cfg.paths {
+            let Some(mid) = match_path_rule(rule, &probe) else {
+                continue;
+            };
+            if rule.targets.len() != 1 {
+                return None;
+            }
+            let expanded = if rule.suffix.is_some() {
+                rule.targets[0].replacen('*', mid, 1)
+            } else {
+                rule.targets[0].clone()
+            };
+            let norm = expand_tsconfig_target(cfg, rule, &expanded)?;
+            return Some(if norm.is_empty() {
+                String::new()
+            } else {
+                format!("{norm}/")
+            });
+        }
+        if let Some(base_dir) = cfg.base_url_dir.as_deref() {
+            let norm = normalize_workspace_join(base_dir, dir_part)?;
+            return Some(if norm.is_empty() {
+                String::new()
+            } else {
+                format!("{norm}/")
+            });
+        }
+        None
+    }
+}
+
+fn match_path_rule<'a>(rule: &JsPathRule, spec: &'a str) -> Option<&'a str> {
+    match &rule.suffix {
+        None => (spec == rule.prefix).then_some(""),
+        Some(sfx) => {
+            if spec.len() >= rule.prefix.len() + sfx.len()
+                && spec.starts_with(rule.prefix.as_str())
+                && spec.ends_with(sfx.as_str())
+            {
+                Some(&spec[rule.prefix.len()..spec.len() - sfx.len()])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn expand_tsconfig_target(cfg: &JsTsConfig, rule: &JsPathRule, expanded: &str) -> Option<String> {
+    let clean = expanded.replace('\\', "/");
+    if let Some(rest) = clean.strip_prefix("${configDir}") {
+        normalize_workspace_join(&cfg.leaf_dir, rest.trim_start_matches('/'))
+    } else {
+        let anchor = cfg.base_url_dir.as_deref().unwrap_or(&rule.origin_dir);
+        normalize_workspace_join(anchor, &clean)
+    }
+}
+
+fn normalize_workspace_join(base_dir: &str, rel: &str) -> Option<String> {
+    let clean = rel.replace('\\', "/");
+    if clean.starts_with('/')
+        || clean.contains("://")
+        || clean
+            .as_bytes()
+            .get(1)
+            .is_some_and(|&b| b == b':' && clean.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn strip_js_jsonc(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        if in_str {
+            out.push(b[i]);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                out.push(b[i + 1]);
+                i += 2;
+                continue;
+            }
+            in_str = b[i] != b'"';
+            i += 1;
+        } else if b[i] == b'"' {
+            in_str = true;
+            out.push(b[i]);
+            i += 1;
+        } else if b.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            while i + 1 < b.len() && b.get(i..i + 2) != Some(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            if matches!(b[i], b'}' | b']')
+                && let Some(pos) = out.iter().rposition(|c| !c.is_ascii_whitespace())
+                && out[pos] == b','
+            {
+                out.remove(pos);
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn resolve_tsconfig_extends(
+    workspace: &Workspace,
+    from_file: &str,
+    leaf_dir: &str,
+    spec: &str,
+) -> Option<String> {
+    let clean = spec.replace('\\', "/");
+    let candidate = if let Some(rest) = clean.strip_prefix("${configDir}") {
+        normalize_workspace_join(leaf_dir, rest.trim_start_matches('/'))?
+    } else if clean.starts_with('.') {
+        normalize_workspace_join(file_dir(from_file), &clean)?
+    } else {
+        return None;
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let mut attempts = vec![candidate.clone()];
+    if !candidate.ends_with(".json") {
+        attempts.push(format!("{candidate}.json"));
+        attempts.push(format!("{candidate}/tsconfig.json"));
+    }
+    attempts
+        .into_iter()
+        .find(|path| read_source(workspace, path).is_some())
+}
+
+fn load_js_ts_config(
+    workspace: &Workspace,
+    cfg_file: &str,
+    leaf_dir: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Option<JsTsConfig> {
+    if depth > MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(cfg_file.to_owned()) {
+        return None;
+    }
+    let raw = read_source(workspace, cfg_file)?;
+    let val: serde_json::Value = serde_json::from_str(&strip_js_jsonc(&raw)).ok()?;
+    let cfg_dir = file_dir(cfg_file);
+    let mut merged = JsTsConfig {
+        base_url_dir: None,
+        leaf_dir: leaf_dir.to_owned(),
+        paths: Vec::new(),
+    };
+    let mut extends_specs = Vec::new();
+    match val.get("extends") {
+        Some(serde_json::Value::String(s)) => extends_specs.push(s.as_str()),
+        Some(serde_json::Value::Array(arr)) => {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    extends_specs.push(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    for ext in extends_specs {
+        if let Some(parent_file) = resolve_tsconfig_extends(workspace, cfg_file, leaf_dir, ext)
+            && let Some(parent_cfg) =
+                load_js_ts_config(workspace, &parent_file, leaf_dir, depth + 1, visited)
+        {
+            if parent_cfg.base_url_dir.is_some() {
+                merged.base_url_dir = parent_cfg.base_url_dir;
+            }
+            if !parent_cfg.paths.is_empty() {
+                merged.paths = parent_cfg.paths;
+            }
+        }
+    }
+    if let Some(opts) = val.get("compilerOptions").and_then(|v| v.as_object()) {
+        if let Some(raw_base) = opts.get("baseUrl").and_then(|v| v.as_str()) {
+            let clean = raw_base.replace('\\', "/");
+            let base_dir = if let Some(rest) = clean.strip_prefix("${configDir}") {
+                normalize_workspace_join(leaf_dir, rest.trim_start_matches('/'))
+            } else {
+                normalize_workspace_join(cfg_dir, &clean)
+            };
+            if let Some(dir) = base_dir {
+                merged.base_url_dir = Some(dir);
+            }
+        }
+        if let Some(map) = opts.get("paths").and_then(|v| v.as_object()) {
+            let mut rules = Vec::new();
+            for (pat, targets_val) in map {
+                let Some(arr) = targets_val.as_array() else {
+                    continue;
+                };
+                let targets: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                if let Some((pfx, sfx)) = pat.split_once('*') {
+                    if sfx.contains('*') {
+                        continue;
+                    }
+                    rules.push(JsPathRule {
+                        prefix: pfx.to_owned(),
+                        suffix: Some(sfx.to_owned()),
+                        targets,
+                        origin_dir: cfg_dir.to_owned(),
+                    });
+                } else {
+                    rules.push(JsPathRule {
+                        prefix: pat.clone(),
+                        suffix: None,
+                        targets,
+                        origin_dir: cfg_dir.to_owned(),
+                    });
+                }
+            }
+            // Exact matches first, then longest wildcard prefix/suffix first.
+            rules.sort_by(|a, b| {
+                a.suffix
+                    .is_some()
+                    .cmp(&b.suffix.is_some())
+                    .then_with(|| b.prefix.len().cmp(&a.prefix.len()))
+                    .then_with(|| {
+                        b.suffix
+                            .as_deref()
+                            .map_or(0, str::len)
+                            .cmp(&a.suffix.as_deref().map_or(0, str::len))
+                    })
+                    .then_with(|| a.prefix.cmp(&b.prefix))
+            });
+            merged.paths = rules;
+        }
+    }
+    visited.remove(cfg_file);
+    (merged.base_url_dir.is_some() || !merged.paths.is_empty()).then_some(merged)
+}
+
 /// Augments the index's static JS/TS `import` graph with barrel re-exports
 /// (`export ... from`), CommonJS `require(...)`, dynamic `import(...)`, test
-/// mocks (`vi.mock`/`jest.mock`), and non-relative alias imports.
+/// mocks (`vi.mock`/`jest.mock`), `tsconfig.json`/`jsconfig.json` path-alias
+/// resolution, and conservative tracking of unresolved alias imports.
 #[derive(Default)]
 pub struct JsGraph {
     /// Files that re-export symbols from another file (barrel files).
@@ -1999,11 +2373,15 @@ pub struct JsGraph {
     pub dynamic_imports: BTreeMap<String, Vec<ModuleEdge>>,
     /// Non-literal `import(expr)` / `require(expr)` sites that cannot be statically resolved.
     pub computed_dynamic: Vec<ComputedImport>,
-    /// Non-relative path-alias imports (`@/...`, `~/...`, `#...`, `src/...`).
+    /// Unresolved non-relative path-alias imports (`@/...`, `~/...`, `#...`, `src/...`).
     pub alias_imports: Vec<(String, usize, String)>,
     /// Cached `file_path -> file-node definition ID` built once per graph so
     /// per-seed traversals avoid rescanning `index.definitions`.
     file_nodes: HashMap<String, usize>,
+    /// Parsed `tsconfig.json`/`jsconfig.json` path-alias configurations.
+    configs: JsConfigs,
+    /// `target_file -> [static import edges resolved via tsconfig/jsconfig aliases]`.
+    resolved_alias_imports: BTreeMap<String, Vec<ModuleEdge>>,
 }
 
 #[derive(Default)]
@@ -2034,6 +2412,7 @@ impl JsGraph {
                 .filter(|(_, def)| def.kind == "file" && is_js_file(&def.location.file))
                 .map(|(id, def)| (def.location.file.clone(), id))
                 .collect(),
+            configs: JsConfigs::build(workspace, index),
             ..Self::default()
         };
         for file in index.files.keys().filter(|f| is_js_file(f)) {
@@ -2057,6 +2436,7 @@ impl JsGraph {
             "export enum ",
         ];
         let mut in_export_clause = false;
+        let mut in_import_clause = false;
         let mut in_block_comment = false;
         for (offset, raw_line) in text.lines().enumerate() {
             let line_no = offset + 1;
@@ -2104,17 +2484,54 @@ impl JsGraph {
                 }
             }
 
-            // 2. Static path-alias imports (`import ... from '@/...'`).
-            if (code_trimmed.starts_with("import ") || code_trimmed.starts_with("import{"))
-                && let Some(spec) = extract_from_specifier(code_trimmed)
-                && is_alias_specifier(&spec)
+            // 2. Static non-relative / path-alias imports (`import ... from '@/...'`,
+            //    single-line, multi-line, or bare `import '@/...'`).
+            if code_trimmed.starts_with("import ")
+                || code_trimmed.starts_with("import{")
+                || code_trimmed.starts_with("import'")
+                || code_trimmed.starts_with("import\"")
             {
-                self.alias_imports.push((file.to_owned(), line_no, spec));
+                if let Some(spec) = extract_from_specifier(code_trimmed)
+                    .or_else(|| extract_bare_import_specifier(code_trimmed))
+                {
+                    self.record_static_import(index, file, line_no, &spec);
+                    in_import_clause = false;
+                } else if code_trimmed.contains('{') && !code_trimmed.contains('}') {
+                    in_import_clause = true;
+                }
+            } else if in_import_clause {
+                if let Some(spec) = extract_from_specifier(code_trimmed) {
+                    self.record_static_import(index, file, line_no, &spec);
+                    in_import_clause = false;
+                } else if code_trimmed.contains('}') || code_trimmed.contains(';') {
+                    in_import_clause = false;
+                }
             }
 
             // 3. `import(...)`, `require(...)`, `require.resolve(...)`, `vi.mock(...)`,
             //    `jest.mock(...)`, `mock.module(...)`.
             self.scan_calls(index, file, line_no, code);
+        }
+    }
+
+    fn record_static_import(&mut self, index: &Index, file: &str, line: usize, spec: &str) {
+        if spec.starts_with('.') {
+            return;
+        }
+        if let Some(target) = self.configs.resolve(index, file, spec) {
+            if target != file {
+                self.resolved_alias_imports
+                    .entry(target)
+                    .or_default()
+                    .push(ModuleEdge {
+                        from: file.to_owned(),
+                        line,
+                        kind: "import",
+                    });
+            }
+        } else if is_alias_specifier(spec) || self.configs.matches_configured_path(file, spec) {
+            self.alias_imports
+                .push((file.to_owned(), line, spec.to_owned()));
         }
     }
 
@@ -2128,8 +2545,14 @@ impl JsGraph {
                     kind: "barrel re-export",
                 });
             }
+        } else if let Some(target) = self.configs.resolve(index, file, spec) {
+            self.reexports.entry(target).or_default().push(ModuleEdge {
+                from: file.to_owned(),
+                line,
+                kind: "barrel re-export",
+            });
         } else {
-            if is_alias_specifier(spec) {
+            if is_alias_specifier(spec) || self.configs.matches_configured_path(file, spec) {
                 self.alias_imports
                     .push((file.to_owned(), line, spec.to_owned()));
             }
@@ -2166,40 +2589,55 @@ impl JsGraph {
                     continue;
                 }
                 if let Some(spec) = unquote_static_js_string(arg) {
-                    if spec.starts_with('.') {
-                        if let Some(target) = resolve_js_specifier(index, file, spec) {
-                            if cjs_reexport && kind == "require" {
-                                self.barrels.insert(file.to_owned());
-                                self.reexports.entry(target).or_default().push(ModuleEdge {
+                    let resolved = if spec.starts_with('.') {
+                        resolve_js_specifier(index, file, spec)
+                    } else {
+                        self.configs.resolve(index, file, spec)
+                    };
+                    if let Some(target) = resolved {
+                        if cjs_reexport && kind == "require" {
+                            self.barrels.insert(file.to_owned());
+                            self.reexports.entry(target).or_default().push(ModuleEdge {
+                                from: file.to_owned(),
+                                line,
+                                kind: "barrel re-export",
+                            });
+                        } else {
+                            self.dynamic_imports
+                                .entry(target)
+                                .or_default()
+                                .push(ModuleEdge {
                                     from: file.to_owned(),
                                     line,
-                                    kind: "barrel re-export",
+                                    kind,
                                 });
-                            } else {
-                                self.dynamic_imports
-                                    .entry(target)
-                                    .or_default()
-                                    .push(ModuleEdge {
-                                        from: file.to_owned(),
-                                        line,
-                                        kind,
-                                    });
-                            }
                         }
-                    } else if is_alias_specifier(spec) {
+                    } else if !spec.starts_with('.')
+                        && (is_alias_specifier(spec)
+                            || self.configs.matches_configured_path(file, spec))
+                    {
                         self.alias_imports
                             .push((file.to_owned(), line, spec.to_owned()));
                     }
                 } else if check_computed {
                     // Computed expression or template string with `${...}`.
-                    let prefix = template_static_prefix(file, arg);
-                    // Ignore obviously non-relative template strings like `` `node:${mod}` ``.
-                    if let Some(body) = arg.strip_prefix('`')
-                        && !body.starts_with('.')
-                        && !body.starts_with("${")
-                    {
-                        continue;
-                    }
+                    let prefix = if let Some(body) = arg.strip_prefix('`') {
+                        let before_expr = body.split("${").next().unwrap_or("");
+                        if before_expr.starts_with('.') {
+                            template_static_prefix(file, arg)
+                        } else if before_expr.is_empty() {
+                            None
+                        } else if is_alias_specifier(before_expr)
+                            || self.configs.matches_configured_path(file, before_expr)
+                        {
+                            self.configs.resolve_prefix(file, before_expr)
+                        } else {
+                            // Ignore obviously non-relative, non-alias template strings like `` `node:${mod}` ``.
+                            continue;
+                        }
+                    } else {
+                        None
+                    };
                     self.computed_dynamic.push(ComputedImport {
                         file: file.to_owned(),
                         line,
@@ -2211,8 +2649,8 @@ impl JsGraph {
         }
     }
 
-    /// Checks whether any non-relative alias import (such as `@/billing`) could
-    /// target `barrel_file`.
+    /// Checks whether any unresolved non-relative alias import (such as `@/billing`)
+    /// could target `barrel_file`.
     pub fn barrel_alias_importer(&self, barrel_file: &str) -> Option<(String, usize, String)> {
         let dir = file_dir(barrel_file);
         let base = file_name(barrel_file);
@@ -2269,8 +2707,14 @@ impl JsGraph {
             .map(|edge| (edge.location.file.as_str(), edge.location.start))
     }
 
+    fn has_incoming_static_import(&self, index: &Index, current: &str, importer: &str) -> bool {
+        self.incoming_static_imports(index, current)
+            .any(|(from, _)| from == importer)
+    }
+
     /// Transitively follows barrel re-exports, static `require`/`import()`/mock
-    /// edges, and static `index` file imports starting from `starts`.
+    /// edges, `tsconfig.json`/`jsconfig.json` path-alias imports, and static
+    /// `index` file imports starting from `starts`.
     pub fn reach_from<'a>(&'a self, index: &'a Index, starts: &'a [String]) -> JsReach {
         let mut reach = JsReach::default();
         // Queue entries: (file, via_barrel_or_dynamic, why_chain).
@@ -2319,10 +2763,31 @@ impl JsGraph {
                 step(&edge.from, edge.line, edge.kind);
             }
             // 3. Static `import` edges already indexed in `index` (needed once
-            //    we have stepped through a barrel or dynamic import!).
+            //    we have stepped through a barrel or dynamic import!), plus
+            //    configured `tsconfig.json`/`jsconfig.json` path-alias imports
+            //    (following unindexed ones such as `extends` targets directly too).
             if widened {
                 for (importer, line) in self.incoming_static_imports(index, current) {
                     step(importer, line, "import");
+                }
+                for edge in self
+                    .resolved_alias_imports
+                    .get(current)
+                    .into_iter()
+                    .flatten()
+                {
+                    step(&edge.from, edge.line, edge.kind);
+                }
+            } else {
+                for edge in self
+                    .resolved_alias_imports
+                    .get(current)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !self.has_incoming_static_import(index, current, &edge.from) {
+                        step(&edge.from, edge.line, edge.kind);
+                    }
                 }
             }
         }
@@ -2377,6 +2842,7 @@ impl JsGraph {
                 .get(current)
                 .into_iter()
                 .chain(self.dynamic_imports.get(current))
+                .chain(self.resolved_alias_imports.get(current))
                 .flatten()
             {
                 step(&edge.from, edge.line, edge.kind);
@@ -2428,6 +2894,18 @@ fn extract_from_specifier(line: &str) -> Option<String> {
         return None;
     }
     let after = after.trim_start();
+    let quote = after.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let rest = &after[1..];
+    let end = rest.find(quote)?;
+    let spec = &rest[..end];
+    (!spec.is_empty()).then(|| spec.to_owned())
+}
+
+fn extract_bare_import_specifier(line: &str) -> Option<String> {
+    let after = line.strip_prefix("import")?.trim_start();
     let quote = after.chars().next()?;
     if quote != '\'' && quote != '"' {
         return None;
@@ -2523,10 +3001,9 @@ pub fn resolve_relative_path(from: &str, literal: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn resolve_js_specifier(index: &Index, from: &str, spec: &str) -> Option<String> {
-    let base = resolve_relative_path(from, spec)?;
-    if !base.is_empty() && index.files.contains_key(&base) {
-        return Some(base);
+fn resolve_js_candidate_path(index: &Index, base: &str) -> Option<String> {
+    if !base.is_empty() && index.files.contains_key(base) {
+        return Some(base.to_owned());
     }
     let extensions = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
     if base.is_empty() {
@@ -2538,10 +3015,14 @@ fn resolve_js_specifier(index: &Index, from: &str, spec: &str) -> Option<String>
         }
         return None;
     }
-    let path = Path::new(&base);
+    let path = Path::new(base);
     let ext = path.extension().and_then(|e| e.to_str());
+    let is_js_ext = matches!(
+        ext,
+        Some("ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs")
+    );
     for candidate_ext in extensions {
-        if ext.is_none() {
+        if !is_js_ext {
             let file = format!("{base}.{candidate_ext}");
             if index.files.contains_key(&file) {
                 return Some(file);
@@ -2558,6 +3039,11 @@ fn resolve_js_specifier(index: &Index, from: &str, spec: &str) -> Option<String>
         }
     }
     None
+}
+
+fn resolve_js_specifier(index: &Index, from: &str, spec: &str) -> Option<String> {
+    let base = resolve_relative_path(from, spec)?;
+    resolve_js_candidate_path(index, &base)
 }
 
 /// Checks if a runner configuration file (`jest.config.*`, `vitest.config.*`,
@@ -4260,5 +4746,230 @@ mod tests {
             ["test/alias_test.exs", "test/calc/fmt_test.exs"]
         );
         assert!(from("lib/calc.ex").is_empty(), "{:?}", from("lib/calc.ex"));
+    }
+
+    fn write_canonical_repo(files: &[(&str, &str)]) -> (TempDir, Workspace, Index) {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for (rel, content) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+        let workspace = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&workspace).unwrap();
+        (dir, workspace, index)
+    }
+
+    #[test]
+    fn js_graph_resolves_tsconfig_and_jsconfig_aliases_direct_and_through_barrels() {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "tsconfig.base.json",
+                concat!(
+                    "{\n",
+                    "  // Base config with JSONC comments & trailing commas\n",
+                    "  \"compilerOptions\": {\n",
+                    "    \"baseUrl\": \".\",\n",
+                    "    \"paths\": {\n",
+                    "      \"@/*\": [\"src/*\"],\n",
+                    "      \"~/*\": [\"app/*\"],\n",
+                    "    },\n",
+                    "  },\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "tsconfig.json",
+                "{\n  /* inherits baseUrl + paths */\n  \"extends\": \"./tsconfig.base.json\",\n}\n",
+            ),
+            (
+                "src/services/orders.ts",
+                "export function computeOrder(n: number) { return n * 2; }\n",
+            ),
+            (
+                "src/services/index.ts",
+                "export * from '@/services/orders';\n",
+            ),
+            (
+                "src/tax.ts",
+                "export function vat(n: number) { return n / 5; }\n",
+            ),
+            (
+                "app/worker.ts",
+                "export function runJob() { return true; }\n",
+            ),
+            (
+                "tests/orders.test.ts",
+                concat!(
+                    "import {\n",
+                    "  computeOrder,\n",
+                    "} from '@/services';\n",
+                    "test('orders', () => { computeOrder(10); });\n",
+                ),
+            ),
+            (
+                "tests/tax.test.ts",
+                "import { vat } from '@/tax';\ntest('tax', () => { vat(100); });\n",
+            ),
+            (
+                "tests/worker.test.ts",
+                "test('worker', async () => {\n  const m = await import('~/worker');\n  m.runJob();\n});\n",
+            ),
+            // Nested package with `jsconfig.json`.
+            (
+                "packages/web/jsconfig.json",
+                "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@web/*\":[\"src/*\"]}}}\n",
+            ),
+            (
+                "packages/web/src/fmt.js",
+                "export function fmt(x) { return String(x); }\n",
+            ),
+            (
+                "packages/web/src/index.js",
+                "export { fmt } from '@web/fmt';\n",
+            ),
+            (
+                "packages/web/tests/fmt.test.js",
+                "import { fmt } from '@web/index';\ntest('fmt', () => { fmt(1); });\n",
+            ),
+        ]);
+
+        let graph = JsGraph::build(&workspace, &index);
+        assert!(
+            graph.alias_imports.is_empty(),
+            "all configured aliases should resolve: {:?}",
+            graph.alias_imports
+        );
+        assert!(
+            graph.unresolved_reexports.is_empty(),
+            "all alias barrel re-exports should resolve: {:?}",
+            graph.unresolved_reexports
+        );
+
+        let orders_reach = graph.reach_from(&index, &["src/services/orders.ts".to_owned()]);
+        assert!(
+            orders_reach.test_files.contains_key("tests/orders.test.ts"),
+            "{:?}",
+            orders_reach.test_files
+        );
+        assert!(
+            orders_reach.alias_barrels.is_empty(),
+            "{:?}",
+            orders_reach.alias_barrels
+        );
+        assert!(
+            orders_reach.unresolved_barrels.is_empty(),
+            "{:?}",
+            orders_reach.unresolved_barrels
+        );
+
+        // Direct alias import through `tsconfig.json` `extends` is tracked even when
+        // `index` did not expand `extends`.
+        let tax_reach = graph.reach_from(&index, &["src/tax.ts".to_owned()]);
+        assert!(
+            tax_reach.test_files.contains_key("tests/tax.test.ts"),
+            "{:?}",
+            tax_reach.test_files
+        );
+
+        // Dynamic `import('~/worker')` resolves via `~/* -> app/*`.
+        let worker_reach = graph.reach_from(&index, &["app/worker.ts".to_owned()]);
+        assert!(
+            worker_reach.test_files.contains_key("tests/worker.test.ts"),
+            "{:?}",
+            worker_reach.test_files
+        );
+
+        // Nested `jsconfig.json` resolves `@web/*` cleanly.
+        let web_reach = graph.reach_from(&index, &["packages/web/src/fmt.js".to_owned()]);
+        assert!(
+            web_reach
+                .test_files
+                .contains_key("packages/web/tests/fmt.test.js"),
+            "{:?}",
+            web_reach.test_files
+        );
+        assert!(web_reach.alias_barrels.is_empty());
+        assert!(web_reach.unresolved_barrels.is_empty());
+    }
+
+    #[test]
+    fn js_graph_preserves_conservative_fallbacks_for_unresolved_aliases_reexports_and_computed_imports()
+     {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            // Cyclic `extends` must terminate cleanly without overflowing.
+            ("tsconfig.a.json", "{\"extends\":\"./tsconfig.b.json\"}\n"),
+            ("tsconfig.b.json", "{\"extends\":\"./tsconfig.a.json\"}\n"),
+            (
+                "tsconfig.json",
+                "{\"extends\":\"./tsconfig.a.json\",\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}\n",
+            ),
+            (
+                "src/services/orders.ts",
+                "export function computeOrder() { return 1; }\n",
+            ),
+            (
+                "src/services/index.ts",
+                "export * from './orders';\nexport * from '@/missing';\n",
+            ),
+            (
+                "tests/unconfigured.test.ts",
+                "import { computeOrder } from '~/services';\ntest('u', () => { computeOrder(); });\n",
+            ),
+            (
+                "src/plugins/billing.ts",
+                "export function run() { return 1; }\n",
+            ),
+            (
+                "src/loader.ts",
+                "export const load = (name: string) => import(`@/plugins/${name}`);\n",
+            ),
+            (
+                "src/dynamic.ts",
+                "export const loadAny = (expr: string) => import(expr);\n",
+            ),
+        ]);
+
+        let graph = JsGraph::build(&workspace, &index);
+        let reach = graph.reach_from(&index, &["src/services/orders.ts".to_owned()]);
+        assert!(
+            reach
+                .alias_barrels
+                .iter()
+                .any(|(b, imp, _, spec)| b == "src/services/index.ts"
+                    && imp == "tests/unconfigured.test.ts"
+                    && spec == "~/services"),
+            "unconfigured ~/services alias must still flag barrel: {:?}",
+            reach.alias_barrels
+        );
+        assert!(
+            reach
+                .unresolved_barrels
+                .iter()
+                .any(|(b, _, spec)| b == "src/services/index.ts" && spec == "@/missing"),
+            "missing alias target in barrel re-export must still flag unresolved: {:?}",
+            reach.unresolved_barrels
+        );
+
+        let plugin_reach = graph.reach_from(&index, &["src/plugins/billing.ts".to_owned()]);
+        assert!(
+            plugin_reach
+                .computed_hits
+                .iter()
+                .any(|(f, _, _, target)| f == "src/loader.ts"
+                    && target == "src/plugins/billing.ts"),
+            "computed alias template import must still hit: {:?}",
+            plugin_reach.computed_hits
+        );
+        assert!(
+            plugin_reach.computed_hits.iter().any(
+                |(f, _, _, target)| f == "src/dynamic.ts" && target == "src/plugins/billing.ts"
+            ),
+            "computed import(expr) must still hit: {:?}",
+            plugin_reach.computed_hits
+        );
     }
 }
