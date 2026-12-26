@@ -223,6 +223,7 @@ pub fn plan_symbol_rename(
 
     let mut ts_parser: Option<tree_sitter::Parser> = None;
     let mut ts_lang: Option<Grammar> = None;
+    let is_polyglot_member = !def_is_rust && polyglot_class_member(index, def);
     let go_method = if def_grammar.map(Grammar::family) == Some(Grammar::Go) && def.kind == "method"
     {
         Some(go_method_facts(
@@ -236,6 +237,33 @@ pub fn plan_symbol_rename(
     } else {
         None
     };
+    let js_member =
+        if def_grammar.map(Grammar::family) == Some(Grammar::JavaScript) && is_polyglot_member {
+            Some(js_member_facts(
+                workspace,
+                index,
+                def,
+                old_name,
+                discovery.ts_config.as_ref(),
+                &mut ts_parser,
+                &mut ts_lang,
+            )?)
+        } else {
+            None
+        };
+    let py_member =
+        if def_grammar.map(Grammar::family) == Some(Grammar::Python) && is_polyglot_member {
+            Some(py_member_facts(
+                workspace,
+                index,
+                def,
+                old_name,
+                &mut ts_parser,
+                &mut ts_lang,
+            )?)
+        } else {
+            None
+        };
     let mut files = Vec::new();
     let mut saw_definition_file = false;
 
@@ -288,6 +316,8 @@ pub fn plan_symbol_rename(
                 ts_config: discovery.ts_config.as_ref(),
                 index: Some(index),
                 go_method: go_method.as_ref(),
+                js_member: js_member.as_ref(),
+                py_member: py_member.as_ref(),
             };
             find_treesitter_identifier_spans(
                 &mut ts_parser,
@@ -1106,7 +1136,222 @@ pub fn load_js_ts_config(workspace: &Workspace) -> Option<JsTsConfig> {
     (base_url.is_some() || !paths.is_empty()).then_some(JsTsConfig { base_url, paths })
 }
 
+/// A single deterministic `tsconfig.json` / `jsconfig.json` path mapping rule
+/// that matched a module specifier and can reverse-map a destination path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsAliasRule {
+    /// A single-target wildcard `paths` rule:
+    /// `pat_prefix*pat_suffix -> target_prefix*target_suffix`.
+    PathWildcard {
+        pat_prefix: String,
+        pat_suffix: String,
+        target_prefix: String,
+        target_suffix: String,
+    },
+    /// A `baseUrl`-relative lookup (`base_prefix` is `""` for `"."` or `"dir/"`).
+    BaseUrl { base_prefix: String },
+}
+
+impl JsAliasRule {
+    /// Reverse-maps `spelled_target` (a workspace-relative path spelled in the
+    /// original import's extension/directory style) back into an alias specifier
+    /// under this same rule, or `None` when this rule cannot cleanly express it.
+    pub fn express(&self, spelled_target: &str) -> Option<String> {
+        match self {
+            Self::PathWildcard {
+                pat_prefix,
+                pat_suffix,
+                target_prefix,
+                target_suffix,
+            } => {
+                let rest = spelled_target.strip_prefix(target_prefix.as_str())?;
+                let mid = rest.strip_suffix(target_suffix.as_str())?;
+                if mid.is_empty() || mid.starts_with('/') {
+                    return None;
+                }
+                Some(format!("{pat_prefix}{mid}{pat_suffix}"))
+            }
+            Self::BaseUrl { base_prefix } => {
+                let rel = spelled_target.strip_prefix(base_prefix.as_str())?;
+                if rel.is_empty()
+                    || rel.starts_with('@')
+                    || rel.starts_with('.')
+                    || !rel.contains('/')
+                {
+                    return None;
+                }
+                Some(rel.to_owned())
+            }
+        }
+    }
+}
+
+/// Outcome of resolving a non-relative JS/TS specifier through [`JsTsConfig`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsAliasResolution<T> {
+    /// Matched a single unambiguous wildcard `paths` rule or `baseUrl` and
+    /// resolved to `value`.
+    Unique { rule: JsAliasRule, value: T },
+    /// Matched an exact (non-wildcard) alias, a multi-target alias, or multiple
+    /// equally specific rules; must not be rewritten automatically.
+    AmbiguousOrFixed,
+    /// Matched no configured `paths` or `baseUrl` rule.
+    NoMatch,
+}
+
+fn normalize_alias_prefix(base: &str, target_prefix: &str) -> Option<String> {
+    let clean = target_prefix.replace('\\', "/");
+    let trailing_slash =
+        clean.is_empty() || clean == "." || clean.ends_with('/') || clean.ends_with("/.");
+    let joined = if base.is_empty() {
+        PathBuf::from(&clean)
+    } else if clean.is_empty() {
+        PathBuf::from(base)
+    } else {
+        Path::new(base).join(&clean)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_str()?.to_owned()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(String::new())
+    } else if trailing_slash {
+        Some(format!("{}/", parts.join("/")))
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 impl JsTsConfig {
+    /// Resolves a non-relative module specifier `spec` (without `?query`/`#hash`
+    /// suffix) using the configured `paths` and `baseUrl`, calling `resolve` on
+    /// the expanded workspace-relative path. Returns `Unique` only when a single
+    /// unambiguous, single-target wildcard `paths` pattern or `baseUrl` rule
+    /// matches and resolves.
+    pub fn resolve_alias_with<T>(
+        &self,
+        spec: &str,
+        mut resolve: impl FnMut(&str) -> Option<T>,
+    ) -> JsAliasResolution<T> {
+        struct WildcardMatch<'a> {
+            specificity: (usize, usize),
+            pfx: &'a str,
+            sfx: &'a str,
+            mid: &'a str,
+            targets: &'a [String],
+        }
+        let base = self.base_url.as_deref().unwrap_or("");
+        let mut wildcard_matches: Vec<WildcardMatch<'_>> = Vec::new();
+        let mut exact_matched = false;
+        for (pfx, sfx_opt, targets) in &self.paths {
+            match sfx_opt {
+                None => {
+                    if spec == pfx {
+                        exact_matched = true;
+                    }
+                }
+                Some(sfx) => {
+                    if spec.len() >= pfx.len() + sfx.len()
+                        && spec.starts_with(pfx.as_str())
+                        && spec.ends_with(sfx.as_str())
+                    {
+                        let mid = &spec[pfx.len()..spec.len() - sfx.len()];
+                        wildcard_matches.push(WildcardMatch {
+                            specificity: (pfx.len(), sfx.len()),
+                            pfx: pfx.as_str(),
+                            sfx: sfx.as_str(),
+                            mid,
+                            targets: targets.as_slice(),
+                        });
+                    }
+                }
+            }
+        }
+        if exact_matched {
+            return JsAliasResolution::AmbiguousOrFixed;
+        }
+        if !wildcard_matches.is_empty() {
+            let best_spec = wildcard_matches
+                .iter()
+                .map(|m| m.specificity)
+                .max()
+                .unwrap_or((0, 0));
+            let best: Vec<_> = wildcard_matches
+                .into_iter()
+                .filter(|m| m.specificity == best_spec)
+                .collect();
+            if best.len() != 1 {
+                return JsAliasResolution::AmbiguousOrFixed;
+            }
+            let WildcardMatch {
+                pfx,
+                sfx,
+                mid,
+                targets,
+                ..
+            } = best[0];
+            if sfx.contains('*') || targets.len() != 1 {
+                return JsAliasResolution::AmbiguousOrFixed;
+            }
+            let target = &targets[0];
+            let Some((t_pre, t_suf)) = target.split_once('*') else {
+                return JsAliasResolution::AmbiguousOrFixed;
+            };
+            if t_suf.contains('*') {
+                return JsAliasResolution::AmbiguousOrFixed;
+            }
+            // Reject path-traversal segments inside the wildcard capture.
+            if mid.starts_with('/') || mid.split('/').any(|seg| seg == "..") {
+                return JsAliasResolution::AmbiguousOrFixed;
+            }
+            let Some(target_prefix) = normalize_alias_prefix(base, t_pre) else {
+                return JsAliasResolution::AmbiguousOrFixed;
+            };
+            let target_suffix = t_suf.replace('\\', "/");
+            let expanded = format!("{target_prefix}{mid}{target_suffix}");
+            return match resolve(&expanded) {
+                Some(value) => JsAliasResolution::Unique {
+                    rule: JsAliasRule::PathWildcard {
+                        pat_prefix: pfx.to_owned(),
+                        pat_suffix: sfx.to_owned(),
+                        target_prefix,
+                        target_suffix,
+                    },
+                    value,
+                },
+                None => JsAliasResolution::NoMatch,
+            };
+        }
+        if let Some(base_dir) = &self.base_url
+            && !spec.starts_with('@')
+            && !spec.starts_with('.')
+            && spec.contains('/')
+            && !spec.split('/').any(|seg| seg == "..")
+        {
+            let base_prefix = if base_dir.is_empty() {
+                String::new()
+            } else {
+                format!("{base_dir}/")
+            };
+            let expanded = format!("{base_prefix}{spec}");
+            if let Some(value) = resolve(&expanded) {
+                return JsAliasResolution::Unique {
+                    rule: JsAliasRule::BaseUrl { base_prefix },
+                    value,
+                };
+            }
+        }
+        JsAliasResolution::NoMatch
+    }
+
     fn matches_def_stem(&self, spec: &str, def_stem: &str) -> bool {
         let base = self.base_url.as_deref().unwrap_or("");
         let matches_target = |candidate: &str| -> bool {
@@ -2694,7 +2939,7 @@ fn discover_rename_files(
             .grammar(&def.location.file)
             .or_else(|| Grammar::for_file(&def.location.file))
             .map(Grammar::family);
-        let is_member_def = matches!(def.kind.as_str(), "method" | "field" | "property");
+        let is_member_def = polyglot_class_member(index, def);
         let competing_files: BTreeSet<&str> = index
             .definitions
             .iter()
@@ -2825,126 +3070,142 @@ fn discover_rename_files(
             if def_family == Some(Grammar::JavaScript) {
                 ts_config = load_js_ts_config(workspace);
             }
-            let import_env = PolyglotImportEnv {
-                go_import_path: None,
-                ts_config: ts_config.as_ref(),
-                index: Some(index),
-            };
-            // Include polyglot files that import the definition's file module (or a
-            // transitive barrel/package re-export) — via both index edges AND direct
-            // same-family import scanning (covering Python `import mod`, `import pkg.mod`,
-            // `from pkg import mod`, and non-relative JS/TS imports).
-            let mut queue = vec![def.location.file.clone()];
-            while let Some(source_file) = queue.pop() {
-                let mut to_check: BTreeSet<String> = BTreeSet::new();
-                if let Some(file_def_id) = index
-                    .definitions
-                    .iter()
-                    .position(|d| d.kind == "file" && d.location.file == source_file)
-                {
-                    for edge in index.incoming(file_def_id) {
-                        if edge.kind == RefKind::Import {
-                            to_check.insert(edge.location.file.clone());
-                        }
+            if is_member_def && matches!(def_family, Some(Grammar::JavaScript | Grammar::Python)) {
+                // Any value can carry a class/interface member, imported or not:
+                // check every same-family file that mentions the member name, and
+                // fail closed where a receiver's type cannot be proved.
+                for (file, _) in &same_family_files {
+                    if file == &def.location.file || candidates.contains(file) {
+                        continue;
+                    }
+                    if let Ok(snap) = Snapshot::open(workspace, file)
+                        && contains_ident_word(&snap.text, old_name)
+                    {
+                        candidates.insert(file.clone());
                     }
                 }
-                if let Some(fam) = def_family
-                    && matches!(fam, Grammar::Python | Grammar::JavaScript)
-                {
-                    let stem = polyglot_source_stem(&source_file, fam);
-                    for (file, _) in &same_family_files {
-                        if file == &source_file || to_check.contains(file) {
-                            continue;
+            } else {
+                let import_env = PolyglotImportEnv {
+                    go_import_path: None,
+                    ts_config: ts_config.as_ref(),
+                    index: Some(index),
+                };
+                // Include polyglot files that import the definition's file module (or a
+                // transitive barrel/package re-export) — via both index edges AND direct
+                // same-family import scanning (covering Python `import mod`, `import pkg.mod`,
+                // `from pkg import mod`, and non-relative JS/TS imports).
+                let mut queue = vec![def.location.file.clone()];
+                while let Some(source_file) = queue.pop() {
+                    let mut to_check: BTreeSet<String> = BTreeSet::new();
+                    if let Some(file_def_id) = index
+                        .definitions
+                        .iter()
+                        .position(|d| d.kind == "file" && d.location.file == source_file)
+                    {
+                        for edge in index.incoming(file_def_id) {
+                            if edge.kind == RefKind::Import {
+                                to_check.insert(edge.location.file.clone());
+                            }
                         }
-                        let Ok(snap) = Snapshot::open(workspace, file) else {
+                    }
+                    if let Some(fam) = def_family
+                        && matches!(fam, Grammar::Python | Grammar::JavaScript)
+                    {
+                        let stem = polyglot_source_stem(&source_file, fam);
+                        for (file, _) in &same_family_files {
+                            if file == &source_file || to_check.contains(file) {
+                                continue;
+                            }
+                            let Ok(snap) = Snapshot::open(workspace, file) else {
+                                continue;
+                            };
+                            let maybe_imports = match fam {
+                                Grammar::Python => {
+                                    snap.text.contains("import")
+                                        && (stem.is_empty()
+                                            || snap.text.contains(&stem)
+                                            || snap.text.contains("from ."))
+                                }
+                                Grammar::JavaScript => {
+                                    (snap.text.contains("import")
+                                        || snap.text.contains("export")
+                                        || snap.text.contains("require"))
+                                        && (stem.is_empty()
+                                            || snap.text.contains(&stem)
+                                            || snap.text.contains("\".")
+                                            || snap.text.contains("'."))
+                                }
+                                _ => false,
+                            };
+                            if maybe_imports {
+                                to_check.insert(file.clone());
+                            }
+                        }
+                    }
+
+                    for file in to_check {
+                        let Ok(snap) = Snapshot::open(workspace, &file) else {
                             continue;
                         };
-                        let maybe_imports = match fam {
-                            Grammar::Python => {
-                                snap.text.contains("import")
-                                    && (stem.is_empty()
-                                        || snap.text.contains(&stem)
-                                        || snap.text.contains("from ."))
-                            }
-                            Grammar::JavaScript => {
-                                (snap.text.contains("import")
-                                    || snap.text.contains("export")
-                                    || snap.text.contains("require"))
-                                    && (stem.is_empty()
-                                        || snap.text.contains(&stem)
-                                        || snap.text.contains("\".")
-                                        || snap.text.contains("'."))
-                            }
-                            _ => false,
+                        let Some(grammar) = index
+                            .grammar(&file)
+                            .or_else(|| Grammar::detect(&file, &snap.text))
+                        else {
+                            continue;
                         };
-                        if maybe_imports {
-                            to_check.insert(file.clone());
+                        let status = polyglot_file_import_status(
+                            &mut ts_parser,
+                            &mut ts_lang,
+                            &file,
+                            grammar,
+                            &snap.text,
+                            &source_file,
+                            old_name,
+                            import_env,
+                        );
+                        if status.relevant {
+                            if status.wildcard_import
+                                && (status.other_wildcard_import
+                                    || competing_files.contains(file.as_str()))
+                            {
+                                bail!(
+                                    "ambiguous wildcard import of `{old_name}` in {file}: replace wildcard imports with explicit imports before renaming"
+                                );
+                            }
+                            candidates.insert(file.clone());
+                            verified_importers.insert(file.clone());
+                            if status.direct_import && !competing_files.contains(file.as_str()) {
+                                importing_target.insert(file.clone());
+                                polyglot_bare_allowed.insert(file.clone());
+                            }
+                        }
+                        if status.reexports && polyglot_sources.insert(file.clone()) {
+                            queue.push(file);
                         }
                     }
                 }
 
-                for file in to_check {
-                    let Ok(snap) = Snapshot::open(workspace, &file) else {
-                        continue;
-                    };
-                    let Some(grammar) = index
-                        .grammar(&file)
-                        .or_else(|| Grammar::detect(&file, &snap.text))
-                    else {
-                        continue;
-                    };
-                    let status = polyglot_file_import_status(
+                let unverified: Vec<String> = candidates
+                    .iter()
+                    .filter(|file| !verified_importers.contains(file.as_str()))
+                    .cloned()
+                    .collect();
+                for file in unverified {
+                    if polyglot_imports_name_from_unrelated_source(
                         &mut ts_parser,
                         &mut ts_lang,
+                        workspace,
+                        index,
                         &file,
-                        grammar,
-                        &snap.text,
-                        &source_file,
+                        &polyglot_sources,
                         old_name,
                         import_env,
-                    );
-                    if status.relevant {
-                        if status.wildcard_import
-                            && (status.other_wildcard_import
-                                || competing_files.contains(file.as_str()))
-                        {
-                            bail!(
-                                "ambiguous wildcard import of `{old_name}` in {file}: replace wildcard imports with explicit imports before renaming"
-                            );
-                        }
-                        candidates.insert(file.clone());
-                        verified_importers.insert(file.clone());
-                        if status.direct_import && !competing_files.contains(file.as_str()) {
-                            importing_target.insert(file.clone());
-                            polyglot_bare_allowed.insert(file.clone());
-                        }
+                    ) {
+                        candidates.remove(&file);
+                        importing_target.remove(&file);
+                    } else {
+                        polyglot_bare_allowed.insert(file);
                     }
-                    if status.reexports && polyglot_sources.insert(file.clone()) {
-                        queue.push(file);
-                    }
-                }
-            }
-
-            let unverified: Vec<String> = candidates
-                .iter()
-                .filter(|file| !verified_importers.contains(file.as_str()))
-                .cloned()
-                .collect();
-            for file in unverified {
-                if polyglot_imports_name_from_unrelated_source(
-                    &mut ts_parser,
-                    &mut ts_lang,
-                    workspace,
-                    index,
-                    &file,
-                    &polyglot_sources,
-                    old_name,
-                    import_env,
-                ) {
-                    candidates.remove(&file);
-                    importing_target.remove(&file);
-                } else {
-                    polyglot_bare_allowed.insert(file);
                 }
             }
         }
@@ -6531,6 +6792,10 @@ struct PolyglotRenameCtx<'a> {
     index: Option<&'a Index>,
     /// For a Go method, the workspace's types the rename checks receivers against.
     go_method: Option<&'a GoMethodFacts>,
+    /// For a JS/TS class or interface member, workspace facts for receiver checks.
+    js_member: Option<&'a JsMemberFacts>,
+    /// For a Python class member, workspace facts for receiver checks.
+    py_member: Option<&'a PyMemberFacts>,
 }
 
 impl PolyglotRenameCtx<'_> {
@@ -7554,6 +7819,16 @@ fn find_treesitter_identifier_spans(
     {
         return go_method_spans(&tree, parse_input, ctx, facts, &namespaces);
     }
+    if family == Grammar::JavaScript
+        && let Some(facts) = ctx.js_member
+    {
+        return js_member_spans(&tree, parse_input, ctx, facts);
+    }
+    if family == Grammar::Python
+        && let Some(facts) = ctx.py_member
+    {
+        return py_member_spans(&tree, parse_input, ctx, facts);
+    }
     let (shadow_map, type_shadow_map) =
         collect_treesitter_shadow_map(&tree, parse_input, family, ctx, &namespaces);
     let shadow_ranges = shadow_map.get(old_name).map(Vec::as_slice).unwrap_or(&[]);
@@ -7597,10 +7872,22 @@ fn find_treesitter_identifier_spans(
                 // 1. JS/TS shorthand object literals & destructuring patterns.
                 if family == Grammar::JavaScript && kind == "shorthand_property_identifier_pattern"
                 {
-                    if !is_member_def && js_destructured_value(node).is_some_and(ns_active) {
-                        // `const { load } = ns` keeps its local name: `{ fetch: load }`.
+                    if !is_member_def
+                        && (js_destructured_value(node).is_some_and(ns_active)
+                            || js_destructured_require_matches(node, parse_input, ctx))
+                    {
+                        // `const { load } = ns` / `const { load } = require("./a")` keeps
+                        // its local name while updating the unpacked export key.
                         spans.push((range, Some(format!("{new_name}: {old_name}"))));
-                    } else if ctx.allow_bare || is_member_def {
+                    } else if !is_member_def
+                        && ctx.allow_bare
+                        && !is_shadowed
+                        && js_is_assignment_destructuring(node)
+                    {
+                        // `({ load } = obj)` assigns property `load` into the outer binding;
+                        // expand to `{ load: fetch }` so the property key stays intact.
+                        spans.push((range, Some(format!("{old_name}: {new_name}"))));
+                    } else if is_member_def {
                         let line = syntax_check::line_column(text, range.start).0;
                         bail!(
                             "shorthand destructuring `{{ {old_name} }}` in {file}:{line} would change object property keys; rewrite to explicit `{old_name}: alias` before renaming"
@@ -7850,6 +8137,70 @@ fn js_destructured_value(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Nod
     declarator
         .child_by_field_name("value")
         .filter(|value| value.kind() == "identifier")
+}
+
+/// Whether `node` (a key in an object pattern) unpacks a CommonJS `require(...)`
+/// call whose module specifier matches one of `ctx.allowed_sources`.
+fn js_destructured_require_matches(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+) -> bool {
+    let Some(mut pattern) = node.parent() else {
+        return false;
+    };
+    if matches!(pattern.kind(), "object_assignment_pattern" | "pair_pattern") {
+        let Some(p) = pattern.parent() else {
+            return false;
+        };
+        pattern = p;
+    }
+    if pattern.kind() != "object_pattern" {
+        return false;
+    }
+    let Some(declarator) = pattern
+        .parent()
+        .filter(|parent| parent.kind() == "variable_declarator")
+    else {
+        return false;
+    };
+    if declarator.child_by_field_name("name") != Some(pattern) {
+        return false;
+    }
+    let Some(val) = declarator.child_by_field_name("value") else {
+        return false;
+    };
+    val.kind() == "call_expression"
+        && val
+            .child_by_field_name("function")
+            .is_some_and(|f| node_text(f, text) == "require")
+        && val
+            .child_by_field_name("arguments")
+            .and_then(|args| args.named_child(0))
+            .is_some_and(|arg| ctx.spec_matches_allowed(Grammar::JavaScript, node_text(arg, text)))
+}
+
+/// Whether a destructuring pattern node sits on the left-hand side of an
+/// `assignment_expression` (`({ status } = res)`), assigning into an existing
+/// binding rather than declaring a new local variable.
+fn js_is_assignment_destructuring(node: tree_sitter::Node<'_>) -> bool {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "object_assignment_pattern"
+            | "assignment_pattern"
+            | "pair_pattern"
+            | "object_pattern"
+            | "array_pattern"
+            | "rest_pattern"
+            | "parenthesized_expression" => cur = parent,
+            "assignment_expression" => {
+                return parent.child_by_field_name("left") == Some(cur);
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The body of the class whose own scope holds `node`, with no function,
@@ -8569,6 +8920,3222 @@ fn go_method_spans(
     }
 }
 
+// ---------------------------------------------------------------------------
+// JS/TS receiver-checked class & interface member rename
+// ---------------------------------------------------------------------------
+
+/// What a JS/TS class or interface member rename knows about the workspace.
+#[derive(Default)]
+struct JsMemberFacts {
+    def_file: String,
+    owner: String,
+    owner_range: Range<usize>,
+    is_static: bool,
+    /// Files defining or re-exporting `owner` (starting with `def_file`).
+    owner_sources: BTreeSet<String>,
+    /// Files in `owner_sources` that default-export `owner`.
+    default_owner_sources: BTreeSet<String>,
+    /// Workspace classes/interfaces by `(file, name)` so imported non-owner classes
+    /// are distinguished from untyped imported values.
+    declared_classes: BTreeSet<(String, String)>,
+    /// Subtypes/implementors of `owner` (`(file, name)`): treated as unknown so
+    /// inherited member accesses fail closed instead of silently going stale.
+    subtypes: BTreeSet<(String, String)>,
+    /// Workspace type aliases that may refer to `owner` (`(file, name)`).
+    owner_aliases: BTreeSet<(String, String)>,
+}
+
+const JS_KNOWN_GLOBAL_VALUES: &[&str] = &[
+    "console",
+    "Math",
+    "JSON",
+    "Object",
+    "Array",
+    "String",
+    "Number",
+    "Boolean",
+    "Symbol",
+    "BigInt",
+    "Promise",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "Reflect",
+    "Proxy",
+    "Intl",
+    "URL",
+    "URLSearchParams",
+    "Buffer",
+    "process",
+    "window",
+    "document",
+    "navigator",
+    "location",
+    "history",
+    "localStorage",
+    "sessionStorage",
+    "globalThis",
+    "performance",
+    "crypto",
+    "Atomics",
+    "WebAssembly",
+    "jest",
+    "vi",
+    "expect",
+    "assert",
+    "describe",
+    "it",
+    "test",
+];
+
+const JS_KNOWN_BUILTIN_TYPES: &[&str] = &[
+    "Array",
+    "ReadonlyArray",
+    "Map",
+    "ReadonlyMap",
+    "Set",
+    "ReadonlySet",
+    "WeakMap",
+    "WeakSet",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "Promise",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "Blob",
+    "File",
+    "AbortController",
+    "AbortSignal",
+    "Event",
+    "CustomEvent",
+    "EventTarget",
+    "HTMLElement",
+    "Element",
+    "Node",
+    "Document",
+    "Window",
+    "Buffer",
+    "Uint8Array",
+    "Int32Array",
+    "Float64Array",
+    "ArrayBuffer",
+    "DataView",
+    "TextEncoder",
+    "TextDecoder",
+    "Record",
+    "String",
+    "Number",
+    "Boolean",
+    "Symbol",
+    "BigInt",
+    "Function",
+];
+
+fn js_member_is_static(node: tree_sitter::Node<'_>) -> bool {
+    (0..node.child_count()).any(|i| node.child(i as u32).is_some_and(|c| c.kind() == "static"))
+}
+
+fn js_param_is_property(param: tree_sitter::Node<'_>) -> bool {
+    (0..param.child_count()).any(|i| {
+        param
+            .child(i as u32)
+            .is_some_and(|c| matches!(c.kind(), "accessibility_modifier" | "readonly"))
+    })
+}
+
+fn js_owner_decl_name<'a>(node: tree_sitter::Node<'_>, text: &'a str) -> Option<&'a str> {
+    match node.kind() {
+        "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "type_alias_declaration" => node.child_by_field_name("name").map(|n| node_text(n, text)),
+        "class" => node
+            .child_by_field_name("name")
+            .map(|n| node_text(n, text))
+            .or_else(|| {
+                let parent = node.parent()?;
+                (parent.kind() == "variable_declarator"
+                    && parent.child_by_field_name("value") == Some(node))
+                .then(|| parent.child_by_field_name("name"))
+                .flatten()
+                .filter(|n| n.kind() == "identifier")
+                .map(|n| node_text(n, text))
+            }),
+        _ => None,
+    }
+}
+
+fn js_is_owner_decl(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "interface_declaration"
+            | "type_alias_declaration"
+    )
+}
+
+fn js_type_decl_has_member(owner_node: tree_sitter::Node<'_>, text: &str, name: &str) -> bool {
+    let body = match owner_node.kind() {
+        "class_declaration" | "abstract_class_declaration" | "class" | "interface_declaration" => {
+            owner_node.child_by_field_name("body")
+        }
+        "type_alias_declaration" => owner_node
+            .child_by_field_name("value")
+            .filter(|v| v.kind() == "object_type"),
+        _ => None,
+    };
+    let Some(body) = body else {
+        return false;
+    };
+    for member in ts_named_children(body) {
+        if matches!(
+            member.kind(),
+            "method_definition"
+                | "method_signature"
+                | "abstract_method_signature"
+                | "public_field_definition"
+                | "field_definition"
+                | "property_signature"
+        ) && member
+            .child_by_field_name("name")
+            .is_some_and(|n| node_text(n, text) == name)
+        {
+            return true;
+        }
+        if member.kind() == "method_definition"
+            && member
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, text) == "constructor")
+            && let Some(params) = member.child_by_field_name("parameters")
+        {
+            for param in ts_named_children(params) {
+                if matches!(param.kind(), "required_parameter" | "optional_parameter")
+                    && js_param_is_property(param)
+                    && param
+                        .child_by_field_name("pattern")
+                        .is_some_and(|p| node_text(p, text) == name)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collects heritage type names (`extends` / `implements`) on a JS/TS class or interface.
+fn js_heritage_type_names<'a>(owner_node: tree_sitter::Node<'_>, text: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    for child in ts_named_children(owner_node) {
+        if matches!(
+            child.kind(),
+            "class_heritage" | "extends_clause" | "implements_clause" | "extends_type_clause"
+        ) {
+            stack.push(child);
+        }
+    }
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "type_identifier" => out.push(node_text(node, text)),
+            "member_expression" => {
+                if let Some(prop) = node.child_by_field_name("property") {
+                    out.push(node_text(prop, text));
+                }
+            }
+            "nested_type_identifier" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    out.push(node_text(name, text));
+                }
+            }
+            "generic_type" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    stack.push(name);
+                }
+            }
+            "type_arguments" => {}
+            _ => stack.extend(ts_named_children(node)),
+        }
+    }
+    out
+}
+
+fn js_file_default_exports_name(tree: &tree_sitter::Tree, text: &str, name: &str) -> bool {
+    let mut found = false;
+    walk_nodes(tree, |node| {
+        if found || node.kind().contains("comment") {
+            return false;
+        }
+        if node.kind() == "export_statement" {
+            let is_default = (0..node.child_count())
+                .any(|i| node.child(i as u32).is_some_and(|c| c.kind() == "default"));
+            if is_default {
+                if let Some(decl) = node.child_by_field_name("declaration")
+                    && js_owner_decl_name(decl, text) == Some(name)
+                {
+                    found = true;
+                } else if let Some(val) = node.child_by_field_name("value")
+                    && val.kind() == "identifier"
+                    && node_text(val, text) == name
+                {
+                    found = true;
+                }
+            }
+        }
+        !found
+    });
+    found
+}
+
+/// Maps local bindings in a JS/TS file to whether they refer to `facts.owner`,
+/// an owner-exporting namespace, another namespace, or another known imported type.
+#[derive(Default)]
+struct JsFileBindings {
+    owner_locals: BTreeSet<String>,
+    owner_namespaces: BTreeSet<String>,
+    other_namespaces: BTreeSet<String>,
+    other_type_locals: BTreeSet<String>,
+    other_class_locals: BTreeSet<String>,
+    ambiguous_type_locals: BTreeSet<String>,
+}
+
+fn js_collect_file_bindings(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    file: &str,
+    facts: &JsMemberFacts,
+    env: PolyglotImportEnv<'_>,
+) -> JsFileBindings {
+    let mut out = JsFileBindings::default();
+    if file == facts.def_file {
+        out.owner_locals.insert(facts.owner.clone());
+    }
+    let matches_owner_source = |raw_spec: &str| {
+        facts
+            .owner_sources
+            .iter()
+            .any(|src| import_spec_matches_def_file(file, Grammar::JavaScript, raw_spec, src, env))
+    };
+    let matches_default_owner_source = |raw_spec: &str| {
+        facts
+            .default_owner_sources
+            .iter()
+            .any(|src| import_spec_matches_def_file(file, Grammar::JavaScript, raw_spec, src, env))
+    };
+    let matches_subtype_or_alias = |raw_spec: &str, sym: &str| {
+        facts
+            .subtypes
+            .iter()
+            .chain(facts.owner_aliases.iter())
+            .any(|(src, name)| {
+                name == sym
+                    && import_spec_matches_def_file(file, Grammar::JavaScript, raw_spec, src, env)
+            })
+    };
+    let matches_other_class = |raw_spec: &str, sym: &str| {
+        facts.declared_classes.iter().any(|(src, name)| {
+            name == sym
+                && !facts.subtypes.contains(&(src.clone(), name.clone()))
+                && !(src == &facts.def_file && name == &facts.owner)
+                && import_spec_matches_def_file(file, Grammar::JavaScript, raw_spec, src, env)
+        })
+    };
+    walk_nodes(tree, |node| {
+        if node.kind().contains("comment") {
+            return false;
+        }
+        match node.kind() {
+            "import_statement" => {
+                let Some(src_node) = node.child_by_field_name("source") else {
+                    return false;
+                };
+                let raw_spec = node_text(src_node, text);
+                let from_owner = matches_owner_source(raw_spec);
+                let from_default_owner = matches_default_owner_source(raw_spec);
+                for clause in ts_named_children(node) {
+                    if clause.kind() != "import_clause" {
+                        continue;
+                    }
+                    for part in ts_named_children(clause) {
+                        match part.kind() {
+                            "identifier" => {
+                                let local = node_text(part, text).to_owned();
+                                if from_default_owner {
+                                    out.owner_locals.insert(local);
+                                } else {
+                                    out.other_type_locals.insert(local);
+                                }
+                            }
+                            "namespace_import" => {
+                                if let Some(id) = ts_named_children(part)
+                                    .into_iter()
+                                    .find(|c| c.kind() == "identifier")
+                                {
+                                    let local = node_text(id, text).to_owned();
+                                    if from_owner {
+                                        out.owner_namespaces.insert(local);
+                                    } else {
+                                        out.other_namespaces.insert(local);
+                                    }
+                                }
+                            }
+                            "named_imports" => {
+                                for spec in ts_named_children(part) {
+                                    if spec.kind() != "import_specifier" {
+                                        continue;
+                                    }
+                                    let Some(name_node) = spec.child_by_field_name("name") else {
+                                        continue;
+                                    };
+                                    let imported = node_text(name_node, text);
+                                    let local = spec
+                                        .child_by_field_name("alias")
+                                        .map_or(imported, |a| node_text(a, text))
+                                        .to_owned();
+                                    if from_owner && imported == facts.owner {
+                                        out.owner_locals.insert(local);
+                                    } else if matches_subtype_or_alias(raw_spec, imported) {
+                                        out.ambiguous_type_locals.insert(local);
+                                    } else {
+                                        if matches_other_class(raw_spec, imported) {
+                                            out.other_class_locals.insert(local.clone());
+                                        }
+                                        out.other_type_locals.insert(local);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
+            "variable_declarator" => {
+                if let Some(val) = node.child_by_field_name("value")
+                    && val.kind() == "call_expression"
+                    && val
+                        .child_by_field_name("function")
+                        .is_some_and(|f| node_text(f, text) == "require")
+                    && let Some(arg) = val
+                        .child_by_field_name("arguments")
+                        .and_then(|args| args.named_child(0))
+                    && let Some(lhs) = node.child_by_field_name("name")
+                {
+                    let raw_spec = node_text(arg, text);
+                    let from_owner = matches_owner_source(raw_spec);
+                    if lhs.kind() == "identifier" {
+                        let local = node_text(lhs, text).to_owned();
+                        if from_owner {
+                            out.owner_namespaces.insert(local);
+                        } else {
+                            out.other_namespaces.insert(local);
+                        }
+                    } else if lhs.kind() == "object_pattern" {
+                        for item in ts_named_children(lhs) {
+                            match item.kind() {
+                                "shorthand_property_identifier_pattern" => {
+                                    let name = node_text(item, text);
+                                    if from_owner && name == facts.owner {
+                                        out.owner_locals.insert(name.to_owned());
+                                    } else if matches_subtype_or_alias(raw_spec, name) {
+                                        out.ambiguous_type_locals.insert(name.to_owned());
+                                    }
+                                }
+                                "pair_pattern" => {
+                                    if let (Some(k), Some(v)) = (
+                                        item.child_by_field_name("key"),
+                                        item.child_by_field_name("value"),
+                                    ) && v.kind() == "identifier"
+                                    {
+                                        let key = node_text(k, text);
+                                        let local = node_text(v, text).to_owned();
+                                        if from_owner && key == facts.owner {
+                                            out.owner_locals.insert(local);
+                                        } else if matches_subtype_or_alias(raw_spec, key) {
+                                            out.ambiguous_type_locals.insert(local);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    });
+    out
+}
+
+/// Collects workspace-wide facts for renaming a JS/TS class or interface member.
+/// Fails closed if the member has no named class/interface owner or if an
+/// inheritance/interface hierarchy shares the same member name.
+fn js_member_facts(
+    workspace: &Workspace,
+    index: &Index,
+    def: &justless_graph::index::Definition,
+    old_name: &str,
+    ts_config: Option<&JsTsConfig>,
+    parser_slot: &mut Option<tree_sitter::Parser>,
+    cached_lang: &mut Option<Grammar>,
+) -> Result<JsMemberFacts> {
+    let def_snap = Snapshot::open(workspace, &def.location.file)
+        .with_context(|| format!("failed to open {} while planning rename", def.location.file))?;
+    let def_grammar = index
+        .grammar(&def.location.file)
+        .or_else(|| Grammar::detect(&def.location.file, &def_snap.text))
+        .with_context(|| format!("unsupported JS/TS grammar for {}", def.location.file))?;
+    let (_, def_masked, def_tree) =
+        parse_polyglot_for_rename(parser_slot, cached_lang, def_grammar, &def_snap.text)
+            .with_context(|| format!("failed to parse AST in {}", def.location.file))?;
+    let def_text = def_masked.as_deref().unwrap_or(&def_snap.text);
+
+    // 1. Locate the exact member declaration and its enclosing named owner class/interface/type.
+    let mut found_owner: Option<(String, Range<usize>, bool, Vec<String>)> = None;
+    walk_nodes(&def_tree, |node| {
+        if found_owner.is_some() || node.kind().contains("comment") {
+            return false;
+        }
+        let is_member_node = match node.kind() {
+            "method_definition"
+            | "method_signature"
+            | "abstract_method_signature"
+            | "public_field_definition"
+            | "field_definition"
+            | "property_signature" => node
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, def_text) == old_name),
+            "required_parameter" | "optional_parameter" if js_param_is_property(node) => node
+                .child_by_field_name("pattern")
+                .is_some_and(|p| node_text(p, def_text) == old_name),
+            _ => false,
+        };
+        if !is_member_node {
+            return true;
+        }
+        let start_line = node.start_position().row + 1;
+        let end_line = node.end_position().row + 1;
+        let line_matches = start_line == def.declaration
+            || (start_line <= def.declaration && def.declaration <= end_line);
+        if !line_matches {
+            return true;
+        }
+        // Walk up to the nearest enclosing class/interface/type/object container.
+        let mut cur = node.parent();
+        while let Some(anc) = cur {
+            if anc.kind() == "object" {
+                return false;
+            }
+            if js_is_owner_decl(anc.kind()) {
+                if let Some(owner_name) = js_owner_decl_name(anc, def_text) {
+                    let is_static = js_member_is_static(node);
+                    let bases = js_heritage_type_names(anc, def_text)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    found_owner = Some((owner_name.to_owned(), anc.byte_range(), is_static, bases));
+                }
+                return false;
+            }
+            cur = anc.parent();
+        }
+        true
+    });
+
+    let Some((owner, owner_range, is_static, owner_bases)) = found_owner else {
+        bail!(
+            "could not determine the owner class or interface of member `{old_name}` at {}; rename it by hand",
+            def.location
+        );
+    };
+
+    let mut facts = JsMemberFacts {
+        def_file: def.location.file.clone(),
+        owner: owner.clone(),
+        owner_range,
+        is_static,
+        ..JsMemberFacts::default()
+    };
+    facts.owner_sources.insert(def.location.file.clone());
+    if js_file_default_exports_name(&def_tree, def_text, &owner) {
+        facts
+            .default_owner_sources
+            .insert(def.location.file.clone());
+    }
+
+    let import_env = PolyglotImportEnv {
+        go_import_path: None,
+        ts_config,
+        index: Some(index),
+    };
+    let js_files: Vec<(String, Grammar)> = index
+        .files
+        .keys()
+        .filter_map(|path| {
+            let g = index.grammar(path).or_else(|| Grammar::for_file(path))?;
+            (g.family() == Grammar::JavaScript).then(|| (path.clone(), g))
+        })
+        .collect();
+    for d in &index.definitions {
+        if matches!(d.kind.as_str(), "class" | "interface")
+            && index
+                .grammar(&d.location.file)
+                .or_else(|| Grammar::for_file(&d.location.file))
+                .is_some_and(|g| g.family() == Grammar::JavaScript)
+        {
+            let short = symbol_short_and_scope(&d.qualified).0;
+            facts
+                .declared_classes
+                .insert((d.location.file.clone(), short.to_owned()));
+        }
+    }
+
+    // 2. Follow barrel re-exports of `owner` across the workspace.
+    let mut queue = vec![def.location.file.clone()];
+    while let Some(source_file) = queue.pop() {
+        let stem = polyglot_source_stem(&source_file, Grammar::JavaScript);
+        for (file, grammar) in &js_files {
+            if file == &source_file || facts.owner_sources.contains(file) {
+                continue;
+            }
+            let Ok(snap) = Snapshot::open(workspace, file) else {
+                continue;
+            };
+            if !snap.text.contains("export") {
+                continue;
+            }
+            if !stem.is_empty()
+                && !snap.text.contains(&stem)
+                && !snap.text.contains("\".")
+                && !snap.text.contains("'.")
+                && ts_config.is_none()
+            {
+                continue;
+            }
+            let status = polyglot_file_import_status(
+                parser_slot,
+                cached_lang,
+                file,
+                *grammar,
+                &snap.text,
+                &source_file,
+                &owner,
+                import_env,
+            );
+            if status.reexports && facts.owner_sources.insert(file.clone()) {
+                queue.push(file.clone());
+            }
+        }
+    }
+
+    // 3. Scan JS/TS files for inheritance/interface overrides and type aliases of `owner`.
+    for (file, grammar) in &js_files {
+        let Ok(snap) = Snapshot::open(workspace, file) else {
+            continue;
+        };
+        let mentions_owner = contains_ident_word(&snap.text, &owner);
+        let mentions_bases = owner_bases
+            .iter()
+            .any(|base| contains_ident_word(&snap.text, base));
+        if !mentions_owner && !mentions_bases {
+            continue;
+        }
+        let Some((_, masked, tree)) =
+            parse_polyglot_for_rename(parser_slot, cached_lang, *grammar, &snap.text)
+        else {
+            continue;
+        };
+        let text = masked.as_deref().unwrap_or(&snap.text);
+        let bindings = js_collect_file_bindings(&tree, text, file, &facts, import_env);
+        let mut hierarchy_err: Option<anyhow::Error> = None;
+        walk_nodes(&tree, |node| {
+            if hierarchy_err.is_some() || node.kind().contains("comment") {
+                return false;
+            }
+            match node.kind() {
+                "class_declaration"
+                | "abstract_class_declaration"
+                | "class"
+                | "interface_declaration" => {
+                    let is_self = *file == facts.def_file && node.byte_range() == facts.owner_range;
+                    if is_self {
+                        return true;
+                    }
+                    let Some(decl_name) = js_owner_decl_name(node, text) else {
+                        return true;
+                    };
+                    // Check if this declaration extends/implements our owner.
+                    let heritage = js_heritage_type_names(node, text);
+                    let inherits_owner = heritage.iter().any(|h| {
+                        bindings.owner_locals.contains(*h)
+                            || (*h == facts.owner && !bindings.other_namespaces.contains(*h) && {
+                                // Handle `extends ns.Owner` where `ns` is in owner_namespaces.
+                                !bindings.other_type_locals.contains(*h)
+                                    && (*file == facts.def_file
+                                        || !bindings.owner_namespaces.is_empty())
+                            })
+                    });
+                    if inherits_owner {
+                        if js_type_decl_has_member(node, text, old_name) {
+                            let line = syntax_check::line_column(text, node.start_byte()).0;
+                            hierarchy_err = Some(anyhow::anyhow!(
+                                "`{decl_name}` in {file}:{line} extends/implements `{owner}` and also declares `{old_name}`; rename them together by hand"
+                            ));
+                            return false;
+                        }
+                        facts.subtypes.insert((file.clone(), decl_name.to_owned()));
+                    }
+                    // Check if our owner extends/implements this base/interface and it also declares `old_name`.
+                    if owner_bases.iter().any(|b| b == decl_name)
+                        && js_type_decl_has_member(node, text, old_name)
+                    {
+                        let line = syntax_check::line_column(text, node.start_byte()).0;
+                        hierarchy_err = Some(anyhow::anyhow!(
+                            "`{owner}` extends/implements `{decl_name}` ({file}:{line}), which also declares `{old_name}`; rename them together by hand"
+                        ));
+                        return false;
+                    }
+                }
+                "type_alias_declaration" => {
+                    if let Some(alias_name) =
+                        node.child_by_field_name("name").map(|n| node_text(n, text))
+                        && let Some(val) = node.child_by_field_name("value")
+                    {
+                        let val_text = node_text(val, text);
+                        if bindings
+                            .owner_locals
+                            .iter()
+                            .any(|local| contains_ident_word(val_text, local))
+                            || (!bindings.owner_namespaces.is_empty()
+                                && contains_ident_word(val_text, &owner))
+                        {
+                            facts
+                                .owner_aliases
+                                .insert((file.clone(), alias_name.to_owned()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        if let Some(err) = hierarchy_err {
+            return Err(err);
+        }
+    }
+
+    Ok(facts)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsExprKind {
+    OwnerInstance,
+    OwnerClass,
+    OtherClass,
+    OtherValue,
+    Unknown,
+}
+
+impl JsExprKind {
+    fn as_member_target(self, is_static: bool) -> JsReceiver {
+        match (self, is_static) {
+            (Self::OwnerInstance, false) | (Self::OwnerClass, true) => JsReceiver::Owner,
+            (Self::OwnerClass, false)
+            | (Self::OwnerInstance, true)
+            | (Self::OtherClass, _)
+            | (Self::OtherValue, _) => JsReceiver::Other,
+            (Self::Unknown, _) => JsReceiver::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsReceiver {
+    Owner,
+    Other,
+    Unknown,
+}
+
+struct JsReceivers<'a> {
+    text: &'a str,
+    file: &'a str,
+    facts: &'a JsMemberFacts,
+    bindings: JsFileBindings,
+    root: tree_sitter::Node<'a>,
+}
+
+impl JsReceivers<'_> {
+    fn is_target_owner_node(&self, node: tree_sitter::Node<'_>) -> bool {
+        self.file == self.facts.def_file && node.byte_range() == self.facts.owner_range
+    }
+
+    fn is_known_subtype_name(&self, name: &str) -> bool {
+        self.facts
+            .subtypes
+            .contains(&(self.file.to_owned(), name.to_owned()))
+    }
+
+    fn of_type_annotation(&self, ann: tree_sitter::Node<'_>, depth: usize) -> JsExprKind {
+        let inner = if ann.kind() == "type_annotation" {
+            let Some(child) = ann.named_child(0) else {
+                return JsExprKind::Unknown;
+            };
+            child
+        } else {
+            ann
+        };
+        self.of_type(inner, depth)
+    }
+
+    fn of_type(&self, ty: tree_sitter::Node<'_>, depth: usize) -> JsExprKind {
+        if depth > 8 {
+            return JsExprKind::Unknown;
+        }
+        match ty.kind() {
+            "predefined_type" => match node_text(ty, self.text) {
+                "any" | "unknown" => JsExprKind::Unknown,
+                _ => JsExprKind::OtherValue,
+            },
+            "literal_type" | "array_type" | "tuple_type" | "function_type" | "object_type" => {
+                JsExprKind::OtherValue
+            }
+            "parenthesized_type" | "readonly_type" => ty
+                .named_child(0)
+                .map_or(JsExprKind::Unknown, |inner| self.of_type(inner, depth + 1)),
+            "type_identifier" | "identifier" => {
+                self.of_type_name(node_text(ty, self.text), ty, depth)
+            }
+            "nested_type_identifier" => {
+                let module = ty
+                    .child_by_field_name("module")
+                    .map_or("", |m| node_text(m, self.text));
+                let name = ty
+                    .child_by_field_name("name")
+                    .map_or("", |n| node_text(n, self.text));
+                if self.bindings.owner_namespaces.contains(module) && name == self.facts.owner {
+                    JsExprKind::OwnerInstance
+                } else if self.bindings.other_namespaces.contains(module) {
+                    JsExprKind::OtherValue
+                } else {
+                    JsExprKind::Unknown
+                }
+            }
+            "generic_type" => {
+                let Some(name_node) = ty.child_by_field_name("name") else {
+                    return JsExprKind::Unknown;
+                };
+                let name = node_text(name_node, self.text);
+                if matches!(name, "Readonly" | "NonNullable" | "Required" | "Partial") {
+                    return ty
+                        .child_by_field_name("type_arguments")
+                        .and_then(|args| args.named_child(0))
+                        .map_or(JsExprKind::Unknown, |arg| self.of_type(arg, depth + 1));
+                }
+                if matches!(name, "Pick" | "Omit" | "InstanceType" | "ReturnType") {
+                    return JsExprKind::Unknown;
+                }
+                self.of_type(name_node, depth + 1)
+            }
+            "union_type" => {
+                let mut saw_owner = false;
+                let mut saw_other = false;
+                for child in ts_named_children(ty) {
+                    let txt = node_text(child, self.text);
+                    if txt == "null" || txt == "undefined" {
+                        continue;
+                    }
+                    match self.of_type(child, depth + 1) {
+                        JsExprKind::OwnerInstance => saw_owner = true,
+                        JsExprKind::OtherValue | JsExprKind::OtherClass => saw_other = true,
+                        JsExprKind::OwnerClass | JsExprKind::Unknown => return JsExprKind::Unknown,
+                    }
+                }
+                match (saw_owner, saw_other) {
+                    (true, false) => JsExprKind::OwnerInstance,
+                    (false, true) => JsExprKind::OtherValue,
+                    _ => JsExprKind::Unknown,
+                }
+            }
+            "intersection_type" => {
+                let mut saw_other = false;
+                for child in ts_named_children(ty) {
+                    match self.of_type(child, depth + 1) {
+                        JsExprKind::OtherValue | JsExprKind::OtherClass => saw_other = true,
+                        _ => return JsExprKind::Unknown,
+                    }
+                }
+                if saw_other {
+                    JsExprKind::OtherValue
+                } else {
+                    JsExprKind::Unknown
+                }
+            }
+            "this_type" => self.of_this(ty),
+            "type_query" => {
+                // `typeof OrderService`
+                ty.named_child(0).map_or(JsExprKind::Unknown, |inner| {
+                    if inner.kind() == "identifier" {
+                        self.of_ident(inner, depth + 1)
+                    } else {
+                        JsExprKind::Unknown
+                    }
+                })
+            }
+            _ => JsExprKind::Unknown,
+        }
+    }
+
+    fn of_type_name(&self, name: &str, at: tree_sitter::Node<'_>, depth: usize) -> JsExprKind {
+        // Check enclosing type parameters `<T extends ...>`.
+        let mut cur = at.parent();
+        while let Some(anc) = cur {
+            if let Some(tparams) = anc.child_by_field_name("type_parameters") {
+                for tp in ts_named_children(tparams) {
+                    if tp.kind() == "type_parameter"
+                        && tp
+                            .child_by_field_name("name")
+                            .or_else(|| tp.named_child(0))
+                            .is_some_and(|n| node_text(n, self.text) == name)
+                    {
+                        return tp
+                            .child_by_field_name("constraint")
+                            .and_then(|c| c.named_child(0))
+                            .map_or(JsExprKind::Unknown, |bound| self.of_type(bound, depth + 1));
+                    }
+                }
+            }
+            cur = anc.parent();
+        }
+        // Check local top-level type / class / interface declarations in this file.
+        for stmt in ts_named_children(self.root) {
+            let decl = if stmt.kind() == "export_statement" {
+                stmt.child_by_field_name("declaration").unwrap_or(stmt)
+            } else {
+                stmt
+            };
+            match decl.kind() {
+                "class_declaration"
+                | "abstract_class_declaration"
+                | "interface_declaration"
+                | "enum_declaration" => {
+                    if decl
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, self.text) == name)
+                    {
+                        if self.is_target_owner_node(decl) {
+                            return JsExprKind::OwnerInstance;
+                        }
+                        if self.is_known_subtype_name(name) {
+                            return JsExprKind::Unknown;
+                        }
+                        return JsExprKind::OtherValue;
+                    }
+                }
+                "type_alias_declaration" => {
+                    if decl
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, self.text) == name)
+                    {
+                        if self.is_target_owner_node(decl) {
+                            return JsExprKind::OwnerInstance;
+                        }
+                        return decl
+                            .child_by_field_name("value")
+                            .map_or(JsExprKind::Unknown, |v| self.of_type(v, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.bindings.owner_locals.contains(name) {
+            return JsExprKind::OwnerInstance;
+        }
+        if self.bindings.ambiguous_type_locals.contains(name) {
+            return JsExprKind::Unknown;
+        }
+        if self.bindings.other_type_locals.contains(name) || JS_KNOWN_BUILTIN_TYPES.contains(&name)
+        {
+            return JsExprKind::OtherValue;
+        }
+        JsExprKind::Unknown
+    }
+
+    fn of_this(&self, node: tree_sitter::Node<'_>) -> JsExprKind {
+        let mut cur = node.parent();
+        let mut inside_static_method = false;
+        while let Some(anc) = cur {
+            match anc.kind() {
+                "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration" => {
+                    // Explicit TS `this: Type` parameter.
+                    if let Some(params) = anc.child_by_field_name("parameters")
+                        && let Some(first) = params.named_child(0)
+                        && first
+                            .child_by_field_name("pattern")
+                            .is_some_and(|p| node_text(p, self.text) == "this")
+                        && let Some(ty) = first.child_by_field_name("type")
+                    {
+                        return self.of_type_annotation(ty, 1);
+                    }
+                    return JsExprKind::Unknown;
+                }
+                "method_definition" => {
+                    if js_member_is_static(anc) {
+                        inside_static_method = true;
+                    }
+                    if anc.parent().is_some_and(|p| p.kind() == "object") {
+                        return JsExprKind::OtherValue;
+                    }
+                }
+                "public_field_definition" | "field_definition" => {
+                    if js_member_is_static(anc) {
+                        inside_static_method = true;
+                    }
+                }
+                "class_body" => {
+                    let Some(cls) = anc.parent() else {
+                        return JsExprKind::Unknown;
+                    };
+                    if self.is_target_owner_node(cls) {
+                        return if inside_static_method {
+                            JsExprKind::OwnerClass
+                        } else {
+                            JsExprKind::OwnerInstance
+                        };
+                    }
+                    if js_owner_decl_name(cls, self.text)
+                        .is_some_and(|n| self.is_known_subtype_name(n))
+                    {
+                        return JsExprKind::Unknown;
+                    }
+                    return JsExprKind::OtherValue;
+                }
+                _ => {}
+            }
+            cur = anc.parent();
+        }
+        JsExprKind::Unknown
+    }
+
+    fn of_this_field(&self, from: tree_sitter::Node<'_>, field: &str, depth: usize) -> JsExprKind {
+        let mut cur = from.parent();
+        let body = loop {
+            let Some(anc) = cur else {
+                return JsExprKind::Unknown;
+            };
+            match anc.kind() {
+                "class_body" => break anc,
+                "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration" => return JsExprKind::Unknown,
+                _ => cur = anc.parent(),
+            }
+        };
+        let mut ctor_body = None;
+        for member in ts_named_children(body) {
+            match member.kind() {
+                "public_field_definition" | "field_definition"
+                    if member
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, self.text) == field) =>
+                {
+                    if let Some(ty) = member.child_by_field_name("type") {
+                        return self.of_type_annotation(ty, depth + 1);
+                    }
+                    if let Some(val) = member.child_by_field_name("value") {
+                        return self.of_expr(val, depth + 1);
+                    }
+                }
+                "method_definition"
+                    if member
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, self.text) == "constructor") =>
+                {
+                    if let Some(params) = member.child_by_field_name("parameters") {
+                        for param in ts_named_children(params) {
+                            if matches!(param.kind(), "required_parameter" | "optional_parameter")
+                                && js_param_is_property(param)
+                                && param
+                                    .child_by_field_name("pattern")
+                                    .is_some_and(|p| node_text(p, self.text) == field)
+                            {
+                                return param
+                                    .child_by_field_name("type")
+                                    .map_or(JsExprKind::Unknown, |ty| {
+                                        self.of_type_annotation(ty, depth + 1)
+                                    });
+                            }
+                        }
+                    }
+                    ctor_body = member.child_by_field_name("body");
+                }
+                _ => {}
+            }
+        }
+        // Fallback: `this.field = expr` in the constructor (if not reassigned elsewhere in class).
+        if let Some(cbody) = ctor_body {
+            let mut reassigned_outside_ctor = false;
+            for member in ts_named_children(body) {
+                if member.kind() == "method_definition"
+                    && member
+                        .child_by_field_name("name")
+                        .is_none_or(|n| node_text(n, self.text) != "constructor")
+                {
+                    let mut cursor = member.walk();
+                    'scan: loop {
+                        let node = cursor.node();
+                        if node.kind() == "assignment_expression"
+                            && node.child_by_field_name("left").is_some_and(|l| {
+                                l.kind() == "member_expression"
+                                    && l.child_by_field_name("object")
+                                        .is_some_and(|o| o.kind() == "this")
+                                    && l.child_by_field_name("property")
+                                        .is_some_and(|p| node_text(p, self.text) == field)
+                            })
+                        {
+                            reassigned_outside_ctor = true;
+                            break;
+                        }
+                        if cursor.goto_first_child() {
+                            continue;
+                        }
+                        while !cursor.goto_next_sibling() {
+                            if !cursor.goto_parent() || cursor.node().id() == member.id() {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                if reassigned_outside_ctor {
+                    break;
+                }
+            }
+            if reassigned_outside_ctor {
+                return JsExprKind::Unknown;
+            }
+            let mut assigned: Option<JsExprKind> = None;
+            let mut conflict = false;
+            for stmt in ts_named_children(cbody) {
+                if stmt.kind() == "expression_statement"
+                    && let Some(expr) = stmt.named_child(0)
+                    && expr.kind() == "assignment_expression"
+                    && let Some(left) = expr.child_by_field_name("left")
+                    && left.kind() == "member_expression"
+                    && left
+                        .child_by_field_name("object")
+                        .is_some_and(|o| o.kind() == "this")
+                    && left
+                        .child_by_field_name("property")
+                        .is_some_and(|p| node_text(p, self.text) == field)
+                    && let Some(right) = expr.child_by_field_name("right")
+                {
+                    let kind = self.of_expr(right, depth + 1);
+                    if let Some(prev) = assigned {
+                        if prev != kind {
+                            conflict = true;
+                        }
+                    } else {
+                        assigned = Some(kind);
+                    }
+                }
+            }
+            if !conflict && let Some(kind) = assigned {
+                return kind;
+            }
+        }
+        JsExprKind::Unknown
+    }
+
+    fn is_reassigned_in(&self, scope: tree_sitter::Node<'_>, name: &str) -> bool {
+        let mut found = false;
+        let mut cursor = scope.walk();
+        'walk: loop {
+            let node = cursor.node();
+            if node.kind() == "assignment_expression"
+                && node
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.kind() == "identifier" && node_text(l, self.text) == name)
+            {
+                found = true;
+                break;
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() || cursor.node().id() == scope.id() {
+                    break 'walk;
+                }
+            }
+        }
+        found
+    }
+
+    fn of_declarator_in_stmt(
+        &self,
+        stmt: tree_sitter::Node<'_>,
+        name: &str,
+        enclosing_scope: tree_sitter::Node<'_>,
+        depth: usize,
+    ) -> Option<JsExprKind> {
+        let decl = if stmt.kind() == "export_statement" {
+            stmt.child_by_field_name("declaration")?
+        } else {
+            stmt
+        };
+        match decl.kind() {
+            "lexical_declaration" | "variable_declaration" => {
+                let is_const = (0..decl.child_count())
+                    .any(|i| decl.child(i as u32).is_some_and(|c| c.kind() == "const"));
+                for d in ts_named_children(decl) {
+                    if d.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let Some(lhs) = d.child_by_field_name("name") else {
+                        continue;
+                    };
+                    if lhs.kind() == "identifier" && node_text(lhs, self.text) == name {
+                        if let Some(ty) = d.child_by_field_name("type") {
+                            return Some(self.of_type_annotation(ty, depth + 1));
+                        }
+                        if !is_const && self.is_reassigned_in(enclosing_scope, name) {
+                            return Some(JsExprKind::Unknown);
+                        }
+                        return Some(
+                            d.child_by_field_name("value")
+                                .map_or(JsExprKind::Unknown, |v| self.of_expr(v, depth + 1)),
+                        );
+                    }
+                    if js_pattern_binds_name(lhs, self.text, name) {
+                        return Some(JsExprKind::Unknown);
+                    }
+                }
+                None
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                if decl
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == name)
+                {
+                    if self.is_target_owner_node(decl) {
+                        return Some(JsExprKind::OwnerClass);
+                    }
+                    if self.is_known_subtype_name(name) {
+                        return Some(JsExprKind::Unknown);
+                    }
+                    return Some(JsExprKind::OtherClass);
+                }
+                None
+            }
+            "function_declaration" | "generator_function_declaration" => {
+                if decl
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == name)
+                {
+                    return Some(JsExprKind::OtherValue);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn of_ident(&self, ident: tree_sitter::Node<'_>, depth: usize) -> JsExprKind {
+        if depth > 8 {
+            return JsExprKind::Unknown;
+        }
+        let name = node_text(ident, self.text);
+        let mut child = ident;
+        let mut cur = ident.parent();
+        while let Some(anc) = cur {
+            match anc.kind() {
+                "statement_block" | "program" | "switch_case" | "switch_default" => {
+                    let mut prev = child.prev_named_sibling();
+                    while let Some(stmt) = prev {
+                        if let Some(found) = self.of_declarator_in_stmt(stmt, name, anc, depth) {
+                            return found;
+                        }
+                        prev = stmt.prev_named_sibling();
+                    }
+                }
+                "for_statement" => {
+                    if let Some(init) = anc.child_by_field_name("initializer")
+                        && init != child
+                        && let Some(found) = self.of_declarator_in_stmt(init, name, anc, depth)
+                    {
+                        return found;
+                    }
+                }
+                "for_in_statement" => {
+                    if let Some(left) = anc.child_by_field_name("left")
+                        && left != child
+                        && js_pattern_binds_name(left, self.text, name)
+                    {
+                        return JsExprKind::Unknown;
+                    }
+                }
+                "catch_clause" => {
+                    if let Some(param) = anc.child_by_field_name("parameter")
+                        && param != child
+                        && js_pattern_binds_name(param, self.text, name)
+                    {
+                        return JsExprKind::Unknown;
+                    }
+                }
+                "arrow_function" => {
+                    if let Some(param) = anc.child_by_field_name("parameter")
+                        && param != child
+                        && node_text(param, self.text) == name
+                    {
+                        return JsExprKind::Unknown;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(params) = anc
+                .child_by_field_name("parameters")
+                .filter(|p| p.kind() == "formal_parameters")
+                && params != child
+            {
+                for param in ts_named_children(params) {
+                    match param.kind() {
+                        "required_parameter" | "optional_parameter" => {
+                            let Some(pat) = param.child_by_field_name("pattern") else {
+                                continue;
+                            };
+                            if pat.kind() == "identifier" && node_text(pat, self.text) == name {
+                                return param
+                                    .child_by_field_name("type")
+                                    .map_or(JsExprKind::Unknown, |ty| {
+                                        self.of_type_annotation(ty, depth + 1)
+                                    });
+                            }
+                            if js_pattern_binds_name(pat, self.text, name) {
+                                return JsExprKind::Unknown;
+                            }
+                        }
+                        _ if js_pattern_binds_name(param, self.text, name) => {
+                            return JsExprKind::Unknown;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            child = anc;
+            cur = anc.parent();
+        }
+        // Hoisted top-level declarations (classes/functions declared after use).
+        for stmt in ts_named_children(self.root) {
+            if let Some(found) = self.of_declarator_in_stmt(stmt, name, self.root, depth) {
+                return found;
+            }
+        }
+        if self.bindings.owner_locals.contains(name) {
+            return JsExprKind::OwnerClass;
+        }
+        if self.bindings.owner_namespaces.contains(name)
+            || self.bindings.other_namespaces.contains(name)
+            || JS_KNOWN_GLOBAL_VALUES.contains(&name)
+        {
+            return JsExprKind::OtherValue;
+        }
+        if self.bindings.ambiguous_type_locals.contains(name) {
+            return JsExprKind::Unknown;
+        }
+        if self.bindings.other_class_locals.contains(name) || JS_KNOWN_BUILTIN_TYPES.contains(&name)
+        {
+            return JsExprKind::OtherClass;
+        }
+        JsExprKind::Unknown
+    }
+
+    fn local_function_return_type(&self, fn_name: &str, depth: usize) -> Option<JsExprKind> {
+        for stmt in ts_named_children(self.root) {
+            let decl = if stmt.kind() == "export_statement" {
+                stmt.child_by_field_name("declaration").unwrap_or(stmt)
+            } else {
+                stmt
+            };
+            if matches!(
+                decl.kind(),
+                "function_declaration" | "generator_function_declaration"
+            ) && decl
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, self.text) == fn_name)
+            {
+                return decl
+                    .child_by_field_name("return_type")
+                    .map(|rt| self.of_type_annotation(rt, depth + 1));
+            }
+            if matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
+                for d in ts_named_children(decl) {
+                    if d.kind() == "variable_declarator"
+                        && d.child_by_field_name("name")
+                            .is_some_and(|n| node_text(n, self.text) == fn_name)
+                        && let Some(val) = d.child_by_field_name("value")
+                        && matches!(val.kind(), "arrow_function" | "function_expression")
+                    {
+                        return val
+                            .child_by_field_name("return_type")
+                            .map(|rt| self.of_type_annotation(rt, depth + 1));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn of_promise_inner_type(&self, expr: tree_sitter::Node<'_>, depth: usize) -> JsExprKind {
+        if depth > 8 {
+            return JsExprKind::Unknown;
+        }
+        let unwrap_promise = |ty: tree_sitter::Node<'_>| -> JsExprKind {
+            let inner = if ty.kind() == "type_annotation" {
+                match ty.named_child(0) {
+                    Some(c) => c,
+                    None => return JsExprKind::Unknown,
+                }
+            } else {
+                ty
+            };
+            if inner.kind() == "generic_type"
+                && inner
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == "Promise")
+                && let Some(arg) = inner
+                    .child_by_field_name("type_arguments")
+                    .and_then(|a| a.named_child(0))
+            {
+                return self.of_type(arg, depth + 1);
+            }
+            self.of_type(inner, depth + 1)
+        };
+        if expr.kind() == "call_expression"
+            && let Some(callee) = expr.child_by_field_name("function")
+            && callee.kind() == "identifier"
+        {
+            let fn_name = node_text(callee, self.text);
+            for stmt in ts_named_children(self.root) {
+                let decl = if stmt.kind() == "export_statement" {
+                    stmt.child_by_field_name("declaration").unwrap_or(stmt)
+                } else {
+                    stmt
+                };
+                if decl.kind() == "function_declaration"
+                    && decl
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, self.text) == fn_name)
+                    && let Some(rt) = decl.child_by_field_name("return_type")
+                {
+                    return unwrap_promise(rt);
+                }
+            }
+        }
+        JsExprKind::Unknown
+    }
+
+    fn of_expr(&self, expr: tree_sitter::Node<'_>, depth: usize) -> JsExprKind {
+        if depth > 8 {
+            return JsExprKind::Unknown;
+        }
+        match expr.kind() {
+            "this" => self.of_this(expr),
+            "super" => {
+                let mut cur = expr.parent();
+                while let Some(anc) = cur {
+                    if anc.kind() == "class_body"
+                        && let Some(cls) = anc.parent()
+                    {
+                        let inherits_owner = js_heritage_type_names(cls, self.text)
+                            .iter()
+                            .any(|h| self.bindings.owner_locals.contains(*h));
+                        return if inherits_owner {
+                            JsExprKind::Unknown
+                        } else {
+                            JsExprKind::OtherValue
+                        };
+                    }
+                    cur = anc.parent();
+                }
+                JsExprKind::Unknown
+            }
+            "object"
+            | "array"
+            | "string"
+            | "template_string"
+            | "number"
+            | "regex"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "arrow_function"
+            | "function_expression" => JsExprKind::OtherValue,
+            "parenthesized_expression" | "non_null_expression" => expr
+                .named_child(0)
+                .map_or(JsExprKind::Unknown, |inner| self.of_expr(inner, depth + 1)),
+            "as_expression" | "satisfies_expression" => expr
+                .child_by_field_name("type")
+                .or_else(|| expr.named_child(1))
+                .map_or(JsExprKind::Unknown, |ty| self.of_type(ty, depth + 1)),
+            "type_assertion" => expr
+                .named_child(0)
+                .map_or(JsExprKind::Unknown, |ty| self.of_type(ty, depth + 1)),
+            "await_expression" => expr.named_child(0).map_or(JsExprKind::Unknown, |inner| {
+                self.of_promise_inner_type(inner, depth + 1)
+            }),
+            "new_expression" => {
+                let Some(ctor) = expr.child_by_field_name("constructor") else {
+                    return JsExprKind::Unknown;
+                };
+                if ctor.kind() == "identifier" {
+                    let name = node_text(ctor, self.text);
+                    if self.bindings.owner_locals.contains(name)
+                        && !self.is_locally_shadowed_non_owner(ctor)
+                    {
+                        return JsExprKind::OwnerInstance;
+                    }
+                    if self.bindings.ambiguous_type_locals.contains(name)
+                        || self.is_known_subtype_name(name)
+                    {
+                        return JsExprKind::Unknown;
+                    }
+                    if self.bindings.other_type_locals.contains(name)
+                        || JS_KNOWN_BUILTIN_TYPES.contains(&name)
+                    {
+                        return JsExprKind::OtherValue;
+                    }
+                }
+                match self.of_expr(ctor, depth + 1) {
+                    JsExprKind::OwnerClass => JsExprKind::OwnerInstance,
+                    JsExprKind::OtherClass | JsExprKind::OtherValue => JsExprKind::OtherValue,
+                    _ => JsExprKind::Unknown,
+                }
+            }
+            "identifier" => self.of_ident(expr, depth + 1),
+            "member_expression" => {
+                let Some(obj) = expr.child_by_field_name("object") else {
+                    return JsExprKind::Unknown;
+                };
+                let Some(prop) = expr.child_by_field_name("property") else {
+                    return JsExprKind::Unknown;
+                };
+                let prop_name = node_text(prop, self.text);
+                if obj.kind() == "this" {
+                    return self.of_this_field(expr, prop_name, depth + 1);
+                }
+                if prop_name == "prototype" {
+                    return match self.of_expr(obj, depth + 1) {
+                        JsExprKind::OwnerClass => JsExprKind::OwnerInstance,
+                        JsExprKind::OtherClass => JsExprKind::OtherValue,
+                        _ => JsExprKind::Unknown,
+                    };
+                }
+                if obj.kind() == "identifier" {
+                    let obj_name = node_text(obj, self.text);
+                    if self.bindings.owner_namespaces.contains(obj_name)
+                        && prop_name == self.facts.owner
+                    {
+                        return JsExprKind::OwnerClass;
+                    }
+                    if self.bindings.other_namespaces.contains(obj_name) {
+                        return JsExprKind::OtherClass;
+                    }
+                }
+                JsExprKind::Unknown
+            }
+            "call_expression" => {
+                let Some(callee) = expr.child_by_field_name("function") else {
+                    return JsExprKind::Unknown;
+                };
+                if callee.kind() == "identifier"
+                    && let Some(ret) =
+                        self.local_function_return_type(node_text(callee, self.text), depth + 1)
+                {
+                    return ret;
+                }
+                JsExprKind::Unknown
+            }
+            _ => JsExprKind::Unknown,
+        }
+    }
+
+    fn is_locally_shadowed_non_owner(&self, ident: tree_sitter::Node<'_>) -> bool {
+        matches!(
+            self.of_ident(ident, 1),
+            JsExprKind::OtherClass | JsExprKind::OtherValue
+        )
+    }
+
+    /// Type of an object literal `{ save: 1 }` when explicitly typed via a variable
+    /// declaration, `as`/`satisfies`, or function return annotation. Plain untyped
+    /// object literals return `Other` so `{ save: 1 }` is never corrupted.
+    fn of_object_literal(&self, obj: tree_sitter::Node<'_>) -> JsReceiver {
+        let Some(parent) = obj.parent() else {
+            return JsReceiver::Other;
+        };
+        let kind = match parent.kind() {
+            "variable_declarator" if parent.child_by_field_name("value") == Some(obj) => parent
+                .child_by_field_name("type")
+                .map_or(JsExprKind::OtherValue, |ty| self.of_type_annotation(ty, 1)),
+            "as_expression" | "satisfies_expression" if parent.named_child(0) == Some(obj) => {
+                parent
+                    .child_by_field_name("type")
+                    .or_else(|| parent.named_child(1))
+                    .map_or(JsExprKind::OtherValue, |ty| self.of_type(ty, 1))
+            }
+            "public_field_definition" | "field_definition"
+                if parent.child_by_field_name("value") == Some(obj) =>
+            {
+                parent
+                    .child_by_field_name("type")
+                    .map_or(JsExprKind::OtherValue, |ty| self.of_type_annotation(ty, 1))
+            }
+            _ => JsExprKind::OtherValue,
+        };
+        kind.as_member_target(self.facts.is_static)
+    }
+
+    /// Type of the object being destructured by `pattern_item` (`shorthand_property_identifier_pattern`
+    /// or `pair_pattern` inside `object_pattern`).
+    fn of_destructured_pattern(&self, pattern_item: tree_sitter::Node<'_>) -> JsReceiver {
+        let mut cur = pattern_item.parent();
+        if cur.is_some_and(|p| p.kind() == "object_assignment_pattern") {
+            cur = cur.and_then(|p| p.parent());
+        }
+        let Some(obj_pat) = cur.filter(|p| p.kind() == "object_pattern") else {
+            return JsReceiver::Unknown;
+        };
+        let Some(parent) = obj_pat.parent() else {
+            return JsReceiver::Unknown;
+        };
+        let kind = match parent.kind() {
+            "variable_declarator" if parent.child_by_field_name("name") == Some(obj_pat) => {
+                if let Some(ty) = parent.child_by_field_name("type") {
+                    self.of_type_annotation(ty, 1)
+                } else if let Some(val) = parent.child_by_field_name("value") {
+                    self.of_expr(val, 1)
+                } else {
+                    JsExprKind::Unknown
+                }
+            }
+            "required_parameter" | "optional_parameter"
+                if parent.child_by_field_name("pattern") == Some(obj_pat) =>
+            {
+                parent
+                    .child_by_field_name("type")
+                    .map_or(JsExprKind::Unknown, |ty| self.of_type_annotation(ty, 1))
+            }
+            "assignment_expression" if parent.child_by_field_name("left") == Some(obj_pat) => {
+                parent
+                    .child_by_field_name("right")
+                    .map_or(JsExprKind::Unknown, |r| self.of_expr(r, 1))
+            }
+            _ => JsExprKind::Unknown,
+        };
+        kind.as_member_target(self.facts.is_static)
+    }
+}
+
+/// Spans of a JS/TS class or interface member rename in one file: renames ONLY
+/// declarations on the target owner and accesses whose receiver is proven to hold
+/// that owner type, leaving unrelated objects/classes untouched and failing closed
+/// on any ambiguous untyped receiver.
+fn js_member_spans(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    facts: &JsMemberFacts,
+) -> Result<Vec<(Range<usize>, Option<String>)>> {
+    let env = PolyglotImportEnv {
+        go_import_path: None,
+        ts_config: ctx.ts_config,
+        index: ctx.index,
+    };
+    let bindings = js_collect_file_bindings(tree, text, ctx.file, facts, env);
+    let receivers = JsReceivers {
+        text,
+        file: ctx.file,
+        facts,
+        bindings,
+        root: tree.root_node(),
+    };
+    let mut spans: Vec<(Range<usize>, Option<String>)> = Vec::new();
+    let mut error: Option<anyhow::Error> = None;
+
+    walk_nodes(tree, |node| {
+        if error.is_some() || node.kind().contains("comment") {
+            return false;
+        }
+        let kind = node.kind();
+        if node_text(node, text) != ctx.old_name {
+            return true;
+        }
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        match kind {
+            "property_identifier" => match parent.kind() {
+                "method_definition"
+                | "method_signature"
+                | "abstract_method_signature"
+                | "public_field_definition"
+                | "field_definition"
+                | "property_signature"
+                    if parent.child_by_field_name("name") == Some(node) =>
+                {
+                    let mut cur = parent.parent();
+                    while let Some(anc) = cur {
+                        if anc.kind() == "object" {
+                            match receivers.of_object_literal(anc) {
+                                JsReceiver::Owner => spans.push((node.byte_range(), None)),
+                                JsReceiver::Other => {}
+                                JsReceiver::Unknown => {
+                                    let line = syntax_check::line_column(text, node.start_byte()).0;
+                                    error = Some(anyhow::anyhow!(
+                                        "cannot tell whether object member `{}` at {}:{line} belongs to `{}`",
+                                        ctx.old_name,
+                                        ctx.file,
+                                        facts.owner
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                        if js_is_owner_decl(anc.kind()) {
+                            if receivers.is_target_owner_node(anc)
+                                && js_member_is_static(parent) == facts.is_static
+                            {
+                                spans.push((node.byte_range(), None));
+                            }
+                            break;
+                        }
+                        cur = anc.parent();
+                    }
+                }
+                "member_expression" if parent.child_by_field_name("property") == Some(node) => {
+                    let obj = parent.child_by_field_name("object");
+                    let recv = obj.map_or(JsReceiver::Unknown, |o| {
+                        receivers.of_expr(o, 0).as_member_target(facts.is_static)
+                    });
+                    match recv {
+                        JsReceiver::Owner => spans.push((node.byte_range(), None)),
+                        JsReceiver::Other => {}
+                        JsReceiver::Unknown => {
+                            let line = syntax_check::line_column(text, node.start_byte()).0;
+                            let obj_text = obj.map_or("", |o| node_text(o, text));
+                            error = Some(anyhow::anyhow!(
+                                "cannot tell whether `{obj_text}.{}` at {}:{line} accesses `{}.{}`: the type of `{obj_text}` is unknown; add an explicit type annotation or rename that access by hand",
+                                ctx.old_name,
+                                ctx.file,
+                                facts.owner,
+                                ctx.old_name,
+                            ));
+                        }
+                    }
+                }
+                "pair" if parent.child_by_field_name("key") == Some(node) => {
+                    if let Some(obj) = parent.parent().filter(|p| p.kind() == "object") {
+                        match receivers.of_object_literal(obj) {
+                            JsReceiver::Owner => spans.push((node.byte_range(), None)),
+                            JsReceiver::Other => {}
+                            JsReceiver::Unknown => {
+                                let line = syntax_check::line_column(text, node.start_byte()).0;
+                                error = Some(anyhow::anyhow!(
+                                    "cannot tell whether object property `{}` at {}:{line} belongs to `{}`",
+                                    ctx.old_name,
+                                    ctx.file,
+                                    facts.owner
+                                ));
+                            }
+                        }
+                    }
+                }
+                "pair_pattern" if parent.child_by_field_name("key") == Some(node) => {
+                    match receivers.of_destructured_pattern(parent) {
+                        JsReceiver::Owner => spans.push((node.byte_range(), None)),
+                        JsReceiver::Other => {}
+                        JsReceiver::Unknown => {
+                            let line = syntax_check::line_column(text, node.start_byte()).0;
+                            error = Some(anyhow::anyhow!(
+                                "cannot tell whether destructured property `{}` at {}:{line} accesses `{}.{}`: the destructured object's type is unknown",
+                                ctx.old_name,
+                                ctx.file,
+                                facts.owner,
+                                ctx.old_name,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "shorthand_property_identifier" => {
+                if let Some(obj) = parent.parent().filter(|p| p.kind() == "object") {
+                    match receivers.of_object_literal(obj) {
+                        JsReceiver::Owner | JsReceiver::Unknown => {
+                            let line = syntax_check::line_column(text, node.start_byte()).0;
+                            error = Some(anyhow::anyhow!(
+                                "shorthand property `{{ {} }}` in {}:{line} also binds a variable; expand explicitly before renaming",
+                                ctx.old_name,
+                                ctx.file,
+                            ));
+                        }
+                        JsReceiver::Other => {}
+                    }
+                }
+            }
+            "shorthand_property_identifier_pattern" => {
+                match receivers.of_destructured_pattern(node) {
+                    JsReceiver::Owner | JsReceiver::Unknown => {
+                        let line = syntax_check::line_column(text, node.start_byte()).0;
+                        error = Some(anyhow::anyhow!(
+                            "shorthand destructuring `{{ {} }}` in {}:{line} would change object property keys; rewrite to explicit `{}: alias` before renaming",
+                            ctx.old_name,
+                            ctx.file,
+                            ctx.old_name,
+                        ));
+                    }
+                    JsReceiver::Other => {}
+                }
+            }
+            "identifier"
+                if matches!(parent.kind(), "required_parameter" | "optional_parameter")
+                    && parent.child_by_field_name("pattern") == Some(node)
+                    && js_param_is_property(parent) =>
+            {
+                // Constructor parameter property on the target owner class.
+                let mut cur = parent.parent();
+                while let Some(anc) = cur {
+                    if anc.kind() == "method_definition"
+                        && anc
+                            .child_by_field_name("name")
+                            .is_some_and(|n| node_text(n, text) == "constructor")
+                        && anc
+                            .parent()
+                            .and_then(|b| b.parent())
+                            .is_some_and(|cls| receivers.is_target_owner_node(cls))
+                        && !facts.is_static
+                    {
+                        spans.push((node.byte_range(), None));
+                        break;
+                    }
+                    cur = anc.parent();
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
+    if let Some(err) = error {
+        return Err(err);
+    }
+    spans.sort_by_key(|(r, _)| (r.start, r.end));
+    spans.dedup_by(|a, b| a.0 == b.0);
+    Ok(spans)
+}
+
+// ---------------------------------------------------------------------------
+// Python receiver-checked class member rename
+// ---------------------------------------------------------------------------
+
+/// What a Python class member rename knows about the workspace.
+#[derive(Default)]
+struct PyMemberFacts {
+    def_file: String,
+    owner: String,
+    owner_range: Range<usize>,
+    /// Files defining or re-exporting `owner` (starting with `def_file`).
+    owner_sources: BTreeSet<String>,
+    /// Workspace classes by `(file, name)`.
+    declared_classes: BTreeSet<(String, String)>,
+    /// Subclasses of `owner` by `(file, name)`.
+    subclasses: BTreeSet<(String, String)>,
+    /// Module-level type aliases referencing `owner` by `(file, name)`.
+    owner_aliases: BTreeSet<(String, String)>,
+}
+
+const PY_KNOWN_BUILTIN_TYPES: &[&str] = &[
+    "int",
+    "float",
+    "str",
+    "bool",
+    "bytes",
+    "bytearray",
+    "list",
+    "dict",
+    "set",
+    "frozenset",
+    "tuple",
+    "object",
+    "complex",
+    "range",
+    "slice",
+    "memoryview",
+    "type",
+    "None",
+    "Exception",
+    "BaseException",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "RuntimeError",
+    "AttributeError",
+    "OSError",
+    "IOError",
+    "Path",
+    "PurePath",
+    "Counter",
+    "defaultdict",
+    "deque",
+    "OrderedDict",
+    "List",
+    "Dict",
+    "Set",
+    "FrozenSet",
+    "Tuple",
+    "Sequence",
+    "MutableSequence",
+    "Mapping",
+    "MutableMapping",
+    "Iterable",
+    "Iterator",
+    "Generator",
+    "Callable",
+    "Awaitable",
+    "Coroutine",
+];
+
+fn py_func_decorators<'a>(fn_node: tree_sitter::Node<'_>, text: &'a str) -> Vec<&'a str> {
+    let Some(parent) = fn_node
+        .parent()
+        .filter(|p| p.kind() == "decorated_definition")
+    else {
+        return Vec::new();
+    };
+    ts_named_children(parent)
+        .into_iter()
+        .filter(|c| c.kind() == "decorator")
+        .filter_map(|d| d.named_child(0).map(|expr| node_text(expr, text)))
+        .collect()
+}
+
+fn py_first_param_name<'a>(fn_node: tree_sitter::Node<'_>, text: &'a str) -> Option<&'a str> {
+    let params = fn_node.child_by_field_name("parameters")?;
+    let first = params.named_child(0)?;
+    match first.kind() {
+        "identifier" => Some(node_text(first, text)),
+        "typed_parameter" => first.named_child(0).map(|n| node_text(n, text)),
+        "default_parameter" | "typed_default_parameter" => first
+            .child_by_field_name("name")
+            .map(|n| node_text(n, text)),
+        _ => None,
+    }
+}
+
+fn py_class_direct_member_exists(
+    class_node: tree_sitter::Node<'_>,
+    text: &str,
+    name: &str,
+) -> bool {
+    let Some(body) = class_node.child_by_field_name("body") else {
+        return false;
+    };
+    for stmt in ts_named_children(body) {
+        let item = if stmt.kind() == "decorated_definition" {
+            stmt.child_by_field_name("definition").unwrap_or(stmt)
+        } else {
+            stmt
+        };
+        if item.kind() == "function_definition"
+            && item
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, text) == name)
+        {
+            return true;
+        }
+        if item.kind() == "expression_statement"
+            && let Some(assign) = item.named_child(0).filter(|c| c.kind() == "assignment")
+            && assign
+                .child_by_field_name("left")
+                .is_some_and(|l| l.kind() == "identifier" && node_text(l, text) == name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn py_class_base_names<'a>(class_node: tree_sitter::Node<'_>, text: &'a str) -> Vec<&'a str> {
+    let Some(supers) = class_node.child_by_field_name("superclasses") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for arg in ts_named_children(supers) {
+        match arg.kind() {
+            "identifier" => out.push(node_text(arg, text)),
+            "attribute" => {
+                if let Some(attr) = arg.child_by_field_name("attribute") {
+                    out.push(node_text(attr, text));
+                }
+            }
+            "subscript" => {
+                if let Some(val) = arg.child_by_field_name("value") {
+                    if val.kind() == "identifier" {
+                        out.push(node_text(val, text));
+                    } else if val.kind() == "attribute"
+                        && let Some(attr) = val.child_by_field_name("attribute")
+                    {
+                        out.push(node_text(attr, text));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct PyFileBindings {
+    owner_locals: BTreeSet<String>,
+    owner_namespaces: BTreeSet<String>,
+    other_modules: BTreeSet<String>,
+    other_classes: BTreeSet<String>,
+    ambiguous_locals: BTreeSet<String>,
+}
+
+fn py_collect_file_bindings(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    file: &str,
+    facts: &PyMemberFacts,
+    env: PolyglotImportEnv<'_>,
+) -> PyFileBindings {
+    let mut out = PyFileBindings::default();
+    if file == facts.def_file {
+        out.owner_locals.insert(facts.owner.clone());
+    }
+    let matches_owner_source = |spec: &str| {
+        facts
+            .owner_sources
+            .iter()
+            .any(|src| import_spec_matches_def_file(file, Grammar::Python, spec, src, env))
+    };
+    let matches_subclass_or_alias = |mod_spec: &str, sym: &str| {
+        facts
+            .subclasses
+            .iter()
+            .chain(facts.owner_aliases.iter())
+            .any(|(src, name)| {
+                name == sym
+                    && import_spec_matches_def_file(file, Grammar::Python, mod_spec, src, env)
+            })
+    };
+    let matches_other_class = |mod_spec: &str, sym: &str| {
+        facts.declared_classes.iter().any(|(src, name)| {
+            name == sym
+                && !facts.subclasses.contains(&(src.clone(), name.clone()))
+                && !(src == &facts.def_file && name == &facts.owner)
+                && import_spec_matches_def_file(file, Grammar::Python, mod_spec, src, env)
+        })
+    };
+    walk_nodes(tree, |node| {
+        if node.kind().contains("comment") {
+            return false;
+        }
+        match node.kind() {
+            "import_statement" => {
+                for item in ts_named_children(node) {
+                    let (spec, local) = py_import_names(item, text);
+                    if spec.is_empty() || local.is_empty() {
+                        continue;
+                    }
+                    if matches_owner_source(spec) {
+                        out.owner_namespaces.insert(local.to_owned());
+                    } else {
+                        out.other_modules
+                            .insert(local.split('.').next().unwrap_or(local).to_owned());
+                    }
+                }
+                false
+            }
+            "import_from_statement" => {
+                let mod_text = node
+                    .child_by_field_name("module_name")
+                    .map_or("", |m| node_text(m, text));
+                let from_owner = !mod_text.is_empty() && matches_owner_source(mod_text);
+                for item in ts_named_children(node) {
+                    if node.child_by_field_name("module_name") == Some(item) {
+                        continue;
+                    }
+                    if item.kind() == "wildcard_import" {
+                        if from_owner {
+                            out.owner_locals.insert(facts.owner.clone());
+                        }
+                        continue;
+                    }
+                    let (imported, local) = py_import_names(item, text);
+                    if imported.is_empty() || local.is_empty() {
+                        continue;
+                    }
+                    let combined = if mod_text.ends_with('.') || mod_text.is_empty() {
+                        format!("{mod_text}{imported}")
+                    } else {
+                        format!("{mod_text}.{imported}")
+                    };
+                    if from_owner && imported == facts.owner {
+                        out.owner_locals.insert(local.to_owned());
+                    } else if matches_owner_source(&combined) {
+                        out.owner_namespaces.insert(local.to_owned());
+                    } else if matches_subclass_or_alias(mod_text, imported) {
+                        out.ambiguous_locals.insert(local.to_owned());
+                    } else if matches_other_class(mod_text, imported) {
+                        out.other_classes.insert(local.to_owned());
+                    } else if env.index.is_some_and(|idx| {
+                        idx.files.keys().any(|f| {
+                            import_spec_matches_def_file(file, Grammar::Python, &combined, f, env)
+                        })
+                    }) {
+                        out.other_modules.insert(local.to_owned());
+                    }
+                }
+                false
+            }
+            _ => true,
+        }
+    });
+    out
+}
+
+/// Collects workspace-wide facts for renaming a Python class member.
+fn py_member_facts(
+    workspace: &Workspace,
+    index: &Index,
+    def: &justless_graph::index::Definition,
+    old_name: &str,
+    parser_slot: &mut Option<tree_sitter::Parser>,
+    cached_lang: &mut Option<Grammar>,
+) -> Result<PyMemberFacts> {
+    let def_snap = Snapshot::open(workspace, &def.location.file)
+        .with_context(|| format!("failed to open {} while planning rename", def.location.file))?;
+    let (_, _, def_tree) =
+        parse_polyglot_for_rename(parser_slot, cached_lang, Grammar::Python, &def_snap.text)
+            .with_context(|| format!("failed to parse AST in {}", def.location.file))?;
+    let def_text = def_snap.text.as_str();
+
+    // 1. Locate the member definition and its enclosing `class_definition`.
+    let mut found_owner: Option<(String, Range<usize>, Vec<String>)> = None;
+    walk_nodes(&def_tree, |node| {
+        if found_owner.is_some() || node.kind().contains("comment") {
+            return false;
+        }
+        let is_member_node = match node.kind() {
+            "function_definition" => node
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, def_text) == old_name),
+            "assignment" => node
+                .child_by_field_name("left")
+                .is_some_and(|l| l.kind() == "identifier" && node_text(l, def_text) == old_name),
+            _ => false,
+        };
+        if !is_member_node {
+            return true;
+        }
+        let start_line = node
+            .parent()
+            .filter(|p| p.kind() == "decorated_definition")
+            .map_or(node.start_position().row + 1, |p| {
+                p.start_position().row + 1
+            });
+        let end_line = node.end_position().row + 1;
+        let line_matches = start_line == def.declaration
+            || (start_line <= def.declaration && def.declaration <= end_line);
+        if !line_matches {
+            return true;
+        }
+        if let Some(class_body) = py_enclosing_class_body(node)
+            && let Some(class_node) = class_body
+                .parent()
+                .filter(|p| p.kind() == "class_definition")
+            && let Some(owner_name) = class_node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, def_text))
+        {
+            let bases = py_class_base_names(class_node, def_text)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            found_owner = Some((owner_name.to_owned(), class_node.byte_range(), bases));
+            return false;
+        }
+        true
+    });
+
+    let Some((owner, owner_range, owner_bases)) = found_owner else {
+        bail!(
+            "could not determine the owner class of Python member `{old_name}` at {}; rename it by hand",
+            def.location
+        );
+    };
+
+    let mut facts = PyMemberFacts {
+        def_file: def.location.file.clone(),
+        owner: owner.clone(),
+        owner_range,
+        ..PyMemberFacts::default()
+    };
+    facts.owner_sources.insert(def.location.file.clone());
+
+    let import_env = PolyglotImportEnv {
+        go_import_path: None,
+        ts_config: None,
+        index: Some(index),
+    };
+    let py_files: Vec<String> = index
+        .files
+        .keys()
+        .filter(|path| {
+            index
+                .grammar(path)
+                .or_else(|| Grammar::for_file(path))
+                .is_some_and(|g| g.family() == Grammar::Python)
+        })
+        .cloned()
+        .collect();
+
+    // 2. Record declared classes from the index and follow re-exports of `owner`.
+    for d in &index.definitions {
+        if d.kind == "class"
+            && index
+                .grammar(&d.location.file)
+                .or_else(|| Grammar::for_file(&d.location.file))
+                .is_some_and(|g| g.family() == Grammar::Python)
+        {
+            let short = symbol_short_and_scope(&d.qualified).0;
+            facts
+                .declared_classes
+                .insert((d.location.file.clone(), short.to_owned()));
+        }
+    }
+
+    let mut queue = vec![def.location.file.clone()];
+    while let Some(source_file) = queue.pop() {
+        let stem = polyglot_source_stem(&source_file, Grammar::Python);
+        for file in &py_files {
+            if file == &source_file || facts.owner_sources.contains(file) {
+                continue;
+            }
+            let Ok(snap) = Snapshot::open(workspace, file) else {
+                continue;
+            };
+            if !snap.text.contains("import")
+                || (!stem.is_empty() && !snap.text.contains(&stem) && !snap.text.contains("from ."))
+            {
+                continue;
+            }
+            let status = polyglot_file_import_status(
+                parser_slot,
+                cached_lang,
+                file,
+                Grammar::Python,
+                &snap.text,
+                &source_file,
+                &owner,
+                import_env,
+            );
+            if status.reexports && facts.owner_sources.insert(file.clone()) {
+                queue.push(file.clone());
+            }
+        }
+    }
+
+    // 3. Scan Python files for subclasses/overrides and base classes declaring `old_name`.
+    for file in &py_files {
+        let Ok(snap) = Snapshot::open(workspace, file) else {
+            continue;
+        };
+        let mentions_owner = contains_ident_word(&snap.text, &owner);
+        let mentions_bases = owner_bases
+            .iter()
+            .any(|b| contains_ident_word(&snap.text, b));
+        if !mentions_owner && !mentions_bases {
+            continue;
+        }
+        let Some((_, _, tree)) =
+            parse_polyglot_for_rename(parser_slot, cached_lang, Grammar::Python, &snap.text)
+        else {
+            continue;
+        };
+        let text = snap.text.as_str();
+        let bindings = py_collect_file_bindings(&tree, text, file, &facts, import_env);
+        let mut hierarchy_err: Option<anyhow::Error> = None;
+        walk_nodes(&tree, |node| {
+            if hierarchy_err.is_some() || node.kind().contains("comment") {
+                return false;
+            }
+            match node.kind() {
+                "class_definition" => {
+                    let is_self = *file == facts.def_file && node.byte_range() == facts.owner_range;
+                    if is_self {
+                        return true;
+                    }
+                    let Some(cls_name) =
+                        node.child_by_field_name("name").map(|n| node_text(n, text))
+                    else {
+                        return true;
+                    };
+                    let bases = py_class_base_names(node, text);
+                    let inherits_owner = bases.iter().any(|b| {
+                        bindings.owner_locals.contains(*b)
+                            || (*b == facts.owner
+                                && !bindings.other_classes.contains(*b)
+                                && (*file == facts.def_file
+                                    || !bindings.owner_namespaces.is_empty()))
+                    });
+                    if inherits_owner {
+                        if py_class_direct_member_exists(node, text, old_name) {
+                            let line = syntax_check::line_column(text, node.start_byte()).0;
+                            hierarchy_err = Some(anyhow::anyhow!(
+                                "class `{cls_name}` in {file}:{line} inherits from `{owner}` and overrides `{old_name}`; rename them together by hand"
+                            ));
+                            return false;
+                        }
+                        facts.subclasses.insert((file.clone(), cls_name.to_owned()));
+                    }
+                    if owner_bases.iter().any(|b| b == cls_name)
+                        && py_class_direct_member_exists(node, text, old_name)
+                    {
+                        let line = syntax_check::line_column(text, node.start_byte()).0;
+                        hierarchy_err = Some(anyhow::anyhow!(
+                            "class `{owner}` inherits from `{cls_name}` ({file}:{line}), which also defines `{old_name}`; rename them together by hand"
+                        ));
+                        return false;
+                    }
+                }
+                "assignment"
+                    if py_enclosing_fn_body(node).is_none()
+                        && py_enclosing_class_body(node).is_none() =>
+                {
+                    if let (Some(left), Some(right)) = (
+                        node.child_by_field_name("left"),
+                        node.child_by_field_name("right"),
+                    ) && left.kind() == "identifier"
+                    {
+                        let right_text = node_text(right, text);
+                        if bindings
+                            .owner_locals
+                            .iter()
+                            .any(|local| contains_ident_word(right_text, local))
+                            || (!bindings.owner_namespaces.is_empty()
+                                && contains_ident_word(right_text, &owner))
+                        {
+                            facts
+                                .owner_aliases
+                                .insert((file.clone(), node_text(left, text).to_owned()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        if let Some(err) = hierarchy_err {
+            return Err(err);
+        }
+    }
+
+    Ok(facts)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PyExprKind {
+    OwnerInstance,
+    OwnerClass,
+    OtherClass,
+    OtherValue,
+    Unknown,
+}
+
+impl PyExprKind {
+    fn is_owner(self) -> bool {
+        matches!(self, Self::OwnerInstance | Self::OwnerClass)
+    }
+
+    fn is_other(self) -> bool {
+        matches!(self, Self::OtherClass | Self::OtherValue)
+    }
+}
+
+struct PyReceivers<'a> {
+    text: &'a str,
+    file: &'a str,
+    facts: &'a PyMemberFacts,
+    bindings: PyFileBindings,
+    root: tree_sitter::Node<'a>,
+}
+
+impl PyReceivers<'_> {
+    fn is_target_owner_node(&self, class_node: tree_sitter::Node<'_>) -> bool {
+        self.file == self.facts.def_file && class_node.byte_range() == self.facts.owner_range
+    }
+
+    fn is_known_subclass_name(&self, name: &str) -> bool {
+        self.facts
+            .subclasses
+            .contains(&(self.file.to_owned(), name.to_owned()))
+    }
+
+    fn of_type(
+        &self,
+        ty: tree_sitter::Node<'_>,
+        at: tree_sitter::Node<'_>,
+        depth: usize,
+    ) -> PyExprKind {
+        if depth > 8 {
+            return PyExprKind::Unknown;
+        }
+        let inner = if ty.kind() == "type" {
+            match ty.named_child(0) {
+                Some(c) => c,
+                None => return PyExprKind::Unknown,
+            }
+        } else {
+            ty
+        };
+        match inner.kind() {
+            "none" => PyExprKind::OtherValue,
+            "string" => {
+                let raw = strip_string_quotes(node_text(inner, self.text)).trim();
+                self.of_type_name(raw, at, depth + 1)
+            }
+            "identifier" => self.of_type_name(node_text(inner, self.text), at, depth + 1),
+            "attribute" => {
+                let obj = inner
+                    .child_by_field_name("object")
+                    .map_or("", |o| node_text(o, self.text));
+                let attr = inner
+                    .child_by_field_name("attribute")
+                    .map_or("", |a| node_text(a, self.text));
+                if attr == "Any" {
+                    return PyExprKind::Unknown;
+                }
+                if attr == "Self" {
+                    return self.enclosing_self_type(at);
+                }
+                if self.bindings.owner_namespaces.contains(obj) && attr == self.facts.owner {
+                    PyExprKind::OwnerInstance
+                } else if self.bindings.other_modules.contains(obj) {
+                    PyExprKind::OtherValue
+                } else {
+                    PyExprKind::Unknown
+                }
+            }
+            "binary_operator" => {
+                // `OrderService | None`
+                let is_pipe = (0..inner.child_count())
+                    .any(|i| inner.child(i as u32).is_some_and(|c| c.kind() == "|"));
+                if !is_pipe {
+                    return PyExprKind::Unknown;
+                }
+                let mut saw_owner = false;
+                let mut saw_other = false;
+                for side in [
+                    inner.child_by_field_name("left"),
+                    inner.child_by_field_name("right"),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if side.kind() == "none" || node_text(side, self.text) == "None" {
+                        continue;
+                    }
+                    match self.of_type(side, at, depth + 1) {
+                        PyExprKind::OwnerInstance => saw_owner = true,
+                        PyExprKind::OtherValue | PyExprKind::OtherClass => saw_other = true,
+                        PyExprKind::OwnerClass | PyExprKind::Unknown => return PyExprKind::Unknown,
+                    }
+                }
+                match (saw_owner, saw_other) {
+                    (true, false) => PyExprKind::OwnerInstance,
+                    (false, true) => PyExprKind::OtherValue,
+                    _ => PyExprKind::Unknown,
+                }
+            }
+            "generic_type" | "subscript" => {
+                let (base, args) = if inner.kind() == "generic_type" {
+                    let base = inner.named_child(0);
+                    let args = inner
+                        .named_child(1)
+                        .filter(|p| p.kind() == "type_parameter")
+                        .map(ts_named_children)
+                        .unwrap_or_default();
+                    (base, args)
+                } else {
+                    let base = inner.child_by_field_name("value");
+                    let sub = inner.child_by_field_name("subscript");
+                    let args = match sub {
+                        Some(s) if s.kind() == "tuple" => ts_named_children(s),
+                        Some(s) => vec![s],
+                        None => Vec::new(),
+                    };
+                    (base, args)
+                };
+                let Some(base_node) = base else {
+                    return PyExprKind::Unknown;
+                };
+                let base_name = node_text(base_node, self.text)
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("");
+                match base_name {
+                    "Optional" | "Final" | "ClassVar" | "Annotated" => args
+                        .first()
+                        .map_or(PyExprKind::Unknown, |arg| self.of_type(*arg, at, depth + 1)),
+                    "Union" => {
+                        let mut saw_owner = false;
+                        let mut saw_other = false;
+                        for arg in args {
+                            let arg_inner = if arg.kind() == "type" {
+                                arg.named_child(0).unwrap_or(arg)
+                            } else {
+                                arg
+                            };
+                            if arg_inner.kind() == "none"
+                                || node_text(arg_inner, self.text) == "None"
+                            {
+                                continue;
+                            }
+                            match self.of_type(arg_inner, at, depth + 1) {
+                                PyExprKind::OwnerInstance => saw_owner = true,
+                                PyExprKind::OtherValue | PyExprKind::OtherClass => saw_other = true,
+                                PyExprKind::OwnerClass | PyExprKind::Unknown => {
+                                    return PyExprKind::Unknown;
+                                }
+                            }
+                        }
+                        match (saw_owner, saw_other) {
+                            (true, false) => PyExprKind::OwnerInstance,
+                            (false, true) => PyExprKind::OtherValue,
+                            _ => PyExprKind::Unknown,
+                        }
+                    }
+                    "Type" | "type" => args.first().map_or(PyExprKind::Unknown, |arg| {
+                        match self.of_type(*arg, at, depth + 1) {
+                            PyExprKind::OwnerInstance => PyExprKind::OwnerClass,
+                            PyExprKind::OtherValue | PyExprKind::OtherClass => {
+                                PyExprKind::OtherClass
+                            }
+                            _ => PyExprKind::Unknown,
+                        }
+                    }),
+                    _ => self.of_type(base_node, at, depth + 1),
+                }
+            }
+            _ => PyExprKind::Unknown,
+        }
+    }
+
+    fn of_type_name(&self, name: &str, at: tree_sitter::Node<'_>, _depth: usize) -> PyExprKind {
+        if name == "Any" || name == "object" && self.facts.owner == "object" {
+            return PyExprKind::Unknown;
+        }
+        if name == "Self" {
+            return self.enclosing_self_type(at);
+        }
+        // Check local classes in this file.
+        for stmt in ts_named_children(self.root) {
+            let item = if stmt.kind() == "decorated_definition" {
+                stmt.child_by_field_name("definition").unwrap_or(stmt)
+            } else {
+                stmt
+            };
+            if item.kind() == "class_definition"
+                && item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == name)
+            {
+                if self.is_target_owner_node(item) {
+                    return PyExprKind::OwnerInstance;
+                }
+                if self.is_known_subclass_name(name) {
+                    return PyExprKind::Unknown;
+                }
+                return PyExprKind::OtherValue;
+            }
+        }
+        if self.bindings.owner_locals.contains(name) {
+            return PyExprKind::OwnerInstance;
+        }
+        if self.bindings.ambiguous_locals.contains(name) {
+            return PyExprKind::Unknown;
+        }
+        if self.bindings.other_classes.contains(name) || PY_KNOWN_BUILTIN_TYPES.contains(&name) {
+            return PyExprKind::OtherValue;
+        }
+        PyExprKind::Unknown
+    }
+
+    fn enclosing_self_type(&self, at: tree_sitter::Node<'_>) -> PyExprKind {
+        let mut cur = at.parent();
+        while let Some(anc) = cur {
+            if anc.kind() == "class_definition" {
+                if self.is_target_owner_node(anc) {
+                    return PyExprKind::OwnerInstance;
+                }
+                if anc
+                    .child_by_field_name("name")
+                    .is_some_and(|n| self.is_known_subclass_name(node_text(n, self.text)))
+                {
+                    return PyExprKind::Unknown;
+                }
+                return PyExprKind::OtherValue;
+            }
+            cur = anc.parent();
+        }
+        PyExprKind::Unknown
+    }
+
+    /// Resolves `self.<attr>` inside a method of enclosing class `class_node`.
+    fn of_self_attr(
+        &self,
+        class_node: tree_sitter::Node<'_>,
+        attr: &str,
+        depth: usize,
+    ) -> PyExprKind {
+        let Some(body) = class_node.child_by_field_name("body") else {
+            return PyExprKind::Unknown;
+        };
+        // 1. Class-level annotations (`svc: OrderService` or `svc: OrderService = ...`).
+        let mut init_fn = None;
+        for stmt in ts_named_children(body) {
+            let item = if stmt.kind() == "decorated_definition" {
+                stmt.child_by_field_name("definition").unwrap_or(stmt)
+            } else {
+                stmt
+            };
+            if item.kind() == "expression_statement"
+                && let Some(assign) = item.named_child(0).filter(|c| c.kind() == "assignment")
+                && assign
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.kind() == "identifier" && node_text(l, self.text) == attr)
+            {
+                if let Some(ty) = assign.child_by_field_name("type") {
+                    return self.of_type(ty, assign, depth + 1);
+                }
+                if let Some(rhs) = assign.child_by_field_name("right") {
+                    return self.of_expr(rhs, depth + 1);
+                }
+            }
+            if item.kind() == "function_definition"
+                && item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == "__init__")
+            {
+                init_fn = Some(item);
+            }
+        }
+        // 2. Assignments to `self.<attr>` in `__init__`.
+        if let Some(init) = init_fn
+            && let Some(self_name) = py_first_param_name(init, self.text)
+            && let Some(init_body) = init.child_by_field_name("body")
+        {
+            let mut assigned: Option<PyExprKind> = None;
+            let mut conflict = false;
+            for stmt in ts_named_children(init_body) {
+                if stmt.kind() == "expression_statement"
+                    && let Some(assign) = stmt.named_child(0).filter(|c| c.kind() == "assignment")
+                    && let Some(left) = assign.child_by_field_name("left")
+                    && left.kind() == "attribute"
+                    && left.child_by_field_name("object").is_some_and(|o| {
+                        o.kind() == "identifier" && node_text(o, self.text) == self_name
+                    })
+                    && left
+                        .child_by_field_name("attribute")
+                        .is_some_and(|a| node_text(a, self.text) == attr)
+                {
+                    let kind = if let Some(ty) = assign.child_by_field_name("type") {
+                        self.of_type(ty, assign, depth + 1)
+                    } else if let Some(rhs) = assign.child_by_field_name("right") {
+                        self.of_expr(rhs, depth + 1)
+                    } else {
+                        PyExprKind::Unknown
+                    };
+                    if let Some(prev) = assigned {
+                        if prev != kind {
+                            conflict = true;
+                        }
+                    } else {
+                        assigned = Some(kind);
+                    }
+                }
+            }
+            if !conflict && let Some(kind) = assigned {
+                return kind;
+            }
+        }
+        PyExprKind::Unknown
+    }
+
+    fn stmt_assigns_name(&self, stmt: tree_sitter::Node<'_>, name: &str) -> bool {
+        let mut found = false;
+        let mut cursor = stmt.walk();
+        'walk: loop {
+            let node = cursor.node();
+            match node.kind() {
+                "assignment" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        let mut idents = Vec::new();
+                        collect_py_pattern_idents(left, self.text, &mut idents);
+                        if idents.contains(&name) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                "for_statement" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        let mut idents = Vec::new();
+                        collect_py_pattern_idents(left, self.text, &mut idents);
+                        if idents.contains(&name) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                "as_pattern_target" => {
+                    if node_text(node, self.text) == name {
+                        found = true;
+                        break;
+                    }
+                }
+                "function_definition" | "class_definition" => {
+                    if node
+                        .child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, self.text) == name)
+                    {
+                        found = true;
+                        break;
+                    }
+                    // Do not descend into nested def/class bodies.
+                    while !cursor.goto_next_sibling() {
+                        if !cursor.goto_parent() || cursor.node().id() == stmt.id() {
+                            break 'walk;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() || cursor.node().id() == stmt.id() {
+                    break 'walk;
+                }
+            }
+        }
+        found
+    }
+
+    fn of_stmt_binding(
+        &self,
+        stmt: tree_sitter::Node<'_>,
+        name: &str,
+        depth: usize,
+    ) -> Option<PyExprKind> {
+        let item = if stmt.kind() == "decorated_definition" {
+            stmt.child_by_field_name("definition").unwrap_or(stmt)
+        } else {
+            stmt
+        };
+        match item.kind() {
+            "expression_statement" => {
+                let assign = item.named_child(0).filter(|c| c.kind() == "assignment")?;
+                let left = assign.child_by_field_name("left")?;
+                if left.kind() == "identifier" && node_text(left, self.text) == name {
+                    if let Some(ty) = assign.child_by_field_name("type") {
+                        return Some(self.of_type(ty, assign, depth + 1));
+                    }
+                    return Some(
+                        assign
+                            .child_by_field_name("right")
+                            .map_or(PyExprKind::Unknown, |r| self.of_expr(r, depth + 1)),
+                    );
+                }
+                let mut idents = Vec::new();
+                collect_py_pattern_idents(left, self.text, &mut idents);
+                if idents.contains(&name) {
+                    return Some(PyExprKind::Unknown);
+                }
+                None
+            }
+            "class_definition" => {
+                if item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == name)
+                {
+                    if self.is_target_owner_node(item) {
+                        return Some(PyExprKind::OwnerClass);
+                    }
+                    if self.is_known_subclass_name(name) {
+                        return Some(PyExprKind::Unknown);
+                    }
+                    return Some(PyExprKind::OtherClass);
+                }
+                None
+            }
+            "function_definition" => {
+                if item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == name)
+                {
+                    return Some(PyExprKind::OtherValue);
+                }
+                None
+            }
+            _ => {
+                if self.stmt_assigns_name(item, name) {
+                    Some(PyExprKind::Unknown)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Checks whether `ident` names the `self` or `cls` receiver parameter of an
+    /// enclosing method on a class, returning `(class_node, is_classmethod)`.
+    fn method_self_class<'t>(
+        &self,
+        ident: tree_sitter::Node<'t>,
+    ) -> Option<(tree_sitter::Node<'t>, bool)> {
+        let name = node_text(ident, self.text);
+        let mut cur = ident.parent();
+        while let Some(anc) = cur {
+            if anc.kind() == "function_definition" {
+                let first_param = py_first_param_name(anc, self.text);
+                // If an inner function binds `name` as a parameter, check if it's a method.
+                let binds_param = anc.child_by_field_name("parameters").is_some_and(|p| {
+                    let mut idents = Vec::new();
+                    collect_py_pattern_idents(p, self.text, &mut idents);
+                    idents.contains(&name)
+                });
+                if binds_param {
+                    let class_body = py_enclosing_class_body(anc)?;
+                    let class_node = class_body
+                        .parent()
+                        .filter(|p| p.kind() == "class_definition")?;
+                    if first_param != Some(name) {
+                        return None;
+                    }
+                    let decorators = py_func_decorators(anc, self.text);
+                    if decorators.iter().any(|d| d.ends_with("staticmethod")) {
+                        return None;
+                    }
+                    let is_classmethod = decorators.iter().any(|d| d.ends_with("classmethod"));
+                    return Some((class_node, is_classmethod));
+                }
+            }
+            cur = anc.parent();
+        }
+        None
+    }
+
+    fn of_ident(&self, ident: tree_sitter::Node<'_>, depth: usize) -> PyExprKind {
+        if depth > 8 {
+            return PyExprKind::Unknown;
+        }
+        let name = node_text(ident, self.text);
+        let mut child = ident;
+        let mut cur = ident.parent();
+        while let Some(anc) = cur {
+            match anc.kind() {
+                "block" | "module" => {
+                    let mut prev = child.prev_named_sibling();
+                    while let Some(stmt) = prev {
+                        if let Some(found) = self.of_stmt_binding(stmt, name, depth) {
+                            return found;
+                        }
+                        prev = stmt.prev_named_sibling();
+                    }
+                }
+                "for_statement" => {
+                    if let Some(left) = anc.child_by_field_name("left")
+                        && left != child
+                    {
+                        let mut idents = Vec::new();
+                        collect_py_pattern_idents(left, self.text, &mut idents);
+                        if idents.contains(&name) {
+                            return PyExprKind::Unknown;
+                        }
+                    }
+                }
+                "function_definition" => {
+                    if let Some(params) = anc.child_by_field_name("parameters")
+                        && params != child
+                    {
+                        let mut is_first = true;
+                        for param in ts_named_children(params) {
+                            let param_first = is_first;
+                            is_first = false;
+                            let (pname, ptype) = match param.kind() {
+                                "identifier" => (Some(node_text(param, self.text)), None),
+                                "typed_parameter" => (
+                                    param.named_child(0).map(|n| node_text(n, self.text)),
+                                    param.child_by_field_name("type"),
+                                ),
+                                "default_parameter" => (
+                                    param
+                                        .child_by_field_name("name")
+                                        .map(|n| node_text(n, self.text)),
+                                    None,
+                                ),
+                                "typed_default_parameter" => (
+                                    param
+                                        .child_by_field_name("name")
+                                        .map(|n| node_text(n, self.text)),
+                                    param.child_by_field_name("type"),
+                                ),
+                                _ => {
+                                    let mut idents = Vec::new();
+                                    collect_py_pattern_idents(param, self.text, &mut idents);
+                                    if idents.contains(&name) {
+                                        return PyExprKind::Unknown;
+                                    }
+                                    (None, None)
+                                }
+                            };
+                            if pname != Some(name) {
+                                continue;
+                            }
+                            if let Some(ty) = ptype {
+                                return self.of_type(ty, param, depth + 1);
+                            }
+                            if param_first
+                                && let Some(class_body) = py_enclosing_class_body(anc)
+                                && let Some(class_node) = class_body
+                                    .parent()
+                                    .filter(|p| p.kind() == "class_definition")
+                            {
+                                let decorators = py_func_decorators(anc, self.text);
+                                if !decorators.iter().any(|d| d.ends_with("staticmethod")) {
+                                    let is_cls =
+                                        decorators.iter().any(|d| d.ends_with("classmethod"));
+                                    if self.is_target_owner_node(class_node) {
+                                        return if is_cls {
+                                            PyExprKind::OwnerClass
+                                        } else {
+                                            PyExprKind::OwnerInstance
+                                        };
+                                    }
+                                    if class_node.child_by_field_name("name").is_some_and(|n| {
+                                        self.is_known_subclass_name(node_text(n, self.text))
+                                    }) {
+                                        return PyExprKind::Unknown;
+                                    }
+                                    return if is_cls {
+                                        PyExprKind::OtherClass
+                                    } else {
+                                        PyExprKind::OtherValue
+                                    };
+                                }
+                            }
+                            return PyExprKind::Unknown;
+                        }
+                    }
+                }
+                "lambda" => {
+                    if let Some(params) = anc.child_by_field_name("parameters")
+                        && params != child
+                    {
+                        let mut idents = Vec::new();
+                        collect_py_pattern_idents(params, self.text, &mut idents);
+                        if idents.contains(&name) {
+                            return PyExprKind::Unknown;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            child = anc;
+            cur = anc.parent();
+        }
+        // Top-level classes/functions declared after use in this module.
+        for stmt in ts_named_children(self.root) {
+            let item = if stmt.kind() == "decorated_definition" {
+                stmt.child_by_field_name("definition").unwrap_or(stmt)
+            } else {
+                stmt
+            };
+            if item.kind() == "class_definition"
+                && item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == name)
+            {
+                if self.is_target_owner_node(item) {
+                    return PyExprKind::OwnerClass;
+                }
+                if self.is_known_subclass_name(name) {
+                    return PyExprKind::Unknown;
+                }
+                return PyExprKind::OtherClass;
+            }
+        }
+        if self.bindings.owner_locals.contains(name) {
+            return PyExprKind::OwnerClass;
+        }
+        if self.bindings.other_classes.contains(name) || PY_KNOWN_BUILTIN_TYPES.contains(&name) {
+            return PyExprKind::OtherClass;
+        }
+        if self.bindings.owner_namespaces.contains(name)
+            || self.bindings.other_modules.contains(name)
+        {
+            return PyExprKind::OtherValue;
+        }
+        if self.bindings.ambiguous_locals.contains(name) {
+            return PyExprKind::Unknown;
+        }
+        PyExprKind::Unknown
+    }
+
+    fn local_function_return_type(
+        &self,
+        fn_name: &str,
+        at: tree_sitter::Node<'_>,
+        depth: usize,
+    ) -> Option<PyExprKind> {
+        for stmt in ts_named_children(self.root) {
+            let item = if stmt.kind() == "decorated_definition" {
+                stmt.child_by_field_name("definition").unwrap_or(stmt)
+            } else {
+                stmt
+            };
+            if item.kind() == "function_definition"
+                && item
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, self.text) == fn_name)
+            {
+                return item
+                    .child_by_field_name("return_type")
+                    .map(|rt| self.of_type(rt, at, depth + 1));
+            }
+        }
+        None
+    }
+
+    fn of_expr(&self, expr: tree_sitter::Node<'_>, depth: usize) -> PyExprKind {
+        if depth > 8 {
+            return PyExprKind::Unknown;
+        }
+        match expr.kind() {
+            "string"
+            | "concatenated_string"
+            | "integer"
+            | "float"
+            | "true"
+            | "false"
+            | "none"
+            | "list"
+            | "dictionary"
+            | "set"
+            | "tuple"
+            | "list_comprehension"
+            | "dictionary_comprehension"
+            | "set_comprehension"
+            | "generator_expression"
+            | "lambda" => PyExprKind::OtherValue,
+            "parenthesized_expression" => expr
+                .named_child(0)
+                .map_or(PyExprKind::Unknown, |inner| self.of_expr(inner, depth + 1)),
+            "identifier" => self.of_ident(expr, depth + 1),
+            "attribute" => {
+                let Some(obj) = expr.child_by_field_name("object") else {
+                    return PyExprKind::Unknown;
+                };
+                let Some(attr) = expr.child_by_field_name("attribute") else {
+                    return PyExprKind::Unknown;
+                };
+                let attr_name = node_text(attr, self.text);
+                if obj.kind() == "identifier" {
+                    let obj_name = node_text(obj, self.text);
+                    if let Some((cls, is_cls)) = self.method_self_class(obj)
+                        && !is_cls
+                    {
+                        return self.of_self_attr(cls, attr_name, depth + 1);
+                    }
+                    if self.bindings.owner_namespaces.contains(obj_name)
+                        && attr_name == self.facts.owner
+                    {
+                        return PyExprKind::OwnerClass;
+                    }
+                    if self.bindings.other_modules.contains(obj_name)
+                        && self
+                            .facts
+                            .declared_classes
+                            .iter()
+                            .any(|(_, c)| c == attr_name && c != &self.facts.owner)
+                        && !self.facts.subclasses.iter().any(|(_, c)| c == attr_name)
+                    {
+                        return PyExprKind::OtherClass;
+                    }
+                }
+                PyExprKind::Unknown
+            }
+            "call" => {
+                let Some(func) = expr.child_by_field_name("function") else {
+                    return PyExprKind::Unknown;
+                };
+                if func.kind() == "identifier" {
+                    let fname = node_text(func, self.text);
+                    if fname == "super" {
+                        let mut cur = expr.parent();
+                        while let Some(anc) = cur {
+                            if anc.kind() == "class_definition" {
+                                let inherits_owner = py_class_base_names(anc, self.text)
+                                    .iter()
+                                    .any(|b| self.bindings.owner_locals.contains(*b));
+                                return if inherits_owner {
+                                    PyExprKind::Unknown
+                                } else {
+                                    PyExprKind::OtherValue
+                                };
+                            }
+                            cur = anc.parent();
+                        }
+                        return PyExprKind::Unknown;
+                    }
+                    if let Some(ret) = self.local_function_return_type(fname, expr, depth + 1) {
+                        return ret;
+                    }
+                }
+                match self.of_expr(func, depth + 1) {
+                    PyExprKind::OwnerClass => PyExprKind::OwnerInstance,
+                    PyExprKind::OtherClass => PyExprKind::OtherValue,
+                    _ => PyExprKind::Unknown,
+                }
+            }
+            _ => PyExprKind::Unknown,
+        }
+    }
+}
+
+/// Spans of a Python class member rename in one file: renames ONLY the member
+/// definition on the target owner class and attribute accesses whose receiver is
+/// proven to hold that class (or an instance of it), leaving unrelated classes and
+/// objects untouched and failing closed on ambiguous untyped receivers.
+fn py_member_spans(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    facts: &PyMemberFacts,
+) -> Result<Vec<(Range<usize>, Option<String>)>> {
+    let env = PolyglotImportEnv {
+        go_import_path: None,
+        ts_config: None,
+        index: ctx.index,
+    };
+    let bindings = py_collect_file_bindings(tree, text, ctx.file, facts, env);
+    let receivers = PyReceivers {
+        text,
+        file: ctx.file,
+        facts,
+        bindings,
+        root: tree.root_node(),
+    };
+    let mut spans: Vec<(Range<usize>, Option<String>)> = Vec::new();
+    let mut error: Option<anyhow::Error> = None;
+
+    walk_nodes(tree, |node| {
+        if error.is_some() || node.kind().contains("comment") {
+            return false;
+        }
+        if node.kind() != "identifier" || node_text(node, text) != ctx.old_name {
+            return true;
+        }
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        match parent.kind() {
+            "function_definition" if parent.child_by_field_name("name") == Some(node) => {
+                if let Some(class_body) = py_enclosing_class_body(parent)
+                    && let Some(class_node) = class_body
+                        .parent()
+                        .filter(|p| p.kind() == "class_definition")
+                    && receivers.is_target_owner_node(class_node)
+                {
+                    spans.push((node.byte_range(), None));
+                }
+            }
+            "assignment"
+                if parent.child_by_field_name("left") == Some(node)
+                    && matches!(ctx.def_kind, "field" | "property" | "variable") =>
+            {
+                if let Some(class_body) = py_enclosing_class_body(parent)
+                    && let Some(class_node) = class_body
+                        .parent()
+                        .filter(|p| p.kind() == "class_definition")
+                    && receivers.is_target_owner_node(class_node)
+                {
+                    spans.push((node.byte_range(), None));
+                }
+            }
+            "attribute" if parent.child_by_field_name("attribute") == Some(node) => {
+                let obj = parent.child_by_field_name("object");
+                let held = obj.map_or(PyExprKind::Unknown, |o| receivers.of_expr(o, 0));
+                if held.is_owner() {
+                    spans.push((node.byte_range(), None));
+                } else if !held.is_other() {
+                    let line = syntax_check::line_column(text, node.start_byte()).0;
+                    let obj_text = obj.map_or("", |o| node_text(o, text));
+                    error = Some(anyhow::anyhow!(
+                        "cannot tell whether `{obj_text}.{}` at {}:{line} accesses `{}.{}`: the type of `{obj_text}` is unknown; add a type annotation or rename that access by hand",
+                        ctx.old_name,
+                        ctx.file,
+                        facts.owner,
+                        ctx.old_name,
+                    ));
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
+    if let Some(err) = error {
+        return Err(err);
+    }
+    spans.sort_by_key(|(r, _)| (r.start, r.end));
+    spans.dedup_by(|a, b| a.0 == b.0);
+    Ok(spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9160,17 +12727,31 @@ mod tests {
             unrelated_ts_orig
         );
 
-        // 2. JS/TS shorthand destructuring fails closed with 0 files modified.
+        // 2. Unrelated JS/TS shorthand destructuring shadows locally and does NOT abort
+        //    renaming a top-level symbol; the destructured key and local use stay intact.
         fs::write(
             dir.path().join("web/destruct.ts"),
-            "import { sumValues } from \"./math\";\nexport function unpack({ sumValues }: any) { return sumValues; }\n",
+            "import { sumValues } from \"./math\";\nexport function unpack({ sumValues }: any) { return sumValues; }\nexport function callTop(x: number) { return sumValues(x); }\n",
         )
         .unwrap();
         let index = Index::open(&ws).unwrap();
-        let err = plan_symbol_rename(&ws, &index, "sumValues", "totalValue", None, true)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("shorthand destructuring"), "{err}");
+        let plan = plan_symbol_rename(&ws, &index, "sumValues", "totalValue", None, true).unwrap();
+        let destruct_plan = plan
+            .files
+            .iter()
+            .find(|f| f.path == "web/destruct.ts")
+            .expect("web/destruct.ts should be in rename plan");
+        assert_eq!(
+            destruct_plan.replacements.len(),
+            2,
+            "only import specifier and unshadowed top-level call should rename: {:?}",
+            destruct_plan.replacements
+        );
+        assert!(
+            destruct_plan.replacements.iter().all(|r| r.line != 2),
+            "unrelated parameter destructuring on L2 must stay untouched: {:?}",
+            destruct_plan.replacements
+        );
         fs::remove_file(dir.path().join("web/destruct.ts")).unwrap();
 
         // 3. Vue template reference outside `<script>` fails closed with exact message.
@@ -9964,6 +13545,8 @@ mod tests {
             ts_config: None,
             index: None,
             go_method: None,
+            js_member: None,
+            py_member: None,
         };
         let map_spans = find_treesitter_identifier_spans(
             &mut go_parser,
@@ -11053,5 +14636,506 @@ mod tests {
                 Err(_) => panic!("rename helper blocked on a FIFO"),
             }
         }
+    }
+
+    #[test]
+    fn rename_js_ts_top_level_succeeds_past_unrelated_shorthand_destructuring() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/status.ts"),
+            concat!(
+                "export function status(): number {\n",
+                "  return 200;\n",
+                "}\n",
+                "export function readResp(res: { status: number }): number {\n",
+                "  const { status } = res;\n",
+                "  return status;\n",
+                "}\n",
+                "export function readParam({ status }: { status: number }): number {\n",
+                "  return status;\n",
+                "}\n",
+                "export function callOuter(): number {\n",
+                "  return status();\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app.ts"),
+            concat!(
+                "import { status } from \"./status\";\n",
+                "import * as mod from \"./status\";\n",
+                "export function handle(res: { status: number }, items: Array<{ status: number }>): number {\n",
+                "  const { status } = res;\n",
+                "  let total = status;\n",
+                "  for (const { status } of items) {\n",
+                "    total += status;\n",
+                "  }\n",
+                "  return total + mod.status();\n",
+                "}\n",
+                "export function unpackNs(): number {\n",
+                "  const { status } = mod;\n",
+                "  return status();\n",
+                "}\n",
+                "export function direct(): number {\n",
+                "  return status();\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let index = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(
+            &ws,
+            &index,
+            "src/status.ts::status",
+            "healthCode",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let status_after = fs::read_to_string(root.join("src/status.ts")).unwrap();
+        let app_after = fs::read_to_string(root.join("src/app.ts")).unwrap();
+        assert_eq!(
+            status_after,
+            concat!(
+                "export function healthCode(): number {\n",
+                "  return 200;\n",
+                "}\n",
+                "export function readResp(res: { status: number }): number {\n",
+                "  const { status } = res;\n",
+                "  return status;\n",
+                "}\n",
+                "export function readParam({ status }: { status: number }): number {\n",
+                "  return status;\n",
+                "}\n",
+                "export function callOuter(): number {\n",
+                "  return healthCode();\n",
+                "}\n",
+            )
+        );
+        assert_eq!(
+            app_after,
+            concat!(
+                "import { healthCode } from \"./status\";\n",
+                "import * as mod from \"./status\";\n",
+                "export function handle(res: { status: number }, items: Array<{ status: number }>): number {\n",
+                "  const { status } = res;\n",
+                "  let total = status;\n",
+                "  for (const { status } of items) {\n",
+                "    total += status;\n",
+                "  }\n",
+                "  return total + mod.healthCode();\n",
+                "}\n",
+                "export function unpackNs(): number {\n",
+                "  const { healthCode: status } = mod;\n",
+                "  return status();\n",
+                "}\n",
+                "export function direct(): number {\n",
+                "  return healthCode();\n",
+                "}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn rename_js_ts_member_renames_only_proven_owner_receivers_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let order_orig = concat!(
+            "export class OrderService {\n",
+            "  save(): number {\n",
+            "    return 1;\n",
+            "  }\n",
+            "  run(): number {\n",
+            "    const fn = () => this.save();\n",
+            "    return this.save() + fn();\n",
+            "  }\n",
+            "}\n",
+            "export class OtherService {\n",
+            "  save(): number {\n",
+            "    return 2;\n",
+            "  }\n",
+            "  run(): number {\n",
+            "    return this.save();\n",
+            "  }\n",
+            "}\n",
+            "export function save(): number {\n",
+            "  return 3;\n",
+            "}\n",
+        );
+        let caller_orig = concat!(
+            "import { OrderService, OtherService } from \"./order\";\n",
+            "import * as ord from \"./order\";\n",
+            "\n",
+            "class Controller {\n",
+            "  private svc: OrderService;\n",
+            "  constructor(private readonly other: OtherService) {\n",
+            "    this.svc = new OrderService();\n",
+            "  }\n",
+            "  go(param: OrderService, nullable?: OrderService): number {\n",
+            "    const local = new OrderService();\n",
+            "    const otherLocal = new OtherService();\n",
+            "    const plain = { save: 1 };\n",
+            "    return this.svc.save()\n",
+            "      + this.other.save()\n",
+            "      + param.save()\n",
+            "      + (nullable ? nullable.save() : 0)\n",
+            "      + local.save()\n",
+            "      + new ord.OrderService().save()\n",
+            "      + otherLocal.save()\n",
+            "      + plain.save;\n",
+            "  }\n",
+            "}\n",
+        );
+        fs::write(root.join("src/order.ts"), order_orig).unwrap();
+        fs::write(root.join("src/caller.ts"), caller_orig).unwrap();
+
+        let ws = test_workspace(&root);
+        let index = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(
+            &ws,
+            &index,
+            "src/order.ts::OrderService::save",
+            "persist",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let order_after = fs::read_to_string(root.join("src/order.ts")).unwrap();
+        let caller_after = fs::read_to_string(root.join("src/caller.ts")).unwrap();
+        assert_eq!(
+            order_after,
+            concat!(
+                "export class OrderService {\n",
+                "  persist(): number {\n",
+                "    return 1;\n",
+                "  }\n",
+                "  run(): number {\n",
+                "    const fn = () => this.persist();\n",
+                "    return this.persist() + fn();\n",
+                "  }\n",
+                "}\n",
+                "export class OtherService {\n",
+                "  save(): number {\n",
+                "    return 2;\n",
+                "  }\n",
+                "  run(): number {\n",
+                "    return this.save();\n",
+                "  }\n",
+                "}\n",
+                "export function save(): number {\n",
+                "  return 3;\n",
+                "}\n",
+            )
+        );
+        assert_eq!(
+            caller_after,
+            concat!(
+                "import { OrderService, OtherService } from \"./order\";\n",
+                "import * as ord from \"./order\";\n",
+                "\n",
+                "class Controller {\n",
+                "  private svc: OrderService;\n",
+                "  constructor(private readonly other: OtherService) {\n",
+                "    this.svc = new OrderService();\n",
+                "  }\n",
+                "  go(param: OrderService, nullable?: OrderService): number {\n",
+                "    const local = new OrderService();\n",
+                "    const otherLocal = new OtherService();\n",
+                "    const plain = { save: 1 };\n",
+                "    return this.svc.persist()\n",
+                "      + this.other.save()\n",
+                "      + param.persist()\n",
+                "      + (nullable ? nullable.persist() : 0)\n",
+                "      + local.persist()\n",
+                "      + new ord.OrderService().persist()\n",
+                "      + otherLocal.save()\n",
+                "      + plain.save;\n",
+                "  }\n",
+                "}\n",
+            )
+        );
+
+        // Ambiguous untyped receiver in any candidate file must fail closed with 0 files modified.
+        let untyped_orig = "export function dyn(x: any) {\n  return x.persist();\n}\n";
+        fs::write(root.join("src/untyped.ts"), untyped_orig).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &index,
+            "src/order.ts::OrderService::persist",
+            "commit",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("x.persist"), "{err}");
+        assert!(err.contains("src/untyped.ts:2"), "{err}");
+        assert_eq!(
+            fs::read_to_string(root.join("src/order.ts")).unwrap(),
+            order_after
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/untyped.ts")).unwrap(),
+            untyped_orig
+        );
+        fs::remove_file(root.join("src/untyped.ts")).unwrap();
+
+        // Shorthand destructuring on an owner-typed value fails closed.
+        let destruct_orig = concat!(
+            "import { OrderService } from \"./order\";\n",
+            "export function bad(svc: OrderService) {\n",
+            "  const { persist } = svc;\n",
+            "  return persist;\n",
+            "}\n",
+        );
+        fs::write(root.join("src/destruct_owner.ts"), destruct_orig).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &index,
+            "src/order.ts::OrderService::persist",
+            "commit",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("shorthand destructuring"), "{err}");
+        fs::remove_file(root.join("src/destruct_owner.ts")).unwrap();
+    }
+
+    #[test]
+    fn rename_python_member_renames_only_proven_owner_receivers_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        let order_orig = concat!(
+            "class OrderService:\n",
+            "    def save(self) -> int:\n",
+            "        return 1\n",
+            "\n",
+            "    def run(self) -> int:\n",
+            "        return self.save()\n",
+            "\n",
+            "\n",
+            "class OtherService:\n",
+            "    def save(self) -> int:\n",
+            "        return 2\n",
+            "\n",
+            "    def run(self) -> int:\n",
+            "        return self.save()\n",
+            "\n",
+            "\n",
+            "def save() -> int:\n",
+            "    return 3\n",
+        );
+        let caller_orig = concat!(
+            "from typing import Optional\n",
+            "from pkg.order import OrderService, OtherService\n",
+            "import pkg.order as ord_mod\n",
+            "\n",
+            "\n",
+            "class Controller:\n",
+            "    def __init__(self, svc: OrderService, other: OtherService):\n",
+            "        self.svc = svc\n",
+            "        self.other = other\n",
+            "\n",
+            "    def go(self, opt: Optional[OrderService]) -> int:\n",
+            "        local = OrderService()\n",
+            "        other_local = OtherService()\n",
+            "        total = self.svc.save() + self.other.save() + local.save() + other_local.save()\n",
+            "        total += ord_mod.OrderService().save() + ord_mod.save()\n",
+            "        if opt is not None:\n",
+            "            total += opt.save()\n",
+            "        return total\n",
+        );
+        fs::write(root.join("pkg/order.py"), order_orig).unwrap();
+        fs::write(root.join("pkg/caller.py"), caller_orig).unwrap();
+
+        let ws = test_workspace(&root);
+        let index = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(
+            &ws,
+            &index,
+            "pkg/order.py::OrderService::save",
+            "persist",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let order_after = fs::read_to_string(root.join("pkg/order.py")).unwrap();
+        let caller_after = fs::read_to_string(root.join("pkg/caller.py")).unwrap();
+        assert_eq!(
+            order_after,
+            concat!(
+                "class OrderService:\n",
+                "    def persist(self) -> int:\n",
+                "        return 1\n",
+                "\n",
+                "    def run(self) -> int:\n",
+                "        return self.persist()\n",
+                "\n",
+                "\n",
+                "class OtherService:\n",
+                "    def save(self) -> int:\n",
+                "        return 2\n",
+                "\n",
+                "    def run(self) -> int:\n",
+                "        return self.save()\n",
+                "\n",
+                "\n",
+                "def save() -> int:\n",
+                "    return 3\n",
+            )
+        );
+        assert_eq!(
+            caller_after,
+            concat!(
+                "from typing import Optional\n",
+                "from pkg.order import OrderService, OtherService\n",
+                "import pkg.order as ord_mod\n",
+                "\n",
+                "\n",
+                "class Controller:\n",
+                "    def __init__(self, svc: OrderService, other: OtherService):\n",
+                "        self.svc = svc\n",
+                "        self.other = other\n",
+                "\n",
+                "    def go(self, opt: Optional[OrderService]) -> int:\n",
+                "        local = OrderService()\n",
+                "        other_local = OtherService()\n",
+                "        total = self.svc.persist() + self.other.save() + local.persist() + other_local.save()\n",
+                "        total += ord_mod.OrderService().persist() + ord_mod.save()\n",
+                "        if opt is not None:\n",
+                "            total += opt.persist()\n",
+                "        return total\n",
+            )
+        );
+
+        // Ambiguous untyped receiver must fail closed with 0 files modified.
+        let untyped_orig = "def dyn(obj):\n    return obj.persist()\n";
+        fs::write(root.join("pkg/untyped.py"), untyped_orig).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &index,
+            "pkg/order.py::OrderService::persist",
+            "commit",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("obj.persist"), "{err}");
+        assert!(err.contains("pkg/untyped.py:2"), "{err}");
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/order.py")).unwrap(),
+            order_after
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/untyped.py")).unwrap(),
+            untyped_orig
+        );
+        fs::remove_file(root.join("pkg/untyped.py")).unwrap();
+
+        // Subclass overriding the renamed method must also fail closed.
+        let sub_orig = concat!(
+            "from pkg.order import OrderService\n",
+            "class SubOrder(OrderService):\n",
+            "    def persist(self) -> int:\n",
+            "        return 9\n",
+        );
+        fs::write(root.join("pkg/sub.py"), sub_orig).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &index,
+            "pkg/order.py::OrderService::persist",
+            "commit",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SubOrder"), "{err}");
+        assert!(err.contains("overrides"), "{err}");
+    }
+
+    #[test]
+    fn rename_js_ts_interface_implements_and_reassigned_let_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/repo.ts"),
+            concat!(
+                "export interface Repo {\n",
+                "  save(): void;\n",
+                "}\n",
+                "export class MemRepo implements Repo {\n",
+                "  save(): void {}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let ws = test_workspace(&root);
+        let index = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &index,
+            "src/repo.ts::MemRepo::save",
+            "persist",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Repo"), "{err}");
+
+        // Reassigned untyped `let` variable must fail closed rather than trusting its first init.
+        fs::write(
+            root.join("src/solo.ts"),
+            concat!(
+                "export class Solo {\n",
+                "  save(): number { return 1; }\n",
+                "}\n",
+                "export class Other {\n",
+                "  save(): number { return 2; }\n",
+                "}\n",
+                "declare function makeUnknown(): any;\n",
+                "export function f(): number {\n",
+                "  let x = new Other();\n",
+                "  x = makeUnknown();\n",
+                "  return x.save();\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let index = Index::open(&ws).unwrap();
+        let err = plan_symbol_rename(
+            &ws,
+            &index,
+            "src/solo.ts::Solo::save",
+            "persist",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("x.save"), "{err}");
     }
 }

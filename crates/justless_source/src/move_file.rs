@@ -892,6 +892,62 @@ fn is_relative_spec(spec: &str) -> bool {
     spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
 }
 
+/// Splits a module specifier into its path part and optional `?query`/`#hash`
+/// suffix, preserving a leading `#` (Node subpath imports such as `#utils/a`).
+fn split_script_suffix(spec: &str) -> (&str, &str) {
+    let q = spec.find('?');
+    let h = spec.find('#').filter(|&at| at > 0);
+    match (q, h) {
+        (Some(a), Some(b)) => spec.split_at(a.min(b)),
+        (Some(at), None) | (None, Some(at)) => spec.split_at(at),
+        (None, None) => (spec, ""),
+    }
+}
+
+/// Spells workspace-relative `target` in `style` like `original` (without any
+/// leading `./`), for reverse-mapping through a `tsconfig.json` alias rule.
+fn script_workspace_path(target: &str, style: ScriptStyle, original: &str) -> String {
+    let extensionless = |target: &str| match script_extension(target) {
+        Some((stem, _)) => stem.to_owned(),
+        None => target.to_owned(),
+    };
+    match style {
+        ScriptStyle::Exact => target.to_owned(),
+        ScriptStyle::Extensionless => extensionless(target),
+        ScriptStyle::Substituted => {
+            let written = script_extension(original).map_or("js", |(_, ext)| ext);
+            match script_extension(target) {
+                Some((stem, ext)) => {
+                    let ext = match ext {
+                        "ts" | "d.ts" => "js",
+                        "tsx" if written == "jsx" => "jsx",
+                        "tsx" => "js",
+                        "mts" | "d.mts" => "mjs",
+                        "cts" | "d.cts" => "cjs",
+                        other => other,
+                    };
+                    format!("{stem}.{ext}")
+                }
+                None => target.to_owned(),
+            }
+        }
+        ScriptStyle::Directory => {
+            let index =
+                script_extension(file_name(target)).is_some_and(|(stem, _)| stem == "index");
+            if index {
+                let dir = parent_dir(target);
+                if original.len() > 1 && original.ends_with('/') {
+                    format!("{dir}/")
+                } else {
+                    dir.to_owned()
+                }
+            } else {
+                extensionless(target)
+            }
+        }
+    }
+}
+
 /// One static module specifier: the bytes between its quotes and their text.
 struct ScriptSpec {
     content: Range<usize>,
@@ -1080,7 +1136,6 @@ impl Planner<'_> {
             if grammar.family() != Grammar::JavaScript {
                 continue;
             }
-            let component = matches!(grammar, Grammar::Vue | Grammar::Svelte | Grammar::Astro);
             for spec in script_specifiers(grammar, &source.text) {
                 let line = line_of(&source.text, spec.content.start);
                 if !spec.load {
@@ -1088,23 +1143,105 @@ impl Planner<'_> {
                     continue;
                 }
                 if is_relative_spec(&spec.value) {
-                    self.plan_script_spec(&source, &spec, line, rewrite && !component, label);
-                } else if file != self.old
-                    && crate::source::js_alias_matches(
-                        &file,
-                        &spec.value,
-                        &self.old,
-                        config.as_ref(),
-                    )
-                {
-                    self.flag(
-                        &file,
-                        line,
-                        &spec.value,
-                        "non-relative specifier (path alias, baseUrl or package name) resolves to the moved file; not rewritten",
-                    );
+                    self.plan_script_spec(&source, &spec, line, rewrite, label);
+                } else {
+                    self.plan_script_alias(&source, &spec, line, rewrite, label, config.as_ref());
                 }
             }
+        }
+    }
+
+    /// Rewrites a non-relative specifier when `tsconfig.json` / `jsconfig.json`
+    /// resolves it uniquely via a single-target wildcard `paths` rule or
+    /// `baseUrl`, the same rule uniquely expresses `self.new`, and the rewritten
+    /// specifier round-trip resolves to `self.new` in `self.after`. Fixed,
+    /// multi-target, ambiguous, or unconfigured aliases stay in manual review.
+    fn plan_script_alias(
+        &mut self,
+        source: &Source,
+        spec: &ScriptSpec,
+        line: usize,
+        rewrite: bool,
+        label: &str,
+        config: Option<&crate::source::JsTsConfig>,
+    ) {
+        let file = source.path.as_str();
+        let (path_part, suffix) = split_script_suffix(&spec.value);
+        if let Some(cfg) = config {
+            match cfg.resolve_alias_with(path_part, |expanded| {
+                resolve_script(&self.before, "", expanded)
+            }) {
+                crate::source::JsAliasResolution::Unique {
+                    rule,
+                    value: (target, style),
+                } => {
+                    if target != self.old {
+                        return;
+                    }
+                    if !rewrite {
+                        self.flag(
+                            file,
+                            line,
+                            &spec.value,
+                            format!(
+                                "imports the moved file via alias; imports of {label} files are not rewritten"
+                            ),
+                        );
+                        return;
+                    }
+                    let spelled = script_workspace_path(&self.new, style, path_part);
+                    let candidate = rule.express(&spelled);
+                    let verified = candidate.as_deref().is_some_and(|rewritten_path| {
+                        matches!(
+                            cfg.resolve_alias_with(rewritten_path, |expanded| {
+                                resolve_script(&self.after, "", expanded)
+                            }),
+                            crate::source::JsAliasResolution::Unique {
+                                rule: after_rule,
+                                value: (resolved, _),
+                            } if after_rule == rule && resolved == self.new
+                        )
+                    });
+                    if let Some(rewritten_path) = candidate
+                        && verified
+                    {
+                        let rewritten = format!("{rewritten_path}{suffix}");
+                        let printable = !rewritten.contains(['\'', '"', '`', '\\', '\n', '\r'])
+                            && !rewritten.contains("${");
+                        if !spec.escaped && printable {
+                            self.edit(source, spec.content.clone(), rewritten);
+                            return;
+                        }
+                    }
+                    self.flag(
+                        file,
+                        line,
+                        &spec.value,
+                        "configured path alias or baseUrl resolves to the moved file, but cannot be uniquely rewritten to the destination; not rewritten",
+                    );
+                    return;
+                }
+                crate::source::JsAliasResolution::AmbiguousOrFixed => {
+                    if crate::source::js_alias_matches(file, path_part, &self.old, Some(cfg)) {
+                        self.flag(
+                            file,
+                            line,
+                            &spec.value,
+                            "non-relative specifier (fixed, multi-target or ambiguous path alias) resolves to the moved file; not rewritten",
+                        );
+                    }
+                    return;
+                }
+                crate::source::JsAliasResolution::NoMatch => {}
+            }
+        }
+        if file != self.old && crate::source::js_alias_matches(file, path_part, &self.old, config) {
+            self.flag(
+                file,
+                line,
+                &spec.value,
+                "non-relative specifier (path alias, baseUrl or package name) resolves to the moved file; not rewritten",
+            );
         }
     }
 
@@ -1149,10 +1286,7 @@ impl Planner<'_> {
     ) {
         let file = source.path.as_str();
         // A query or hash suffix, as bundlers allow, is kept as written.
-        let (path_part, suffix) = match spec.value.find(['?', '#']) {
-            Some(at) => spec.value.split_at(at),
-            None => (spec.value.as_str(), ""),
-        };
+        let (path_part, suffix) = split_script_suffix(&spec.value);
         let before_dir = parent_dir(file).to_owned();
         let after_dir = parent_dir(self.located(file)).to_owned();
         let before = resolve_script(&self.before, &before_dir, path_part);
@@ -1192,22 +1326,12 @@ impl Planner<'_> {
             return;
         }
         if !rewrite {
-            let component = Grammar::for_file(file).is_some_and(|grammar| {
-                matches!(grammar, Grammar::Vue | Grammar::Svelte | Grammar::Astro)
-            });
-            let reason = match (file == self.old, component) {
-                (true, _) => format!(
-                    "relative specifier in the moved component no longer reaches {desired}; component scripts are not rewritten"
-                ),
-                (false, true) => {
-                    "component script imports the moved file; component scripts are not rewritten"
-                        .to_owned()
-                }
-                (false, false) => {
-                    format!("imports the moved file; imports of {label} files are not rewritten")
-                }
-            };
-            self.flag(file, line, &spec.value, reason);
+            self.flag(
+                file,
+                line,
+                &spec.value,
+                format!("imports the moved file; imports of {label} files are not rewritten"),
+            );
             return;
         }
         let rewritten = format!(
@@ -4965,5 +5089,291 @@ mod tests {
         );
         assert_eq!(snapshot(dir.path()), before);
         assert!(!dir.path().join("lib").exists());
+    }
+
+    #[test]
+    fn tsconfig_path_aliases_and_baseurl_rewrite_when_uniquely_verified() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = [
+            (
+                "tsconfig.json",
+                concat!(
+                    "{\n",
+                    "  \"compilerOptions\": {\n",
+                    "    \"baseUrl\": \".\",\n",
+                    "    \"paths\": {\n",
+                    "      \"@/*\": [\"./src/*\"],\n",
+                    "      \"@fixed\": [\"src/old/util.ts\"],\n",
+                    "      \"@multi/*\": [\"src/*\", \"fallback/*\"],\n",
+                    "      \"@/shadowed/*\": [\"other/*\"]\n",
+                    "    }\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            ("src/old/util.ts", "export const u = 1;\n"),
+            (
+                "src/app.ts",
+                concat!(
+                    "import { u as u1 } from '@/old/util';\n",
+                    "import { u as u2 } from \"@/old/util.js\";\n",
+                    "import { u as u3 } from '@/old/util.ts';\n",
+                    "import { u as u4 } from '@/old/util?raw';\n",
+                    "import { u as u5 } from 'src/old/util';\n",
+                    "export const all = [u1, u2, u3, u4, u5];\n",
+                ),
+            ),
+            (
+                "src/manual.ts",
+                concat!(
+                    "import { u as f } from '@fixed';\n",
+                    "import { u as m } from '@multi/old/util';\n",
+                    "export const both = [f, m];\n",
+                ),
+            ),
+        ];
+        for (path, body) in files {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let ws = Workspace::discover(Some(&root)).unwrap();
+
+        // 1. Deterministic rewrite of verified wildcard paths & baseUrl; fixed/multi stay in review.
+        let plan = plan_move(&ws, "src/old/util.ts", "src/new/util.ts", true).unwrap();
+        let review_specs: Vec<&str> = plan.review.iter().map(|r| r.specifier.as_str()).collect();
+        assert_eq!(review_specs, ["@fixed", "@multi/old/util"]);
+        apply_move(&ws, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("src/app.ts")).unwrap(),
+            concat!(
+                "import { u as u1 } from '@/new/util';\n",
+                "import { u as u2 } from \"@/new/util.js\";\n",
+                "import { u as u3 } from '@/new/util.ts';\n",
+                "import { u as u4 } from '@/new/util?raw';\n",
+                "import { u as u5 } from 'src/new/util';\n",
+                "export const all = [u1, u2, u3, u4, u5];\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/manual.ts")).unwrap(),
+            concat!(
+                "import { u as f } from '@fixed';\n",
+                "import { u as m } from '@multi/old/util';\n",
+                "export const both = [f, m];\n",
+            )
+        );
+
+        // 2. Round-trip verification refuses to rewrite when destination would be shadowed by a
+        //    more specific alias (`@/shadowed/*` -> `other/*`) or leaves the alias root (`lib/`).
+        let shadowed = plan_move(&ws, "src/new/util.ts", "src/shadowed/util.ts", true).unwrap();
+        assert!(
+            edits_of(&shadowed, "src/app.ts")
+                .iter()
+                .all(|(_, old, _)| !old.starts_with("@/")),
+            "shadowed @/* alias must not be rewritten: {:?}",
+            edits_of(&shadowed, "src/app.ts")
+        );
+        assert!(
+            shadowed
+                .review
+                .iter()
+                .any(|r| r.file == "src/app.ts" && r.specifier == "@/new/util"),
+            "{:?}",
+            shadowed.review
+        );
+
+        let outside = plan_move(&ws, "src/new/util.ts", "lib/util.ts", true).unwrap();
+        assert!(
+            edits_of(&outside, "src/app.ts")
+                .iter()
+                .all(|(_, old, _)| !old.starts_with("@/")),
+            "destination outside src/* must not rewrite @/*: {:?}",
+            edits_of(&outside, "src/app.ts")
+        );
+        assert!(
+            outside
+                .review
+                .iter()
+                .any(|r| r.file == "src/app.ts" && r.specifier == "@/new/util"),
+            "{:?}",
+            outside.review
+        );
+    }
+
+    #[test]
+    fn vue_svelte_and_astro_scripts_rewrite_imports_under_syntax_gate_and_rollback() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = [
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}"#,
+            ),
+            ("src/old/util.ts", "export const u = 42;\n"),
+            (
+                "src/shared/fmt.ts",
+                "export const fmt = (n: number) => `${n}`;\n",
+            ),
+            (
+                "src/App.vue",
+                concat!(
+                    "<template>\n",
+                    "  <p>{{ u }}</p>\n",
+                    "</template>\n",
+                    "<script setup lang=\"ts\">\n",
+                    "import { u } from './old/util';\n",
+                    "import { u as uAlias } from '@/old/util';\n",
+                    "export const total = u + uAlias;\n",
+                    "</script>\n",
+                ),
+            ),
+            (
+                "src/Widget.svelte",
+                concat!(
+                    "<script lang=\"ts\">\n",
+                    "import { u } from './old/util';\n",
+                    "import { fmt } from './shared/fmt';\n",
+                    "export let label = fmt(u);\n",
+                    "</script>\n",
+                    "<span>{label}</span>\n",
+                ),
+            ),
+            (
+                "src/Page.astro",
+                concat!(
+                    "---\n",
+                    "import { u } from './old/util';\n",
+                    "---\n",
+                    "<div>{u}</div>\n",
+                    "<script>\n",
+                    "import { u as clientU } from '@/old/util';\n",
+                    "console.log(clientU);\n",
+                    "</script>\n",
+                ),
+            ),
+        ];
+        for (path, body) in files {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let ws = Workspace::discover(Some(&root)).unwrap();
+
+        // 1. Moving a TS utility rewrites both relative & alias imports in .vue/.svelte/.astro.
+        let plan = plan_move(&ws, "src/old/util.ts", "src/new/util.ts", true).unwrap();
+        assert!(plan.review.is_empty(), "{:?}", plan.review);
+        apply_move(&ws, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("src/App.vue")).unwrap(),
+            concat!(
+                "<template>\n",
+                "  <p>{{ u }}</p>\n",
+                "</template>\n",
+                "<script setup lang=\"ts\">\n",
+                "import { u } from './new/util';\n",
+                "import { u as uAlias } from '@/new/util';\n",
+                "export const total = u + uAlias;\n",
+                "</script>\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/Widget.svelte")).unwrap(),
+            concat!(
+                "<script lang=\"ts\">\n",
+                "import { u } from './new/util';\n",
+                "import { fmt } from './shared/fmt';\n",
+                "export let label = fmt(u);\n",
+                "</script>\n",
+                "<span>{label}</span>\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/Page.astro")).unwrap(),
+            concat!(
+                "---\n",
+                "import { u } from './new/util';\n",
+                "---\n",
+                "<div>{u}</div>\n",
+                "<script>\n",
+                "import { u as clientU } from '@/new/util';\n",
+                "console.log(clientU);\n",
+                "</script>\n",
+            )
+        );
+
+        // 2. Moving a component itself rewrites its own relative imports.
+        let sfc_plan = plan_move(&ws, "src/Widget.svelte", "src/ui/Widget.svelte", true).unwrap();
+        apply_move(&ws, &sfc_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("src/ui/Widget.svelte")).unwrap(),
+            concat!(
+                "<script lang=\"ts\">\n",
+                "import { u } from '../new/util';\n",
+                "import { fmt } from '../shared/fmt';\n",
+                "export let label = fmt(u);\n",
+                "</script>\n",
+                "<span>{label}</span>\n",
+            )
+        );
+
+        // 3. Syntax gate refuses an edit that breaks an SFC <script> block with 0 files changed.
+        let mut broken = plan_move(&ws, "src/new/util.ts", "src/final/util.ts", true).unwrap();
+        let vue = broken
+            .files
+            .iter_mut()
+            .find(|f| f.path == "src/App.vue")
+            .unwrap();
+        vue.edits[0].new = "x' + (".to_owned();
+        let before = snapshot(&root);
+        let err = format!("{:#}", apply_move(&ws, &broken).unwrap_err());
+        assert!(err.contains("unparseable"), "{err}");
+        assert!(err.contains("src/App.vue:5:"), "{err}");
+        assert_eq!(snapshot(&root), before);
+    }
+
+    #[test]
+    fn alias_index_directory_rewrites_and_unconfigured_alias_stays_in_review() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (path, body) in [
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions": {"paths": {"@/*": ["src/*"]}}}"#,
+            ),
+            ("src/widgets/index.ts", "export const w = 1;\n"),
+            (
+                "src/app.ts",
+                "import { w } from '@/widgets';\nimport * as w2 from '@/widgets/';\nexport const x = [w, w2];\n",
+            ),
+        ] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let plan = plan_move(&ws, "src/widgets/index.ts", "src/parts/index.ts", true).unwrap();
+        assert!(plan.review.is_empty(), "{:?}", plan.review);
+        apply_move(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("src/app.ts")).unwrap(),
+            "import { w } from '@/parts';\nimport * as w2 from '@/parts/';\nexport const x = [w, w2];\n"
+        );
+
+        // Without tsconfig.json, implicit `@/` alias must remain in manual review.
+        fs::remove_file(root.join("tsconfig.json")).unwrap();
+        let no_cfg = plan_move(&ws, "src/parts/index.ts", "src/ui/index.ts", true).unwrap();
+        assert!(edits_of(&no_cfg, "src/app.ts").is_empty());
+        assert!(
+            no_cfg
+                .review
+                .iter()
+                .any(|r| r.file == "src/app.ts" && r.specifier == "@/parts"),
+            "{:?}",
+            no_cfg.review
+        );
     }
 }

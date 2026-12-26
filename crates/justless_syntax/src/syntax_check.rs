@@ -46,15 +46,16 @@ pub struct Problem {
 /// What one parse of a text found.
 struct Parse {
     problems: Vec<Problem>,
-    /// The Tree-sitter tree, which Rust files do not have.
-    tree: Option<Tree>,
+    /// Tree-sitter trees paired with their byte ranges in the outer file. Empty
+    /// for Rust files and components with no JavaScript or TypeScript blocks.
+    trees: Vec<(Range<usize>, Tree)>,
 }
 
 impl Parse {
     fn clean() -> Self {
         Self {
             problems: Vec::new(),
-            tree: None,
+            trees: Vec::new(),
         }
     }
 
@@ -64,9 +65,16 @@ impl Parse {
     /// text with a bracket in it, which may be in a string or a comment, so the
     /// count proves nothing.
     fn brackets(&self, text: &str) -> Option<[isize; 3]> {
-        self.tree
-            .as_ref()
-            .map_or(Some([0; 3]), |tree| brackets(tree, text))
+        let mut all_known = true;
+        for (range, tree) in &self.trees {
+            let slice = text.get(range.clone()).unwrap_or_default();
+            match brackets(tree, slice) {
+                Some([0, 0, 0]) => {}
+                Some(unbalanced) => return Some(unbalanced),
+                None => all_known = false,
+            }
+        }
+        all_known.then_some([0; 3])
     }
 }
 
@@ -156,9 +164,9 @@ fn grammar_parser_name(grammar: Grammar) -> Option<&'static str> {
         Grammar::PowerShell => "PowerShell",
         Grammar::Julia => "Julia",
         Grammar::Groovy => "Groovy",
-        // A component parses only after its script blocks are cut out, which
-        // the index does and this check does not.
-        Grammar::Vue | Grammar::Svelte | Grammar::Astro => return None,
+        Grammar::Vue => "Vue",
+        Grammar::Svelte => "Svelte",
+        Grammar::Astro => "Astro",
     })
 }
 
@@ -254,6 +262,70 @@ fn parse_with_tree_sitter(grammar: Grammar, text: &str) -> Option<Tree> {
     })
 }
 
+fn collect_tree_problems(tree: &Tree, offset: usize, found: &mut Vec<Problem>) {
+    if !tree.root_node().has_error() || found.len() >= MAX_PROBLEMS {
+        return;
+    }
+    let mut cursor = tree.walk();
+    'walk: loop {
+        let node = cursor.node();
+        let descend = if node.is_missing() {
+            let at = node.start_byte() + offset;
+            found.push(Problem {
+                bytes: at..at,
+                message: format!("missing {}", describe(node.kind(), node.is_named())),
+                missing: true,
+                bracket: false,
+            });
+            false
+        } else if node.is_error() {
+            let mut problem = error_node(node);
+            problem.bytes = (problem.bytes.start + offset)..(problem.bytes.end + offset);
+            found.push(problem);
+            false
+        } else {
+            node.has_error()
+        };
+        if found.len() >= MAX_PROBLEMS {
+            break;
+        }
+        if descend && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+}
+
+/// Byte ranges of the JS/TS `<script>` blocks (and Astro frontmatter) in `text`,
+/// and whether any block uses JSX/TSX. Every range slices `text` directly at
+/// its original byte offsets.
+fn component_script_blocks(text: &str, frontmatter: bool) -> (bool, Vec<Range<usize>>) {
+    let (masked, jsx) = justless_core::components::scripts(text, frontmatter);
+    let src = text.as_bytes();
+    let blanked = masked.as_bytes();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < blanked.len() {
+        if src[i] != blanked[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < blanked.len() && src[i] == blanked[i] {
+            i += 1;
+        }
+        let end = i;
+        if masked[start..end].bytes().any(|b| !b.is_ascii_whitespace()) {
+            blocks.push(start..end);
+        }
+    }
+    (jsx, blocks)
+}
+
 fn parse(file: &str, text: &str) -> Option<Parse> {
     if file.ends_with(".rs") {
         let error = crate::rust_syntax::first_error(text);
@@ -267,47 +339,37 @@ fn parse(file: &str, text: &str) -> Option<Parse> {
                 })
                 .into_iter()
                 .collect(),
-            tree: None,
+            trees: Vec::new(),
         });
     }
     let grammar = Grammar::for_file(file)?;
     grammar_parser_name(grammar)?;
+    if matches!(grammar, Grammar::Vue | Grammar::Svelte | Grammar::Astro) {
+        let (jsx, blocks) = component_script_blocks(text, grammar == Grammar::Astro);
+        let script_grammar = if jsx {
+            Grammar::Tsx
+        } else {
+            Grammar::TypeScript
+        };
+        let mut found = Vec::new();
+        let mut trees = Vec::with_capacity(blocks.len());
+        for range in blocks {
+            let block = text.get(range.clone()).unwrap_or_default();
+            let tree = parse_with_tree_sitter(script_grammar, block)?;
+            collect_tree_problems(&tree, range.start, &mut found);
+            trees.push((range, tree));
+        }
+        return Some(Parse {
+            problems: found,
+            trees,
+        });
+    }
     let tree = parse_with_tree_sitter(grammar, text)?;
     let mut found = Vec::new();
-    if tree.root_node().has_error() {
-        let mut cursor = tree.walk();
-        'walk: loop {
-            let node = cursor.node();
-            let descend = if node.is_missing() {
-                found.push(Problem {
-                    bytes: node.start_byte()..node.start_byte(),
-                    message: format!("missing {}", describe(node.kind(), node.is_named())),
-                    missing: true,
-                    bracket: false,
-                });
-                false
-            } else if node.is_error() {
-                found.push(error_node(node));
-                false
-            } else {
-                node.has_error()
-            };
-            if found.len() >= MAX_PROBLEMS {
-                break;
-            }
-            if descend && cursor.goto_first_child() {
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
-            }
-        }
-    }
+    collect_tree_problems(&tree, 0, &mut found);
     Some(Parse {
         problems: found,
-        tree: Some(tree),
+        trees: vec![(0..text.len(), tree)],
     })
 }
 
@@ -1136,5 +1198,104 @@ mod tests {
         }
         assert!(checked >= 18, "{checked}");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn vue_svelte_and_astro_scripts_are_checked_at_outer_file_lines() {
+        assert_eq!(parser_name("App.vue"), Some("Vue"));
+        assert_eq!(parser_name("Widget.svelte"), Some("Svelte"));
+        assert_eq!(parser_name("Page.astro"), Some("Astro"));
+        assert!(blocks("App.vue"));
+        assert!(blocks("Widget.svelte"));
+        assert!(blocks("Page.astro"));
+
+        // Valid single- and multi-block SFCs (including scriptless templates) parse cleanly.
+        for (file, text) in [
+            (
+                "App.vue",
+                "<template>\n  <p>{{ count }}</p>\n</template>\n<script setup lang=\"ts\">\nimport { helper } from './helper';\nconst count: number = helper(1);\n</script>\n<style>.p { color: red; }</style>\n",
+            ),
+            ("Pure.vue", "<template>\n  <p>hi</p>\n</template>\n"),
+            (
+                "Widget.svelte",
+                "<script context=\"module\" lang=\"ts\">\nexport const tag = 'w';\n</script>\n<script lang=\"ts\">\nimport { calc } from './calc';\nexport let count = 0;\n$: doubled = calc(count);\n</script>\n<button>{doubled}</button>\n",
+            ),
+            (
+                "Page.astro",
+                "---\nimport Card from './Card.astro';\nconst title: string = 'Home';\n---\n<Card title={title} />\n<script>\nimport { init } from './init';\ninit();\n</script>\n",
+            ),
+            // Two script tags on the same line parse independently without ASI errors.
+            (
+                "Inline.svelte",
+                "<script>const a = 1</script><script>const b = 2</script>\n",
+            ),
+            // TSX script block.
+            (
+                "Jsx.vue",
+                "<script lang=\"tsx\">\nexport const El = () => <div>ok</div>;\n</script>\n",
+            ),
+        ] {
+            let parsed = parse(file, text).expect("component should parse");
+            assert!(parsed.problems.is_empty(), "{file}: {:?}", parsed.problems);
+            assert_eq!(parsed.brackets(text), Some([0; 3]), "{file}");
+        }
+
+        // Broken JS/TS inside <script> and Astro frontmatter reports outer-file line & column.
+        let vue_broken = "<template>\n  <p>{{ count }}</p>\n</template>\n<script setup lang=\"ts\">\nfunction bad(a: number {\n  return a;\n}\n</script>\n";
+        assert_eq!(
+            first("App.vue", vue_broken).as_deref(),
+            Some("5:23 missing `)`")
+        );
+
+        let svelte_broken = "<script context=\"module\">\nexport const ok = 1;\n</script>\n<script lang=\"ts\">\nconst value = (1 + 2;\n</script>\n";
+        assert_eq!(
+            first("Widget.svelte", svelte_broken).as_deref(),
+            Some("5:21 missing `)`")
+        );
+
+        let astro_frontmatter_broken =
+            "---\nimport Card from './Card.astro';\nconst bad = [1, 2;\n---\n<Card />\n";
+        assert_eq!(
+            first("Page.astro", astro_frontmatter_broken).as_deref(),
+            Some("3:18 missing `]`")
+        );
+
+        let astro_script_broken = "---\nimport Card from './Card.astro';\n---\n<Card />\n<script>\nfunction init( {\n}\n</script>\n";
+        assert_eq!(
+            first("Page.astro", astro_script_broken).as_deref(),
+            Some("6:14 unclosed `(`")
+        );
+
+        // Unbalanced brackets in separate script blocks must not cancel each other out.
+        let split_unbalanced = "<script>\nfunction a() {\n</script>\n<script>\n}\n</script>\n";
+        let parsed = parse("Split.svelte", split_unbalanced).unwrap();
+        assert!(!parsed.problems.is_empty());
+        assert_ne!(parsed.brackets(split_unbalanced), Some([0; 3]));
+
+        // `judge` accepts clean script edits and blocks edits that break script syntax.
+        let vue_before = "<template><p>ok</p></template>\n<script setup lang=\"ts\">\nimport { a } from './old';\nexport const b = a;\n</script>\n";
+        assert_eq!(
+            edit("App.vue", vue_before, "./old", "./new").1,
+            Some(Verdict::Clean)
+        );
+        let (_, broken_verdict) = edit("App.vue", vue_before, "./old", "./new' + (");
+        let Some(Verdict::Introduced {
+            problem,
+            parsed_before: true,
+            certain: true,
+            ..
+        }) = broken_verdict
+        else {
+            panic!("expected blocking Introduced verdict, got {broken_verdict:?}");
+        };
+        assert!(
+            located(
+                "App.vue",
+                &vue_before.replace("./old", "./new' + ("),
+                &problem
+            )
+            .starts_with("App.vue:3:")
+        );
     }
 }
