@@ -17,21 +17,23 @@ use anyhow::{Result, ensure};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 
-use crate::context::{Change, Deletion, Report, Since, relationship};
+use crate::context::{Report, Since, relationship};
 use crate::impact::{
-    Dependent, JsGraph, RubyGraph, Walk, changed_in, config_reference,
-    is_shared_js_config_or_setup, is_shared_ruby_helper, rspec_subject_tests, walk,
+    DartGraph, Dependent, Family, JsGraph, RubyGraph, TypeGraph, Walk, config_reference,
+    dart_convention_tests, defs_at_line, deno_convention_tests, file_dir, file_name,
+    is_any_test_file, is_dart_test_path, is_flutter_pubspec, is_js_file, is_polyglot_test_file,
+    is_shared_dart_helper, is_shared_js_config_or_setup, is_shared_ruby_helper, join_rel,
+    rspec_subject_tests, strip_root, walk,
 };
-use crate::index::{Definition, Edge, Index, Removed, nul_paths};
-use crate::map::{
-    FileIndex, Section, is_test_file, label, language, lpa_communities, name, node, plural,
-};
+use crate::index::{Definition, Edge, Fingerprint, Index, Removed, nul_paths};
+use crate::map::{FileIndex, Section, label, language, lpa_communities, name, node, plural};
 use justless_core::workspace::{Location, Settings, Workspace, display_path};
 use justless_reports::lockdiff::{
     SVG_FOLD_CHANGED_LINES, is_generated_path, is_lockfile_path, is_svg_path,
 };
 use justless_reports::summary::short;
 use justless_syntax::polyglot::{Grammar, Parsers};
+use justless_syntax::rust_syntax::Kind;
 
 /// Default blast-radius hop limit.
 const DEFAULT_DEPTH: &str = "2";
@@ -152,13 +154,17 @@ impl FileCategory {
     }
 }
 
+fn is_review_test_file(file: &str) -> bool {
+    is_any_test_file(file) || is_polyglot_test_file(file) || is_dart_test_path(file)
+}
+
 fn classify_file(index: &Index, path: &str, churn: usize) -> FileCategory {
     if is_lockfile_path(path)
         || is_generated_path(path)
         || (is_svg_path(path) && churn > SVG_FOLD_CHANGED_LINES)
     {
         FileCategory::Generated
-    } else if is_test_file(path) {
+    } else if is_review_test_file(path) {
         FileCategory::Test
     } else if language(path).is_some() || index.grammar(path).is_some() {
         FileCategory::Source
@@ -652,9 +658,14 @@ fn central(def: &Definition) -> bool {
 struct ReviewGraph<'a> {
     files: FileIndex<'a>,
     file_area_id: Vec<usize>,
+    /// Certain (non-inferred) incoming degree, caller files and caller areas.
     in_deg: Vec<usize>,
     caller_files: Vec<usize>,
     caller_areas: Vec<usize>,
+    /// Additional incoming degree, caller files and caller areas reachable only via inferred links.
+    possible_in_deg: Vec<usize>,
+    possible_caller_files: Vec<usize>,
+    possible_caller_areas: Vec<usize>,
     is_hub: Vec<bool>,
     community_of: Vec<Option<usize>>,
     community_count: usize,
@@ -679,16 +690,37 @@ impl<'a> ReviewGraph<'a> {
         let mut in_deg = vec![0usize; n];
         let mut caller_files = vec![0usize; n];
         let mut caller_areas = vec![0usize; n];
-        let mut src_scratch = Vec::<usize>::with_capacity(32);
-        let mut file_stamp = vec![0u32; num_files];
-        let mut area_stamp = vec![0u32; num_areas];
+        let mut possible_in_deg = vec![0usize; n];
+        let mut possible_caller_files = vec![0usize; n];
+        let mut possible_caller_areas = vec![0usize; n];
+        let mut cert_src_scratch = Vec::<usize>::with_capacity(32);
+        let mut all_src_scratch = Vec::<usize>::with_capacity(32);
+        let mut cert_file_stamp = vec![0u32; num_files];
+        let mut cert_area_stamp = vec![0u32; num_areas];
+        let mut all_file_stamp = vec![0u32; num_files];
+        let mut all_area_stamp = vec![0u32; num_areas];
+
+        let dedup_count = |buf: &mut Vec<usize>| -> usize {
+            match buf.len() {
+                0 => 0,
+                1 => 1,
+                _ => {
+                    buf.sort_unstable();
+                    buf.dedup();
+                    buf.len()
+                }
+            }
+        };
 
         for to in 0..n {
             let target_fid = files.def_file[to];
             let stamp = (to + 1) as u32;
-            src_scratch.clear();
-            let mut f_cnt = 0usize;
-            let mut a_cnt = 0usize;
+            cert_src_scratch.clear();
+            all_src_scratch.clear();
+            let mut cert_f_cnt = 0usize;
+            let mut cert_a_cnt = 0usize;
+            let mut all_f_cnt = 0usize;
+            let mut all_a_cnt = 0usize;
 
             for edge in index.incoming(to) {
                 if edge.from == Some(to) {
@@ -697,7 +729,9 @@ impl<'a> ReviewGraph<'a> {
                 let (src_key, caller_fid, caller_is_test) = match edge.from {
                     Some(from) => {
                         let cfid = files.def_file[from];
-                        let is_t = index.definitions[from].test || files.files[cfid].is_test;
+                        let is_t = index.definitions[from].test
+                            || files.files[cfid].is_test
+                            || is_review_test_file(files.files[cfid].path);
                         (from, cfid, is_t)
                     }
                     None => {
@@ -705,37 +739,53 @@ impl<'a> ReviewGraph<'a> {
                         if cfid == target_fid {
                             continue;
                         }
-                        (n + cfid, cfid, files.files[cfid].is_test)
+                        (
+                            n + cfid,
+                            cfid,
+                            files.files[cfid].is_test
+                                || is_review_test_file(files.files[cfid].path),
+                        )
                     }
                 };
-                src_scratch.push(src_key);
+                all_src_scratch.push(src_key);
+                if !edge.inferred {
+                    cert_src_scratch.push(src_key);
+                }
                 if caller_fid != target_fid && !caller_is_test {
-                    if file_stamp[caller_fid] != stamp {
-                        file_stamp[caller_fid] = stamp;
-                        f_cnt += 1;
-                    }
                     let aid = file_area_id[caller_fid];
-                    if area_stamp[aid] != stamp {
-                        area_stamp[aid] = stamp;
-                        a_cnt += 1;
+                    if all_file_stamp[caller_fid] != stamp {
+                        all_file_stamp[caller_fid] = stamp;
+                        all_f_cnt += 1;
+                    }
+                    if all_area_stamp[aid] != stamp {
+                        all_area_stamp[aid] = stamp;
+                        all_a_cnt += 1;
+                    }
+                    if !edge.inferred {
+                        if cert_file_stamp[caller_fid] != stamp {
+                            cert_file_stamp[caller_fid] = stamp;
+                            cert_f_cnt += 1;
+                        }
+                        if cert_area_stamp[aid] != stamp {
+                            cert_area_stamp[aid] = stamp;
+                            cert_a_cnt += 1;
+                        }
                     }
                 }
             }
 
-            in_deg[to] = match src_scratch.len() {
-                0 => 0,
-                1 => 1,
-                _ => {
-                    src_scratch.sort_unstable();
-                    src_scratch.dedup();
-                    src_scratch.len()
-                }
-            };
-            caller_files[to] = f_cnt;
-            caller_areas[to] = a_cnt;
+            let cert_deg = dedup_count(&mut cert_src_scratch);
+            let all_deg = dedup_count(&mut all_src_scratch);
+            in_deg[to] = cert_deg;
+            caller_files[to] = cert_f_cnt;
+            caller_areas[to] = cert_a_cnt;
+            possible_in_deg[to] = all_deg.saturating_sub(cert_deg);
+            possible_caller_files[to] = all_f_cnt.saturating_sub(cert_f_cnt);
+            possible_caller_areas[to] = all_a_cnt.saturating_sub(cert_a_cnt);
         }
 
-        // Rank non-test production symbols by weighted hub score to detect top hubs.
+        // Rank non-test production symbols by certain-link hub score so noisy
+        // inferred name matches (`path`, `code`, `success`) never inflate hubs.
         let mut prod_scores: Vec<(usize, usize, usize, usize)> = (0..n)
             .filter(|&id| {
                 central(&index.definitions[id]) && !files.files[files.def_file[id]].is_support
@@ -774,6 +824,9 @@ impl<'a> ReviewGraph<'a> {
             in_deg,
             caller_files,
             caller_areas,
+            possible_in_deg,
+            possible_caller_files,
+            possible_caller_areas,
             is_hub,
             community_of,
             community_count,
@@ -781,6 +834,8 @@ impl<'a> ReviewGraph<'a> {
     }
 
     /// Returns `(is_bridge, cross_language, description)` for a non-test symbol.
+    /// Uses certain links plus structural cross-boundary HTTP/SQL links,
+    /// ignoring noisy inferred name-match calls/references.
     fn bridge_info(&self, index: &Index, id: usize) -> (bool, bool, Option<String>) {
         let def = &index.definitions[id];
         if !central(def) {
@@ -834,13 +889,19 @@ impl<'a> ReviewGraph<'a> {
             }
         };
 
+        let structural =
+            |edge: &Edge| !edge.inferred || matches!(edge.kind, Kind::Route | Kind::Data);
         for edge in index.incoming(id) {
-            if let Some(from) = edge.from {
+            if structural(edge)
+                && let Some(from) = edge.from
+            {
                 inspect(from, true);
             }
         }
         for edge in index.outgoing(id) {
-            inspect(edge.to, false);
+            if structural(edge) {
+                inspect(edge.to, false);
+            }
         }
 
         if !other_langs.is_empty() {
@@ -874,13 +935,6 @@ fn is_entrypoint_main(def: &Definition) -> bool {
     is_callable(def) && matches!(name(def).rsplit("::").next(), Some("main" | "Main"))
 }
 
-fn is_js_file(file: &str) -> bool {
-    matches!(
-        Path::new(file).extension().and_then(|e| e.to_str()),
-        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")
-    )
-}
-
 #[derive(Clone)]
 struct TestFileHit {
     hops: usize,
@@ -890,7 +944,11 @@ struct TestFileHit {
 }
 
 type TestHit = (usize, usize, bool);
-type SymbolTests = (Vec<TestHit>, BTreeMap<String, TestFileHit>);
+type SymbolTests = (
+    Vec<TestHit>,
+    BTreeMap<String, TestFileHit>,
+    BTreeSet<String>,
+);
 
 /// The tests `review` lists for the changed symbol `id` at its default depth,
 /// which walks [`TEST_WALK`] hops: each test symbol, its hops and whether a
@@ -899,7 +957,8 @@ pub fn changed_symbol_tests(index: &Index, id: usize) -> Vec<(usize, usize, bool
     tests_for_symbol(index, id, TEST_WALK).0
 }
 
-/// Tests reaching one specific symbol `id`: returns `(test_symbol_ids, test_file_hits)`.
+/// Tests reaching one specific symbol `id`: returns
+/// `(test_symbol_ids, test_file_hits, non_test_reached_files)`.
 fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests {
     let definitions = &index.definitions;
     let mut found = BTreeMap::<usize, (bool, usize)>::new();
@@ -917,6 +976,10 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
 
     let w = walk(index, &[id], walk_depth);
     let mut file_hits = BTreeMap::<String, TestFileHit>::new();
+    let mut reached_files = BTreeSet::<String>::new();
+    if !definitions[id].test && !is_review_test_file(&definitions[id].location.file) {
+        reached_files.insert(definitions[id].location.file.clone());
+    }
     for (offset, level) in w.levels.iter().enumerate() {
         let hops = offset + 1;
         for reach in level {
@@ -924,7 +987,27 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
                 Dependent::Symbol(tid) if definitions[tid].test => {
                     keep(tid, hops, reach.possible);
                 }
-                Dependent::Scope(file) if is_test_file(file) => {
+                Dependent::Symbol(tid)
+                    if matches!(definitions[tid].kind.as_str(), "file" | "module")
+                        && is_review_test_file(&definitions[tid].location.file) =>
+                {
+                    let file = &definitions[tid].location.file;
+                    file_hits
+                        .entry(file.clone())
+                        .or_insert_with(|| TestFileHit {
+                            hops,
+                            possible: reach.possible,
+                            at: reach.edge.location.clone(),
+                            note: None,
+                        });
+                }
+                Dependent::Symbol(tid) => {
+                    let file = &definitions[tid].location.file;
+                    if !is_review_test_file(file) {
+                        reached_files.insert(file.clone());
+                    }
+                }
+                Dependent::Scope(file) if is_review_test_file(file) => {
                     file_hits
                         .entry(file.to_owned())
                         .or_insert_with(|| TestFileHit {
@@ -934,7 +1017,9 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
                             note: None,
                         });
                 }
-                _ => {}
+                Dependent::Scope(file) => {
+                    reached_files.insert(file.to_owned());
+                }
             }
         }
     }
@@ -957,23 +1042,32 @@ fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests 
         .into_iter()
         .map(|(tid, (possible, hops))| (tid, hops, possible))
         .collect();
-    (list, file_hits)
+    (list, file_hits, reached_files)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Runner {
     Cargo,
+    Nextest,
     Pytest,
     Js,
+    Dart,
     Rspec,
     Go,
+    Dotnet,
+    Maven,
+    Gradle,
+    Phpunit,
+    Mix,
+    Swift,
+    Fallback,
 }
 
 fn quote(word: &str) -> String {
     if !word.is_empty()
         && word
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:=@%+,-".contains(&b))
     {
         word.to_owned()
     } else {
@@ -981,7 +1075,55 @@ fn quote(word: &str) -> String {
     }
 }
 
-fn cargo_cmd(index: &Index, def: &Definition) -> Option<(String, String)> {
+fn regex_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if "^$\\.*+?()[]{}|".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn local_wrapper(workspace: &Workspace, root: &str, name: &str) -> Option<String> {
+    let rel = join_rel(root, name);
+    let metadata = fs::metadata(workspace.root.join(&rel)).ok()?;
+    (metadata.is_file() && is_executable(&metadata)).then(|| {
+        if root.is_empty() {
+            format!("./{name}")
+        } else {
+            quote(&rel)
+        }
+    })
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &fs::Metadata) -> bool {
+    true
+}
+
+fn has_nextest_config(workspace: &Workspace, index: &Index, package: &Path) -> bool {
+    package.ancestors().any(|dir| {
+        let candidate = dir.join(".config/nextest.toml");
+        candidate
+            .to_str()
+            .is_some_and(|rel| index.files.contains_key(rel))
+            || workspace.root.join(&candidate).is_file()
+    })
+}
+
+fn cargo_cmd(
+    workspace: &Workspace,
+    index: &Index,
+    def: &Definition,
+) -> Option<(Runner, String, String)> {
     let file = Path::new(&def.location.file);
     if file.extension()? != "rs" {
         return None;
@@ -995,7 +1137,12 @@ fn cargo_cmd(index: &Index, def: &Definition) -> Option<(String, String)> {
             .to_str()
             .is_some_and(|m| index.files.contains_key(m))
     })?;
-    let mut cmd = "cargo test".to_owned();
+    let (runner, base) = if has_nextest_config(workspace, index, package) {
+        (Runner::Nextest, "cargo nextest run")
+    } else {
+        (Runner::Cargo, "cargo test")
+    };
+    let mut cmd = base.to_owned();
     if !package.as_os_str().is_empty() {
         cmd.push_str(&format!(
             " --manifest-path {}",
@@ -1007,7 +1154,7 @@ fn cargo_cmd(index: &Index, def: &Definition) -> Option<(String, String)> {
     if relative.parent() == Some(Path::new("tests")) && target.ends_with(&format!("_test_{stem}")) {
         cmd.push_str(&format!(" --test {}", quote(stem)));
     }
-    Some((cmd, quote(filter)))
+    Some((runner, cmd, quote(filter)))
 }
 
 fn pytest_cmd(def: &Definition) -> Option<String> {
@@ -1028,37 +1175,61 @@ fn pytest_cmd(def: &Definition) -> Option<String> {
     collected.then(|| quote(&def.qualified))
 }
 
-fn go_cmd(index: &Index, def: &Definition) -> Option<(String, String)> {
-    let file = &def.location.file;
-    let test = name(def);
-    if !file.ends_with("_test.go") || !index.files.contains_key("go.mod") || test.contains("::") {
+fn pytest_file_cmd(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    if path.extension()? != "py" {
         return None;
     }
-    if !test.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    let stem = path.file_stem()?.to_str()?;
+    (stem.starts_with("test_") || stem.ends_with("_test")).then(|| quote(file))
+}
+
+fn go_package_prefix(index: &Index, file: &str) -> Option<String> {
+    if !file.ends_with("_test.go") {
         return None;
     }
-    let package = match Path::new(file).parent().and_then(Path::to_str) {
+    let mod_dir = Path::new(file)
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::to_str)
+        .find(|dir| index.files.contains_key(&join_rel(dir, "go.mod")))?;
+    let rel_file = strip_root(mod_dir, file)?;
+    let package = match Path::new(rel_file).parent().and_then(Path::to_str) {
         Some("") | None => ".".to_owned(),
         Some(dir) => format!("./{dir}"),
     };
-    Some((format!("go test {}", quote(&package)), test.to_owned()))
+    if mod_dir.is_empty() {
+        Some(format!("go test {}", quote(&package)))
+    } else {
+        Some(format!("go test -C {} {}", quote(mod_dir), quote(&package)))
+    }
+}
+
+fn go_cmd(index: &Index, def: &Definition) -> Option<(String, String)> {
+    let file = &def.location.file;
+    let test = name(def);
+    if test.contains("::") || !test.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let prefix = go_package_prefix(index, file)?;
+    Some((prefix, test.to_owned()))
 }
 
 fn js_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, String)> {
-    if !is_js_file(file) || !is_test_file(file) {
+    if !is_js_file(file) || !is_any_test_file(file) {
         return None;
     }
     let path = Path::new(file);
     for directory in path.ancestors().skip(1) {
         let dir = directory.to_str()?;
-        let rel_path = |name: &str| {
-            if dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{dir}/{name}")
-            }
+        let has = |name: &str| index.files.contains_key(&join_rel(dir, name));
+        let configured = |prefix: &str| {
+            index
+                .files
+                .keys()
+                .any(|other| file_dir(other) == dir && file_name(other).starts_with(prefix))
         };
-        let pkg_rel = rel_path("package.json");
+        let pkg_rel = join_rel(dir, "package.json");
         if index.files.contains_key(&pkg_rel)
             && let Ok(text) =
                 justless_core::text::read_regular_to_string(&workspace.root.join(&pkg_rel))
@@ -1069,18 +1240,9 @@ fn js_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, S
                     .iter()
                     .any(|key| pkg[key].get(tool).is_some())
             };
-            let configured = |prefix: &str| {
-                index.files.keys().any(|other| {
-                    let parent = other.rsplit_once('/').map_or("", |(p, _)| p);
-                    parent == dir
-                        && other
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|n| n.starts_with(prefix))
-                })
-            };
             let jest = listed("jest") || pkg.get("jest").is_some() || configured("jest.config.");
             let vitest = listed("vitest") || configured("vitest.config.");
+            let playwright = listed("@playwright/test") || configured("playwright.config.");
             let script = pkg["scripts"]["test"].as_str().unwrap_or_default();
             let prefix = match (jest, vitest) {
                 (true, true) => return None,
@@ -1091,10 +1253,17 @@ fn js_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, S
                         "bun test"
                     } else if script.starts_with("node ") && script.contains("--test") {
                         "node --test"
-                    } else if script.starts_with("playwright test") {
+                    } else if script.starts_with("playwright test") || playwright {
                         "npx playwright test"
-                    } else if index.files.contains_key(&rel_path("bunfig.toml")) {
+                    } else if script.starts_with("deno test") {
+                        "deno test"
+                    } else if has("bunfig.toml")
+                        || ((has("bun.lock") || has("bun.lockb"))
+                            && (listed("@types/bun") || listed("bun-types")))
+                    {
                         "bun test"
+                    } else if has("deno.json") || has("deno.jsonc") {
+                        "deno test"
                     } else {
                         return None;
                     }
@@ -1102,8 +1271,37 @@ fn js_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, S
             };
             return Some((prefix.to_owned(), quote(file)));
         }
-        if index.files.contains_key(&rel_path("bunfig.toml")) {
+        if has("bunfig.toml") {
             return Some(("bun test".to_owned(), quote(file)));
+        }
+        if has("deno.json") || has("deno.jsonc") {
+            return Some(("deno test".to_owned(), quote(file)));
+        }
+        if configured("playwright.config.") {
+            return Some(("npx playwright test".to_owned(), quote(file)));
+        }
+    }
+    if let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+        && (text.contains("'node:test'") || text.contains("\"node:test\""))
+    {
+        return Some(("node --test".to_owned(), quote(file)));
+    }
+    None
+}
+
+fn dart_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, String)> {
+    if !is_dart_test_path(file) {
+        return None;
+    }
+    for directory in Path::new(file).ancestors().skip(1) {
+        let pubspec = join_rel(directory.to_str()?, "pubspec.yaml");
+        if index.files.contains_key(&pubspec) {
+            let prefix = if is_flutter_pubspec(workspace, &pubspec) {
+                "flutter test"
+            } else {
+                "dart test"
+            };
+            return Some((prefix.to_owned(), quote(file)));
         }
     }
     None
@@ -1116,21 +1314,500 @@ fn rspec_cmd(index: &Index, file: &str) -> Option<(String, String)> {
     let path = Path::new(file);
     for directory in path.ancestors().skip(1) {
         let dir = directory.to_str()?;
-        let rel = |name: &str| {
-            if dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{dir}/{name}")
-            }
-        };
-        if index.files.contains_key(&rel("Gemfile")) {
+        if index.files.contains_key(&join_rel(dir, "Gemfile")) {
             return Some(("bundle exec rspec".to_owned(), quote(file)));
         }
-        if index.files.contains_key(&rel(".rspec")) {
+        if index.files.contains_key(&join_rel(dir, ".rspec")) {
             return Some(("rspec".to_owned(), quote(file)));
         }
     }
     Some(("rspec".to_owned(), quote(file)))
+}
+
+fn is_valid_ident(word: &str) -> bool {
+    !word.is_empty()
+        && word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_valid_dotted_path(path: &str) -> bool {
+    !path.is_empty() && path.split('.').all(is_valid_ident)
+}
+
+fn surefire_class(name: &str) -> bool {
+    name.starts_with("Test")
+        || name.ends_with("Test")
+        || name.ends_with("Tests")
+        || name.ends_with("TestCase")
+}
+
+fn abstract_types(text: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if !words.contains(&"abstract") {
+            continue;
+        }
+        if let Some(at) = words.iter().position(|word| *word == "class")
+            && let Some(next) = words.get(at + 1)
+        {
+            let name: String = next
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+/// Outermost types in `file` (below namespaces the index records) mapped to
+/// whether they hold an indexed test, plus the first indexed test outside any type.
+fn polyglot_file_types(index: &Index, file: &str) -> (BTreeMap<String, bool>, Option<String>) {
+    let definitions = &index.definitions;
+    let mut ids = index.at(&Location {
+        file: file.to_owned(),
+        start: 0,
+        end: usize::MAX,
+    });
+    ids.sort_by_key(|&id| definitions[id].location.start);
+    let namespaces: Vec<&str> = ids
+        .iter()
+        .map(|&id| &definitions[id])
+        .filter(|def| def.kind == "module")
+        .map(name)
+        .collect();
+    let local = |qualified: &str| -> String {
+        namespaces
+            .iter()
+            .filter_map(|ns| {
+                qualified
+                    .strip_prefix(*ns)
+                    .and_then(|rest| rest.strip_prefix("::"))
+            })
+            .min_by_key(|rest| rest.len())
+            .unwrap_or(qualified)
+            .to_owned()
+    };
+    let mut types = BTreeMap::<String, bool>::new();
+    let mut loose = None;
+    for &id in &ids {
+        let def = &definitions[id];
+        if matches!(def.kind.as_str(), "module" | "file" | "import" | "imports") {
+            continue;
+        }
+        let local_name = local(name(def));
+        let depth = local_name.matches("::").count();
+        let outer = local_name.split("::").next().unwrap_or_default().to_owned();
+        if depth == 0
+            && matches!(
+                def.kind.as_str(),
+                "class" | "struct" | "enum" | "record" | "object" | "actor" | "interface"
+            )
+        {
+            types.entry(outer.clone()).or_insert(false);
+        }
+        if def.test {
+            if depth > 0 {
+                types.insert(outer, true);
+            } else if loose.is_none() {
+                loose = Some(local_name);
+            }
+        }
+    }
+    (types, loose)
+}
+
+fn affected_fallback(workspace: &Workspace, runner_cmd: &str) -> (Runner, String, String) {
+    (
+        Runner::Fallback,
+        format!(
+            "{} test --affected -- {runner_cmd}",
+            workspace.invocation().files
+        ),
+        String::new(),
+    )
+}
+
+fn dotnet_cmds(workspace: &Workspace, index: &Index, file: &str) -> Vec<(Runner, String, String)> {
+    if !file.ends_with(".cs") || !is_polyglot_test_file(file) {
+        return Vec::new();
+    }
+    let is_solution = |name: &str| name.ends_with(".sln") || name.ends_with(".slnx");
+    let ancestors: Vec<&str> = Path::new(file)
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::to_str)
+        .collect();
+    let mut prefix: Option<String> = None;
+    for &dir in &ancestors {
+        let slns: Vec<&String> = index
+            .files
+            .keys()
+            .filter(|other| file_dir(other) == dir && is_solution(file_name(other)))
+            .collect();
+        if let [sln] = slns.as_slice() {
+            let has_proj_here = index.files.keys().any(|other| {
+                file_dir(other) == dir
+                    && matches!(
+                        Path::new(other).extension().and_then(|e| e.to_str()),
+                        Some("csproj" | "fsproj" | "vbproj")
+                    )
+            });
+            prefix = Some(if dir.is_empty() && !has_proj_here {
+                "dotnet test".to_owned()
+            } else {
+                format!("dotnet test {}", quote(sln))
+            });
+            break;
+        }
+    }
+    if prefix.is_none() {
+        for &dir in &ancestors {
+            let projs: Vec<&String> = index
+                .files
+                .keys()
+                .filter(|other| file_dir(other) == dir && other.ends_with(".csproj"))
+                .collect();
+            if let [proj] = projs.as_slice() {
+                prefix = Some(if dir.is_empty() {
+                    "dotnet test".to_owned()
+                } else {
+                    format!("dotnet test {}", quote(proj))
+                });
+                break;
+            }
+        }
+    }
+    let Some(prefix) = prefix else {
+        return Vec::new();
+    };
+    let text =
+        justless_core::text::read_regular_to_string(&workspace.root.join(file)).unwrap_or_default();
+    let namespaces: Vec<String> = text
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("namespace ")?;
+            let ns = rest
+                .split(|c: char| c == ';' || c == '{' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            (!ns.is_empty()).then(|| ns.to_owned())
+        })
+        .collect();
+    let ns_prefix = match namespaces.as_slice() {
+        [] => Some(None),
+        [one] if is_valid_dotted_path(one) => Some(Some(one.as_str())),
+        _ => None,
+    };
+    let Some(ns_prefix) = ns_prefix else {
+        return vec![affected_fallback(workspace, &prefix)];
+    };
+    let (types, _) = polyglot_file_types(index, file);
+    let bases = abstract_types(&text);
+    let mut classes: Vec<String> = types
+        .into_iter()
+        .filter(|(class, tested)| {
+            !bases.contains(class)
+                && (*tested || class.ends_with("Test") || class.ends_with("Tests"))
+                && is_valid_ident(class)
+        })
+        .map(|(class, _)| match ns_prefix {
+            Some(ns) => format!("FullyQualifiedName~{ns}.{class}"),
+            None => format!("FullyQualifiedName~{class}"),
+        })
+        .collect();
+    if classes.is_empty()
+        && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+        && (stem.ends_with("Test") || stem.ends_with("Tests"))
+        && is_valid_ident(stem)
+    {
+        classes.push(match ns_prefix {
+            Some(ns) => format!("FullyQualifiedName~{ns}.{stem}"),
+            None => format!("FullyQualifiedName~{stem}"),
+        });
+    }
+    if classes.is_empty() {
+        return vec![affected_fallback(workspace, &prefix)];
+    }
+    classes
+        .into_iter()
+        .map(|filter| (Runner::Dotnet, prefix.clone(), filter))
+        .collect()
+}
+
+fn jvm_cmds(workspace: &Workspace, index: &Index, file: &str) -> Vec<(Runner, String, String)> {
+    if !(file.ends_with(".java") || file.ends_with(".kt")) || !is_polyglot_test_file(file) {
+        return Vec::new();
+    }
+    let mut kind_and_dir = None;
+    for directory in Path::new(file).ancestors().skip(1) {
+        let Some(dir) = directory.to_str() else {
+            continue;
+        };
+        let has = |name: &str| index.files.contains_key(&join_rel(dir, name));
+        let maven = has("pom.xml");
+        let gradle = has("build.gradle")
+            || has("build.gradle.kts")
+            || has("settings.gradle")
+            || has("settings.gradle.kts");
+        match (maven, gradle) {
+            (true, true) => return Vec::new(),
+            (true, false) => {
+                kind_and_dir = Some((Runner::Maven, dir.to_owned()));
+                break;
+            }
+            (false, true) => {
+                kind_and_dir = Some((Runner::Gradle, dir.to_owned()));
+                break;
+            }
+            (false, false) => {}
+        }
+    }
+    let Some((runner, dir)) = kind_and_dir else {
+        return Vec::new();
+    };
+    let prefix = match runner {
+        Runner::Maven => {
+            let pom = join_rel(&dir, "pom.xml");
+            let reactor = justless_core::text::read_regular_to_string(&workspace.root.join(&pom))
+                .is_ok_and(|text| text.contains("<modules>"));
+            let mut cmd = if dir.is_empty() {
+                let wrapper = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+                let bin = local_wrapper(workspace, &dir, wrapper).unwrap_or_else(|| "mvn".into());
+                format!("{bin} test")
+            } else {
+                format!("mvn -f {} test", quote(&pom))
+            };
+            if reactor {
+                cmd.push_str(" -DfailIfNoTests=false");
+            }
+            cmd
+        }
+        Runner::Gradle => {
+            if dir.is_empty() {
+                let wrapper = if cfg!(windows) {
+                    "gradlew.bat"
+                } else {
+                    "gradlew"
+                };
+                let bin =
+                    local_wrapper(workspace, &dir, wrapper).unwrap_or_else(|| "gradle".into());
+                format!("{bin} test")
+            } else {
+                format!("gradle -p {} test", quote(&dir))
+            }
+        }
+        _ => return Vec::new(),
+    };
+    let text =
+        justless_core::text::read_regular_to_string(&workspace.root.join(file)).unwrap_or_default();
+    let package = text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("package ")?;
+        let pkg = rest.trim().trim_end_matches(';').trim();
+        (!pkg.is_empty()).then(|| pkg.to_owned())
+    });
+    if let Some(ref pkg) = package
+        && !is_valid_dotted_path(pkg)
+    {
+        return vec![affected_fallback(workspace, &prefix)];
+    }
+    let (types, _) = polyglot_file_types(index, file);
+    let bases = abstract_types(&text);
+    let qualifies = |class: &str, tested: bool| match runner {
+        Runner::Maven => surefire_class(class) || tested,
+        Runner::Gradle => {
+            tested || surefire_class(class) || class.ends_with("Spec") || class.ends_with("IT")
+        }
+        _ => false,
+    };
+    let qualify = |class: &str| match &package {
+        Some(pkg) => format!("{pkg}.{class}"),
+        None => class.to_owned(),
+    };
+    let mut classes: Vec<String> = types
+        .into_iter()
+        .filter(|(class, tested)| {
+            !bases.contains(class) && qualifies(class, *tested) && is_valid_ident(class)
+        })
+        .map(|(class, _)| qualify(&class))
+        .collect();
+    if classes.is_empty()
+        && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+        && qualifies(stem, false)
+        && is_valid_ident(stem)
+    {
+        classes.push(qualify(stem));
+    }
+    if classes.is_empty() {
+        return vec![affected_fallback(workspace, &prefix)];
+    }
+    classes
+        .into_iter()
+        .map(|fqn| (runner, prefix.clone(), fqn))
+        .collect()
+}
+
+fn phpunit_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(String, String)> {
+    if !file.ends_with(".php") || !(is_polyglot_test_file(file) || file.ends_with("Test.php")) {
+        return None;
+    }
+    const CONFIGS: &[&str] = &["phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml"];
+    for directory in Path::new(file).ancestors().skip(1) {
+        let dir = directory.to_str()?;
+        let config = CONFIGS
+            .iter()
+            .map(|name| join_rel(dir, name))
+            .find(|rel| index.files.contains_key(rel));
+        if config.is_none() && !index.files.contains_key(&join_rel(dir, "composer.json")) {
+            continue;
+        }
+        let local_name = if cfg!(windows) {
+            "vendor/bin/phpunit.bat"
+        } else {
+            "vendor/bin/phpunit"
+        };
+        let bin = local_wrapper(workspace, dir, local_name)
+            .or_else(|| {
+                let rel = join_rel(dir, local_name);
+                index.files.contains_key(&rel).then(|| {
+                    if dir.is_empty() {
+                        format!("./{local_name}")
+                    } else {
+                        quote(&rel)
+                    }
+                })
+            })
+            .unwrap_or_else(|| "phpunit".to_owned());
+        let prefix = match config {
+            Some(cfg) if !dir.is_empty() => format!("{bin} -c {}", quote(&cfg)),
+            _ => bin,
+        };
+        let arg = if file.starts_with('-') {
+            format!("./{file}")
+        } else {
+            file.to_owned()
+        };
+        return Some((prefix, quote(&arg)));
+    }
+    None
+}
+
+fn mix_cmd(workspace: &Workspace, index: &Index, file: &str) -> Option<(Runner, String, String)> {
+    if !file.ends_with("_test.exs") {
+        return None;
+    }
+    for directory in Path::new(file).ancestors().skip(1) {
+        let dir = directory.to_str()?;
+        if index.files.contains_key(&join_rel(dir, "mix.exs")) {
+            if dir.is_empty() {
+                let arg = if file.starts_with('-') {
+                    format!("./{file}")
+                } else {
+                    file.to_owned()
+                };
+                return Some((Runner::Mix, "mix test".to_owned(), quote(&arg)));
+            }
+            return Some(affected_fallback(workspace, "mix test"));
+        }
+    }
+    None
+}
+
+fn swift_cmds(workspace: &Workspace, index: &Index, file: &str) -> Vec<(Runner, String, String)> {
+    if !file.ends_with(".swift") || !is_polyglot_test_file(file) {
+        return Vec::new();
+    }
+    let Some(dir) = Path::new(file)
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::to_str)
+        .find(|dir| index.files.contains_key(&join_rel(dir, "Package.swift")))
+    else {
+        return Vec::new();
+    };
+    let prefix = if dir.is_empty() {
+        "swift test".to_owned()
+    } else {
+        format!("swift test --package-path {}", quote(dir))
+    };
+    let Some(relative) = strip_root(dir, file) else {
+        return Vec::new();
+    };
+    let Some(target) = relative
+        .strip_prefix("Tests/")
+        .and_then(|r| r.split('/').next())
+    else {
+        return Vec::new();
+    };
+    if relative.matches('/').count() < 2 || !is_valid_ident(target) {
+        return vec![affected_fallback(workspace, &prefix)];
+    }
+    let (types, loose) = polyglot_file_types(index, file);
+    if loose.is_some() {
+        return vec![affected_fallback(workspace, &prefix)];
+    }
+    let mut classes: Vec<String> = types
+        .into_iter()
+        .filter(|(class, tested)| {
+            (*tested || class.ends_with("Test") || class.ends_with("Tests"))
+                && is_valid_ident(class)
+        })
+        .map(|(class, _)| format!("{target}.{class}"))
+        .collect();
+    if classes.is_empty()
+        && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+        && (stem.ends_with("Test") || stem.ends_with("Tests"))
+        && is_valid_ident(stem)
+    {
+        classes.push(format!("{target}.{stem}"));
+    }
+    if classes.is_empty() {
+        return vec![affected_fallback(workspace, &prefix)];
+    }
+    classes
+        .into_iter()
+        .map(|filter| (Runner::Swift, prefix.clone(), filter))
+        .collect()
+}
+
+fn file_runner_cmds(
+    workspace: &Workspace,
+    index: &Index,
+    file: &str,
+) -> Vec<(Runner, String, String)> {
+    if let Some((p, f)) = js_cmd(workspace, index, file) {
+        return vec![(Runner::Js, p, f)];
+    }
+    if let Some((p, f)) = dart_cmd(workspace, index, file) {
+        return vec![(Runner::Dart, p, f)];
+    }
+    if let Some((p, f)) = rspec_cmd(index, file) {
+        return vec![(Runner::Rspec, p, f)];
+    }
+    if let Some(f) = pytest_file_cmd(file) {
+        return vec![(Runner::Pytest, "pytest".to_owned(), f)];
+    }
+    if let Some(p) = go_package_prefix(index, file) {
+        return vec![(Runner::Go, p, String::new())];
+    }
+    let dotnet = dotnet_cmds(workspace, index, file);
+    if !dotnet.is_empty() {
+        return dotnet;
+    }
+    let jvm = jvm_cmds(workspace, index, file);
+    if !jvm.is_empty() {
+        return jvm;
+    }
+    if let Some((p, f)) = phpunit_cmd(workspace, index, file) {
+        return vec![(Runner::Phpunit, p, f)];
+    }
+    if let Some(item) = mix_cmd(workspace, index, file) {
+        return vec![item];
+    }
+    swift_cmds(workspace, index, file)
 }
 
 fn synthesize_commands(
@@ -1148,42 +1825,81 @@ fn synthesize_commands(
     };
     for &(id, _, _) in tests {
         let def = &index.definitions[id];
-        let picked = cargo_cmd(index, def)
-            .map(|(p, f)| (Runner::Cargo, p, f))
-            .or_else(|| pytest_cmd(def).map(|f| (Runner::Pytest, "pytest".into(), f)))
-            .or_else(|| go_cmd(index, def).map(|(p, f)| (Runner::Go, p, f)))
-            .or_else(|| {
-                js_cmd(workspace, index, &def.location.file).map(|(p, f)| (Runner::Js, p, f))
-            })
-            .or_else(|| rspec_cmd(index, &def.location.file).map(|(p, f)| (Runner::Rspec, p, f)));
-        if let Some((runner, prefix, filter)) = picked {
-            push(runner, prefix, filter);
+        if let Some((runner, p, f)) = cargo_cmd(workspace, index, def) {
+            push(runner, p, f);
+        } else if let Some(f) = pytest_cmd(def) {
+            push(Runner::Pytest, "pytest".into(), f);
+        } else if let Some((p, f)) = go_cmd(index, def) {
+            push(Runner::Go, p, f);
+        } else {
+            for (runner, p, f) in file_runner_cmds(workspace, index, &def.location.file) {
+                push(runner, p, f);
+            }
         }
     }
     for file in files.keys() {
-        if let Some((p, f)) = js_cmd(workspace, index, file) {
-            push(Runner::Js, p, f);
-        } else if let Some((p, f)) = rspec_cmd(index, file) {
-            push(Runner::Rspec, p, f);
+        for (runner, p, f) in file_runner_cmds(workspace, index, file) {
+            push(runner, p, f);
         }
     }
     let mut left = 0usize;
-    let commands = groups
-        .into_iter()
-        .map(|((runner, prefix), mut filters)| {
-            left += filters.len().saturating_sub(FILTERS);
-            filters.truncate(FILTERS);
-            match runner {
-                Runner::Cargo if filters.len() == 1 => format!("{prefix} {}", filters[0]),
-                Runner::Cargo => format!("{prefix} -- {}", filters.join(" ")),
-                Runner::Pytest | Runner::Js | Runner::Rspec => {
-                    format!("{prefix} {}", filters.join(" "))
-                }
-                Runner::Go if filters.len() == 1 => format!("{prefix} -run '^{}$'", filters[0]),
-                Runner::Go => format!("{prefix} -run '^({})$'", filters.join("|")),
+    let mut commands = Vec::new();
+    for ((runner, prefix), mut filters) in groups {
+        if runner == Runner::Go && filters.iter().any(|f| !f.is_empty()) {
+            filters.retain(|f| !f.is_empty());
+        }
+        left += filters.len().saturating_sub(FILTERS);
+        filters.truncate(FILTERS);
+        match runner {
+            Runner::Cargo | Runner::Nextest if filters.len() == 1 => {
+                commands.push(format!("{prefix} {}", filters[0]));
             }
-        })
-        .collect();
+            Runner::Cargo | Runner::Nextest => {
+                commands.push(format!("{prefix} -- {}", filters.join(" ")));
+            }
+            Runner::Pytest | Runner::Js | Runner::Dart | Runner::Rspec | Runner::Mix => {
+                commands.push(format!("{prefix} {}", filters.join(" ")));
+            }
+            Runner::Go if filters.is_empty() || (filters.len() == 1 && filters[0].is_empty()) => {
+                commands.push(prefix);
+            }
+            Runner::Go if filters.len() == 1 => {
+                commands.push(format!("{prefix} -run '^{}$'", filters[0]));
+            }
+            Runner::Go => {
+                commands.push(format!("{prefix} -run '^({})$'", filters.join("|")));
+            }
+            Runner::Dotnet => {
+                commands.push(format!("{prefix} --filter {}", quote(&filters.join("|"))));
+            }
+            Runner::Maven => {
+                commands.push(format!("{prefix} -Dtest={}", quote(&filters.join(","))));
+            }
+            Runner::Gradle => {
+                let flags: Vec<String> = filters
+                    .iter()
+                    .map(|f| format!("--tests {}", quote(f)))
+                    .collect();
+                commands.push(format!("{prefix} {}", flags.join(" ")));
+            }
+            Runner::Phpunit => {
+                for f in filters {
+                    commands.push(format!("{prefix} {f}"));
+                }
+            }
+            Runner::Swift => {
+                let expr = filters
+                    .iter()
+                    .map(|f| format!("{}/", regex_escaped(f)))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                commands.push(format!("{prefix} --filter {}", quote(&expr)));
+            }
+            Runner::Fallback => {
+                commands.push(prefix);
+            }
+        }
+    }
     (commands, left)
 }
 
@@ -1226,16 +1942,32 @@ struct DeletedSymbolInfo {
     old: (usize, usize),
     removed_lines: usize,
     external_callers: usize,
+    certain_external_callers: usize,
 }
 
-struct BlastItem<'a> {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum OwnedDependent {
+    Symbol(usize),
+    Scope(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum BlastVia {
+    Symbol(usize),
+    Deleted(usize),
+}
+
+struct BlastItem {
     hop: usize,
-    dependent: Dependent<'a>,
-    edge: &'a Edge,
-    via: usize,
+    dependent: OwnedDependent,
+    location: Location,
+    relationship: &'static str,
+    via_name: String,
+    via_key: BlastVia,
     possible: bool,
     via_hub: bool,
     via_bridge: bool,
+    via_deleted: bool,
 }
 
 pub fn scope_label(since: &Since) -> String {
@@ -1352,35 +2084,319 @@ fn touched_symbols_in_ranges(index: &Index, file: &str, ranges: &[(usize, usize)
     ids.into_iter().collect()
 }
 
-fn collect_deleted_symbols(
-    deleted_specs: &[(String, String, String, (usize, usize))],
-    index: &Index,
-    deletion_seed_ids: &BTreeSet<usize>,
-    modified_files: &BTreeSet<String>,
-) -> Vec<DeletedSymbolInfo> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    let external_callers = deletion_seed_ids
+struct DetectedDeletion {
+    file: String,
+    name: String,
+    kind: String,
+    old: (usize, usize),
+    removed: Vec<Removed>,
+}
+
+struct DeletedCallers {
+    deleted_symbols: Vec<DeletedSymbolInfo>,
+    blast_items: Vec<BlastItem>,
+    transitive_seeds: Vec<(usize, bool)>,
+    direct_tests: Vec<(usize, bool)>,
+    direct_test_files: BTreeMap<String, TestFileHit>,
+}
+
+fn map_rebuilt_def(index: &Index, rebuilt_def: &Definition) -> Option<usize> {
+    let candidates = index.at(&rebuilt_def.location);
+    candidates
         .iter()
-        .filter(|&&id| {
-            let def = &index.definitions[id];
-            !def.test && !modified_files.contains(&def.location.file)
+        .copied()
+        .find(|&id| {
+            let d = &index.definitions[id];
+            d.qualified == rebuilt_def.qualified
+                && d.location == rebuilt_def.location
+                && d.kind == rebuilt_def.kind
         })
-        .count();
-    for (file, sym_name, sym_kind, old) in deleted_specs {
-        if !seen.insert((file.clone(), sym_name.clone(), *old)) {
-            continue;
-        }
-        out.push(DeletedSymbolInfo {
-            name: sym_name.clone(),
-            kind: sym_kind.clone(),
-            file: file.clone(),
-            old: *old,
-            removed_lines: old.1.saturating_sub(old.0) + 1,
-            external_callers,
-        });
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&id| index.definitions[id].qualified == rebuilt_def.qualified)
+        })
+}
+
+fn innermost_concrete_at(index: &Index, file: &str, line: usize) -> Option<usize> {
+    defs_at_line(index, file, line)
+        .into_iter()
+        .filter(|&id| !matches!(index.definitions[id].kind.as_str(), "file" | "module"))
+        .min_by_key(|&id| {
+            let span = &index.definitions[id].location;
+            span.end.saturating_sub(span.start)
+        })
+}
+
+/// Resolves per-deleted-symbol callers from a single `Index::with_removed`
+/// rebuild so every deleted symbol gets its own exact `external_callers` count
+/// and every direct external caller gets its real reference location and target
+/// symbol name (never fabricating self-dependencies or unrelated edges).
+fn resolve_deleted_symbols(
+    workspace: &Workspace,
+    index: &Index,
+    detected: &[DetectedDeletion],
+    modified_files: &BTreeSet<String>,
+) -> DeletedCallers {
+    let mut result = DeletedCallers {
+        deleted_symbols: Vec::with_capacity(detected.len()),
+        blast_items: Vec::new(),
+        transitive_seeds: Vec::new(),
+        direct_tests: Vec::new(),
+        direct_test_files: BTreeMap::new(),
+    };
+    if detected.is_empty() {
+        return result;
     }
-    out
+
+    let mut removed = Vec::<(&str, &Removed)>::new();
+    let mut entry_to_del = Vec::<usize>::new();
+    let mut short_fps = Vec::<Fingerprint>::new();
+    let mut seen_shorts = HashSet::<&str>::new();
+    for (del_idx, del) in detected.iter().enumerate() {
+        let short_name = del.name.rsplit("::").next().unwrap_or(del.name.as_str());
+        if seen_shorts.insert(short_name) {
+            short_fps.push(Fingerprint::new(short_name));
+        }
+        for item in &del.removed {
+            removed.push((del.file.as_str(), item));
+            entry_to_del.push(del_idx);
+        }
+    }
+
+    let rust_texts: Vec<(&str, String)> = index
+        .fingerprints
+        .iter()
+        .filter(|(file, fp)| {
+            file.ends_with(".rs") && short_fps.iter().any(|needle| fp.includes(*needle))
+        })
+        .filter_map(|(file, _)| {
+            let text =
+                justless_core::text::read_regular_to_string(&workspace.source_path(file).ok()?)
+                    .ok()?;
+            Some((file.as_str(), text))
+        })
+        .collect();
+    let wider: Vec<(&str, &str)> = rust_texts
+        .iter()
+        .map(|(file, text)| (*file, text.as_str()))
+        .collect();
+
+    let rebuilt = if removed.is_empty() && wider.is_empty() {
+        None
+    } else {
+        index.with_removed(&removed, &wider)
+    };
+
+    let Some((rebuilt_index, restored_entries)) = rebuilt else {
+        for del in detected {
+            result.deleted_symbols.push(DeletedSymbolInfo {
+                name: del.name.clone(),
+                kind: del.kind.clone(),
+                file: del.file.clone(),
+                old: del.old,
+                removed_lines: del.old.1.saturating_sub(del.old.0) + 1,
+                external_callers: 0,
+                certain_external_callers: 0,
+            });
+        }
+        return result;
+    };
+
+    let mut restored_by_del = vec![Vec::<usize>::new(); detected.len()];
+    let mut all_restored = HashSet::<usize>::new();
+    for (entry_idx, ids) in restored_entries.into_iter().enumerate() {
+        let del_idx = entry_to_del[entry_idx];
+        for id in ids {
+            all_restored.insert(id);
+            restored_by_del[del_idx].push(id);
+        }
+    }
+
+    let mut transitive_map = BTreeMap::<usize, bool>::new();
+    let mut direct_test_map = BTreeMap::<usize, bool>::new();
+
+    type DeletedRef = (bool, Location, &'static str, String);
+    for (del_idx, del) in detected.iter().enumerate() {
+        // Best edge per external dependent for this specific deleted symbol.
+        let mut ext_refs = BTreeMap::<OwnedDependent, DeletedRef>::new();
+        for &restored_id in &restored_by_del[del_idx] {
+            let via_name = name(&rebuilt_index.definitions[restored_id]).to_owned();
+            for edge in rebuilt_index.incoming(restored_id) {
+                if edge.from.is_some_and(|from| all_restored.contains(&from)) {
+                    continue;
+                }
+                let dep = match edge.from {
+                    Some(rebuilt_from) => {
+                        let rdef = &rebuilt_index.definitions[rebuilt_from];
+                        if rdef.kind == "file" {
+                            if edge.location.file == del.file {
+                                continue;
+                            }
+                            OwnedDependent::Scope(edge.location.file.clone())
+                        } else if let Some(caller_id) = map_rebuilt_def(index, rdef) {
+                            OwnedDependent::Symbol(caller_id)
+                        } else if let Some(caller_id) =
+                            innermost_concrete_at(index, &edge.location.file, edge.location.start)
+                        {
+                            OwnedDependent::Symbol(caller_id)
+                        } else {
+                            if edge.location.file == del.file {
+                                continue;
+                            }
+                            OwnedDependent::Scope(edge.location.file.clone())
+                        }
+                    }
+                    None => {
+                        if edge.location.file == del.file {
+                            continue;
+                        }
+                        OwnedDependent::Scope(edge.location.file.clone())
+                    }
+                };
+                match dep {
+                    OwnedDependent::Symbol(caller_id) => {
+                        let def = &index.definitions[caller_id];
+                        let is_test = def.test || is_review_test_file(&def.location.file);
+                        if def.test {
+                            direct_test_map
+                                .entry(caller_id)
+                                .and_modify(|p| *p &= edge.inferred)
+                                .or_insert(edge.inferred);
+                        } else if is_test {
+                            result
+                                .direct_test_files
+                                .entry(def.location.file.clone())
+                                .and_modify(|existing| {
+                                    if (edge.inferred, &edge.location)
+                                        < (existing.possible, &existing.at)
+                                    {
+                                        existing.possible = edge.inferred;
+                                        existing.at = edge.location.clone();
+                                    }
+                                })
+                                .or_insert_with(|| TestFileHit {
+                                    hops: 1,
+                                    possible: edge.inferred,
+                                    at: edge.location.clone(),
+                                    note: Some(format!("references deleted {}", del.name)),
+                                });
+                        } else {
+                            transitive_map
+                                .entry(caller_id)
+                                .and_modify(|p| *p &= edge.inferred)
+                                .or_insert(edge.inferred);
+                            if !modified_files.contains(&def.location.file) {
+                                let candidate = (
+                                    edge.inferred,
+                                    edge.location.clone(),
+                                    relationship(edge.kind),
+                                    via_name.clone(),
+                                );
+                                ext_refs
+                                    .entry(OwnedDependent::Symbol(caller_id))
+                                    .and_modify(|existing| {
+                                        if (candidate.0, &candidate.1) < (existing.0, &existing.1) {
+                                            *existing = candidate.clone();
+                                        }
+                                    })
+                                    .or_insert(candidate);
+                            }
+                        }
+                    }
+                    OwnedDependent::Scope(file) => {
+                        if is_review_test_file(&file) {
+                            result
+                                .direct_test_files
+                                .entry(file)
+                                .and_modify(|existing| {
+                                    if (edge.inferred, &edge.location)
+                                        < (existing.possible, &existing.at)
+                                    {
+                                        existing.possible = edge.inferred;
+                                        existing.at = edge.location.clone();
+                                    }
+                                })
+                                .or_insert_with(|| TestFileHit {
+                                    hops: 1,
+                                    possible: edge.inferred,
+                                    at: edge.location.clone(),
+                                    note: Some(format!("references deleted {}", del.name)),
+                                });
+                        } else if !modified_files.contains(&file) {
+                            let candidate = (
+                                edge.inferred,
+                                edge.location.clone(),
+                                relationship(edge.kind),
+                                via_name.clone(),
+                            );
+                            ext_refs
+                                .entry(OwnedDependent::Scope(file))
+                                .and_modify(|existing| {
+                                    if (candidate.0, &candidate.1) < (existing.0, &existing.1) {
+                                        *existing = candidate.clone();
+                                    }
+                                })
+                                .or_insert(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Suppress file-scope imports in files that already have a concrete symbol caller
+        // for this deleted symbol so callers are neither duplicated nor double-counted.
+        let concrete_files: HashSet<&str> = ext_refs
+            .keys()
+            .filter_map(|dep| match dep {
+                OwnedDependent::Symbol(id) => Some(index.definitions[*id].location.file.as_str()),
+                OwnedDependent::Scope(_) => None,
+            })
+            .collect();
+        let filtered: Vec<(OwnedDependent, DeletedRef)> = ext_refs
+            .into_iter()
+            .filter(|(dep, _)| match dep {
+                OwnedDependent::Scope(file) => !concrete_files.contains(file.as_str()),
+                OwnedDependent::Symbol(_) => true,
+            })
+            .collect();
+
+        let external_callers = filtered.len();
+        let certain_external_callers = filtered
+            .iter()
+            .filter(|(_, (possible, ..))| !*possible)
+            .count();
+
+        result.deleted_symbols.push(DeletedSymbolInfo {
+            name: del.name.clone(),
+            kind: del.kind.clone(),
+            file: del.file.clone(),
+            old: del.old,
+            removed_lines: del.old.1.saturating_sub(del.old.0) + 1,
+            external_callers,
+            certain_external_callers,
+        });
+
+        for (dependent, (possible, location, rel, via_name)) in filtered {
+            result.blast_items.push(BlastItem {
+                hop: 1,
+                dependent,
+                location,
+                relationship: rel,
+                via_name,
+                via_key: BlastVia::Deleted(del_idx),
+                possible,
+                via_hub: false,
+                via_bridge: false,
+                via_deleted: true,
+            });
+        }
+    }
+
+    result.transitive_seeds = transitive_map.into_iter().collect();
+    result.direct_tests = direct_test_map.into_iter().collect();
+    result
 }
 
 /// Conservative check for whether a single removed Rust line could have deleted
@@ -1623,11 +2639,6 @@ fn rust_diff_may_delete_symbol(
     false
 }
 
-type DeletedDetection = (
-    Vec<(String, String, String, (usize, usize))>,
-    Vec<(String, Change)>,
-);
-
 /// Unified single-parse detection of deleted symbols across both pure-deletion
 /// hunks (`new_count == 0`) and mixed `(-D +A)` hunks, skipping `git show` +
 /// parsing on Rust files whose removed lines cannot possibly delete a symbol.
@@ -1637,10 +2648,9 @@ fn detect_deleted_symbols(
     since: &Since,
     file_diffs: &[FileDiff],
     staged_differs: &HashSet<String>,
-) -> DeletedDetection {
+) -> Vec<DetectedDeletion> {
     let rev = since.rev();
-    let mut deleted_specs = Vec::<(String, String, String, (usize, usize))>::new();
-    let mut deletion_only = Vec::<(String, Change)>::new();
+    let mut detected = Vec::<DetectedDeletion>::new();
     let mut existing_deleted = HashSet::<(String, String)>::new();
     let mut parsers: Option<Parsers> = None;
 
@@ -1720,9 +2730,9 @@ fn detect_deleted_symbols(
             continue;
         }
 
+        let file_start = detected.len();
+
         // 1. Pure-deletion hunks (`new_count == 0`): symbols fully inside `old` range.
-        let mut file_deletions = Vec::<Deletion>::new();
-        let mut deletion_spans = Vec::<Vec<(usize, usize)>>::new();
         for hunk in diff
             .hunks
             .iter()
@@ -1731,33 +2741,22 @@ fn detect_deleted_symbols(
             let first = hunk.old_start;
             let last = hunk.old_start + hunk.old_count.saturating_sub(1);
             let inside = |s: usize, e: usize| first <= s && e <= last;
-            let mut symbols = Vec::new();
-            let mut outermost = Vec::new();
             for (sym_name, sym_kind, start, end) in &old_syms {
                 let nested = old_syms.iter().any(|(_, _, s, e)| {
                     (s, e) != (start, end) && inside(*s, *e) && s <= start && end <= e
                 });
-                if inside(*start, *end) && !nested {
-                    symbols.push((sym_name.clone(), sym_kind.clone()));
-                    outermost.push((*start, *end));
-                    existing_deleted.insert((diff.path.clone(), sym_name.clone()));
-                    deleted_specs.push((
-                        diff.path.clone(),
-                        sym_name.clone(),
-                        sym_kind.clone(),
-                        (first, last),
-                    ));
+                if inside(*start, *end)
+                    && !nested
+                    && existing_deleted.insert((diff.path.clone(), sym_name.clone()))
+                {
+                    detected.push(DetectedDeletion {
+                        file: diff.path.clone(),
+                        name: sym_name.clone(),
+                        kind: sym_kind.clone(),
+                        old: (*start, *end),
+                        removed: Vec::new(),
+                    });
                 }
-            }
-            if !symbols.is_empty() {
-                file_deletions.push(Deletion {
-                    after: hunk.new_start,
-                    old: (first, last),
-                    symbols,
-                    lines: hunk.rem_lines.clone(),
-                    removed: Vec::new(),
-                });
-                deletion_spans.push(outermost);
             }
         }
 
@@ -1781,46 +2780,29 @@ fn detect_deleted_symbols(
                 continue;
             }
             if existing_deleted.insert((diff.path.clone(), sym_name.clone())) {
-                deleted_specs.push((
-                    diff.path.clone(),
-                    sym_name.clone(),
-                    sym_kind.clone(),
-                    (*start, *end),
-                ));
-                file_deletions.push(Deletion {
-                    after: *start,
+                detected.push(DetectedDeletion {
+                    file: diff.path.clone(),
+                    name: sym_name.clone(),
+                    kind: sym_kind.clone(),
                     old: (*start, *end),
-                    symbols: vec![(sym_name.clone(), sym_kind.clone())],
-                    lines: Vec::new(),
                     removed: Vec::new(),
                 });
-                deletion_spans.push(vec![(*start, *end)]);
             }
         }
 
-        if !file_deletions.is_empty() {
+        if detected.len() > file_start {
             for (start, end, definition) in parsed_removed {
-                let holder =
-                    file_deletions
-                        .iter_mut()
-                        .zip(&deletion_spans)
-                        .find_map(|(deletion, spans)| {
-                            let (first, last) = deletion.old;
-                            if start < first || last < end {
-                                return None;
-                            }
-                            let owner = spans.iter().position(|&(s, e)| s <= start && end <= e)?;
-                            Some((deletion, owner))
-                        });
-                if let Some((deletion, owner)) = holder {
-                    deletion.removed.push((owner, definition));
+                if let Some(holder) = detected[file_start..]
+                    .iter_mut()
+                    .find(|del| del.old.0 <= start && end <= del.old.1)
+                {
+                    holder.removed.push(definition);
                 }
             }
-            deletion_only.push((diff.path.clone(), Change::Deleted(file_deletions)));
         }
     }
 
-    (deleted_specs, deletion_only)
+    detected
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1985,28 +2967,28 @@ fn render_review_with_files(
         }
     }
 
-    let (deleted_specs, deletion_only) =
+    let detected_deletions =
         detect_deleted_symbols(workspace, index, since, &file_diffs, &staged_differs);
-
-    let deletion_seed_ids: BTreeSet<usize> = if deletion_only.is_empty() {
-        BTreeSet::new()
-    } else {
-        let (seeds, _) = changed_in(workspace, index, &deletion_only);
-        seeds.into_iter().collect()
-    };
-    let deleted_symbols =
-        collect_deleted_symbols(&deleted_specs, index, &deletion_seed_ids, &modified_files);
+    let deleted_callers =
+        resolve_deleted_symbols(workspace, index, &detected_deletions, &modified_files);
+    let deleted_symbols = deleted_callers.deleted_symbols;
 
     // Build architectural graph only when at least one current symbol was touched.
     let graph = (!touched_ids.is_empty()).then(|| ReviewGraph::build(index));
 
-    // Seed set for blast radius walk = all touched symbols + callers of deleted symbols.
-    let mut seed_set = touched_ids.clone();
-    seed_set.extend(deletion_seed_ids.iter().copied());
-    let seed_vec: Vec<usize> = seed_set.iter().copied().collect();
-
-    // Reverse walk for blast radius up to `depth`.
-    let blast_walk: Walk<'_> = walk(index, &seed_vec, depth);
+    // Reverse walk for blast radius from touched symbols up to `depth`, plus a
+    // separate `depth - 1` walk from callers of deleted symbols (hop >= 2).
+    let touched_vec: Vec<usize> = touched_ids.iter().copied().collect();
+    let blast_walk: Walk<'_> = walk(index, &touched_vec, depth);
+    let del_seed_ids: Vec<usize> = deleted_callers
+        .transitive_seeds
+        .iter()
+        .map(|&(id, _)| id)
+        .collect();
+    let del_seed_possible: HashMap<usize, bool> =
+        deleted_callers.transitive_seeds.iter().copied().collect();
+    let del_walk: Option<Walk<'_>> =
+        (!del_seed_ids.is_empty()).then(|| walk(index, &del_seed_ids, depth.saturating_sub(1)));
 
     // Collect per-symbol test coverage & aggregate reachable tests.
     let mut aggregate_tests = BTreeMap::<usize, (bool, usize)>::new();
@@ -2015,8 +2997,39 @@ fn render_review_with_files(
         let entry = aggregate_tests.entry(tid).or_insert((possible, hops));
         *entry = (*entry).min((possible, hops));
     };
+    let merge_test_file =
+        |map: &mut BTreeMap<String, TestFileHit>, file: String, hit: TestFileHit| {
+            map.entry(file)
+                .and_modify(|existing| {
+                    if (hit.possible, hit.hops) < (existing.possible, existing.hops)
+                        || (existing.note.is_none() && hit.note.is_some())
+                    {
+                        *existing = hit.clone();
+                    }
+                })
+                .or_insert(hit);
+        };
+
+    for &(tid, possible) in &deleted_callers.direct_tests {
+        keep_test(tid, 1, possible);
+    }
+    for (file, hit) in deleted_callers.direct_test_files {
+        merge_test_file(&mut aggregate_test_files, file, hit);
+    }
+    for &(caller_id, caller_possible) in &deleted_callers.transitive_seeds {
+        let (sym_tests, sym_files, _) = tests_for_symbol(index, caller_id, depth.max(TEST_WALK));
+        for (tid, hops, possible) in sym_tests {
+            keep_test(tid, hops + 1, possible || caller_possible);
+        }
+        for (file, mut hit) in sym_files {
+            hit.hops += 1;
+            hit.possible |= caller_possible;
+            merge_test_file(&mut aggregate_test_files, file, hit);
+        }
+    }
 
     let mut changed_infos = Vec::<ChangedSymbolInfo>::new();
+    let mut sym_coverage = Vec::<(BTreeSet<String>, HashSet<String>)>::new();
     let mut hub_ids = BTreeSet::<usize>::new();
     let mut bridge_ids = BTreeSet::<usize>::new();
 
@@ -2039,20 +3052,25 @@ fn render_review_with_files(
                 bridge_ids.insert(id);
             }
 
-            let (sym_tests, sym_files) = tests_for_symbol(index, id, depth.max(TEST_WALK));
-            let reachable_tests = sym_tests.len() + sym_files.len();
+            let (sym_tests, sym_files, sym_reached_files) =
+                tests_for_symbol(index, id, depth.max(TEST_WALK));
+            let mut covered_test_files = HashSet::<String>::new();
+            for &(tid, _, _) in &sym_tests {
+                covered_test_files.insert(index.definitions[tid].location.file.clone());
+            }
+            let extra_file_hits = sym_files
+                .keys()
+                .filter(|f| !covered_test_files.contains(f.as_str()))
+                .count();
+            for file in sym_files.keys() {
+                covered_test_files.insert(file.clone());
+            }
+            let reachable_tests = sym_tests.len() + extra_file_hits;
             for (tid, hops, possible) in sym_tests {
                 keep_test(tid, hops, possible);
             }
             for (file, hit) in sym_files {
-                aggregate_test_files
-                    .entry(file)
-                    .and_modify(|existing| {
-                        if (hit.possible, hit.hops) < (existing.possible, existing.hops) {
-                            *existing = hit.clone();
-                        }
-                    })
-                    .or_insert(hit);
+                merge_test_file(&mut aggregate_test_files, file, hit);
             }
 
             changed_infos.push(ChangedSymbolInfo {
@@ -2066,48 +3084,141 @@ fn render_review_with_files(
                 bridge_desc,
                 reachable_tests,
             });
+            sym_coverage.push((sym_reached_files, covered_test_files));
         }
     }
 
-    // Augment aggregate test files with JS/TS & Ruby module graphs (barrels,
-    // require_relative, shared test configs) without masking untested Rust/Py functions.
+    // Augment test reachability with JS/TS (barrels, dynamic imports, Deno),
+    // Ruby (require/require_relative), Dart/Flutter (import/export/part), and
+    // TypeGraph (Java, Kotlin, C#, PHP, Elixir, Swift), evaluating per source
+    // file so covered files never mask untested sibling files.
     let mut extra_notes = Vec::<String>::new();
-    let all_reached_files: BTreeSet<String> = seed_vec
+    let mut all_reached_files: BTreeSet<String> = touched_vec
         .iter()
+        .chain(&del_seed_ids)
         .map(|&id| index.definitions[id].location.file.clone())
-        .chain(blast_walk.levels.iter().flat_map(|lvl| {
-            lvl.iter().map(|r| match r.dependent {
-                Dependent::Symbol(id) => index.definitions[id].location.file.clone(),
-                Dependent::Scope(file) => file.to_owned(),
-            })
-        }))
+        .chain(
+            blast_walk
+                .levels
+                .iter()
+                .chain(del_walk.iter().flat_map(|w| w.levels.iter()))
+                .flat_map(|lvl| {
+                    lvl.iter().map(|r| match r.dependent {
+                        Dependent::Symbol(id) => index.definitions[id].location.file.clone(),
+                        Dependent::Scope(file) => file.to_owned(),
+                    })
+                }),
+        )
         .collect();
+    for diff in &file_diffs {
+        if !diff.deleted_file && modified_files.contains(&diff.path) {
+            all_reached_files.insert(diff.path.clone());
+        }
+    }
 
     let js_files: Vec<String> = all_reached_files
         .iter()
         .filter(|f| is_js_file(f))
         .cloned()
         .collect();
-    let mut js_covered_source_files = BTreeSet::<String>::new();
     if !js_files.is_empty() {
         let js_graph = JsGraph::build(workspace, index);
-        let reach = js_graph.reach_from(index, &js_files);
-        if !reach.test_files.is_empty() {
-            js_covered_source_files.extend(js_files.iter().cloned());
+        let deno_roots: Vec<String> = index
+            .files
+            .keys()
+            .filter(|f| matches!(file_name(f), "deno.json" | "deno.jsonc"))
+            .map(|f| file_dir(f).to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut js_cache = HashMap::<String, BTreeMap<String, (usize, String)>>::new();
+        let mut js_reach_for_file = |file: &str| -> BTreeMap<String, (usize, String)> {
+            if let Some(cached) = js_cache.get(file) {
+                return cached.clone();
+            }
+            let start = [file.to_owned()];
+            let reach = js_graph.reach_from(index, &start);
+            let mut hits = BTreeMap::<String, (usize, String)>::new();
+            for (test_file, (line, why, _)) in reach.test_files {
+                hits.entry(test_file).or_insert((line, why));
+            }
+            if let Some((barrel, importer, line, spec)) = reach.alias_barrels.first() {
+                extra_notes.push(format!(
+                    "Barrel re-export {barrel} is imported via path alias '{spec}' at {importer}:{line}; run full suite."
+                ));
+            }
+            if let Some((barrel, line, spec)) = reach.unresolved_barrels.first() {
+                extra_notes.push(format!(
+                    "Barrel {barrel}:{line} has unresolved re-export '{spec}'; run full suite."
+                ));
+            }
+            if let Some((importer, line, kind, target)) = reach.computed_hits.first() {
+                extra_notes.push(format!(
+                    "Computed {kind} at {importer}:{line} may load {target}; run full suite."
+                ));
+            }
+            let deno_root = deno_roots
+                .iter()
+                .filter(|root| strip_root(root, file).is_some())
+                .max_by_key(|root| root.len());
+            if let Some(root) = deno_root {
+                for (test_file, (line, why)) in js_graph.reach_deno_tests(index, &start) {
+                    hits.entry(test_file).or_insert((line, why));
+                }
+                for cand in deno_convention_tests(index, root, file) {
+                    hits.entry(cand).or_insert_with(|| {
+                        (1, format!("matches changed {file} by Deno test convention"))
+                    });
+                }
+            }
+            js_cache.insert(file.to_owned(), hits.clone());
+            hits
+        };
+
+        for (info, (reached_files, covered_test_files)) in
+            changed_infos.iter_mut().zip(&mut sym_coverage)
+        {
+            for file in reached_files.iter().filter(|f| is_js_file(f)) {
+                for (test_file, (line, why)) in js_reach_for_file(file) {
+                    merge_test_file(
+                        &mut aggregate_test_files,
+                        test_file.clone(),
+                        TestFileHit {
+                            hops: 1,
+                            possible: false,
+                            at: Location {
+                                file: test_file.clone(),
+                                start: line,
+                                end: line,
+                            },
+                            note: Some(why),
+                        },
+                    );
+                    if covered_test_files.insert(test_file) {
+                        info.reachable_tests += 1;
+                    }
+                }
+            }
         }
-        for (test_file, (line, why, _)) in reach.test_files {
-            aggregate_test_files
-                .entry(test_file.clone())
-                .or_insert_with(|| TestFileHit {
-                    hops: 1,
-                    possible: false,
-                    at: Location {
-                        file: test_file,
-                        start: line,
-                        end: line,
-                    },
-                    note: Some(why),
-                });
+        for file in &js_files {
+            if !is_any_test_file(file) {
+                for (test_file, (line, why)) in js_reach_for_file(file) {
+                    merge_test_file(
+                        &mut aggregate_test_files,
+                        test_file.clone(),
+                        TestFileHit {
+                            hops: 1,
+                            possible: false,
+                            at: Location {
+                                file: test_file,
+                                start: line,
+                                end: line,
+                            },
+                            note: Some(why),
+                        },
+                    );
+                }
+            }
         }
         for file in &js_files {
             if is_shared_js_config_or_setup(file) {
@@ -2124,52 +3235,285 @@ fn render_review_with_files(
 
     let ruby_files: Vec<String> = all_reached_files
         .iter()
-        .filter(|f| f.ends_with(".rb"))
+        .filter(|f| f.ends_with(".rb") || is_shared_ruby_helper(f))
         .cloned()
         .collect();
     if !ruby_files.is_empty() {
         let ruby_graph = RubyGraph::build(workspace, index);
-        let reach = ruby_graph.reach_from(&ruby_files);
-        for (spec_file, (line, why)) in reach.test_files {
-            aggregate_test_files
-                .entry(spec_file.clone())
-                .or_insert_with(|| TestFileHit {
-                    hops: 1,
-                    possible: false,
-                    at: Location {
-                        file: spec_file,
-                        start: line,
-                        end: line,
+        let mut ruby_cache = HashMap::<String, BTreeMap<String, (usize, String)>>::new();
+        let mut ruby_reach_for_file = |file: &str| -> BTreeMap<String, (usize, String)> {
+            if let Some(cached) = ruby_cache.get(file) {
+                return cached.clone();
+            }
+            let hits = ruby_graph.reach_from(&[file.to_owned()]).test_files;
+            ruby_cache.insert(file.to_owned(), hits.clone());
+            hits
+        };
+        for (info, (reached_files, covered_test_files)) in
+            changed_infos.iter_mut().zip(&mut sym_coverage)
+        {
+            for file in reached_files.iter().filter(|f| f.ends_with(".rb")) {
+                for (spec_file, (line, why)) in ruby_reach_for_file(file) {
+                    merge_test_file(
+                        &mut aggregate_test_files,
+                        spec_file.clone(),
+                        TestFileHit {
+                            hops: 1,
+                            possible: false,
+                            at: Location {
+                                file: spec_file.clone(),
+                                start: line,
+                                end: line,
+                            },
+                            note: Some(why),
+                        },
+                    );
+                    if covered_test_files.insert(spec_file) {
+                        info.reachable_tests += 1;
+                    }
+                }
+            }
+        }
+        for file in ruby_files.iter().filter(|f| f.ends_with(".rb")) {
+            for (spec_file, (line, why)) in ruby_reach_for_file(file) {
+                merge_test_file(
+                    &mut aggregate_test_files,
+                    spec_file.clone(),
+                    TestFileHit {
+                        hops: 1,
+                        possible: false,
+                        at: Location {
+                            file: spec_file,
+                            start: line,
+                            end: line,
+                        },
+                        note: Some(why),
                     },
-                    note: Some(why),
-                });
+                );
+            }
         }
         if ruby_files.iter().any(|f| is_shared_ruby_helper(f)) {
             extra_notes.push("Shared Ruby test helper touched; run full RSpec suite.".into());
+        } else if let Some((loader_file, line, kind)) = ruby_graph.dynamic_loaders.first()
+            && ruby_files
+                .iter()
+                .any(|f| f.ends_with(".rb") && !f.ends_with("_spec.rb"))
+        {
+            extra_notes.push(format!(
+                "Dynamic Ruby loading ({kind} at {loader_file}:{line}); additional specs may be affected."
+            ));
         }
     }
 
-    // If a JS/TS file has a test file reaching it via barrel/dynamic import and
-    // zero indexed test symbols reached individual functions inside it, check
-    // whether the test file directly mentions the function's file. Only keep
-    // untested warning for functions with 0 direct & file-level test hits.
-    for info in &mut changed_infos {
-        let file = &index.definitions[info.id].location.file;
-        if info.reachable_tests == 0 && js_covered_source_files.contains(file) {
-            // Check if a JS test file imports the whole module (no indexed per-fn edge).
-            let has_indexed_js_tests = aggregate_tests
-                .keys()
-                .any(|&tid| is_js_file(&index.definitions[tid].location.file));
-            if !has_indexed_js_tests {
-                info.reachable_tests = 1;
+    let dart_files: Vec<String> = all_reached_files
+        .iter()
+        .filter(|f| f.ends_with(".dart") || is_shared_dart_helper(f))
+        .cloned()
+        .collect();
+    if !dart_files.is_empty() {
+        let dart_graph = DartGraph::build(workspace, index);
+        let pubspec_roots: Vec<String> = index
+            .files
+            .keys()
+            .filter(|f| file_name(f) == "pubspec.yaml")
+            .map(|f| file_dir(f).to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut dart_cache = HashMap::<String, BTreeMap<String, (usize, String)>>::new();
+        let mut dart_reach_for_file = |file: &str| -> BTreeMap<String, (usize, String)> {
+            if let Some(cached) = dart_cache.get(file) {
+                return cached.clone();
             }
+            let mut hits = dart_graph.reach_from(&[file.to_owned()]).test_files;
+            let root = pubspec_roots
+                .iter()
+                .filter(|r| strip_root(r, file).is_some())
+                .max_by_key(|r| r.len());
+            if let Some(root) = root {
+                for cand in dart_convention_tests(index, root, file) {
+                    hits.entry(cand).or_insert_with(|| {
+                        (1, format!("matches changed {file} by Dart test convention"))
+                    });
+                }
+            }
+            dart_cache.insert(file.to_owned(), hits.clone());
+            hits
+        };
+        for (info, (reached_files, covered_test_files)) in
+            changed_infos.iter_mut().zip(&mut sym_coverage)
+        {
+            for file in reached_files.iter().filter(|f| f.ends_with(".dart")) {
+                for (test_file, (line, why)) in dart_reach_for_file(file) {
+                    merge_test_file(
+                        &mut aggregate_test_files,
+                        test_file.clone(),
+                        TestFileHit {
+                            hops: 1,
+                            possible: false,
+                            at: Location {
+                                file: test_file.clone(),
+                                start: line,
+                                end: line,
+                            },
+                            note: Some(why),
+                        },
+                    );
+                    if covered_test_files.insert(test_file) {
+                        info.reachable_tests += 1;
+                    }
+                }
+            }
+        }
+        for file in dart_files.iter().filter(|f| f.ends_with(".dart")) {
+            if is_dart_test_path(file) && modified_files.contains(file) {
+                merge_test_file(
+                    &mut aggregate_test_files,
+                    file.clone(),
+                    TestFileHit {
+                        hops: 0,
+                        possible: false,
+                        at: Location {
+                            file: file.clone(),
+                            start: 1,
+                            end: 1,
+                        },
+                        note: None,
+                    },
+                );
+            } else {
+                for (test_file, (line, why)) in dart_reach_for_file(file) {
+                    merge_test_file(
+                        &mut aggregate_test_files,
+                        test_file.clone(),
+                        TestFileHit {
+                            hops: 1,
+                            possible: false,
+                            at: Location {
+                                file: test_file,
+                                start: line,
+                                end: line,
+                            },
+                            note: Some(why),
+                        },
+                    );
+                }
+            }
+        }
+        if dart_files.iter().any(|f| is_shared_dart_helper(f)) {
+            extra_notes.push(
+                "Shared Dart/Flutter test helper or config touched; run full test suite.".into(),
+            );
+        } else if let Some((site, line)) = dart_graph.reflection_sites.first()
+            && dart_files
+                .iter()
+                .any(|f| f.ends_with(".dart") && !is_dart_test_path(f))
+        {
+            extra_notes.push(format!(
+                "Dynamic Dart reflection (dart:mirrors at {site}:{line}); additional tests may be affected."
+            ));
+        }
+    }
+
+    let type_files: Vec<String> = all_reached_files
+        .iter()
+        .filter(|f| Family::of(f).is_some())
+        .cloned()
+        .collect();
+    if !type_files.is_empty() {
+        let type_graph = TypeGraph::build(workspace, index);
+        let mut type_reached_all = BTreeSet::<String>::new();
+        let mut type_cache =
+            HashMap::<String, (BTreeMap<String, (usize, String)>, BTreeSet<String>)>::new();
+        let mut type_reach_for_file = |file: &str| -> BTreeMap<String, (usize, String)> {
+            if let Some((hits, reached)) = type_cache.get(file) {
+                type_reached_all.insert(file.to_owned());
+                type_reached_all.extend(reached.iter().cloned());
+                return hits.clone();
+            }
+            let reach = type_graph.reach_from(&[file.to_owned()]);
+            type_reached_all.insert(file.to_owned());
+            type_reached_all.extend(reach.reached_files.iter().cloned());
+            type_cache.insert(
+                file.to_owned(),
+                (reach.test_files.clone(), reach.reached_files),
+            );
+            reach.test_files
+        };
+        for (info, (reached_files, covered_test_files)) in
+            changed_infos.iter_mut().zip(&mut sym_coverage)
+        {
+            for file in reached_files.iter().filter(|f| Family::of(f).is_some()) {
+                for (test_file, (line, why)) in type_reach_for_file(file) {
+                    merge_test_file(
+                        &mut aggregate_test_files,
+                        test_file.clone(),
+                        TestFileHit {
+                            hops: 1,
+                            possible: false,
+                            at: Location {
+                                file: test_file.clone(),
+                                start: line,
+                                end: line,
+                            },
+                            note: Some(why),
+                        },
+                    );
+                    if covered_test_files.insert(test_file) {
+                        info.reachable_tests += 1;
+                    }
+                }
+            }
+        }
+        for file in &type_files {
+            if is_polyglot_test_file(file) && modified_files.contains(file) {
+                merge_test_file(
+                    &mut aggregate_test_files,
+                    file.clone(),
+                    TestFileHit {
+                        hops: 0,
+                        possible: false,
+                        at: Location {
+                            file: file.clone(),
+                            start: 1,
+                            end: 1,
+                        },
+                        note: None,
+                    },
+                );
+            }
+            for (test_file, (line, why)) in type_reach_for_file(file) {
+                merge_test_file(
+                    &mut aggregate_test_files,
+                    test_file.clone(),
+                    TestFileHit {
+                        hops: 1,
+                        possible: false,
+                        at: Location {
+                            file: test_file,
+                            start: line,
+                            end: line,
+                        },
+                        note: Some(why),
+                    },
+                );
+            }
+        }
+        if let Some((site, line, marker)) = type_graph
+            .dynamic
+            .iter()
+            .find(|(site, _, _)| type_reached_all.contains(site))
+        {
+            extra_notes.push(format!(
+                "{marker} at {site}:{line}: framework loads class dynamically; run full suite."
+            ));
         }
     }
 
     // Sort changed symbols: production first, hubs/bridges first, higher churn first.
     changed_infos.sort_by_key(|info| {
         let def = &index.definitions[info.id];
-        let is_test = def.test || is_test_file(&def.location.file);
+        let is_test = def.test || is_review_test_file(&def.location.file);
         (
             is_test,
             !(info.is_hub || info.is_bridge),
@@ -2181,82 +3525,140 @@ fn render_review_with_files(
     });
 
     // Build external Blast Radius (strictly OUTSIDE modified files, non-test dependents).
-    let mut blast_items = Vec::<BlastItem<'_>>::new();
+    let mut blast_items = deleted_callers.blast_items;
     for (offset, level) in blast_walk.levels.iter().enumerate() {
         let hop = offset + 1;
         for reach in level {
-            let (dep_file, is_test_dep) = match reach.dependent {
+            let (dep, dep_file, is_test_dep) = match reach.dependent {
                 Dependent::Symbol(id) => {
                     let def = &index.definitions[id];
                     (
+                        OwnedDependent::Symbol(id),
                         def.location.file.as_str(),
-                        def.test || is_test_file(&def.location.file),
+                        def.test || is_review_test_file(&def.location.file),
                     )
                 }
-                Dependent::Scope(file) => (file, is_test_file(file)),
+                Dependent::Scope(file) => (
+                    OwnedDependent::Scope(file.to_owned()),
+                    file,
+                    is_review_test_file(file),
+                ),
             };
             if is_test_dep || modified_files.contains(dep_file) {
                 continue;
             }
             blast_items.push(BlastItem {
                 hop,
-                dependent: reach.dependent,
-                edge: reach.edge,
-                via: reach.via,
+                dependent: dep,
+                location: reach.edge.location.clone(),
+                relationship: relationship(reach.edge.kind),
+                via_name: name(&index.definitions[reach.via]).to_owned(),
+                via_key: BlastVia::Symbol(reach.via),
                 possible: reach.possible,
                 via_hub: hub_ids.contains(&reach.via),
                 via_bridge: bridge_ids.contains(&reach.via),
+                via_deleted: false,
             });
         }
     }
-    // Also surface direct external callers of deleted symbols as 1-hop blast items!
-    for &caller_id in &deletion_seed_ids {
-        let def = &index.definitions[caller_id];
-        if def.test
-            || is_test_file(&def.location.file)
-            || modified_files.contains(&def.location.file)
-        {
-            continue;
+    if let Some(ref dwalk) = del_walk {
+        let mut seen_best = HashMap::<OwnedDependent, (usize, bool)>::new();
+        for item in &blast_items {
+            let entry = seen_best
+                .entry(item.dependent.clone())
+                .or_insert((item.hop, item.possible));
+            *entry = (*entry).min((item.hop, item.possible));
         }
-        let already = blast_items
-            .iter()
-            .any(|b| b.dependent == Dependent::Symbol(caller_id));
-        if !already && let Some(edge) = index.outgoing(caller_id).next() {
-            blast_items.push(BlastItem {
-                hop: 1,
-                dependent: Dependent::Symbol(caller_id),
-                edge,
-                via: caller_id,
-                possible: true,
-                via_hub: false,
-                via_bridge: false,
-            });
+        let mut parent_possible = del_seed_possible;
+        for (offset, level) in dwalk.levels.iter().enumerate() {
+            let hop = offset + 2;
+            let mut next_possible = HashMap::<usize, bool>::new();
+            for reach in level {
+                let via_possible = parent_possible.get(&reach.via).copied().unwrap_or(false);
+                let possible = via_possible || reach.possible;
+                if let Dependent::Symbol(id) = reach.dependent {
+                    next_possible
+                        .entry(id)
+                        .and_modify(|p| *p &= possible)
+                        .or_insert(possible);
+                }
+                let (dep, dep_file, is_test_dep) = match reach.dependent {
+                    Dependent::Symbol(id) => {
+                        let def = &index.definitions[id];
+                        (
+                            OwnedDependent::Symbol(id),
+                            def.location.file.as_str(),
+                            def.test || is_review_test_file(&def.location.file),
+                        )
+                    }
+                    Dependent::Scope(file) => (
+                        OwnedDependent::Scope(file.to_owned()),
+                        file,
+                        is_review_test_file(file),
+                    ),
+                };
+                if is_test_dep || modified_files.contains(dep_file) {
+                    continue;
+                }
+                if seen_best
+                    .get(&dep)
+                    .is_some_and(|&(prev_hop, prev_poss)| (prev_hop, prev_poss) <= (hop, possible))
+                {
+                    continue;
+                }
+                seen_best.insert(dep.clone(), (hop, possible));
+                blast_items.push(BlastItem {
+                    hop,
+                    dependent: dep,
+                    location: reach.edge.location.clone(),
+                    relationship: relationship(reach.edge.kind),
+                    via_name: name(&index.definitions[reach.via]).to_owned(),
+                    via_key: BlastVia::Symbol(reach.via),
+                    possible,
+                    via_hub: hub_ids.contains(&reach.via),
+                    via_bridge: bridge_ids.contains(&reach.via),
+                    via_deleted: false,
+                });
+            }
+            parent_possible = next_possible;
         }
     }
     // Suppress redundant `file scope` import lines when a concrete symbol in the
     // same file already appears as a dependent of the same `via` symbol.
-    let concrete_file_via: BTreeSet<(&str, usize)> = blast_items
+    let concrete_file_via: BTreeSet<(&str, BlastVia)> = blast_items
         .iter()
         .filter_map(|b| match b.dependent {
-            Dependent::Symbol(id) => Some((index.definitions[id].location.file.as_str(), b.via)),
-            Dependent::Scope(_) => None,
+            OwnedDependent::Symbol(id) => {
+                Some((index.definitions[id].location.file.as_str(), b.via_key))
+            }
+            OwnedDependent::Scope(_) => None,
         })
         .collect();
-    blast_items.retain(|b| match b.dependent {
-        Dependent::Scope(file) => !concrete_file_via.contains(&(file, b.via)),
-        Dependent::Symbol(_) => true,
+    blast_items.retain(|b| match &b.dependent {
+        OwnedDependent::Scope(file) => !concrete_file_via.contains(&(file.as_str(), b.via_key)),
+        OwnedDependent::Symbol(_) => true,
     });
     let mut by_hop_counts = BTreeMap::<usize, usize>::new();
     for item in &blast_items {
         *by_hop_counts.entry(item.hop).or_default() += 1;
     }
-    blast_items.sort_by_key(|b| {
+    blast_items.sort_by(|a, b| {
         (
-            b.hop,
-            b.possible,
-            !(b.via_hub || b.via_bridge),
-            &b.edge.location,
+            a.hop,
+            a.possible,
+            !a.via_deleted,
+            !(a.via_hub || a.via_bridge),
+            &a.location,
+            &a.via_name,
         )
+            .cmp(&(
+                b.hop,
+                b.possible,
+                !b.via_deleted,
+                !(b.via_hub || b.via_bridge),
+                &b.location,
+                &b.via_name,
+            ))
     });
 
     // Identify untested modified non-test functions/methods (0 reachable tests).
@@ -2266,7 +3668,7 @@ fn render_review_with_files(
             let def = &index.definitions[info.id];
             info.reachable_tests == 0
                 && !def.test
-                && !is_test_file(&def.location.file)
+                && !is_review_test_file(&def.location.file)
                 && is_callable(def)
                 && !is_entrypoint_main(def)
         })
@@ -2289,27 +3691,34 @@ fn render_review_with_files(
     let (run_commands, omitted_filters) =
         synthesize_commands(workspace, index, &sorted_tests, &aggregate_test_files);
 
-    // Compute overall risk tier (`low` / `medium` / `high`).
+    // Compute overall risk tier (`low` / `medium` / `high`) using certain links
+    // so noisy inferred (`possible`) name collisions never falsely trigger high risk.
     let hubs_touched = hub_ids.len();
     let bridges_touched = bridge_ids.len();
-    let deleted_used = deleted_symbols
+    let deleted_certain_used = deleted_symbols
         .iter()
-        .filter(|d| d.external_callers > 0)
+        .filter(|d| d.certain_external_callers > 0)
         .count();
-    let external_dependents = blast_items.len();
+    let deleted_possible_only = deleted_symbols
+        .iter()
+        .filter(|d| d.certain_external_callers == 0 && d.external_callers > 0)
+        .count();
+    let certain_external_dependents = blast_items.iter().filter(|b| !b.possible).count();
+    let possible_external_dependents = blast_items.len() - certain_external_dependents;
     let untested_hub_or_bridge = untested.iter().any(|u| u.is_hub || u.is_bridge);
 
-    let risk = if deleted_used > 0
+    let risk = if deleted_certain_used > 0
         || untested_hub_or_bridge
-        || (hubs_touched > 0 && external_dependents >= 5)
-        || external_dependents >= 10
-        || (bridges_touched > 0 && external_dependents >= 4)
-        || (untested.len() >= 3 && external_dependents >= 3)
+        || (hubs_touched > 0 && certain_external_dependents >= 5)
+        || certain_external_dependents >= 10
+        || (bridges_touched > 0 && certain_external_dependents >= 4)
+        || (untested.len() >= 3 && certain_external_dependents >= 3)
     {
         RiskTier::High
-    } else if hubs_touched > 0
+    } else if deleted_possible_only > 0
+        || hubs_touched > 0
         || bridges_touched > 0
-        || external_dependents >= 2
+        || certain_external_dependents >= 2
         || !untested.is_empty()
         || prod_semantic_churn >= 150
     {
@@ -2319,10 +3728,16 @@ fn render_review_with_files(
     };
 
     let mut risk_reasons = Vec::<String>::new();
-    if deleted_used > 0 {
+    if deleted_certain_used > 0 {
         risk_reasons.push(format!(
             "{} with external refs",
-            plural(deleted_used, "deleted symbol")
+            plural(deleted_certain_used, "deleted symbol")
+        ));
+    }
+    if deleted_possible_only > 0 {
+        risk_reasons.push(format!(
+            "{} with possible external refs",
+            plural(deleted_possible_only, "deleted symbol")
         ));
     }
     if hubs_touched > 0 {
@@ -2334,8 +3749,21 @@ fn render_review_with_files(
     if !untested.is_empty() {
         risk_reasons.push(format!("{} untested", untested.len()));
     }
-    if external_dependents > 0 {
-        risk_reasons.push(plural(external_dependents, "external dependent"));
+    if certain_external_dependents > 0 {
+        if possible_external_dependents > 0 {
+            risk_reasons.push(format!(
+                "{} (+{} possible)",
+                plural(certain_external_dependents, "external dependent"),
+                possible_external_dependents
+            ));
+        } else {
+            risk_reasons.push(plural(certain_external_dependents, "external dependent"));
+        }
+    } else if possible_external_dependents > 0 {
+        risk_reasons.push(plural(
+            possible_external_dependents,
+            "possible external dependent",
+        ));
     }
     if risk_reasons.is_empty() {
         if source_files == 0 && test_files > 0 {
@@ -2420,6 +3848,9 @@ fn render_review_with_files(
             value["in_degree"] = json!(g.in_deg[info.id]);
             value["caller_files"] = json!(g.caller_files[info.id]);
             value["caller_areas"] = json!(g.caller_areas[info.id]);
+            value["possible_in_degree"] = json!(g.possible_in_deg[info.id]);
+            value["possible_caller_files"] = json!(g.possible_caller_files[info.id]);
+            value["possible_caller_areas"] = json!(g.possible_caller_areas[info.id]);
         }
         value["reachable_tests"] = json!(info.reachable_tests);
         value["tested"] = json!(info.reachable_tests > 0);
@@ -2451,6 +3882,8 @@ fn render_review_with_files(
                 "status": "deleted",
                 "deleted": del.removed_lines,
                 "external_refs": del.external_callers,
+                "certain_external_refs": del.certain_external_callers,
+                "possible_external_refs": del.external_callers.saturating_sub(del.certain_external_callers),
             }),
         );
     }
@@ -2459,10 +3892,13 @@ fn render_review_with_files(
     }
 
     // 3. Blast Radius section (external callers/dependents grouped by hop)
-    let hop_breakdown: Vec<String> = by_hop_counts
+    let mut hop_breakdown: Vec<String> = by_hop_counts
         .iter()
         .map(|(h, count)| format!("{count} at {h}-hop"))
         .collect();
+    if possible_external_dependents > 0 {
+        hop_breakdown.push(format!("{possible_external_dependents} possible"));
+    }
     let mut blast_title = if blast_items.is_empty() {
         format!("Blast radius (≤{depth} hops) · 0 external dependents")
     } else {
@@ -2484,20 +3920,25 @@ fn render_review_with_files(
     }
     let mut blast_section = Section::new("blast_radius", blast_title, 4);
     for item in &blast_items {
-        let (who, dep_json) = match item.dependent {
-            Dependent::Symbol(id) => (label(&index.definitions[id]), node(&index.definitions[id])),
-            Dependent::Scope(file) => (
+        let (who, dep_json) = match &item.dependent {
+            OwnedDependent::Symbol(id) => (
+                label(&index.definitions[*id]),
+                node(&index.definitions[*id]),
+            ),
+            OwnedDependent::Scope(file) => (
                 format!("file scope {}", display_path(file)),
                 json!({
                     "kind": "file scope",
                     "file": file,
-                    "start": item.edge.location.start,
-                    "end": item.edge.location.end,
+                    "start": item.location.start,
+                    "end": item.location.end,
                 }),
             ),
         };
-        let via_name = name(&index.definitions[item.via]);
         let mut via_roles = Vec::<&'static str>::new();
+        if item.via_deleted {
+            via_roles.push("deleted");
+        }
         if item.via_hub {
             via_roles.push("hub");
         }
@@ -2509,23 +3950,23 @@ fn render_review_with_files(
         } else {
             format!(" [{}]", via_roles.join(", "))
         };
-        let rel = relationship(item.edge.kind);
         let possible_tag = if item.possible { "possible " } else { "" };
         let line = format!(
-            "  [{}-hop] {who} · {possible_tag}{rel} at {} → {}{role_suffix}",
+            "  [{}-hop] {who} · {possible_tag}{} at {} → {}{role_suffix}",
             item.hop,
-            item.edge.location,
-            short(via_name, NAME_BYTES),
+            item.relationship,
+            item.location,
+            short(&item.via_name, NAME_BYTES),
         );
         blast_section.push(
             line,
             json!({
                 "hop": item.hop,
                 "dependent": dep_json,
-                "relationship": rel,
-                "at": item.edge.location.to_string(),
+                "relationship": item.relationship,
+                "at": item.location.to_string(),
                 "possible": item.possible,
-                "via": via_name,
+                "via": item.via_name,
                 "via_roles": via_roles,
             }),
         );
@@ -2839,18 +4280,21 @@ fn render_review_with_files(
     order.push(idx_diff);
 
     // 6. Notes & Footer
+    let total_beyond = blast_walk.beyond + del_walk.as_ref().map_or(0, |w| w.beyond);
+    let total_fanned = blast_walk.fanned.len() + del_walk.as_ref().map_or(0, |w| w.fanned.len());
+    let any_full = blast_walk.full || del_walk.as_ref().is_some_and(|w| w.full);
     let mut footer = Vec::<String>::new();
-    if blast_walk.beyond > 0 {
+    if total_beyond > 0 {
         footer.push(format!(
             "Depth limit: {} past {}. Raise --depth (up to {MAX_DEPTH}) to follow them.",
-            plural(blast_walk.beyond, "more dependent"),
+            plural(total_beyond, "more dependent"),
             plural(depth, "hop")
         ));
     }
-    if !blast_walk.fanned.is_empty() {
+    if total_fanned > 0 {
         footer.push(format!(
             "Fan-out cap applied to {}.",
-            plural(blast_walk.fanned.len(), "symbol")
+            plural(total_fanned, "symbol")
         ));
     }
     extra_notes.sort();
@@ -2899,8 +4343,10 @@ fn render_review_with_files(
             "blast_radius_summary".into(),
             json!({
                 "total": blast_items.len(),
+                "certain": certain_external_dependents,
+                "possible": possible_external_dependents,
                 "by_hop": by_hop_counts.iter().map(|(h, c)| (h.to_string(), json!(c))).collect::<Map<_, _>>(),
-                "beyond_depth": blast_walk.beyond,
+                "beyond_depth": total_beyond,
                 "hubs_touched": hubs_touched,
                 "bridges_touched": bridges_touched,
             }),
@@ -2930,7 +4376,7 @@ fn render_review_with_files(
                 omitted.insert(section.key.into(), json!(prev + missing as u64));
             }
         }
-        let capped = blast_walk.full || !blast_walk.fanned.is_empty() || !omitted.is_empty();
+        let capped = any_full || total_fanned > 0 || !omitted.is_empty();
         object.insert("notes".into(), json!(extra_notes));
         object.insert("next".into(), json!(next_line));
         object.insert("omitted".into(), Value::Object(omitted));
@@ -3586,5 +5032,902 @@ mod tests {
             !text.contains("worker.py · whitespace/indent only"),
             "{text}"
         );
+    }
+
+    fn init_git_repo(files: &[(&str, &str)]) -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-b", "main"]);
+        git(&root, &["config", "user.name", "Tester"]);
+        git(&root, &["config", "user.email", "tester@example.com"]);
+        write_files(&root, files);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "init"]);
+        (dir, root)
+    }
+
+    fn review_json_and_text(root: &Path, depth: usize) -> (Value, String) {
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let since = Since::resolve(&ws, false, None).unwrap();
+        let text = render_review(&ws, &index, &since, depth, 8192, false).unwrap();
+        let json_str = render_review(&ws, &index, &since, depth, 8192, true).unwrap();
+        let dossier: Value = serde_json::from_str(&json_str).unwrap();
+        (dossier, text)
+    }
+
+    #[test]
+    fn review_deleted_symbols_track_exact_per_symbol_external_callers_and_blast_edges() {
+        let (_dir, root) = init_git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"delapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod core;\npub mod solo;\npub mod mixed;\npub mod other;\npub mod api;\n",
+            ),
+            (
+                "src/core.rs",
+                concat!(
+                    "pub fn keep(v: i64) -> i64 {\n",
+                    "    v\n",
+                    "}\n\n",
+                    "pub fn gone_used(v: i64) -> i64 {\n",
+                    "    v + 1\n",
+                    "}\n\n",
+                    "pub fn gone_unused(v: i64) -> i64 {\n",
+                    "    v + 2\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/other.rs",
+                "pub fn unrelated(v: i64) -> i64 {\n    v * 3\n}\n",
+            ),
+            (
+                "src/solo.rs",
+                concat!(
+                    "use crate::core::gone_used;\n\n",
+                    "pub fn only_calls_gone(v: i64) -> i64 {\n",
+                    "    gone_used(v)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/mixed.rs",
+                concat!(
+                    "use crate::core::gone_used;\n",
+                    "use crate::other::unrelated;\n\n",
+                    "pub fn calls_both(v: i64) -> i64 {\n",
+                    "    let a = unrelated(v);\n",
+                    "    let b = gone_used(v);\n",
+                    "    a + b\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/api.rs",
+                concat!(
+                    "use crate::solo::only_calls_gone;\n\n",
+                    "pub fn endpoint(v: i64) -> i64 {\n",
+                    "    only_calls_gone(v)\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        // Delete BOTH `gone_used` (called externally by `only_calls_gone` with 0 other
+        // outgoing edges AND `calls_both` which also calls `unrelated`) and `gone_unused`.
+        fs::write(
+            root.join("src/core.rs"),
+            "pub fn keep(v: i64) -> i64 {\n    v\n}\n",
+        )
+        .unwrap();
+
+        let (dossier, text) = review_json_and_text(&root, 2);
+        assert_eq!(dossier["risk"], "high", "{text}");
+
+        // Exact per-deleted-symbol external caller counts: 2 for `gone_used`, 0 for `gone_unused`.
+        let changed = dossier["changed_symbols"].as_array().unwrap();
+        let del_used = changed
+            .iter()
+            .find(|s| s["status"] == "deleted" && s["name"] == "gone_used")
+            .unwrap_or_else(|| panic!("missing gone_used in {changed:#?}"));
+        let del_unused = changed
+            .iter()
+            .find(|s| s["status"] == "deleted" && s["name"] == "gone_unused")
+            .unwrap_or_else(|| panic!("missing gone_unused in {changed:#?}"));
+        assert_eq!(del_used["external_refs"], 2, "{del_used:#}");
+        assert_eq!(del_used["certain_external_refs"], 2, "{del_used:#}");
+        assert_eq!(del_unused["external_refs"], 0, "{del_unused:#}");
+        assert_eq!(del_unused["certain_external_refs"], 0, "{del_unused:#}");
+
+        let blast = dossier["blast_radius"].as_array().unwrap();
+        // 1. Caller with ZERO other outgoing edges is still surfaced with real call site & target!
+        let solo_hit = blast
+            .iter()
+            .find(|b| {
+                b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("only_calls_gone"))
+            })
+            .unwrap_or_else(|| panic!("only_calls_gone dropped from blast_radius: {blast:#?}"));
+        assert_eq!(solo_hit["hop"], 1, "{solo_hit:#}");
+        assert_eq!(solo_hit["relationship"], "call", "{solo_hit:#}");
+        assert_eq!(solo_hit["at"], "src/solo.rs:4", "{solo_hit:#}");
+        assert_eq!(solo_hit["via"], "core::gone_used", "{solo_hit:#}");
+        assert_eq!(solo_hit["possible"], false, "{solo_hit:#}");
+        assert!(
+            solo_hit["via_roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "deleted"),
+            "{solo_hit:#}"
+        );
+
+        // 2. Caller that ALSO calls `unrelated` points at the exact `gone_used` line (line 6),
+        //    NOT `unrelated` (line 5) and NEVER self-depends (`via == calls_both`).
+        let mixed_hit = blast
+            .iter()
+            .find(|b| {
+                b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("calls_both"))
+            })
+            .unwrap_or_else(|| panic!("calls_both missing from blast_radius: {blast:#?}"));
+        assert_eq!(mixed_hit["hop"], 1, "{mixed_hit:#}");
+        assert_eq!(mixed_hit["relationship"], "call", "{mixed_hit:#}");
+        assert_eq!(mixed_hit["at"], "src/mixed.rs:6", "{mixed_hit:#}");
+        assert_eq!(mixed_hit["via"], "core::gone_used", "{mixed_hit:#}");
+        assert_eq!(mixed_hit["possible"], false, "{mixed_hit:#}");
+
+        // 3. Transitive 2-hop caller of deleted symbol's caller appears at hop 2.
+        let api_hit = blast
+            .iter()
+            .find(|b| {
+                b["dependent"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("endpoint"))
+            })
+            .unwrap_or_else(|| panic!("2-hop endpoint missing from blast_radius: {blast:#?}"));
+        assert_eq!(api_hit["hop"], 2, "{api_hit:#}");
+        assert_eq!(api_hit["via"], "solo::only_calls_gone", "{api_hit:#}");
+
+        // Never fabricate self-dependencies (`via == dependent.name`).
+        for item in blast {
+            let dep_name = item["dependent"]["name"].as_str().unwrap_or("");
+            let via = item["via"].as_str().unwrap_or("");
+            assert_ne!(dep_name, via, "self-dependency fabricated: {item:#}");
+        }
+    }
+
+    #[test]
+    fn review_js_barrel_coverage_does_not_mask_untested_sibling_file() {
+        let (_dir, root) = init_git_repo(&[
+            ("package.json", r#"{"devDependencies":{"vitest":"2.0.0"}}"#),
+            (
+                "src/tax.ts",
+                "export function compute(x: number): number {\n  return x * 0.1;\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "export function compute(x: number): number {\n  return x * 0.2;\n}\n",
+            ),
+            (
+                "src/orphan.ts",
+                "export function orphanWork(x: number): number {\n  return x + 1;\n}\n",
+            ),
+            ("src/index.ts", "export { compute } from './tax';\n"),
+            (
+                "src/tax.test.ts",
+                concat!(
+                    "import { describe, it, expect } from 'vitest';\n",
+                    "import { compute } from './index';\n",
+                    "describe('tax', () => {\n",
+                    "  it('computes', () => {\n",
+                    "    expect(compute(100)).toBe(10);\n",
+                    "  });\n",
+                    "});\n",
+                ),
+            ),
+        ]);
+
+        // Edit BOTH tested `src/tax.ts` (reached via barrel `src/index.ts`) AND
+        // completely untested sibling `src/orphan.ts`.
+        fs::write(
+            root.join("src/tax.ts"),
+            "export function compute(x: number): number {\n  return x * 0.15;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/orphan.ts"),
+            "export function orphanWork(x: number): number {\n  return x + 2;\n}\n",
+        )
+        .unwrap();
+
+        let (dossier, text) = review_json_and_text(&root, 2);
+        let untested_names: Vec<&str> = dossier["untested_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            untested_names.contains(&"orphanWork"),
+            "untested sibling JS/TS file was falsely masked:\n{text}\n{dossier:#}"
+        );
+        assert!(
+            !untested_names.contains(&"compute"),
+            "barrel-tested JS/TS function should be covered:\n{text}\n{dossier:#}"
+        );
+        assert!(
+            dossier["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str() == Some("npx vitest run src/tax.test.ts")),
+            "{dossier:#}"
+        );
+    }
+
+    #[test]
+    fn review_wires_dart_graph_and_flutter_dart_command_synthesis() {
+        let (_dir, root) = init_git_repo(&[
+            ("pubspec.yaml", "name: calc_app\nversion: 0.1.0\n"),
+            (
+                "lib/calc.dart",
+                "int computeTax(int cents) {\n  return cents * 10 ~/ 100;\n}\n",
+            ),
+            (
+                "lib/orphan.dart",
+                "int unusedHelper(int x) {\n  return x + 1;\n}\n",
+            ),
+            (
+                "test/calc_test.dart",
+                concat!(
+                    "import 'package:calc_app/calc.dart';\n",
+                    "void main() {\n",
+                    "  computeTax(100);\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        fs::write(
+            root.join("lib/calc.dart"),
+            "int computeTax(int cents) {\n  return cents * 12 ~/ 100;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("lib/orphan.dart"),
+            "int unusedHelper(int x) {\n  return x + 2;\n}\n",
+        )
+        .unwrap();
+
+        let (dossier, text) = review_json_and_text(&root, 2);
+        let untested: Vec<&str> = dossier["untested_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            !untested.contains(&"computeTax"),
+            "DartGraph should mark computeTax tested:\n{text}\n{dossier:#}"
+        );
+        assert!(
+            untested.contains(&"unusedHelper"),
+            "untested Dart file should stay in untested_symbols:\n{text}\n{dossier:#}"
+        );
+        assert!(
+            dossier["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str() == Some("dart test test/calc_test.dart")),
+            "{dossier:#}"
+        );
+
+        // Switching pubspec.yaml to Flutter SDK synthesizes `flutter test`.
+        fs::write(
+            root.join("pubspec.yaml"),
+            "name: calc_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let (flutter_dossier, _) = review_json_and_text(&root, 2);
+        assert!(
+            flutter_dossier["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str() == Some("flutter test test/calc_test.dart")),
+            "{flutter_dossier:#}"
+        );
+    }
+
+    #[test]
+    fn review_wires_type_graph_across_polyglot_ecosystems_and_commands() {
+        // 1. C# / Dotnet
+        {
+            let (_dir, root) = init_git_repo(&[
+                (
+                    "App.sln",
+                    concat!(
+                        "Microsoft Visual Studio Solution File, Format Version 12.00\n",
+                        "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"App\", \"App\\App.csproj\", \"{11111111-1111-1111-1111-111111111111}\"\n",
+                        "EndProject\n",
+                        "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"App.Tests\", \"App.Tests\\App.Tests.csproj\", \"{22222222-2222-2222-2222-222222222222}\"\n",
+                        "EndProject\n",
+                    ),
+                ),
+                (
+                    "App/App.csproj",
+                    "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+                ),
+                (
+                    "App.Tests/App.Tests.csproj",
+                    "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.0.0\" /></ItemGroup></Project>\n",
+                ),
+                (
+                    "App/Calculator.cs",
+                    "namespace App;\npublic class Calculator {\n    public int Add(int a, int b) {\n        return a + b;\n    }\n}\n",
+                ),
+                (
+                    "App/Orphan.cs",
+                    "namespace App;\npublic class Orphan {\n    public int Unused(int x) {\n        return x + 1;\n    }\n}\n",
+                ),
+                (
+                    "App.Tests/CalculatorTests.cs",
+                    concat!(
+                        "using App;\n",
+                        "namespace App.Tests;\n",
+                        "public class CalculatorTests {\n",
+                        "    [Fact]\n",
+                        "    public void AddsNumbers() {\n",
+                        "        var c = new Calculator();\n",
+                        "        c.Add(1, 2);\n",
+                        "    }\n",
+                        "}\n",
+                    ),
+                ),
+            ]);
+            fs::write(
+                root.join("App/Calculator.cs"),
+                "namespace App;\npublic class Calculator {\n    public int Add(int a, int b) {\n        return a + b + 0;\n    }\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("App/Orphan.cs"),
+                "namespace App;\npublic class Orphan {\n    public int Unused(int x) {\n        return x + 2;\n    }\n}\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            let untested: Vec<&str> = dossier["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert!(
+                !untested.iter().any(|n| n.ends_with("Add")),
+                "C# Calculator.Add should be covered by TypeGraph:\n{text}\n{dossier:#}"
+            );
+            assert!(
+                untested.iter().any(|n| n.ends_with("Unused")),
+                "C# Orphan.Unused should stay untested:\n{text}\n{dossier:#}"
+            );
+            assert!(
+                dossier["commands"].as_array().unwrap().iter().any(|c| {
+                    c.as_str()
+                        == Some(
+                            "dotnet test --filter 'FullyQualifiedName~App.Tests.CalculatorTests'",
+                        )
+                }),
+                "{dossier:#}"
+            );
+        }
+
+        // 2. Java / Maven
+        {
+            let (_dir, root) = init_git_repo(&[
+                (
+                    "pom.xml",
+                    "<project><artifactId>demo</artifactId></project>\n",
+                ),
+                (
+                    "src/main/java/com/acme/Calc.java",
+                    "package com.acme;\npublic class Calc {\n    public int add(int a, int b) {\n        return a + b;\n    }\n}\n",
+                ),
+                (
+                    "src/main/java/com/acme/Orphan.java",
+                    "package com.acme;\npublic class Orphan {\n    public int unused(int x) {\n        return x + 1;\n    }\n}\n",
+                ),
+                (
+                    "src/test/java/com/acme/CalcTest.java",
+                    "package com.acme;\npublic class CalcTest {\n    @Test\n    public void adds() {\n        new Calc().add(1, 2);\n    }\n}\n",
+                ),
+            ]);
+            fs::write(
+                root.join("src/main/java/com/acme/Calc.java"),
+                "package com.acme;\npublic class Calc {\n    public int add(int a, int b) {\n        return a + b + 0;\n    }\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/main/java/com/acme/Orphan.java"),
+                "package com.acme;\npublic class Orphan {\n    public int unused(int x) {\n        return x + 2;\n    }\n}\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            let untested: Vec<&str> = dossier["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert!(!untested.iter().any(|n| n.ends_with("add")), "{text}");
+            assert!(untested.iter().any(|n| n.ends_with("unused")), "{text}");
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("mvn test -Dtest=com.acme.CalcTest")),
+                "{dossier:#}"
+            );
+        }
+
+        // 3. Kotlin / Gradle
+        {
+            let (_dir, root) = init_git_repo(&[
+                ("build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
+                (
+                    "src/main/kotlin/com/acme/Calc.kt",
+                    "package com.acme\nclass Calc {\n    fun add(a: Int, b: Int): Int {\n        return a + b\n    }\n}\n",
+                ),
+                (
+                    "src/test/kotlin/com/acme/CalcTest.kt",
+                    "package com.acme\nclass CalcTest {\n    @Test\n    fun adds() {\n        Calc().add(1, 2)\n    }\n}\n",
+                ),
+            ]);
+            fs::write(
+                root.join("src/main/kotlin/com/acme/Calc.kt"),
+                "package com.acme\nclass Calc {\n    fun add(a: Int, b: Int): Int {\n        return a + b + 0\n    }\n}\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            assert!(
+                dossier["untested_symbols"].as_array().unwrap().is_empty(),
+                "{text}\n{dossier:#}"
+            );
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("gradle test --tests com.acme.CalcTest")),
+                "{dossier:#}"
+            );
+        }
+
+        // 4. PHP / PHPUnit
+        {
+            let (_dir, root) = init_git_repo(&[
+                (
+                    "phpunit.xml",
+                    "<phpunit><testsuites><testsuite name=\"unit\"><directory>tests</directory></testsuite></testsuites></phpunit>\n",
+                ),
+                (
+                    "src/Calc.php",
+                    "<?php\nnamespace Acme;\nclass Calc {\n    public function add(int $a, int $b): int {\n        return $a + $b;\n    }\n}\n",
+                ),
+                (
+                    "src/Orphan.php",
+                    "<?php\nnamespace Acme;\nclass Orphan {\n    public function unused(int $x): int {\n        return $x + 1;\n    }\n}\n",
+                ),
+                (
+                    "tests/CalcTest.php",
+                    "<?php\nnamespace Acme;\nclass CalcTest {\n    public function testAdd(): void {\n        (new Calc())->add(1, 2);\n    }\n}\n",
+                ),
+            ]);
+            fs::write(
+                root.join("src/Calc.php"),
+                "<?php\nnamespace Acme;\nclass Calc {\n    public function add(int $a, int $b): int {\n        return $a + $b + 0;\n    }\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/Orphan.php"),
+                "<?php\nnamespace Acme;\nclass Orphan {\n    public function unused(int $x): int {\n        return $x + 2;\n    }\n}\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            let untested: Vec<&str> = dossier["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert!(!untested.iter().any(|n| n.ends_with("add")), "{text}");
+            assert!(untested.iter().any(|n| n.ends_with("unused")), "{text}");
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("phpunit tests/CalcTest.php")),
+                "{dossier:#}"
+            );
+        }
+
+        // 5. Elixir / Mix
+        {
+            let (_dir, root) = init_git_repo(&[
+                ("mix.exs", "defmodule Calc.MixProject do\nend\n"),
+                (
+                    "lib/calc.ex",
+                    "defmodule Acme.Calc do\n  def add(a, b) do\n    a + b\n  end\nend\n",
+                ),
+                (
+                    "lib/orphan.ex",
+                    "defmodule Acme.Orphan do\n  def unused(x) do\n    x + 1\n  end\nend\n",
+                ),
+                (
+                    "test/calc_test.exs",
+                    "defmodule Acme.CalcTest do\n  use ExUnit.Case\n  test \"adds\" do\n    assert Acme.Calc.add(1, 2) == 3\n  end\nend\n",
+                ),
+            ]);
+            fs::write(
+                root.join("lib/calc.ex"),
+                "defmodule Acme.Calc do\n  def add(a, b) do\n    a + b + 0\n  end\nend\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("lib/orphan.ex"),
+                "defmodule Acme.Orphan do\n  def unused(x) do\n    x + 2\n  end\nend\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            let untested: Vec<&str> = dossier["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert!(!untested.iter().any(|n| n.ends_with("add")), "{text}");
+            assert!(untested.iter().any(|n| n.ends_with("unused")), "{text}");
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("mix test test/calc_test.exs")),
+                "{dossier:#}"
+            );
+        }
+
+        // 6. Swift / SwiftPM
+        {
+            let (_dir, root) = init_git_repo(&[
+                ("Package.swift", "// swift-tools-version:5.9\n"),
+                (
+                    "Sources/Calc/Calc.swift",
+                    "public struct Calc {\n    public func add(_ a: Int, _ b: Int) -> Int {\n        return a + b\n    }\n}\n",
+                ),
+                (
+                    "Sources/Calc/Orphan.swift",
+                    "public struct Orphan {\n    public func unused(_ x: Int) -> Int {\n        return x + 1\n    }\n}\n",
+                ),
+                (
+                    "Tests/CalcTests/CalcTests.swift",
+                    "import XCTest\n@testable import Calc\nfinal class CalcTests: XCTestCase {\n    func testAdd() {\n        _ = Calc().add(1, 2)\n    }\n}\n",
+                ),
+            ]);
+            fs::write(
+                root.join("Sources/Calc/Calc.swift"),
+                "public struct Calc {\n    public func add(_ a: Int, _ b: Int) -> Int {\n        return a + b + 0\n    }\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("Sources/Calc/Orphan.swift"),
+                "public struct Orphan {\n    public func unused(_ x: Int) -> Int {\n        return x + 2\n    }\n}\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            let untested: Vec<&str> = dossier["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert!(!untested.iter().any(|n| n.ends_with("add")), "{text}");
+            assert!(untested.iter().any(|n| n.ends_with("unused")), "{text}");
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("swift test --filter 'CalcTests\\.CalcTests/'")),
+                "{dossier:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_synthesizes_commands_for_nextest_and_deno() {
+        // 1. Cargo Nextest (`.config/nextest.toml`)
+        {
+            let (_dir, root) = init_git_repo(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"nx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (".config/nextest.toml", "[profile.default]\nretries = 0\n"),
+                (
+                    "src/lib.rs",
+                    concat!(
+                        "pub fn vat(c: i64) -> i64 { c / 5 }\n",
+                        "#[cfg(test)]\nmod tests {\n",
+                        "    #[test]\n    fn vat_works() { assert_eq!(super::vat(10), 2); }\n",
+                        "}\n",
+                    ),
+                ),
+            ]);
+            fs::write(
+                root.join("src/lib.rs"),
+                concat!(
+                    "pub fn vat(c: i64) -> i64 { c / 4 }\n",
+                    "#[cfg(test)]\nmod tests {\n",
+                    "    #[test]\n    fn vat_works() { assert_eq!(super::vat(12), 3); }\n",
+                    "}\n",
+                ),
+            )
+            .unwrap();
+            let (dossier, _) = review_json_and_text(&root, 2);
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("cargo nextest run tests::vat_works")),
+                "{dossier:#}"
+            );
+        }
+
+        // 2. Deno (`deno.json`, `*_test.ts` + untested sibling)
+        {
+            let (_dir, root) = init_git_repo(&[
+                ("deno.json", "{}\n"),
+                (
+                    "src/calc.ts",
+                    "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+                ),
+                (
+                    "src/orphan.ts",
+                    "export function orphan(x: number): number {\n  return x + 1;\n}\n",
+                ),
+                (
+                    "src/calc_test.ts",
+                    "import * as calc from './calc.ts';\nDeno.test('adds', () => { calc.add(1, 2); });\n",
+                ),
+            ]);
+            fs::write(
+                root.join("src/calc.ts"),
+                "export function add(a: number, b: number): number {\n  return a + b + 0;\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/orphan.ts"),
+                "export function orphan(x: number): number {\n  return x + 2;\n}\n",
+            )
+            .unwrap();
+            let (dossier, text) = review_json_and_text(&root, 2);
+            let untested: Vec<&str> = dossier["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert!(!untested.contains(&"add"), "{text}");
+            assert!(untested.contains(&"orphan"), "{text}");
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some("deno test src/calc_test.ts")),
+                "{dossier:#}"
+            );
+        }
+
+        // 3. Bun (`bunfig.toml`), Playwright (`playwright.config.ts`), Node `--test`
+        for (marker_file, marker_body, test_file, expected_cmd) in [
+            (
+                "bunfig.toml",
+                "[test]\n",
+                "src/calc.test.ts",
+                "bun test src/calc.test.ts",
+            ),
+            (
+                "playwright.config.ts",
+                "export default {};\n",
+                "src/calc.spec.ts",
+                "npx playwright test src/calc.spec.ts",
+            ),
+            (
+                "package.json",
+                r#"{"scripts":{"test":"node --test"}}"#,
+                "src/calc.test.js",
+                "node --test src/calc.test.js",
+            ),
+        ] {
+            let src_file = if test_file.ends_with(".js") {
+                "src/calc.js"
+            } else {
+                "src/calc.ts"
+            };
+            let (_dir, root) = init_git_repo(&[
+                (marker_file, marker_body),
+                (src_file, "export function add(a, b) { return a + b; }\n"),
+                (test_file, "import { add } from './calc';\nadd(1, 2);\n"),
+            ]);
+            fs::write(
+                root.join(src_file),
+                "export function add(a, b) { return a + b + 0; }\n",
+            )
+            .unwrap();
+            let (dossier, _) = review_json_and_text(&root, 2);
+            assert!(
+                dossier["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str() == Some(expected_cmd)),
+                "expected {expected_cmd:?} for {marker_file}: {dossier:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_calibrates_hubs_bridges_and_risk_against_inferred_edges() {
+        let mut files: Vec<(String, String)> = vec![
+            (
+                "Cargo.toml".into(),
+                "[package]\nname = \"noisy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".into(),
+            ),
+            (
+                "src/lib.rs".into(),
+                "pub mod model;\npub mod area1;\npub mod area2;\npub mod area3;\npub mod area4;\n"
+                    .into(),
+            ),
+            (
+                "src/model/mod.rs".into(),
+                concat!(
+                    "pub struct MyStatus(pub i32);\n",
+                    "impl MyStatus {\n",
+                    "    pub fn code(&self) -> i32 {\n",
+                    "        self.0\n",
+                    "    }\n",
+                    "}\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    use super::*;\n",
+                    "    #[test]\n",
+                    "    fn test_my_status_code() {\n",
+                    "        assert_eq!(MyStatus(200).code(), 200);\n",
+                    "    }\n",
+                    "}\n",
+                )
+                .into(),
+            ),
+        ];
+
+        // 12 files across 4 areas calling `.code()` on an unresolved receiver
+        // (resolves to `MyStatus::code` only as `inferred: true` name matches!).
+        for area in 1..=4 {
+            let mut mod_rs = String::new();
+            for idx in 1..=3 {
+                mod_rs.push_str(&format!("pub mod f{idx};\n"));
+                files.push((
+                    format!("src/area{area}/f{idx}.rs"),
+                    format!(
+                        "pub fn check_{area}_{idx}() -> i32 {{\n    let x = external_call();\n    x.code()\n}}\n"
+                    ),
+                ));
+            }
+            files.push((format!("src/area{area}/mod.rs"), mod_rs));
+        }
+
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (_dir, root) = init_git_repo(&refs);
+
+        // Modify tested `MyStatus::code` (0 certain callers, 12 possible inferred callers across 4 areas).
+        fs::write(
+            root.join("src/model/mod.rs"),
+            concat!(
+                "pub struct MyStatus(pub i32);\n",
+                "impl MyStatus {\n",
+                "    pub fn code(&self) -> i32 {\n",
+                "        self.0.max(0)\n",
+                "    }\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    #[test]\n",
+                "    fn test_my_status_code() {\n",
+                "        assert_eq!(MyStatus(200).code(), 200);\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let (dossier, text) = review_json_and_text(&root, 2);
+        let summary = &dossier["blast_radius_summary"];
+        assert!(
+            summary["possible"].as_u64().unwrap() >= 10,
+            "expected >=10 inferred blast items to test calibration:\n{text}\n{dossier:#}"
+        );
+        assert_eq!(summary["certain"], 0, "{summary:#}");
+        assert_eq!(summary["hubs_touched"], 0, "{summary:#}");
+        assert_eq!(summary["bridges_touched"], 0, "{summary:#}");
+        assert_eq!(
+            dossier["risk"], "low",
+            "inferred-only blast items must NOT trigger RiskTier::High:\n{text}\n{dossier:#}"
+        );
+        let code_sym = dossier["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"].as_str().is_some_and(|n| n.ends_with("code")))
+            .unwrap();
+        assert_eq!(code_sym["hub"], false, "{code_sym:#}");
+        assert_eq!(code_sym["bridge"], false, "{code_sym:#}");
+        assert_eq!(code_sym["in_degree"], 1, "{code_sym:#}");
+        assert_eq!(code_sym["caller_files"], 0, "{code_sym:#}");
+        assert_eq!(code_sym["caller_areas"], 0, "{code_sym:#}");
+        assert!(
+            code_sym["possible_in_degree"].as_u64().unwrap() >= 10,
+            "{code_sym:#}"
+        );
+        assert_eq!(code_sym["possible_caller_areas"], 4, "{code_sym:#}");
+        // Possible links remain visible in `blast_radius` and labeled `possible: true`.
+        let blast = dossier["blast_radius"].as_array().unwrap();
+        assert!(!blast.is_empty(), "{dossier:#}");
+        assert!(blast.iter().all(|b| b["possible"] == true), "{blast:#?}");
+        assert!(text.contains("possible call"), "{text}");
+
+        // Even when untested, 12 inferred-only callers must stay Medium (never High),
+        // with 0 certain `in_degree`, `hub == false`, and `bridge == false`.
+        fs::write(
+            root.join("src/model/mod.rs"),
+            concat!(
+                "pub struct MyStatus(pub i32);\n",
+                "impl MyStatus {\n",
+                "    pub fn code(&self) -> i32 {\n",
+                "        self.0.max(1)\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let (untested_dossier, untested_text) = review_json_and_text(&root, 2);
+        assert_eq!(
+            untested_dossier["risk"], "medium",
+            "untested non-hub with only inferred callers should be medium, not high:\n{untested_text}\n{untested_dossier:#}"
+        );
+        let untested_code = untested_dossier["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"].as_str().is_some_and(|n| n.ends_with("code")))
+            .unwrap();
+        assert_eq!(untested_code["in_degree"], 0, "{untested_code:#}");
+        assert_eq!(untested_code["hub"], false, "{untested_code:#}");
+        assert_eq!(untested_code["bridge"], false, "{untested_code:#}");
     }
 }
