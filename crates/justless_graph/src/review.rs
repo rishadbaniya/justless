@@ -26,12 +26,12 @@ use crate::impact::{
     rspec_subject_tests, strip_root, walk,
 };
 use crate::index::{Definition, Edge, Fingerprint, Index, Removed, nul_paths};
-use crate::map::{FileIndex, Section, label, language, lpa_communities, name, node, plural};
+use crate::map::{FileIndex, Section, language, lpa_communities, name, node, plural};
+use justless_core::view_util::truncate_utf8_cow;
 use justless_core::workspace::{Location, Settings, Workspace, display_path};
 use justless_reports::lockdiff::{
     SVG_FOLD_CHANGED_LINES, is_generated_path, is_lockfile_path, is_svg_path,
 };
-use justless_reports::summary::short;
 use justless_syntax::polyglot::{Grammar, Parsers};
 use justless_syntax::rust_syntax::Kind;
 
@@ -45,8 +45,36 @@ const RESERVE: usize = 25;
 const FILTERS: usize = 8;
 /// Maximum symbol name bytes in compact lines.
 const NAME_BYTES: usize = 80;
-/// The fewest hops `review` walks from a changed symbol to the tests that reach it.
-const TEST_WALK: usize = 4;
+/// Full-coverage near-hop depth walked for every changed symbol.
+const TEST_WALK_NEAR: usize = 4;
+/// Maximum hops `review` walks from a changed symbol to find reaching tests
+/// before reporting a coverage gap.
+const TEST_WALK: usize = 16;
+/// Maximum visited nodes per changed symbol during test-reachability BFS.
+const TEST_WALK_MAX_VISITED: usize = 1024;
+/// Per-node incoming fan-out cap during test-reachability BFS.
+const TEST_WALK_FAN_OUT: usize = 256;
+
+fn clip_name(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    truncate_utf8_cow(text, max_bytes)
+}
+
+fn review_label(definition: &Definition) -> String {
+    if definition.kind == "file" {
+        return format!("{} [file]", definition.location);
+    }
+    let kind = if definition.test {
+        "test"
+    } else {
+        &definition.kind
+    };
+    format!(
+        "{} [{}] {}",
+        clip_name(name(definition), NAME_BYTES),
+        kind,
+        definition.location
+    )
+}
 
 pub fn command() -> Command<'static> {
     Command::new("review")
@@ -959,82 +987,190 @@ pub fn changed_symbol_tests(index: &Index, id: usize) -> Vec<(usize, usize, bool
 
 /// Tests reaching one specific symbol `id`: returns
 /// `(test_symbol_ids, test_file_hits, non_test_reached_files)`.
+///
+/// Always explores up to `TEST_WALK_NEAR` hops for full nearby test/file
+/// coverage, then continues up to `walk_depth` (bounded by
+/// [`TEST_WALK_MAX_VISITED`]) until at least one certain test or test file is
+/// found so well-factored helpers several call layers below tests are not
+/// falsely flagged as coverage gaps.
+fn record_test(
+    found: &mut BTreeMap<usize, (bool, usize)>,
+    tid: usize,
+    hops: usize,
+    possible: bool,
+) {
+    let entry = found.entry(tid).or_insert((possible, hops));
+    *entry = (*entry).min((possible, hops));
+}
+
 fn tests_for_symbol(index: &Index, id: usize, walk_depth: usize) -> SymbolTests {
     let definitions = &index.definitions;
     let mut found = BTreeMap::<usize, (bool, usize)>::new();
-    let mut keep = |tid: usize, hops: usize, possible: bool| {
-        let entry = found.entry(tid).or_insert((possible, hops));
-        *entry = (*entry).min((possible, hops));
-    };
 
     if definitions[id].test {
-        keep(id, 0, false);
+        record_test(&mut found, id, 0, false);
     }
     for (tid, hops, inferred) in index.related_tests(id, 32) {
-        keep(tid, hops, inferred);
+        record_test(&mut found, tid, hops, inferred);
     }
 
-    let w = walk(index, &[id], walk_depth);
     let mut file_hits = BTreeMap::<String, TestFileHit>::new();
     let mut reached_files = BTreeSet::<String>::new();
     if !definitions[id].test && !is_review_test_file(&definitions[id].location.file) {
         reached_files.insert(definitions[id].location.file.clone());
     }
-    for (offset, level) in w.levels.iter().enumerate() {
-        let hops = offset + 1;
-        for reach in level {
-            match reach.dependent {
-                Dependent::Symbol(tid) if definitions[tid].test => {
-                    keep(tid, hops, reach.possible);
-                }
-                Dependent::Symbol(tid)
-                    if matches!(definitions[tid].kind.as_str(), "file" | "module")
-                        && is_review_test_file(&definitions[tid].location.file) =>
-                {
-                    let file = &definitions[tid].location.file;
-                    file_hits
-                        .entry(file.clone())
-                        .or_insert_with(|| TestFileHit {
-                            hops,
-                            possible: reach.possible,
-                            at: reach.edge.location.clone(),
-                            note: None,
-                        });
-                }
-                Dependent::Symbol(tid) => {
-                    let file = &definitions[tid].location.file;
-                    if !is_review_test_file(file) {
-                        reached_files.insert(file.clone());
+
+    let near_depth = TEST_WALK_NEAR.min(walk_depth);
+    let mut seen_symbols = HashSet::<usize>::with_capacity(32);
+    let mut seen_scopes = HashSet::<&str>::new();
+    seen_symbols.insert(id);
+    let mut frontier: Vec<(usize, bool)> = vec![(id, false)];
+    let mut visited_symbols: Vec<usize> = vec![id];
+    let mut links = HashMap::<Dependent<'_>, &Edge>::new();
+    let mut links_buf = Vec::<(Dependent<'_>, &Edge)>::new();
+    let mut next = HashMap::<Dependent<'_>, (bool, &Edge)>::new();
+
+    for hop in 1..=walk_depth {
+        if hop > near_depth {
+            let has_certain = found.values().any(|&(possible, _)| !possible)
+                || file_hits.values().any(|hit| !hit.possible);
+            if has_certain {
+                break;
+            }
+        }
+        if frontier.is_empty() {
+            break;
+        }
+        next.clear();
+        for &(curr, curr_possible) in &frontier {
+            let curr_file = &definitions[curr].location.file;
+            links.clear();
+            for edge in index.incoming(curr) {
+                let key = match edge.from {
+                    Some(from) if from != curr => Dependent::Symbol(from),
+                    Some(_) => continue,
+                    None if edge.location.file != *curr_file => {
+                        Dependent::Scope(edge.location.file.as_str())
                     }
+                    None => continue,
+                };
+                let already_seen = match key {
+                    Dependent::Symbol(sym) => seen_symbols.contains(&sym),
+                    Dependent::Scope(scope) => seen_scopes.contains(scope),
+                };
+                if already_seen {
+                    continue;
                 }
-                Dependent::Scope(file) if is_review_test_file(file) => {
-                    file_hits
-                        .entry(file.to_owned())
-                        .or_insert_with(|| TestFileHit {
-                            hops,
-                            possible: reach.possible,
-                            at: reach.edge.location.clone(),
-                            note: None,
-                        });
-                }
-                Dependent::Scope(file) => {
-                    reached_files.insert(file.to_owned());
+                let link = links.entry(key).or_insert(edge);
+                if (edge.inferred, &edge.location) < (link.inferred, &link.location) {
+                    *link = edge;
                 }
             }
+            if links.is_empty() {
+                continue;
+            }
+            links_buf.clear();
+            links_buf.extend(links.drain());
+            if links_buf.len() > TEST_WALK_FAN_OUT {
+                links_buf.sort_unstable_by(|(ka, ea), (kb, eb)| {
+                    (ea.inferred, &ea.location, *ka).cmp(&(eb.inferred, &eb.location, *kb))
+                });
+                links_buf.truncate(TEST_WALK_FAN_OUT);
+            }
+            for &(key, edge) in &links_buf {
+                let possible = curr_possible || edge.inferred;
+                if next.get(&key).is_none_or(|&(prev_poss, prev_edge)| {
+                    (possible, &edge.location) < (prev_poss, &prev_edge.location)
+                }) {
+                    next.insert(key, (possible, edge));
+                }
+            }
+        }
+
+        if next.is_empty() {
+            break;
+        }
+
+        let mut level: Vec<(Dependent<'_>, bool, &Edge)> = next
+            .drain()
+            .map(|(dep, (possible, edge))| (dep, possible, edge))
+            .collect();
+        level.sort_unstable_by(|(da, pa, ea), (db, pb, eb)| {
+            let loc_a = match *da {
+                Dependent::Symbol(sym) => (false, &definitions[sym].location),
+                Dependent::Scope(_) => (true, &ea.location),
+            };
+            let loc_b = match *db {
+                Dependent::Symbol(sym) => (false, &definitions[sym].location),
+                Dependent::Scope(_) => (true, &eb.location),
+            };
+            (*pa, loc_a, *da).cmp(&(*pb, loc_b, *db))
+        });
+
+        let seen_total = (seen_symbols.len() + seen_scopes.len()).saturating_sub(1);
+        let room = TEST_WALK_MAX_VISITED.saturating_sub(seen_total);
+        if room == 0 {
+            break;
+        }
+        let capped = level.len() > room;
+        if capped {
+            level.truncate(room);
+        }
+
+        frontier.clear();
+        for (dep, possible, edge) in level {
+            match dep {
+                Dependent::Symbol(tid) => {
+                    seen_symbols.insert(tid);
+                    visited_symbols.push(tid);
+                    if definitions[tid].test {
+                        record_test(&mut found, tid, hop, possible);
+                    } else if matches!(definitions[tid].kind.as_str(), "file" | "module")
+                        && is_review_test_file(&definitions[tid].location.file)
+                    {
+                        let file = &definitions[tid].location.file;
+                        file_hits
+                            .entry(file.clone())
+                            .or_insert_with(|| TestFileHit {
+                                hops: hop,
+                                possible,
+                                at: edge.location.clone(),
+                                note: None,
+                            });
+                    } else {
+                        let file = &definitions[tid].location.file;
+                        if !is_review_test_file(file) {
+                            reached_files.insert(file.clone());
+                        }
+                        frontier.push((tid, possible));
+                    }
+                }
+                Dependent::Scope(file) => {
+                    seen_scopes.insert(file);
+                    if is_review_test_file(file) {
+                        file_hits
+                            .entry(file.to_owned())
+                            .or_insert_with(|| TestFileHit {
+                                hops: hop,
+                                possible,
+                                at: edge.location.clone(),
+                                note: None,
+                            });
+                    } else {
+                        reached_files.insert(file.to_owned());
+                    }
+                }
+            }
+        }
+
+        if capped {
+            break;
         }
     }
 
     if definitions[id].location.file.ends_with(".rb") {
-        let mut all_ids = vec![id];
-        for level in &w.levels {
-            for reach in level {
-                if let Dependent::Symbol(dep) = reach.dependent {
-                    all_ids.push(dep);
-                }
-            }
-        }
-        for (tid, hops, inferred) in rspec_subject_tests(index, &all_ids) {
-            keep(tid, hops, inferred);
+        for (tid, hops, inferred) in rspec_subject_tests(index, &visited_symbols) {
+            record_test(&mut found, tid, hops, inferred);
         }
     }
 
@@ -1119,11 +1255,252 @@ fn has_nextest_config(workspace: &Workspace, index: &Index, package: &Path) -> b
     })
 }
 
+fn normalize_cargo_rel(path: &str) -> String {
+    let mut trimmed = path.trim();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed = trimmed.trim_end_matches('/');
+    if trimmed == "." {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn segment_glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for &pc in &p {
+        let mut next = vec![false; t.len() + 1];
+        if pc == '*' {
+            let mut any = false;
+            for j in 0..=t.len() {
+                any |= dp[j];
+                next[j] = any;
+            }
+        } else {
+            for j in 0..t.len() {
+                if dp[j] && (pc == '?' || pc == t[j]) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
+}
+
+fn cargo_glob_matches(pattern: &str, path: &str) -> bool {
+    let pat = normalize_cargo_rel(pattern);
+    let rel = normalize_cargo_rel(path);
+    if pat.is_empty() {
+        return rel.is_empty();
+    }
+    let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let r_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut dp = vec![false; r_segs.len() + 1];
+    dp[0] = true;
+    for &ps in &p_segs {
+        let mut next = vec![false; r_segs.len() + 1];
+        if ps == "**" {
+            let mut any = false;
+            for j in 0..=r_segs.len() {
+                any |= dp[j];
+                next[j] = any;
+            }
+        } else {
+            for j in 0..r_segs.len() {
+                if dp[j] && segment_glob_matches(ps, r_segs[j]) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[r_segs.len()]
+}
+
+fn parse_cargo_toml(path: &Path) -> Option<toml_edit::ImDocument<String>> {
+    let text = justless_core::text::read_regular_to_string(path).ok()?;
+    toml_edit::ImDocument::parse(text).ok()
+}
+
+fn toml_string_array(table: &toml_edit::Table, key: &str) -> Vec<String> {
+    table
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Cached Cargo workspace metadata loaded from the root `Cargo.toml` so
+/// workspace members emit `cargo test -p <pkg>` while standalone / excluded /
+/// nested-workspace crates safely fall back to `--manifest-path`.
+struct CargoWorkspaceInfo {
+    is_workspace: bool,
+    members: Vec<String>,
+    exclude: Vec<String>,
+    root_package: Option<String>,
+    member_names: HashMap<String, Option<String>>,
+    nested_workspaces: HashMap<String, bool>,
+    file_texts: HashMap<String, Option<String>>,
+}
+
+impl CargoWorkspaceInfo {
+    fn load(workspace: &Workspace, index: &Index) -> Self {
+        let mut info = Self {
+            is_workspace: false,
+            members: Vec::new(),
+            exclude: Vec::new(),
+            root_package: None,
+            member_names: HashMap::new(),
+            nested_workspaces: HashMap::new(),
+            file_texts: HashMap::new(),
+        };
+        let has_root =
+            index.files.contains_key("Cargo.toml") || workspace.root.join("Cargo.toml").is_file();
+        if !has_root {
+            return info;
+        }
+        let Some(doc) = parse_cargo_toml(&workspace.root.join("Cargo.toml")) else {
+            return info;
+        };
+        if let Some(ws_table) = doc.get("workspace").and_then(|item| item.as_table()) {
+            info.is_workspace = true;
+            info.members = toml_string_array(ws_table, "members");
+            info.exclude = toml_string_array(ws_table, "exclude");
+        }
+        info.root_package = doc
+            .get("package")
+            .and_then(|item| item.as_table())
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(|name| name.as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        info
+    }
+
+    fn has_own_workspace(&mut self, workspace: &Workspace, index: &Index, dir: &str) -> bool {
+        if let Some(&cached) = self.nested_workspaces.get(dir) {
+            return cached;
+        }
+        let manifest_rel = join_rel(dir, "Cargo.toml");
+        let is_ws = (index.files.contains_key(&manifest_rel)
+            || workspace.root.join(&manifest_rel).is_file())
+            && parse_cargo_toml(&workspace.root.join(&manifest_rel))
+                .is_some_and(|doc| doc.get("workspace").and_then(|w| w.as_table()).is_some());
+        self.nested_workspaces.insert(dir.to_owned(), is_ws);
+        is_ws
+    }
+
+    fn is_excluded(&self, rel: &str) -> bool {
+        if self.exclude.is_empty() {
+            return false;
+        }
+        let mut cur = rel;
+        loop {
+            if self.exclude.iter().any(|pat| cargo_glob_matches(pat, cur)) {
+                return true;
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => return false,
+            }
+        }
+    }
+
+    fn package_for_member(
+        &mut self,
+        workspace: &Workspace,
+        index: &Index,
+        package: &Path,
+    ) -> Option<String> {
+        if !self.is_workspace {
+            return None;
+        }
+        if package.as_os_str().is_empty() {
+            return self.root_package.clone();
+        }
+        let rel = normalize_cargo_rel(package.to_str()?);
+        if let Some(cached) = self.member_names.get(&rel) {
+            return cached.clone();
+        }
+        // Reject packages living inside a nested independent `[workspace]`,
+        // packages excluded by `[workspace].exclude`, or crates not matched by
+        // `[workspace].members`.
+        let mut parent = rel.as_str();
+        while let Some((up, _)) = parent.rsplit_once('/') {
+            if self.has_own_workspace(workspace, index, up) {
+                self.member_names.insert(rel, None);
+                return None;
+            }
+            parent = up;
+        }
+        if self.is_excluded(&rel) || !self.members.iter().any(|pat| cargo_glob_matches(pat, &rel)) {
+            self.member_names.insert(rel, None);
+            return None;
+        }
+        let manifest = workspace.root.join(&rel).join("Cargo.toml");
+        let name = parse_cargo_toml(&manifest).and_then(|doc| {
+            // A crate defining its own `[workspace]` is a nested workspace root,
+            // not a member of the outer workspace.
+            if doc.get("workspace").and_then(|w| w.as_table()).is_some() {
+                return None;
+            }
+            doc.get("package")?
+                .as_table()?
+                .get("name")?
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
+        self.member_names.insert(rel, name.clone());
+        name
+    }
+
+    fn is_parameterized_rust_test(&mut self, workspace: &Workspace, def: &Definition) -> bool {
+        let text = self
+            .file_texts
+            .entry(def.location.file.clone())
+            .or_insert_with(|| {
+                justless_core::text::read_regular_to_string(
+                    &workspace.root.join(&def.location.file),
+                )
+                .ok()
+            });
+        let Some(text) = text.as_deref() else {
+            return false;
+        };
+        let from = def.location.start.saturating_sub(1);
+        let to = def.declaration.max(def.location.start);
+        text.lines()
+            .skip(from)
+            .take(to.saturating_sub(from))
+            .any(|line| line.contains("rstest") || line.contains("test_case"))
+    }
+}
+
+fn is_valid_rust_test_path(filter: &str) -> bool {
+    !filter.is_empty()
+        && filter.split("::").all(|seg| {
+            let ident = seg.strip_prefix("r#").unwrap_or(seg);
+            is_valid_ident(ident)
+        })
+}
+
 fn cargo_cmd(
     workspace: &Workspace,
     index: &Index,
+    ws_info: &mut CargoWorkspaceInfo,
     def: &Definition,
-) -> Option<(Runner, String, String)> {
+) -> Option<(Runner, String, String, bool)> {
     let file = Path::new(&def.location.file);
     if file.extension()? != "rs" {
         return None;
@@ -1143,7 +1520,9 @@ fn cargo_cmd(
         (Runner::Cargo, "cargo test")
     };
     let mut cmd = base.to_owned();
-    if !package.as_os_str().is_empty() {
+    if let Some(pkg_name) = ws_info.package_for_member(workspace, index, package) {
+        cmd.push_str(&format!(" -p {}", quote(&pkg_name)));
+    } else if !package.as_os_str().is_empty() {
         cmd.push_str(&format!(
             " --manifest-path {}",
             quote(package.join("Cargo.toml").to_str()?)
@@ -1153,8 +1532,19 @@ fn cargo_cmd(
     let stem = relative.file_stem()?.to_str()?;
     if relative.parent() == Some(Path::new("tests")) && target.ends_with(&format!("_test_{stem}")) {
         cmd.push_str(&format!(" --test {}", quote(stem)));
+    } else if let Ok(under_tests) = relative.strip_prefix("tests")
+        && let Some(dir_name) = under_tests
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+        && under_tests.components().count() >= 2
+        && target.ends_with(&format!("_test_{dir_name}"))
+    {
+        cmd.push_str(&format!(" --test {}", quote(dir_name)));
     }
-    Some((runner, cmd, quote(filter)))
+    let exact_safe =
+        is_valid_rust_test_path(filter) && !ws_info.is_parameterized_rust_test(workspace, def);
+    Some((runner, cmd, quote(filter), exact_safe))
 }
 
 fn pytest_cmd(def: &Definition) -> Option<String> {
@@ -1816,7 +2206,9 @@ fn synthesize_commands(
     tests: &[(usize, usize, bool)],
     files: &BTreeMap<String, TestFileHit>,
 ) -> (Vec<String>, usize) {
+    let mut ws_info = CargoWorkspaceInfo::load(workspace, index);
     let mut groups = BTreeMap::<(Runner, String), Vec<String>>::new();
+    let mut cargo_exact = HashMap::<String, bool>::new();
     let mut push = |runner: Runner, prefix: String, filter: String| {
         let list = groups.entry((runner, prefix)).or_default();
         if !list.contains(&filter) {
@@ -1825,7 +2217,13 @@ fn synthesize_commands(
     };
     for &(id, _, _) in tests {
         let def = &index.definitions[id];
-        if let Some((runner, p, f)) = cargo_cmd(workspace, index, def) {
+        if let Some((runner, p, f, exact_safe)) = cargo_cmd(workspace, index, &mut ws_info, def) {
+            if runner == Runner::Cargo {
+                cargo_exact
+                    .entry(p.clone())
+                    .and_modify(|safe| *safe &= exact_safe)
+                    .or_insert(exact_safe);
+            }
             push(runner, p, f);
         } else if let Some(f) = pytest_cmd(def) {
             push(Runner::Pytest, "pytest".into(), f);
@@ -1851,6 +2249,9 @@ fn synthesize_commands(
         left += filters.len().saturating_sub(FILTERS);
         filters.truncate(FILTERS);
         match runner {
+            Runner::Cargo if cargo_exact.get(&prefix).copied().unwrap_or(false) => {
+                commands.push(format!("{prefix} -- {} --exact", filters.join(" ")));
+            }
             Runner::Cargo | Runner::Nextest if filters.len() == 1 => {
                 commands.push(format!("{prefix} {}", filters[0]));
             }
@@ -3831,7 +4232,7 @@ fn render_review_with_files(
         let status = if info.is_new { "added" } else { "modified" };
         let line = format!(
             "  {} ({}){tag_str}",
-            label(def),
+            review_label(def),
             format_delta(info.added, info.deleted)
         );
         let mut value = node(def);
@@ -3864,7 +4265,7 @@ fn render_review_with_files(
         };
         let line = format!(
             "  {} [{}] deleted from {}:{}-{} (-{}){warn}",
-            short(&del.name, NAME_BYTES),
+            clip_name(&del.name, NAME_BYTES),
             del.kind,
             display_path(&del.file),
             del.old.0,
@@ -3922,7 +4323,7 @@ fn render_review_with_files(
     for item in &blast_items {
         let (who, dep_json) = match &item.dependent {
             OwnedDependent::Symbol(id) => (
-                label(&index.definitions[*id]),
+                review_label(&index.definitions[*id]),
                 node(&index.definitions[*id]),
             ),
             OwnedDependent::Scope(file) => (
@@ -3956,7 +4357,7 @@ fn render_review_with_files(
             item.hop,
             item.relationship,
             item.location,
-            short(&item.via_name, NAME_BYTES),
+            clip_name(&item.via_name, NAME_BYTES),
         );
         blast_section.push(
             line,
@@ -3998,7 +4399,7 @@ fn render_review_with_files(
             };
             let line = format!(
                 "  ! {} ({}){tag_str} · 0 reachable tests",
-                label(def),
+                review_label(def),
                 format_delta(info.added, info.deleted)
             );
             let mut val = node(def);
@@ -4033,7 +4434,7 @@ fn render_review_with_files(
         let mut val = node(def);
         val["hops"] = json!(hops);
         val["possible"] = json!(possible);
-        tests_section.push(format!("  {} · {poss}{hop_text}", label(def)), val);
+        tests_section.push(format!("  {} · {poss}{hop_text}", review_label(def)), val);
     }
     for (file, hit) in &aggregate_test_files {
         let note = hit
@@ -4195,7 +4596,7 @@ fn render_review_with_files(
                 .iter()
                 .filter(|h| !h.whitespace_only)
                 .find_map(|h| h.context_hint.as_deref())
-                .map(|h| format!(" ({})", short(h, 40)))
+                .map(|h| format!(" ({})", clip_name(h, 40)))
                 .unwrap_or_default();
             let ws_note = if diff.whitespace_hunks > 0 {
                 format!(", {} ws folded", plural(diff.whitespace_hunks, "hunk"))
@@ -5929,5 +6330,291 @@ mod tests {
         assert_eq!(untested_code["in_degree"], 0, "{untested_code:#}");
         assert_eq!(untested_code["hub"], false, "{untested_code:#}");
         assert_eq!(untested_code["bridge"], false, "{untested_code:#}");
+    }
+
+    #[test]
+    fn review_cargo_workspace_uses_package_flag_exact_and_keeps_full_commands() {
+        let long_test_name = "this_is_a_very_long_rust_test_function_name_that_exceeds_eighty_bytes_for_display_clipping";
+        let (_dir, root) = init_git_repo(&[
+            (
+                "Cargo.toml",
+                concat!(
+                    "[workspace]\n",
+                    "members = [\".\", \"crates/*\"]\n",
+                    "exclude = [\"excluded/*\"]\n\n",
+                    "[package]\n",
+                    "name = \"ws_root\"\n",
+                    "version = \"0.1.0\"\n",
+                    "edition = \"2021\"\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn root_calc(x: i32) -> i32 { x + 1 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn root_calc_works() { assert_eq!(super::root_calc(1), 2); }\n",
+                    "}\n",
+                ),
+            ),
+            ("tests/suite/main.rs", "mod cases;\n"),
+            (
+                "tests/suite/cases.rs",
+                "#[test]\nfn suite_checks_root_calc() { assert_eq!(ws_root::root_calc(2), 3); }\n",
+            ),
+            (
+                "crates/member_a/Cargo.toml",
+                "[package]\nname = \"member_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/member_a/src/lib.rs",
+                &format!(
+                    concat!(
+                        "pub fn member_helper(x: i32) -> i32 {{ x * 2 }}\n",
+                        "#[cfg(test)]\n",
+                        "mod tests {{\n",
+                        "    #[test]\n",
+                        "    fn {name}() {{\n",
+                        "        assert_eq!(super::member_helper(3), 6);\n",
+                        "    }}\n",
+                        "}}\n",
+                    ),
+                    name = long_test_name,
+                ),
+            ),
+            (
+                "crates/member_b/Cargo.toml",
+                "[package]\nname = \"member_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/member_b/src/lib.rs",
+                concat!(
+                    "pub fn param_helper(x: i32) -> i32 { x + 5 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[rstest]\n",
+                    "    #[case(1)]\n",
+                    "    fn param_cases(#[case] v: i32) {\n",
+                    "        assert!(super::param_helper(v) > 0);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "excluded/standalone/Cargo.toml",
+                "[package]\nname = \"standalone\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "excluded/standalone/src/lib.rs",
+                concat!(
+                    "pub fn standalone_fn(x: i32) -> i32 { x + 10 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn standalone_works() { assert_eq!(super::standalone_fn(1), 11); }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        // Modify all four packages so review synthesizes commands for every case.
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "pub fn root_calc(x: i32) -> i32 { x + 2 }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[test]\n",
+                "    fn root_calc_works() { assert_eq!(super::root_calc(1), 3); }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/member_a/src/lib.rs"),
+            format!(
+                concat!(
+                    "pub fn member_helper(x: i32) -> i32 {{ x * 3 }}\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {{\n",
+                    "    #[test]\n",
+                    "    fn {name}() {{\n",
+                    "        assert_eq!(super::member_helper(3), 9);\n",
+                    "    }}\n",
+                    "}}\n",
+                ),
+                name = long_test_name,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/member_b/src/lib.rs"),
+            concat!(
+                "pub fn param_helper(x: i32) -> i32 { x + 6 }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[rstest]\n",
+                "    #[case(1)]\n",
+                "    fn param_cases(#[case] v: i32) {\n",
+                "        assert!(super::param_helper(v) > 0);\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("excluded/standalone/src/lib.rs"),
+            concat!(
+                "pub fn standalone_fn(x: i32) -> i32 { x + 11 }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[test]\n",
+                "    fn standalone_works() { assert_eq!(super::standalone_fn(1), 12); }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let (dossier, text) = review_json_and_text(&root, 2);
+        let commands: Vec<&str> = dossier["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+        // 1. Workspace member uses `-p member_a` + `--exact` and NEVER truncates the long test name!
+        let expected_member_a =
+            format!("cargo test -p member_a -- tests::{long_test_name} --exact");
+        assert!(
+            commands.contains(&expected_member_a.as_str()),
+            "expected workspace -p + --exact full command:\n{commands:#?}\n{text}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.contains("--manifest-path crates/member_a/Cargo.toml")),
+            "workspace member must not use --manifest-path: {commands:#?}"
+        );
+
+        // 2. Root workspace package uses `-p ws_root` + `--exact`, and directory integration
+        //    test uses `--test suite`.
+        assert!(
+            commands.contains(&"cargo test -p ws_root -- tests::root_calc_works --exact"),
+            "{commands:#?}"
+        );
+        assert!(
+            commands.contains(
+                &"cargo test -p ws_root --test suite -- cases::suite_checks_root_calc --exact"
+            ),
+            "{commands:#?}"
+        );
+
+        // 3. Parameterized `#[rstest]` omits `--exact` while still using `-p member_b`.
+        assert!(
+            commands.contains(&"cargo test -p member_b tests::param_cases"),
+            "parameterized rstest should omit --exact: {commands:#?}"
+        );
+
+        // 4. Excluded standalone crate falls back to `--manifest-path`.
+        assert!(
+            commands.contains(
+                &"cargo test --manifest-path excluded/standalone/Cargo.toml -- tests::standalone_works --exact"
+            ),
+            "excluded crate should fall back to --manifest-path: {commands:#?}"
+        );
+
+        // 5. Display line in `Tests` cleanly truncates >80-byte test name with `…`,
+        //    while `Run` line keeps the full untruncated filter.
+        let test_display_line = text
+            .lines()
+            .find(|line| line.contains("crates/member_a/src/lib.rs:") && line.contains("[test]"))
+            .unwrap_or_else(|| panic!("missing member_a test line:\n{text}"));
+        assert!(
+            test_display_line.contains("… [test]"),
+            "truncated display name should end with ellipsis: {test_display_line}"
+        );
+        assert!(
+            text.contains(&expected_member_a),
+            "Run section must contain full untruncated command:\n{text}"
+        );
+    }
+
+    #[test]
+    fn review_deep_test_walk_reaches_helpers_beyond_four_hops() {
+        let (_dir, root) = init_git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"deepwalk\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "fn deep_helper(x: i32) -> i32 { x + 1 }\n",
+                    "fn layer_1(x: i32) -> i32 { deep_helper(x) }\n",
+                    "fn layer_2(x: i32) -> i32 { layer_1(x) }\n",
+                    "fn layer_3(x: i32) -> i32 { layer_2(x) }\n",
+                    "fn layer_4(x: i32) -> i32 { layer_3(x) }\n",
+                    "fn layer_5(x: i32) -> i32 { layer_4(x) }\n",
+                    "pub fn layer_6(x: i32) -> i32 { layer_5(x) }\n",
+                    "pub fn orphan_helper(x: i32) -> i32 { x * 2 }\n",
+                    "#[cfg(test)]\n",
+                    "mod tests {\n",
+                    "    #[test]\n",
+                    "    fn test_top_layer() {\n",
+                    "        assert!(super::layer_6(1) > 0);\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+
+        // Modify BOTH `deep_helper` (7 hops below `test_top_layer`) and `orphan_helper` (0 tests).
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "fn deep_helper(x: i32) -> i32 { x + 2 }\n",
+                "fn layer_1(x: i32) -> i32 { deep_helper(x) }\n",
+                "fn layer_2(x: i32) -> i32 { layer_1(x) }\n",
+                "fn layer_3(x: i32) -> i32 { layer_2(x) }\n",
+                "fn layer_4(x: i32) -> i32 { layer_3(x) }\n",
+                "fn layer_5(x: i32) -> i32 { layer_4(x) }\n",
+                "pub fn layer_6(x: i32) -> i32 { layer_5(x) }\n",
+                "pub fn orphan_helper(x: i32) -> i32 { x * 3 }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    #[test]\n",
+                "    fn test_top_layer() {\n",
+                "        assert!(super::layer_6(1) > 0);\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let (dossier, text) = review_json_and_text(&root, 2);
+        let untested: Vec<&str> = dossier["untested_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(
+            !untested.iter().any(|n| n.ends_with("deep_helper")),
+            "7-hop helper should be reached by deeper TEST_WALK:\n{text}\n{dossier:#}"
+        );
+        assert!(
+            untested.iter().any(|n| n.ends_with("orphan_helper")),
+            "genuinely untested helper must remain in untested_symbols:\n{text}\n{dossier:#}"
+        );
+        let tests = dossier["tests"].as_array().unwrap();
+        assert!(
+            tests
+                .iter()
+                .any(|t| t["name"] == "tests::test_top_layer" && t["hops"] == 7),
+            "expected test_top_layer at 7 hops: {tests:#?}"
+        );
     }
 }

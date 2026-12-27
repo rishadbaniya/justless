@@ -685,6 +685,59 @@ impl Question {
             .iter()
             .any(|term| term == "test" || term == "spec")
     }
+
+    /// Whether the question explicitly targets documentation / prose files
+    /// (Markdown, README, changelog, benchmarks, guides, licenses, or `docs/`
+    /// path hints), which keeps docs at full priority and disables the top-slot
+    /// doc-diversity cap.
+    pub fn mentions_docs(&self) -> bool {
+        const DOC_WORDS: &[&str] = &[
+            "docs",
+            "documentation",
+            "readme",
+            "changelog",
+            "markdown",
+            "mdx",
+            "benchmark",
+            "benchmarks",
+            "comparison",
+            "license",
+            "contributing",
+            "guide",
+            "guides",
+            "tutorial",
+            "manual",
+            "runbook",
+            "faq",
+        ];
+        const DOC_STEMS: &[&str] = &[
+            "readme",
+            "changelog",
+            "license",
+            "contributing",
+            "agents",
+            "claude",
+        ];
+        if self
+            .words
+            .iter()
+            .any(|word| DOC_WORDS.contains(&word.text.as_str()))
+        {
+            return true;
+        }
+        self.path_hints.iter().any(|hint| {
+            let lower = hint.to_ascii_lowercase();
+            lower.ends_with(".md")
+                || lower.ends_with(".markdown")
+                || lower.ends_with(".mdx")
+                || lower.split('/').any(|part| part == "docs" || part == "doc")
+                || lower
+                    .rsplit('/')
+                    .next()
+                    .map(|name| name.split('.').next().unwrap_or(name))
+                    .is_some_and(|stem| DOC_STEMS.contains(&stem))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -849,6 +902,28 @@ mod tests {
                 .unwrap()
                 .mentions_tests()
         );
+        assert!(
+            !Question::parse("how does proxy sticky compaction avoid prompt cache drift")
+                .unwrap()
+                .mentions_docs()
+        );
+        assert!(
+            !Question::parse("how are doc comments extracted")
+                .unwrap()
+                .mentions_docs()
+        );
+        for doc_q in [
+            "README quick start",
+            "benchmarks token savings",
+            "CHANGELOG release history",
+            "docs/reference.md options",
+            "check comparison guide",
+        ] {
+            assert!(
+                Question::parse(doc_q).unwrap().mentions_docs(),
+                "expected mentions_docs for: {doc_q}"
+            );
+        }
     }
 
     #[test]

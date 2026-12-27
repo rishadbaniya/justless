@@ -19,6 +19,17 @@ pub const WEIGHTS: [f64; FIELDS] = [4.0, 3.5, 3.0, 1.0, 0.5];
 pub const NORMALIZE: [f64; FIELDS] = [0.3, 0.5, 0.6, 0.75, 0.3];
 const SATURATION: f64 = 1.2;
 const TEST_PRIOR: f64 = 0.6;
+/// Mild doc prior for non-doc questions: keeps docs above plain text/config
+/// (`0.80`) while letting strong code definitions compete cleanly with prose.
+const DOC_PRIOR: f64 = 0.82;
+/// Top result slots protected against Markdown docs crowding out all code hits.
+pub const DOC_TOP_WINDOW: usize = 3;
+/// Maximum Markdown docs allowed in [`DOC_TOP_WINDOW`] when competitive code
+/// hits exist and the question does not ask for docs.
+pub const DOC_TOP_MAX: usize = 1;
+/// Minimum ratio of a code hit's score to a deferred doc's score required to
+/// promote that code hit into [`DOC_TOP_WINDOW`].
+pub const COMPETITIVE_CODE_RATIO: f64 = 0.50;
 
 /// A segment and which of its files are live.
 pub struct Part<'a> {
@@ -108,12 +119,23 @@ pub fn coordination(matched: usize, terms: usize) -> f64 {
 }
 
 /// The prior of a chunk: data files and logs rank low, tests lower unless asked for.
+#[cfg(test)]
 pub fn prior(class: Class, test: bool, tests_wanted: bool) -> f64 {
-    let prior = class.prior();
-    if test && !tests_wanted {
-        prior * TEST_PRIOR
+    prior_for(class, test, tests_wanted, true)
+}
+
+/// The prior of a chunk for a question: docs keep full weight when asked for
+/// and take a mild `DOC_PRIOR` otherwise so prose does not drown out code.
+pub fn prior_for(class: Class, test: bool, tests_wanted: bool, docs_wanted: bool) -> f64 {
+    let base = if class == Class::Doc && !docs_wanted {
+        DOC_PRIOR
     } else {
-        prior
+        class.prior()
+    };
+    if test && !tests_wanted {
+        base * TEST_PRIOR
+    } else {
+        base
     }
 }
 
@@ -291,6 +313,7 @@ pub fn score(parts: &[Part], question: &Question) -> Result<Scores> {
     let stats = stats(parts);
     let terms = question.terms.len();
     let tests_wanted = question.mentions_tests();
+    let docs_wanted = question.mentions_docs();
     let all_live: Vec<bool> = parts
         .iter()
         .map(|part| {
@@ -377,7 +400,7 @@ pub fn score(parts: &[Part], question: &Question) -> Result<Scores> {
             };
             let score = sums[index][chunk_id as usize]
                 * coordination(usize::from(count), terms)
-                * prior(class, row.test(), tests_wanted)
+                * prior_for(class, row.test(), tests_wanted, docs_wanted)
                 * boost;
             if score > 0.0 {
                 scored.push(Scored {
@@ -433,13 +456,63 @@ impl Slots {
 /// `overlaps` with an already-chosen item is absorbed into `merged` instead
 /// of taking another slot.
 pub fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
-    mut items: Vec<T>,
+    items: Vec<T>,
     limit: usize,
     compare: impl Fn(&T, &T) -> Ordering,
     file: impl Fn(&T) -> K,
     copy: impl Fn(&T) -> Option<C>,
     overlaps: impl Fn(&T, &T) -> bool,
 ) -> Vec<Picked<T>> {
+    select_impl(
+        items,
+        limit,
+        compare,
+        file,
+        copy,
+        overlaps,
+        None::<(&dyn Fn(&T) -> bool, &dyn Fn(&T) -> bool, &dyn Fn(&T) -> f64)>,
+    )
+}
+
+/// Like [`select`], while capping `Doc` items to at most [`DOC_TOP_MAX`] in
+/// the first [`DOC_TOP_WINDOW`] results whenever competitive `Code` items exist
+/// (`code.score >= COMPETITIVE_CODE_RATIO * deferred_doc.score`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_with_doc_cap<T: Copy, K: Eq + Hash, C: Eq + Hash>(
+    items: Vec<T>,
+    limit: usize,
+    compare: impl Fn(&T, &T) -> Ordering,
+    file: impl Fn(&T) -> K,
+    copy: impl Fn(&T) -> Option<C>,
+    overlaps: impl Fn(&T, &T) -> bool,
+    is_doc: impl Fn(&T) -> bool,
+    is_code: impl Fn(&T) -> bool,
+    score_of: impl Fn(&T) -> f64,
+) -> Vec<Picked<T>> {
+    let cap = (limit >= 2).then_some((
+        &is_doc as &dyn Fn(&T) -> bool,
+        &is_code as &dyn Fn(&T) -> bool,
+        &score_of as &dyn Fn(&T) -> f64,
+    ));
+    select_impl(items, limit, compare, file, copy, overlaps, cap)
+}
+
+type DocCap<'a, T> = (
+    &'a dyn Fn(&T) -> bool,
+    &'a dyn Fn(&T) -> bool,
+    &'a dyn Fn(&T) -> f64,
+);
+
+fn select_impl<T: Copy, K: Eq + Hash, C: Eq + Hash>(
+    mut items: Vec<T>,
+    limit: usize,
+    compare: impl Fn(&T, &T) -> Ordering,
+    file: impl Fn(&T) -> K,
+    copy: impl Fn(&T) -> Option<C>,
+    overlaps: impl Fn(&T, &T) -> bool,
+    doc_cap: Option<DocCap<'_, T>>,
+) -> Vec<Picked<T>> {
+    let top_window = DOC_TOP_WINDOW.min(limit);
     let mut window = limit.saturating_mul(4).max(32);
     loop {
         let take = window.min(items.len());
@@ -453,6 +526,11 @@ pub fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
         let mut per_file = HashMap::<K, Slots>::with_capacity(limit);
         let mut copies = HashMap::<C, usize>::with_capacity(limit);
         let mut chosen = Vec::<Picked<T>>::with_capacity(limit);
+        let mut top_docs = 0usize;
+        let mut displaced_doc_score: Option<f64> = None;
+        let mut competitive_code_seen = 0usize;
+        let mut needed_code = 0usize;
+
         for item in &items[..take] {
             let key = copy(item);
             if let Some(&index) = key.as_ref().and_then(|key| copies.get(key)) {
@@ -472,8 +550,17 @@ pub fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
                 chosen[index].merged.push(*item);
                 continue;
             }
-            // Once full, the rest of the window is read only for copies and overlaps.
-            if chosen.len() == limit {
+            // Once full, keep scanning only for copies/overlaps OR for
+            // competitive code hits needed to diversify a doc-crowded top window.
+            let need_extra_code = chosen.len() >= limit
+                && doc_cap.is_some_and(|(_, is_code, score_of)| {
+                    displaced_doc_score.is_some_and(|doc_score| {
+                        competitive_code_seen < needed_code
+                            && is_code(item)
+                            && score_of(item) >= doc_score * COMPETITIVE_CODE_RATIO
+                    })
+                });
+            if chosen.len() >= limit && !need_extra_code {
                 continue;
             }
             let slots = per_file.entry(file_key).or_default();
@@ -483,6 +570,24 @@ pub fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
                 if let Some(key) = key {
                     copies.insert(key, index);
                 }
+                if let Some((is_doc, is_code, score_of)) = doc_cap {
+                    if index < top_window {
+                        if is_doc(item) {
+                            top_docs += 1;
+                            if top_docs > DOC_TOP_MAX && displaced_doc_score.is_none() {
+                                displaced_doc_score = Some(score_of(item));
+                                needed_code = top_window.saturating_sub(DOC_TOP_MAX);
+                            }
+                        } else if is_code(item) {
+                            competitive_code_seen += 1;
+                        }
+                    } else if let Some(doc_score) = displaced_doc_score
+                        && is_code(item)
+                        && score_of(item) >= doc_score * COMPETITIVE_CODE_RATIO
+                    {
+                        competitive_code_seen += 1;
+                    }
+                }
                 chosen.push(Picked {
                     item: *item,
                     copies: Vec::new(),
@@ -490,11 +595,100 @@ pub fn select<T: Copy, K: Eq + Hash, C: Eq + Hash>(
                 });
             }
         }
-        if chosen.len() == limit || take == items.len() {
-            return chosen;
+        let still_seeking_code = doc_cap.is_some_and(|(_, _, score_of)| {
+            displaced_doc_score.is_some_and(|doc_score| {
+                competitive_code_seen < needed_code
+                    && score_of(&items[take - 1]) >= doc_score * COMPETITIVE_CODE_RATIO
+            })
+        });
+        if (chosen.len() >= limit && !still_seeking_code) || take == items.len() {
+            let Some((is_doc, is_code, score_of)) = doc_cap else {
+                chosen.truncate(limit);
+                return chosen;
+            };
+            if displaced_doc_score.is_none() {
+                chosen.truncate(limit);
+                return chosen;
+            }
+            return diversify_top_docs(chosen, limit, top_window, is_doc, is_code, score_of);
         }
         window = window.saturating_mul(4);
     }
+}
+
+/// Reorders `picked` (already deduplicated in descending score order) so at
+/// most [`DOC_TOP_MAX`] docs occupy the first `top_window` slots when
+/// competitive code items exist, preserving exact score order everywhere else.
+fn diversify_top_docs<T: Copy>(
+    picked: Vec<Picked<T>>,
+    limit: usize,
+    top_window: usize,
+    is_doc: &dyn Fn(&T) -> bool,
+    is_code: &dyn Fn(&T) -> bool,
+    score_of: &dyn Fn(&T) -> f64,
+) -> Vec<Picked<T>> {
+    let mut top = Vec::<Picked<T>>::with_capacity(top_window);
+    let mut deferred = Vec::<(usize, Picked<T>)>::new();
+    let mut rest = Vec::<(usize, Picked<T>)>::new();
+    let mut top_docs = 0usize;
+    let mut first_deferred_doc_score: Option<f64> = None;
+
+    for (idx, entry) in picked.into_iter().enumerate() {
+        if top.len() < top_window {
+            let doc = is_doc(&entry.item);
+            if doc {
+                if top_docs < DOC_TOP_MAX {
+                    top_docs += 1;
+                    top.push(entry);
+                } else {
+                    if first_deferred_doc_score.is_none() {
+                        first_deferred_doc_score = Some(score_of(&entry.item));
+                    }
+                    deferred.push((idx, entry));
+                }
+            } else if let Some(doc_score) = first_deferred_doc_score {
+                if is_code(&entry.item)
+                    && score_of(&entry.item) >= doc_score * COMPETITIVE_CODE_RATIO
+                {
+                    top.push(entry);
+                } else {
+                    deferred.push((idx, entry));
+                }
+            } else {
+                top.push(entry);
+            }
+        } else {
+            rest.push((idx, entry));
+        }
+    }
+
+    // Merge deferred items and remaining items back in exact original score order.
+    let mut tail = Vec::with_capacity(deferred.len() + rest.len());
+    let (mut di, mut ri) = (0, 0);
+    let mut d_iter = deferred.into_iter().peekable();
+    let mut r_iter = rest.into_iter().peekable();
+    while let (Some(&(d_idx, _)), Some(&(r_idx, _))) = (d_iter.peek(), r_iter.peek()) {
+        if d_idx < r_idx {
+            tail.push(d_iter.next().unwrap().1);
+            di += 1;
+        } else {
+            tail.push(r_iter.next().unwrap().1);
+            ri += 1;
+        }
+    }
+    let _ = (di, ri);
+    tail.extend(d_iter.map(|(_, e)| e));
+    tail.extend(r_iter.map(|(_, e)| e));
+
+    let mut result = Vec::with_capacity(limit.min(top.len() + tail.len()));
+    result.extend(top);
+    for entry in tail {
+        if result.len() == limit {
+            break;
+        }
+        result.push(entry);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -816,5 +1010,81 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(files, ["a.rs", "b.rs", "c.rs"]);
         assert_eq!(chosen[0].merged.len(), 2);
+    }
+
+    #[test]
+    fn doc_prior_and_top_doc_cap_prevent_crowding_while_preserving_doc_queries() {
+        // Prior hierarchy for non-doc questions: Code > Doc > Text > Test > Data.
+        assert!(
+            prior_for(Class::Code, false, false, false)
+                > prior_for(Class::Doc, false, false, false)
+        );
+        assert!(
+            prior_for(Class::Doc, false, false, false)
+                > prior_for(Class::Text, false, false, false)
+        );
+        assert_eq!(
+            prior_for(Class::Doc, false, false, true),
+            prior_for(Class::Code, false, false, true)
+        );
+
+        // (score, file, is_doc, is_code)
+        let items = vec![
+            (10.0, "docs/a.md", true, false),
+            (9.5, "docs/b.md", true, false),
+            (9.0, "docs/c.md", true, false),
+            (8.0, "src/one.rs", false, true),
+            (7.5, "src/two.rs", false, true),
+            (7.0, "src/three.rs", false, true),
+        ];
+        fn pick(list: Vec<(f64, &'static str, bool, bool)>, limit: usize) -> Vec<&'static str> {
+            let compare = |left: &(f64, &str, bool, bool), right: &(f64, &str, bool, bool)| {
+                right.0.total_cmp(&left.0).then(left.1.cmp(right.1))
+            };
+            select_with_doc_cap(
+                list,
+                limit,
+                compare,
+                |item| item.1,
+                |_| None::<usize>,
+                |_, _| false,
+                |item| item.2,
+                |item| item.3,
+                |item| item.0,
+            )
+            .into_iter()
+            .map(|p| p.item.1)
+            .collect()
+        }
+
+        // Top 3 caps docs to 1 and promotes competitive code hits, even with limit = 3.
+        assert_eq!(
+            pick(items.clone(), 3),
+            ["docs/a.md", "src/one.rs", "src/two.rs"]
+        );
+        // Remaining docs follow in exact original score order after the top 3.
+        assert_eq!(
+            pick(items, 6),
+            [
+                "docs/a.md",
+                "src/one.rs",
+                "src/two.rs",
+                "docs/b.md",
+                "docs/c.md",
+                "src/three.rs"
+            ]
+        );
+
+        // Non-competitive code hits (< 50% of deferred doc) never displace docs.
+        let doc_dominant = vec![
+            (10.0, "docs/a.md", true, false),
+            (9.5, "docs/b.md", true, false),
+            (9.0, "docs/c.md", true, false),
+            (2.0, "src/weak.rs", false, true),
+        ];
+        assert_eq!(
+            pick(doc_dominant, 4),
+            ["docs/a.md", "docs/b.md", "docs/c.md", "src/weak.rs"]
+        );
     }
 }

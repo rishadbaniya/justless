@@ -153,37 +153,65 @@ struct Candidate {
     score: f64,
 }
 
-/// Ranks chunks for `question`, refreshing the lookup store first.
-pub fn rank(workspace: &Workspace, question: &str, options: &Options) -> Result<Ranking> {
-    let (ranking, _, _) = rank_with_routes(workspace, question, options)?;
-    Ok(ranking)
+struct RankedLookup {
+    ranking: Ranking,
+    index: Option<Index>,
+    route_handlers: Vec<usize>,
+    graph_seeds: Vec<Hit>,
 }
 
+/// Ranks chunks for `question`, refreshing the lookup store first.
+pub fn rank(workspace: &Workspace, question: &str, options: &Options) -> Result<Ranking> {
+    Ok(rank_with_routes_and_seeds(workspace, question, options, false)?.ranking)
+}
+
+#[cfg(test)]
 fn rank_with_routes(
     workspace: &Workspace,
     raw_question: &str,
     options: &Options,
 ) -> Result<(Ranking, Option<Index>, Vec<usize>)> {
+    let ranked = rank_with_routes_and_seeds(workspace, raw_question, options, false)?;
+    Ok((ranked.ranking, ranked.index, ranked.route_handlers))
+}
+
+fn rank_with_routes_and_seeds(
+    workspace: &Workspace,
+    raw_question: &str,
+    options: &Options,
+    need_graph_seeds: bool,
+) -> Result<RankedLookup> {
     let question =
         Question::parse(raw_question).ok_or_else(|| anyhow!("enter a question or keywords"))?;
     let loaded = store::load(workspace, options.logs)?;
     // Postings are read only while scoring, so damage there shows up here.
-    let mut ranking = match rank_in(workspace, &loaded, &question, options) {
-        Err(error) if segment::is_corrupt(&error) => {
-            drop(loaded);
-            eprintln!("lookup index was damaged and has been rebuilt");
-            let loaded = store::rebuild(workspace, options.logs)?;
-            rank_in(workspace, &loaded, &question, options)?
-        }
-        result => result?,
-    };
+    let (mut ranking, graph_seeds) =
+        match rank_in(workspace, &loaded, &question, options, need_graph_seeds) {
+            Err(error) if segment::is_corrupt(&error) => {
+                drop(loaded);
+                eprintln!("lookup index was damaged and has been rebuilt");
+                let loaded = store::rebuild(workspace, options.logs)?;
+                rank_in(workspace, &loaded, &question, options, need_graph_seeds)?
+            }
+            result => result?,
+        };
     let Some(route_query) = parse_route_query(raw_question) else {
-        return Ok((ranking, None, Vec::new()));
+        return Ok(RankedLookup {
+            ranking,
+            index: None,
+            route_handlers: Vec::new(),
+            graph_seeds,
+        });
     };
     let Ok(index) = Index::open(workspace) else {
-        return Ok((ranking, None, Vec::new()));
+        return Ok(RankedLookup {
+            ranking,
+            index: None,
+            route_handlers: Vec::new(),
+            graph_seeds,
+        });
     };
-    let matched_handlers = apply_route_boost(
+    let route_handlers = apply_route_boost(
         workspace,
         &index,
         &route_query,
@@ -191,7 +219,12 @@ fn rank_with_routes(
         options.limit,
         &mut ranking,
     );
-    Ok((ranking, Some(index), matched_handlers))
+    Ok(RankedLookup {
+        ranking,
+        index: Some(index),
+        route_handlers,
+        graph_seeds,
+    })
 }
 
 /// Parsed HTTP endpoint intent from a lookup query such as `"POST /api/orders"`,
@@ -1189,12 +1222,45 @@ fn trace_for_lookup(
     graph::trace_in(index, question, &trace_hits)
 }
 
+/// Merges ranked hits with extra code-symbol graph seeds (deduplicated by
+/// `(file, start, end)`) so `--graph` traces the queried code subsystem cleanly
+/// even when docs occupy slots in `ranking.hits` or `--limit` is small.
+fn merge_graph_seeds(hits: &[Hit], extra: &[Hit]) -> Vec<Hit> {
+    if extra.is_empty() {
+        return hits.to_vec();
+    }
+    let mut merged = hits.to_vec();
+    let mut seen = HashSet::<(&str, usize, usize)>::new();
+    for hit in hits {
+        if hit.source == Source::Code {
+            seen.insert((
+                hit.location.file.as_str(),
+                hit.location.start,
+                hit.location.end,
+            ));
+        }
+    }
+    for seed in extra {
+        if seed.source == Source::Code
+            && seen.insert((
+                seed.location.file.as_str(),
+                seed.location.start,
+                seed.location.end,
+            ))
+        {
+            merged.push(seed.clone());
+        }
+    }
+    merged
+}
+
 fn rank_in(
     workspace: &Workspace,
     loaded: &store::Loaded,
     question: &Question,
     options: &Options,
-) -> Result<Ranking> {
+    need_graph_seeds: bool,
+) -> Result<(Ranking, Vec<Hit>)> {
     let mut groups = vec![
         loaded
             .source
@@ -1267,7 +1333,10 @@ fn rank_in(
     };
     let mut total = 0;
     let mut chosen = Vec::<Picked<Candidate>>::new();
+    let mut graph_seeds = Vec::<Hit>::new();
     let mut logs = None;
+    let docs_wanted = question.mentions_docs();
+    let tests_wanted = question.mentions_tests();
     // Log scores use their own statistics, so logs are not ranked against
     // source. The few best log windows come first, because they were asked
     // for, and take no places from source results.
@@ -1284,14 +1353,78 @@ fn rank_in(
             .collect::<Vec<_>>();
         total += candidates.len();
         if group != LOGS {
-            chosen.extend(score::select(
-                candidates,
-                options.limit,
-                compare,
-                contents,
-                copy,
-                overlaps,
-            ));
+            if need_graph_seeds {
+                let code_only: Vec<Candidate> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        let segment = groups[candidate.group][candidate.part].segment;
+                        let row = segment.row(candidate.chunk);
+                        row.class() == Class::Code
+                            && (!row.test() || tests_wanted)
+                            && segment.kind(&row) != "file"
+                    })
+                    .collect();
+                let picked_seeds = score::select(code_only, 10, compare, contents, copy, overlaps);
+                graph_seeds.extend(picked_seeds.into_iter().map(|picked| {
+                    let candidate = picked.item;
+                    let segment = groups[candidate.group][candidate.part].segment;
+                    let row = segment.row(candidate.chunk);
+                    let file_path = segment.files()[row.file as usize].clone();
+                    let kind = if row.test() {
+                        "test".to_owned()
+                    } else {
+                        segment.kind(&row).to_owned()
+                    };
+                    Hit {
+                        source: Source::Code,
+                        location: Location {
+                            file: file_path,
+                            start: row.start as usize,
+                            end: row.end as usize,
+                        },
+                        run: None,
+                        status: None,
+                        kind,
+                        name: segment.name(&row).to_owned(),
+                        score: candidate.score,
+                        lines: Vec::new(),
+                        bytes: None,
+                        same: Vec::new(),
+                    }
+                }));
+            }
+            if docs_wanted {
+                chosen.extend(score::select(
+                    candidates,
+                    options.limit,
+                    compare,
+                    contents,
+                    copy,
+                    overlaps,
+                ));
+            } else {
+                let is_doc = |candidate: &Candidate| {
+                    let segment = groups[candidate.group][candidate.part].segment;
+                    segment.row(candidate.chunk).class() == Class::Doc
+                };
+                let is_code = |candidate: &Candidate| {
+                    let segment = groups[candidate.group][candidate.part].segment;
+                    let row = segment.row(candidate.chunk);
+                    row.class() == Class::Code && (!row.test() || tests_wanted)
+                };
+                chosen.extend(score::select_with_doc_cap(
+                    candidates,
+                    options.limit,
+                    compare,
+                    contents,
+                    copy,
+                    overlaps,
+                    is_doc,
+                    is_code,
+                    |candidate| candidate.score,
+                ));
+            }
             continue;
         }
         let stream = |candidate: &Candidate| logs::parse_key(file(candidate).0).map(|key| key.1);
@@ -1408,15 +1541,18 @@ fn rank_in(
             unmatched.push(word.text.clone());
         }
     }
-    Ok(Ranking {
-        hits,
-        total,
-        matched,
-        unmatched,
-        truncated: question.truncated,
-        justless: workspace.invocation(),
-        logs,
-    })
+    Ok((
+        Ranking {
+            hits,
+            total,
+            matched,
+            unmatched,
+            truncated: question.truncated,
+            justless: workspace.invocation(),
+            logs,
+        },
+        graph_seeds,
+    ))
 }
 /// Source text by file for a lookup's hits, read within `max_file_bytes` as the
 /// index read it, so a file that grew since, or a named pipe, is not read whole.
@@ -2102,11 +2238,18 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         limit,
         logs: matches.is_present("logs"),
     };
-    let (ranking, cached_index, route_handlers) = rank_with_routes(workspace, &question, &options)?;
     let explicit_graph = matches.is_present("graph");
-    let graph_paths = if explicit_graph || graph::is_relational_question(&question) {
+    let want_graph = explicit_graph || graph::is_relational_question(&question);
+    let RankedLookup {
+        ranking,
+        index: cached_index,
+        route_handlers,
+        graph_seeds,
+    } = rank_with_routes_and_seeds(workspace, &question, &options, want_graph)?;
+    let graph_paths = if want_graph {
+        let seed_hits = merge_graph_seeds(&ranking.hits, &graph_seeds);
         if cached_index.is_none() && route_handlers.is_empty() && !explicit_graph {
-            Some(graph::trace(workspace, &question, &ranking.hits)?)
+            Some(graph::trace(workspace, &question, &seed_hits)?)
         } else {
             let index = match cached_index {
                 Some(index) => index,
@@ -2115,7 +2258,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
             Some(trace_for_lookup(
                 &index,
                 &question,
-                &ranking.hits,
+                &seed_hits,
                 &route_handlers,
                 explicit_graph,
             ))
@@ -2830,5 +2973,174 @@ export class OrderService {
 
         // Ordinary identifier lookups never build the code graph index.
         assert!(!workspace.state.join("index.json").exists());
+    }
+
+    #[test]
+    fn doc_crowding_is_capped_for_code_queries_but_not_explicit_doc_queries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"billingapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("src/lib.rs", "pub mod gateway;\npub mod idempotency;\n");
+        // Three verbose Markdown docs repeating the user's exact English phrasing.
+        write(
+            "docs/benchmarks.md",
+            concat!(
+                "### Billing gateway idempotency replay and duplicate charge benchmarks\n",
+                "Billing gateway idempotency replay avoids duplicate invoice charges.\n",
+                "Measuring billing gateway idempotency replay and duplicate charge overhead.\n",
+            ),
+        );
+        write(
+            "docs/reference.md",
+            concat!(
+                "### Billing gateway idempotency replay to avoid duplicate charges\n",
+                "The billing gateway idempotency replay layer avoids duplicate invoice charges.\n",
+            ),
+        );
+        write(
+            "docs/comparison.md",
+            concat!(
+                "### Billing gateway idempotency replay vs duplicate invoice charges\n",
+                "Idempotency replay in the billing gateway avoids duplicate charges cleanly.\n",
+            ),
+        );
+        // Concise implementation code that actually implements the feature.
+        write(
+            "src/gateway.rs",
+            concat!(
+                "use crate::idempotency::IdempotencyStore;\n",
+                "/// Billing gateway state preventing duplicate invoice charges via idempotency replay.\n",
+                "pub struct BillingGateway {\n",
+                "    pub store: IdempotencyStore,\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/idempotency.rs",
+            concat!(
+                "/// Idempotency replay store preventing duplicate invoice charges.\n",
+                "pub struct IdempotencyStore;\n",
+                "/// Replays prior billing responses to avoid duplicate invoice charges.\n",
+                "pub fn replay_idempotent_charge(_store: &IdempotencyStore) {}\n",
+            ),
+        );
+        // A doc-only topic with no real code implementation.
+        write(
+            "docs/onboarding.md",
+            "# Onboarding checklist\nComplete badge provisioning and payroll enrollment.\n",
+        );
+        write(
+            "docs/handbook.md",
+            "# Team handbook\nBadge provisioning and payroll enrollment steps.\n",
+        );
+        write(
+            "docs/policies.md",
+            "# Office policies\nPayroll enrollment and badge provisioning FAQ.\n",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+
+        // 1. Implementation query with --limit 3: at most 1 doc in top 3, and code hits surface!
+        let impl_q = "how does billing gateway idempotency replay avoid duplicate invoice charges";
+        let top3 = rank(
+            &workspace,
+            impl_q,
+            &Options {
+                limit: 3,
+                logs: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(top3.hits.len(), 3);
+        let docs_in_top3 = top3.hits.iter().filter(|h| h.source == Source::Doc).count();
+        let code_in_top3 = top3
+            .hits
+            .iter()
+            .filter(|h| h.source == Source::Code)
+            .count();
+        assert!(
+            docs_in_top3 <= 1,
+            "docs should not crowd out top 3: {:?}",
+            top3.hits
+                .iter()
+                .map(|h| (&h.source, &h.location.file, h.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(code_in_top3 >= 2, "expected >= 2 code hits in top 3");
+
+        // 2. Explicit doc query keeps docs ranked on top without doc capping.
+        let doc_q = "benchmarks billing gateway idempotency replay duplicate charges";
+        let doc_rank = rank(
+            &workspace,
+            doc_q,
+            &Options {
+                limit: 3,
+                logs: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(doc_rank.hits[0].source, Source::Doc);
+        assert_eq!(doc_rank.hits[0].location.file, "docs/benchmarks.md");
+
+        // 3. Doc-only query keeps all 3 matching docs in top 3.
+        let doc_only = rank(
+            &workspace,
+            "badge provisioning payroll enrollment",
+            &Options {
+                limit: 3,
+                logs: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            doc_only
+                .hits
+                .iter()
+                .filter(|h| h.source == Source::Doc)
+                .count(),
+            3
+        );
+
+        // 4. Graph seed augmentation feeds top code symbols cleanly into `trace_for_lookup`
+        //    even under `--limit 1`.
+        let RankedLookup {
+            ranking: limited,
+            index: cached_index,
+            route_handlers,
+            graph_seeds,
+        } = rank_with_routes_and_seeds(
+            &workspace,
+            impl_q,
+            &Options {
+                limit: 1,
+                logs: false,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(graph_seeds.len() >= 2, "expected code graph seeds");
+        let merged = merge_graph_seeds(&limited.hits, &graph_seeds);
+        let index = match cached_index {
+            Some(i) => i,
+            None => Index::open(&workspace).unwrap(),
+        };
+        let paths = trace_for_lookup(&index, impl_q, &merged, &route_handlers, true);
+        assert!(
+            !paths.is_empty(),
+            "expected graph paths between BillingGateway and IdempotencyStore/replay_idempotent_charge"
+        );
     }
 }

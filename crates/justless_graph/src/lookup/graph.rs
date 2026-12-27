@@ -25,6 +25,31 @@ const MAX_HOPS: usize = 5;
 const MAX_SIDE_CANDIDATES: usize = 6;
 /// Maximum distinct connecting paths returned in a single lookup response.
 const MAX_PATHS: usize = 3;
+/// Incoming edge count above which a symbol is treated as an ultra-high-degree
+/// infrastructure hub (e.g. `Workspace`, `Location`) and excluded as an
+/// intermediate reverse-bridge node.
+const MEGA_HUB_IN_DEGREE: usize = 64;
+/// Incoming edge count above which an intermediate node incurs a soft generic
+/// hub penalty so lower-degree domain bridges win.
+const SOFT_HUB_IN_DEGREE: usize = 16;
+/// Universal utility / context / error type names discouraged as intermediate
+/// bridge nodes even in smaller repositories.
+const GENERIC_BRIDGE_NAMES: &[&str] = &[
+    "Workspace",
+    "Error",
+    "Result",
+    "Display",
+    "Context",
+    "Config",
+    "Settings",
+    "Location",
+    "Logger",
+    "Log",
+];
+
+fn is_generic_bridge_name(tail: &str) -> bool {
+    GENERIC_BRIDGE_NAMES.contains(&tail)
+}
 
 static RELATIONAL_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
@@ -171,6 +196,7 @@ pub struct GraphPath {
     pub steps: Vec<StepInfo>,
     nodes: Vec<usize>,
     pair_score: f64,
+    generic_hub_hops: u8,
 }
 
 use justless_core::view_util::contains_ascii_ci as contains_ascii_case_insensitive;
@@ -474,8 +500,9 @@ fn pick_diverse(index: &Index, mut scored: Vec<(usize, f64)>, limit: usize) -> V
     let mut seen_files = BTreeSet::new();
     let mut overflow = Vec::new();
     for item in scored {
-        let file = index.definitions[item.0].location.file.as_str();
-        if seen_files.insert(file) {
+        let def = &index.definitions[item.0];
+        let file = def.location.file.as_str();
+        if def.kind != "file" && !def.test && seen_files.insert(file) {
             picked.push(item);
             if picked.len() == limit {
                 return picked;
@@ -493,7 +520,8 @@ fn pick_diverse(index: &Index, mut scored: Vec<(usize, f64)>, limit: usize) -> V
     picked
 }
 
-type PathCost = (u8, u8, u8, u8);
+/// `(hub_penalty_hops, inferred, file_hops, reverses, hops, intermediate_degree_sum)`
+type PathCost = (u8, u8, u8, u8, u8, u16);
 type HeapItem = Reverse<(PathCost, usize)>;
 
 /// Dense generation-stamped Dijkstra scratch buffers reused across all endpoint
@@ -507,18 +535,40 @@ struct SearchScratch<'a> {
     heap: BinaryHeap<HeapItem>,
     edges_buf: Vec<&'a Edge>,
     neighbors_buf: Vec<(usize, &'a Edge, bool)>,
+    in_deg: Vec<u32>,
+    mega_hub: Vec<bool>,
+    generic_hub: Vec<bool>,
 }
 
 impl<'a> SearchScratch<'a> {
-    fn new(node_count: usize) -> Self {
+    fn new(index: &Index) -> Self {
+        let node_count = index.definitions.len();
+        let mut in_deg = Vec::with_capacity(node_count);
+        let mut mega_hub = Vec::with_capacity(node_count);
+        let mut generic_hub = Vec::with_capacity(node_count);
+        for (id, def) in index.definitions.iter().enumerate() {
+            let deg = index.incoming(id).count();
+            in_deg.push(deg.min(u32::MAX as usize) as u32);
+            let is_mega = deg > MEGA_HUB_IN_DEGREE
+                || (node_count >= 40 && deg >= 16 && deg.saturating_mul(5) >= node_count);
+            mega_hub.push(is_mega);
+            let short = map::name(def);
+            let tail = short.rsplit("::").next().unwrap_or(short);
+            let is_generic =
+                is_mega || deg > SOFT_HUB_IN_DEGREE || (deg >= 4 && is_generic_bridge_name(tail));
+            generic_hub.push(is_generic);
+        }
         Self {
             seen_epoch: vec![0; node_count],
             epoch: 0,
-            best_cost: vec![(0, 0, 0, 0); node_count],
+            best_cost: vec![(0, 0, 0, 0, 0, 0); node_count],
             prev: vec![None; node_count],
             heap: BinaryHeap::with_capacity(64),
             edges_buf: Vec::with_capacity(32),
             neighbors_buf: Vec::with_capacity(32),
+            in_deg,
+            mega_hub,
+            generic_hub,
         }
     }
 
@@ -543,9 +593,21 @@ impl<'a> SearchScratch<'a> {
         steps
     }
 
+    fn generic_hub_hops(&self, nodes: &[usize]) -> u8 {
+        if nodes.len() <= 2 {
+            return 0;
+        }
+        nodes[1..nodes.len() - 1]
+            .iter()
+            .filter(|&&id| self.generic_hub[id])
+            .count()
+            .min(u8::MAX as usize) as u8
+    }
+
     /// Bounded directed shortest path from `start` to `end` (up to `MAX_HOPS`),
-    /// minimizing `(inferred_count, file_hops, hops)` so exact symbol-level calls
-    /// beat guessed links and generic file-import detours.
+    /// avoiding mega-hub intermediates, minimizing `(mega_hubs, inferred_count,
+    /// file_hops, hops, intermediate_degree_sum)` so exact domain-level calls
+    /// beat guessed links, generic file-import detours and utility hubs.
     fn directed_path(
         &mut self,
         index: &'a Index,
@@ -557,11 +619,13 @@ impl<'a> SearchScratch<'a> {
         }
         let epoch = self.next_epoch();
         self.seen_epoch[start] = epoch;
-        self.best_cost[start] = (0, 0, 0, 0);
+        self.best_cost[start] = (0, 0, 0, 0, 0, 0);
         self.prev[start] = None;
-        self.heap.push(Reverse(((0, 0, 0, 0), start)));
+        self.heap.push(Reverse(((0, 0, 0, 0, 0, 0), start)));
 
-        while let Some(Reverse((cost @ (inferred, file_hops, hops, _), node))) = self.heap.pop() {
+        while let Some(Reverse((cost @ (hub_hops, inferred, file_hops, _, hops, deg_sum), node))) =
+            self.heap.pop()
+        {
             if self.seen_epoch[node] == epoch && self.best_cost[node] < cost {
                 continue;
             }
@@ -575,7 +639,10 @@ impl<'a> SearchScratch<'a> {
             self.edges_buf
                 .extend(index.outgoing(node).filter(|e| e.to != node));
             self.edges_buf.sort_by_key(|e| {
+                let intermediate = e.to != end;
                 (
+                    intermediate && self.mega_hub[e.to],
+                    intermediate && self.generic_hub[e.to],
                     e.inferred,
                     index.definitions[e.to].kind == "file",
                     kind_rank(e.kind),
@@ -584,12 +651,21 @@ impl<'a> SearchScratch<'a> {
                 )
             });
             for &edge in &self.edges_buf {
-                let is_file_hop = edge.to != end && index.definitions[edge.to].kind == "file";
+                let intermediate = edge.to != end;
+                let is_mega = intermediate && self.mega_hub[edge.to];
+                let is_file_hop = intermediate && index.definitions[edge.to].kind == "file";
+                let deg_pen = if intermediate {
+                    self.in_deg[edge.to].min(255) as u16
+                } else {
+                    0
+                };
                 let next_cost = (
+                    hub_hops + u8::from(is_mega),
                     inferred + u8::from(edge.inferred),
                     file_hops + u8::from(is_file_hop),
-                    hops + 1,
                     0,
+                    hops + 1,
+                    deg_sum.saturating_add(deg_pen),
                 );
                 if self.seen_epoch[edge.to] != epoch || next_cost < self.best_cost[edge.to] {
                     self.seen_epoch[edge.to] = epoch;
@@ -602,9 +678,11 @@ impl<'a> SearchScratch<'a> {
         None
     }
 
-    /// Bounded undirected fallback shortest path (up to `MAX_HOPS`), minimizing
-    /// `(inferred_count, file_hops, reverse_count, hops)` and labeling reversed
-    /// edges.
+    /// Bounded undirected fallback shortest path (up to `MAX_HOPS`), filtering
+    /// out ultra-high-degree mega-hubs as intermediate bridges (`A -> MegaHub <- B`)
+    /// while still permitting mega-hubs as explicit `start`/`end` endpoints,
+    /// and minimizing `(generic_hubs, inferred_count, file_hops, reverse_count,
+    /// hops, intermediate_degree_sum)`.
     fn undirected_path(
         &mut self,
         index: &'a Index,
@@ -616,12 +694,14 @@ impl<'a> SearchScratch<'a> {
         }
         let epoch = self.next_epoch();
         self.seen_epoch[start] = epoch;
-        self.best_cost[start] = (0, 0, 0, 0);
+        self.best_cost[start] = (0, 0, 0, 0, 0, 0);
         self.prev[start] = None;
-        self.heap.push(Reverse(((0, 0, 0, 0), start)));
+        self.heap.push(Reverse(((0, 0, 0, 0, 0, 0), start)));
 
-        while let Some(Reverse((cost @ (inferred, file_hops, reverses, hops), node))) =
-            self.heap.pop()
+        while let Some(Reverse((
+            cost @ (hub_hops, inferred, file_hops, reverses, hops, deg_sum),
+            node,
+        ))) = self.heap.pop()
         {
             if self.seen_epoch[node] == epoch && self.best_cost[node] < cost {
                 continue;
@@ -644,7 +724,9 @@ impl<'a> SearchScratch<'a> {
                     })),
             );
             self.neighbors_buf.sort_by_key(|&(target, e, rev)| {
+                let intermediate = target != end;
                 (
+                    intermediate && self.generic_hub[target],
                     e.inferred,
                     index.definitions[target].kind == "file",
                     rev,
@@ -654,12 +736,26 @@ impl<'a> SearchScratch<'a> {
                 )
             });
             for &(target, edge, reverse) in &self.neighbors_buf {
-                let is_file_hop = target != end && index.definitions[target].kind == "file";
+                let intermediate = target != end;
+                // Never bounce through ultra-high-degree infrastructure hubs as
+                // intermediate bridges (e.g. `A -> Workspace <- B`).
+                if intermediate && self.mega_hub[target] {
+                    continue;
+                }
+                let is_generic = intermediate && self.generic_hub[target];
+                let is_file_hop = intermediate && index.definitions[target].kind == "file";
+                let deg_pen = if intermediate {
+                    self.in_deg[target].min(255) as u16
+                } else {
+                    0
+                };
                 let next_cost = (
+                    hub_hops + u8::from(is_generic),
                     inferred + u8::from(edge.inferred),
                     file_hops + u8::from(is_file_hop),
                     reverses + u8::from(reverse),
                     hops + 1,
+                    deg_sum.saturating_add(deg_pen),
                 );
                 if self.seen_epoch[target] != epoch || next_cost < self.best_cost[target] {
                     self.seen_epoch[target] = epoch;
@@ -678,6 +774,7 @@ fn build_graph_path(
     start_id: usize,
     raw_steps: Vec<(&Edge, bool)>,
     pair_score: f64,
+    generic_hub_hops: u8,
 ) -> GraphPath {
     let mut nodes = Vec::with_capacity(raw_steps.len() + 1);
     nodes.push(start_id);
@@ -727,6 +824,7 @@ fn build_graph_path(
         steps,
         nodes,
         pair_score,
+        generic_hub_hops,
     }
 }
 
@@ -818,9 +916,16 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
             let scored: Vec<(usize, f64)> = pool
                 .into_iter()
                 .map(|id| {
-                    let s = hit_ranks
+                    let def = &index.definitions[id];
+                    let mut s = hit_ranks
                         .get(&id)
                         .map_or(1.0, |&(rank, score)| score + 1.0 / (1.0 + rank as f64));
+                    if def.kind == "file" {
+                        s *= 0.25;
+                    }
+                    if def.test {
+                        s *= 0.6;
+                    }
                     (id, s)
                 })
                 .collect();
@@ -837,7 +942,7 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
     // Prefer cross-file pairs first, falling back to same-file pairs if none connect.
     let mut found = Vec::<GraphPath>::new();
     let mut seen_routes = BTreeSet::<Vec<usize>>::new();
-    let mut scratch = SearchScratch::new(index.definitions.len());
+    let mut scratch = SearchScratch::new(index);
 
     for allow_same_file in [false, true] {
         if allow_same_file && !found.is_empty() {
@@ -849,14 +954,20 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
             if same_file != allow_same_file {
                 continue;
             }
+            let make_path =
+                |scratch: &SearchScratch<'_>, start_id: usize, steps: Vec<(&Edge, bool)>| {
+                    let mut path = build_graph_path(index, start_id, steps, pair_score, 0);
+                    path.generic_hub_hops = scratch.generic_hub_hops(&path.nodes);
+                    path
+                };
             let path = if let Some(steps) = scratch.directed_path(index, src, dst) {
-                Some(build_graph_path(index, src, steps, pair_score))
+                Some(make_path(&scratch, src, steps))
             } else if let Some(steps) = scratch.directed_path(index, dst, src) {
-                Some(build_graph_path(index, dst, steps, pair_score))
+                Some(make_path(&scratch, dst, steps))
             } else {
                 scratch
                     .undirected_path(index, src, dst)
-                    .map(|steps| build_graph_path(index, src, steps, pair_score))
+                    .map(|steps| make_path(&scratch, src, steps))
             };
             if let Some(graph_path) = path
                 && seen_routes.insert(graph_path.nodes.clone())
@@ -880,13 +991,15 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
             .any(|chain| is_contiguous_subsequence(&candidate.nodes, chain))
     });
 
-    // Rank: directed paths first, cross-file / cross-language connections ahead
-    // of same-file hops, stronger endpoint match, exact edges, then fewer hops.
+    // Rank: directed paths first, non-hub paths ahead of generic-hub bridges,
+    // cross-file / cross-language connections ahead of same-file hops,
+    // stronger endpoint match, exact edges, then fewer hops.
     found.sort_by(|a, b| {
         let a_same_file = a.start.file == a.end.file;
         let b_same_file = b.start.file == b.end.file;
         (!a.directed)
             .cmp(&(!b.directed))
+            .then(a.generic_hub_hops.cmp(&b.generic_hub_hops))
             .then(a_same_file.cmp(&b_same_file))
             .then((!a.cross_language).cmp(&(!b.cross_language)))
             .then_with(|| b.pair_score.total_cmp(&a.pair_score))
@@ -1169,5 +1282,191 @@ mod tests {
             b"ordinary query",
             b"CONNECT"
         ));
+    }
+
+    #[test]
+    fn mega_hubs_are_filtered_as_intermediate_bridges_but_allowed_as_endpoints() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        };
+
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"hubtest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "pub mod workspace;\npub mod alpha;\npub mod beta;\npub mod gamma;\npub mod sticky;\npub mod callers;\n",
+        );
+        write("src/workspace.rs", "pub struct Workspace;\n");
+        write("src/sticky.rs", "pub struct StickyCache;\n");
+        write(
+            "src/alpha.rs",
+            concat!(
+                "use crate::workspace::Workspace;\n",
+                "use crate::sticky::StickyCache;\n",
+                "pub struct AlphaShared {\n",
+                "    pub ws: Workspace,\n",
+                "    pub sticky: StickyCache,\n",
+                "}\n",
+            ),
+        );
+        // `beta` ONLY shares `Workspace` with `alpha` — zero domain link!
+        write(
+            "src/beta.rs",
+            "use crate::workspace::Workspace;\npub fn beta_stats(_ws: &Workspace) {}\n",
+        );
+        // `gamma` shares BOTH `Workspace` (declared first!) and `StickyCache` with `alpha`.
+        write(
+            "src/gamma.rs",
+            concat!(
+                "use crate::workspace::Workspace;\n",
+                "use crate::sticky::StickyCache;\n",
+                "pub fn gamma_compact(_ws: &Workspace, _sticky: &StickyCache) {}\n",
+            ),
+        );
+        // Give `Workspace` > 64 incoming references so it is an ultra-high-degree mega-hub.
+        let mut callers = String::from("use crate::workspace::Workspace;\n");
+        for i in 0..70 {
+            callers.push_str(&format!("pub fn caller_{i}(_ws: &Workspace) {{}}\n"));
+        }
+        write("src/callers.rs", &callers);
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let index = Index::open(&workspace).unwrap();
+
+        // 1. Unrelated symbols sharing ONLY mega-hub `Workspace` must NOT emit
+        //    an `AlphaShared -> Workspace <- beta_stats` bridge path.
+        let no_bridge_rank = crate::lookup::rank(
+            &workspace,
+            "how does AlphaShared connect to beta_stats?",
+            &crate::lookup::Options {
+                limit: 8,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let no_bridge = trace_in(
+            &index,
+            "how does AlphaShared connect to beta_stats?",
+            &no_bridge_rank.hits,
+        );
+        assert!(
+            no_bridge.is_empty(),
+            "mega-hub Workspace should not act as intermediate bridge: {no_bridge:?}"
+        );
+
+        // 2. When a real domain bridge (`StickyCache`) exists alongside `Workspace`,
+        //    BFS chooses `StickyCache` and never bounces through `Workspace`.
+        let domain_rank = crate::lookup::rank(
+            &workspace,
+            "how does AlphaShared connect to gamma_compact?",
+            &crate::lookup::Options {
+                limit: 8,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let domain = trace_in(
+            &index,
+            "how does AlphaShared connect to gamma_compact?",
+            &domain_rank.hits,
+        );
+        assert_eq!(domain.len(), 1, "{domain:?}");
+        assert_eq!(domain[0].hops, 2, "{domain:?}");
+        assert!(
+            domain[0].steps[0].to.name.ends_with("StickyCache"),
+            "expected domain bridge StickyCache, got: {domain:?}"
+        );
+
+        // 3. Explicit query targeting `Workspace` STILL finds direct 1-hop edges
+        //    to `Workspace` as a seed/endpoint!
+        let explicit_rank = crate::lookup::rank(
+            &workspace,
+            "how does AlphaShared connect to Workspace?",
+            &crate::lookup::Options {
+                limit: 8,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let explicit = trace_in(
+            &index,
+            "how does AlphaShared connect to Workspace?",
+            &explicit_rank.hits,
+        );
+        assert!(!explicit.is_empty(), "explicit mega-hub endpoint must work");
+        assert!(explicit[0].directed, "{explicit:?}");
+        assert_eq!(explicit[0].hops, 1, "{explicit:?}");
+        assert!(explicit[0].end.name.ends_with("Workspace"), "{explicit:?}");
+    }
+
+    #[test]
+    fn generic_utility_type_loses_to_domain_bridge_in_small_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"smallutil\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "pub mod err;\npub mod ticket;\npub mod sender;\npub mod receiver;\npub mod extra;\n",
+        );
+        write("src/err.rs", "pub struct Error;\n");
+        write("src/ticket.rs", "pub struct Ticket;\n");
+        write(
+            "src/sender.rs",
+            "use crate::err::Error;\nuse crate::ticket::Ticket;\npub fn send_job(_e: Error, _t: Ticket) {}\n",
+        );
+        write(
+            "src/receiver.rs",
+            "use crate::err::Error;\nuse crate::ticket::Ticket;\npub fn recv_job(_e: Error, _t: Ticket) {}\n",
+        );
+        write(
+            "src/extra.rs",
+            "use crate::err::Error;\npub fn a(_e: Error) {}\npub fn b(_e: Error) {}\npub fn c(_e: Error) {}\n",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let index = Index::open(&workspace).unwrap();
+        let ranking = crate::lookup::rank(
+            &workspace,
+            "how does send_job connect to recv_job?",
+            &crate::lookup::Options {
+                limit: 8,
+                logs: false,
+            },
+        )
+        .unwrap();
+        let paths = trace_in(
+            &index,
+            "how does send_job connect to recv_job?",
+            &ranking.hits,
+        );
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(
+            paths[0].steps[0].to.name.ends_with("Ticket"),
+            "expected domain type Ticket over generic Error: {paths:?}"
+        );
     }
 }
