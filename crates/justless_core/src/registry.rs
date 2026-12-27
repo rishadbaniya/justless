@@ -398,6 +398,19 @@ mod tests {
         }
     }
 
+    /// `touch_at` and `forget_at` intentionally never wait on `projects.lock`.
+    /// While sibling tests spawn child processes (`mkfifo`, etc.), a forked
+    /// child can briefly inherit the lock descriptor until `exec`, so a write
+    /// that must land retries briefly instead of flaking.
+    fn lands(mut op: impl FnMut() -> bool) -> bool {
+        (0..100).any(|_| {
+            op() || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                false
+            }
+        })
+    }
+
     #[test]
     fn touch_and_read_prune_deleted_projects_preserve_valid_and_enforce_cap() {
         let dir = TempDir::new().unwrap();
@@ -412,8 +425,8 @@ mod tests {
         }
 
         let t0 = 1_700_000_000_000;
-        assert!(touch_at(&reg_dir, &valid_a, t0));
-        assert!(touch_at(&reg_dir, &stale_temp, t0 + 10));
+        assert!(lands(|| touch_at(&reg_dir, &valid_a, t0)));
+        assert!(lands(|| touch_at(&reg_dir, &stale_temp, t0 + 10)));
         assert_eq!(projects_in(&reg_dir).len(), 2);
 
         // Delete the temporary project; read-only `projects_in` drops it immediately
@@ -423,7 +436,7 @@ mod tests {
         assert_eq!(read_only.len(), 1);
         assert_eq!(read_only[0].root, valid_a);
 
-        assert!(touch_at(&reg_dir, &valid_b, t0 + 20));
+        assert!(lands(|| touch_at(&reg_dir, &valid_b, t0 + 20)));
         let on_disk = load(&reg_dir).projects;
         assert_eq!(on_disk.len(), 2);
         assert_eq!(on_disk[0].root, valid_b);
@@ -444,7 +457,7 @@ mod tests {
         assert_eq!(many.last().unwrap().used_ms, t0 + 25);
 
         // `forget_at` removes the target and keeps valid peers intact.
-        assert!(forget_at(&reg_dir, &valid_a));
+        assert!(lands(|| forget_at(&reg_dir, &valid_a)));
         let after_forget = load(&reg_dir).projects;
         assert_eq!(after_forget.len(), 1);
         assert_eq!(after_forget[0].root, valid_b);
