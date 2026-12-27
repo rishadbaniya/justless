@@ -29,7 +29,7 @@ use justless_core::view_util::tabular::{
 use justless_core::view_util::{
     any_eq_ascii_ci, decimal_digits, row_elision_line as elision_line,
     row_elision_line_len as elision_line_len,
-    starts_with_ascii_ci as starts_with_ignore_ascii_case,
+    starts_with_ascii_ci as starts_with_ignore_ascii_case, stdout_tag,
 };
 
 /// Largest stdout payload inspected by this module (matches `jsonview::LIMIT`).
@@ -59,6 +59,8 @@ const MAX_TIER2_ANOMALIES: usize = 12;
 enum TableKind {
     AsciiGrid,
     PsqlAligned,
+    PsqlVertical,
+    MysqlVertical,
     UnicodeBox,
     UnicodeAligned,
     MarkdownPipe,
@@ -79,7 +81,28 @@ struct ParsedTable<'a> {
     headers: Vec<Cow<'a, str>>,
     col_types: Option<Vec<Cow<'a, str>>>,
     rows: Vec<ParsedRow<'a>>,
+    /// Inclusive 1-based ending line number per row for multi-line vertical
+    /// records (`psql \x`, `mysql \G`); `None` for single-line horizontal rows.
+    row_end_lines: Option<Vec<usize>>,
     footers: Vec<Cow<'a, str>>,
+}
+
+impl ParsedTable<'_> {
+    #[inline]
+    fn is_vertical(&self) -> bool {
+        matches!(
+            self.kind,
+            TableKind::PsqlVertical | TableKind::MysqlVertical
+        )
+    }
+
+    #[inline]
+    fn row_end_line(&self, idx: usize) -> usize {
+        self.row_end_lines
+            .as_ref()
+            .and_then(|ends| ends.get(idx).copied())
+            .unwrap_or(self.rows[idx].line_no)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +191,9 @@ fn parse_table(stdout: &str) -> Option<ParsedTable<'_>> {
         return None;
     }
 
-    parse_unicode_box(slice)
+    parse_psql_vertical(slice)
+        .or_else(|| parse_mysql_vertical(slice))
+        .or_else(|| parse_unicode_box(slice))
         .or_else(|| parse_ascii_grid(slice))
         .or_else(|| parse_markdown_pipe(slice))
         .or_else(|| parse_psql_aligned(slice))
@@ -1022,6 +1047,7 @@ fn parse_ascii_grid<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
         headers,
         col_types,
         rows,
+        row_end_lines: None,
         footers,
     })
 }
@@ -1590,6 +1616,7 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
         headers,
         col_types,
         rows,
+        row_end_lines: None,
         footers,
     })
 }
@@ -1735,6 +1762,7 @@ fn parse_aligned_table<'a>(
         headers,
         col_types: None,
         rows,
+        row_end_lines: None,
         footers,
     })
 }
@@ -1961,6 +1989,7 @@ fn parse_markdown_pipe<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> 
         headers,
         col_types: None,
         rows,
+        row_end_lines: None,
         footers,
     })
 }
@@ -2228,6 +2257,7 @@ fn parse_simple_underlined<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'
         headers,
         col_types: None,
         rows,
+        row_end_lines: None,
         footers,
     })
 }
@@ -2375,6 +2405,502 @@ fn parse_whitespace_aligned<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<
         headers,
         col_types: None,
         rows,
+        row_end_lines: None,
+        footers,
+    })
+}
+
+// --- Parser 7: Expanded Vertical Record Display (`psql \x` & `mysql \G`) ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsqlVerticalStyle {
+    delim: char,
+    boxed: bool,
+}
+
+fn is_valid_vertical_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.contains(['\t', '\n', '\r', '{', '}', '[', ']', '|', '│'])
+        && !key.ends_with(['.', '!', '?'])
+}
+
+/// Parse a `psql \x` record header banner (`-[ RECORD N ]----+----`,
+/// `+-[ RECORD N ]----+----+`, `─[ RECORD N ]────┼────`,
+/// `┌─[ RECORD N ]───┬───┐`, or `├─[ RECORD N ]───┼───┤`).
+fn parse_psql_record_header(body: &str, is_first: bool) -> Option<(usize, PsqlVerticalStyle)> {
+    // Fast-path guard: every `psql \x` record banner contains `[ RECORD `.
+    if !body.contains("[ RECORD ") {
+        return None;
+    }
+
+    // 1. Boxed ASCII (`+-[ RECORD N ]----+----+`)
+    if let Some(after_open) = body.strip_prefix("+-[ RECORD ") {
+        let (num_str, rest) = after_open.split_once(" ]")?;
+        let rec_no = parse_positive_record_no(num_str)?;
+        let inner = rest.strip_suffix('+')?;
+        if inner.is_empty() || !inner.bytes().all(|b| b == b'-' || b == b'+') {
+            return None;
+        }
+        return Some((
+            rec_no,
+            PsqlVerticalStyle {
+                delim: '|',
+                boxed: true,
+            },
+        ));
+    }
+
+    // 2. Unboxed ASCII (`-[ RECORD N ]----+----` or `-[ RECORD N ]----`)
+    if let Some(after_open) = body.strip_prefix("-[ RECORD ") {
+        let (num_str, rest) = after_open.split_once(" ]")?;
+        let rec_no = parse_positive_record_no(num_str)?;
+        if !rest.bytes().all(|b| b == b'-' || b == b'+') {
+            return None;
+        }
+        return Some((
+            rec_no,
+            PsqlVerticalStyle {
+                delim: '|',
+                boxed: false,
+            },
+        ));
+    }
+
+    // 3. Unboxed Unicode (`─[ RECORD N ]────┼────`)
+    if let Some(after_bar) = body.strip_prefix('─').or_else(|| body.strip_prefix('━'))
+        && let Some(after_open) = after_bar.strip_prefix("[ RECORD ")
+    {
+        let (num_str, rest) = after_open.split_once(" ]")?;
+        let rec_no = parse_positive_record_no(num_str)?;
+        if !rest
+            .chars()
+            .all(|c| is_h_bar(c) || is_mid_joint(c) || is_top_joint(c))
+        {
+            return None;
+        }
+        return Some((
+            rec_no,
+            PsqlVerticalStyle {
+                delim: '│',
+                boxed: false,
+            },
+        ));
+    }
+
+    // 4. Boxed Unicode (`┌─[ RECORD 1 ]───┬───┐` / `├─[ RECORD 2 ]───┼───┤`)
+    let mut chars = body.chars();
+    let first = chars.next()?;
+    let last = chars.next_back()?;
+    let outer_ok = if is_first {
+        is_top_left(first) && is_top_right(last)
+    } else {
+        is_mid_left(first) && is_mid_right(last)
+    };
+    if outer_ok {
+        let inner = &body[first.len_utf8()..body.len() - last.len_utf8()];
+        let after_bar = inner.trim_start_matches(is_h_bar);
+        if after_bar.len() < inner.len()
+            && let Some(after_open) = after_bar.strip_prefix("[ RECORD ")
+            && let Some((num_str, rest)) = after_open.split_once(" ]")
+            && let Some(rec_no) = parse_positive_record_no(num_str)
+            && !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| is_h_bar(c) || is_top_joint(c) || is_mid_joint(c))
+        {
+            return Some((
+                rec_no,
+                PsqlVerticalStyle {
+                    delim: '│',
+                    boxed: true,
+                },
+            ));
+        }
+    }
+
+    None
+}
+
+fn parse_positive_record_no(num_str: &str) -> Option<usize> {
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = num_str.parse().ok()?;
+    (n >= 1).then_some(n)
+}
+
+fn is_psql_vertical_bottom_border(body: &str, style: PsqlVerticalStyle) -> bool {
+    if !style.boxed {
+        return false;
+    }
+    if style.delim == '|' {
+        parse_ascii_border(body).is_some_and(|b| b.ncols() == 2)
+    } else {
+        parse_unicode_border(body, is_bot_left, is_bot_joint, is_bot_right)
+            .is_some_and(|b| b.ncols() == 2)
+    }
+}
+
+fn parse_psql_vertical_field<'a>(
+    body: &'a str,
+    style: PsqlVerticalStyle,
+) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
+    let inner = if style.boxed {
+        body.strip_prefix(style.delim)?.strip_suffix(style.delim)?
+    } else {
+        body
+    };
+    let (raw_key, raw_val) = inner.split_once(style.delim)?;
+    // Reject psql wrapped/multi-line value continuations (`      | line 2` or
+    // `      +` flush against the separator) by requiring a non-empty key cell.
+    if raw_key.contains('\t') {
+        return None;
+    }
+    let key = raw_key.trim_matches(' ');
+    if !is_valid_vertical_key(key) {
+        return None;
+    }
+    let val = raw_val.trim_matches(' ');
+    // Reject psql multi-line explicit continuation marker (`+` or `↵` at EOL of value
+    // when immediately followed by a blank-key continuation; also rejected on next line).
+    Some((Cow::Borrowed(key), Cow::Borrowed(val)))
+}
+
+fn parse_psql_vertical<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
+    let mut titles: Vec<Cow<'a, str>> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let raw = lines[idx].text;
+        if is_blank(raw) {
+            idx += 1;
+            continue;
+        }
+        let trimmed = trim_horizontal_end(raw);
+        let indent = leading_spaces(trimmed);
+        let body = &trimmed[indent..];
+        if parse_psql_record_header(body, true).is_some() {
+            break;
+        }
+        if titles.len() >= MAX_META_LINES || !is_valid_title_line(raw, false) {
+            return None;
+        }
+        titles.push(Cow::Borrowed(raw.trim()));
+        idx += 1;
+    }
+
+    if idx >= lines.len() {
+        return None;
+    }
+    let first_trimmed = trim_horizontal_end(lines[idx].text);
+    let indent = leading_spaces(first_trimmed);
+    let (first_rec_no, style) = parse_psql_record_header(&first_trimmed[indent..], true)?;
+    if first_rec_no != 1 {
+        return None;
+    }
+
+    let mut headers: Vec<Cow<'a, str>> = Vec::new();
+    let mut rows: Vec<ParsedRow<'a>> = Vec::new();
+    let mut row_end_lines: Vec<usize> = Vec::new();
+    let mut closed_box = !style.boxed;
+
+    let mut cur_start_line = lines[idx].line_no;
+    let mut cur_end_line = cur_start_line;
+    let mut cur_keys: Vec<Cow<'a, str>> = Vec::new();
+    let mut cur_vals: Vec<Cow<'a, str>> = Vec::new();
+    let mut expected_rec_no = 1usize;
+    let mut in_record = true;
+    idx += 1;
+
+    let finish_record = |headers: &mut Vec<Cow<'a, str>>,
+                         rows: &mut Vec<ParsedRow<'a>>,
+                         row_end_lines: &mut Vec<usize>,
+                         cur_start_line: usize,
+                         cur_end_line: usize,
+                         cur_keys: &mut Vec<Cow<'a, str>>,
+                         cur_vals: &mut Vec<Cow<'a, str>>|
+     -> Option<()> {
+        if cur_keys.len() < MIN_COLS {
+            return None;
+        }
+        if headers.is_empty() {
+            *headers = std::mem::take(cur_keys);
+        } else {
+            if cur_keys.as_slice() != headers.as_slice() {
+                return None;
+            }
+            cur_keys.clear();
+        }
+        rows.push(ParsedRow {
+            line_no: cur_start_line,
+            cells: std::mem::take(cur_vals),
+        });
+        row_end_lines.push(cur_end_line);
+        Some(())
+    };
+
+    while idx < lines.len() {
+        let raw = lines[idx].text;
+        if is_blank(raw) {
+            break;
+        }
+        let trimmed = trim_horizontal_end(raw);
+        if leading_spaces(trimmed) < indent {
+            if !style.boxed && is_valid_footer_line(raw) {
+                break;
+            }
+            return None;
+        }
+        if leading_spaces(trimmed) > indent && style.boxed {
+            return None;
+        }
+        let body = &trimmed[indent..];
+
+        if style.boxed && is_psql_vertical_bottom_border(body, style) {
+            finish_record(
+                &mut headers,
+                &mut rows,
+                &mut row_end_lines,
+                cur_start_line,
+                cur_end_line,
+                &mut cur_keys,
+                &mut cur_vals,
+            )?;
+            in_record = false;
+            closed_box = true;
+            idx += 1;
+            break;
+        }
+
+        if let Some((rec_no, next_style)) = parse_psql_record_header(body, false) {
+            if next_style != style || rec_no != expected_rec_no + 1 {
+                return None;
+            }
+            finish_record(
+                &mut headers,
+                &mut rows,
+                &mut row_end_lines,
+                cur_start_line,
+                cur_end_line,
+                &mut cur_keys,
+                &mut cur_vals,
+            )?;
+            expected_rec_no = rec_no;
+            cur_start_line = lines[idx].line_no;
+            cur_end_line = cur_start_line;
+            in_record = true;
+            idx += 1;
+            continue;
+        }
+
+        if !style.boxed && !body.contains(style.delim) {
+            if is_valid_footer_line(raw) {
+                break;
+            }
+            return None;
+        }
+
+        let (k, v) = parse_psql_vertical_field(body, style)?;
+        cur_keys.push(k);
+        cur_vals.push(v);
+        cur_end_line = lines[idx].line_no;
+        idx += 1;
+    }
+
+    if in_record {
+        finish_record(
+            &mut headers,
+            &mut rows,
+            &mut row_end_lines,
+            cur_start_line,
+            cur_end_line,
+            &mut cur_keys,
+            &mut cur_vals,
+        )?;
+    }
+
+    if !closed_box || rows.len() < MIN_ROWS {
+        return None;
+    }
+
+    let footers = collect_footers(&lines[idx..], &[])?;
+    Some(ParsedTable {
+        kind: TableKind::PsqlVertical,
+        titles,
+        headers,
+        col_types: None,
+        rows,
+        row_end_lines: Some(row_end_lines),
+        footers,
+    })
+}
+
+/// Parse a `mysql \G` record header line (`*** N. row ***` with `>= 3` stars on each side).
+fn parse_mysql_record_header(trimmed: &str) -> Option<usize> {
+    if !trimmed.starts_with("***") || !trimmed.ends_with("***") {
+        return None;
+    }
+    let inner = trimmed.trim_matches('*').trim();
+    let num_str = inner.strip_suffix(". row")?;
+    parse_positive_record_no(num_str)
+}
+
+/// Parse one `mysql \G` field line (`   key: value` or `   key:` for empty value).
+/// Requires either end-of-line or an ASCII space right after `:` so URLs, ISO
+/// timestamps, or prose with `:` never masquerade as field definitions.
+fn parse_mysql_vertical_field(line: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
+    let (raw_key, raw_rest) = line.split_once(':')?;
+    if !raw_rest.is_empty() && !raw_rest.starts_with(' ') {
+        return None;
+    }
+    if raw_key.contains('\t') {
+        return None;
+    }
+    let key = raw_key.trim_matches(' ');
+    if !is_valid_vertical_key(key) {
+        return None;
+    }
+    let val = raw_rest
+        .strip_prefix(' ')
+        .unwrap_or(raw_rest)
+        .trim_matches(' ');
+    Some((Cow::Borrowed(key), Cow::Borrowed(val)))
+}
+
+fn parse_mysql_vertical<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
+    let mut titles: Vec<Cow<'a, str>> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let raw = lines[idx].text;
+        if is_blank(raw) {
+            idx += 1;
+            continue;
+        }
+        let trimmed = raw.trim();
+        if parse_mysql_record_header(trimmed).is_some() {
+            break;
+        }
+        if titles.len() >= MAX_META_LINES || !is_valid_title_line(raw, false) {
+            return None;
+        }
+        titles.push(Cow::Borrowed(trimmed));
+        idx += 1;
+    }
+
+    if idx >= lines.len() {
+        return None;
+    }
+    let first_rec_no = parse_mysql_record_header(lines[idx].text.trim())?;
+    if first_rec_no != 1 {
+        return None;
+    }
+
+    let mut headers: Vec<Cow<'a, str>> = Vec::new();
+    let mut rows: Vec<ParsedRow<'a>> = Vec::new();
+    let mut row_end_lines: Vec<usize> = Vec::new();
+
+    let mut cur_start_line = lines[idx].line_no;
+    let mut cur_end_line = cur_start_line;
+    let mut cur_keys: Vec<Cow<'a, str>> = Vec::new();
+    let mut cur_vals: Vec<Cow<'a, str>> = Vec::new();
+    let mut expected_rec_no = 1usize;
+    let mut in_record = true;
+    idx += 1;
+
+    let finish_record = |headers: &mut Vec<Cow<'a, str>>,
+                         rows: &mut Vec<ParsedRow<'a>>,
+                         row_end_lines: &mut Vec<usize>,
+                         cur_start_line: usize,
+                         cur_end_line: usize,
+                         cur_keys: &mut Vec<Cow<'a, str>>,
+                         cur_vals: &mut Vec<Cow<'a, str>>|
+     -> Option<()> {
+        if cur_keys.len() < MIN_COLS {
+            return None;
+        }
+        if headers.is_empty() {
+            *headers = std::mem::take(cur_keys);
+        } else {
+            if cur_keys.as_slice() != headers.as_slice() {
+                return None;
+            }
+            cur_keys.clear();
+        }
+        rows.push(ParsedRow {
+            line_no: cur_start_line,
+            cells: std::mem::take(cur_vals),
+        });
+        row_end_lines.push(cur_end_line);
+        Some(())
+    };
+
+    while idx < lines.len() {
+        let raw = lines[idx].text;
+        if is_blank(raw) {
+            break;
+        }
+        let trimmed = raw.trim();
+        if let Some(rec_no) = parse_mysql_record_header(trimmed) {
+            if rec_no != expected_rec_no + 1 {
+                return None;
+            }
+            finish_record(
+                &mut headers,
+                &mut rows,
+                &mut row_end_lines,
+                cur_start_line,
+                cur_end_line,
+                &mut cur_keys,
+                &mut cur_vals,
+            )?;
+            expected_rec_no = rec_no;
+            cur_start_line = lines[idx].line_no;
+            cur_end_line = cur_start_line;
+            in_record = true;
+            idx += 1;
+            continue;
+        }
+
+        if is_valid_footer_line(raw)
+            && !cur_keys.is_empty()
+            && (headers.is_empty() || cur_keys.len() == headers.len())
+        {
+            break;
+        }
+
+        let (k, v) = parse_mysql_vertical_field(trim_horizontal_end(raw))?;
+        cur_keys.push(k);
+        cur_vals.push(v);
+        cur_end_line = lines[idx].line_no;
+        idx += 1;
+    }
+
+    if in_record {
+        finish_record(
+            &mut headers,
+            &mut rows,
+            &mut row_end_lines,
+            cur_start_line,
+            cur_end_line,
+            &mut cur_keys,
+            &mut cur_vals,
+        )?;
+    }
+
+    if rows.len() < MIN_ROWS {
+        return None;
+    }
+
+    let footers = collect_footers(&lines[idx..], &[])?;
+    Some(ParsedTable {
+        kind: TableKind::MysqlVertical,
+        titles,
+        headers,
+        col_types: None,
+        rows,
+        row_end_lines: Some(row_end_lines),
         footers,
     })
 }
@@ -2879,6 +3405,52 @@ fn is_status_anomaly_value(val: &str) -> bool {
         || starts_with_ignore_ascii_case(t, "fail")
 }
 
+fn is_error_detail_header(header: &str) -> bool {
+    let t = header.trim();
+    if any_eq_ascii_ci(
+        t,
+        &[
+            "error",
+            "err",
+            "errors",
+            "error_msg",
+            "error_message",
+            "last_error",
+            "err_msg",
+            "err_code",
+            "error_code",
+            "failure",
+            "failure_reason",
+            "fail_reason",
+            "exception",
+            "fault",
+            "traceback",
+            "stack_trace",
+            "stacktrace",
+            "warning",
+            "warn_msg",
+            "warnings",
+        ],
+    ) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("exception")
+        || lower.contains("failure")
+        || lower.contains("traceback")
+}
+
+fn is_null_cell(val: &str) -> bool {
+    let t = val.trim();
+    t.is_empty() || any_eq_ascii_ci(t, &["null", "<null>", "(null)", "\\n"])
+}
+
+fn is_benign_error_cell(val: &str) -> bool {
+    let t = val.trim();
+    is_null_cell(t) || any_eq_ascii_ci(t, &["none", "nil", "-", "0", "ok", "false"])
+}
+
 fn is_strong_anomaly_value(val: &str) -> bool {
     let t = val.trim();
     any_eq_ascii_ci(
@@ -2904,7 +3476,8 @@ fn is_strong_anomaly_value(val: &str) -> bool {
 }
 
 /// Collect anomaly row indices in priority order: first one representative per
-/// distinct `(col, anomaly_value)` pair, then additional anomalies alternating
+/// distinct `(col, anomaly_value)` pair (status/error/error-detail anomalies
+/// first, then rare NULL-outlier rows), then additional anomalies alternating
 /// earliest and latest up to `MAX_TIER2_ANOMALIES`.
 fn prioritized_anomaly_rows(table: &ParsedTable<'_>, modes: &[TableColMode<'_>]) -> Vec<usize> {
     let n = table.rows.len();
@@ -2917,19 +3490,49 @@ fn prioritized_anomaly_rows(table: &ParsedTable<'_>, modes: &[TableColMode<'_>])
         })
         .collect();
 
+    // Error-detail columns (`error_msg`, `last_error`, `failure_reason`, ...) where
+    // >=70% of rows are NULL/empty/benign: any populated row is a high-signal error.
+    let mut error_detail_cols = vec![false; ncols];
+    // Non-error columns where >=90% of rows are populated and 1..=5 rows are NULL/empty.
+    let mut null_outlier_cols = vec![false; ncols];
+    for c in 0..ncols {
+        if is_error_detail_header(&table.headers[c]) {
+            let benign = table
+                .rows
+                .iter()
+                .filter(|r| is_benign_error_cell(&r.cells[c]))
+                .count();
+            if benign.saturating_mul(10) >= n.saturating_mul(7) && benign < n {
+                error_detail_cols[c] = true;
+            }
+        } else if n >= 8 {
+            let null_cnt = table
+                .rows
+                .iter()
+                .filter(|r| is_null_cell(&r.cells[c]))
+                .count();
+            if (1..=5).contains(&null_cnt) && null_cnt.saturating_mul(10) <= n {
+                null_outlier_cols[c] = true;
+            }
+        }
+    }
+
     // Frequency table for non-status strong-anomaly checks so routine columns never trigger.
     let mut strong_counts: Vec<HashMap<&str, usize>> = (0..ncols).map(|_| HashMap::new()).collect();
     for row in &table.rows {
         for (c, cell) in row.cells.iter().enumerate() {
-            if !status_cols[c] && is_strong_anomaly_value(cell) {
+            if !status_cols[c] && !error_detail_cols[c] && is_strong_anomaly_value(cell) {
                 *strong_counts[c].entry(cell.trim()).or_insert(0) += 1;
             }
         }
     }
 
-    let mut tagged: Vec<(usize, (usize, &str))> = Vec::new();
+    // Priority 1: status/error/error-detail anomalies; Priority 2: rare NULL-outliers.
+    let mut primary_tagged: Vec<(usize, (usize, &str))> = Vec::new();
+    let mut null_tagged: Vec<(usize, (usize, &str))> = Vec::new();
     for (row_idx, row) in table.rows.iter().enumerate() {
-        let mut found: Option<(usize, &str)> = None;
+        let mut found_primary: Option<(usize, &str)> = None;
+        let mut found_null: Option<(usize, &str)> = None;
         for (c, cell) in row.cells.iter().enumerate() {
             let trimmed = cell.trim();
             if status_cols[c] {
@@ -2938,7 +3541,12 @@ fn prioritized_anomaly_rows(table: &ParsedTable<'_>, modes: &[TableColMode<'_>])
                     TableColMode::Base(ColMode::Default(d)) if d.as_ref() == cell.as_ref()
                 );
                 if !is_default && is_status_anomaly_value(trimmed) {
-                    found = Some((c, trimmed));
+                    found_primary = Some((c, trimmed));
+                    break;
+                }
+            } else if error_detail_cols[c] {
+                if !is_benign_error_cell(trimmed) {
+                    found_primary = Some((c, trimmed));
                     break;
                 }
             } else if is_strong_anomaly_value(trimmed)
@@ -2946,59 +3554,67 @@ fn prioritized_anomaly_rows(table: &ParsedTable<'_>, modes: &[TableColMode<'_>])
                     .get(trimmed)
                     .is_some_and(|&cnt| cnt.saturating_mul(10) < n.saturating_mul(3))
             {
-                found = Some((c, trimmed));
+                found_primary = Some((c, trimmed));
                 break;
+            } else if found_null.is_none() && null_outlier_cols[c] && is_null_cell(trimmed) {
+                found_null = Some((c, "<NULL>"));
             }
         }
-        if let Some(sig) = found {
-            tagged.push((row_idx, sig));
+        if let Some(sig) = found_primary {
+            primary_tagged.push((row_idx, sig));
+        } else if let Some(sig) = found_null {
+            null_tagged.push((row_idx, sig));
         }
     }
 
-    if tagged.is_empty() {
+    if primary_tagged.is_empty() && null_tagged.is_empty() {
         return Vec::new();
     }
 
-    // 1. Represent every distinct `(col, value)` anomaly category first.
-    let mut seen_sigs: HashSet<(usize, &str)> = HashSet::new();
     let mut chosen: Vec<usize> = Vec::with_capacity(MAX_TIER2_ANOMALIES);
-    let mut used = vec![false; tagged.len()];
-    for (pos, &(row_idx, sig)) in tagged.iter().enumerate() {
-        if seen_sigs.insert(sig) {
-            chosen.push(row_idx);
-            used[pos] = true;
-            if chosen.len() >= MAX_TIER2_ANOMALIES {
-                return chosen;
+    let mut pick_from = |tagged: &[(usize, (usize, &str))]| {
+        if tagged.is_empty() || chosen.len() >= MAX_TIER2_ANOMALIES {
+            return;
+        }
+        let mut seen_sigs: HashSet<(usize, &str)> = HashSet::new();
+        let mut used = vec![false; tagged.len()];
+        for (pos, &(row_idx, sig)) in tagged.iter().enumerate() {
+            if seen_sigs.insert(sig) {
+                chosen.push(row_idx);
+                used[pos] = true;
+                if chosen.len() >= MAX_TIER2_ANOMALIES {
+                    return;
+                }
             }
         }
-    }
-
-    // 2. Fill remaining anomaly slots alternating earliest and latest occurrences.
-    let mut lo = 0usize;
-    let mut hi = tagged.len();
-    let mut take_front = true;
-    while chosen.len() < MAX_TIER2_ANOMALIES && lo < hi {
-        if take_front {
-            while lo < hi && used[lo] {
-                lo += 1;
+        let mut lo = 0usize;
+        let mut hi = tagged.len();
+        let mut take_front = true;
+        while chosen.len() < MAX_TIER2_ANOMALIES && lo < hi {
+            if take_front {
+                while lo < hi && used[lo] {
+                    lo += 1;
+                }
+                if lo < hi {
+                    chosen.push(tagged[lo].0);
+                    used[lo] = true;
+                    lo += 1;
+                }
+            } else {
+                while lo < hi && used[hi - 1] {
+                    hi -= 1;
+                }
+                if lo < hi {
+                    hi -= 1;
+                    chosen.push(tagged[hi].0);
+                    used[hi] = true;
+                }
             }
-            if lo < hi {
-                chosen.push(tagged[lo].0);
-                used[lo] = true;
-                lo += 1;
-            }
-        } else {
-            while lo < hi && used[hi - 1] {
-                hi -= 1;
-            }
-            if lo < hi {
-                hi -= 1;
-                chosen.push(tagged[hi].0);
-                used[hi] = true;
-            }
+            take_front = !take_front;
         }
-        take_front = !take_front;
-    }
+    };
+    pick_from(&primary_tagged);
+    pick_from(&null_tagged);
     chosen
 }
 
@@ -3007,9 +3623,11 @@ fn tier2_size_for_kept(
     compiled: &CompiledTable<'_>,
     suffix_len: usize,
     kept: &[usize],
+    anomaly_mask: &[bool],
 ) -> usize {
     let n = table.rows.len();
     let shown = kept.len();
+    let is_vertical = table.is_vertical();
     let legend_len = "[table preview:  of  rows]\n".len()
         + decimal_digits(shown)
         + decimal_digits(n)
@@ -3024,10 +3642,13 @@ fn tier2_size_for_kept(
             total += elision_line_len(
                 omitted,
                 table.rows[p + 1].line_no,
-                table.rows[idx - 1].line_no,
+                table.row_end_line(idx - 1),
             );
         }
         total += compiled.encoded_rows[idx].len() + 1;
+        if is_vertical && anomaly_mask[idx] {
+            total += 1 + stdout_tag(table.rows[idx].line_no, table.row_end_line(idx)).display_len();
+        }
         prev = Some(idx);
     }
     if let Some(last) = prev
@@ -3037,7 +3658,7 @@ fn tier2_size_for_kept(
         total += elision_line_len(
             omitted,
             table.rows[last + 1].line_no,
-            table.rows[n - 1].line_no,
+            table.row_end_line(n - 1),
         );
     }
     total
@@ -3061,15 +3682,22 @@ fn render_tier2(
         compiled.has_prefix,
     );
 
+    let anomaly_order = prioritized_anomaly_rows(table, &compiled.modes);
+    let mut anomaly_mask = vec![false; n];
+    for &idx in &anomaly_order {
+        anomaly_mask[idx] = true;
+    }
+
     // Start with (1 head, 1 tail) if it fits, else (1 head, 0 tail).
-    let mut kept: Vec<usize> =
-        if n >= 3 && tier2_size_for_kept(table, compiled, suffix.len(), &[0, n - 1]) <= budget {
-            vec![0, n - 1]
-        } else if tier2_size_for_kept(table, compiled, suffix.len(), &[0]) <= budget {
-            vec![0]
-        } else {
-            return None;
-        };
+    let mut kept: Vec<usize> = if n >= 3
+        && tier2_size_for_kept(table, compiled, suffix.len(), &[0, n - 1], &anomaly_mask) <= budget
+    {
+        vec![0, n - 1]
+    } else if tier2_size_for_kept(table, compiled, suffix.len(), &[0], &anomaly_mask) <= budget {
+        vec![0]
+    } else {
+        return None;
+    };
 
     let try_insert = |kept: &mut Vec<usize>, idx: usize| -> bool {
         if kept.len() + 1 >= n {
@@ -3079,7 +3707,7 @@ fn render_tier2(
             return true;
         };
         kept.insert(pos, idx);
-        if tier2_size_for_kept(table, compiled, suffix.len(), kept) <= budget {
+        if tier2_size_for_kept(table, compiled, suffix.len(), kept, &anomaly_mask) <= budget {
             true
         } else {
             kept.remove(pos);
@@ -3087,8 +3715,8 @@ fn render_tier2(
         }
     };
 
-    // 1. Prioritize anomaly/error rows ahead of routine head/tail expansion.
-    for anomaly_idx in prioritized_anomaly_rows(table, &compiled.modes) {
+    // 1. Prioritize anomaly/error/null-outlier rows ahead of routine head/tail expansion.
+    for anomaly_idx in anomaly_order {
         let _ = try_insert(&mut kept, anomaly_idx);
     }
 
@@ -3126,11 +3754,12 @@ fn render_tier2(
         return None;
     }
 
-    let final_size = tier2_size_for_kept(table, compiled, suffix.len(), &kept);
+    let final_size = tier2_size_for_kept(table, compiled, suffix.len(), &kept, &anomaly_mask);
     if final_size > budget {
         return None;
     }
 
+    let is_vertical = table.is_vertical();
     let mut out = String::with_capacity(final_size);
     let _ = writeln!(out, "[table preview: {shown} of {n} rows{suffix}]");
     out.push_str(&compiled.prefix_block);
@@ -3143,10 +3772,17 @@ fn render_tier2(
             out.push_str(&elision_line(
                 omitted,
                 table.rows[p + 1].line_no,
-                table.rows[idx - 1].line_no,
+                table.row_end_line(idx - 1),
             ));
         }
         out.push_str(&compiled.encoded_rows[idx]);
+        if is_vertical && anomaly_mask[idx] {
+            let _ = write!(
+                out,
+                " {}",
+                stdout_tag(table.rows[idx].line_no, table.row_end_line(idx))
+            );
+        }
         out.push('\n');
         prev = Some(idx);
     }
@@ -3157,7 +3793,7 @@ fn render_tier2(
         out.push_str(&elision_line(
             omitted,
             table.rows[last + 1].line_no,
-            table.rows[n - 1].line_no,
+            table.row_end_line(n - 1),
         ));
     }
     out.push_str(&compiled.footer_block);
@@ -4400,5 +5036,323 @@ worker-1 | 2026-11-25T10:00:06Z INFO job 42 done
             "buried anomaly must be pinned:\n{w_t2}"
         );
         assert!(w_t2.contains("[stdout:"), "{w_t2}");
+    }
+
+    fn build_psql_vertical(count: usize) -> String {
+        let mut out = String::new();
+        for i in 1..=count {
+            let status = match i {
+                23 => "failed",
+                77 => "timeout",
+                _ => "ok",
+            };
+            let error_msg = match i {
+                23 => "deadlock detected on relation orders",
+                77 => "upstream gateway deadline exceeded",
+                _ => "",
+            };
+            let owner = if i == 54 { "" } else { "team-payments" };
+            let _ = write!(
+                out,
+                "-[ RECORD {i} ]----+-------------------------------------\n\
+                 id               | {i}\n\
+                 region           | us-east-1\n\
+                 env              | production\n\
+                 status           | {status}\n\
+                 owner            | {owner}\n\
+                 endpoint         | /v2/orders/shard-{i:04}\n\
+                 error_msg        | {error_msg}\n"
+            );
+        }
+        let _ = writeln!(out, "Time: 4.128 ms");
+        out
+    }
+
+    fn build_mysql_vertical(count: usize) -> String {
+        let mut out = String::new();
+        for i in 1..=count {
+            let status = if i == 19 { "failed" } else { "ok" };
+            let last_error = if i == 19 {
+                "Lock wait timeout exceeded"
+            } else {
+                "NULL"
+            };
+            let email = if i == 41 {
+                "NULL".to_owned()
+            } else {
+                format!("user-{i:04}@acme.example.com")
+            };
+            let _ = write!(
+                out,
+                "*************************** {i}. row ***************************\n\
+                       id: {i}\n\
+                   region: eu-west-1\n\
+                      env: production\n\
+                   status: {status}\n\
+                    email: {email}\n\
+                 last_error: {last_error}\n"
+            );
+        }
+        let _ = writeln!(out, "{count} rows in set (0.01 sec)");
+        out
+    }
+
+    #[test]
+    fn psql_vertical_expanded_display_hoists_pins_anomalies_and_verifies_spans() {
+        // 1. 100-record `psql \x`: Tier 1 bijective round-trip + massive byte reduction.
+        let raw = build_psql_vertical(100);
+        let parsed = parse_table(&raw).expect("psql \\x should parse");
+        assert_eq!(parsed.kind, TableKind::PsqlVertical);
+        assert_eq!(parsed.rows.len(), 100);
+        // Record 1 occupies lines 1..=8 (banner + 7 fields), Record 23 occupies lines 177..=184.
+        assert_eq!(parsed.rows[0].line_no, 1);
+        assert_eq!(parsed.row_end_line(0), 8);
+        assert_eq!(parsed.rows[22].line_no, 177);
+        assert_eq!(parsed.row_end_line(22), 184);
+
+        let tier1 = format(&raw, 64 * 1024).expect("psql \\x Tier 1 should compact");
+        assert!(tier1.contains("region=us-east-1"), "{tier1}");
+        assert!(tier1.contains("env=production"), "{tier1}");
+        assert!(tier1.contains("status?=ok"), "{tier1}");
+        assert!(tier1.contains("owner?=team-payments"), "{tier1}");
+        assert!(tier1.contains("endpoint^=/v2/orders/shard-"), "{tier1}");
+        assert!(tier1.ends_with("Time: 4.128 ms\n"), "{tier1}");
+        assert_bijective(&raw, &tier1);
+        let t1_pct = 100.0 * (1.0 - tier1.len() as f64 / raw.len() as f64);
+        assert!(
+            t1_pct >= 85.0,
+            "expected >=85% Tier 1 reduction on psql \\x, got {t1_pct:.1}% ({} -> {} B)",
+            raw.len(),
+            tier1.len()
+        );
+
+        // 2. Tier 2 bounded preview: pins failed (rec 23), timeout (rec 77), AND NULL-outlier
+        //    owner (rec 54) with exact [stdout:A-B] record spans AND exact omitted-gap spans!
+        let tier2 = format(&raw, 1_100).expect("psql \\x Tier 2 should compact");
+        assert!(tier2.len() <= 1_100, "len={}", tier2.len());
+        assert!(
+            tier2.contains(
+                "23\tfailed\t.\t0023\tdeadlock detected on relation orders [stdout:177-184]"
+            ),
+            "{tier2}"
+        );
+        assert!(
+            tier2.contains("54\t.\t\t0054\t [stdout:425-432]"),
+            "NULL-outlier record 54 must be pinned with exact span:\n{tier2}"
+        );
+        assert!(
+            tier2.contains(
+                "77\ttimeout\t.\t0077\tupstream gateway deadline exceeded [stdout:609-616]"
+            ),
+            "{tier2}"
+        );
+        // Verify every [stdout:A-B] span in Tier 2 points to exact RECORD start & final field!
+        let raw_lines: Vec<&str> = raw.lines().collect();
+        for line in tier2.lines() {
+            if let Some(after) = line.split("[stdout:").nth(1) {
+                let range = after.split(']').next().unwrap();
+                let (a, b): (usize, usize) = range
+                    .split_once('-')
+                    .map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))
+                    .unwrap();
+                assert!(
+                    raw_lines[a - 1].starts_with("-[ RECORD "),
+                    "span start {a} must be RECORD banner, got: {:?}",
+                    raw_lines[a - 1]
+                );
+                assert!(
+                    raw_lines[b - 1].starts_with("error_msg"),
+                    "span end {b} must be final field, got: {:?}",
+                    raw_lines[b - 1]
+                );
+            }
+        }
+
+        // 3. Boxed ASCII (`\pset border 2`) and Unicode (`\pset linestyle unicode`) `psql \x`.
+        let mut boxed = String::new();
+        for i in 1..=6 {
+            let _ = write!(
+                boxed,
+                "+-[ RECORD {i} ]---+------------+\n\
+                 | id             | {i:<10} |\n\
+                 | region         | us-east-1  |\n\
+                 | status         | ok         |\n"
+            );
+        }
+        boxed.push_str("+----------------+------------+\n");
+        let boxed_out = format(&boxed, 8192).expect("boxed psql \\x should compact");
+        assert!(boxed_out.contains("region=us-east-1"), "{boxed_out}");
+        assert_bijective(&boxed, &boxed_out);
+
+        let mut unicode = String::new();
+        for i in 1..=6 {
+            let _ = write!(
+                unicode,
+                "─[ RECORD {i} ]────┼──────────\n\
+                 id               │ {i}\n\
+                 region           │ us-east-1\n\
+                 expr             │ a │ b\n"
+            );
+        }
+        let uni_out = format(&unicode, 8192).expect("unicode psql \\x should compact");
+        assert!(uni_out.contains("expr=a │ b"), "{uni_out}");
+        assert_bijective(&unicode, &uni_out);
+
+        // 4. Compact unpadded `psql \x` (`id | 1` with `|` not aligned to `+`).
+        let mut unpadded = String::new();
+        for i in 1..=8 {
+            let _ = write!(
+                unpadded,
+                "-[ RECORD {i} ]----+----\nid | {i}\nregion | prod\nstatus | ok\n"
+            );
+        }
+        let unp_out = format(&unpadded, 8192).expect("unpadded psql \\x should compact");
+        assert!(unp_out.contains("region=prod"), "{unp_out}");
+        assert_bijective(&unpadded, &unp_out);
+    }
+
+    #[test]
+    fn mysql_vertical_g_display_hoists_pins_anomalies_and_fails_closed_on_malformed() {
+        // 1. 60-record `mysql \G`: Tier 1 bijective + Tier 2 anomaly & NULL-outlier pinning.
+        let raw = build_mysql_vertical(60);
+        let parsed = parse_table(&raw).expect("mysql \\G should parse");
+        assert_eq!(parsed.kind, TableKind::MysqlVertical);
+        assert_eq!(parsed.rows.len(), 60);
+        // Record 19 spans lines (18*7 + 1)..=(19*7) = 127..=133; Record 41 spans 281..=287.
+        assert_eq!(parsed.rows[18].line_no, 127);
+        assert_eq!(parsed.row_end_line(18), 133);
+        assert_eq!(parsed.rows[40].line_no, 281);
+        assert_eq!(parsed.row_end_line(40), 287);
+
+        let tier1 = format(&raw, 64 * 1024).expect("mysql \\G Tier 1 should compact");
+        assert!(tier1.contains("region=eu-west-1"), "{tier1}");
+        assert!(tier1.contains("env=production"), "{tier1}");
+        assert!(tier1.contains("status?=ok"), "{tier1}");
+        assert!(tier1.contains("last_error?=NULL"), "{tier1}");
+        assert!(tier1.ends_with("60 rows in set (0.01 sec)\n"), "{tier1}");
+        assert_bijective(&raw, &tier1);
+
+        let tier2 = format(&raw, 900).expect("mysql \\G Tier 2 should compact");
+        assert!(tier2.len() <= 900, "len={}", tier2.len());
+        assert!(
+            tier2.contains("19\tfailed\tuser-0019@acme.example.com\tLock wait timeout exceeded [stdout:127-133]"),
+            "{tier2}"
+        );
+        assert!(
+            tier2.contains("41\t.\tNULL\t. [stdout:281-287]"),
+            "NULL-outlier email record 41 must be pinned:\n{tier2}"
+        );
+
+        // 2. Fail closed on multi-line values in `psql \x` (blank key continuation line).
+        let psql_multiline = "\
+-[ RECORD 1 ]----+--------
+id               | 1
+body             | line one
+                 | line two
+-[ RECORD 2 ]----+--------
+id               | 2
+body             | ok
+-[ RECORD 3 ]----+--------
+id               | 3
+body             | ok
+-[ RECORD 4 ]----+--------
+id               | 4
+body             | ok
+";
+        assert!(parse_table(psql_multiline).is_none());
+        assert!(format(psql_multiline, 8192).is_none());
+
+        // 3. Fail closed on multi-line value in `mysql \G` (continuation line without `: ` or extra field).
+        let mysql_multiline = "\
+*** 1. row ***
+  id: 1
+body: line one
+line two continuation
+*** 2. row ***
+  id: 2
+body: ok
+*** 3. row ***
+  id: 3
+body: ok
+*** 4. row ***
+  id: 4
+body: ok
+";
+        assert!(parse_table(mysql_multiline).is_none());
+
+        let mysql_multiline_colon = "\
+*** 1. row ***
+  id: 1
+body: line one
+http://example.com:8080/path
+*** 2. row ***
+  id: 2
+body: ok
+*** 3. row ***
+  id: 3
+body: ok
+*** 4. row ***
+  id: 4
+body: ok
+";
+        assert!(parse_table(mysql_multiline_colon).is_none());
+
+        // 4. Fail closed on non-sequential / mismatched-schema / truncated records.
+        let psql_nonseq = "\
+-[ RECORD 1 ]----+----
+id | 1
+status | ok
+-[ RECORD 3 ]----+----
+id | 3
+status | ok
+-[ RECORD 4 ]----+----
+id | 4
+status | ok
+-[ RECORD 5 ]----+----
+id | 5
+status | ok
+";
+        assert!(parse_table(psql_nonseq).is_none());
+
+        let mysql_mismatch = "\
+*** 1. row ***
+  id: 1
+name: a
+*** 2. row ***
+  id: 2
+diff: b
+*** 3. row ***
+  id: 3
+name: c
+*** 4. row ***
+  id: 4
+name: d
+";
+        assert!(parse_table(mysql_mismatch).is_none());
+
+        let psql_truncated_tail = "\
+-[ RECORD 1 ]----+----
+id | 1
+status | ok
+-[ RECORD 2 ]----+----
+id | 2
+status | ok
+-[ RECORD 3 ]----+----
+id | 3
+status | ok
+-[ RECORD 4 ]----+----
+id | 4
+status | ok
+-[ RECORD 5 ]----+----
+";
+        assert!(parse_table(psql_truncated_tail).is_none());
+
+        // 5. O(N) scale sanity on 1,500 vertical records (12,000+ lines).
+        let big = build_psql_vertical(1_500);
+        assert!(big.lines().count() > 12_000);
+        let big_t2 = format(&big, 1_500).expect("12k-line psql \\x should compact cleanly");
+        assert!(big_t2.len() <= 1_500);
+        assert!(big_t2.contains("deadlock detected on relation orders"));
+        assert!(big_t2.contains("[stdout:"));
     }
 }

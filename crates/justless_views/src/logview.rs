@@ -406,7 +406,10 @@ impl OpenBlock {
             self.has_traceback = true;
             self.has_python_traceback = true;
             self.saw_python_exception = false;
-        } else if trimmed.starts_with("at ") || is_frame_line(line, true) {
+        } else if trimmed.starts_with("at ")
+            || (trimmed.starts_with("goroutine ") && GOROUTINE_HEADER.is_match(trimmed))
+            || is_frame_line(line, true)
+        {
             self.has_traceback = true;
         } else if self.has_python_traceback
             && !line.starts_with([' ', '\t'])
@@ -562,6 +565,8 @@ struct Collector {
     open_blocks: HashMap<(usize, usize), OpenBlock>,
     /// Active inferred-service open block bucket per `stream_id` (at most 1 per stream).
     inferred_open: HashMap<usize, usize>,
+    /// Active GitHub Actions `##[group]` / `::group::` title per `stream_id`.
+    gha_groups: HashMap<usize, String>,
     /// Reusable buffer for building normalized routine templates without per-line allocs.
     scratch: String,
     next_order: usize,
@@ -585,6 +590,7 @@ impl Collector {
             overflow_patterns: 0,
             open_blocks: HashMap::new(),
             inferred_open: HashMap::new(),
+            gha_groups: HashMap::new(),
             scratch: String::with_capacity(256),
             next_order: 0,
             non_empty_lines: 0,
@@ -673,6 +679,39 @@ impl Collector {
         {
             let (key, entry) = block.into_parts();
             self.add_error_entry(key, entry);
+        }
+    }
+
+    fn active_gha_group(&self, stream: &str) -> Option<String> {
+        if self.gha_groups.is_empty() {
+            return None;
+        }
+        let sid = self.find_stream_id(stream)?;
+        self.gha_groups.get(&sid).cloned()
+    }
+
+    fn set_gha_group(&mut self, stream: &str, title: &str) {
+        self.clear_gha_group(stream);
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let sid = self.stream_id(stream);
+        let clean = truncate_utf8_cow(&collapse_spaces_cow(trimmed), 64).into_owned();
+        self.gha_groups.insert(sid, clean);
+    }
+
+    fn clear_gha_group(&mut self, stream: &str) {
+        let prev = self.active_gha_group(stream);
+        if let Some(prev_name) = prev.as_deref() {
+            self.flush_open(stream, Some(prev_name));
+        }
+        self.flush_open(stream, None);
+        self.flush_inferred_open(stream);
+        if !self.gha_groups.is_empty()
+            && let Some(sid) = self.find_stream_id(stream)
+        {
+            self.gha_groups.remove(&sid);
         }
     }
 
@@ -994,6 +1033,80 @@ fn strip_container_prefix(line: &str, compose_mode: bool) -> (Option<&str>, &str
     (None, line)
 }
 
+enum GhaMarker<'a> {
+    GroupStart(&'a str),
+    GroupEnd,
+    Error(&'a str),
+    Warning(&'a str),
+    Notice(&'a str),
+    Routine(&'a str),
+}
+
+/// Detect `gh run view --log` tab-delimited `<job>\t<step>\t<ISO8601_ts> <body>` prefixes.
+fn strip_gha_job_step_prefix(line: &str) -> Option<(&str, &str, &str)> {
+    let (job, rest1) = line.split_once('\t')?;
+    let (step, rest2) = rest1.split_once('\t')?;
+    if job.is_empty() || step.is_empty() || job.len() > 80 || step.len() > 80 || rest2.len() < 20 {
+        return None;
+    }
+    let b = rest2.as_bytes();
+    let is_iso_ts = b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':';
+    is_iso_ts.then_some((job.trim(), step.trim(), rest2))
+}
+
+/// Parse GitHub Actions runner/workflow markers (`##[group]...`, `##[endgroup]`,
+/// `##[error]...`, `##[warning]...`, `##[notice]...`, `##[command]...`,
+/// `##[debug]...`, `::group::...`, `::endgroup::`, `::error ...::...`,
+/// `::warning ...::...`, `::notice ...::...`, `::debug::...`).
+fn parse_gha_marker(trimmed: &str) -> Option<GhaMarker<'_>> {
+    if let Some(after_hash) = trimmed.strip_prefix("##[") {
+        let (tag, msg) = after_hash.split_once(']')?;
+        return match tag {
+            "group" => Some(GhaMarker::GroupStart(msg)),
+            "endgroup" => Some(GhaMarker::GroupEnd),
+            "error" => Some(GhaMarker::Error(trimmed)),
+            "warning" => Some(GhaMarker::Warning(trimmed)),
+            "notice" => Some(GhaMarker::Notice(trimmed)),
+            "command" | "debug" => Some(GhaMarker::Routine(trimmed)),
+            _ => None,
+        };
+    }
+    if let Some(after_colons) = trimmed.strip_prefix("::") {
+        let (head, msg) = after_colons.split_once("::")?;
+        let (cmd, params) = match head.split_once([' ', '\t']) {
+            Some((c, p)) => (c, Some(p.trim())),
+            None => (head, None),
+        };
+        if let Some(p) = params
+            && !p.contains('=')
+        {
+            return None;
+        }
+        return match cmd {
+            "group" if params.is_none() => Some(GhaMarker::GroupStart(msg)),
+            "endgroup" if params.is_none() => Some(GhaMarker::GroupEnd),
+            "error" => Some(GhaMarker::Error(trimmed)),
+            "warning" => Some(GhaMarker::Warning(trimmed)),
+            "notice" => Some(GhaMarker::Notice(trimmed)),
+            "debug" => Some(GhaMarker::Routine(trimmed)),
+            _ => None,
+        };
+    }
+    None
+}
+
 fn handle_klog_line(
     collector: &mut Collector,
     stream: &str,
@@ -1002,6 +1115,9 @@ fn handle_klog_line(
     caps: &regex::Captures<'_>,
 ) {
     collector.flush_open(stream, prefix_service);
+    if prefix_service.is_none() {
+        collector.flush_inferred_open(stream);
+    }
     let sev_char = caps.get(1).unwrap().as_str();
     let ts = caps.get(3).map(|m| m.as_str());
     let src = caps.get(4).unwrap().as_str();
@@ -1039,7 +1155,17 @@ fn observe_line(
     line: &str,
     compose_mode: bool,
 ) {
-    let (prefix_service, body) = strip_container_prefix(line, compose_mode);
+    let (container_service, body_after_container) = strip_container_prefix(line, compose_mode);
+    let gha_job_step: Option<String>;
+    let (prefix_service, body) = if container_service.is_none()
+        && body_after_container.contains('\t')
+        && let Some((job, step, rest)) = strip_gha_job_step_prefix(body_after_container)
+    {
+        gha_job_step = Some(format!("{job}/{step}"));
+        (gha_job_step.as_deref(), rest)
+    } else {
+        (container_service, body_after_container)
+    };
     if body.trim().is_empty() {
         collector.flush_open(stream, prefix_service);
         return;
@@ -1076,6 +1202,90 @@ fn observe_line(
     };
     let had_ts = ts.is_some();
 
+    // Handle GitHub Actions log markers (`##[group]...`, `##[endgroup]`, `::error ...::`,
+    // `::warning ...::`, `::notice ...::`, `##[error]`, `##[warning]`, `##[command]`),
+    // both bare and ISO8601-timestamped (`2026-12-27T12:00:01.1234567Z ...`).
+    let after_ts_trimmed = after_ts.trim();
+    if let Some(marker) = parse_gha_marker(after_ts_trimmed) {
+        match marker {
+            GhaMarker::GroupStart(title) => {
+                collector.flush_open(stream, prefix_service);
+                collector.set_gha_group(stream, title);
+                return;
+            }
+            GhaMarker::GroupEnd => {
+                collector.flush_open(stream, prefix_service);
+                collector.clear_gha_group(stream);
+                return;
+            }
+            GhaMarker::Error(raw_marker) | GhaMarker::Warning(raw_marker) => {
+                let sev = if matches!(marker, GhaMarker::Error(_)) {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                };
+                let active_group = if prefix_service.is_none() {
+                    collector.active_gha_group(stream)
+                } else {
+                    None
+                };
+                let eff_service = prefix_service.or(active_group.as_deref());
+                collector.flush_open(stream, prefix_service);
+                collector.flush_open(stream, eff_service);
+                collector.flush_inferred_open(stream);
+                let _ = collector.note_service(eff_service);
+                let order = collector.next_order;
+                collector.next_order += 1;
+                let line_ref = LineRef::single(stream, line_no);
+                let svc_owned = eff_service.map(str::to_owned);
+                // Keep exact un-normalized annotation text as signature so every distinct
+                // `::error` / `::warning` (different file/line/col/message) is pinned verbatim.
+                let key = ErrorKey {
+                    severity: sev,
+                    service: svc_owned.clone(),
+                    signature: raw_marker.to_owned(),
+                };
+                let entry = ErrorEntry {
+                    severity: sev,
+                    service: svc_owned,
+                    header: truncate_preserving_redaction(raw_marker, MAX_ERROR_LINE_BYTES)
+                        .into_owned(),
+                    frames: Vec::new(),
+                    middle_causes: Vec::new(),
+                    omitted_frames: 0,
+                    count: 1,
+                    first: line_ref.clone(),
+                    last: line_ref,
+                    order,
+                };
+                collector.add_error_entry(key, entry);
+                return;
+            }
+            GhaMarker::Notice(raw_marker) | GhaMarker::Routine(raw_marker) => {
+                let active_group = if prefix_service.is_none() {
+                    collector.active_gha_group(stream)
+                } else {
+                    None
+                };
+                let eff_service = prefix_service.or(active_group.as_deref());
+                collector.flush_open(stream, prefix_service);
+                collector.flush_open(stream, eff_service);
+                collector.flush_inferred_open(stream);
+                let bucket = collector.note_service(eff_service);
+                normalize_template_into(raw_marker, &mut collector.scratch);
+                collector.record_routine_from_scratch(
+                    stream,
+                    line_no,
+                    bucket,
+                    eff_service,
+                    ts,
+                    || collapse_spaces(raw_marker),
+                );
+                return;
+            }
+        }
+    }
+
     // Also handle klog/glog wrapped by `kubectl logs --timestamps` / `docker logs -t`.
     if had_ts
         && looks_like_klog(after_ts)
@@ -1085,16 +1295,28 @@ fn observe_line(
         return;
     }
 
-    // Check syslog / journalctl `<host> <unit>[<pid>]: <msg>` when no container prefix was set.
-    let (service, effective_body, syslog_pid) = if prefix_service.is_none() && had_ts {
-        if let Some((unit, pid, msg)) = parse_syslog_unit(after_ts) {
-            (Some(unit), msg, pid)
-        } else {
-            (None, after_ts, None)
-        }
+    let active_gha_group = if prefix_service.is_none() {
+        collector.active_gha_group(stream)
     } else {
-        (prefix_service, after_ts, None)
+        None
     };
+
+    // Check syslog / journalctl `<host> <unit>[<pid>]: <msg>` when no container prefix
+    // and no active GitHub Actions group was set.
+    let (service, effective_body, syslog_pid) =
+        if prefix_service.is_none() && active_gha_group.is_none() && had_ts {
+            if let Some((unit, pid, msg)) = parse_syslog_unit(after_ts) {
+                (Some(unit), msg, pid)
+            } else {
+                (None, after_ts, None)
+            }
+        } else {
+            (
+                prefix_service.or(active_gha_group.as_deref()),
+                after_ts,
+                None,
+            )
+        };
 
     // Check if this line continues an open error/warning block on the same (stream, service).
     // Checking AFTER timestamp and syslog unit extraction lets stack traces stay attached even
@@ -1169,7 +1391,9 @@ fn observe_line(
             Some(p) => format!("[pid {p}] {trimmed}"),
             None => trimmed.to_owned(),
         };
-        let has_python_traceback = trimmed.starts_with("Traceback");
+        let has_python_traceback = trimmed.starts_with("Traceback")
+            || trimmed.starts_with("+ Exception Group Traceback")
+            || trimmed.starts_with("| Traceback");
         let has_traceback = has_python_traceback
             || trimmed.starts_with("Stack trace:")
             || trimmed.starts_with("stack backtrace:")
@@ -1326,11 +1550,21 @@ fn is_continuation_line(body: &str, had_ts: bool, open: &OpenBlock) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    // A fresh explicit log level (e.g. `INFO ...`, `ERROR ...`) always starts a new event.
+    // A fresh explicit log level (e.g. `INFO ...`, `ERROR ...`), klog header, or
+    // GitHub Actions marker always starts a new event.
     if (may_start_with_level(trimmed) && EXPLICIT_LEVEL.is_match(trimmed))
         || (looks_like_klog(trimmed) && KLOG_PREFIX.is_match(trimmed))
+        || parse_gha_marker(trimmed).is_some()
     {
         return false;
+    }
+    if open.has_python_traceback
+        && (trimmed.starts_with("+-+---")
+            || trimmed.starts_with("+---")
+            || trimmed.starts_with("+|")
+            || trimmed.starts_with("| "))
+    {
+        return true;
     }
     if trimmed.starts_with("Traceback (most recent call last):") {
         // Attach a traceback right after an ERROR header or Python chained-exception bridge,
@@ -7032,5 +7266,233 @@ mod tests {
         assert!(py_start > 8500);
         // Errors are prioritized first in report and bounded cleanly within max_bytes.
         assert!(out.contains("Errors & warnings:\n"), "{out}");
+    }
+
+    #[test]
+    fn github_actions_workflow_logs_fold_groups_and_pin_every_error_and_warning_verbatim() {
+        let mut stdout = String::new();
+        let mut line_no = 0usize;
+        let mut push = |s: &str| {
+            stdout.push_str(s);
+            stdout.push('\n');
+            line_no += 1;
+            line_no
+        };
+
+        push("2026-12-27T12:00:00.0000001Z ##[group]Run actions/checkout@v4");
+        push(
+            "2026-12-27T12:00:00.1000000Z ##[command]/usr/bin/git fetch --no-tags --fail-fast origin",
+        );
+        for i in 1..=25 {
+            push(&format!(
+                "2026-12-27T12:00:{i:02}.1234567Z Receiving objects: {i}% ({i}/25) in 12ms"
+            ));
+        }
+        push("2026-12-27T12:00:26.0000000Z ##[endgroup]");
+
+        push("2026-12-27T12:00:27.0000000Z ##[group]Run cargo test");
+        for i in 1..=60 {
+            push(&format!(
+                "2026-12-27T12:01:{:02}.5000000Z test suite::case_{i:04} ... ok ({}ms)",
+                i % 60,
+                2 + (i % 15)
+            ));
+        }
+        let warn1 = push(
+            "2026-12-27T12:02:01.1000000Z ::warning file=src/lib.rs,line=12,title=Unused::unused variable `x`",
+        );
+        let warn2 = push(
+            "2026-12-27T12:02:01.2000000Z ::warning file=src/lib.rs,line=88,title=Unused::unused variable `y`",
+        );
+        let notice_line = push(
+            "2026-12-27T12:02:01.3000000Z ::notice title=Cache::Restored cache key cargo-linux-v4",
+        );
+        let err1 = push(
+            "2026-12-27T12:02:02.1000000Z ::error file=src/orders.rs,line=42,col=5::assertion failed: expected 200, got 500",
+        );
+        let err2 = push(
+            "2026-12-27T12:02:02.2000000Z ::error file=src/orders.rs,line=99,col=9::assertion failed: expected 201, got 503",
+        );
+        let runner_err =
+            push("2026-12-27T12:02:03.0000000Z ##[error]Process completed with exit code 1.");
+        push("2026-12-27T12:02:03.1000000Z ##[endgroup]");
+
+        let raw_len = stdout.len();
+        let out = format(&stdout, "", 8192).expect("GHA workflow log should fold");
+        let reduction = 100.0 * (1.0 - out.len() as f64 / raw_len as f64);
+        assert!(
+            reduction >= 70.0,
+            "expected >=70% reduction on GHA logs, got {reduction:.1}% ({raw_len} -> {} B)\n{out}",
+            out.len()
+        );
+
+        // Every `::error`, `##[error]`, and `::warning` is pinned verbatim with exact `[stdout:N]`
+        // and distinct line numbers / messages are NEVER merged into one another!
+        assert!(
+            out.contains(&format!(
+                "[Run cargo test] ::error file=src/orders.rs,line=42,col=5::assertion failed: expected 200, got 500 [stdout:{err1}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "[Run cargo test] ::error file=src/orders.rs,line=99,col=9::assertion failed: expected 201, got 503 [stdout:{err2}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "[Run cargo test] ##[error]Process completed with exit code 1. [stdout:{runner_err}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "[Run cargo test] ::warning file=src/lib.rs,line=12,title=Unused::unused variable `x` [stdout:{warn1}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "[Run cargo test] ::warning file=src/lib.rs,line=88,title=Unused::unused variable `y` [stdout:{warn2}]"
+            )),
+            "{out}"
+        );
+        // `::notice` stays routine (never misclassified as error) and `##[command]` with `--fail-fast` stays routine.
+        assert!(out.contains(&format!("[stdout:{notice_line}]")), "{out}");
+        assert!(out.contains("3 errors · 2 warnings"), "{out}");
+        assert!(
+            out.contains("×60 [Run cargo test] test suite::case_<id> ... ok (<dur>)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("×25 [Run actions/checkout@v4] Receiving objects:"),
+            "{out}"
+        );
+        let before_recent = out.split("Recent:").next().unwrap_or(&out);
+        assert!(
+            !before_recent.contains("##[endgroup]"),
+            "endgroup markers must not spam patterns:\n{out}"
+        );
+
+        // Also test `gh run view --log` tab-delimited `<job>\t<step>\t<ISO8601_ts>` format.
+        let mut gh_log = String::new();
+        for i in 1..=30 {
+            let _ = writeln!(
+                gh_log,
+                "ci-build\tRun tests\t2026-12-27T12:00:{:02}.1000000Z running test case_00{i:02} ok",
+                i % 60
+            );
+        }
+        gh_log.push_str(
+            "ci-build\tRun tests\t2026-12-27T12:00:31.2000000Z ::error file=src/api.rs,line=17::panic in handler\n",
+        );
+        let gh_out = format(&gh_log, "", 4096).expect("gh run view --log should fold");
+        assert!(
+            gh_out.contains(
+                "[ci-build/Run tests] ::error file=src/api.rs,line=17::panic in handler [stdout:31]"
+            ),
+            "{gh_out}"
+        );
+        assert!(
+            gh_out.contains("×30 [ci-build/Run tests] running test"),
+            "{gh_out}"
+        );
+    }
+
+    #[test]
+    fn klog_multi_source_severity_and_10k_scale_pins_e_f_w_and_folds_i() {
+        let mut stdout = String::with_capacity(950_000);
+        let mut line_no = 0usize;
+        let mut warn_line = 0usize;
+        let mut err_line = 0usize;
+        let mut fatal_start = 0usize;
+        let mut fatal_end = 0usize;
+
+        for i in 1..=5_000 {
+            let sec = i % 60;
+            let min = (i / 60) % 60;
+            let _ = writeln!(
+                stdout,
+                "I1227 12:{min:02}:{sec:02}.123456 1 controller.go:42] Reconciled pod default/web-{i:04} in {}ms",
+                3 + (i % 19)
+            );
+            line_no += 1;
+            let _ = writeln!(
+                stdout,
+                "I1227 12:{min:02}:{sec:02}.223456 1 leaderelection.go:258] successfully renewed lease kube-system/controller-manager"
+            );
+            line_no += 1;
+            if i == 1_200 {
+                stdout.push_str(
+                    "W1227 12:20:00.000100 1 reflector.go:535] watch of *v1.Pod ended with: too old resource version\n",
+                );
+                line_no += 1;
+                warn_line = line_no;
+            }
+            if i == 2_500 {
+                stdout.push_str(
+                    "E1227 12:41:40.000200 1 controller.go:108] failed to sync deployment prod/billing: etcdserver: request timed out\n",
+                );
+                line_no += 1;
+                err_line = line_no;
+            }
+            if i == 4_200 {
+                stdout.push_str(
+                    "F1227 12:55:00.000300 1 main.go:77] lost leader election lease; terminating controller\n",
+                );
+                line_no += 1;
+                fatal_start = line_no;
+                stdout.push_str("goroutine 1 [running]:\n");
+                stdout.push_str("main.runController()\n");
+                stdout.push_str("\t/app/cmd/controller/main.go:77 +0x1a4\n");
+                line_no += 3;
+                fatal_end = line_no;
+            }
+        }
+        assert!(line_no > 10_000);
+
+        let started = std::time::Instant::now();
+        let out = format(&stdout, "", 8192).expect("10k-line klog should fold");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "10k klog took {elapsed:?} (expected O(N))"
+        );
+        let reduction = 100.0 * (1.0 - out.len() as f64 / stdout.len() as f64);
+        assert!(
+            reduction >= 98.0,
+            "expected >=98% reduction on 10k klog, got {reduction:.1}% ({} -> {} B)\n{out}",
+            stdout.len(),
+            out.len()
+        );
+        // E, F (with attached Go stacktrace), and W all pinned verbatim with exact line refs!
+        assert!(
+            out.contains(&format!(
+                "ERROR controller.go:108] failed to sync deployment prod/billing: etcdserver: request timed out [stdout:{err_line}]"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "FATAL main.go:77] lost leader election lease; terminating controller [stdout:{fatal_start}-{fatal_end}]"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("/app/cmd/controller/main.go:77"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "WARN reflector.go:535] watch of *v1.Pod ended with: too old resource version [stdout:{warn_line}]"
+            )),
+            "{out}"
+        );
+        // Routine `I` lines cleanly grouped per source file (`controller.go` vs `leaderelection.go`).
+        assert!(
+            out.contains(
+                "×5000 INFO controller.go:<num>] Reconciled pod default/web-<id> in <dur>"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("×5000 INFO leaderelection.go:<num>] successfully renewed lease kube-system/controller-manager"), "{out}");
     }
 }

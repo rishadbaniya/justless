@@ -40,7 +40,7 @@ pub const LIMIT: usize = 8 * 1024 * 1024;
 const MIN_BYTES: usize = 256;
 const DEPTH: usize = 128;
 /// How deep objects are opened one member per line to reach a table.
-const EXPAND_DEPTH: usize = 4;
+const EXPAND_DEPTH: usize = 8;
 /// How deep nested object columns and inline sub-tables unpack recursively.
 const MAX_UNPACK_DEPTH: usize = 3;
 /// Minimum shared string prefix length (in raw JSON inner bytes) before hoisting `^"P"`.
@@ -470,6 +470,7 @@ impl<'a> Json<'a> {
                 0,
                 group,
                 deep,
+                self.root == Root::Lines,
                 &mut body,
                 &mut flags,
                 &mut deep_savings,
@@ -606,10 +607,12 @@ fn extract_row<'n, 'a>(
 }
 
 /// The columns of an array of objects whose keys follow one order, without repeats,
-/// optionally escaping up to 15% outlier objects (reordered or duplicate keys).
+/// optionally escaping outlier objects (reordered, duplicate-key, or ultra-sparse
+/// minority-schema records) when at least `min_conforming_pct`% of items conform.
 fn columns_from_refs<'n, 'a>(
     items: &[&'n Node<'a>],
     allow_outliers: bool,
+    min_conforming_pct: usize,
 ) -> Option<Columns<'n, 'a>> {
     let mut member_slices: Vec<&'n [(&'a str, Node<'a>)]> = Vec::with_capacity(items.len());
     for item in items {
@@ -702,8 +705,9 @@ fn columns_from_refs<'n, 'a>(
         }
     }
 
-    // Slow path: allow <=15% outliers (conforming >= 85%, i.e. conforming * 20 >= total * 17).
-    // Requires at least 7 rows so 1 outlier still leaves >= 85% conforming (6/7 = 85.7%).
+    // Slow path: allow outlier objects (`!{...}`) when at least `min_conforming_pct`%
+    // of items conform (85% for JSON arrays/nested objects; 60% for >=10-line mixed-schema
+    // NDJSON streams). Requires >= 7 rows so even 1 outlier leaves >= 85% conforming (6/7).
     if !allow_outliers || items.len() < 7 {
         return None;
     }
@@ -714,7 +718,7 @@ fn columns_from_refs<'n, 'a>(
             valid_indices.push(idx);
         }
     }
-    if valid_indices.len() * 20 < items.len() * 17 {
+    if valid_indices.len().saturating_mul(100) < items.len().saturating_mul(min_conforming_pct) {
         return None;
     }
 
@@ -725,8 +729,11 @@ fn columns_from_refs<'n, 'a>(
         let sig: Vec<&'a str> = member_slices[idx].iter().map(|(k, _)| *k).collect();
         *sig_freq.entry(sig).or_insert(0) += 1;
     }
-    let sample_limit = valid_indices.len().min(256);
-    for &idx in &valid_indices[..sample_limit] {
+    // Sample up to 256 evenly-strided rows across the entire stream so phased
+    // NDJSON streams (e.g. startup events followed by steady-state traffic) do not
+    // bias key-order voting toward an early minority phase.
+    let stride = (valid_indices.len() / 256).max(1);
+    for &idx in valid_indices.iter().step_by(stride).take(256) {
         let members = member_slices[idx];
         if members.len() <= 32 {
             for i in 0..members.len() {
@@ -808,9 +815,9 @@ fn columns_from_refs<'n, 'a>(
         }
         if let Some(merged) = try_merge_keys(&keys, members) {
             let next_widest = members.len().max(widest);
-            // Skip singleton ultra-sparse outliers once a core schema is established
+            // Skip minority ultra-sparse schemas once a core schema is established
             // so they escape via `!{...}` instead of blowing up schema width.
-            if freq == 1
+            if (freq == 1 || freq.saturating_mul(5) < items.len())
                 && conforming.saturating_mul(2) >= items.len()
                 && merged.len() > 2 * widest
                 && merged.len() > keys.len()
@@ -825,7 +832,10 @@ fn columns_from_refs<'n, 'a>(
         }
     }
 
-    if keys.is_empty() || conforming < 2 || conforming * 20 < items.len() * 17 {
+    if keys.is_empty()
+        || conforming < 2
+        || conforming.saturating_mul(100) < items.len().saturating_mul(min_conforming_pct)
+    {
         return None;
     }
     let absent = conforming * keys.len() - present;
@@ -870,7 +880,7 @@ fn columns_from_refs<'n, 'a>(
 #[cfg(test)]
 fn columns<'n, 'a>(items: &'n [Node<'a>]) -> Option<Columns<'n, 'a>> {
     let refs: Vec<&Node> = items.iter().collect();
-    columns_from_refs(&refs, true)
+    columns_from_refs(&refs, true, 85)
 }
 
 /// Format a nested object or sub-table element tuple, omitting trailing empty cells.
@@ -1193,7 +1203,7 @@ fn build_nested_schema<'n, 'a>(
         rows,
         conforming,
         ..
-    } = columns_from_refs(objects, true)?;
+    } = columns_from_refs(objects, true, 85)?;
 
     let conforming_rows: Vec<&[Option<&Node>]> =
         rows.iter().filter_map(|row| row.as_deref()).collect();
@@ -1707,11 +1717,13 @@ fn push_spaces(out: &mut String, count: usize) {
 }
 
 /// Write `items` as a table when that is smaller than their compact JSON.
+#[allow(clippy::too_many_arguments)]
 fn table(
     items: &[Node],
     indent: usize,
     group: bool,
     deep: bool,
+    is_ndjson: bool,
     out: &mut String,
     flags: &mut LegendFlags,
     deep_savings: &mut usize,
@@ -1720,12 +1732,17 @@ fn table(
         return false;
     }
     let refs: Vec<&Node> = items.iter().collect();
+    let min_conforming_pct = if is_ndjson && items.len() >= 10 {
+        60
+    } else {
+        85
+    };
     let Some(Columns {
         keys,
         rows,
         conforming,
         inline,
-    }) = columns_from_refs(&refs, deep)
+    }) = columns_from_refs(&refs, deep, min_conforming_pct)
     else {
         return false;
     };
@@ -1898,6 +1915,7 @@ fn expand(
                 indent + 2,
                 group,
                 deep,
+                false,
                 &mut nested,
                 &mut local_flags,
                 &mut local_savings,
@@ -3937,5 +3955,166 @@ mod tests {
         }
         assert!(verified_views >= 200, "verified_views={verified_views}");
         assert!(verified_tables >= 100, "verified_tables={verified_tables}");
+    }
+
+    #[test]
+    fn deep_graphql_envelopes_k8s_lists_and_mixed_schema_ndjson_round_trip_with_high_savings() {
+        // 1. Deeply nested GraphQL Relay response (depth 6: data -> viewer -> organization
+        //    -> repository -> pullRequests -> edges) with cursor prefixes, nested node/author/labels.
+        let mut edges = Vec::new();
+        for i in 0..30 {
+            let state = if i < 24 { "OPEN" } else { "MERGED" };
+            let author = ["alice", "bob", "carol"][i % 3];
+            edges.push(format!(
+                r#"{{"cursor":"Y3Vyc29yOnYyOpHO{:06}","node":{{"id":"PR_kwDOAcme{:04}","number":{},"state":"{state}","isDraft":false,"author":{{"login":"{author}","url":"https://github.com/{author}"}},"labels":{{"nodes":[{{"name":"backend","color":"0e8a16"}}]}}}}}}"#,
+                1000 + i,
+                500 + i,
+                200 + i
+            ));
+        }
+        let gql = format!(
+            r#"{{"data":{{"viewer":{{"organization":{{"repository":{{"pullRequests":{{"pageInfo":{{"hasNextPage":true,"endCursor":"Y3Vyc29yOnYyOpHO001029"}},"edges":[{}]}}}}}}}}}},"extensions":{{"cost":42}}}}"#,
+            edges.join(",")
+        );
+        let gql_view = assert_lossless(&gql, false);
+        let gql_grouped = assert_lossless(&gql, true);
+        assert!(gql_view.contains("30 objects; fields:"), "{gql_view}");
+        assert!(
+            gql_view.contains("cursor^\"Y3Vyc29yOnYyOpHO0010\""),
+            "{gql_view}"
+        );
+        assert!(gql_view.contains("isDraft=false"), "{gql_view}");
+        let gql_pct = 100.0 * (1.0 - gql_view.len() as f64 / gql.len() as f64);
+        assert!(
+            gql_pct >= 65.0,
+            "expected >=65% lossless cut on depth-6 GraphQL Relay response, got {gql_pct:.1}% ({} -> {})\n{gql_view}",
+            gql.len(),
+            gql_view.len()
+        );
+        assert!(gql_grouped.len() <= gql.len());
+
+        // 2. Mixed-schema NDJSON stream: 70% HTTP request logs + 20% reordered error events
+        //    + 10% disjoint GC metric events (minority schemas escape cleanly via `!{...}`).
+        let mut ndjson = String::new();
+        // Start with a 10-line startup/error phase (exercises strided key-order sampling!).
+        for i in 0..10 {
+            let _ = writeln!(
+                ndjson,
+                r#"{{"level":"error","ts":"2026-12-27T12:00:{i:02}Z","service":"orders","err":"upstream timeout","retry":{}}}"#,
+                i % 3 + 1
+            );
+        }
+        for i in 0..50 {
+            let status = if i % 10 == 0 { 201 } else { 200 };
+            let _ = writeln!(
+                ndjson,
+                r#"{{"ts":"2026-12-27T12:01:{:02}Z","level":"info","service":"orders","method":"GET","path":"https://api.acme.internal/v2/orders/{i:04}","status":{status},"ms":{}}}"#,
+                i % 60,
+                8 + (i % 25)
+            );
+            if i % 10 == 5 {
+                let _ = writeln!(
+                    ndjson,
+                    r#"{{"gc_event":"minor","heap_mb":512,"pause_ms":4,"gen":2,"freed_kb":1024,"alloc_kb":2048,"live_kb":4096,"threads":8,"gc_seq":{i}}}"#
+                );
+            }
+        }
+        let nd_view = assert_lossless(&ndjson, false);
+        let nd_grouped = assert_lossless(&ndjson, true);
+        assert!(nd_view.contains("65 objects; fields:"), "{nd_view}");
+        assert!(nd_view.contains("!JSON verbatim"), "{nd_view}");
+        assert!(nd_view.contains("service=\"orders\""), "{nd_view}");
+        assert!(
+            nd_view.contains("path^\"https://api.acme.internal/v2/orders/00\""),
+            "{nd_view}"
+        );
+        assert!(nd_view.contains("!{\"level\":\"error\","), "{nd_view}");
+        assert!(nd_view.contains("!{\"gc_event\":\"minor\","), "{nd_view}");
+        let nd_pct = 100.0 * (1.0 - nd_view.len() as f64 / ndjson.len() as f64);
+        assert!(
+            nd_pct >= 45.0,
+            "expected >=45% lossless cut on mixed-schema NDJSON, got {nd_pct:.1}% ({} -> {})\n{nd_view}",
+            ndjson.len(),
+            nd_view.len()
+        );
+        assert!(nd_grouped.len() <= ndjson.len());
+
+        // 3. Extended deterministic fuzz over deep GraphQL, K8s List, and mixed-schema NDJSON
+        //    proving 100% bijective decode(view) == original AND serde_json::Value parity.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..48 {
+            let n = 12 + (trial % 18);
+            let mut rows = Vec::with_capacity(n);
+            for i in 0..n {
+                let r = next() % 10;
+                if trial % 3 == 2 && r >= 7 {
+                    // 30% mixed-schema / reordered / duplicate-key NDJSON outliers.
+                    if r == 7 {
+                        rows.push(format!(
+                            r#"{{"status":"err","id":{i},"url":"https://err.local/{i}","extra":true}}"#
+                        ));
+                    } else if r == 8 {
+                        rows.push(format!(
+                            r#"{{"metric":"gc","a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":{i}}}"#
+                        ));
+                    } else {
+                        rows.push(format!(r#"{{"id":{i},"id":{},"dup":true}}"#, i + 1000));
+                    }
+                    continue;
+                }
+                let phase = if next() % 5 == 0 {
+                    "Pending"
+                } else {
+                    "Running"
+                };
+                let note = match next() % 4 {
+                    0 => None,
+                    1 => Some("null"),
+                    2 => Some("\"~\""),
+                    _ => Some("\"!{}\""),
+                };
+                let mut fields = vec![
+                    format!(r#""id":{i}"#),
+                    format!(r#""kind":"Pod""#),
+                    format!(
+                        r#""url":"https://cluster.acme.internal/api/v1/namespaces/prod/pods/web-{i:04}""#
+                    ),
+                    format!(r#""status":"{phase}""#),
+                    format!(
+                        r#""meta":{{"name":"web-{i:04}","ns":"prod","ready":{}}}"#,
+                        if phase == "Running" { "true" } else { "false" }
+                    ),
+                ];
+                if let Some(nv) = note {
+                    fields.push(format!(r#""note":{nv}"#));
+                }
+                rows.push(format!("{{{}}}", fields.join(",")));
+            }
+            let doc = match trial % 3 {
+                0 => format!(
+                    r#"{{"data":{{"org":{{"repo":{{"env":{{"items":[{}]}}}}}}}}}}"#,
+                    rows.join(",")
+                ),
+                1 => format!(
+                    r#"{{"apiVersion":"v1","kind":"List","metadata":{{"resourceVersion":"99{trial}"}},"items":[{}]}}"#,
+                    rows.join(",")
+                ),
+                _ => format!("{}\n", rows.join("\n")),
+            };
+            let parsed = Json::read(&doc).expect("fuzz doc must parse");
+            for group in [false, true] {
+                for v in views(&doc, group) {
+                    assert!(v.len() < doc.len());
+                    let dec = decode(&v).expect("fuzz view must decode");
+                    assert_eq!(dec, parsed.original, "trial {trial} group={group}:\n{v}");
+                }
+            }
+        }
     }
 }

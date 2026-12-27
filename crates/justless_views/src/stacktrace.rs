@@ -34,10 +34,10 @@ static PYTHON_FRAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s+File "([^"]+)", line (\d+)(?:, in .*)?\s*$"#).expect("python frame pattern")
 });
 
-/// Java / Kotlin / Scala frame: `\tat [module/]pkg.Class.method(Source)`.
+/// Java / Kotlin / Scala frame: `\tat [module/][op @ ]pkg.Class.method(Source)`.
 static JAVA_FRAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\s+at\s+(?:[A-Za-z0-9_.$@-]+/+)?([A-Za-z_][\w$.<>/-]*\.[A-Za-z0-9_$<>-]+)\(([^()\r\n]+)\)\s*$",
+        r"^\s+at\s+(?:[A-Za-z0-9_$<>-]+\s+@\s+)?(?:[A-Za-z0-9_.$@-]+/+)?([A-Za-z_][\w$.<>/-]*\.[A-Za-z0-9_$<>-]+)\(([^()\r\n]+)\)\s*$",
     )
     .expect("java frame pattern")
 });
@@ -778,6 +778,7 @@ impl Frame {
 enum Pending {
     Python {
         lines: Vec<(usize, String, bool)>,
+        gutter: String,
         indent: usize,
         indent_str: String,
         is_workspace: bool,
@@ -825,6 +826,9 @@ pub struct StreamCollapser {
     last_rust_index: Option<usize>,
     pending: Option<Pending>,
     run_runtime: Option<Runtime>,
+    /// Active Python 3.11+ `ExceptionGroup` box-drawing gutter (empty for normal
+    /// tracebacks) so frames from separate sub-exception branches never merge.
+    run_python_gutter: Option<String>,
     run: Vec<Frame>,
     /// Whether a preceding chunk of the same non-Python run already emitted
     /// its throw-site frame (used only for huge >512-frame runs).
@@ -843,6 +847,7 @@ impl StreamCollapser {
             last_rust_index: None,
             pending: None,
             run_runtime: None,
+            run_python_gutter: None,
             run: Vec::new(),
             continued_run: false,
             collapsed_any: false,
@@ -865,6 +870,7 @@ impl StreamCollapser {
             match pending {
                 Pending::Python {
                     mut lines,
+                    gutter,
                     indent,
                     indent_str,
                     is_workspace,
@@ -872,17 +878,24 @@ impl StreamCollapser {
                     mut has_redacted,
                     saw_source,
                 } => {
-                    let cur_indent = indentation(plain);
+                    let (cur_gutter, cur_rest) = split_python_eg_gutter(plain);
+                    let cur_trimmed = cur_rest.trim_start();
+                    let cur_indent = indentation(cur_rest);
                     if !saw_source
-                        && !plain.trim().is_empty()
+                        && cur_gutter == gutter
+                        && !cur_trimmed.is_empty()
                         && cur_indent > indent
-                        && !plain.trim_start().starts_with("File \"")
-                        && !plain.trim_start().starts_with("Traceback")
+                        && !cur_trimmed.starts_with("File \"")
+                        && !cur_trimmed.starts_with("Traceback")
+                        && !cur_trimmed.starts_with("+--")
+                        && !cur_trimmed.starts_with("+-+")
+                        && !cur_trimmed.starts_with("+ Exception Group")
                     {
                         has_redacted |= has_redaction_marker(plain);
                         lines.push((line_no, raw.to_owned(), marked));
                         self.pending = Some(Pending::Python {
                             lines,
+                            gutter,
                             indent,
                             indent_str,
                             is_workspace,
@@ -892,11 +905,15 @@ impl StreamCollapser {
                         });
                         return;
                     }
-                    if saw_source && lines.len() == 2 && is_python_caret_line(plain, indent) {
+                    if saw_source
+                        && cur_gutter == gutter
+                        && lines.len() == 2
+                        && is_python_caret_line(cur_rest, indent)
+                    {
                         has_redacted |= has_redaction_marker(plain);
                         lines.push((line_no, raw.to_owned(), marked));
-                        self.emit_frame(
-                            Runtime::Python,
+                        self.emit_python_frame(
+                            gutter,
                             lines,
                             is_workspace,
                             has_redacted,
@@ -906,8 +923,8 @@ impl StreamCollapser {
                         );
                         return;
                     }
-                    self.emit_frame(
-                        Runtime::Python,
+                    self.emit_python_frame(
+                        gutter,
                         lines,
                         is_workspace,
                         has_redacted,
@@ -1042,19 +1059,29 @@ impl StreamCollapser {
             self.in_rust_cause_chain = false;
         }
 
-        // 1. Python frame header (`  File "path", line N...`)
-        if let Some(path) = parse_python_frame(plain) {
+        // 1. Python frame header (`  File "path", line N...`), including inside
+        //    Python 3.11+ `ExceptionGroup` / `BaseExceptionGroup` box-drawn sub-trees
+        //    (`  |   File "..."`, `  | |   File "..."`, `+| File "..."`).
+        let (eg_gutter, py_rest) = split_python_eg_gutter(plain);
+        if let Some(path) = parse_python_frame(py_rest) {
             self.saw_rust_header = false;
             self.last_rust_index = None;
-            if self.run_runtime.is_some_and(|rt| rt != Runtime::Python) {
+            if self.run_runtime.is_some_and(|rt| rt != Runtime::Python)
+                || (self.run_runtime == Some(Runtime::Python)
+                    && self.run_python_gutter.as_deref() != Some(eg_gutter))
+            {
                 self.flush_run(out, true);
             }
             let (is_workspace, pkg) = self.classifier.classify_python(path);
-            let indent = indentation(plain);
+            let indent = indentation(py_rest);
+            let mut indent_str = String::with_capacity(eg_gutter.len() + indent);
+            indent_str.push_str(eg_gutter);
+            indent_str.push_str(leading_ws(py_rest));
             self.pending = Some(Pending::Python {
                 lines: vec![(line_no, raw.to_owned(), marked)],
+                gutter: eg_gutter.to_owned(),
                 indent,
-                indent_str: leading_ws(plain).to_owned(),
+                indent_str,
                 is_workspace,
                 pkg,
                 has_redacted: has_redaction_marker(plain),
@@ -1182,14 +1209,15 @@ impl StreamCollapser {
             match pending {
                 Pending::Python {
                     lines,
+                    gutter,
                     indent_str,
                     is_workspace,
                     pkg,
                     has_redacted,
                     ..
                 } => {
-                    self.emit_frame(
-                        Runtime::Python,
+                    self.emit_python_frame(
+                        gutter,
                         lines,
                         is_workspace,
                         has_redacted,
@@ -1253,6 +1281,34 @@ impl StreamCollapser {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_python_frame(
+        &mut self,
+        gutter: String,
+        lines: Vec<(usize, String, bool)>,
+        is_workspace: bool,
+        has_redacted: bool,
+        pkg: String,
+        indent: String,
+        out: &mut Vec<OutputLine>,
+    ) {
+        if self.run_runtime == Some(Runtime::Python)
+            && self.run_python_gutter.as_deref() != Some(gutter.as_str())
+        {
+            self.flush_run(out, true);
+        }
+        self.run_python_gutter = Some(gutter);
+        self.emit_frame(
+            Runtime::Python,
+            lines,
+            is_workspace,
+            has_redacted,
+            pkg,
+            indent,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_frame(
         &mut self,
         runtime: Runtime,
@@ -1303,12 +1359,14 @@ impl StreamCollapser {
     fn flush_run(&mut self, out: &mut Vec<OutputLine>, end_of_run: bool) {
         let Some(runtime) = self.run_runtime.take() else {
             self.continued_run = false;
+            self.run_python_gutter = None;
             return;
         };
         let mut frames = std::mem::take(&mut self.run);
         let continued = self.continued_run;
         if end_of_run {
             self.continued_run = false;
+            self.run_python_gutter = None;
         }
         if frames.is_empty() {
             return;
@@ -1421,6 +1479,39 @@ fn top_packages(run: &[Frame]) -> Vec<&str> {
 }
 
 // --- Frame Parsers ---
+
+/// Extract an optional Python 3.11+ `ExceptionGroup` box-drawing gutter
+/// prefix (e.g. `"  |"`, `"    |"`, `"  | |"`, `"|"`, `"+|"`), returning
+/// `(gutter, remainder_after_last_bar)`. Returns `("", plain)` for ordinary lines.
+fn split_python_eg_gutter(plain: &str) -> (&str, &str) {
+    let bytes = plain.as_bytes();
+    let mut i = 0usize;
+    let mut last_bar_end = 0usize;
+    while i < bytes.len() {
+        let mut j = i;
+        while j < bytes.len() && bytes[j] == b' ' {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'+' && bytes.get(j + 1) == Some(&b'|') {
+            j += 2;
+            last_bar_end = j;
+            i = j;
+            continue;
+        }
+        if j < bytes.len() && bytes[j] == b'|' {
+            j += 1;
+            last_bar_end = j;
+            i = j;
+            continue;
+        }
+        break;
+    }
+    if last_bar_end == 0 {
+        ("", plain)
+    } else {
+        (&plain[..last_bar_end], &plain[last_bar_end..])
+    }
+}
 
 fn parse_python_frame(plain: &str) -> Option<&str> {
     if !plain.starts_with([' ', '\t']) || !plain.trim_start().starts_with("File \"") {
@@ -2571,11 +2662,34 @@ fn is_java_external_prefix(sym: &str) -> bool {
         "io.grpc.",
         "io.ktor.",
         "reactor.",
+        "kotlin.coroutines.jvm.internal.",
         "kotlin.",
+        "kotlinx.coroutines.",
         "kotlinx.",
+        "_COROUTINE.",
+        "arrow.",
+        "io.kotest.",
+        "scala.collection.",
+        "scala.concurrent.",
         "scala.",
         "akka.",
+        "com.typesafe.",
         "play.",
+        "cats.effect.",
+        "cats.",
+        "zio.internal.",
+        "zio.",
+        "fs2.",
+        "org.http4s.",
+        "io.circe.",
+        "slick.",
+        "doobie.",
+        "sttp.",
+        "scalaz.",
+        "monix.",
+        "org.scalatest.",
+        "munit.",
+        "weaver.",
         "com.fasterxml.",
         "com.google.",
         "com.zaxxer.",
@@ -2603,8 +2717,12 @@ fn is_java_external_prefix(sym: &str) -> bool {
 }
 
 fn java_pkg_label(sym: &str) -> String {
+    if sym.starts_with("_COROUTINE.") {
+        return "kotlinx.coroutines".to_owned();
+    }
     let mut parts = sym.split('.');
     match (parts.next(), parts.next()) {
+        (Some(a), Some(b)) if b.starts_with(|c: char| c.is_ascii_uppercase()) => a.to_owned(),
         (Some(a), Some(b)) => format!("{a}.{b}"),
         (Some(a), None) => a.to_owned(),
         _ => "jvm".to_owned(),
@@ -5088,5 +5206,238 @@ mod tests {
             "{eyre_out}"
         );
         assert!(eyre_out.contains("in stderr:14-21]\n"), "{eyre_out}");
+    }
+
+    #[test]
+    fn python_311_exception_group_tree_preserves_headers_and_workspace_frames_in_all_sub_exceptions()
+     {
+        let trace = concat!(
+            "  + Exception Group Traceback (most recent call last):\n",
+            "  |   File \"/app/.venv/lib/python3.11/site-packages/anyio/_backends/_asyncio.py\", line 680, in __aexit__\n",
+            "  |     raise BaseExceptionGroup(\n",
+            "  |   File \"/app/.venv/lib/python3.11/site-packages/starlette/middleware/base.py\", line 141, in __call__\n",
+            "  |     async with anyio.create_task_group() as task_group:\n",
+            "  |   File \"/app/.venv/lib/python3.11/site-packages/fastapi/routing.py\", line 297, in app\n",
+            "  |     raw_response = await run_endpoint_function()\n",
+            "  |   File \"/app/src/orders.py\", line 42, in batch_process\n",
+            "  |     async with asyncio.TaskGroup() as tg:\n",
+            "  | ExceptionGroup: unhandled errors in a TaskGroup (2 sub-exceptions)\n",
+            "  +-+---------------- 1 ----------------\n",
+            "    | Traceback (most recent call last):\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/httpx/_client.py\", line 1629, in send\n",
+            "    |     response = await self._send_handling_auth(\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/httpx/_client.py\", line 1657, in _send_handling_auth\n",
+            "    |     response = await self._send_handling_redirects(\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/httpcore/_async/connection_pool.py\", line 216, in handle_async_request\n",
+            "    |     raise exc from None\n",
+            "    |   File \"/app/src/payments.py\", line 88, in charge_card\n",
+            "    |     resp = await client.post(url, json=payload)\n",
+            "    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/httpcore/_async/http11.py\", line 143, in handle_async_request\n",
+            "    |     raise exc\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/httpcore/_async/http11.py\", line 196, in _receive_response_headers\n",
+            "    |     event = self._receive_event(timeout=timeout)\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/httpcore/_async/http11.py\", line 233, in _receive_event\n",
+            "    |     data = await self._network_stream.read(self.READ_NUM_BYTES, timeout=timeout)\n",
+            "    |   File \"/app/.venv/lib/python3.11/site-packages/anyio/_backends/_asyncio.py\", line 121, in read\n",
+            "    |     return await self._stream.receive()\n",
+            "    | httpx.ReadTimeout: timed out\n",
+            "    +---------------- 2 ----------------\n",
+            "    | Exception Group Traceback (most recent call last):\n",
+            "    |   File \"/app/src/inventory.py\", line 19, in reserve_all\n",
+            "    |     async with asyncio.TaskGroup() as inner:\n",
+            "    | BaseExceptionGroup: nested group (1 sub-exception)\n",
+            "    +-+---------------- 1 ----------------\n",
+            "      | Traceback (most recent call last):\n",
+            "      |   File \"/app/.venv/lib/python3.11/site-packages/sqlalchemy/orm/session.py\", line 2306, in execute\n",
+            "      |     return self._execute_internal(statement)\n",
+            "      |   File \"/app/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1418, in execute\n",
+            "      |     return meth(self, distilled_parameters)\n",
+            "      |   File \"/app/.venv/lib/python3.11/site-packages/sqlalchemy/engine/base.py\", line 1638, in _execute_clauseelement\n",
+            "      |     ret = self._execute_context(dialect)\n",
+            "      |   File \"/app/src/inventory.py\", line 55, in decrement_stock\n",
+            "      |     await session.execute(stmt)\n",
+            "      | ValueError: negative stock\n",
+            "      +------------------------------------\n",
+        );
+
+        let out = collapse(trace, Some(Path::new("/app")), Some("stderr"))
+            .expect("Python ExceptionGroup tree should collapse external runs");
+        assert!(out.len() < trace.len(), "{out}");
+        // Tree & sub-exception headers are 100% preserved verbatim.
+        for must_keep in [
+            "  + Exception Group Traceback (most recent call last):\n",
+            "  | ExceptionGroup: unhandled errors in a TaskGroup (2 sub-exceptions)\n",
+            "  +-+---------------- 1 ----------------\n",
+            "    | Traceback (most recent call last):\n",
+            "    | httpx.ReadTimeout: timed out\n",
+            "    +---------------- 2 ----------------\n",
+            "    | Exception Group Traceback (most recent call last):\n",
+            "    | BaseExceptionGroup: nested group (1 sub-exception)\n",
+            "    +-+---------------- 1 ----------------\n",
+            "      | Traceback (most recent call last):\n",
+            "      | ValueError: negative stock\n",
+            "      +------------------------------------\n",
+        ] {
+            assert!(
+                out.contains(must_keep),
+                "missing header {must_keep:?}:\n{out}"
+            );
+        }
+        // Workspace frames in outer group AND every sub-exception are preserved verbatim!
+        assert!(
+            out.contains("  |   File \"/app/src/orders.py\", line 42, in batch_process\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    |   File \"/app/src/payments.py\", line 88, in charge_card\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    |   File \"/app/src/inventory.py\", line 19, in reserve_all\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("      |   File \"/app/src/inventory.py\", line 55, in decrement_stock\n"),
+            "{out}"
+        );
+        // Throw-site bottom frame of sub-exception 1 is preserved verbatim!
+        assert!(out.contains("line 121, in read"), "{out}");
+        // External frame runs inside outer group, sub-exception 1, and nested sub-exception 2.1 collapse cleanly with aligned gutters!
+        assert!(
+            out.contains(
+                "  |   [… 3 runtime/dependency frames (anyio, starlette) in stderr:2-7]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "    |   [… 3 runtime/dependency frames (httpx, httpcore) in stderr:13-18]\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("    |   [… 3 runtime/dependency frames (httpcore) in stderr:22-27]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "      |   [… 3 runtime/dependency frames (sqlalchemy) in stderr:38-43]\n"
+            ),
+            "{out}"
+        );
+
+        // Compact `+| ` style ExceptionGroup sub-tree also collapses cleanly.
+        let compact_eg = concat!(
+            "+---------------- 1 ----------------\n",
+            "+| Traceback (most recent call last):\n",
+            "+|   File \"/app/.venv/lib/python3.11/site-packages/httpx/_client.py\", line 100, in send\n",
+            "+|     return await self._send()\n",
+            "+|   File \"/app/.venv/lib/python3.11/site-packages/httpx/_client.py\", line 200, in _send\n",
+            "+|     return await self._transport.handle()\n",
+            "+|   File \"/app/.venv/lib/python3.11/site-packages/httpcore/_async/http11.py\", line 300, in handle\n",
+            "+|     raise exc\n",
+            "+|   File \"/app/src/billing.py\", line 14, in charge\n",
+            "+|     await client.post()\n",
+            "+| RuntimeError: gateway down\n",
+        );
+        let c_out = collapse(compact_eg, Some(Path::new("/app")), Some("stderr"))
+            .expect("compact +| ExceptionGroup should collapse");
+        assert!(
+            c_out.contains("+---------------- 1 ----------------\n"),
+            "{c_out}"
+        );
+        assert!(
+            c_out.contains("+| Traceback (most recent call last):\n"),
+            "{c_out}"
+        );
+        assert!(
+            c_out
+                .contains("+|   [… 3 runtime/dependency frames (httpx, httpcore) in stderr:3-8]\n"),
+            "{c_out}"
+        );
+        assert!(
+            c_out.contains("+|   File \"/app/src/billing.py\", line 14, in charge\n"),
+            "{c_out}"
+        );
+    }
+
+    #[test]
+    fn kotlin_coroutines_and_scala_akka_cats_zio_frames_fold_cleanly() {
+        // 1. Kotlin coroutines stacktrace with `kotlinx.coroutines.`, `kotlin.coroutines.jvm.internal.`,
+        //    and `_COROUTINE._BOUNDARY`.
+        let kotlin_trace = concat!(
+            "java.lang.IllegalStateException: Order settlement failed\n",
+            "\tat com.acme.orders.SettlementService$settle$2.invokeSuspend(SettlementService.kt:42)\n",
+            "\tat kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:33)\n",
+            "\tat kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:108)\n",
+            "\tat kotlinx.coroutines.internal.LimitedDispatcher$Worker.run(LimitedDispatcher.kt:115)\n",
+            "\tat kotlinx.coroutines.scheduling.TaskImpl.run(Tasks.kt:103)\n",
+            "\tat _COROUTINE._BOUNDARY._(CoroutineDebugging.kt:46)\n",
+            "\tat com.acme.orders.OrderController.handlePost(OrderController.kt:19)\n",
+            "\tat kotlinx.coroutines.scheduling.CoroutineScheduler.runSafely(CoroutineScheduler.kt:584)\n",
+            "\tat kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.executeTask(CoroutineScheduler.kt:793)\n",
+            "\tat kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.runWorker(CoroutineScheduler.kt:697)\n",
+            "\tat kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.run(CoroutineScheduler.kt:684)\n",
+        );
+        let kt_out = collapse(kotlin_trace, None, Some("stderr"))
+            .expect("Kotlin coroutine stacktrace should collapse framework frames");
+        assert!(kt_out.len() < kotlin_trace.len(), "{kt_out}");
+        assert!(
+            kt_out.contains("com.acme.orders.SettlementService$settle$2.invokeSuspend(SettlementService.kt:42)\n"),
+            "{kt_out}"
+        );
+        assert!(
+            kt_out.contains("com.acme.orders.OrderController.handlePost(OrderController.kt:19)\n"),
+            "{kt_out}"
+        );
+        assert!(
+            kt_out.contains("\t[… 5 runtime/dependency frames (kotlinx.coroutines, kotlin.coroutines) in stderr:3-7]\n"),
+            "{kt_out}"
+        );
+        assert!(
+            kt_out.contains(
+                "\t[… 4 runtime/dependency frames (kotlinx.coroutines) in stderr:9-12]\n"
+            ),
+            "{kt_out}"
+        );
+
+        // 2. Scala stdlib + Akka + Cats Effect + ZIO stacktrace (including Cats Effect `op @` frame).
+        let scala_trace = concat!(
+            "java.lang.RuntimeException: payment failed\n",
+            "\tat com.acme.billing.LedgerRepo.debit(LedgerRepo.scala:61)\n",
+            "\tat cats.effect.IOFiber.runLoop(IOFiber.scala:985)\n",
+            "\tat cats.effect.IOFiber.execR(IOFiber.scala:1344)\n",
+            "\tat flatMap @ cats.effect.IO.flatMap(IO.scala:450)\n",
+            "\tat scala.collection.immutable.List.map(List.scala:247)\n",
+            "\tat scala.concurrent.impl.Promise$Transformation.run(Promise.scala:467)\n",
+            "\tat com.acme.billing.CheckoutService.charge(CheckoutService.scala:28)\n",
+            "\tat zio.internal.FiberRuntime.runLoop(FiberRuntime.scala:1024)\n",
+            "\tat zio.internal.FiberRuntime.evaluateEffect(FiberRuntime.scala:381)\n",
+            "\tat zio.ZIO$.fail(ZIO.scala:3210)\n",
+            "\tat akka.dispatch.ForkJoinExecutorConfigurator$AkkaForkJoinTask.exec(ForkJoinExecutorConfigurator.scala:48)\n",
+        );
+        let sc_out = collapse(scala_trace, None, Some("stderr"))
+            .expect("Scala/Cats/ZIO/Akka stacktrace should collapse framework frames");
+        assert!(sc_out.len() < scala_trace.len(), "{sc_out}");
+        assert!(
+            sc_out.contains("com.acme.billing.LedgerRepo.debit(LedgerRepo.scala:61)\n"),
+            "{sc_out}"
+        );
+        assert!(
+            sc_out.contains("com.acme.billing.CheckoutService.charge(CheckoutService.scala:28)\n"),
+            "{sc_out}"
+        );
+        assert!(
+            sc_out.contains(
+                "\t[… 5 runtime/dependency frames (cats.effect, scala.collection) in stderr:3-7]\n"
+            ),
+            "{sc_out}"
+        );
+        assert!(
+            sc_out
+                .contains("\t[… 4 runtime/dependency frames (zio.internal, zio) in stderr:9-12]\n"),
+            "{sc_out}"
+        );
     }
 }

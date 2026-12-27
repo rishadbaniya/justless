@@ -33,13 +33,58 @@ fn kept(line: &str) -> bool {
             "The above exception was the direct cause",
             "--->",
             "[cause]:",
+            "+ Exception Group Traceback",
+            "ExceptionGroup:",
+            "BaseExceptionGroup:",
+            "+-+---",
+            "+----------------",
+            "::error",
+            "::warning",
+            "##[error]",
+            "##[warning]",
         ]
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
+        || is_gha_diagnostic_line(trimmed)
+        || is_python_exception_group_header(trimmed)
         || has_explicit_critical(trimmed)
         // pytest explains a failed assertion on lines that start with `E`.
         || line == "E"
         || line.starts_with("E ")
+}
+
+fn is_gha_diagnostic_line(trimmed: &str) -> bool {
+    let body = if trimmed.len() >= 22
+        && trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && trimmed.as_bytes()[10] == b'T'
+        && let Some((_, rest)) = trimmed.split_once(' ')
+    {
+        rest.trim_start()
+    } else {
+        trimmed
+    };
+    body.starts_with("::error")
+        || body.starts_with("::warning")
+        || body.starts_with("##[error]")
+        || body.starts_with("##[warning]")
+}
+
+fn is_python_exception_group_header(trimmed: &str) -> bool {
+    let after_bar = trimmed
+        .strip_prefix("+|")
+        .or_else(|| trimmed.strip_prefix('|'))
+        .map(str::trim_start);
+    let Some(rest) = after_bar else {
+        return false;
+    };
+    rest.starts_with("Traceback")
+        || rest.starts_with("Exception Group Traceback")
+        || rest.starts_with("ExceptionGroup:")
+        || rest.starts_with("BaseExceptionGroup:")
+        || rest.starts_with("+-+---")
+        || rest.starts_with("+---")
 }
 
 fn has_explicit_critical(trimmed: &str) -> bool {
@@ -796,5 +841,16 @@ mod tests {
             compacted.contains("runtime/dependency frames"),
             "{compacted}"
         );
+
+        // 5. GitHub Actions `::error`/`::warning` (including timestamped) and Python 3.11+
+        //    `ExceptionGroup` headers are never altered by the generic floor.
+        let gha_err = format!(
+            "2026-12-27T12:00:01.1234567Z ::error file=src/lib.rs,line=10::digest={long_hex}"
+        );
+        assert_eq!(line(&gha_err), gha_err);
+        let gha_warn = format!("::warning::token={long_hex}");
+        assert_eq!(line(&gha_warn), gha_warn);
+        let eg_hdr = format!("  | ExceptionGroup: boom {long_hex}");
+        assert_eq!(line(&eg_hdr), eg_hdr);
     }
 }

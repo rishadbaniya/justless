@@ -98,7 +98,11 @@ pub fn format(tool: &str, args: &[String], stdout: &str, budget: usize) -> Optio
                 render_forward_tree(&tree, raw_len, budget)?
             }
         }
-        ToolKind::NpmLs | ToolKind::PnpmList | ToolKind::YarnList => {
+        ToolKind::NpmLs
+        | ToolKind::PnpmList
+        | ToolKind::PnpmWhy
+        | ToolKind::YarnList
+        | ToolKind::BunPmLs => {
             let tree = parse_js_tree(stdout, kind)?;
             render_forward_tree(&tree, raw_len, budget)?
         }
@@ -163,7 +167,9 @@ enum ToolKind {
     },
     NpmLs,
     PnpmList,
+    PnpmWhy,
     YarnList,
+    BunPmLs,
     Pipdeptree {
         reverse: bool,
     },
@@ -294,6 +300,7 @@ fn detect_tool(tool: &str, args: &[String]) -> Option<ToolKind> {
         "npm" => detect_npm_ls(rest),
         "pnpm" => detect_pnpm_list(rest),
         "yarn" => detect_yarn_list(rest),
+        "bun" => detect_bun_pm_ls(rest),
         "pipdeptree" => detect_pipdeptree(rest),
         "uv" => detect_uv_tree(rest),
         "go" => detect_go_mod_graph(rest),
@@ -504,13 +511,57 @@ fn detect_npm_ls(args: &[&str]) -> Option<ToolKind> {
 fn detect_pnpm_list(args: &[&str]) -> Option<ToolKind> {
     let args = justless_shell::filters::js_workspace_args("pnpm", args)?;
     let (&sub, tail) = args.split_first()?;
-    if !matches!(sub, "list" | "ls") {
-        return None;
-    }
+    let kind = match sub {
+        "list" | "ls" => ToolKind::PnpmList,
+        "why" => ToolKind::PnpmWhy,
+        _ => return None,
+    };
     if has_js_machine_flag(tail) {
         return None;
     }
-    Some(ToolKind::PnpmList)
+    Some(kind)
+}
+
+fn is_safe_rel_cwd(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with(['/', '\\', '~'])
+        || (path.len() >= 2 && path.as_bytes()[1] == b':')
+    {
+        return false;
+    }
+    path.split(['/', '\\']).all(|seg| seg != "..")
+}
+
+fn detect_bun_pm_ls(mut args: &[&str]) -> Option<ToolKind> {
+    while let Some((&arg, tail)) = args.split_first() {
+        if arg == "pm" {
+            break;
+        }
+        if arg == "--cwd" {
+            let dir = *tail.first()?;
+            if !is_safe_rel_cwd(dir) {
+                return None;
+            }
+            args = &tail[1..];
+        } else if let Some(dir) = arg.strip_prefix("--cwd=") {
+            if !is_safe_rel_cwd(dir) {
+                return None;
+            }
+            args = tail;
+        } else {
+            return None;
+        }
+    }
+    let ["pm", "ls", tail @ ..] = args else {
+        return None;
+    };
+    if tail.iter().any(|&a| {
+        matches!(a, "-h" | "--help" | "-V" | "--version" | "--json" | "-j")
+            || a.starts_with("--json=")
+    }) {
+        return None;
+    }
+    Some(ToolKind::BunPmLs)
 }
 
 fn detect_yarn_list(args: &[&str]) -> Option<ToolKind> {
@@ -1491,8 +1542,9 @@ fn is_cargo_version(s: &str) -> bool {
 
 fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
     let mut b = TreeBuilder::default();
-    let is_pnpm = kind == ToolKind::PnpmList;
+    let is_pnpm = matches!(kind, ToolKind::PnpmList | ToolKind::PnpmWhy);
     let is_yarn = kind == ToolKind::YarnList;
+    let is_bun = kind == ToolKind::BunPmLs;
     // Track whether we are inside a pnpm section (`dependencies:`, `devDependencies:`, ...).
     let mut pnpm_section: Option<Option<String>> = None;
 
@@ -1594,6 +1646,13 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
                 }
             }
 
+            if is_bun && let Some(root_node) = parse_bun_root_line(trimmed, line_no) {
+                b.clear_stack();
+                b.push(-2, root_node);
+                b.tree_lines += 1;
+                continue;
+            }
+
             if let Some(parsed) = parse_js_node(trimmed, is_pnpm) {
                 b.clear_stack();
                 pnpm_section = None;
@@ -1613,12 +1672,35 @@ fn parse_js_tree(stdout: &str, kind: ToolKind) -> Option<ParsedTree> {
     let tool_label = match kind {
         ToolKind::NpmLs => "npm ls",
         ToolKind::PnpmList => "pnpm list",
+        ToolKind::PnpmWhy => "pnpm why",
         ToolKind::YarnList => "yarn list",
+        ToolKind::BunPmLs => "bun pm ls",
         _ => unreachable!(),
     };
     // Yarn list without a depth-0 root produces a forest of top-level entries.
     let package_forest = is_yarn && b.roots.len() > 1;
     Some(b.into_tree(tool_label, DisplayStyle::Js, false, package_forest, None, 0))
+}
+
+/// Parse a `bun pm ls` root line: `/workspace/my-app node_modules (142)`.
+fn parse_bun_root_line(trimmed: &str, line: usize) -> Option<TreeNode> {
+    let (path_raw, rest) = trimmed.split_once(" node_modules (")?;
+    let count_str = rest.strip_suffix(')')?;
+    if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let path = path_raw.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let name = path
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(path);
+    Some(TreeNode {
+        workspace_path: Some(path.to_owned()),
+        ..TreeNode::new(name, "", line)
+    })
 }
 
 fn is_js_standalone_problem(trimmed: &str) -> bool {
@@ -1799,7 +1881,22 @@ fn parse_js_node(raw: &str, allow_space_version: bool) -> Option<ParsedJsNode> {
         } else if let Some(before) = s.strip_suffix(" peer invalid") {
             status_tag = Some("invalid".to_owned());
             s = before.trim_end();
-        } else if let Some(before) = s.strip_suffix(" (peer)") {
+        } else if let Some(before) = s
+            .strip_suffix(" (peer)")
+            .or_else(|| s.strip_suffix(" (optional)"))
+            .or_else(|| s.strip_suffix(" (dev)"))
+            .or_else(|| s.strip_suffix(" (deduped)"))
+        {
+            if s.ends_with(" (deduped)") {
+                deduped = true;
+            }
+            s = before.trim_end();
+        } else if allow_space_version
+            && let Some(before) = s
+                .strip_suffix(" peer")
+                .or_else(|| s.strip_suffix(" optional"))
+                .or_else(|| s.strip_suffix(" dev"))
+        {
             s = before.trim_end();
         } else {
             break;
@@ -2102,10 +2199,13 @@ fn parse_uv_tree(stdout: &str, pip: bool, inverted: bool) -> Option<ParsedTree> 
             continue;
         }
 
-        if trimmed.starts_with("(*) ")
-            || trimmed.starts_with("Using Python ")
-            || trimmed.starts_with("Resolved ")
-        {
+        if trimmed.starts_with("(*) ") {
+            if trimmed.to_ascii_lowercase().contains("cycle") {
+                b.problem(trimmed, line_no);
+            }
+            continue;
+        }
+        if trimmed.starts_with("Using Python ") || trimmed.starts_with("Resolved ") {
             continue;
         }
 
@@ -2199,10 +2299,18 @@ fn parse_uv_node(raw: &str, line: usize) -> Option<TreeNode> {
         {
             let inner = &s[open + 2..s.len() - 1];
             if let Some(group) = inner.strip_prefix("group:") {
-                section = Some(group.trim().to_owned());
+                let tag = group.trim().to_owned();
+                section = Some(match section {
+                    Some(existing) => format!("{tag}, {existing}"),
+                    None => tag,
+                });
                 s = s[..open].trim_end();
             } else if let Some(extra) = inner.strip_prefix("extra:") {
-                section = Some(format!("extra:{}", extra.trim()));
+                let tag = format!("extra:{}", extra.trim());
+                section = Some(match section {
+                    Some(existing) => format!("{tag}, {existing}"),
+                    None => tag,
+                });
                 s = s[..open].trim_end();
             } else if inner == "editable"
                 || inner.starts_with("file://")
@@ -2210,6 +2318,8 @@ fn parse_uv_node(raw: &str, line: usize) -> Option<TreeNode> {
                 || inner.contains('\\')
             {
                 workspace_path = Some(inner.to_owned());
+                s = s[..open].trim_end();
+            } else if is_uv_env_marker(inner) {
                 s = s[..open].trim_end();
             } else {
                 break;
@@ -2231,6 +2341,37 @@ fn parse_uv_node(raw: &str, line: usize) -> Option<TreeNode> {
         workspace_path,
         ..TreeNode::new(name, version, line)
     })
+}
+
+/// Whether `inner` is a PEP 508 environment marker printed by `uv tree`
+/// (e.g. `sys_platform != 'win32'`, `python_full_version < '3.11'`).
+fn is_uv_env_marker(inner: &str) -> bool {
+    let has_op = inner.contains("==")
+        || inner.contains("!=")
+        || inner.contains("<=")
+        || inner.contains(">=")
+        || inner.contains('<')
+        || inner.contains('>')
+        || inner.contains(" in ")
+        || inner.contains(" not in ");
+    if !has_op {
+        return false;
+    }
+    const MARKER_VARS: &[&str] = &[
+        "sys_platform",
+        "platform_machine",
+        "platform_system",
+        "platform_release",
+        "platform_version",
+        "platform_python_implementation",
+        "python_version",
+        "python_full_version",
+        "os_name",
+        "implementation_name",
+        "implementation_version",
+        "extra",
+    ];
+    MARKER_VARS.iter().any(|v| inner.contains(v))
 }
 
 fn is_valid_uv_name(s: &str) -> bool {
@@ -3058,8 +3199,18 @@ fn parse_go_mod_graph(stdout: &str) -> Option<ParsedGoGraph> {
         if parts.next().is_some() {
             return None;
         }
-        let (p_name, p_ver) = parse_go_module_token(parent)?;
-        let (c_name, c_ver) = parse_go_module_token(child)?;
+        let (p_name, p_ver) = parse_go_module_token(parent, true)?;
+        let (c_name, c_ver) = parse_go_module_token(child, false)?;
+        // A single-word local root module (`module myapp`) is valid only when its child
+        // carries an explicit `@version` (preventing plain two-word prose from matching).
+        if p_ver.is_none()
+            && !p_name.contains('/')
+            && !p_name.contains('.')
+            && !matches!(p_name, "go" | "toolchain")
+            && c_ver.is_none()
+        {
+            return None;
+        }
         if p_ver.is_some() {
             versioned_tokens += 1;
         }
@@ -3089,7 +3240,7 @@ fn parse_go_mod_graph(stdout: &str) -> Option<ParsedGoGraph> {
     })
 }
 
-fn parse_go_module_token(tok: &str) -> Option<(&str, Option<&str>)> {
+fn parse_go_module_token(tok: &str, allow_bare_root: bool) -> Option<(&str, Option<&str>)> {
     if tok.is_empty()
         || tok
             .bytes()
@@ -3112,11 +3263,13 @@ fn parse_go_module_token(tok: &str) -> Option<(&str, Option<&str>)> {
     {
         return None;
     }
-    // At least look like a Go module path or `go`/`toolchain` pseudo-module.
+    // At least look like a Go module path, `go`/`toolchain` pseudo-module, or a
+    // valid identifier local root module (`module myapp`) when `allow_bare_root` is set.
     if !path.contains('/')
         && !path.contains('.')
         && !matches!(path, "go" | "toolchain")
         && ver.is_none()
+        && (!allow_bare_root || !path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
     {
         return None;
     }
@@ -5365,6 +5518,10 @@ fn fit_truncated_entries(
 struct ReverseHop {
     section: Option<String>,
     label: String,
+    /// Disambiguator for synthetic middle-elision hops (`… (+K hops)`) computed
+    /// in O(1) from the prefix hash stack so two distinct deep middle paths never
+    /// falsely merge while identical prefixes still group into one `SharedPrefix`.
+    middle_hash: Option<u64>,
 }
 
 impl ReverseHop {
@@ -5374,6 +5531,23 @@ impl ReverseHop {
             None => self.label.clone(),
         }
     }
+}
+
+fn fnv1a_hop(section: Option<&str>, label: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Some(s) = section {
+        for &b in s.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in label.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[derive(Clone, Debug)]
@@ -5646,14 +5820,17 @@ fn build_inverted_entries(
 }
 
 /// Iteratively collect every root-to-leaf reverse dependency chain without
-/// recursion so deeply nested 1,000+ level trees never risk stack overflow.
+/// recursion, compacting chains deeper than 32 hops in O(1) per leaf so even
+/// pathological 10,000-node deep fan-out trees stay strictly O(N).
 fn collect_reverse_chains(tree: &ParsedTree, root_idx: usize, out: &mut Vec<ReverseChain>) {
+    const MAX_STORED_HOPS: usize = 32;
     enum Step {
         Enter(usize),
         Exit,
     }
     let mut path_hops: Vec<ReverseHop> = Vec::new();
-    let mut path_lines: Vec<usize> = Vec::new();
+    let mut path_hashes: Vec<u64> = Vec::new();
+    let mut path_line_minmax: Vec<(usize, usize)> = Vec::new();
     let mut work: Vec<Step> = tree.nodes[root_idx]
         .children
         .iter()
@@ -5665,7 +5842,8 @@ fn collect_reverse_chains(tree: &ParsedTree, root_idx: usize, out: &mut Vec<Reve
         match step {
             Step::Exit => {
                 path_hops.pop();
-                path_lines.pop();
+                path_hashes.pop();
+                path_line_minmax.pop();
             }
             Step::Enter(node_idx) => {
                 let node = &tree.nodes[node_idx];
@@ -5673,23 +5851,48 @@ fn collect_reverse_chains(tree: &ParsedTree, root_idx: usize, out: &mut Vec<Reve
                 if node.deduped {
                     label.push_str(" (*)");
                 }
+                let hop_h = fnv1a_hop(node.section.as_deref(), &label);
+                let prev_h = path_hashes.last().copied().unwrap_or(0xcbf2_9ce4_8422_2325);
+                let next_h = prev_h
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(hop_h);
+                let (min_l, max_l) = match path_line_minmax.last().copied() {
+                    Some((lo, hi)) => (lo.min(node.line), hi.max(node.line)),
+                    None => (node.line, node.line),
+                };
                 path_hops.push(ReverseHop {
                     section: node.section.clone(),
                     label,
+                    middle_hash: None,
                 });
-                path_lines.push(node.line);
+                path_hashes.push(next_h);
+                path_line_minmax.push((min_l, max_l));
 
                 if node.children.is_empty() {
-                    let first_line = *path_lines.iter().min().unwrap_or(&node.line);
-                    let last_line = *path_lines.iter().max().unwrap_or(&node.line);
+                    let hops = if path_hops.len() <= MAX_STORED_HOPS {
+                        path_hops.clone()
+                    } else {
+                        let len = path_hops.len();
+                        let omitted = len - 10;
+                        let mut compact = Vec::with_capacity(11);
+                        compact.extend_from_slice(&path_hops[..6]);
+                        compact.push(ReverseHop {
+                            section: None,
+                            label: format!("… (+{omitted} hops)"),
+                            middle_hash: Some(path_hashes[len - 5]),
+                        });
+                        compact.extend_from_slice(&path_hops[len - 4..]);
+                        compact
+                    };
                     out.push(ReverseChain {
-                        hops: path_hops.clone(),
-                        first_line,
-                        last_line,
+                        hops,
+                        first_line: min_l,
+                        last_line: max_l,
                         count: 1,
                     });
                     path_hops.pop();
-                    path_lines.pop();
+                    path_hashes.pop();
+                    path_line_minmax.pop();
                 } else {
                     work.push(Step::Exit);
                     for &child in node.children.iter().rev() {
@@ -5833,34 +6036,57 @@ fn render_go_graph(graph: &ParsedGoGraph, raw_len: usize, budget: usize) -> Opti
     let mut by_mod: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
 
     type NodeKey<'a> = (&'a str, Option<&'a str>);
-    let mut adj: HashMap<NodeKey<'_>, Vec<NodeKey<'_>>> = HashMap::new();
+    let mut node_ids: HashMap<NodeKey<'_>, usize> = HashMap::new();
+    let mut adj: Vec<Vec<usize>> = Vec::new();
     let mut in_parents: HashMap<NodeKey<'_>, (HashSet<NodeKey<'_>>, usize, usize)> = HashMap::new();
+
+    fn intern<'a>(
+        key: (&'a str, Option<&'a str>),
+        node_ids: &mut HashMap<(&'a str, Option<&'a str>), usize>,
+        adj: &mut Vec<Vec<usize>>,
+    ) -> usize {
+        if let Some(&id) = node_ids.get(&key) {
+            return id;
+        }
+        let id = adj.len();
+        node_ids.insert(key, id);
+        adj.push(Vec::new());
+        id
+    }
 
     for e in &graph.edges {
         unique_mods.insert(e.parent_name.as_str());
         unique_mods.insert(e.child_name.as_str());
+        // Go 1.21+ emits `go@1.xx` and `toolchain@go1.xx` pseudo-modules for each
+        // dependency's minimum Go version; exclude them from duplicate-conflict noise.
         if let Some(pv) = e.parent_ver.as_deref() {
             versioned_nodes.insert((e.parent_name.as_str(), pv));
-            by_mod
-                .entry(e.parent_name.as_str())
-                .or_default()
-                .entry(pv)
-                .and_modify(|f| *f = (*f).min(e.line))
-                .or_insert(e.line);
+            if !matches!(e.parent_name.as_str(), "go" | "toolchain") {
+                by_mod
+                    .entry(e.parent_name.as_str())
+                    .or_default()
+                    .entry(pv)
+                    .and_modify(|f| *f = (*f).min(e.line))
+                    .or_insert(e.line);
+            }
         }
         if let Some(cv) = e.child_ver.as_deref() {
             versioned_nodes.insert((e.child_name.as_str(), cv));
-            by_mod
-                .entry(e.child_name.as_str())
-                .or_default()
-                .entry(cv)
-                .and_modify(|f| *f = (*f).min(e.line))
-                .or_insert(e.line);
+            if !matches!(e.child_name.as_str(), "go" | "toolchain") {
+                by_mod
+                    .entry(e.child_name.as_str())
+                    .or_default()
+                    .entry(cv)
+                    .and_modify(|f| *f = (*f).min(e.line))
+                    .or_insert(e.line);
+            }
         }
 
         let pk = (e.parent_name.as_str(), e.parent_ver.as_deref());
         let ck = (e.child_name.as_str(), e.child_ver.as_deref());
-        adj.entry(pk).or_default().push(ck);
+        let pid = intern(pk, &mut node_ids, &mut adj);
+        let cid = intern(ck, &mut node_ids, &mut adj);
+        adj[pid].push(cid);
         let entry = in_parents
             .entry(ck)
             .or_insert_with(|| (HashSet::new(), e.line, e.line));
@@ -5891,9 +6117,14 @@ fn render_go_graph(graph: &ParsedGoGraph, raw_len: usize, budget: usize) -> Opti
         .filter(|e| e.parent_ver.is_none() && root_set.contains(e.parent_name.as_str()))
         .collect();
 
-    // Reachable transitive module count per direct edge target.
+    // Reachable transitive module count per direct edge target using reusable
+    // generation-stamped integer BFS (zero per-edge HashSet allocations).
     let mut direct_entries: Vec<RenderedEntry> = Vec::new();
     if !direct_edges.is_empty() {
+        let mut visited_stamp = vec![0u32; adj.len()];
+        let mut stamp = 0u32;
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let mut reach_cache: HashMap<usize, usize> = HashMap::new();
         let first = direct_edges.first().map_or(1, |e| e.line);
         let last = direct_edges.last().map_or(first, |e| e.line);
         direct_entries.push(RenderedEntry {
@@ -5903,8 +6134,24 @@ fn render_go_graph(graph: &ParsedGoGraph, raw_len: usize, budget: usize) -> Opti
             is_header: true,
         });
         for e in &direct_edges {
-            let start = (e.child_name.as_str(), e.child_ver.as_deref());
-            let reach = bfs_reachable_count(&adj, start);
+            let start_key = (e.child_name.as_str(), e.child_ver.as_deref());
+            let reach = if let Some(&start_id) = node_ids.get(&start_key) {
+                if let Some(&cached) = reach_cache.get(&start_id) {
+                    cached
+                } else {
+                    stamp = stamp.wrapping_add(1);
+                    if stamp == 0 {
+                        visited_stamp.fill(0);
+                        stamp = 1;
+                    }
+                    let count =
+                        bfs_reachable_count(&adj, start_id, &mut visited_stamp, stamp, &mut queue);
+                    reach_cache.insert(start_id, count);
+                    count
+                }
+            } else {
+                0
+            };
             let lbl = match &e.child_ver {
                 Some(v) => format!("{}@{v}", e.child_name),
                 None => e.child_name.clone(),
@@ -6016,24 +6263,27 @@ fn render_go_graph(graph: &ParsedGoGraph, raw_len: usize, budget: usize) -> Opti
     )
 }
 
-type GoNodeKey<'a> = (&'a str, Option<&'a str>);
-type GoAdj<'a> = HashMap<GoNodeKey<'a>, Vec<GoNodeKey<'a>>>;
-
-fn bfs_reachable_count<'a>(adj: &GoAdj<'a>, start: GoNodeKey<'a>) -> usize {
-    let mut visited: HashSet<GoNodeKey<'a>> = HashSet::new();
-    let mut queue: VecDeque<GoNodeKey<'a>> = VecDeque::new();
-    visited.insert(start);
+fn bfs_reachable_count(
+    adj: &[Vec<usize>],
+    start: usize,
+    visited_stamp: &mut [u32],
+    stamp: u32,
+    queue: &mut VecDeque<usize>,
+) -> usize {
+    queue.clear();
+    visited_stamp[start] = stamp;
     queue.push_back(start);
+    let mut count = 0usize;
     while let Some(curr) = queue.pop_front() {
-        if let Some(neighbors) = adj.get(&curr) {
-            for &next in neighbors {
-                if visited.insert(next) {
-                    queue.push_back(next);
-                }
+        for &next in &adj[curr] {
+            if visited_stamp[next] != stamp {
+                visited_stamp[next] = stamp;
+                count += 1;
+                queue.push_back(next);
             }
         }
     }
-    visited.len().saturating_sub(1)
+    count
 }
 
 // ---------------------------------------------------------------------------
@@ -9329,5 +9579,199 @@ Project 'Worker' has the following updates to its packages
             depth_out.contains("bad-loop v0.2.0 (cyclic)"),
             "{depth_out}"
         );
+    }
+
+    #[test]
+    fn pnpm_why_bun_pm_ls_uv_universal_and_deep_fanout_edge_cases() {
+        // 1. Detection for `pnpm why` and `bun pm ls` (plus fail-closed bypasses).
+        for supported in [
+            &["pnpm", "why", "debug"][..],
+            &["pnpm", "-r", "why", "semver"][..],
+            &["pnpm", "-F", "@acme/web", "why", "--dev", "chalk"][..],
+            &["bun", "pm", "ls"][..],
+            &["bun", "pm", "ls", "--all"][..],
+            &["bun", "--cwd", "apps/web", "pm", "ls", "-a"][..],
+        ] {
+            assert!(is_supported(supported), "expected supported: {supported:?}");
+        }
+        for rejected in [
+            &["pnpm", "why", "debug", "--json"][..],
+            &["pnpm", "why", "debug", "--parseable"][..],
+            &["pnpm", "why", "debug", "--long"][..],
+            &["bun", "pm", "ls", "--json"][..],
+            &["bun", "pm", "ls", "--help"][..],
+            &["bun", "--cwd", "/tmp", "pm", "ls"][..],
+            &["bun", "--cwd", "../outside", "pm", "ls"][..],
+        ] {
+            assert!(!is_supported(rejected), "expected rejected: {rejected:?}");
+        }
+
+        // 2. Real `pnpm why debug` with `peer` / `optional` suffixes, workspace roots,
+        //    and conflicting versions of `debug`.
+        let pnpm_why_raw = "\
+Legend: production dependency, optional only, dev only
+
+@acme/web@1.0.0 /workspace/apps/web (PRIVATE)
+
+dependencies:
+express 4.21.1
+├─┬ body-parser 1.20.3
+│ ├── bytes 3.1.2
+│ └── debug 2.6.9
+├─┬ finalhandler 1.3.1
+│ └── debug 2.6.9
+└── send 0.19.0
+  └── debug 2.6.9
+
+devDependencies:
+eslint 9.12.0
+├─┬ @eslint/eslintrc 3.1.0
+│ ├── debug 4.3.7
+│ └── ignore 5.3.2
+├─┬ @eslint/js 9.12.0
+│ └── debug 4.3.7 peer
+└── eslint-plugin-react 7.37.1(eslint@9.12.0)
+  └── debug 4.3.7 optional
+";
+        let pw_out = format_words(&["pnpm", "why", "debug"], pnpm_why_raw, 4000)
+            .expect("pnpm why should compact");
+        assert!(pw_out.len() < pnpm_why_raw.len(), "{pw_out}");
+        assert!(pw_out.starts_with("pnpm why: @acme/web@1.0.0"), "{pw_out}");
+        assert!(
+            pw_out.contains("debug (2.6.9 [stdout:9], 4.3.7 [stdout:18])"),
+            "duplicate debug versions must surface:\n{pw_out}"
+        );
+        assert!(
+            pw_out.contains("express@4.21.1 (+5 transitive) [stdout:6-13]"),
+            "{pw_out}"
+        );
+        assert!(
+            pw_out.contains("eslint@9.12.0 [dev] (+5 transitive) [stdout:16-23]"),
+            "{pw_out}"
+        );
+
+        // 3. Real `bun pm ls --all` with `/workspace/... node_modules (N)` root and nested deps.
+        let bun_raw = "\
+/workspace/my-app node_modules (48)
+├── axios@1.7.7
+│   ├── follow-redirects@1.15.9
+│   ├── form-data@4.0.1
+│   └── proxy-from-env@1.1.0
+├── express@4.21.1
+│   ├── accepts@1.3.8
+│   ├── body-parser@1.20.3
+│   │   ├── bytes@3.1.2
+│   │   └── debug@2.6.9
+│   └── send@0.19.0
+│       └── debug@2.6.9
+├── vite@5.4.10
+│   ├── esbuild@0.21.5
+│   ├── postcss@8.4.47
+│   ├── rollup@4.24.0
+│   └── debug@4.3.7
+└── zod@3.23.8
+";
+        let bun_out = format_words(&["bun", "pm", "ls", "--all"], bun_raw, 4000)
+            .expect("bun pm ls --all should compact");
+        assert!(bun_out.len() < bun_raw.len(), "{bun_out}");
+        assert!(bun_out.starts_with("bun pm ls: my-app"), "{bun_out}");
+        assert!(
+            bun_out.contains("debug (2.6.9 [stdout:10], 4.3.7 [stdout:17])"),
+            "{bun_out}"
+        );
+        assert!(
+            bun_out.contains("express@4.21.1 (+5 transitive) [stdout:6-12]"),
+            "{bun_out}"
+        );
+
+        // 4. `uv tree` universal output with PEP 508 platform markers, `(*)` dedup,
+        //    combined `(group: ...)` + `(extra: ...)`, and cycle footer note.
+        let uv_univ = "\
+my-api v0.2.0
+├── fastapi v0.115.4
+│   ├── pydantic v2.9.2
+│   │   ├── annotated-types v0.7.0
+│   │   ├── pydantic-core v2.23.4
+│   │   └── typing-extensions v4.12.2 (python_full_version < '3.12')
+│   └── starlette v0.41.2
+│       └── anyio v4.6.2
+│           ├── idna v3.10
+│           └── sniffio v1.3.1
+├── uvicorn[standard] v0.32.0 (group: prod) (extra: http)
+│   ├── colorama v0.4.6 (sys_platform == 'win32')
+│   ├── uvloop v0.21.0 (sys_platform != 'win32')
+│   └── anyio v4.6.2 (*)
+└── pytest v8.3.3 (group: dev)
+    ├── colorama v0.4.6 (sys_platform == 'win32') (*)
+    ├── iniconfig v2.0.0
+    ├── packaging v24.1
+    └── pluggy v1.5.0
+(*) Package tree already displayed
+(*) Package tree is a cycle and cannot be shown
+";
+        let uv_out =
+            format_words(&["uv", "tree"], uv_univ, 4000).expect("universal uv tree should compact");
+        assert!(uv_out.len() < uv_univ.len(), "{uv_out}");
+        assert!(uv_out.contains("2 deduped"), "{uv_out}");
+        assert!(
+            uv_out.contains("uvicorn[standard] v0.32.0 [prod, extra:http]"),
+            "{uv_out}"
+        );
+        assert!(
+            uv_out.contains("(*) Package tree is a cycle and cannot be shown [stdout:21]"),
+            "cycle warning must be pinned:\n{uv_out}"
+        );
+
+        // 5. `go mod graph` with local single-word root (`module myapp`) and Go 1.22+
+        //    `go@1.xx` / `toolchain@go1.xx` pseudo-modules excluded from duplicate noise.
+        let mut go_raw = String::from(
+            "myapp go@1.22.5\n\
+             myapp toolchain@go1.22.5\n\
+             myapp github.com/acme/a@v1.0.0\n\
+             myapp github.com/acme/b@v2.0.0\n\
+             github.com/acme/a@v1.0.0 go@1.19\n\
+             github.com/acme/b@v2.0.0 go@1.21\n",
+        );
+        for i in 0..40 {
+            let _ = writeln!(
+                go_raw,
+                "github.com/acme/a@v1.0.0 github.com/shared/lib-{i:02}@v1.0.0"
+            );
+            let _ = writeln!(
+                go_raw,
+                "github.com/acme/b@v2.0.0 github.com/shared/lib-{i:02}@v1.0.0"
+            );
+        }
+        let go_out = format_words(&["go", "mod", "graph"], &go_raw, 4000)
+            .expect("go mod graph with bare root and go@1.xx should compact");
+        assert!(go_out.starts_with("go mod graph: myapp"), "{go_out}");
+        assert!(
+            !go_out.contains("duplicates ("),
+            "go@1.xx pseudo-modules must not pollute duplicates:\n{go_out}"
+        );
+
+        // 6. Pathological deep fan-out `cargo tree -i` (depth 2,000 + 2,000 sibling leaves = 4,000 nodes)
+        //    verifying O(N) collection & SharedPrefix grouping without O(N²) blowup!
+        let mut deep_fan = String::from("core-leaf v0.1.0\n");
+        for d in 0..2_000usize {
+            let gutter = "    ".repeat(d);
+            let _ = writeln!(deep_fan, "{gutter}└── hop-{d:04} v1.0.0");
+        }
+        let leaf_gutter = "    ".repeat(2_000);
+        for k in 0..2_000usize {
+            let branch = if k == 1_999 { "└──" } else { "├──" };
+            let _ = writeln!(deep_fan, "{leaf_gutter}{branch} app-{k:04} v0.1.0");
+        }
+        let started = std::time::Instant::now();
+        let df_out = format_words(&["cargo", "tree", "-i", "core-leaf"], &deep_fan, 4096)
+            .expect("deep fan-out inverted tree should compact in O(N)");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "deep fan-out took {:?}",
+            started.elapsed()
+        );
+        assert!(df_out.contains("2000 reverse paths"), "{df_out}");
+        assert!(df_out.contains("… (+1991 hops)"), "{df_out}");
+        assert!(df_out.contains("[stdout:2-4001]"), "{df_out}");
     }
 }
