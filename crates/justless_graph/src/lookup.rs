@@ -15,6 +15,8 @@ mod snippet;
 mod store;
 mod tokens;
 
+pub use segment::LOOKUP_VERSION;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write};

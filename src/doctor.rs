@@ -63,7 +63,7 @@ const INDEX_BIN_HEADER_BYTES: usize = 28;
 /// (`JLM1` + u32 lookup version + u32 index schema version + three u64 segment
 /// generations + u32 file count; minimum valid manifest also holds u32 run count).
 const LOOKUP_MANIFEST_MAGIC: &[u8; 4] = b"JLM1";
-const LOOKUP_VERSION: u32 = 6;
+use justless_graph::lookup::LOOKUP_VERSION;
 const LOOKUP_MANIFEST_HEADER_BYTES: usize = 40;
 const LOOKUP_MANIFEST_MIN_BYTES: u64 = 44;
 /// Lookup segment header constants matching `justless_graph::lookup::segment`
