@@ -85,7 +85,10 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
     {
         return hide_sensitive_signatures(text, makefile_sections(text, line_starts));
     }
-    if matches!(lower_name.as_str(), "justfile" | ".justfile") || ext.as_deref() == Some("just") {
+    if matches!(lower_name.as_str(), "justfile" | ".justfile")
+        || lower_name.starts_with("justfile.")
+        || ext.as_deref() == Some("just")
+    {
         return hide_sensitive_signatures(text, justfile_sections(text, line_starts));
     }
     if matches!(lower_name.as_str(), "dockerfile" | "containerfile")
@@ -93,7 +96,7 @@ pub fn sections(file: &str, text: &str, line_starts: &[usize]) -> Vec<Section> {
         || lower_name.starts_with("containerfile.")
         || matches!(ext.as_deref(), Some("dockerfile" | "containerfile"))
     {
-        return dockerfile_sections(text, line_starts);
+        return hide_sensitive_signatures(text, dockerfile_sections(text, line_starts));
     }
     if lower_name == "caddyfile"
         || lower_name.starts_with("caddyfile.")
@@ -1262,6 +1265,11 @@ fn yaml_structured_sections(
     {
         return workflow;
     }
+    if is_gitlab_ci_path(file)
+        && let Some(gitlab) = gitlab_ci_yaml_sections(text, line_starts, start, end)
+    {
+        return gitlab;
+    }
     if let Some(compose) = docker_compose_yaml_sections(file, text, line_starts, start, end) {
         return compose;
     }
@@ -2092,6 +2100,98 @@ fn is_github_workflow_path(file: &str) -> bool {
         && (normalized.ends_with(".yml") || normalized.ends_with(".yaml"))
 }
 
+fn is_gitlab_ci_path(file: &str) -> bool {
+    let normalized = file.replace('\\', "/").to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    matches!(base, ".gitlab-ci.yml" | ".gitlab-ci.yaml")
+        || base.ends_with(".gitlab-ci.yml")
+        || base.ends_with(".gitlab-ci.yaml")
+        || ((normalized.starts_with(".gitlab/ci/") || normalized.contains("/.gitlab/ci/"))
+            && (normalized.ends_with(".yml") || normalized.ends_with(".yaml")))
+}
+
+fn yaml_block_sequence_scalars(
+    text: &str,
+    line_starts: &[usize],
+    start: usize,
+    end: usize,
+) -> Vec<String> {
+    let mut seq_indent: Option<usize> = None;
+    for idx in start..end {
+        let line = yaml_line(text, line_starts, idx);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent > 0 && (trimmed.starts_with("- ") || trimmed.starts_with("-\t")) {
+            seq_indent = Some(indent);
+        }
+        break;
+    }
+    let Some(seq_indent) = seq_indent else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    yaml_visit_lines(text, line_starts, start, end, |_, indent, trimmed| {
+        if indent == seq_indent
+            && let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("-\t"))
+        {
+            let body = rest.trim_start();
+            if yaml_mapping_key(body).is_none() && !yaml_is_block_scalar_indicator(body) {
+                let stripped = yaml_strip_node_props(strip_yaml_comment(body).trim());
+                if !stripped.starts_with(['{', '[']) {
+                    let clean = yaml_clean_scalar(stripped);
+                    if !clean.is_empty()
+                        && !justless_core::redact::finds_secret(clean)
+                        && !yaml_value_is_sensitive(clean)
+                    {
+                        items.push(clean.to_owned());
+                    }
+                }
+            }
+        }
+        items.len() < 16
+    });
+    items
+}
+
+fn workflow_on_triggers(
+    text: &str,
+    line_starts: &[usize],
+    first: usize,
+    next: usize,
+) -> Vec<String> {
+    let raw_line = yaml_line(text, line_starts, first);
+    if yaml_mapping_key(raw_line.trim())
+        .is_some_and(|(_, val)| !strip_yaml_comment(val).trim().is_empty())
+    {
+        return Vec::new();
+    }
+    let seq = yaml_block_sequence_scalars(text, line_starts, first + 1, next);
+    if !seq.is_empty() {
+        return seq;
+    }
+    let Some(child_indent) = yaml_first_child_indent(text, line_starts, first + 1, next) else {
+        return Vec::new();
+    };
+    yaml_keys_at_indent(text, line_starts, first + 1, next, child_indent)
+        .into_iter()
+        .filter_map(|(line_idx, key)| {
+            let raw = line_text(text, line_starts, line_idx);
+            if yaml_key_is_escaped(raw, &key)
+                || yaml_key_names_credential(&key)
+                || justless_core::redact::finds_secret(&key)
+            {
+                return None;
+            }
+            Some(key)
+        })
+        .collect()
+}
+
 struct WorkflowStep {
     first: usize,
     next: usize,
@@ -2114,6 +2214,9 @@ fn github_actions_yaml_sections(
     start: usize,
     end: usize,
 ) -> Option<Vec<Section>> {
+    if yaml_doc_is_secret(text, line_starts, start, end) {
+        return None;
+    }
     let top_keys = yaml_keys_at_indent(text, line_starts, start, end, 0);
     let jobs_pos = top_keys.iter().position(|(_, k)| k == "jobs")?;
     let jobs_first = top_keys[jobs_pos].0;
@@ -2192,6 +2295,20 @@ fn github_actions_yaml_sections(
     let mut out = Vec::new();
     for (pos, (first, key)) in top_keys.iter().enumerate() {
         let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
+        if key == "on" {
+            let triggers = workflow_on_triggers(text, line_starts, *first, next);
+            if !triggers.is_empty() {
+                out.push(Section {
+                    name: format_bracketed_label("on", &triggers, 96),
+                    kind: "key",
+                    bytes: offset(*first)..offset(next),
+                    signature_start: offset(*first),
+                    header_end: offset(*first),
+                });
+                yaml_child_sections(text, line_starts, key, *first, next, &mut out);
+                continue;
+            }
+        }
         let section = yaml_key_section(text, line_starts, key.clone(), "key", *first, next);
         out.push(section);
 
@@ -2229,6 +2346,188 @@ fn github_actions_yaml_sections(
     (out.len() >= 2).then_some(out)
 }
 
+fn gitlab_ci_yaml_sections(
+    text: &str,
+    line_starts: &[usize],
+    start: usize,
+    end: usize,
+) -> Option<Vec<Section>> {
+    if yaml_doc_is_secret(text, line_starts, start, end) {
+        return None;
+    }
+    let top_keys = yaml_keys_at_indent(text, line_starts, start, end, 0);
+    if top_keys.len() < 2 {
+        return None;
+    }
+
+    let is_global_keyword = |key: &str| {
+        matches!(
+            key,
+            "stages"
+                | "variables"
+                | "workflow"
+                | "default"
+                | "include"
+                | "image"
+                | "services"
+                | "before_script"
+                | "after_script"
+                | "cache"
+                | "spec"
+        )
+    };
+    let is_job_prop = |key: &str| {
+        matches!(
+            key,
+            "script"
+                | "trigger"
+                | "extends"
+                | "stage"
+                | "rules"
+                | "needs"
+                | "only"
+                | "except"
+                | "artifacts"
+                | "parallel"
+                | "release"
+                | "environment"
+                | "image"
+                | "services"
+                | "before_script"
+                | "after_script"
+                | "inherit"
+                | "allow_failure"
+                | "when"
+                | "pages"
+        )
+    };
+
+    let offset = |line: usize| line_offset(line_starts, text.len(), line);
+    let mut out = Vec::with_capacity(top_keys.len());
+    let mut job_or_template_count = 0usize;
+
+    for (pos, (first, key)) in top_keys.iter().enumerate() {
+        let next = top_keys.get(pos + 1).map_or(end, |k| k.0);
+        let raw_line = line_text(text, line_starts, *first);
+        let escaped = yaml_key_is_escaped(raw_line, key);
+
+        if key == "stages" && !escaped {
+            let stages = yaml_block_sequence_scalars(text, line_starts, *first + 1, next);
+            if !stages.is_empty() {
+                out.push(Section {
+                    name: format_bracketed_label("stages", &stages, 96),
+                    kind: "key",
+                    bytes: offset(*first)..offset(next),
+                    signature_start: offset(*first),
+                    header_end: offset(*first),
+                });
+                continue;
+            }
+            out.push(yaml_key_section(
+                text,
+                line_starts,
+                key.clone(),
+                "key",
+                *first,
+                next,
+            ));
+            continue;
+        }
+
+        if escaped || key == "variables" || yaml_is_secret_data_key(key) || key == "secrets" {
+            out.push(Section {
+                name: key.clone(),
+                kind: "key",
+                bytes: offset(*first)..offset(next),
+                signature_start: offset(*first),
+                header_end: offset(*first),
+            });
+            continue;
+        }
+
+        if is_global_keyword(key) {
+            out.push(yaml_key_section(
+                text,
+                line_starts,
+                key.clone(),
+                "key",
+                *first,
+                next,
+            ));
+            continue;
+        }
+
+        let mut is_job = false;
+        let mut stage_line = None;
+        let mut extends_line = None;
+        let mut trigger_line = None;
+        let mut image_line = None;
+
+        if let Some(prop_indent) = yaml_first_child_indent(text, line_starts, *first + 1, next) {
+            let props = yaml_keys_at_indent(text, line_starts, *first + 1, next, prop_indent);
+            for (pfirst, pkey) in props {
+                if is_job_prop(&pkey) {
+                    is_job = true;
+                }
+                let trimmed = line_text(text, line_starts, pfirst).trim();
+                let inline_scalar = yaml_mapping_key(trimmed)
+                    .map(|(_, v)| strip_yaml_comment(v).trim())
+                    .is_some_and(|v| !v.is_empty() && !yaml_is_block_scalar_indicator(v));
+                if !inline_scalar {
+                    continue;
+                }
+                match pkey.as_str() {
+                    "stage" if stage_line.is_none() => stage_line = Some(pfirst),
+                    "extends" if extends_line.is_none() => extends_line = Some(pfirst),
+                    "trigger" if trigger_line.is_none() => trigger_line = Some(pfirst),
+                    "image" if image_line.is_none() => image_line = Some(pfirst),
+                    _ => {}
+                }
+            }
+        }
+
+        let is_template = key.starts_with('.');
+        if is_template || is_job {
+            job_or_template_count += 1;
+            let bytes = offset(*first)..offset(next);
+            let sig_line = stage_line.or(extends_line).or(trigger_line).or(image_line);
+            let (sig_start, header_end) = match sig_line {
+                Some(line_idx) => {
+                    let ls = offset(line_idx);
+                    let le = offset(line_idx + 1).min(bytes.end);
+                    let span_ok = text.get(bytes.start..le).is_some_and(|s| {
+                        !yaml_signature_is_sensitive(s) && !justless_core::redact::finds_secret(s)
+                    });
+                    if span_ok && ls >= bytes.start && le >= ls {
+                        (ls, le)
+                    } else {
+                        (bytes.start, bytes.start)
+                    }
+                }
+                None => (bytes.start, bytes.start),
+            };
+            out.push(Section {
+                name: clip_label(key, 96),
+                kind: if is_template { "template" } else { "job" },
+                bytes,
+                signature_start: sig_start,
+                header_end,
+            });
+        } else {
+            out.push(yaml_key_section(
+                text,
+                line_starts,
+                key.clone(),
+                "key",
+                *first,
+                next,
+            ));
+        }
+    }
+
+    (job_or_template_count > 0 && out.len() >= 2).then_some(out)
+}
+
 fn parse_workflow_steps(
     text: &str,
     line_starts: &[usize],
@@ -2255,9 +2554,16 @@ fn parse_workflow_steps(
 
     let mut starts = Vec::new();
     let mut block_indent: Option<usize> = None;
+    let mut pending_block_parent: Option<usize> = None;
+    let mut quoted: Option<u8> = None;
+    let mut flow_depth = 0usize;
     for idx in start..end {
         let line = yaml_line(text, line_starts, idx);
         let trimmed = line.trim();
+        if quoted.is_some() || flow_depth > 0 {
+            advance_yaml_flow_and_quote(trimmed, &mut quoted, Some(&mut flow_depth));
+            continue;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -2272,8 +2578,10 @@ fn parse_workflow_steps(
         if indent == step_indent && (trimmed == "-" || trimmed.starts_with("- ")) {
             starts.push(idx);
         }
-        if let Some(parent) = yaml_block_scalar_parent_indent(indent, trimmed) {
+        if let Some(parent) = yaml_block_scalar_step(indent, trimmed, &mut pending_block_parent) {
             block_indent = Some(parent);
+        } else {
+            advance_yaml_flow_and_quote(trimmed, &mut quoted, Some(&mut flow_depth));
         }
     }
 
@@ -2400,10 +2708,31 @@ fn workflow_step_label(
     // A label shows even where the step's signature is hidden. One whose text holds
     // a secret value, as a run's redaction finds it, gives way to the ordinal;
     // words that only name a credential, as in `Create GitHub App token`, stay.
-    if justless_core::redact::finds_secret(&raw_label) {
+    if justless_core::redact::finds_secret(&raw_label) || yaml_has_credential_url(&raw_label) {
         return (format!("step-{ordinal}"), has_named_or_uses);
     }
     (clip_label(&compact_ws(&raw_label), 72), has_named_or_uses)
+}
+
+fn openapi_version_matches(key: &str, value: &str) -> bool {
+    match key {
+        "openapi" => value.starts_with("3."),
+        "swagger" => value.starts_with("2."),
+        _ => false,
+    }
+}
+
+fn openapi_operation_label(method: &str, path_key: &str, op_id: Option<&str>) -> String {
+    let clean_id = op_id.map(str::trim).filter(|id| {
+        !id.is_empty()
+            && !id.contains('\n')
+            && !justless_core::redact::finds_secret(id)
+            && !YAML_SECRET_TOKEN.is_match(id)
+    });
+    match clean_id {
+        Some(id) => clip_label(&format!("{method} {path_key} ({id})"), 96),
+        None => clip_label(&format!("{method} {path_key}"), 96),
+    }
 }
 
 fn openapi_http_method(key: &str) -> Option<&'static str> {
@@ -2427,11 +2756,16 @@ fn openapi_yaml_sections(
     start: usize,
     end: usize,
 ) -> Option<Vec<Section>> {
+    if yaml_doc_is_secret(text, line_starts, start, end) {
+        return None;
+    }
     let top_keys = yaml_keys_at_indent(text, line_starts, start, end, 0);
     let has_spec_version = top_keys.iter().any(|(line, key)| {
         matches!(key.as_str(), "openapi" | "swagger")
-            && yaml_mapping_key(line_text(text, line_starts, *line).trim())
-                .is_some_and(|(_, v)| !v.is_empty())
+            && yaml_mapping_key(line_text(text, line_starts, *line).trim()).is_some_and(|(_, v)| {
+                let clean = yaml_clean_scalar(yaml_strip_node_props(strip_yaml_comment(v).trim()));
+                openapi_version_matches(key, clean)
+            })
     });
     let has_api_body = top_keys.iter().any(|(_, k)| {
         matches!(
@@ -2461,21 +2795,23 @@ fn openapi_yaml_sections(
                     for (ipos, (ifirst, ikey)) in items.iter().enumerate() {
                         let inext = items.get(ipos + 1).map_or(next, |c| c.0);
                         let mut methods = Vec::new();
-                        if let Some(method_indent) =
+                        let method_keys =
                             yaml_first_child_indent(text, line_starts, *ifirst + 1, inext)
-                        {
-                            for (_, mkey) in yaml_keys_at_indent(
-                                text,
-                                line_starts,
-                                *ifirst + 1,
-                                inext,
-                                method_indent,
-                            ) {
-                                if let Some(m) = openapi_http_method(&mkey)
-                                    && !methods.contains(&m)
-                                {
-                                    methods.push(m);
-                                }
+                                .map(|method_indent| {
+                                    yaml_keys_at_indent(
+                                        text,
+                                        line_starts,
+                                        *ifirst + 1,
+                                        inext,
+                                        method_indent,
+                                    )
+                                })
+                                .unwrap_or_default();
+                        for (_, mkey) in &method_keys {
+                            if let Some(m) = openapi_http_method(mkey)
+                                && !methods.contains(&m)
+                            {
+                                methods.push(m);
                             }
                         }
                         let label = if methods.is_empty() {
@@ -2490,6 +2826,72 @@ fn openapi_yaml_sections(
                             signature_start: offset(*ifirst),
                             header_end: offset(*ifirst),
                         });
+                        for (mpos, (mfirst, mkey)) in method_keys.iter().enumerate() {
+                            let Some(method) = openapi_http_method(mkey) else {
+                                continue;
+                            };
+                            let mnext = method_keys.get(mpos + 1).map_or(inext, |m| m.0);
+                            let mut op_id: Option<String> = None;
+                            let mut summary_line: Option<usize> = None;
+                            if let Some(op_indent) =
+                                yaml_first_child_indent(text, line_starts, *mfirst + 1, mnext)
+                            {
+                                for (pfirst, pkey) in yaml_keys_at_indent(
+                                    text,
+                                    line_starts,
+                                    *mfirst + 1,
+                                    mnext,
+                                    op_indent,
+                                ) {
+                                    let trimmed = line_text(text, line_starts, pfirst).trim();
+                                    let Some((_, raw_val)) = yaml_mapping_key(trimmed) else {
+                                        continue;
+                                    };
+                                    if yaml_is_block_scalar_indicator(raw_val) {
+                                        continue;
+                                    }
+                                    let clean = yaml_clean_scalar(yaml_strip_node_props(
+                                        strip_yaml_comment(raw_val).trim(),
+                                    ));
+                                    if clean.is_empty() || clean.starts_with(['{', '[']) {
+                                        continue;
+                                    }
+                                    match pkey.as_str() {
+                                        "operationId" if op_id.is_none() => {
+                                            op_id = Some(clean.to_owned());
+                                        }
+                                        "summary" if summary_line.is_none() => {
+                                            summary_line = Some(pfirst);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let op_bytes = offset(*mfirst)..offset(mnext);
+                            let (sig_start, header_end) = match summary_line {
+                                Some(sline) => {
+                                    let ls = offset(sline);
+                                    let le = offset(sline + 1).min(op_bytes.end);
+                                    let safe = text.get(op_bytes.start..le).is_some_and(|slice| {
+                                        !yaml_signature_is_sensitive(slice)
+                                            && !justless_core::redact::finds_secret(slice)
+                                    });
+                                    if safe && ls >= op_bytes.start && le >= ls {
+                                        (ls, le)
+                                    } else {
+                                        (op_bytes.start, op_bytes.start)
+                                    }
+                                }
+                                None => (op_bytes.start, op_bytes.start),
+                            };
+                            out.push(Section {
+                                name: openapi_operation_label(method, ikey, op_id.as_deref()),
+                                kind: "operation",
+                                bytes: op_bytes,
+                                signature_start: sig_start,
+                                header_end,
+                            });
+                        }
                     }
                 }
             }
@@ -3622,6 +4024,14 @@ fn json_member_bytes(
     }
 }
 
+fn decode_json_string_literal(raw: &str, json5: bool) -> Option<String> {
+    if !json5 {
+        serde_json::from_str::<String>(raw).ok()
+    } else {
+        decode_json5_string(raw)
+    }
+}
+
 fn openapi_json_sections(
     text: &str,
     line_starts: &[usize],
@@ -3631,10 +4041,10 @@ fn openapi_json_sections(
 ) -> Option<Vec<Section>> {
     let has_spec_version = members.iter().any(|m| {
         matches!(m.name.as_str(), "openapi" | "swagger")
-            && matches!(
-                text.as_bytes().get(m.val_start),
-                Some(&b'"') | Some(&b'\'') if json5 || text.as_bytes().get(m.val_start) == Some(&b'"')
-            )
+            && text
+                .get(m.val_start..m.val_end)
+                .and_then(|raw| decode_json_string_literal(raw, json5))
+                .is_some_and(|ver| openapi_version_matches(&m.name, &ver))
     });
     let has_api_body = members.iter().any(|m| {
         matches!(
@@ -3673,16 +4083,14 @@ fn openapi_json_sections(
                     "webhook"
                 };
                 for (cidx, child) in member.children.iter().enumerate() {
+                    let ops = parse_json_object_at(text, child.val_start, child.val_end, json5)
+                        .unwrap_or_default();
                     let mut methods = Vec::new();
-                    if let Some(ops) =
-                        parse_json_object_at(text, child.val_start, child.val_end, json5)
-                    {
-                        for op in ops {
-                            if let Some(m) = openapi_http_method(&op.name)
-                                && !methods.contains(&m)
-                            {
-                                methods.push(m);
-                            }
+                    for op in &ops {
+                        if let Some(m) = openapi_http_method(&op.name)
+                            && !methods.contains(&m)
+                        {
+                            methods.push(m);
                         }
                     }
                     let label = if methods.is_empty() {
@@ -3699,6 +4107,41 @@ fn openapi_json_sections(
                         signature_start: child.key_start,
                         header_end: child.key_start,
                     });
+                    for (oidx, op) in ops.iter().enumerate() {
+                        let Some(method) = openapi_http_method(&op.name) else {
+                            continue;
+                        };
+                        let op_bytes = json_member_bytes(text, line_starts, &ops, oidx, minified);
+                        let op_id = op
+                            .children
+                            .iter()
+                            .find(|c| c.name == "operationId")
+                            .and_then(|c| text.get(c.val_start..c.val_end))
+                            .and_then(|raw| decode_json_string_literal(raw, json5));
+                        let (sig_start, op_header_end) = if !minified
+                            && let Some(summary) = op.children.iter().find(|c| c.name == "summary")
+                            && line_of(line_starts, summary.key_start)
+                                == line_of(line_starts, summary.val_end.saturating_sub(1))
+                            && summary.key_start >= op_bytes.start
+                            && summary.val_end <= op_bytes.end
+                            && text
+                                .get(op_bytes.start..summary.val_end)
+                                .is_some_and(|slice| {
+                                    !assignment_is_sensitive("summary", slice)
+                                        && !justless_core::redact::finds_secret(slice)
+                                }) {
+                            (summary.key_start, summary.val_end)
+                        } else {
+                            (op.key_start, op.key_start)
+                        };
+                        out.push(Section {
+                            name: openapi_operation_label(method, &child.name, op_id.as_deref()),
+                            kind: "operation",
+                            bytes: op_bytes,
+                            signature_start: sig_start,
+                            header_end: op_header_end,
+                        });
+                    }
                 }
             }
             "components" => {
@@ -4577,15 +5020,14 @@ fn justfile_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
             advance_toml_multiline(line, &mut multiline);
             continue;
         }
-        let next_continued = ends_with_odd_backslashes(line);
+        let trimmed = line.trim();
         if continued {
-            continued = next_continued;
-            advance_toml_multiline(line, &mut multiline);
+            continued = !trimmed.starts_with('#') && ends_with_odd_backslashes(line);
+            if !line.starts_with([' ', '\t']) && !trimmed.starts_with('#') {
+                advance_toml_multiline(line, &mut multiline);
+            }
             continue;
         }
-        continued = next_continued;
-
-        let trimmed = line.trim();
         if trimmed.is_empty() {
             pending_attr = None;
             continue;
@@ -4596,6 +5038,7 @@ fn justfile_sections(text: &str, line_starts: &[usize]) -> Vec<Section> {
         if line.starts_with([' ', '\t']) {
             continue;
         }
+        continued = ends_with_odd_backslashes(line);
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             pending_attr.get_or_insert(idx);
             continue;
@@ -6969,6 +7412,17 @@ fn parse_nginx_blocks(text: &str) -> Option<Vec<BraceBlock>> {
             i = skip_quoted(bytes, i, b)?;
             continue;
         }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            stmt_start.get_or_insert(i);
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'}' && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'}') {
+                i += 1;
+            }
+            continue;
+        }
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -7036,6 +7490,19 @@ fn nginx_direct_directives(text: &str, block: &BraceBlock) -> Vec<(usize, String
                 break;
             };
             i = next.min(body_end);
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            if depth == 0 {
+                stmt_start.get_or_insert(i);
+            }
+            i += 2;
+            while i < body_end && bytes[i] != b'}' && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < body_end && bytes[i] == b'}' {
+                i += 1;
+            }
             continue;
         }
         match b {
@@ -7132,12 +7599,22 @@ fn emit_nginx_blocks(
                             "proxy_pass" | "grpc_pass" | "fastcgi_pass" | "uwsgi_pass"
                         )
                     })
-                    .or_else(|| directives.iter().find(|(_, d, _)| d == "return"));
+                    .or_else(|| directives.iter().find(|(_, d, _)| d == "return"))
+                    .or_else(|| {
+                        directives
+                            .iter()
+                            .find(|(_, d, _)| matches!(d.as_str(), "try_files" | "alias" | "root"))
+                    });
                 if let Some((pos, _, _)) = target {
                     let line = line_of(line_starts, *pos);
                     let ls = offset(line);
                     let le = offset(line + 1).min(bytes.end);
-                    if ls >= bytes.start && le >= ls {
+                    let safe = text.get(ls..le).is_some_and(|sig| {
+                        !justless_core::redact::finds_secret(sig)
+                            && !YAML_SECRET_TOKEN.is_match(sig)
+                            && !yaml_has_credential_url(sig)
+                    });
+                    if safe && ls >= bytes.start && le >= ls {
                         sig_start = ls;
                         header_end = le;
                     }
@@ -10340,7 +10817,11 @@ mod tests {
                 ("key", "info"),
                 ("key", "paths"),
                 ("path", "/v1/orders [GET, POST]"),
+                ("operation", "GET /v1/orders"),
+                ("operation", "POST /v1/orders"),
                 ("path", "/v1/orders/{id} [GET, DELETE]"),
+                ("operation", "GET /v1/orders/{id}"),
+                ("operation", "DELETE /v1/orders/{id}"),
                 ("key", "components"),
                 ("section", "components.schemas"),
                 ("schema", "OrderResponse"),
@@ -10402,7 +10883,10 @@ mod tests {
                 ("key", "info"),
                 ("key", "paths"),
                 ("path", "/v1/orders [GET, POST]"),
+                ("operation", "GET /v1/orders"),
+                ("operation", "POST /v1/orders"),
                 ("path", "/v1/health [GET]"),
+                ("operation", "GET /v1/health"),
                 ("key", "components"),
                 ("section", "components.schemas"),
                 ("schema", "OrderResponse"),
@@ -12509,5 +12993,463 @@ mod tests {
         let one_page = outline_page(".env", one_var);
         assert!(!one_page.contains("secret123"), "{one_page}");
         assert!(one_page.contains("lines-1\n"), "{one_page}");
+    }
+
+    #[test]
+    fn openapi_yaml_and_json_operations_with_ids_summaries_swagger_and_exact_spans() {
+        let yaml = concat!(
+            "openapi: 3.1.0\n",
+            "info:\n",
+            "  title: Commerce API\n",
+            "  version: 2.0.0\n",
+            "paths:\n",
+            "  /api/orders:\n",
+            "    get:\n",
+            "      operationId: listOrders\n",
+            "      summary: List all orders\n",
+            "      responses:\n",
+            "        '200':\n",
+            "          description: ok\n",
+            "    parameters:\n",
+            "      - name: X-Tenant\n",
+            "        in: header\n",
+            "    post:\n",
+            "      operationId: createOrder\n",
+            "      summary: Create an order\n",
+            "      responses:\n",
+            "        '201':\n",
+            "          description: created\n",
+            "  /api/orders/{id}:\n",
+            "    delete:\n",
+            "      operationId: cancelOrder\n",
+            "      responses:\n",
+            "        '204':\n",
+            "          description: cancelled\n",
+            "components:\n",
+            "  schemas:\n",
+            "    Order:\n",
+            "      type: object\n",
+            "      properties:\n",
+            "        id:\n",
+            "          type: string\n",
+            "    LineItem:\n",
+            "      type: object\n",
+        );
+        let found = sections("api/openapi.yaml", yaml, &line_starts(yaml));
+        assert_section_invariants(yaml, &found);
+
+        let mut snap = crate::snapshot::Snapshot::from_text("api/openapi.yaml", yaml.to_owned());
+        snap.index("api/openapi.yaml").unwrap();
+        let rev = snap.revision.clone();
+        let page = snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            page.contains("operation GET /api/orders (listOrders)  summary: List all orders\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("operation POST /api/orders (createOrder)  summary: Create an order\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("operation DELETE /api/orders/{id} (cancelOrder)\n"),
+            "{page}"
+        );
+        assert!(page.contains("schema Order\n"), "{page}");
+        assert!(page.contains("schema LineItem\n"), "{page}");
+
+        // Exact expand span for GET /api/orders stops before sibling `parameters:`.
+        let get_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.name == "GET /api/orders (listOrders)")
+            .expect("GET operation");
+        let get_span = snap
+            .resolve(&format!("{rev}#{}", get_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[get_span],
+            concat!(
+                "    get:\n",
+                "      operationId: listOrders\n",
+                "      summary: List all orders\n",
+                "      responses:\n",
+                "        '200':\n",
+                "          description: ok\n",
+            )
+        );
+        // Exact expand span for schema Order does not bleed into LineItem.
+        let order_idx = snap
+            .entries
+            .iter()
+            .position(|e| e.kind == "schema" && e.name == "Order")
+            .expect("Order schema");
+        let order_span = snap
+            .resolve(&format!("{rev}#{}", order_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &snap.text[order_span],
+            "    Order:\n      type: object\n      properties:\n        id:\n          type: string\n"
+        );
+
+        // OpenAPI JSON with operationId, summary, and exact spans.
+        let json = r#"{
+  "openapi": "3.0.3",
+  "paths": {
+    "/api/orders": {
+      "get": {
+        "operationId": "listOrders",
+        "summary": "List orders"
+      },
+      "post": {
+        "operationId": "createOrder"
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Order": {
+        "type": "object"
+      }
+    }
+  }
+}
+"#;
+        let mut jsnap = crate::snapshot::Snapshot::from_text("api/openapi.json", json.to_owned());
+        jsnap.index("api/openapi.json").unwrap();
+        let jrev = jsnap.revision.clone();
+        let jpage = jsnap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            jpage
+                .contains("operation GET /api/orders (listOrders)  \"summary\": \"List orders\"\n"),
+            "{jpage}"
+        );
+        assert!(
+            jpage.contains("operation POST /api/orders (createOrder)\n"),
+            "{jpage}"
+        );
+        assert!(jpage.contains("schema Order\n"), "{jpage}");
+        let jget_idx = jsnap
+            .entries
+            .iter()
+            .position(|e| e.name == "GET /api/orders (listOrders)")
+            .expect("JSON GET op");
+        let jget_span = jsnap
+            .resolve(&format!("{jrev}#{}", jget_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &jsnap.text[jget_span],
+            "      \"get\": {\n        \"operationId\": \"listOrders\",\n        \"summary\": \"List orders\"\n      },\n"
+        );
+
+        // Swagger 2.0 JSON with definitions + operations.
+        let swagger_json = r#"{
+  "swagger": "2.0",
+  "paths": {
+    "/items": {
+      "get": {
+        "operationId": "getItems"
+      }
+    }
+  },
+  "definitions": {
+    "Item": {
+      "type": "object"
+    }
+  }
+}
+"#;
+        let sw_found = sections("swagger.json", swagger_json, &line_starts(swagger_json));
+        assert_section_invariants(swagger_json, &sw_found);
+        assert!(
+            sw_found
+                .iter()
+                .any(|s| s.kind == "operation" && s.name == "GET /items (getItems)")
+        );
+        assert!(
+            sw_found
+                .iter()
+                .any(|s| s.kind == "schema" && s.name == "Item")
+        );
+
+        // Wrong spec version (`openapi: 2.0` or `openapi: true`) must NOT enter OpenAPI mode.
+        let bad_ver = "openapi: 2.0\npaths:\n  /a:\n    get:\n      operationId: wrong\n";
+        let bad_found = sections("not_oas.yaml", bad_ver, &line_starts(bad_ver));
+        assert!(
+            !bad_found.iter().any(|s| s.kind == "operation"),
+            "invalid openapi version should not use OpenAPI mode: {bad_found:?}"
+        );
+    }
+
+    #[test]
+    fn github_actions_on_triggers_gitlab_ci_and_k8s_secret_safety() {
+        // GitHub Actions mapping `on:` summarizes triggers cleanly.
+        let wf_map = concat!(
+            "name: CI\n",
+            "on:\n",
+            "  push:\n",
+            "    branches: [main]\n",
+            "  pull_request:\n",
+            "  workflow_dispatch:\n",
+            "jobs:\n",
+            "  test:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    steps:\n",
+            "      - name: Checkout\n",
+            "        uses: actions/checkout@v4\n",
+            "      - name: Multiline quoted\n",
+            "        env:\n",
+            "          NOTE: \"\n",
+            "      - name: Fake step inside quote\n",
+            "          \"\n",
+            "        run: cargo test\n",
+        );
+        let mut gha =
+            crate::snapshot::Snapshot::from_text(".github/workflows/ci.yml", wf_map.to_owned());
+        gha.index(".github/workflows/ci.yml").unwrap();
+        let gha_rev = gha.revision.clone();
+        let gha_page = gha.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            gha_page.contains("key on [push, pull_request, workflow_dispatch]\n"),
+            "{gha_page}"
+        );
+        assert!(
+            gha_page.contains("job test  runs-on: ubuntu-latest\n"),
+            "{gha_page}"
+        );
+        assert!(gha_page.contains("step Checkout\n"), "{gha_page}");
+        assert!(gha_page.contains("step Multiline quoted\n"), "{gha_page}");
+        assert!(!gha_page.contains("Fake step inside quote"), "{gha_page}");
+        let on_idx = gha
+            .entries
+            .iter()
+            .position(|e| e.name == "on [push, pull_request, workflow_dispatch]")
+            .expect("on entry");
+        let on_span = gha
+            .resolve(&format!("{gha_rev}#{}", on_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &gha.text[on_span],
+            "on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n"
+        );
+
+        // GitHub Actions sequence `on:` form.
+        let wf_seq = concat!(
+            "name: Release\n",
+            "on:\n",
+            "  - push\n",
+            "  - release\n",
+            "jobs:\n",
+            "  publish:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    steps:\n",
+            "      - uses: actions/checkout@v4\n",
+            "      - name: Publish\n",
+            "        run: cargo publish\n",
+        );
+        let seq_page = outline_page(".github/workflows/release.yaml", wf_seq);
+        assert!(seq_page.contains("key on [push, release]\n"), "{seq_page}");
+
+        // GitLab CI `.gitlab-ci.yml` with stages, secret-safe variables, templates, and jobs.
+        let token = concat!("glpat-", "TopSecretGitLabToken123456");
+        let img_pass = concat!("RegPass", "99Secret");
+        let gitlab = format!(
+            concat!(
+                "stages:\n",
+                "  - lint\n",
+                "  - test\n",
+                "  - deploy\n\n",
+                "variables:\n",
+                "  DEPLOY_TOKEN: \"{token}\"\n",
+                "  CARGO_TERM_COLOR: always\n\n",
+                ".rust_base:\n",
+                "  image: rust:1.91\n",
+                "  cache:\n",
+                "    paths:\n",
+                "      - target/\n\n",
+                "lint:\n",
+                "  stage: lint\n",
+                "  script:\n",
+                "    - cargo clippy --locked\n\n",
+                "test:unit:\n",
+                "  stage: test\n",
+                "  extends: .rust_base\n",
+                "  script:\n",
+                "    - cargo test --locked\n\n",
+                "deploy:prod:\n",
+                "  image: https://bot:{img_pass}@registry.example.com/app:latest\n",
+                "  script:\n",
+                "    - ./deploy.sh\n",
+            ),
+            token = token,
+            img_pass = img_pass,
+        );
+        for path in [
+            ".gitlab-ci.yml",
+            "ci/service.gitlab-ci.yaml",
+            ".gitlab/ci/build.yml",
+        ] {
+            let found = sections(path, &gitlab, &line_starts(&gitlab));
+            assert_section_invariants(&gitlab, &found);
+            let mut snap = crate::snapshot::Snapshot::from_text(path, gitlab.clone());
+            snap.index(path).unwrap();
+            let rev = snap.revision.clone();
+            let page = snap.page("", None, 40, 4096).unwrap().display();
+            assert!(
+                page.contains("key stages [lint, test, deploy]\n"),
+                "{path}:\n{page}"
+            );
+            assert!(page.contains("key variables\n"), "{path}:\n{page}");
+            assert!(
+                page.contains("template .rust_base  image: rust:1.91\n"),
+                "{path}:\n{page}"
+            );
+            assert!(page.contains("job lint  stage: lint\n"), "{path}:\n{page}");
+            assert!(
+                page.contains("job test:unit  stage: test\n"),
+                "{path}:\n{page}"
+            );
+            assert!(page.contains("job deploy:prod\n"), "{path}:\n{page}");
+            assert!(!page.contains(token), "{path} leaked DEPLOY_TOKEN:\n{page}");
+            assert!(
+                !page.contains(img_pass),
+                "{path} leaked image password:\n{page}"
+            );
+            let lint_idx = snap
+                .entries
+                .iter()
+                .position(|e| e.kind == "job" && e.name == "lint")
+                .expect("lint job");
+            let lint_span = snap
+                .resolve(&format!("{rev}#{}", lint_idx + 1), None, true)
+                .unwrap();
+            assert_eq!(
+                &snap.text[lint_span],
+                "lint:\n  stage: lint\n  script:\n    - cargo clippy --locked\n\n"
+            );
+        }
+
+        // Kubernetes Secret YAML even at a CI/workflow path must NEVER leak values.
+        let secret_val = concat!("c3VwZXItc2VjcmV0", "LXRva2VuLTAx");
+        let k8s_secret = format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: ci-creds\ndata:\n  token: {secret_val}\n"
+        );
+        for path in [
+            ".github/workflows/secret.yml",
+            ".gitlab-ci.yml",
+            "k8s/secret.yaml",
+        ] {
+            let page = outline_page(path, &k8s_secret);
+            assert!(
+                !page.contains(secret_val),
+                "{path} leaked k8s Secret:\n{page}"
+            );
+        }
+    }
+
+    #[test]
+    fn justfile_dockerfile_and_nginx_polish_and_exact_spans() {
+        // Justfile: `# comment \` before recipe and indented `\` + `'''` in body do not break outline.
+        let just = concat!(
+            "# Trailing backslash in comment \\\n",
+            "build target=\"release\":\n",
+            "    cargo build \\\n",
+            "        --release\n",
+            "    echo \"'''\"\n\n",
+            "test:\n",
+            "    cargo test --locked\n",
+        );
+        for name in ["Justfile", "Justfile.ci", "tasks.just"] {
+            let mut snap = crate::snapshot::Snapshot::from_text(name, just.to_owned());
+            snap.index(name).unwrap();
+            let rev = snap.revision.clone();
+            let page = snap.page("", None, 40, 4096).unwrap().display();
+            assert!(
+                page.contains("recipe build  build target=\"release\":\n"),
+                "{name}:\n{page}"
+            );
+            assert!(page.contains("recipe test\n"), "{name}:\n{page}");
+            let test_idx = snap
+                .entries
+                .iter()
+                .position(|e| e.kind == "recipe" && e.name == "test")
+                .expect("test recipe");
+            let span = snap
+                .resolve(&format!("{rev}#{}", test_idx + 1), None, true)
+                .unwrap();
+            assert_eq!(&snap.text[span], "test:\n    cargo test --locked\n");
+        }
+
+        // Dockerfile: secret ARG in `(global)` is hidden while non-secret stages stay intact.
+        let npm_tok = concat!("npm_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let df = format!(
+            "ARG NPM_TOKEN={npm_tok}\nFROM node:20 AS build\nRUN npm ci\nFROM node:20-slim AS runtime\nCMD [\"node\", \"index.js\"]\n"
+        );
+        let df_page = outline_page("Dockerfile", &df);
+        assert!(
+            !df_page.contains(npm_tok),
+            "Dockerfile leaked ARG secret:\n{df_page}"
+        );
+        assert!(df_page.contains("stage build"), "{df_page}");
+        assert!(df_page.contains("stage runtime"), "{df_page}");
+
+        // Nginx: `${var}` interpolation, SPA `try_files`, and credential URL redaction.
+        let nginx_pass = concat!("Nginx", "SecretPass42");
+        let nginx = format!(
+            concat!(
+                "http {{\n",
+                "    upstream backend {{\n",
+                "        server 127.0.0.1:8080;\n",
+                "    }}\n",
+                "    server {{\n",
+                "        listen 80;\n",
+                "        server_name app.example.com;\n",
+                "        location /api/ {{\n",
+                "            proxy_pass http://${{backend_host}}:8080;\n",
+                "        }}\n",
+                "        location /internal/ {{\n",
+                "            proxy_pass http://admin:{pass}@10.0.0.5:9000;\n",
+                "        }}\n",
+                "        location / {{\n",
+                "            try_files $uri /index.html;\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            pass = nginx_pass,
+        );
+        let mut nsnap = crate::snapshot::Snapshot::from_text("nginx.conf", nginx.clone());
+        nsnap.index("nginx.conf").unwrap();
+        let nrev = nsnap.revision.clone();
+        let npage = nsnap.page("", None, 40, 4096).unwrap().display();
+        assert!(npage.contains("upstream backend\n"), "{npage}");
+        assert!(
+            npage.contains("server app.example.com  listen 80;\n"),
+            "{npage}"
+        );
+        assert!(
+            npage.contains("location /api/  proxy_pass http://${backend_host}:8080;\n"),
+            "{npage}"
+        );
+        assert!(npage.contains("location /internal/\n"), "{npage}");
+        assert!(
+            !npage.contains(nginx_pass),
+            "nginx leaked password:\n{npage}"
+        );
+        assert!(
+            npage.contains("location /  try_files $uri /index.html;\n"),
+            "{npage}"
+        );
+        let spa_idx = nsnap
+            .entries
+            .iter()
+            .position(|e| e.kind == "location" && e.name == "/")
+            .expect("SPA location");
+        let spa_span = nsnap
+            .resolve(&format!("{nrev}#{}", spa_idx + 1), None, true)
+            .unwrap();
+        assert_eq!(
+            &nsnap.text[spa_span],
+            "        location / {\n            try_files $uri /index.html;\n        }\n"
+        );
     }
 }

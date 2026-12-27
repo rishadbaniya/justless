@@ -57,7 +57,7 @@ pub fn commands() -> Vec<Cli<'static>> {
                     .long("shell-range")
                     .value_name("A-B|+N")
                     .hidden(true)
-                    .conflicts_with_all(&["outline", "json", "match", "after", "depth"]),
+                    .conflicts_with_all(&["outline", "json", "match", "kind", "after", "depth"]),
             )
             .arg(
                 Arg::new("json")
@@ -89,8 +89,15 @@ pub fn commands() -> Vec<Cli<'static>> {
             .arg(
                 Arg::new("match")
                     .long("match")
+                    .alias("filter")
                     .value_name("TEXT")
                     .help("Keep entries matching TEXT (use a|b for multiple terms)"),
+            )
+            .arg(
+                Arg::new("kind")
+                    .long("kind")
+                    .value_name("KIND")
+                    .help("Keep entries of KIND (use a|b for multiple kinds)"),
             )
             .arg(
                 Arg::new("after")
@@ -434,16 +441,18 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
         "--after applies to a single file"
     );
     let total_budget = justless_core::cli_args::context_budget(ws, args)?;
-    let outline_forced = ["outline", "json", "match", "limit"]
+    let outline_forced = ["outline", "json", "match", "kind", "limit"]
         .iter()
         .any(|id| args.occurrences_of(id) > 0);
     let filter = args.value_of("match").unwrap_or("");
+    let kind = args.value_of("kind").unwrap_or("");
     let limit = justless_core::cli_args::read_num(args, "limit", 1)?;
     let json_mode = args.is_present("json");
     let fresh = args.is_present("fresh");
     let mut memory = justless_state::seen::Memory::open(ws, args.value_of("session"), fresh);
     let can_dedup_outline = !json_mode
         && filter.is_empty()
+        && kind.is_empty()
         && args.occurrences_of("limit") == 0
         && args.occurrences_of("budget") == 0;
 
@@ -519,7 +528,7 @@ fn read_many_resolved(ws: &Workspace, resolved: &[String], args: &ArgMatches) ->
             continue;
         }
         source.index(file)?;
-        let page = source.page(filter, None, limit, share)?;
+        let page = source.page_filtered(filter, kind, None, limit, share)?;
         if json_mode {
             let mut value = serde_json::to_value(&page)?;
             if let Some(obj) = value.as_object_mut() {
@@ -1027,15 +1036,17 @@ fn skeleton_row_priority(row: &Row) -> u8 {
         "module" if row.signature.ends_with(" inner)") => 1,
         "constants" | "text" => 1,
         "struct" | "enum" | "trait" | "interface" | "class" | "union" | "type" | "table"
-        | "protocol" | "record" | "object" => {
+        | "protocol" | "record" | "object" | "schema" | "view" => {
             if is_public {
                 6
             } else {
                 5
             }
         }
+        "operation" | "path" | "job" | "stage" | "server" | "upstream" => 5,
         "h1" | "h2" => 5,
-        "h3" | "section" => 4,
+        "h3" | "section" | "index" | "alter" | "trigger" | "procedure" | "recipe" | "target"
+        | "template" | "location" => 4,
         "cell" if row.name.contains("[error:") => 6,
         "md" | "cell" => 4,
         "function" | "method" => {
@@ -1077,17 +1088,20 @@ fn skeleton_header_line(
     total_lines: usize,
     total_bytes: u64,
     filter: &str,
+    kind: &str,
 ) -> String {
     let raw = justless_state::history::human_bytes(total_bytes);
-    if filter.is_empty() {
-        format!(
-            "skeleton {target_label} · {shown}/{total_files} files · {total_lines} lines ({raw} raw)\n"
-        )
-    } else {
-        format!(
-            "skeleton {target_label} · {shown}/{total_files} files · {total_lines} lines ({raw} raw) · match \"{filter}\"\n"
-        )
+    let mut line = format!(
+        "skeleton {target_label} · {shown}/{total_files} files · {total_lines} lines ({raw} raw)"
+    );
+    if !filter.is_empty() {
+        line.push_str(&format!(" · match \"{filter}\""));
     }
+    if !kind.is_empty() {
+        line.push_str(&format!(" · kind \"{kind}\""));
+    }
+    line.push('\n');
+    line
 }
 
 fn skeleton_trunc_line(shown: usize, total: usize) -> String {
@@ -1100,7 +1114,7 @@ fn skeleton_trunc_line(shown: usize, total: usize) -> String {
 
 fn format_omitted_footer(
     omitted: &[OmittedSummaryEntry],
-    filter: &str,
+    filtered: bool,
     inv_files: &str,
     max_bytes: usize,
 ) -> (Option<String>, Option<String>) {
@@ -1110,7 +1124,7 @@ fn format_omitted_footer(
     let count = omitted.len();
     let rem_lines: usize = omitted.iter().map(|e| e.lines).sum();
     let rem_bytes: u64 = omitted.iter().map(|e| e.raw_bytes as u64).sum();
-    let noun = match (filter.is_empty(), count == 1) {
+    let noun = match (!filtered, count == 1) {
         (true, true) => "file",
         (true, false) => "files",
         (false, true) => "matching file",
@@ -1210,10 +1224,12 @@ fn allocate_skeleton(
     total_lines: usize,
     total_bytes: u64,
     filter: &str,
+    kind: &str,
     per_file_limit: Option<usize>,
     budget: usize,
     inv_files: &str,
 ) -> SkeletonAllocation {
+    let is_filtered = !filter.is_empty() || !kind.is_empty();
     if candidates.is_empty() {
         let header = skeleton_header_line(
             target_label,
@@ -1222,6 +1238,7 @@ fn allocate_skeleton(
             total_lines,
             total_bytes,
             filter,
+            kind,
         );
         let omitted: Vec<OmittedSummaryEntry> = unparsed_omitted
             .iter()
@@ -1236,7 +1253,7 @@ fn allocate_skeleton(
             .collect();
         let footer_cap = budget.saturating_sub(header.len() + base_line.len());
         let (omitted_summary_line, next_line) =
-            format_omitted_footer(&omitted, filter, inv_files, footer_cap);
+            format_omitted_footer(&omitted, is_filtered, inv_files, footer_cap);
         return SkeletonAllocation {
             header,
             base_line,
@@ -1258,6 +1275,7 @@ fn allocate_skeleton(
             total_lines,
             total_bytes,
             filter,
+            kind,
         );
         let full_total = header.len()
             + base_line.len()
@@ -1303,6 +1321,7 @@ fn allocate_skeleton(
         total_lines,
         total_bytes,
         filter,
+        kind,
     )
     .len();
     let overhead = max_header_len + base_line.len();
@@ -1404,6 +1423,7 @@ fn allocate_skeleton(
         total_lines,
         total_bytes,
         filter,
+        kind,
     );
     let mut footer_cap = if !omitted.is_empty() {
         (budget / 4)
@@ -1413,7 +1433,7 @@ fn allocate_skeleton(
         0
     };
     let (mut omitted_summary_line, mut next_line) =
-        format_omitted_footer(&omitted, filter, inv_files, footer_cap);
+        format_omitted_footer(&omitted, is_filtered, inv_files, footer_cap);
 
     loop {
         let footer_bytes = omitted_summary_line.as_deref().map_or(0, str::len)
@@ -1442,12 +1462,13 @@ fn allocate_skeleton(
             total_lines,
             total_bytes,
             filter,
+            kind,
         );
         footer_cap = (budget / 4)
             .clamp(48, 300)
             .min(budget.saturating_sub(header.len() + base_line.len()));
         (omitted_summary_line, next_line) =
-            format_omitted_footer(&omitted, filter, inv_files, footer_cap);
+            format_omitted_footer(&omitted, is_filtered, inv_files, footer_cap);
     }
 
     // Re-sort admitted files into deterministic path order for readable tree output.
@@ -1491,7 +1512,7 @@ fn allocate_skeleton(
         .map(|&idx| {
             let c = &candidates[idx];
             let mut order: Vec<usize> = (0..c.rows.len()).collect();
-            if filter.is_empty() {
+            if !is_filtered {
                 order.sort_by(|&a, &b| {
                     skeleton_row_priority(&c.rows[b])
                         .cmp(&skeleton_row_priority(&c.rows[a]))
@@ -1528,7 +1549,7 @@ fn allocate_skeleton(
             while slot.cursor < slot.row_order.len() {
                 let row_idx = slot.row_order[slot.cursor];
                 let row = &c.rows[row_idx];
-                if filter.is_empty() && skipped_structural && skeleton_row_priority(row) < 2 {
+                if !is_filtered && skipped_structural && skeleton_row_priority(row) < 2 {
                     slot.cursor = slot.row_order.len();
                     break;
                 }
@@ -1647,6 +1668,7 @@ fn format_target_label(targets: &[ReadTarget]) -> String {
 struct SkeletonOptions<'a> {
     budget: usize,
     filter: &'a str,
+    kind: &'a str,
     limit: Option<usize>,
     max_depth: Option<usize>,
     json_mode: bool,
@@ -1707,8 +1729,9 @@ fn build_skeleton_output(
 
     // For very large unfiltered trees, prioritize structural paths for eager parsing
     // while still counting total files and raw bytes across the entire directory.
+    let is_filtered = !opts.filter.is_empty() || !opts.kind.is_empty();
     let parse_set: BTreeSet<usize> =
-        if ordered_files.len() <= SKELETON_MAX_EAGER_PARSE || !opts.filter.is_empty() {
+        if ordered_files.len() <= SKELETON_MAX_EAGER_PARSE || is_filtered {
             (0..ordered_files.len()).collect()
         } else {
             let mut by_hint: Vec<usize> = (0..ordered_files.len()).collect();
@@ -1763,9 +1786,9 @@ fn build_skeleton_output(
         total_lines += lines;
         total_bytes += raw_bytes as u64;
         source.index(file)?;
-        let rows = source.skeleton_rows(opts.filter);
+        let rows = source.skeleton_rows_filtered(opts.filter, opts.kind);
         let total_rows = rows.len();
-        if !opts.filter.is_empty() && rows.is_empty() {
+        if is_filtered && rows.is_empty() {
             continue;
         }
         let rel_path = display_rel(file);
@@ -1801,6 +1824,7 @@ fn build_skeleton_output(
         total_lines,
         total_bytes,
         opts.filter,
+        opts.kind,
         opts.limit,
         opts.budget,
         &inv_files,
@@ -1893,6 +1917,9 @@ fn build_skeleton_output(
         if !opts.filter.is_empty() {
             root.insert("match".into(), serde_json::json!(opts.filter));
         }
+        if !opts.kind.is_empty() {
+            root.insert("kind".into(), serde_json::json!(opts.kind));
+        }
         if let Some(depth) = opts.max_depth {
             root.insert("depth".into(), serde_json::json!(depth));
         }
@@ -1921,7 +1948,7 @@ fn build_skeleton_output(
     if !allocation.base_line.is_empty() && out.len() + allocation.base_line.len() <= opts.budget {
         out.push_str(&allocation.base_line);
     }
-    if candidates.is_empty() && !opts.filter.is_empty() && total_files > 0 {
+    if candidates.is_empty() && is_filtered && total_files > 0 {
         let none = "no matching entries\n";
         if out.len() + none.len() <= opts.budget {
             out.push_str(none);
@@ -2002,6 +2029,7 @@ fn read_skeleton(ws: &Workspace, targets: &[ReadTarget], args: &ArgMatches) -> R
         settings.max_output_bytes.max(settings.context_budget)
     };
     let filter = args.value_of("match").unwrap_or("");
+    let kind = args.value_of("kind").unwrap_or("");
     let limit = if args.occurrences_of("limit") > 0 {
         Some(justless_core::cli_args::read_num(args, "limit", 1)?)
     } else {
@@ -2017,11 +2045,13 @@ fn read_skeleton(ws: &Workspace, targets: &[ReadTarget], args: &ArgMatches) -> R
     let mut memory = justless_state::seen::Memory::open(ws, args.value_of("session"), fresh);
     let can_dedup = !json_mode
         && filter.is_empty()
+        && kind.is_empty()
         && args.occurrences_of("limit") == 0
         && args.occurrences_of("budget") == 0;
     let opts = SkeletonOptions {
         budget,
         filter,
+        kind,
         limit,
         max_depth,
         json_mode,
@@ -2352,7 +2382,7 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
     let mut source = Snapshot::open(ws, file)?;
     if name == "read" {
         let budget = justless_core::cli_args::context_budget(ws, args)?;
-        let outline = ["outline", "json", "match", "after", "limit"]
+        let outline = ["outline", "json", "match", "kind", "after", "limit"]
             .iter()
             .any(|id| args.occurrences_of(id) > 0);
         let digest = justless_state::capture::source_digest(source.text.as_bytes());
@@ -2403,14 +2433,16 @@ pub fn run(ws: &Workspace, name: &str, args: &ArgMatches, root_given: bool) -> R
             return Ok(());
         }
         source.index(file)?;
-        let page = source.page(
+        let page = source.page_filtered(
             args.value_of("match").unwrap_or(""),
+            args.value_of("kind").unwrap_or(""),
             args.value_of("after"),
             justless_core::cli_args::read_num(args, "limit", 1)?,
             budget,
         )?;
         let can_dedup_outline = !args.is_present("json")
             && args.value_of("match").is_none()
+            && args.value_of("kind").is_none()
             && args.value_of("after").is_none()
             && args.occurrences_of("limit") == 0
             && args.occurrences_of("budget") == 0;
@@ -2520,15 +2552,29 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
             }
         };
         ensure!(!edit.replacement.contains('\0'), "replacement must be text");
-        resolved.push((span, edit.replacement, after));
+        resolved.push((span, edit.replacement, after, edit.selector));
     }
-    resolved.sort_by_key(|(range, _, _)| (range.start, range.end));
+    resolved.sort_by_key(|(range, _, _, _)| (range.start, range.end));
     for pair in resolved.windows(2) {
-        ensure!(
-            pair[0].0.end <= pair[1].0.start && pair[0].0.start != pair[1].0.start,
-            "overlapping edits; batch rejected"
-        );
+        if !(pair[0].0.end <= pair[1].0.start && pair[0].0.start != pair[1].0.start) {
+            let line_span = |range: &std::ops::Range<usize>| {
+                let first = source.line(range.start);
+                let last = source.line(range.end.saturating_sub(1).max(range.start));
+                (first, last)
+            };
+            let (a1, a2) = line_span(&pair[0].0);
+            let (b1, b2) = line_span(&pair[1].0);
+            bail!(
+                "overlapping edits (`{}` L{a1}-{a2} and `{}` L{b1}-{b2}); batch rejected",
+                pair[0].3,
+                pair[1].3
+            );
+        }
     }
+    // Preserve CRLF line endings when applying partial edits to a pure-CRLF file
+    // so LF replacements from shells/tools never introduce mixed line endings.
+    let preserve_crlf = is_pure_crlf(&source.text)
+        && !(resolved.len() == 1 && resolved[0].0 == (0..source.text.len()));
     // A last line without a newline ends the file, so text inserted after it
     // starts a line of its own, in the file's line ending, rather than joining
     // it, unless the text already starts with a line ending.
@@ -2538,7 +2584,10 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     };
     let mut edited = String::new();
     let mut offset = 0;
-    for (range, replacement, after) in &mut resolved {
+    for (range, replacement, after, _) in &mut resolved {
+        if preserve_crlf {
+            normalize_lf_to_crlf(replacement);
+        }
         edited.push_str(&source.text[offset..range.start]);
         if *after
             && range.start == source.text.len()
@@ -2560,7 +2609,7 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     let mut shift = 0isize;
     let changes: Vec<Change> = resolved
         .iter()
-        .map(|(range, replacement, _)| {
+        .map(|(range, replacement, _, _)| {
             let start = range.start.saturating_add_signed(shift);
             shift += replacement.len() as isize - range.len() as isize;
             Change {
@@ -2585,11 +2634,19 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
     ws.prepare_state()?;
     let _lock = lock_state(&ws.state.join("edit.lock"))?;
     let path = ws.source_path(file)?;
-    if dry_run {
+    let check_unchanged = |target_path: &Path| -> Result<()> {
+        let on_disk = justless_core::text::read_regular(target_path)?;
         ensure!(
-            justless_core::text::read_regular(&path)? == source.text.as_bytes(),
-            "stale revision; file changed during edit"
+            on_disk == source.text.as_bytes(),
+            "stale revision for {file}: file changed on disk during edit (current is {}); run `{} read {} --outline` before retrying",
+            revision_for(file, &on_disk),
+            ws.invocation().files,
+            justless_core::workspace::shell_text(file)
         );
+        Ok(())
+    };
+    if dry_run {
+        check_unchanged(&path)?;
         preview(file, &path, &source.text, &edited)?;
         if rejected {
             bail!(rejection(ws, file, &edited, &changes, verdict.as_ref()));
@@ -2604,28 +2661,31 @@ fn edit(ws: &Workspace, file: &str, mut source: Snapshot, args: &ArgMatches) -> 
         .parent()
         .and_then(|dir| NamedTempFile::new_in(dir).ok())
         .filter(|temp| replaceable(&path, temp));
-    let unchanged = || -> Result<()> {
-        ensure!(
-            justless_core::text::read_regular(&ws.source_path(file)?)? == source.text.as_bytes(),
-            "stale revision; file changed during edit"
-        );
-        Ok(())
-    };
+    let unchanged = || -> Result<()> { check_unchanged(&ws.source_path(file)?) };
     match replacement {
         Some(mut temp) if edited != source.text => {
             temp.write_all(edited.as_bytes())?;
             temp.as_file()
                 .set_permissions(target.metadata()?.permissions())?;
+            temp.as_file().sync_all()?;
             unchanged()?;
             // A bind-mounted file, for one, cannot be renamed over.
             if temp.persist(&path).is_err() {
-                write_in_place(&mut target, edited.as_bytes())?;
+                write_in_place_with_rollback(
+                    &mut target,
+                    edited.as_bytes(),
+                    source.text.as_bytes(),
+                )?;
             }
         }
         _ => {
             unchanged()?;
             if edited != source.text {
-                write_in_place(&mut target, edited.as_bytes())?;
+                write_in_place_with_rollback(
+                    &mut target,
+                    edited.as_bytes(),
+                    source.text.as_bytes(),
+                )?;
             }
         }
     }
@@ -2851,12 +2911,67 @@ fn keeps_attributes(_: &Path, _: &Path) -> bool {
     true
 }
 
+/// Whether `text` uses CRLF (`\r\n`) exclusively for every line ending.
+fn is_pure_crlf(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut saw_crlf = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i == 0 || bytes[i - 1] != b'\r' {
+                return false;
+            }
+            saw_crlf = true;
+        } else if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return false;
+        }
+    }
+    saw_crlf
+}
+
+/// Converts bare `\n` line endings in `text` to `\r\n` without doubling
+/// existing `\r\n` sequences.
+fn normalize_lf_to_crlf(text: &mut String) {
+    if !text.contains('\n') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let has_bare_lf = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'));
+    if !has_bare_lf {
+        return;
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    *text = out;
+}
+
 /// Overwrites the file's bytes, keeping its inode and metadata, at the cost
 /// of the atomic rename.
 fn write_in_place(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
     file.write_all(bytes)?;
     file.set_len(bytes.len() as u64)?;
     file.sync_all()
+}
+
+/// Overwrites the file in place, attempting a best-effort rollback to `original`
+/// if writing the new bytes fails partway through.
+fn write_in_place_with_rollback(file: &mut File, bytes: &[u8], original: &[u8]) -> io::Result<()> {
+    if let Err(err) = write_in_place(file, bytes) {
+        let _ = write_in_place(file, original);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Prints the edit as a Git patch whose headers name the workspace-relative
@@ -3556,6 +3671,7 @@ mod tests {
         SkeletonOptions {
             budget,
             filter: "",
+            kind: "",
             limit: None,
             max_depth: None,
             json_mode: false,
@@ -4655,5 +4771,280 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == "resource" && e.name == "aws_s3_bucket.logs")
         );
+    }
+
+    #[test]
+    fn edit_hardening_stale_revision_overlap_crlf_and_no_trailing_lf() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let edit_cmd = commands()
+            .into_iter()
+            .find(|cmd| cmd.get_name() == "edit")
+            .unwrap();
+
+        let run_edit_file = |file: &str, args: &[&str], payload: &str| -> Result<()> {
+            let tmp_in = dir.path().join(".edit_payload.tmp");
+            fs::write(&tmp_in, payload).unwrap();
+            let mut argv = vec!["edit", file, "--replacement-file", tmp_in.to_str().unwrap()];
+            argv.extend_from_slice(args);
+            let matches = edit_cmd.clone().try_get_matches_from(argv).unwrap();
+            let snap = Snapshot::open(&ws, file)?;
+            edit(&ws, file, snap, &matches)
+        };
+
+        // 1. Stale revision gives actionable guidance with current rev and NEVER leaks raw file.
+        let secret_body = "pub fn hidden_impl() { let secret_marker = 987654321; }\n";
+        fs::write(dir.path().join("lib.rs"), secret_body).unwrap();
+        let snap = Snapshot::open(&ws, "lib.rs").unwrap();
+        let cur_rev = snap.revision.clone();
+        let stale_err = run_edit_file(
+            "lib.rs",
+            &["L1", "--revision", "000000000000000000000000"],
+            "pub fn replaced() {}\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale_err.contains("stale revision"), "{stale_err}");
+        assert!(stale_err.contains(&cur_rev), "{stale_err}");
+        assert!(stale_err.contains("read lib.rs --outline"), "{stale_err}");
+        assert!(
+            !stale_err.contains("secret_marker"),
+            "stale error must not print raw file contents: {stale_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+            secret_body
+        );
+
+        // 2. Multi-edit same-file overlap & syntax error reject whole batch atomically.
+        let mod_src = "mod a {\n    pub fn inside() -> u8 {\n        1\n    }\n}\npub fn tail() -> u8 {\n    2\n}\n";
+        fs::write(dir.path().join("mod.rs"), mod_src).unwrap();
+        let mod_rev = Snapshot::open(&ws, "mod.rs").unwrap().revision;
+        let overlap_json = serde_json::json!([
+            {"selector": "a", "replacement": "mod a {}"},
+            {"selector": "a::inside", "replacement": "pub fn inside() -> u8 { 9 }"}
+        ])
+        .to_string();
+        let overlap_err = run_edit_file(
+            "mod.rs",
+            &["--batch", "--revision", &mod_rev],
+            &overlap_json,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            overlap_err.contains("overlapping edits")
+                && overlap_err.contains("`a`")
+                && overlap_err.contains("`a::inside`")
+                && overlap_err.contains("batch rejected"),
+            "{overlap_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mod.rs")).unwrap(),
+            mod_src
+        );
+
+        // Same-offset duplicate `--before` insertions reject the batch cleanly.
+        let dup_ins_json = serde_json::json!([
+            {"selector": "L1", "mode": "before", "replacement": "// first\n"},
+            {"selector": "L1", "mode": "before", "replacement": "// second\n"}
+        ])
+        .to_string();
+        assert!(
+            run_edit_file(
+                "mod.rs",
+                &["--batch", "--revision", &mod_rev],
+                &dup_ins_json
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("overlapping edits")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mod.rs")).unwrap(),
+            mod_src
+        );
+
+        // One broken edit in a 2-edit batch leaves the entire file untouched on disk.
+        let bad_batch_json = serde_json::json!([
+            {"selector": "a::inside", "replacement": "pub fn inside() -> u8 { 42 }"},
+            {"selector": "tail", "replacement": "pub fn tail( -> u8 {"}
+        ])
+        .to_string();
+        assert!(
+            run_edit_file(
+                "mod.rs",
+                &["--batch", "--revision", &mod_rev],
+                &bad_batch_json
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mod.rs")).unwrap(),
+            mod_src
+        );
+
+        // 3. Partial LF edit on a pure-CRLF file preserves CRLF throughout (no mixed endings).
+        let crlf_src =
+            "pub fn first() -> u8 {\r\n    1\r\n}\r\npub fn second() -> u8 {\r\n    2\r\n}\r\n";
+        fs::write(dir.path().join("win.rs"), crlf_src).unwrap();
+        let win_rev = Snapshot::open(&ws, "win.rs").unwrap().revision;
+        run_edit_file(
+            "win.rs",
+            &["first", "--revision", &win_rev],
+            "pub fn first() -> u8 {\n    10\n}",
+        )
+        .unwrap();
+        let win_after = fs::read_to_string(dir.path().join("win.rs")).unwrap();
+        assert_eq!(
+            win_after,
+            "pub fn first() -> u8 {\r\n    10\r\n}\r\npub fn second() -> u8 {\r\n    2\r\n}\r\n"
+        );
+        assert!(is_pure_crlf(&win_after));
+
+        // 4. CRLF file WITHOUT trailing newline: replace last fn keeps no-trailing-LF, and `--after` uses `\r\n`.
+        let crlf_no_eof = "pub fn one() -> u8 { 1 }\r\npub fn two() -> u8 { 2 }";
+        fs::write(dir.path().join("no_eof_crlf.rs"), crlf_no_eof).unwrap();
+        let rev1 = Snapshot::open(&ws, "no_eof_crlf.rs").unwrap().revision;
+        run_edit_file(
+            "no_eof_crlf.rs",
+            &["two", "--revision", &rev1],
+            "pub fn two() -> u8 {\n    22\n}",
+        )
+        .unwrap();
+        let after_rep = fs::read_to_string(dir.path().join("no_eof_crlf.rs")).unwrap();
+        assert_eq!(
+            after_rep,
+            "pub fn one() -> u8 { 1 }\r\npub fn two() -> u8 {\r\n    22\r\n}"
+        );
+        assert!(!after_rep.ends_with('\n'));
+        assert!(is_pure_crlf(&after_rep));
+
+        let rev2 = Snapshot::open(&ws, "no_eof_crlf.rs").unwrap().revision;
+        run_edit_file(
+            "no_eof_crlf.rs",
+            &["two", "--after", "--revision", &rev2],
+            "pub fn three() -> u8 { 3 }",
+        )
+        .unwrap();
+        let after_ins = fs::read_to_string(dir.path().join("no_eof_crlf.rs")).unwrap();
+        assert_eq!(
+            after_ins,
+            "pub fn one() -> u8 { 1 }\r\npub fn two() -> u8 {\r\n    22\r\n}\r\npub fn three() -> u8 { 3 }"
+        );
+        assert!(is_pure_crlf(&after_ins));
+
+        // 5. LF file WITHOUT trailing newline stays pure LF and preserves no-trailing-LF.
+        let lf_no_eof = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }";
+        fs::write(dir.path().join("no_eof_lf.rs"), lf_no_eof).unwrap();
+        let lf_rev = Snapshot::open(&ws, "no_eof_lf.rs").unwrap().revision;
+        run_edit_file(
+            "no_eof_lf.rs",
+            &["beta", "--after", "--revision", &lf_rev],
+            "pub fn gamma() -> u8 { 3 }",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("no_eof_lf.rs")).unwrap(),
+            "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\npub fn gamma() -> u8 { 3 }"
+        );
+    }
+
+    #[test]
+    fn read_cli_kind_filter_alias_and_skeleton_kind_filtering() {
+        let read_cmd = commands()
+            .into_iter()
+            .find(|cmd| cmd.get_name() == "read")
+            .unwrap();
+
+        // `--filter` aliases `--match`, and `--kind` parses cleanly.
+        let m = read_cmd
+            .clone()
+            .try_get_matches_from([
+                "read",
+                "api/openapi.yaml",
+                "--outline",
+                "--filter",
+                "orders",
+                "--kind",
+                "operation|schema",
+            ])
+            .unwrap();
+        assert_eq!(m.value_of("match"), Some("orders"));
+        assert_eq!(m.value_of("kind"), Some("operation|schema"));
+
+        // `--kind` conflicts with `--shell-range`.
+        assert!(
+            read_cmd
+                .try_get_matches_from([
+                    "read",
+                    "a.rs",
+                    "--shell-range",
+                    "1-10",
+                    "--kind",
+                    "function"
+                ])
+                .is_err()
+        );
+
+        // Directory skeleton filters cleanly by `--kind` in both text and JSON modes.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("api");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("openapi.yaml"),
+            concat!(
+                "openapi: 3.1.0\n",
+                "paths:\n",
+                "  /api/orders:\n",
+                "    get:\n",
+                "      operationId: listOrders\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Order:\n",
+                "      type: object\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sub.join("schema.sql"),
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY);\nCREATE INDEX idx_orders ON orders (id);\n",
+        )
+        .unwrap();
+
+        let ws = test_workspace(dir.path());
+        let target = resolve_read_target(&ws, "api", false).unwrap();
+        let kind_opts = SkeletonOptions {
+            kind: "operation|index",
+            ..default_skeleton_opts(4096)
+        };
+        let text_out = String::from_utf8(
+            build_skeleton_output(&ws, std::slice::from_ref(&target), &kind_opts, None)
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert!(text_out.contains("kind \"operation|index\""), "{text_out}");
+        assert!(
+            text_out.contains("operation GET /api/orders (listOrders)"),
+            "{text_out}"
+        );
+        assert!(text_out.contains("index idx_orders"), "{text_out}");
+        assert!(!text_out.contains("schema Order"), "{text_out}");
+        assert!(!text_out.contains("table orders"), "{text_out}");
+
+        let json_opts = SkeletonOptions {
+            kind: "operation|index",
+            json_mode: true,
+            ..default_skeleton_opts(4096)
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(
+            &build_skeleton_output(&ws, &[target], &json_opts, None)
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert_eq!(parsed["kind"], "operation|index");
+        assert_eq!(parsed["shown_files"], 2);
     }
 }

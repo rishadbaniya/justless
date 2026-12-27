@@ -26,6 +26,7 @@ pub struct Entry {
 }
 
 pub struct Snapshot {
+    file: String,
     pub text: String,
     pub revision: String,
     pub lines: Vec<usize>,
@@ -70,6 +71,7 @@ impl Snapshot {
         );
         let revision = revision_for(file, text.as_bytes());
         Self {
+            file: file.to_owned(),
             text,
             revision,
             lines,
@@ -202,6 +204,9 @@ impl Snapshot {
                     bytes: def.bytes,
                     header_end: def.header_end,
                 });
+            }
+            if grammar == Grammar::Sql {
+                self.enhance_sql_entries();
             }
         }
         if self.entries.is_empty() && !tried_sections {
@@ -336,7 +341,10 @@ impl Snapshot {
         for supplied in [embedded, revision].into_iter().flatten() {
             ensure!(
                 supplied == self.revision,
-                "stale revision for this file; read a fresh outline"
+                "stale revision {supplied} for {} (current is {}); run `justless read {} --outline` for a fresh revision",
+                self.file,
+                self.revision,
+                self.file
             );
         }
         ensure!(
@@ -643,15 +651,52 @@ impl Snapshot {
         limit: usize,
         budget: usize,
     ) -> Result<Page> {
+        self.page_filtered(filter, "", cursor, limit, budget)
+    }
+
+    pub fn page_filtered(
+        &self,
+        filter: &str,
+        kind: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<Page> {
         let start = match cursor {
             Some(cursor) => {
-                let (rev, n) = cursor
-                    .split_once('#')
-                    .context("use the next cursor from the outline")?;
-                ensure!(rev == self.revision, "stale page cursor");
-                let index = n.parse::<usize>()?;
-                ensure!(index > 0 && index <= self.entries.len(), "invalid cursor");
-                index
+                let (rev, n) = cursor.split_once('#').with_context(|| {
+                    format!(
+                        "invalid page cursor `{cursor}`; use the `next --after REV#N` cursor from `justless read {} --outline`",
+                        self.file
+                    )
+                })?;
+                ensure!(
+                    rev == self.revision,
+                    "stale page cursor for {} (got {rev}, current is {}); run `justless read {} --outline` to restart pagination",
+                    self.file,
+                    self.revision,
+                    self.file
+                );
+                if let Some((first, last)) = entry_range(n) {
+                    ensure!(
+                        first >= 1 && first <= last && last <= self.entries.len(),
+                        "invalid page cursor `{cursor}`: entry range #{first}..#{last} is outside 1..={}",
+                        self.entries.len()
+                    );
+                    last
+                } else {
+                    let index = n.parse::<usize>().with_context(|| {
+                        format!(
+                            "invalid page cursor `{cursor}`; expected REV#N from `next --after`"
+                        )
+                    })?;
+                    ensure!(
+                        index > 0 && index <= self.entries.len(),
+                        "invalid page cursor `{cursor}`: entry #{index} is outside 1..={}",
+                        self.entries.len()
+                    );
+                    index
+                }
             }
             None => 0,
         };
@@ -664,16 +709,27 @@ impl Snapshot {
             next: None,
             progress: None,
         };
+        let next_line_max = "next --after \n".len()
+            + self.revision.len()
+            + 1
+            + self.entries.len().max(1).to_string().len();
+        let reserve = if budget >= 256 {
+            80.max(next_line_max)
+        } else {
+            42.max(next_line_max)
+        };
         if let Some(error) = &self.parse_error {
             // Leave room for the cursor line and one short row.
-            let room = budget.saturating_sub(page.display().len() + 42 + 32 + 1);
+            let room = budget.saturating_sub(page.display().len() + reserve + 32 + 1);
             page.parse_error = (room >= 32).then(|| clipped(error, room.min(240)));
         }
-        let reserve = if budget >= 256 { 80 } else { 42 };
         let mut size = page.display().len() + reserve;
         let mut last = None;
         let filter = filter.to_lowercase();
         let terms = parse_match_terms(&filter);
+        let kind_lower = kind.to_lowercase();
+        let kinds = parse_kind_terms(&kind_lower);
+        let filtered = !terms.is_empty() || !kinds.is_empty();
         let mut index = start;
         while index < self.entries.len() {
             let e = &self.entries[index];
@@ -682,10 +738,11 @@ impl Snapshot {
             // outlines so large preamble blocks don't crowd real declarations off page 1.
             // Individual `#N` entry IDs stay unchanged for `expand` and `edit`, and
             // folded blocks expand directly with `#A..#B`.
-            let (row, end_index) = if filter.is_empty() {
+            let (row, end_index) = if !filtered {
                 self.folded_row(index, e)
             } else {
-                if !terms.is_empty() && !self.matches_terms(e, &terms) {
+                if !matches_kind(e, &kinds) || (!terms.is_empty() && !self.matches_terms(e, &terms))
+                {
                     index += 1;
                     continue;
                 }
@@ -711,16 +768,40 @@ impl Snapshot {
             index = end_index + 1;
         }
         if let Some(shown) = page.next_index() {
-            let remaining = self.entries.len().saturating_sub(shown);
-            if remaining > 0 {
-                let noun = if remaining == 1 { "entry" } else { "entries" };
-                let line = format!(
-                    "… {remaining} more {noun} ({shown} of {})\n",
-                    self.entries.len()
-                );
-                if page.display().len() + line.len() <= budget {
-                    page.progress = Some(line);
+            let line = if filtered {
+                let remaining = self.entries[shown..]
+                    .iter()
+                    .filter(|e| {
+                        matches_kind(e, &kinds)
+                            && (terms.is_empty() || self.matches_terms(e, &terms))
+                    })
+                    .count();
+                if remaining > 0 {
+                    let noun = if remaining == 1 {
+                        "matching entry"
+                    } else {
+                        "matching entries"
+                    };
+                    Some(format!("… {remaining} more {noun}\n"))
+                } else {
+                    None
                 }
+            } else {
+                let remaining = self.entries.len().saturating_sub(shown);
+                if remaining > 0 {
+                    let noun = if remaining == 1 { "entry" } else { "entries" };
+                    Some(format!(
+                        "… {remaining} more {noun} ({shown} of {})\n",
+                        self.entries.len()
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some(line) = line
+                && page.display().len() + line.len() <= budget
+            {
+                page.progress = Some(line);
             }
         }
         Ok(page)
@@ -733,13 +814,20 @@ impl Snapshot {
     /// single-line constants, and (when unfiltered) collapses inline Rust test
     /// modules into a single module row so production API signatures stay first.
     pub fn skeleton_rows(&self, filter: &str) -> Vec<Row> {
+        self.skeleton_rows_filtered(filter, "")
+    }
+
+    pub fn skeleton_rows_filtered(&self, filter: &str, kind: &str) -> Vec<Row> {
         let filter_lower = filter.to_lowercase();
         let terms = parse_match_terms(&filter_lower);
+        let kind_lower = kind.to_lowercase();
+        let kinds = parse_kind_terms(&kind_lower);
+        let filtered = !terms.is_empty() || !kinds.is_empty();
         let mut rows = Vec::new();
         let mut index = 0usize;
         while index < self.entries.len() {
             let e = &self.entries[index];
-            let (row, end_index) = if terms.is_empty() {
+            let (row, end_index) = if !filtered {
                 let mut run_end = index + 1;
                 if self.is_rust && self.is_test_module(e) {
                     while run_end < self.entries.len()
@@ -765,7 +853,8 @@ impl Snapshot {
                     self.folded_row(index, e)
                 }
             } else {
-                if !self.matches_terms(e, &terms) {
+                if !matches_kind(e, &kinds) || (!terms.is_empty() && !self.matches_terms(e, &terms))
+                {
                     index += 1;
                     continue;
                 }
@@ -776,6 +865,70 @@ impl Snapshot {
             index = end_index + 1;
         }
         rows
+    }
+
+    /// Trims verbose SQL DDL headers from tree-sitter definitions and adds
+    /// exact-span outline entries for DDL statements tree-sitter omits
+    /// (`CREATE [UNIQUE] INDEX`, `ALTER TABLE`, and any unparsed `CREATE` DDL).
+    fn enhance_sql_entries(&mut self) {
+        let ddl_entries = scan_sql_ddl_entries(&self.text);
+        if ddl_entries.is_empty() {
+            return;
+        }
+        let mut additions = Vec::new();
+        for ddl in ddl_entries {
+            if let Some(existing) = self.entries.iter_mut().find(|entry| {
+                (entry.bytes.start <= ddl.bytes.start && ddl.bytes.start < entry.bytes.end)
+                    || (ddl.bytes.start <= entry.bytes.start && entry.bytes.start < ddl.bytes.end)
+            }) {
+                // Repair compound SQL statements (e.g. SQLite/MySQL `BEGIN ... END;`
+                // triggers/procedures) that tree-sitter truncated at an inner `;`,
+                // while leaving normal statements that merely stop before trailing `;` intact.
+                let only_trailing_semi = existing.bytes.end < ddl.bytes.end
+                    && self
+                        .text
+                        .get(existing.bytes.end..ddl.bytes.end)
+                        .is_some_and(|tail| tail.trim() == ";");
+                if existing.bytes.start == ddl.bytes.start
+                    && ddl.bytes.end > existing.bytes.end
+                    && !only_trailing_semi
+                {
+                    existing.bytes.end = ddl.bytes.end;
+                }
+                let new_end = ddl
+                    .header_end
+                    .clamp(existing.signature_start, existing.bytes.end);
+                existing.header_end = new_end;
+                if existing.kind == "type" && ddl.kind == "enum" {
+                    existing.kind = "enum".into();
+                }
+                if self
+                    .text
+                    .get(existing.bytes.start..existing.header_end)
+                    .is_some_and(crate::config_outline::line_may_show_credential)
+                {
+                    existing.header_end = existing.signature_start;
+                }
+            } else {
+                let header_end = if self
+                    .text
+                    .get(ddl.bytes.start..ddl.header_end)
+                    .is_some_and(crate::config_outline::line_may_show_credential)
+                {
+                    ddl.signature_start
+                } else {
+                    ddl.header_end
+                };
+                additions.push(Entry {
+                    name: ddl.name,
+                    kind: ddl.kind.into(),
+                    bytes: ddl.bytes,
+                    signature_start: ddl.signature_start,
+                    header_end,
+                });
+            }
+        }
+        self.entries.extend(additions);
     }
 
     fn is_test_module(&self, entry: &Entry) -> bool {
@@ -1308,6 +1461,726 @@ fn parse_match_terms(filter_lower: &str) -> Vec<&str> {
     } else {
         vec![filter_lower]
     }
+}
+
+fn parse_kind_terms(kind_lower: &str) -> Vec<&str> {
+    kind_lower
+        .split(['|', ','])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn matches_kind(entry: &Entry, kinds: &[&str]) -> bool {
+    kinds.is_empty()
+        || kinds
+            .iter()
+            .any(|kind| entry.kind.eq_ignore_ascii_case(kind))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlTokKind {
+    Word,
+    QuotedIdent,
+    StringLit,
+    LParen,
+    RParen,
+    Dot,
+    Semi,
+    Comma,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct SqlTok {
+    kind: SqlTokKind,
+    start: usize,
+    end: usize,
+}
+
+struct SqlDdlEntry {
+    name: String,
+    kind: &'static str,
+    bytes: Range<usize>,
+    signature_start: usize,
+    header_end: usize,
+}
+
+fn sql_dollar_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'$') {
+        return Some(i + 1);
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        i += 1;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'$') {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+fn tokenize_sql(src: &str) -> Vec<SqlTok> {
+    let bytes = src.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = if src.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            toks.push(SqlTok {
+                kind: SqlTokKind::StringLit,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            toks.push(SqlTok {
+                kind: SqlTokKind::StringLit,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if b == b'$'
+            && let Some(tag_end) = sql_dollar_tag_end(bytes, i)
+        {
+            let start = i;
+            let tag = &bytes[start..tag_end];
+            i = tag_end;
+            let mut closed = false;
+            while i + tag.len() <= bytes.len() {
+                if &bytes[i..i + tag.len()] == tag {
+                    i += tag.len();
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                i = bytes.len();
+            }
+            toks.push(SqlTok {
+                kind: SqlTokKind::StringLit,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            toks.push(SqlTok {
+                kind: SqlTokKind::QuotedIdent,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+            {
+                i += 1;
+            }
+            toks.push(SqlTok {
+                kind: SqlTokKind::Word,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        let kind = match b {
+            b'(' => SqlTokKind::LParen,
+            b')' => SqlTokKind::RParen,
+            b'.' => SqlTokKind::Dot,
+            b';' => SqlTokKind::Semi,
+            b',' => SqlTokKind::Comma,
+            _ => SqlTokKind::Other,
+        };
+        let step = src[i..].chars().next().map_or(1, char::len_utf8);
+        toks.push(SqlTok {
+            kind,
+            start: i,
+            end: i + step,
+        });
+        i += step;
+    }
+    toks
+}
+
+fn sql_is_kw(src: &str, tok: Option<&SqlTok>, kw: &str) -> bool {
+    tok.is_some_and(|t| t.kind == SqlTokKind::Word && src[t.start..t.end].eq_ignore_ascii_case(kw))
+}
+
+fn split_sql_ddl_statements<'a>(src: &str, toks: &'a [SqlTok]) -> Vec<&'a [SqlTok]> {
+    let mut stmts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut compound = 0usize;
+    for idx in 0..toks.len() {
+        let tok = toks[idx];
+        match tok.kind {
+            SqlTokKind::LParen => paren += 1,
+            SqlTokKind::RParen => paren = paren.saturating_sub(1),
+            SqlTokKind::Word
+                if paren == 0 && idx > start && sql_is_kw(src, toks.get(start), "CREATE") =>
+            {
+                let word = &src[tok.start..tok.end];
+                if word.eq_ignore_ascii_case("BEGIN")
+                    || (word.eq_ignore_ascii_case("CASE") && compound > 0)
+                {
+                    compound += 1;
+                } else if word.eq_ignore_ascii_case("END") && compound > 0 {
+                    let next_is_control = toks.get(idx + 1).is_some_and(|next| {
+                        next.kind == SqlTokKind::Word
+                            && ["IF", "LOOP", "WHILE", "REPEAT", "FOR"]
+                                .iter()
+                                .any(|kw| src[next.start..next.end].eq_ignore_ascii_case(kw))
+                    });
+                    if !next_is_control {
+                        compound -= 1;
+                    }
+                }
+            }
+            SqlTokKind::Semi if paren == 0 && compound == 0 => {
+                if idx > start {
+                    stmts.push(&toks[start..=idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < toks.len() {
+        stmts.push(&toks[start..]);
+    }
+    stmts
+}
+
+fn sql_clean_ident_part(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        raw[1..raw.len() - 1].replace("\"\"", "\"")
+    } else if raw.len() >= 2 && raw.starts_with('`') && raw.ends_with('`') {
+        raw[1..raw.len() - 1].replace("``", "`")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn sql_read_obj_ref(src: &str, stmt: &[SqlTok], pos: usize) -> Option<(String, usize, usize)> {
+    let first = stmt.get(pos)?;
+    if !matches!(first.kind, SqlTokKind::Word | SqlTokKind::QuotedIdent) {
+        return None;
+    }
+    let mut name = sql_clean_ident_part(&src[first.start..first.end]);
+    let mut end_byte = first.end;
+    let mut cur = pos + 1;
+    while stmt.get(cur).is_some_and(|t| t.kind == SqlTokKind::Dot) {
+        let Some(next) = stmt.get(cur + 1) else {
+            break;
+        };
+        if !matches!(next.kind, SqlTokKind::Word | SqlTokKind::QuotedIdent) {
+            break;
+        }
+        name.push('.');
+        name.push_str(&sql_clean_ident_part(&src[next.start..next.end]));
+        end_byte = next.end;
+        cur += 2;
+    }
+    Some((name, end_byte, cur))
+}
+
+fn sql_skip_if_not_exists(src: &str, stmt: &[SqlTok], cur: usize) -> usize {
+    if sql_is_kw(src, stmt.get(cur), "IF")
+        && sql_is_kw(src, stmt.get(cur + 1), "NOT")
+        && sql_is_kw(src, stmt.get(cur + 2), "EXISTS")
+    {
+        cur + 3
+    } else {
+        cur
+    }
+}
+
+fn sql_skip_if_exists(src: &str, stmt: &[SqlTok], cur: usize) -> usize {
+    if sql_is_kw(src, stmt.get(cur), "IF") && sql_is_kw(src, stmt.get(cur + 1), "EXISTS") {
+        cur + 2
+    } else {
+        cur
+    }
+}
+
+fn sql_trim_ws_before(src: &str, start: usize, mut end: usize) -> usize {
+    let bytes = src.as_bytes();
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end
+}
+
+fn sql_stmt_no_semi_end(stmt: &[SqlTok]) -> usize {
+    let last = stmt.last().unwrap();
+    if last.kind == SqlTokKind::Semi && stmt.len() >= 2 {
+        stmt[stmt.len() - 2].end
+    } else {
+        last.end
+    }
+}
+
+fn sql_parse_ddl(src: &str, stmt: &[SqlTok]) -> Option<SqlDdlEntry> {
+    if stmt.is_empty() {
+        return None;
+    }
+    let stmt_start = stmt[0].start;
+    let stmt_end = stmt.last()?.end;
+    let body_end = sql_stmt_no_semi_end(stmt);
+
+    if sql_is_kw(src, stmt.first(), "ALTER") && sql_is_kw(src, stmt.get(1), "TABLE") {
+        let mut cur = sql_skip_if_exists(src, stmt, 2);
+        if sql_is_kw(src, stmt.get(cur), "ONLY") {
+            cur += 1;
+        }
+        let (table_name, _, after_name) = sql_read_obj_ref(src, stmt, cur)?;
+        let (signature_start, header_end) = match stmt.get(after_name) {
+            Some(tok) if tok.kind != SqlTokKind::Semi => {
+                let sig_start = tok.start;
+                let line_break = src[sig_start..body_end]
+                    .find('\n')
+                    .map_or(body_end, |rel| sig_start + rel);
+                let mut end = sql_trim_ws_before(src, sig_start, line_break);
+                if end > sig_start && src.as_bytes()[end - 1] == b',' {
+                    end = sql_trim_ws_before(src, sig_start, end - 1);
+                }
+                (sig_start, end.max(sig_start))
+            }
+            _ => (stmt_start, stmt_start),
+        };
+        return Some(SqlDdlEntry {
+            name: format!("table {table_name}"),
+            kind: "alter",
+            bytes: stmt_start..stmt_end,
+            signature_start,
+            header_end,
+        });
+    }
+
+    if !sql_is_kw(src, stmt.first(), "CREATE") {
+        return None;
+    }
+    let mut cur = 1usize;
+    if sql_is_kw(src, stmt.get(cur), "OR") && sql_is_kw(src, stmt.get(cur + 1), "REPLACE") {
+        cur += 2;
+    }
+    if sql_is_kw(src, stmt.get(cur), "DEFINER")
+        && stmt
+            .get(cur + 1)
+            .is_some_and(|t| &src[t.start..t.end] == "=")
+    {
+        cur += 2;
+        if cur < stmt.len() {
+            cur += 1;
+        }
+        if stmt.get(cur).is_some_and(|t| &src[t.start..t.end] == "@") {
+            cur = (cur + 2).min(stmt.len());
+        }
+    }
+    while stmt.get(cur).is_some_and(|t| {
+        t.kind == SqlTokKind::Word
+            && [
+                "TEMP",
+                "TEMPORARY",
+                "UNLOGGED",
+                "EXTERNAL",
+                "RECURSIVE",
+                "UNIQUE",
+                "CONSTRAINT",
+                "GLOBAL",
+                "LOCAL",
+            ]
+            .iter()
+            .any(|kw| src[t.start..t.end].eq_ignore_ascii_case(kw))
+    }) {
+        cur += 1;
+    }
+
+    if sql_is_kw(src, stmt.get(cur), "TABLE") {
+        cur = sql_skip_if_not_exists(src, stmt, cur + 1);
+        let (name, name_end, after_name) = sql_read_obj_ref(src, stmt, cur)?;
+        let mut header_end = name_end;
+        let mut paren = 0usize;
+        for tok in &stmt[after_name..] {
+            match tok.kind {
+                SqlTokKind::LParen if paren == 0 => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::LParen => paren += 1,
+                SqlTokKind::RParen => paren = paren.saturating_sub(1),
+                SqlTokKind::Word
+                    if paren == 0 && src[tok.start..tok.end].eq_ignore_ascii_case("AS") =>
+                {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::Semi if paren == 0 => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        return Some(SqlDdlEntry {
+            name,
+            kind: "table",
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: header_end.clamp(stmt_start, body_end),
+        });
+    }
+
+    if (sql_is_kw(src, stmt.get(cur), "MATERIALIZED") && sql_is_kw(src, stmt.get(cur + 1), "VIEW"))
+        || sql_is_kw(src, stmt.get(cur), "VIEW")
+    {
+        let step = if sql_is_kw(src, stmt.get(cur), "MATERIALIZED") {
+            2
+        } else {
+            1
+        };
+        cur = sql_skip_if_not_exists(src, stmt, cur + step);
+        let (name, name_end, after_name) = sql_read_obj_ref(src, stmt, cur)?;
+        let mut header_end = name_end;
+        let mut paren = 0usize;
+        for tok in &stmt[after_name..] {
+            match tok.kind {
+                SqlTokKind::LParen => paren += 1,
+                SqlTokKind::RParen => paren = paren.saturating_sub(1),
+                SqlTokKind::Word
+                    if paren == 0 && src[tok.start..tok.end].eq_ignore_ascii_case("AS") =>
+                {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::Semi if paren == 0 => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        return Some(SqlDdlEntry {
+            name,
+            kind: "view",
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: header_end.clamp(stmt_start, body_end),
+        });
+    }
+
+    if sql_is_kw(src, stmt.get(cur), "FUNCTION") || sql_is_kw(src, stmt.get(cur), "PROCEDURE") {
+        let kind = if sql_is_kw(src, stmt.get(cur), "FUNCTION") {
+            "function"
+        } else {
+            "procedure"
+        };
+        cur = sql_skip_if_not_exists(src, stmt, cur + 1);
+        let (name, name_end, after_name) = sql_read_obj_ref(src, stmt, cur)?;
+        let mut header_end = body_end;
+        let mut paren = 0usize;
+        for tok in &stmt[after_name..] {
+            match tok.kind {
+                SqlTokKind::LParen => paren += 1,
+                SqlTokKind::RParen => paren = paren.saturating_sub(1),
+                SqlTokKind::StringLit if paren == 0 && src[tok.start..tok.end].starts_with('$') => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::Word
+                    if paren == 0
+                        && [
+                            "AS",
+                            "BEGIN",
+                            "LANGUAGE",
+                            "IMMUTABLE",
+                            "STABLE",
+                            "VOLATILE",
+                            "STRICT",
+                            "SECURITY",
+                            "SET",
+                            "COST",
+                            "ROWS",
+                            "DETERMINISTIC",
+                        ]
+                        .iter()
+                        .any(|kw| src[tok.start..tok.end].eq_ignore_ascii_case(kw)) =>
+                {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::Semi if paren == 0 => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        return Some(SqlDdlEntry {
+            name,
+            kind,
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: header_end.max(name_end).clamp(stmt_start, body_end),
+        });
+    }
+
+    if sql_is_kw(src, stmt.get(cur), "TRIGGER") {
+        cur = sql_skip_if_not_exists(src, stmt, cur + 1);
+        let (name, name_end, after_name) = sql_read_obj_ref(src, stmt, cur)?;
+        let mut header_end = body_end;
+        let mut paren = 0usize;
+        for tok in &stmt[after_name..] {
+            match tok.kind {
+                SqlTokKind::LParen => paren += 1,
+                SqlTokKind::RParen => paren = paren.saturating_sub(1),
+                SqlTokKind::Word
+                    if paren == 0
+                        && ["FOR", "WHEN", "EXECUTE", "BEGIN"]
+                            .iter()
+                            .any(|kw| src[tok.start..tok.end].eq_ignore_ascii_case(kw)) =>
+                {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::Semi if paren == 0 => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        return Some(SqlDdlEntry {
+            name,
+            kind: "trigger",
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: header_end.max(name_end).clamp(stmt_start, body_end),
+        });
+    }
+
+    if sql_is_kw(src, stmt.get(cur), "TYPE") {
+        cur = sql_skip_if_not_exists(src, stmt, cur + 1);
+        let (name, name_end, after_name) = sql_read_obj_ref(src, stmt, cur)?;
+        let mut paren = 0usize;
+        let mut is_enum = false;
+        let mut first_lparen = None;
+        for idx in after_name..stmt.len() {
+            match stmt[idx].kind {
+                SqlTokKind::LParen => {
+                    if paren == 0 && first_lparen.is_none() {
+                        first_lparen = Some(stmt[idx].start);
+                    }
+                    paren += 1;
+                }
+                SqlTokKind::RParen => paren = paren.saturating_sub(1),
+                SqlTokKind::Word
+                    if paren == 0
+                        && sql_is_kw(src, stmt.get(idx), "AS")
+                        && sql_is_kw(src, stmt.get(idx + 1), "ENUM") =>
+                {
+                    is_enum = true;
+                }
+                _ => {}
+            }
+        }
+        let header_end = if is_enum
+            && body_end.saturating_sub(stmt_start) <= 100
+            && !src[stmt_start..body_end].contains('\n')
+        {
+            body_end
+        } else if let Some(lparen) = first_lparen {
+            sql_trim_ws_before(src, stmt_start, lparen)
+        } else {
+            body_end
+        };
+        return Some(SqlDdlEntry {
+            name,
+            kind: if is_enum { "enum" } else { "type" },
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: header_end.max(name_end).clamp(stmt_start, body_end),
+        });
+    }
+
+    if sql_is_kw(src, stmt.get(cur), "INDEX") {
+        cur += 1;
+        if sql_is_kw(src, stmt.get(cur), "CONCURRENTLY") {
+            cur += 1;
+        }
+        cur = sql_skip_if_not_exists(src, stmt, cur);
+        let (name, after_head) = if sql_is_kw(src, stmt.get(cur), "ON") {
+            let mut tbl_cur = cur + 1;
+            if sql_is_kw(src, stmt.get(tbl_cur), "ONLY") {
+                tbl_cur += 1;
+            }
+            let (table_name, _, next_idx) = sql_read_obj_ref(src, stmt, tbl_cur)?;
+            (format!("on {table_name}"), next_idx)
+        } else {
+            let (idx_name, _, next_idx) = sql_read_obj_ref(src, stmt, cur)?;
+            (idx_name, next_idx)
+        };
+        let mut header_end = body_end;
+        let mut paren = 0usize;
+        for tok in &stmt[after_head..] {
+            match tok.kind {
+                SqlTokKind::LParen => paren += 1,
+                SqlTokKind::RParen => {
+                    paren = paren.saturating_sub(1);
+                    if paren == 0 {
+                        header_end = tok.end;
+                        break;
+                    }
+                }
+                SqlTokKind::Word
+                    if paren == 0
+                        && ["WHERE", "INCLUDE", "WITH", "TABLESPACE"]
+                            .iter()
+                            .any(|kw| src[tok.start..tok.end].eq_ignore_ascii_case(kw)) =>
+                {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                SqlTokKind::Semi if paren == 0 => {
+                    header_end = sql_trim_ws_before(src, stmt_start, tok.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        return Some(SqlDdlEntry {
+            name,
+            kind: "index",
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: header_end.clamp(stmt_start, body_end),
+        });
+    }
+
+    if sql_is_kw(src, stmt.get(cur), "SCHEMA") {
+        cur = sql_skip_if_not_exists(src, stmt, cur + 1);
+        if sql_is_kw(src, stmt.get(cur), "AUTHORIZATION") {
+            cur += 1;
+        }
+        let (name, name_end, _) = sql_read_obj_ref(src, stmt, cur)?;
+        let line_end = src[stmt_start..body_end]
+            .find('\n')
+            .map_or(body_end, |rel| stmt_start + rel);
+        return Some(SqlDdlEntry {
+            name,
+            kind: "schema",
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end: sql_trim_ws_before(src, stmt_start, line_end)
+                .max(name_end)
+                .clamp(stmt_start, body_end),
+        });
+    }
+
+    None
+}
+
+fn scan_sql_ddl_entries(src: &str) -> Vec<SqlDdlEntry> {
+    let toks = tokenize_sql(src);
+    split_sql_ddl_statements(src, &toks)
+        .into_iter()
+        .filter_map(|stmt| sql_parse_ddl(src, stmt))
+        .collect()
 }
 
 fn entry_scope_prefix(entry: &Entry) -> Option<&str> {
@@ -3429,5 +4302,305 @@ mod tests {
         );
         let key_match = esnap.page("OPENAI", None, 40, 4096).unwrap().display();
         assert!(key_match.contains("var OPENAI_API_KEY\n"), "{key_match}");
+    }
+
+    #[test]
+    fn sql_ddl_outlines_cover_views_routines_triggers_enums_indexes_alters_and_exact_spans() {
+        let create_table = concat!(
+            "CREATE TABLE IF NOT EXISTS public.orders (\n",
+            "    id BIGINT PRIMARY KEY,\n",
+            "    customer_email TEXT NOT NULL,\n",
+            "    subtotal_cents BIGINT NOT NULL,\n",
+            "    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n",
+            ");",
+        );
+        let create_enum = "CREATE TYPE order_status AS ENUM ('draft', 'open', 'paid');";
+        let alter_table = concat!(
+            "ALTER TABLE public.orders\n",
+            "    ADD COLUMN status order_status NOT NULL DEFAULT 'draft',\n",
+            "    ADD COLUMN notes TEXT;",
+        );
+        let create_index = concat!(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_email\n",
+            "    ON public.orders (customer_email)\n",
+            "    WHERE status <> 'draft';",
+        );
+        let create_view = concat!(
+            "CREATE OR REPLACE VIEW active_orders AS\n",
+            "SELECT id, customer_email, subtotal_cents\n",
+            "FROM public.orders\n",
+            "WHERE status = 'open';",
+        );
+        let create_mat_view = concat!(
+            "CREATE MATERIALIZED VIEW daily_revenue AS\n",
+            "SELECT date_trunc('day', created_at) AS day, SUM(subtotal_cents) AS total\n",
+            "FROM public.orders\n",
+            "GROUP BY 1;",
+        );
+        let create_fn = concat!(
+            "CREATE OR REPLACE FUNCTION calc_tax(amount NUMERIC, rate NUMERIC)\n",
+            "RETURNS NUMERIC\n",
+            "LANGUAGE plpgsql\n",
+            "AS $$\n",
+            "BEGIN\n",
+            "    IF amount <= 0 THEN\n",
+            "        RETURN 0;\n",
+            "    END IF;\n",
+            "    RETURN ROUND(amount * rate, 2);\n",
+            "END;\n",
+            "$$;",
+        );
+        let create_proc = concat!(
+            "CREATE OR REPLACE PROCEDURE archive_orders(cutoff DATE)\n",
+            "LANGUAGE plpgsql\n",
+            "AS $body$\n",
+            "BEGIN\n",
+            "    DELETE FROM public.orders WHERE created_at < cutoff;\n",
+            "END;\n",
+            "$body$;",
+        );
+        let create_trigger = concat!(
+            "CREATE TRIGGER trg_orders_audit\n",
+            "AFTER INSERT OR UPDATE ON public.orders\n",
+            "BEGIN\n",
+            "    INSERT INTO audit_log(order_id) VALUES (NEW.id);\n",
+            "    UPDATE metrics SET touched = CASE WHEN touched > 0 THEN touched + 1 ELSE 1 END;\n",
+            "END;",
+        );
+
+        let sql = format!(
+            "{create_table}\n\n{create_enum}\n\n{alter_table}\n\n{create_index}\n\n{create_view}\n\n{create_mat_view}\n\n{create_fn}\n\n{create_proc}\n\n{create_trigger}\n"
+        );
+        let mut snap = Snapshot::from_text("db/migrations/001_commerce.sql", sql);
+        snap.index("db/migrations/001_commerce.sql").unwrap();
+        let rev = snap.revision.clone();
+        let page = snap.page("", None, 40, 8192).unwrap().display();
+
+        // Every DDL statement shows a concise, clean header (NO column/SELECT/body dumps).
+        assert!(
+            page.contains("table public.orders  CREATE TABLE IF NOT EXISTS public.orders\n"),
+            "{page}"
+        );
+        assert!(
+            !page.contains("subtotal_cents"),
+            "table/view bodies must not dump into outline signatures:\n{page}"
+        );
+        assert!(
+            page.contains(
+                "enum order_status  CREATE TYPE order_status AS ENUM ('draft', 'open', 'paid')\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "alter table public.orders  ADD COLUMN status order_status NOT NULL DEFAULT 'draft'\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "index idx_orders_email  CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_email ON public.orders (customer_email)\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("view active_orders  CREATE OR REPLACE VIEW active_orders\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("view daily_revenue  CREATE MATERIALIZED VIEW daily_revenue\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "function calc_tax  CREATE OR REPLACE FUNCTION calc_tax(amount NUMERIC, rate NUMERIC) RETURNS NUMERIC\n"
+            ),
+            "{page}"
+        );
+        assert!(!page.contains("ROUND(amount"), "{page}");
+        assert!(
+            page.contains(
+                "procedure archive_orders  CREATE OR REPLACE PROCEDURE archive_orders(cutoff DATE)\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "trigger trg_orders_audit  CREATE TRIGGER trg_orders_audit AFTER INSERT OR UPDATE ON public.orders\n"
+            ),
+            "{page}"
+        );
+
+        // `expand` by symbol name `public.orders` stays unambiguous despite `ALTER TABLE public.orders`.
+        let table_span = snap.resolve("public.orders", Some(&rev), true).unwrap();
+        assert!(
+            snap.text[table_span.clone()].starts_with("CREATE TABLE IF NOT EXISTS public.orders")
+                && snap.text[table_span].contains("created_at TIMESTAMPTZ"),
+            "unexpected table span"
+        );
+
+        // Exact spans for `ALTER TABLE`, `CREATE UNIQUE INDEX`, and compound `BEGIN...END;` trigger.
+        for (kind, name, expected) in [
+            ("alter", "table public.orders", alter_table),
+            ("index", "idx_orders_email", create_index),
+            ("trigger", "trg_orders_audit", create_trigger),
+        ] {
+            let idx = snap
+                .entries
+                .iter()
+                .position(|e| e.kind == kind && e.name == name)
+                .unwrap_or_else(|| panic!("missing {kind} {name} in:\n{page}"));
+            let span = snap
+                .resolve(&format!("{rev}#{}", idx + 1), None, true)
+                .unwrap();
+            let got = &snap.text[span];
+            assert!(
+                got == expected || format!("{got};") == expected,
+                "{kind} {name} span mismatch:\ngot: {got:?}\nexp: {expected:?}"
+            );
+        }
+
+        // `--kind` filtering isolates specific SQL DDL kinds cleanly.
+        let idx_and_alter = snap
+            .page_filtered("", "index|alter", None, 40, 4096)
+            .unwrap()
+            .display();
+        assert!(
+            idx_and_alter.contains("index idx_orders_email"),
+            "{idx_and_alter}"
+        );
+        assert!(
+            idx_and_alter.contains("alter table public.orders"),
+            "{idx_and_alter}"
+        );
+        assert!(
+            !idx_and_alter.contains("view active_orders"),
+            "{idx_and_alter}"
+        );
+    }
+
+    #[test]
+    fn outline_pagination_after_kind_filter_and_actionable_stale_errors() {
+        let mut src = String::from(concat!(
+            "use std::fmt;\n",
+            "use std::fs;\n",
+            "use std::io;\n",
+            "use std::path::Path;\n\n",
+            "pub struct Alpha { pub a: u8 }\n",
+            "pub struct Beta { pub b: u8 }\n",
+            "pub fn run_alpha() {}\n",
+            "pub fn run_beta() {}\n",
+            "pub fn run_gamma() {}\n",
+        ));
+        let mut snap = Snapshot::from_text("src/app.rs", src.clone());
+        snap.index("src/app.rs").unwrap();
+        let rev = snap.revision.clone();
+
+        // 1. Folded cursor `--after REV#1..#4` resumes cleanly after the 4 folded imports.
+        let after_fold = snap
+            .page_filtered("", "", Some(&format!("{rev}#1..#4")), 40, 4096)
+            .unwrap();
+        assert_eq!(after_fold.entries[0].id, 5);
+        assert_eq!(after_fold.entries[0].name, "Alpha");
+
+        // 2. `--kind` supports `|` and `,`, case-insensitively, and reports exact remaining matches.
+        let p1 = snap.page_filtered("", "FUNCTION", None, 1, 4096).unwrap();
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].name, "run_alpha");
+        assert_eq!(p1.progress.as_deref(), Some("… 2 more matching entries\n"));
+        let next1 = p1.next.as_deref().expect("page 1 next");
+        let p2 = snap
+            .page_filtered("", "function", Some(next1), 1, 4096)
+            .unwrap();
+        assert_eq!(p2.entries[0].name, "run_beta");
+        assert_eq!(p2.progress.as_deref(), Some("… 1 more matching entry\n"));
+        let p3 = snap
+            .page_filtered("", "function", p2.next.as_deref(), 1, 4096)
+            .unwrap();
+        assert_eq!(p3.entries[0].name, "run_gamma");
+        assert!(p3.next.is_none());
+        assert!(p3.progress.is_none());
+
+        // Combining `--kind` + `--match` intersects both filters.
+        let combo = snap
+            .page_filtered("beta", "struct,function", None, 40, 4096)
+            .unwrap();
+        let combo_names: Vec<_> = combo.entries.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(combo_names, ["Beta", "run_beta"]);
+
+        // Cursor pointing at the last entry returns empty page with no `next`.
+        let at_end = snap
+            .page_filtered(
+                "",
+                "",
+                Some(&format!("{rev}#{}", snap.entries.len())),
+                40,
+                4096,
+            )
+            .unwrap();
+        assert!(at_end.entries.is_empty());
+        assert!(at_end.next.is_none());
+
+        // 3. Stale revision and bad cursor errors give actionable guidance and never dump file text.
+        let stale_rev_err = snap
+            .resolve("000000000000000000000000#5", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(stale_rev_err.contains("stale revision"), "{stale_rev_err}");
+        assert!(stale_rev_err.contains(&rev), "{stale_rev_err}");
+        assert!(
+            stale_rev_err.contains("justless read src/app.rs --outline"),
+            "{stale_rev_err}"
+        );
+        assert!(
+            !stale_rev_err.contains("pub struct Alpha"),
+            "{stale_rev_err}"
+        );
+
+        let stale_cursor_err = snap
+            .page_filtered("", "", Some("000000000000000000000000#1"), 40, 4096)
+            .err()
+            .expect("stale cursor error")
+            .to_string();
+        assert!(
+            stale_cursor_err.contains("stale page cursor"),
+            "{stale_cursor_err}"
+        );
+        assert!(stale_cursor_err.contains(&rev), "{stale_cursor_err}");
+        assert!(
+            stale_cursor_err.contains("justless read src/app.rs --outline"),
+            "{stale_cursor_err}"
+        );
+
+        let oob_cursor_err = snap
+            .page_filtered("", "", Some(&format!("{rev}#999")), 40, 4096)
+            .err()
+            .expect("oob cursor error")
+            .to_string();
+        assert!(oob_cursor_err.contains("outside 1..="), "{oob_cursor_err}");
+
+        let bad_cursor_err = snap
+            .page_filtered("", "", Some("not-a-cursor"), 40, 4096)
+            .err()
+            .expect("bad cursor error")
+            .to_string();
+        assert!(
+            bad_cursor_err.contains("invalid page cursor"),
+            "{bad_cursor_err}"
+        );
+
+        // 4. Tiny budget (128 B) stays strictly within budget even on a 1,100-entry file.
+        src.clear();
+        for i in 0..1100 {
+            src.push_str(&format!("pub fn fn_{i:04}() {{}}\n"));
+        }
+        let mut big = Snapshot::from_text("src/big.rs", src);
+        big.index("src/big.rs").unwrap();
+        let tiny = big
+            .page_filtered("", "", Some(&format!("{}#1050", big.revision)), 40, 128)
+            .unwrap()
+            .display();
+        assert!(tiny.len() <= 128, "len={}:\n{tiny}", tiny.len());
+        assert!(tiny.contains("next --after "), "{tiny}");
     }
 }
