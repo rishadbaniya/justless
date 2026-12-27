@@ -339,13 +339,480 @@ fn has_routable_segment(command: &str, routes: &impl Fn(&str, &Exclusions) -> bo
         .any(|part| routes(part, &none))
 }
 
+/// Allowlisted Kubernetes resource nouns kept as a third word of `kubectl get …`
+/// / `oc get …` labels without ever exposing arbitrary names, namespaces or secrets.
+const DISCOVER_KUBECTL_RESOURCES: &[&str] = &[
+    "pods",
+    "po",
+    "deployments",
+    "deploy",
+    "statefulsets",
+    "sts",
+    "daemonsets",
+    "ds",
+    "replicasets",
+    "rs",
+    "jobs",
+    "nodes",
+    "no",
+    "events",
+    "ev",
+    "svc",
+    "services",
+    "ing",
+    "ingresses",
+    "pvc",
+    "pvcs",
+    "cj",
+    "cronjobs",
+];
+
+fn skip_kubectl_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(arg, "-n" | "--namespace" | "--context")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if arg.starts_with("--namespace=") || arg.starts_with("--context=") {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_git_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    loop {
+        let stripped = justless_shell::filters::git_display_subcommand(rest);
+        rest = stripped;
+        match rest {
+            ["-C", dir, tail @ ..] if !dir.is_empty() && !dir.starts_with('-') => rest = tail,
+            [flag, tail @ ..] if flag.starts_with("-C") && flag.len() > 2 => rest = tail,
+            _ => return rest,
+        }
+    }
+}
+
+fn skip_cargo_flags<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+    let mut rest = justless_shell::filters::cargo_args(args);
+    loop {
+        match rest {
+            [
+                "-q" | "--quiet" | "-v" | "-vv" | "--verbose" | "--locked" | "--frozen"
+                | "--offline",
+                tail @ ..,
+            ] => rest = tail,
+            ["--color", when, tail @ ..] if matches!(*when, "auto" | "always" | "never") => {
+                rest = tail;
+            }
+            [flag, tail @ ..]
+                if matches!(*flag, "--color=auto" | "--color=always" | "--color=never") =>
+            {
+                rest = tail;
+            }
+            ["-Z", value, tail @ ..] if !value.is_empty() && !value.starts_with('-') => {
+                rest = tail;
+            }
+            [flag, tail @ ..] if flag.starts_with("-Z") && flag.len() > 2 => rest = tail,
+            _ => return rest,
+        }
+    }
+}
+
+fn skip_docker_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(arg, "-H" | "--host" | "--context" | "-c" | "--config")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if matches!(arg, "-D" | "--debug")
+            || arg.starts_with("--host=")
+            || arg.starts_with("--context=")
+            || arg.starts_with("--config=")
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_poetry_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(
+            arg,
+            "--no-ansi"
+                | "--ansi"
+                | "-n"
+                | "--no-interaction"
+                | "-q"
+                | "--quiet"
+                | "-v"
+                | "-vv"
+                | "-vvv"
+                | "--verbose"
+                | "--no-plugins"
+                | "--no-cache"
+        ) || arg.starts_with("--directory=")
+        {
+            rest = tail;
+        } else if matches!(arg, "-C" | "--directory")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_composer_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(
+            arg,
+            "--no-ansi"
+                | "--ansi"
+                | "-n"
+                | "--no-interaction"
+                | "-q"
+                | "--quiet"
+                | "-v"
+                | "-vv"
+                | "-vvv"
+                | "--verbose"
+                | "--no-plugins"
+                | "--no-scripts"
+                | "--no-cache"
+                | "--profile"
+        ) || arg.starts_with("--working-dir=")
+        {
+            rest = tail;
+        } else if matches!(arg, "-d" | "--working-dir")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn has_tree_flag(tail: &[&str]) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--tree" | "-t") {
+            return true;
+        }
+        if matches!(
+            arg,
+            "-C" | "--directory"
+                | "-d"
+                | "--working-dir"
+                | "-f"
+                | "--format"
+                | "--only"
+                | "--with"
+                | "--without"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| s.len() > 1 && !s.starts_with('-'))
+        {
+            for ch in cluster.chars() {
+                if ch == 't' {
+                    return true;
+                }
+                if matches!(ch, 'C' | 'd' | 'f') {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn cargo_deny_has_check(tail: &[&str]) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-f" | "--format"
+                | "-L"
+                | "--log-level"
+                | "--manifest-path"
+                | "-c"
+                | "--config"
+                | "--feature-depth"
+                | "--target"
+                | "-F"
+                | "--features"
+                | "--color"
+                | "-A"
+                | "--allow"
+                | "-W"
+                | "--warn"
+                | "-D"
+                | "--deny"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg == "check";
+    }
+    false
+}
+
+fn swift_package_is_show_deps(tail: &[&str]) -> bool {
+    let mut rest = tail;
+    while let Some((&arg, next)) = rest.split_first() {
+        if arg == "show-dependencies" {
+            return true;
+        }
+        if matches!(
+            arg,
+            "-v" | "--verbose" | "--very-verbose" | "-q" | "--quiet" | "--disable-sandbox"
+        ) || arg.starts_with("--package-path=")
+            || arg.starts_with("--scratch-path=")
+            || arg.starts_with("--build-path=")
+        {
+            rest = next;
+        } else if matches!(arg, "--package-path" | "--scratch-path" | "--build-path")
+            && next.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &next[1..];
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn skip_bazel_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(
+            arg,
+            "--batch"
+                | "--noworkspace_rc"
+                | "--nohome_rc"
+                | "--nosystem_rc"
+                | "--ignore_all_rc_files"
+        ) || arg.starts_with("--output_base=")
+            || arg.starts_with("--output_user_root=")
+            || arg.starts_with("--bazelrc=")
+        {
+            rest = tail;
+        } else if matches!(arg, "--output_base" | "--output_user_root" | "--bazelrc")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn skip_helm_flags<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((&arg, tail)) = rest.split_first() {
+        if matches!(arg, "-n" | "--namespace" | "--kube-context")
+            && tail.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            rest = &tail[1..];
+        } else if arg.starts_with("--namespace=") || arg.starts_with("--kube-context=") {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+/// Strictly allowlisted command family label for a single unwrapped shell stage
+/// covering Waves 10–25 multi-word, dotted, and flag-preceded CLIs without ever
+/// exposing arguments, paths, namespaces, container names, or secrets.
+fn refine_stage_label(words: &[&str]) -> Option<String> {
+    let unwrapped = justless_shell::wrappers::effective(words);
+    let effective: Vec<&str> = match &unwrapped {
+        Some(inner) => inner.iter().map(String::as_str).collect(),
+        None => words.to_vec(),
+    };
+    let tool = justless_shell::filters::unwrap_tool(&effective);
+    let (&raw_program, rest) = tool.split_first()?;
+    let program = Path::new(raw_program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw_program);
+    let program = if program == "composer.phar" {
+        "composer"
+    } else {
+        program
+    };
+    match program {
+        "python" | "python3" => match rest {
+            ["-m", module @ ("pytest" | "unittest"), ..] => Some(format!("{program} -m {module}")),
+            _ => None,
+        },
+        "bazel" | "bazelisk" => match skip_bazel_flags(rest) {
+            [sub @ ("test" | "build"), ..] => Some(format!("{program} {sub}")),
+            _ => None,
+        },
+        "rails" => match rest {
+            [sub, ..] if *sub == "test" || sub.starts_with("test:") => Some("rails test".into()),
+            _ => None,
+        },
+        "rake" => match rest {
+            [sub, ..] if *sub == "test" || sub.starts_with("test:") => Some("rake test".into()),
+            _ => None,
+        },
+        "zig" => match rest {
+            ["build", "test", ..] => Some("zig build test".into()),
+            ["build", ..] => Some("zig build".into()),
+            ["test", ..] => Some("zig test".into()),
+            _ => None,
+        },
+        "semgrep" => match rest {
+            [
+                sub @ ("scan" | "ci" | "login" | "logout" | "publish" | "lsp" | "show" | "test"
+                | "validate" | "mcp"),
+                ..,
+            ] => Some(format!("semgrep {sub}")),
+            _ => None,
+        },
+        "helm" => match skip_helm_flags(rest) {
+            [
+                sub @ ("lint" | "list" | "status" | "history" | "template" | "get" | "dependency"
+                | "dep"),
+                ..,
+            ] => Some(format!("helm {sub}")),
+            _ => None,
+        },
+        "cargo" => match skip_cargo_flags(rest) {
+            ["deny", tail @ ..] if cargo_deny_has_check(tail) => Some("cargo deny check".into()),
+            ["deny", ..] => Some("cargo deny".into()),
+            [sub, ..]
+                if sub.starts_with(|c: char| c.is_ascii_lowercase())
+                    && sub.chars().all(|c| c.is_ascii_lowercase() || c == '-') =>
+            {
+                Some(format!("cargo {sub}"))
+            }
+            _ => None,
+        },
+        "poetry" => match skip_poetry_flags(rest) {
+            ["show", tail @ ..] if has_tree_flag(tail) => Some("poetry show --tree".into()),
+            ["show", ..] => Some("poetry show".into()),
+            [sub @ ("install" | "lock" | "update"), ..] => Some(format!("poetry {sub}")),
+            _ => None,
+        },
+        "composer" => match skip_composer_flags(rest) {
+            ["show", tail @ ..] if has_tree_flag(tail) => Some("composer show --tree".into()),
+            ["show", ..] => Some("composer show".into()),
+            [sub @ ("install" | "update" | "require"), ..] => Some(format!("composer {sub}")),
+            _ => None,
+        },
+        "mix" => match rest {
+            [sub @ ("deps.tree" | "deps.get"), ..] => Some(format!("mix {sub}")),
+            _ => None,
+        },
+        "swift" => match rest {
+            ["package", tail @ ..] if swift_package_is_show_deps(tail) => {
+                Some("swift package show-dependencies".into())
+            }
+            _ => None,
+        },
+        "dotnet" => match rest {
+            ["list", "package", ..] => Some("dotnet list package".into()),
+            ["list", proj, "package", ..] if !proj.starts_with('-') => {
+                Some("dotnet list package".into())
+            }
+            _ => None,
+        },
+        "kubectl" | "oc" => match skip_kubectl_flags(rest) {
+            ["get", resource, ..] if DISCOVER_KUBECTL_RESOURCES.contains(resource) => {
+                Some(format!("{program} get {resource}"))
+            }
+            ["get", ..] => Some(format!("{program} get")),
+            ["top", ..] => Some(format!("{program} top")),
+            [
+                sub @ ("describe" | "diff" | "logs" | "rollout" | "status"),
+                ..,
+            ] => Some(format!("{program} {sub}")),
+            _ => None,
+        },
+        "docker" | "podman" => match skip_docker_flags(rest) {
+            ["stats", ..] | ["container", "stats", ..] => Some(format!("{program} stats")),
+            ["compose", compose_rest @ ..] => {
+                if let Some([sub, ..]) = justless_shell::filters::compose_subcommand(compose_rest)
+                    && matches!(
+                        *sub,
+                        "build"
+                            | "config"
+                            | "down"
+                            | "exec"
+                            | "images"
+                            | "logs"
+                            | "ls"
+                            | "ps"
+                            | "pull"
+                            | "restart"
+                            | "run"
+                            | "start"
+                            | "stop"
+                            | "up"
+                    )
+                {
+                    Some(format!("{program} compose {sub}"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        "git" => match skip_git_flags(rest) {
+            ["worktree", "list", ..] => Some("git worktree list".into()),
+            ["submodule", "status", ..] => Some("git submodule status".into()),
+            ["stash", "list", ..] => Some("git stash list".into()),
+            [
+                sub @ ("diff" | "show" | "status" | "log" | "branch" | "tag" | "reflog" | "blame"
+                | "grep" | "worktree" | "submodule"),
+                ..,
+            ] => Some(format!("git {sub}")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether any top-level stage starts with a multi-word supported command prefix
 /// (such as `kubectl get events`, `kubectl get svc`, `python3 -m unittest`,
-/// `docker compose ps`, `podman image ls`, or `gh pr list`) behind optional
-/// assignments and wrappers (`timeout`, `nice`, `stdbuf`, `env`). Keeps watch
-/// modes and machine formats (`-w`, `-o yaml`, `--format json`) in
-/// `PassedThrough` instead of `NotSupported`, while leaving unsupported
-/// resources like `kubectl get secrets` in `NotSupported`.
+/// `docker compose ps`, `podman image ls`, `cargo deny check`, `mix deps.tree`,
+/// `poetry show --tree`, `composer show --tree`, `swift package show-dependencies`,
+/// `dotnet list package`, `docker stats --no-stream`, `git worktree list`, or
+/// `gh pr list`) behind optional assignments and wrappers (`timeout`, `nice`,
+/// `stdbuf`, `env`). Keeps watch modes, streaming forms, and machine formats
+/// (`-w`, `-o yaml`, `--format json`, `--porcelain`) in `PassedThrough` instead
+/// of `NotSupported`, while leaving unsupported commands like `kubectl get
+/// secrets`, `poetry show`, `git worktree add`, `trivy fs`, `checkov`, `detekt`,
+/// and `gitleaks` in `NotSupported`.
 fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) -> bool) -> bool {
     let none = Exclusions::default();
     let is_subword = |word: &str| {
@@ -363,26 +830,48 @@ fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) 
         let unwrapped = justless_shell::wrappers::effective(&refs);
         let effective: Vec<&str> = match &unwrapped {
             Some(inner) => inner.iter().map(String::as_str).collect(),
-            None => refs,
+            None => refs.clone(),
         };
         let tool = justless_shell::filters::unwrap_tool(&effective);
-        let Some((&program, rest)) = tool.split_first() else {
+        let Some((&raw_program, rest)) = tool.split_first() else {
             return false;
         };
+        let program = Path::new(raw_program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_program);
         let mut candidates: Vec<String> = Vec::new();
+        if let Some(refined) = refine_stage_label(&refs) {
+            if refined == "docker stats" {
+                candidates.push("docker stats --no-stream".into());
+            } else if refined == "podman stats" {
+                candidates.push("podman stats --no-stream".into());
+            } else {
+                candidates.push(refined);
+            }
+        }
         if matches!(program, "python" | "python3")
             && let ["-m", module, ..] = rest
             && is_subword(module)
         {
             candidates.push(format!("{program} -m {module}"));
         }
-        if let [a, b, ..] = rest
+        let normalized_rest = match program {
+            "git" => skip_git_flags(rest),
+            "cargo" => skip_cargo_flags(rest),
+            "kubectl" | "oc" => skip_kubectl_flags(rest),
+            "docker" | "podman" => skip_docker_flags(rest),
+            "helm" => skip_helm_flags(rest),
+            "bazel" | "bazelisk" => skip_bazel_flags(rest),
+            _ => rest,
+        };
+        if let [a, b, ..] = normalized_rest
             && is_subword(a)
             && is_subword(b)
         {
             candidates.push(format!("{program} {a} {b}"));
         }
-        if let [a, ..] = rest
+        if let [a, ..] = normalized_rest
             && is_subword(a)
         {
             candidates.push(format!("{program} {a}"));
@@ -1139,7 +1628,11 @@ fn looks_like_secret_label_word(word: &str) -> bool {
     // keep theirs short between separators (`x86_64-linux-gnu-gcc`), and a label
     // shows only a path's last part, so a hashed folder on the way to a program
     // (`/nix/store/<hash>-python3/bin/python3`) never shows.
+    // Also catch all built-in provider token prefixes in `justless_core::redact`.
     let shown = word.rsplit('/').next().unwrap_or(word);
+    if justless_core::redact::finds_secret(shown) {
+        return true;
+    }
     if shown
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|run| {
@@ -1289,12 +1782,47 @@ pub fn discover_label(command: &str) -> String {
             return "other".into();
         }
     }
-    if !matches!(
+    let needs_refine = matches!(
         base.as_str(),
-        "python" | "python3" | "kubectl get" | "docker compose" | "podman compose" | "cargo"
-    ) {
+        "python"
+            | "python3"
+            | "kubectl"
+            | "kubectl get"
+            | "oc"
+            | "docker"
+            | "docker compose"
+            | "docker container"
+            | "podman"
+            | "podman compose"
+            | "podman container"
+            | "cargo"
+            | "cargo deny"
+            | "bazel"
+            | "bazelisk"
+            | "rails"
+            | "rake"
+            | "zig"
+            | "zig build"
+            | "semgrep"
+            | "helm"
+            | "poetry"
+            | "poetry show"
+            | "composer"
+            | "composer show"
+            | "mix"
+            | "swift"
+            | "swift package"
+            | "dotnet"
+            | "dotnet list"
+            | "git"
+            | "git worktree"
+            | "git submodule"
+            | "git stash"
+    );
+    if !needs_refine {
         return sanitize_discover_label(base);
     }
+    let base_head = base.split(' ').next().unwrap_or("");
     for stage in split_shell_stages(command) {
         let text = justless_shell::shell_form::parse(stage)
             .and_then(|form| stage.get(form.command))
@@ -1303,6 +1831,16 @@ pub fn discover_label(command: &str) -> String {
             continue;
         };
         let refs: Vec<&str> = stage_words.iter().map(String::as_str).collect();
+        if let Some(refined) = refine_stage_label(&refs)
+            && (refined == base
+                || refined
+                    .strip_prefix(&base)
+                    .is_some_and(|rest| rest.starts_with(' '))
+                || (matches!(base.as_str(), "docker container" | "podman container")
+                    && refined == format!("{base_head} stats")))
+        {
+            return sanitize_discover_label(refined);
+        }
         let refined = justless_state::history::label(&refs);
         if refined
             .strip_prefix(&base)
@@ -2322,7 +2860,7 @@ fn scan_cursor_in(
                                     record_content,
                                     bytes,
                                     exclusions,
-                                    justless_hooks::agents::codex_would_route,
+                                    cursor_would_route,
                                 );
                             }
                         }
@@ -2503,6 +3041,14 @@ fn scan_cursor_in(
     cov
 }
 
+/// Whether the Cursor `preToolUse` hook would route `command`: Tier 1
+/// auto-allow or Tier 2 ask-safe single-line command/chain, matching
+/// `justless_hooks::agents::client_command` (`script: false`, `mixed: true`,
+/// `ask_safe: true`, `pipes: true`).
+fn cursor_would_route(command: &str, exclusions: &Exclusions) -> bool {
+    !command.contains('\n') && justless_hooks::agents::agy_would_route(command, exclusions)
+}
+
 fn record_cursor_output(
     cov: &mut AgentCoverage,
     session: &str,
@@ -2519,7 +3065,7 @@ fn record_cursor_output(
         &content_val,
         bytes,
         exclusions,
-        justless_hooks::agents::codex_would_route,
+        cursor_would_route,
     );
 }
 
@@ -3135,6 +3681,12 @@ impl DiscoverReport {
             "codex": self.codex.json(),
             "agy": self.agy.json(),
         });
+        if plan && let Some(obj) = report.as_object_mut() {
+            obj.insert(
+                "unsupported_opportunities".to_owned(),
+                Value::Array(unsupported_opportunities_json_for(&clients)),
+            );
+        }
         if let Some(obj) = report.as_object_mut() {
             for agent in &self.agents {
                 obj.insert(agent.key.to_owned(), agent.json());
@@ -3251,7 +3803,7 @@ impl DiscoverReport {
             write_agent(&mut out, workspace, agent, days, plan);
         }
         if plan {
-            write_top_opportunities(&mut out, &clients);
+            write_top_opportunities(&mut out, &workspace.justless(), &clients);
         }
         out
     }
@@ -4536,7 +5088,197 @@ fn opportunities_json(
     opportunities_json_for(&[("claude", claude), ("codex", codex), ("agy", agy)])
 }
 
-fn write_top_opportunities(out: &mut String, clients: &[(&'static str, &BTreeMap<Route, Group>)]) {
+/// Whether `label` is a safe, read-oriented/build/lint/test command family to
+/// cite in `discover --plan` hints (`justless filters eject -- <label>` or
+/// `route_commands` in `.justless.toml`). Rejects `"other"`, shell builtins,
+/// `justless`, credential/network/secret tools, mutating operations, and any
+/// non-allowlisted characters so suggestions are always safe and leak-free.
+fn is_safe_plan_suggestion_label(label: &str) -> bool {
+    if label.is_empty()
+        || label == "other"
+        || label.len() > 48
+        || sanitize_discover_label(label.to_owned()) != label
+    {
+        return false;
+    }
+    let words: Vec<&str> = label.split(' ').collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    let valid_word = |w: &str, idx: usize| {
+        !w.is_empty()
+            && !w.starts_with('.')
+            && (idx > 0 || !w.starts_with('-'))
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+    };
+    if !words.iter().enumerate().all(|(idx, w)| valid_word(w, idx)) {
+        return false;
+    }
+    let head = words[0];
+    const DISALLOWED_HEADS: &[&str] = &[
+        "justless",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "ksh",
+        "cd",
+        "export",
+        "set",
+        "unset",
+        "alias",
+        "eval",
+        "exec",
+        "source",
+        "for",
+        "while",
+        "until",
+        "if",
+        "case",
+        "echo",
+        "printf",
+        "read",
+        "shift",
+        "trap",
+        "exit",
+        "return",
+        "true",
+        "false",
+        "test",
+        "sudo",
+        "doas",
+        "su",
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "curl",
+        "wget",
+        "http",
+        "xh",
+        "nc",
+        "telnet",
+        "ftp",
+        "mysql",
+        "psql",
+        "mongo",
+        "mongosh",
+        "redis-cli",
+        "vault",
+        "op",
+        "gpg",
+        "pass",
+        "security",
+        "openssl",
+        "ssh-add",
+        "ssh-keygen",
+        "rm",
+        "mv",
+        "cp",
+        "chmod",
+        "chown",
+        "dd",
+        "kill",
+        "pkill",
+        "killall",
+    ];
+    if DISALLOWED_HEADS.contains(&head) {
+        return false;
+    }
+    const DISALLOWED_LABELS: &[&str] = &[
+        "git add",
+        "git checkout",
+        "git clean",
+        "git commit",
+        "git merge",
+        "git pull",
+        "git push",
+        "git rebase",
+        "git reset",
+        "git restore",
+        "git revert",
+        "git rm",
+        "git switch",
+        "git worktree",
+        "git submodule",
+        "docker login",
+        "docker push",
+        "docker rm",
+        "docker rmi",
+        "podman login",
+        "podman push",
+        "kubectl apply",
+        "kubectl create",
+        "kubectl delete",
+        "kubectl edit",
+        "kubectl exec",
+        "kubectl get",
+        "kubectl patch",
+        "kubectl replace",
+        "oc apply",
+        "oc delete",
+        "oc exec",
+        "oc get",
+        "helm install",
+        "helm upgrade",
+        "helm uninstall",
+        "helm delete",
+        "terraform apply",
+        "terraform destroy",
+        "tofu apply",
+        "tofu destroy",
+        "terragrunt apply",
+        "terragrunt destroy",
+        "pulumi up",
+        "pulumi destroy",
+        "npm publish",
+        "pnpm publish",
+        "yarn publish",
+        "cargo publish",
+        "semgrep login",
+        "semgrep logout",
+        "semgrep publish",
+    ];
+    !DISALLOWED_LABELS.contains(&label)
+}
+
+fn unsupported_opportunities_json_for(
+    clients: &[(&'static str, &BTreeMap<Route, Group>)],
+) -> Vec<Value> {
+    collect_opportunities(clients, |route| route == Route::NotSupported)
+        .into_iter()
+        .filter(|(_, opp)| opp.output_bytes > 0)
+        .take(10)
+        .map(|(label, opp)| {
+            let clients: Vec<&str> = opp.clients.into_iter().collect();
+            let mut entry = serde_json::json!({
+                "label": label,
+                "commands": opp.commands,
+                "output_bytes": opp.output_bytes,
+                "estimated_tokens": estimated_tokens(opp.output_bytes),
+                "clients": clients,
+            });
+            if is_safe_plan_suggestion_label(&label)
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert(
+                    "suggested_filter_eject".to_owned(),
+                    Value::String(format!("justless filters eject -- {label}")),
+                );
+                obj.insert("suggested_route_command".to_owned(), Value::String(label));
+            }
+            entry
+        })
+        .collect()
+}
+
+fn write_top_opportunities(
+    out: &mut String,
+    justless: &str,
+    clients: &[(&'static str, &BTreeMap<Route, Group>)],
+) {
     let compactable = collect_opportunities(clients, |route| {
         matches!(
             route,
@@ -4549,7 +5291,7 @@ fn write_top_opportunities(out: &mut String, clients: &[(&'static str, &BTreeMap
             let clients: Vec<&str> = opp.clients.into_iter().collect();
             let _ = writeln!(
                 out,
-                "  {label} ×{} ({}, ≈{} tokens) [{}]",
+                "  {label} ×{} ({}, ≈{} tokens est.) [{}]",
                 opp.commands,
                 human_bytes(opp.output_bytes),
                 estimated_tokens(opp.output_bytes),
@@ -4567,12 +5309,18 @@ fn write_top_opportunities(out: &mut String, clients: &[(&'static str, &BTreeMap
             let clients: Vec<&str> = opp.clients.into_iter().collect();
             let _ = writeln!(
                 out,
-                "  {label} ×{} ({}, ≈{} tokens) [{}]",
+                "  {label} ×{} ({}, ≈{} tokens est.) [{}]",
                 opp.commands,
                 human_bytes(opp.output_bytes),
                 estimated_tokens(opp.output_bytes),
                 clients.join(", ")
             );
+            if is_safe_plan_suggestion_label(&label) {
+                let _ = writeln!(
+                    out,
+                    "    next: `{justless} filters eject -- {label}` (starter [[filters]] rule) or add \"{label}\" to route_commands in .justless.toml"
+                );
+            }
         }
     }
 }
@@ -6140,5 +6888,341 @@ mod long_session_tests {
             true
         });
         assert_eq!(lines, vec!["{\"type\":\"user\"}".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod wave28_discover_tests {
+    use super::*;
+
+    #[test]
+    fn wave_10_to_25_labels_and_routing_classify_accurately_across_clients() {
+        let none = Exclusions::default();
+
+        // 1. Safe allowlisted command family labels (zero arguments, paths, or secrets).
+        for (command, expected_label) in [
+            (
+                "bazel test //services/orders:checkout_test --test_output=errors",
+                "bazel test",
+            ),
+            (
+                "bazel --batch --output_base=/tmp/bz test //...",
+                "bazel test",
+            ),
+            ("rails test test/models/order_test.rb -v", "rails test"),
+            ("bundle exec rails test:models", "rails test"),
+            ("zig test src/tax.zig", "zig test"),
+            ("zig build test --summary all", "zig build test"),
+            ("mocha test/orders.test.js --grep secret", "mocha"),
+            ("npx mocha -R spec test/", "mocha"),
+            ("tflint --chdir=infra/prod", "tflint"),
+            ("bandit -r services/billing", "bandit"),
+            ("semgrep scan --config p/owasp-top-ten src/", "semgrep scan"),
+            ("semgrep --config auto src/", "semgrep"),
+            ("helm -n prod lint charts/api --strict", "helm lint"),
+            (
+                "cargo deny --manifest-path api/Cargo.toml check advisories",
+                "cargo deny check",
+            ),
+            ("poetry -C backend show --tree", "poetry show --tree"),
+            ("poetry show requests", "poetry show"),
+            ("composer -d app show -t", "composer show --tree"),
+            ("composer show symfony/console", "composer show"),
+            ("mix deps.tree", "mix deps.tree"),
+            ("mix deps.get", "mix deps.get"),
+            (
+                "swift package --package-path ios show-dependencies",
+                "swift package show-dependencies",
+            ),
+            (
+                "dotnet list src/App.csproj package --include-transitive",
+                "dotnet list package",
+            ),
+            ("kubectl -n prod top pods", "kubectl top"),
+            ("docker --context prod stats --no-stream", "docker stats"),
+            ("git -C repo worktree list", "git worktree list"),
+            ("git worktree add ../wt-secret main", "git worktree"),
+            ("git submodule status --recursive", "git submodule status"),
+            ("git submodule update --init", "git submodule"),
+            ("oxlint src/ --deny warnings", "oxlint"),
+            // Genuinely unsupported security/static tools stay cleanly labeled.
+            ("trivy fs /private/client/repo", "trivy fs"),
+            ("checkov -d /private/infra", "checkov"),
+            ("detekt --input /private/kotlin", "detekt"),
+            ("gitleaks detect --source /private/repo", "gitleaks"),
+        ] {
+            let label = discover_label(command);
+            assert_eq!(label, expected_label, "command={command}");
+            assert!(!label.contains("secret"), "leaked arg in {label}");
+            assert!(!label.contains("private"), "leaked path in {label}");
+            assert!(
+                !label.contains("prod"),
+                "leaked namespace/context in {label}"
+            );
+        }
+
+        // 2. Display-oriented Waves 10–25 invocations classify as SupportedNotRouted
+        //    for Claude Code, Antigravity/Gemini/OpenCode, AND Cursor.
+        let supported_commands = [
+            "bazel test //services/orders:unit",
+            "rails test test/models/user_test.rb",
+            "zig test src/main.zig",
+            "zig build test",
+            "mocha test/api.test.js",
+            "tflint --chdir infra",
+            "bandit -r src",
+            "semgrep scan --config auto src",
+            "helm lint charts/app",
+            "cargo deny check",
+            "poetry show --tree",
+            "composer show --tree",
+            "mix deps.tree",
+            "swift package show-dependencies",
+            "dotnet list MyApp.csproj package",
+            "kubectl -n prod top pods",
+            "docker stats --no-stream",
+            "git worktree list",
+            "git submodule status",
+            "oxlint src/",
+        ];
+        for command in supported_commands {
+            let label = discover_label(command);
+            for (client, routes) in [
+                (
+                    "claude",
+                    justless_hooks::agents::would_route as fn(&str, &Exclusions) -> bool,
+                ),
+                (
+                    "agy/gemini/opencode",
+                    justless_hooks::agents::agy_would_route,
+                ),
+                ("cursor", cursor_would_route),
+            ] {
+                assert_eq!(
+                    Route::unrouted(command, &label, &none, true, routes),
+                    Route::SupportedNotRouted,
+                    "{client}: expected SupportedNotRouted for `{command}` (label `{label}`)"
+                );
+            }
+        }
+
+        // 3. Machine-format, streaming, or watch-mode forms of supported tools classify
+        //    as PassedThrough (not falsely NotSupported).
+        for passthrough in [
+            "docker stats",
+            "tflint --format=json",
+            "bandit -f json -r src",
+            "semgrep scan --json src",
+            "cargo deny check --format json",
+            "mocha -R json test/",
+            "git worktree list --porcelain",
+            "poetry show --tree --help",
+            "composer show --tree --format=json",
+            "swift package show-dependencies --format json",
+            "dotnet list package --format json",
+        ] {
+            let label = discover_label(passthrough);
+            assert_eq!(
+                Route::unrouted(
+                    passthrough,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::PassedThrough,
+                "expected PassedThrough for `{passthrough}` (label `{label}`)"
+            );
+        }
+
+        // 4. Genuinely unsupported tools and non-routed subcommands stay NotSupported.
+        for unsupported in [
+            "trivy fs .",
+            "checkov -d infra",
+            "detekt --input src",
+            "gitleaks detect --source .",
+            "poetry show requests",
+            "composer show vendor/pkg",
+            "git worktree add ../wt",
+            "git submodule update --init",
+            "semgrep login",
+            "cargo deny fetch",
+        ] {
+            let label = discover_label(unsupported);
+            for (client, routes) in [
+                (
+                    "claude",
+                    justless_hooks::agents::would_route as fn(&str, &Exclusions) -> bool,
+                ),
+                ("codex", justless_hooks::agents::codex_would_route),
+                ("agy", justless_hooks::agents::agy_would_route),
+                ("cursor", cursor_would_route),
+            ] {
+                assert_eq!(
+                    Route::unrouted(unsupported, &label, &none, true, routes),
+                    Route::NotSupported,
+                    "{client}: expected NotSupported for `{unsupported}` (label `{label}`)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discover_plan_suggests_safe_next_steps_and_never_leaks_args_or_modern_secrets() {
+        use std::time::{Duration, SystemTime};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("plan_repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let root_str = ws.root.to_string_lossy().into_owned();
+        let none = Exclusions::default();
+        let since = SystemTime::now() - Duration::from_secs(3600);
+        let since_ms = justless_state::history::now_ms().saturating_sub(3_600_000);
+
+        // Modern secret formats recognized by `justless_core::redact::finds_secret`.
+        let do_token = concat!(
+            "dop_v1_",
+            "a1b2c3d4e5f6789012345678901234567890abcdef0123456789abcdef012345"
+        );
+        let shopify_token = concat!("shpat_", "0123456789abcdef0123456789abcdef");
+        let notion_token = concat!("ntn_", "1234567890123456789012345678901234567890123456");
+        let age_key = concat!(
+            "AGE-SECRET-KEY-",
+            "1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+        );
+        for tok in [do_token, shopify_token, notion_token, age_key] {
+            assert_eq!(
+                sanitize_discover_label(tok.to_owned()),
+                "other",
+                "modern secret token must collapse to other: {tok}"
+            );
+            assert_eq!(discover_label(tok), "other");
+        }
+
+        // Feed Cursor session with supported unrouted, safe unsupported, and unsafe/secret commands.
+        let cursor_home = temp.path().join("cursor");
+        let slug = normalize_slug_collapsed(&root_str);
+        let cursor_dir = cursor_home
+            .join("projects")
+            .join(&slug)
+            .join("agent-transcripts");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+
+        let big_out = "SECRET_OUTPUT_LINE_DO_NOT_LEAK\n".repeat(300);
+        let lines = [
+            // Supported Wave 10–25 command (Cursor Tier 2 -> SupportedNotRouted).
+            serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:00Z","message":{"content":[
+                {"type":"tool_use","id":"c1","name":"Shell","input":{"command":format!("bazel test //private/billing:unit --test_env=TOK={do_token}")}}
+            ]}}).to_string(),
+            serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:01Z","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c1","content":&big_out}
+            ]}}).to_string(),
+            // Safe unsupported tool (`trivy`).
+            serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:02Z","message":{"content":[
+                {"type":"tool_use","id":"c2","name":"Shell","input":{"command":"trivy fs /private/client/app --token-secret"}}
+            ]}}).to_string(),
+            serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:03Z","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c2","content":&big_out}
+            ]}}).to_string(),
+            // Unsafe network/secret command (`ssh`) -> must NEVER get `filters eject` or `route_commands`.
+            serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:04Z","message":{"content":[
+                {"type":"tool_use","id":"c3","name":"Shell","input":{"command":format!("ssh prod-host cat /etc/secret {shopify_token}")}}
+            ]}}).to_string(),
+            serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:05Z","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c3","content":&big_out}
+            ]}}).to_string(),
+            // Secret pasted directly as a command word -> collapses to `"other"`, never suggested.
+            serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:06Z","message":{"content":[
+                {"type":"tool_use","id":"c4","name":"Shell","input":{"command":notion_token}}
+            ]}}).to_string(),
+            serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:07Z","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c4","content":&big_out}
+            ]}}).to_string(),
+        ];
+        std::fs::write(cursor_dir.join("s1.jsonl"), lines.join("\n")).unwrap();
+
+        let cursor = scan_cursor_in(&cursor_home, &ws, &none, since, since_ms);
+        assert!(
+            cursor
+                .groups
+                .get(&Route::SupportedNotRouted)
+                .is_some_and(|g| g.labels.contains_key("bazel test")),
+            "Cursor must classify `bazel test` as SupportedNotRouted: {:?}",
+            cursor.groups.keys().collect::<Vec<_>>()
+        );
+
+        let report = DiscoverReport {
+            claude_dir: Some(temp.path().join("claude_empty")),
+            claude_sessions: BTreeSet::new(),
+            claude_parts: BTreeMap::new(),
+            claude_groups: BTreeMap::new(),
+            claude_unrouted: BTreeMap::new(),
+            claude_unreadable_permissions: false,
+            codex: crate::rollouts::Coverage::default(),
+            agy: crate::agy_sessions::Coverage::default(),
+            agents: vec![cursor],
+        };
+
+        let text = report.to_text(&ws, 30, true);
+        let json = report.to_json(30, true);
+        let json_str = serde_json::to_string_pretty(&json).unwrap();
+
+        // Actionable plan suggestions appear for safe unsupported tool (`trivy fs`), with token estimates labeled.
+        assert!(text.contains("bazel test ×1"), "{text}");
+        assert!(text.contains("tokens est."), "{text}");
+        assert!(
+            text.contains("filters eject -- trivy fs") && text.contains("route_commands"),
+            "expected actionable next step for `trivy fs`:\n{text}"
+        );
+        // Unsafe tools (`ssh`, `other`) NEVER receive filter/routing suggestions.
+        assert!(!text.contains("filters eject -- ssh"), "{text}");
+        assert!(!text.contains("filters eject -- other"), "{text}");
+        assert!(!text.contains("add \"ssh\" to route_commands"), "{text}");
+        assert!(!text.contains("add \"other\" to route_commands"), "{text}");
+
+        let unsupported_opps = json["unsupported_opportunities"].as_array().unwrap();
+        let trivy_opp = unsupported_opps
+            .iter()
+            .find(|v| v["label"] == "trivy fs")
+            .expect("trivy fs unsupported opportunity");
+        assert_eq!(
+            trivy_opp["suggested_filter_eject"],
+            "justless filters eject -- trivy fs"
+        );
+        assert_eq!(trivy_opp["suggested_route_command"], "trivy fs");
+        assert!(trivy_opp["estimated_tokens"].as_u64().unwrap() > 0);
+        let ssh_opp = unsupported_opps
+            .iter()
+            .find(|v| v["label"] == "ssh")
+            .expect("ssh unsupported opportunity");
+        assert!(ssh_opp.get("suggested_filter_eject").is_none(), "{ssh_opp}");
+        assert!(
+            ssh_opp.get("suggested_route_command").is_none(),
+            "{ssh_opp}"
+        );
+
+        // Strict zero-argument / zero-secret / zero-output leak verification across text & JSON.
+        for forbidden in [
+            do_token,
+            shopify_token,
+            notion_token,
+            age_key,
+            "private/billing",
+            "private/client/app",
+            "prod-host",
+            "/etc/secret",
+            "SECRET_OUTPUT_LINE_DO_NOT_LEAK",
+            "--token-secret",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "leaked `{forbidden}` in text:\n{text}"
+            );
+            assert!(
+                !json_str.contains(forbidden),
+                "leaked `{forbidden}` in JSON:\n{json_str}"
+            );
+        }
     }
 }

@@ -1798,6 +1798,90 @@ fn learn_skips_runs_left_unfinished_or_recorded_after_the_command_ran() {
     assert_eq!(lab.json(&[])["sources"]["runs"]["scanned"], 0);
 }
 
+#[test]
+fn learn_modern_toolchains_cluster_across_noise_and_redact_secrets() {
+    let lab = Lab::new();
+    lab.write("MODULE.bazel", "module(name = \"app\")\n");
+    lab.write("pkg/BUILD.bazel", "cc_test(name = \"integration_tests\")\n");
+    lab.write(
+        "Dockerfile",
+        "FROM rust:1.91 AS release-builder\nRUN echo ok\n",
+    );
+    lab.write(".tflint.hcl", "plugin \"aws\" {}\n");
+    lab.write("deny.toml", "[advisories]\n");
+
+    let do_token = concat!(
+        "dop_v1_",
+        "a1b2c3d4e5f6789012345678901234567890abcdef0123456789abcdef012345"
+    );
+
+    // Two distinct sessions with different Bazel timestamps/hashes, BuildKit #N
+    // step prefixes, and Terraform box-drawing gutters must cluster cleanly.
+    let s1 = calls(&[
+        "bazel test //pkg:old_unit => 1: (09:01:02) ERROR: /var/tmp/_bazel_u/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/execroot/_main/pkg/BUILD.bazel:10:1: no such target '//pkg:old_unit'",
+        "bazel test //pkg:integration_tests => PASSED",
+        "docker build --target legacy-builder . => 1: #4 0.12 ERROR: target stage \"legacy-builder\" could not be found",
+        "docker build --target release-builder . => DONE",
+        "tflint => 1: 2026-05-01T09:00:00Z │ Plugin \"aws\" not found. Did you run \"tflint --init\"?",
+        "tflint --init => Installed aws",
+        "cargo deny check => 1: error: unable to find advisory database; run `cargo deny fetch`",
+        "cargo deny fetch => ok",
+        &format!(
+            "docker build --target legacy-builder --label {do_token} . => 1: ERROR: target stage \"legacy-builder\" could not be found"
+        ),
+        &format!("docker build --target release-builder --label {do_token} . => DONE"),
+    ]);
+    let s2 = calls(&[
+        "bazel test //pkg:old_unit => 1: (18:45:59) ERROR: /var/tmp/_bazel_u/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/execroot/_main/pkg/BUILD.bazel:88:3: no such target '@//pkg:old_unit'",
+        "bazel test //pkg:integration_tests => PASSED",
+        "docker build --target legacy-builder . => 1: #17 [stage-0 2/4] ERROR: target stage \"legacy-builder\" could not be found",
+        "docker build --target release-builder . => DONE",
+        "tflint => 1: 2026-05-02T19:30:00Z │ Plugin \"aws\" not found. Did you run \"tflint --init\"?",
+        "tflint --init => Installed aws",
+        "cargo deny check => 1: error: unable to find advisory database; run `cargo deny fetch`",
+        "cargo deny fetch => ok",
+    ]);
+
+    lab.transcript("m1.jsonl", "m1", now_ms() - 2 * DAY, s1);
+    lab.transcript("m2.jsonl", "m2", now_ms() - DAY, s2);
+
+    let report = lab.json(&[]);
+    let rules = &report["rules"];
+    for (expected_text, expected_detail) in [
+        (
+            "Use `bazel test //pkg:integration_tests`; there is no Bazel target `//pkg:old_unit`.",
+            "pkg/BUILD.bazel",
+        ),
+        (
+            "Use `docker build --target release-builder`; there is no build stage `legacy-builder`.",
+            "Dockerfile",
+        ),
+        (
+            "Run `tflint --init` before `tflint` when TFLint plugins are not installed.",
+            ".tflint.hcl",
+        ),
+        (
+            "Run `cargo deny fetch` before `cargo deny check` when the advisory database is missing.",
+            "deny.toml",
+        ),
+    ] {
+        let found = rule(rules, expected_text);
+        assert_eq!(found["failures"], 2, "{found:#}");
+        assert_eq!(found["sessions"], 2, "{found:#}");
+        assert_eq!(found["check"]["state"], "verified", "{found:#}");
+        assert_eq!(found["check"]["detail"], expected_detail, "{found:#}");
+    }
+    assert_eq!(report["skipped"]["credentials"], 1, "{report:#}");
+    assert!(!report.to_string().contains(do_token), "{report:#}");
+
+    let text = lab.text(&[]);
+    contains(
+        &text,
+        "Use `bazel test //pkg:integration_tests`; there is no Bazel target `//pkg:old_unit`.",
+    );
+    assert!(!text.contains(do_token), "{text}");
+}
+
 /// `justless exec` records a script the agent wrote under a key such as
 /// `exec sh -- ARGS`, which is not a command line, so learn leaves its runs out.
 #[cfg(unix)]

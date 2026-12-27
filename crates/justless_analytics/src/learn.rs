@@ -217,10 +217,12 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
-    // Written rules keep the text they were written with.
+    // Written rules keep the text they were written with, after re-verifying safety.
     for rule in &mut rules {
         if let Some(applied) = state.rules.get(&rule.candidate.id)
             && rule.text.is_some()
+            && privacy::safe_rule_text(&applied.text)
+            && !justless_core::redact::finds_secret(&applied.text)
         {
             rule.text = Some(applied.text.clone());
         }
@@ -381,6 +383,13 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<()> {
             "Claude Code reads {} here, not AGENTS.md; add a CLAUDE.md with the line @AGENTS.md so it reads these rules.",
             shadow.display()
         ));
+    }
+
+    // Redact any secret-shaped tokens from emitted notes without touching disk.
+    for note in &mut notes {
+        if justless_core::redact::finds_secret(note) {
+            *note = redact_note(note);
+        }
     }
 
     let report = Report {
@@ -884,6 +893,30 @@ fn stats_line(rule: &Rule) -> String {
         human_bytes(candidate.failure_bytes),
         utc_date(candidate.last_ms)
     )
+}
+
+/// Redact any secret-shaped token in a diagnostic note before emitting it in
+/// text or JSON reports, without creating `.justless/` state on disk.
+fn redact_note(note: &str) -> String {
+    if !justless_core::redact::finds_secret(note) {
+        return note.to_owned();
+    }
+    let redacted = note
+        .split(' ')
+        .map(|part| {
+            if justless_core::redact::finds_secret(part) {
+                "[redacted]"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if justless_core::redact::finds_secret(&redacted) {
+        "[redacted]".to_owned()
+    } else {
+        redacted
+    }
 }
 
 fn unique<'a>(ids: impl Iterator<Item = &'a String>) -> Vec<&'a String> {

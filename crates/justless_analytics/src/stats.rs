@@ -24,9 +24,8 @@ use justless_core::tokens_core::{self, Estimate};
 use justless_core::workspace::Workspace;
 use justless_state::history::{
     Activity, ArchiveRecalls, DeltasSummary, GraphUsage, ObservationsSummary, OutlinesSummary,
-    Recalls, Replayed, Summary, SummaryKind, Totals, add_run_estimate, archive_recalls,
-    deltas_summary, get, get_or_warn, observations_summary, outlines_summary, skipped, summary,
-    valid_run_id,
+    Recalls, Replayed, Summary, SummaryKind, Totals, add_run_estimate, archive_recalls, get,
+    get_or_warn, observations_summary, skipped, summary, valid_run_id,
 };
 
 #[derive(Default, Serialize)]
@@ -51,22 +50,40 @@ struct FamilyStats {
 /// fields already stored in `record.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewKind {
-    StructuredView,
+    LintReport,
     TestSummary,
     DiffSummary,
     PlanSummary,
+    SearchReport,
+    ListingReport,
+    InventoryView,
+    DepTree,
+    LogView,
+    BuildLog,
+    CliView,
+    StructuredView,
+    ExecScript,
     Unchanged,
     ClippedPreview,
     Verbatim,
 }
 
 impl ViewKind {
-    const COUNT: usize = 7;
+    const COUNT: usize = 16;
     const ALL: [Self; Self::COUNT] = [
-        Self::StructuredView,
+        Self::LintReport,
         Self::TestSummary,
         Self::DiffSummary,
         Self::PlanSummary,
+        Self::SearchReport,
+        Self::ListingReport,
+        Self::InventoryView,
+        Self::DepTree,
+        Self::LogView,
+        Self::BuildLog,
+        Self::CliView,
+        Self::StructuredView,
+        Self::ExecScript,
         Self::Unchanged,
         Self::ClippedPreview,
         Self::Verbatim,
@@ -78,10 +95,19 @@ impl ViewKind {
 
     fn key(self) -> &'static str {
         match self {
-            Self::StructuredView => "structured",
+            Self::LintReport => "lint",
             Self::TestSummary => "tests",
             Self::DiffSummary => "diff",
             Self::PlanSummary => "plan",
+            Self::SearchReport => "search",
+            Self::ListingReport => "listing",
+            Self::InventoryView => "inventory",
+            Self::DepTree => "deptree",
+            Self::LogView => "logview",
+            Self::BuildLog => "buildkit",
+            Self::CliView => "cli_view",
+            Self::StructuredView => "structured",
+            Self::ExecScript => "exec",
             Self::Unchanged => "unchanged",
             Self::ClippedPreview => "preview",
             Self::Verbatim => "verbatim",
@@ -90,10 +116,19 @@ impl ViewKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::StructuredView => "structured view",
+            Self::LintReport => "lint report",
             Self::TestSummary => "test summary",
             Self::DiffSummary => "diff summary",
             Self::PlanSummary => "plan summary",
+            Self::SearchReport => "search report",
+            Self::ListingReport => "listing report",
+            Self::InventoryView => "inventory view",
+            Self::DepTree => "dependency tree",
+            Self::LogView => "log view",
+            Self::BuildLog => "build log",
+            Self::CliView => "CLI view",
+            Self::StructuredView => "structured view",
+            Self::ExecScript => "exec script",
             Self::Unchanged => "unchanged rerun",
             Self::ClippedPreview => "clipped preview",
             Self::Verbatim => "verbatim",
@@ -101,23 +136,123 @@ impl ViewKind {
     }
 }
 
-fn classify_view(
+fn classify_replaced_by_command(argv: &[String], label: &str) -> ViewKind {
+    if !argv.is_empty() {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if justless_shell::known::deptree_profile(&words).is_some() {
+            return ViewKind::DepTree;
+        }
+        if justless_reports::lockdiff::applies(&words) {
+            return ViewKind::DiffSummary;
+        }
+        match justless_shell::filters::profile(&words) {
+            Some(justless_shell::filters::Profile::Logs) => return ViewKind::LogView,
+            Some(justless_shell::filters::Profile::Lint) => return ViewKind::LintReport,
+            _ => {}
+        }
+        if let Some(compactor) = justless_reports::summary::compactor_label(&words) {
+            if compactor == "system logs (journalctl)" {
+                return ViewKind::LogView;
+            }
+            if compactor.starts_with("container build") {
+                return ViewKind::BuildLog;
+            }
+            if compactor == "kubectl diff" {
+                return ViewKind::DiffSummary;
+            }
+            if matches!(
+                compactor,
+                "helm manifest" | "aws s3 ls" | "gcloud list" | "az list" | "aws stack events"
+            ) {
+                return ViewKind::CliView;
+            }
+        }
+        if justless_reports::inventory::extra_inventory_kind(&words).is_some() {
+            return ViewKind::InventoryView;
+        }
+        if justless_reports::inventory::cli_view_tag(&words).is_some()
+            || justless_reports::gitview::View::select(&words, usize::MAX).is_some()
+        {
+            return ViewKind::CliView;
+        }
+        return ViewKind::StructuredView;
+    }
+    match label {
+        "cargo tree"
+        | "npm ls"
+        | "npm list"
+        | "pnpm ls"
+        | "pnpm list"
+        | "yarn list"
+        | "pipdeptree"
+        | "uv tree"
+        | "poetry show --tree"
+        | "composer show --tree"
+        | "mix deps.tree"
+        | "swift package show-dependencies"
+        | "dotnet list package"
+        | "go mod"
+        | "mvn dependency:tree"
+        | "gradle dependencies" => ViewKind::DepTree,
+        "docker logs"
+        | "docker compose logs"
+        | "podman logs"
+        | "podman compose logs"
+        | "kubectl logs"
+        | "oc logs"
+        | "journalctl" => ViewKind::LogView,
+        "docker build" | "docker compose build" | "podman build" | "podman compose build" => {
+            ViewKind::BuildLog
+        }
+        "kubectl describe"
+        | "kubectl top"
+        | "kubectl top pods"
+        | "kubectl top nodes"
+        | "oc describe"
+        | "oc top"
+        | "docker stats"
+        | "podman stats"
+        | "git status"
+        | "git log"
+        | "git branch"
+        | "git tag"
+        | "git stash list"
+        | "git reflog"
+        | "git blame"
+        | "git worktree list"
+        | "git submodule status" => ViewKind::CliView,
+        _ => ViewKind::StructuredView,
+    }
+}
+
+struct ViewInput<'a> {
     unchanged: bool,
-    replaced: Option<&str>,
-    summary_kind: &str,
+    replaced: Option<&'a str>,
+    summary_kind: &'a str,
+    family: &'a str,
+    label: &'a str,
+    argv: &'a [String],
     raw_bytes: u64,
     shown: u64,
-) -> ViewKind {
-    if unchanged {
+}
+
+fn classify_view(input: &ViewInput<'_>) -> ViewKind {
+    if input.unchanged {
         ViewKind::Unchanged
-    } else if replaced.is_some() {
-        match summary_kind {
+    } else if input.family.starts_with("exec ") {
+        ViewKind::ExecScript
+    } else if input.replaced.is_some() {
+        match input.summary_kind {
             "tests" => ViewKind::TestSummary,
             "diff" => ViewKind::DiffSummary,
             "plan" => ViewKind::PlanSummary,
-            _ => ViewKind::StructuredView,
+            "lint" => ViewKind::LintReport,
+            "search" => ViewKind::SearchReport,
+            "listing" => ViewKind::ListingReport,
+            "inventory" => ViewKind::InventoryView,
+            _ => classify_replaced_by_command(input.argv, input.label),
         }
-    } else if shown < raw_bytes {
+    } else if input.shown < input.raw_bytes {
         ViewKind::ClippedPreview
     } else {
         ViewKind::Verbatim
@@ -160,6 +295,8 @@ struct StatsRecord {
     family: String,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    argv: Vec<String>,
     #[serde(default)]
     unchanged: bool,
     #[serde(default)]
@@ -236,11 +373,23 @@ fn is_valid_stats_label(label: &str) -> bool {
     match (parts.next(), parts.next(), parts.next()) {
         (None, None, None) => {}
         (Some(sub), None, None) if is_subword(sub) => {}
+        (Some("deps.tree" | "deps.get"), None, None) if program == "mix" => {}
         (Some("-m"), Some("pytest" | "unittest"), None)
             if matches!(program, "python" | "python3") => {}
-        (Some("get"), Some(resource), None) if program == "kubectl" && is_subword(resource) => {}
+        (Some("get"), Some(resource), None)
+            if matches!(program, "kubectl" | "oc") && is_subword(resource) => {}
+        (Some("top"), Some("pods" | "nodes"), None) if matches!(program, "kubectl" | "oc") => {}
         (Some("compose"), Some(sub), None)
             if matches!(program, "docker" | "podman") && is_subword(sub) => {}
+        (Some("deny"), Some("check"), None) if program == "cargo" => {}
+        (Some("build"), Some("test"), None) if program == "zig" => {}
+        (Some("package"), Some("show-dependencies"), None) if program == "swift" => {}
+        (Some("list"), Some("package"), None) if program == "dotnet" => {}
+        (Some("worktree"), Some("list"), None)
+        | (Some("submodule"), Some("status"), None)
+        | (Some("stash"), Some("list"), None)
+            if program == "git" => {}
+        (Some("show"), Some("--tree"), None) if matches!(program, "poetry" | "composer") => {}
         _ => return false,
     }
     crate::discover::sanitize_discover_label(label.to_owned()) == label
@@ -310,6 +459,8 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
                 footer_bytes,
                 completed_ms,
                 family,
+                label,
+                argv,
                 unchanged,
                 found,
                 replaced,
@@ -346,6 +497,8 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
                                 record.footer_bytes,
                                 completed,
                                 family,
+                                record.label,
+                                record.argv,
                                 record.unchanged,
                                 record.redaction.map_or(0, |found| found.count),
                                 record.replaced,
@@ -371,6 +524,8 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
                         0,
                         millis(modified),
                         "unknown".into(),
+                        String::new(),
+                        Vec::new(),
                         false,
                         0,
                         None,
@@ -395,13 +550,16 @@ fn collect_stats(states: &[&Path], since: u64) -> Result<StatsData> {
             replayed.add(later);
             unredacted += c.unredacted;
 
-            let view = classify_view(
+            let view = classify_view(&ViewInput {
                 unchanged,
-                replaced.as_deref(),
-                &summary_kind,
+                replaced: replaced.as_deref(),
+                summary_kind: &summary_kind,
+                family: &family,
+                label: &label,
+                argv: &argv,
                 raw_bytes,
                 shown,
-            );
+            });
             let v = &mut view_accums[view.index()];
             v.runs += 1;
             v.totals.add(raw_bytes, shown, later);
@@ -717,7 +875,7 @@ pub fn stats(workspace: &Workspace, days: u64, as_json: bool, sessions: bool) ->
             for d in data.timeline.values() {
                 let t = &d.totals;
                 let bar = t.net_saved_bytes.max(0) as u64;
-                let width = (bar * 20).div_ceil(peak) as usize;
+                let width = bar.saturating_mul(20).div_ceil(peak).min(20) as usize;
                 let row = format!(
                     "  {}  {:>4} run(s)  {:>9} → {:<9} {:>5.1}%  net {:>6.1}%  {}",
                     d.date,
@@ -1055,8 +1213,7 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
             used_ms: now_ms(),
         });
     }
-    let mut outlines = OutlinesSummary::default();
-    let mut deltas = DeltasSummary::default();
+    let mut all_activity = Activity::default();
     let mut observations = ObservationsSummary::default();
     let mut recalls = ArchiveRecalls::default();
     let mut proxy_all = ProxyAllSummary::default();
@@ -1083,8 +1240,11 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
                 || Workspace::discover(Some(&entry.root))
                     .ok()
                     .is_some_and(|project| {
-                        outlines_summary(&project).views > 0
-                            || deltas_summary(&project).views > 0
+                        let activity: Activity =
+                            get(&project.state.join("activity.json")).unwrap_or_default();
+                        OutlinesSummary::from_activity(&activity.outlines).views > 0
+                            || DeltasSummary::from_activity(&activity.deltas).views > 0
+                            || activity.graph.calls > 0
                             || observations_summary(&project).archived_results > 0
                             || proxy_has_requests(&project, since)
                     })
@@ -1098,8 +1258,9 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
             continue;
         };
         if has_activity {
-            outlines.add(&outlines_summary(&project));
-            deltas.add(&deltas_summary(&project));
+            let project_activity: Activity =
+                get(&project.state.join("activity.json")).unwrap_or_default();
+            all_activity.include_worktree(&project_activity);
         }
         if has_observations {
             observations.add(&observations_summary(&project));
@@ -1153,6 +1314,9 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
             .cloned()
             .unwrap_or_else(|| key.to_path_buf())
     };
+    let outlines = OutlinesSummary::from_activity(&all_activity.outlines);
+    let deltas = DeltasSummary::from_activity(&all_activity.deltas);
+    let graph = &all_activity.graph;
     let agy = crate::agy_sessions::stats_all(&agy_roots, since);
     if matches.is_present("json") {
         let repositories: Vec<_> = groups
@@ -1185,6 +1349,7 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
             "estimate_by_content": total.estimate.json(),
             "changed_since_read": deltas.json(),
             "source_outlines": outlines.json(),
+            "graph": graph.json(),
             "observations": observations.json(&recalls),
             "archive_recalls": recalls.json(),
             "repositories": repositories,
@@ -1245,6 +1410,10 @@ pub fn stats_all(matches: &ArgMatches, workspace: &Workspace, days: u64) -> Resu
     if outlines.views > 0 {
         separate(!groups.is_empty());
         println!("{}", outlines.line());
+    }
+    if graph.calls > 0 {
+        separate(!groups.is_empty());
+        println!("{}", graph.line());
     }
     if proxy_all.requests > 0 {
         separate(!groups.is_empty());
@@ -1869,5 +2038,495 @@ mod tests {
                 ("legacy", 1, 0),
             ]
         );
+    }
+
+    #[test]
+    fn view_classification_accounts_for_all_modern_views_and_preserves_conservation() {
+        let (_dir, ws) = temp_workspace();
+        let runs_dir = ws.state.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let now = now_ms();
+        let since = now.saturating_sub(7 * 86_400_000);
+
+        let write_run = |id: &str,
+                         family: &str,
+                         label: &str,
+                         argv: &[&str],
+                         raw: u64,
+                         preview: usize,
+                         unchanged: bool,
+                         replaced: Option<&str>,
+                         summary_kind: &str| {
+            let d = runs_dir.join(id);
+            fs::create_dir_all(&d).unwrap();
+            let mut rec = serde_json::json!({
+                "id": id,
+                "status": 0,
+                "raw_bytes": raw,
+                "preview_bytes": preview,
+                "footer_bytes": 0,
+                "completed_ms": now - 1_000,
+                "family": family,
+                "label": label,
+                "argv": argv,
+                "unchanged": unchanged,
+                "summary": { "kind": summary_kind },
+                "diagnostics": [],
+                "source_digests": {},
+            });
+            if let Some(r) = replaced {
+                rec["replaced"] = serde_json::json!(r);
+            }
+            fs::write(d.join("record.json"), rec.to_string()).unwrap();
+            fs::write(d.join("stdout"), "INFO: sample output line\n".repeat(12)).unwrap();
+            fs::write(d.join("stderr"), "").unwrap();
+        };
+
+        // Cover every single ViewKind variant without collapsing structured views together.
+        write_run(
+            "run-lint",
+            "tflint",
+            "tflint",
+            &["tflint"],
+            5_000,
+            500,
+            false,
+            Some("both"),
+            "lint",
+        );
+        write_run(
+            "run-lintclean",
+            "cargo",
+            "cargo clippy",
+            &["cargo", "clippy"],
+            3_000,
+            100,
+            false,
+            Some("both"),
+            "",
+        );
+        write_run(
+            "run-tests",
+            "bazel test",
+            "bazel test",
+            &["bazel", "test", "//..."],
+            8_000,
+            900,
+            false,
+            Some("both"),
+            "tests",
+        );
+        write_run(
+            "run-diff",
+            "git diff",
+            "git diff",
+            &["git", "diff"],
+            6_000,
+            800,
+            false,
+            Some("stdout"),
+            "diff",
+        );
+        write_run(
+            "run-lockdiff",
+            "git diff",
+            "git diff",
+            &["git", "diff", "Cargo.lock"],
+            4_000,
+            400,
+            false,
+            Some("stdout"),
+            "",
+        );
+        write_run(
+            "run-plan",
+            "terraform plan",
+            "terraform plan",
+            &["terraform", "plan"],
+            7_000,
+            700,
+            false,
+            Some("stdout"),
+            "plan",
+        );
+        write_run(
+            "run-search",
+            "rg",
+            "rg",
+            &["rg", "needle", "src"],
+            5_500,
+            600,
+            false,
+            Some("stdout"),
+            "search",
+        );
+        write_run(
+            "run-listing",
+            "find",
+            "find",
+            &["find", "src"],
+            4_500,
+            500,
+            false,
+            Some("stdout"),
+            "listing",
+        );
+        write_run(
+            "run-inventory",
+            "kubectl get",
+            "kubectl get pods",
+            &["kubectl", "get", "pods"],
+            4_200,
+            500,
+            false,
+            Some("stdout"),
+            "inventory",
+        );
+        write_run(
+            "run-deptree1",
+            "other",
+            "poetry show --tree",
+            &["poetry", "show", "--tree"],
+            9_000,
+            1_000,
+            false,
+            Some("stdout"),
+            "",
+        );
+        // Label fallback when argv is withheld (empty).
+        write_run(
+            "run-deptree2",
+            "other",
+            "mix deps.tree",
+            &[],
+            5_000,
+            700,
+            false,
+            Some("stdout"),
+            "",
+        );
+        write_run(
+            "run-logview",
+            "docker logs",
+            "docker logs",
+            &["docker", "logs", "api"],
+            12_000,
+            1_200,
+            false,
+            Some("both"),
+            "",
+        );
+        write_run(
+            "run-buildkit",
+            "docker build",
+            "docker build",
+            &["docker", "build", "."],
+            15_000,
+            1_500,
+            false,
+            Some("both"),
+            "",
+        );
+        write_run(
+            "run-cliview1",
+            "other",
+            "kubectl top pods",
+            &["kubectl", "top", "pods"],
+            3_500,
+            400,
+            false,
+            Some("stdout"),
+            "",
+        );
+        write_run(
+            "run-cliview2",
+            "git",
+            "git worktree list",
+            &["git", "worktree", "list"],
+            2_500,
+            300,
+            false,
+            Some("stdout"),
+            "",
+        );
+        write_run(
+            "run-structured",
+            "other",
+            "jq",
+            &["jq", ".", "data.json"],
+            6_500,
+            1_000,
+            false,
+            Some("stdout"),
+            "",
+        );
+        write_run(
+            "run-exec",
+            "exec python3",
+            "exec python3",
+            &["python3", "-c", "print(1)"],
+            2_000,
+            400,
+            false,
+            None,
+            "",
+        );
+        write_run(
+            "run-unchanged",
+            "cargo test",
+            "cargo test",
+            &["cargo", "test"],
+            3_000,
+            120,
+            true,
+            Some("both"),
+            "tests",
+        );
+        write_run(
+            "run-preview",
+            "other",
+            "cat",
+            &["cat", "README.md"],
+            3_200,
+            1_200,
+            false,
+            None,
+            "",
+        );
+        write_run(
+            "run-verbatim",
+            "other",
+            "echo",
+            &["echo", "ok"],
+            80,
+            80,
+            false,
+            None,
+            "",
+        );
+
+        let data = collect_stats(&[&ws.state], since).unwrap();
+        assert_eq!(data.count, 20);
+        assert_eq!(data.views.len(), ViewKind::COUNT);
+
+        let by_kind: BTreeMap<&str, &ViewStats> = data.views.iter().map(|v| (v.kind, v)).collect();
+        for kind in ViewKind::ALL {
+            assert!(
+                by_kind.contains_key(kind.key()),
+                "missing view kind {:?} in {:?}",
+                kind.key(),
+                by_kind.keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(by_kind["lint"].runs, 2);
+        assert_eq!(by_kind["diff"].runs, 2);
+        assert_eq!(by_kind["deptree"].runs, 2);
+        assert_eq!(by_kind["cli_view"].runs, 2);
+        assert_eq!(by_kind["logview"].runs, 1);
+        assert_eq!(by_kind["buildkit"].runs, 1);
+        assert_eq!(by_kind["exec"].runs, 1);
+        assert_eq!(by_kind["structured"].runs, 1);
+
+        // Exact conservation across all views.
+        assert_eq!(data.views.iter().map(|v| v.runs).sum::<u64>(), data.count);
+        assert_eq!(
+            data.views
+                .iter()
+                .map(|v| v.totals.net_saved_bytes)
+                .sum::<i64>(),
+            data.totals.net_saved_bytes
+        );
+
+        // JSON schema stability and token estimate labeling.
+        let activity = Activity::default();
+        let recalls = ArchiveRecalls::default();
+        let json = build_stats_json(
+            &ws,
+            data,
+            &activity,
+            &recalls,
+            None,
+            None,
+            None,
+            None,
+            &OutlinesSummary::default(),
+            &DeltasSummary::default(),
+            &ObservationsSummary::default(),
+        );
+        assert_eq!(json["runs"], 20);
+        assert_eq!(json["views"].as_array().unwrap().len(), ViewKind::COUNT);
+        assert_eq!(json["token_estimate"], tokens_core::method());
+        assert!(json["estimated_tokens_net_saved"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn stats_edge_cases_empty_archive_single_day_and_negative_net_savings() {
+        // 1. Empty archive without `.justless/` produces clean zeros and valid JSON.
+        let (_dir, empty_ws) = temp_workspace();
+        let now = now_ms();
+        let empty = collect_stats(&[&empty_ws.state], now.saturating_sub(86_400_000)).unwrap();
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.totals.raw_bytes, 0);
+        assert_eq!(empty.totals.net_saved_bytes, 0);
+        assert!(empty.views.is_empty());
+        assert!(empty.commands.is_empty());
+        assert!(empty.timeline.is_empty());
+        let empty_json = build_stats_json(
+            &empty_ws,
+            empty,
+            &Activity::default(),
+            &ArchiveRecalls::default(),
+            None,
+            None,
+            None,
+            None,
+            &OutlinesSummary::default(),
+            &DeltasSummary::default(),
+            &ObservationsSummary::default(),
+        );
+        assert_eq!(empty_json["runs"], 0);
+        assert_eq!(empty_json["net_saved_bytes"], 0);
+        assert_eq!(empty_json["estimated_tokens_net_saved"], 0);
+        assert_eq!(empty_json["views"], json!([]));
+        assert_eq!(empty_json["days"], json!([]));
+
+        // 2. Single-day (`--days 1`) timeline filter + negative net savings from full replay & growth.
+        let (_dir2, ws) = temp_workspace();
+        let runs_dir = ws.state.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let write_run =
+            |id: &str, family: &str, completed_ms: u64, raw: u64, preview: usize, footer: usize| {
+                let d = runs_dir.join(id);
+                fs::create_dir_all(&d).unwrap();
+                let rec = serde_json::json!({
+                    "id": id,
+                    "status": 0,
+                    "raw_bytes": raw,
+                    "preview_bytes": preview,
+                    "footer_bytes": footer,
+                    "completed_ms": completed_ms,
+                    "family": family,
+                    "diagnostics": [],
+                    "source_digests": {},
+                });
+                fs::write(d.join("record.json"), rec.to_string()).unwrap();
+                fs::write(d.join("stdout"), "line\n".repeat(40)).unwrap();
+                fs::write(d.join("stderr"), "").unwrap();
+                d
+            };
+
+        // Recent run whose full replay exceeds initial savings -> net = 2_000 - 500 - 2_000 = -500.
+        let r1 = write_run("run-neg1", "cargo test", now - 1_000, 2_000, 450, 50);
+        recall(&r1, Retrieval::Full, Some(2_000));
+        // Older run (4 days ago) whose preview+footer grew past raw -> net = 100 - 180 = -80.
+        write_run(
+            "run-old1",
+            "git status",
+            now.saturating_sub(4 * 86_400_000),
+            100,
+            100,
+            80,
+        );
+
+        let one_day_since = now.saturating_sub(86_400_000);
+        let data = collect_stats(&[&ws.state], one_day_since).unwrap();
+        assert_eq!(data.count, 2);
+        assert_eq!(data.totals.net_saved_bytes, -580);
+        assert!(data.estimate.net_tokens() < 0);
+        // Only the recent run falls inside the 1-day timeline window.
+        assert_eq!(data.timeline.len(), 1);
+        let only_day = data.timeline.values().next().unwrap();
+        assert_eq!(only_day.runs, 1);
+        assert_eq!(only_day.totals.net_saved_bytes, -500);
+        let git_cmd = data
+            .commands
+            .iter()
+            .find(|c| c.family == "git status")
+            .unwrap();
+        assert_eq!(git_cmd.grown_runs, 1);
+        assert_eq!(git_cmd.totals.net_saved_bytes, -80);
+
+        let json = build_stats_json(
+            &ws,
+            data,
+            &Activity::default(),
+            &ArchiveRecalls::default(),
+            None,
+            None,
+            None,
+            None,
+            &OutlinesSummary::default(),
+            &DeltasSummary::default(),
+            &ObservationsSummary::default(),
+        );
+        assert_eq!(json["net_saved_bytes"], -580);
+        assert!(json["net_saved_percent"].as_f64().unwrap() < 0.0);
+        assert!(json["estimated_tokens_net_saved"].as_i64().unwrap() < 0);
+        assert_eq!(json["days"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn display_command_supports_wave_10_to_25_labels_and_graph_aggregates_all_commands() {
+        for (family, label, expected) in [
+            ("other", "mix deps.tree", "mix deps.tree"),
+            ("other", "mix deps.get", "mix deps.get"),
+            ("cargo", "cargo deny check", "cargo deny check"),
+            ("other", "zig build test", "zig build test"),
+            ("other", "zig test", "zig test"),
+            (
+                "other",
+                "swift package show-dependencies",
+                "swift package show-dependencies",
+            ),
+            ("other", "dotnet list package", "dotnet list package"),
+            ("git", "git worktree list", "git worktree list"),
+            ("git", "git submodule status", "git submodule status"),
+            ("git", "git stash list", "git stash list"),
+            ("other", "poetry show --tree", "poetry show --tree"),
+            ("other", "composer show --tree", "composer show --tree"),
+            ("other", "kubectl top pods", "kubectl top pods"),
+            ("other", "kubectl top nodes", "kubectl top nodes"),
+            ("other", "oc top pods", "oc top pods"),
+            ("other", "bazel test", "bazel test"),
+            ("other", "rails test", "rails test"),
+            ("other", "tflint", "tflint"),
+            ("other", "bandit", "bandit"),
+            ("other", "semgrep", "semgrep"),
+            ("other", "helm lint", "helm lint"),
+            ("other", "oxlint", "oxlint"),
+        ] {
+            assert_eq!(
+                display_command(family, label),
+                expected,
+                "family={family:?} label={label:?}"
+            );
+        }
+
+        // Verify code-graph aggregation across worktrees/projects accounts for all graph commands.
+        let (_d1, ws1) = temp_workspace();
+        let (_d2, ws2) = temp_workspace();
+        ws1.prepare_state().unwrap();
+        ws2.prepare_state().unwrap();
+        record_graph_use(&ws1, "review", 1_000, 10_000);
+        record_graph_use(&ws1, "pack", 1_500, 15_000);
+        record_graph_use(&ws1, "lookup", 500, 5_000);
+        record_graph_use(&ws2, "path", 400, 4_000);
+        record_graph_use(&ws2, "map", 800, 8_000);
+        record_graph_use(&ws2, "query", 300, 3_000);
+
+        let mut combined: Activity = get(&ws1.state.join("activity.json")).unwrap_or_default();
+        let other: Activity = get(&ws2.state.join("activity.json")).unwrap_or_default();
+        combined.include_worktree(&other);
+
+        assert_eq!(combined.graph.calls, 6);
+        assert_eq!(combined.graph.shown_bytes, 4_500);
+        assert_eq!(combined.graph.referenced_file_bytes, 45_000);
+        assert_eq!(combined.graph.net_saved_bytes(), 40_500);
+        for cmd in ["review", "pack", "lookup", "path", "map", "query"] {
+            assert_eq!(combined.graph.by_command.get(cmd), Some(&1), "{cmd}");
+        }
+        let line = combined.graph.line();
+        assert!(line.contains("Code graph: 6 call(s)"), "{line}");
+        assert!(line.contains("estimated at"), "{line}");
     }
 }

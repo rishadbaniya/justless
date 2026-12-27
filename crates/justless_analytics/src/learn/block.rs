@@ -517,6 +517,11 @@ fn merge(
         if state.dismissed.contains(&proposal.id) {
             continue;
         }
+        if !super::privacy::safe_rule_text(&proposal.text)
+            || justless_core::redact::finds_secret(&proposal.text)
+        {
+            continue;
+        }
         if proposal.machine && !machine {
             change.machine.push(proposal.id.clone());
             continue;

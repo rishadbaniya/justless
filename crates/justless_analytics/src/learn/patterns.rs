@@ -24,6 +24,8 @@ const MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
 // GNU make reads GNUmakefile, makefile, then Makefile. Makefile comes before makefile
 // here so a case-insensitive file system reports the usual spelling.
 const MAKEFILES: [&str; 3] = ["GNUmakefile", "Makefile", "makefile"];
+const BAZEL_WORKSPACES: [&str; 3] = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"];
+const RAKEFILES: [&str; 4] = ["Rakefile", "rakefile", "Rakefile.rb", "rakefile.rb"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
@@ -349,10 +351,18 @@ enum Hit {
     NoTerraformConfig,
     NoDockerfile,
     NoChartYaml,
+    NoBazelWorkspace,
+    NoBuildZig,
+    NoRakefile,
+    NoGemfile,
     CargoPackage(String),
     CargoTarget(&'static str, String),
     NoSuchCommand(String),
     MissingScript(String),
+    BazelTarget(String),
+    ZigStep(String),
+    RakeTask(String),
+    DockerTarget(String),
     UnknownOption(String),
     RequiredOption(String),
     TestPath(String),
@@ -366,7 +376,11 @@ enum Hit {
     TerraformStateLock,
     TerraformWorkspace(String),
     TerraformWorkspaceError,
+    TflintInit,
     HelmDeps,
+    CargoDenyFetch,
+    BundleInstall,
+    BundlerExec,
     KubectlNotFound,
     KubectlEmptyNamespace(String),
     KubectlContext,
@@ -391,6 +405,10 @@ impl Hit {
             Self::NoTerraformConfig => Some(".tf"),
             Self::NoDockerfile => Some("Dockerfile"),
             Self::NoChartYaml => Some("Chart.yaml"),
+            Self::NoBazelWorkspace => Some("MODULE.bazel"),
+            Self::NoBuildZig => Some("build.zig"),
+            Self::NoRakefile => Some("Rakefile"),
+            Self::NoGemfile => Some("Gemfile"),
             _ => None,
         }
     }
@@ -403,6 +421,72 @@ enum Sig {
     CargoTarget,
     GitOption,
     Getopt,
+    ShortFlag,
+}
+
+static LINE_NOISE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?m)^(?:",
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?\s+",
+        r"|(?:\(\d{2}:\d{2}:\d{2}\)|\[\d{2}:\d{2}:\d{2}\])\s+",
+        r"|#\d+\s+(?:\d+(?:\.\d+)?\s+|\[[^\]]+\]\s+)?",
+        r"|[│┃]\s+",
+        r")+",
+    ))
+    .expect("line noise prefix pattern")
+});
+
+static EPHEMERAL_DIR_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:",
+        r"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T/[^/\s]+/",
+        r"|(?:/private)?/var/tmp/_bazel_[^/\s]+/[0-9a-f]{16,}/execroot/[^/\s]+/",
+        r"|/home/[^/\s]+/\.cache/bazel/_bazel_[^/\s]+/[0-9a-f]{16,}/execroot/[^/\s]+/",
+        r"|/(?:private/)?(?:var/)?tmp/[^/\s]+/",
+        r")",
+    ))
+    .expect("ephemeral dir prefix pattern")
+});
+
+static TRAILING_LINE_COL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\.[a-z0-9]{1,8}):\d+(?::\d+)?$").expect("trailing line col pattern")
+});
+
+/// Strip volatile BuildKit step numbers, timestamps, Bazel clock stamps, and
+/// Terraform box-drawing gutters from the start of lines before matching
+/// signatures, so recurring failures cluster cleanly across runs.
+fn normalize_error_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('#')
+        || text.contains('│')
+        || text.contains('┃')
+        || text.contains('(')
+        || text.contains('[')
+        || text.contains('T')
+    {
+        LINE_NOISE_PREFIX.replace_all(text, "")
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Normalize a captured test file path by stripping ephemeral temp/Bazel
+/// execroot prefixes and volatile trailing `:line[:col]` decorations.
+fn normalize_test_path(raw: String) -> Hit {
+    let trimmed = raw.trim().trim_matches(['\'', '"', '`']);
+    let without_tmp = EPHEMERAL_DIR_PREFIX.replace(trimmed, "");
+    let cleaned = TRAILING_LINE_COL.replace(without_tmp.as_ref(), "$1");
+    Hit::TestPath(cleaned.into_owned())
+}
+
+/// Normalize a Bazel target or package label (`@//pkg:target` / `//pkg:target`
+/// -> `pkg:target`, stripping volatile repo prefixes and trailing punctuation).
+fn normalize_bazel_target(raw: String) -> Hit {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['\'', '"', '`'])
+        .trim_start_matches('@')
+        .trim_start_matches("//");
+    Hit::BazelTarget(trimmed.to_owned())
 }
 
 static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
@@ -446,7 +530,15 @@ static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
             Plain(NoDockerfile),
         ),
         (r"Chart\.yaml file is missing", Plain(NoChartYaml)),
-        // cargo & git targets / subcommands [here]
+        // bazel / zig / rails / rake / bundler [source]
+        (
+            r"is only supported from within a workspace",
+            Plain(NoBazelWorkspace),
+        ),
+        (r"no build\.zig file found", Plain(NoBuildZig)),
+        (r"No Rakefile found", Plain(NoRakefile)),
+        (r"Could not locate Gemfile", Plain(NoGemfile)),
+        // cargo, git, bazel, zig, rake, docker targets / subcommands [here/source]
         (
             r"package ID specification `([^`]+)` did not match any packages",
             Capture(CargoPackage),
@@ -454,6 +546,16 @@ static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
         (
             r"no (bin|test|example|bench) target named `([^`]+)`",
             Sig::CargoTarget,
+        ),
+        (
+            r"(?:no such target|no such package)\s+['\x22]([^'\x22]+)['\x22]",
+            Capture(normalize_bazel_target),
+        ),
+        (r"no step named '([^']+)'", Capture(ZigStep)),
+        (r"Don't know how to build task '([^']+)'", Capture(RakeTask)),
+        (
+            r#"target stage "([^"]+)" could not be found"#,
+            Capture(DockerTarget),
         ),
         (r"no such command: `([^`]+)`", Capture(NoSuchCommand)),
         (
@@ -471,7 +573,7 @@ static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
             Capture(MissingScript),
         ),
         (r#"Script not found "([^"\s]+)""#, Capture(MissingScript)),
-        // clap 4, clap 3, git, BSD/GNU, argparse/pytest unknown options [here]
+        // clap 4, clap 3, git, Commander/Mocha, Cobra, Click, Bazel, Zig, BSD/GNU, argparse/pytest unknown options [here/source]
         (r"unexpected argument '([^']+)' found", Capture(opt)),
         (
             r"Found argument '([^']+)' which wasn't expected",
@@ -479,22 +581,53 @@ static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
         ),
         (r"unrecognized argument: (\S+)", Capture(opt)),
         (r"unrecognized option [`']([^']+)'", Capture(opt)),
+        (
+            r"(?i)unrecognized option:\s*'?(--?[A-Za-z0-9_=-]+)'?",
+            Capture(opt),
+        ),
         (r"unrecognized arguments: (\S+)", Capture(opt)),
         (r"unknown (option|switch) [`']([^']+)'", GitOption),
+        (r"unknown flag:\s*(--?[A-Za-z0-9_=-]+)", Capture(opt)),
+        (r"unknown shorthand flag:\s*'([^'\s])'", ShortFlag),
+        (r"No such option:\s*(--?[A-Za-z0-9_=-]+)", Capture(opt)),
         (
             r"(?:invalid option -- '?(.)'?|illegal option -- (.))",
             Getopt,
         ),
-        // argparse / pytest / node --test [here/source]
+        // argparse / Click / pytest / node --test / mocha / minitest / zig [here/source]
         (
             r"the following arguments are required: (--?[\w-]+)",
             Capture(RequiredOption),
         ),
         (
-            r"^ERROR: (?:file or directory not found|not found): (\S+)",
-            Capture(TestPath),
+            r#"Missing option ['"](--?[A-Za-z0-9_-]+)['"]"#,
+            Capture(RequiredOption),
         ),
-        (r"^Could not find '([^']+)'", Capture(TestPath)),
+        (
+            r"^ERROR: (?:file or directory not found|not found): (\S+)",
+            Capture(normalize_test_path),
+        ),
+        (r"^Could not find '([^']+)'", Capture(normalize_test_path)),
+        (
+            r#"No test files found:\s*"([^"]+)""#,
+            Capture(normalize_test_path),
+        ),
+        (
+            r"Could not find any test files matching pattern:\s*(\S+)",
+            Capture(normalize_test_path),
+        ),
+        (
+            r"unable to open '([^']+\.zig(?::\d+(?::\d+)?)?)':\s*FileNotFound",
+            Capture(normalize_test_path),
+        ),
+        (
+            r"cannot load such file -- (\S+?_test\.rb)\b",
+            Capture(normalize_test_path),
+        ),
+        (
+            r"No such file or directory @ rb_sysopen - (\S+\.rb(?::\d+(?::\d+)?)?)",
+            Capture(normalize_test_path),
+        ),
         // npm / corepack [here/source]
         (
             r#"Unsupported URL Type "workspace:""#,
@@ -538,6 +671,23 @@ static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
             r#"(?:currently selected workspace|not allowed in the "default" workspace|cannot be used with the "default" workspace)"#,
             Plain(TerraformWorkspaceError),
         ),
+        // tflint / cargo-deny / bundler [source]
+        (
+            r#"(?:Did you run "tflint --init"\?|Failed to initialize plugins)"#,
+            Plain(TflintInit),
+        ),
+        (
+            r"(?:(?:failed|unable) to (?:load|find) advisory database|advisory database .* not found)",
+            Plain(CargoDenyFetch),
+        ),
+        (
+            r"(?:Run `bundle install` to install missing gems|Could not find .* in locally installed gems)",
+            Plain(BundleInstall),
+        ),
+        (
+            r"You have already activated .+, but your Gemfile requires",
+            Plain(BundlerExec),
+        ),
         // helm / kubectl [source]
         (
             r"(?:found in Chart\.yaml, but missing in charts/|helm dependency (?:update|build)|Chart\.lock is out of sync)",
@@ -562,7 +712,7 @@ static SIGNATURES: LazyLock<Vec<(Regex, Sig)>> = LazyLock::new(|| {
             Plain(DockerBuildx),
         ),
         (
-            r"(?:ERROR: failed to solve:|ERROR: failed to build:|failed to compute cache key:|invalid reference format|missing build-arg|required build arg)",
+            r#"(?:ERROR: failed to solve:|ERROR: failed to build:|failed to compute cache key:|invalid reference format|missing build-arg|required build arg|Error:\s+building at STEP\s+"|did not complete successfully:\s*exit code:\s*[1-9]\d*)"#,
             Plain(DockerBuildFailed),
         ),
         // uv / python / pnpm [source/here]
@@ -614,6 +764,15 @@ static SIGNALS: LazyLock<Regex> = LazyLock::new(|| {
         "Dockerfile path",
         "Chart.yaml",
         "Chart.lock",
+        "within a workspace",
+        "build.zig",
+        "No Rakefile found",
+        "Could not locate Gemfile",
+        "no such target",
+        "no such package",
+        "no step named",
+        "Don't know how to build task",
+        "target stage",
         "did not match any packages",
         "target named",
         "no such command",
@@ -624,12 +783,29 @@ static SIGNALS: LazyLock<Regex> = LazyLock::new(|| {
         "which wasn't expected",
         "unrecognized argument",
         "unrecognized option",
+        "Unrecognized option",
         "unknown option",
         "unknown switch",
+        "unknown flag",
+        "unknown shorthand flag",
+        "No such option",
+        "Missing option",
         "invalid option",
         "illegal option",
         "arguments are required",
         "Could not find",
+        "No test files found",
+        "unable to open",
+        "cannot load such file",
+        "rb_sysopen",
+        "tflint --init",
+        "Failed to initialize plugins",
+        "advisory database",
+        "bundle install",
+        "locally installed gems",
+        "your Gemfile requires",
+        "building at STEP",
+        "did not complete successfully",
         "Unsupported URL Type",
         "is configured to use",
         "pub get",
@@ -693,6 +869,8 @@ fn hits(text: &str) -> Vec<Hit> {
     if !may_signal(text) {
         return Vec::new();
     }
+    let normalized = normalize_error_text(text);
+    let text = normalized.as_ref();
     let mut hits = Vec::new();
     let mut add = |hit: Hit| {
         if !hits.contains(&hit) {
@@ -729,8 +907,13 @@ fn hits(text: &str) -> Vec<Hit> {
             }
             Sig::GitOption => {
                 for captures in pattern.captures_iter(text) {
-                    let dashes = if &captures[1] == "switch" { "-" } else { "--" };
-                    add(Hit::UnknownOption(format!("{dashes}{}", &captures[2])));
+                    let raw = &captures[2];
+                    if raw.starts_with('-') {
+                        add(Hit::UnknownOption(option_name(raw)));
+                    } else {
+                        let dashes = if &captures[1] == "switch" { "-" } else { "--" };
+                        add(Hit::UnknownOption(format!("{dashes}{raw}")));
+                    }
                 }
             }
             Sig::Getopt => {
@@ -740,6 +923,14 @@ fn hits(text: &str) -> Vec<Hit> {
                         .or(captures.get(2))
                         .map_or("", |m| m.as_str());
                     // `-- '-'` cannot name the flag.
+                    if c != "-" && !c.is_empty() {
+                        add(Hit::UnknownOption(format!("-{c}")));
+                    }
+                }
+            }
+            Sig::ShortFlag => {
+                for captures in pattern.captures_iter(text) {
+                    let c = &captures[1];
                     if c != "-" && !c.is_empty() {
                         add(Hit::UnknownOption(format!("-{c}")));
                     }
@@ -1057,7 +1248,13 @@ impl Builder<'_> {
         // describes another machine. `PATH` and zsh do not depend on the directory, so
         // a path outside the workspace is no reason to drop these; a missing relative
         // path needs a parsed command, whose directory is always inside the root.
-        if privacy::carries_credential(&event.raw, &event.env) {
+        if privacy::carries_credential(&event.raw, &event.env)
+            || justless_core::redact::finds_secret(&event.raw)
+            || event
+                .env
+                .iter()
+                .any(|e| justless_core::redact::finds_secret(e))
+        {
             self.credentials += 1;
             return;
         }
@@ -1224,8 +1421,20 @@ impl Builder<'_> {
             self.nested_checkout += u64::from(first);
             return;
         }
-        if privacy::unsafe_command(&event.raw, &event.env, self.root)
-            || privacy::unsafe_command(&correction.raw, &correction.env, self.root)
+        let event_raw = bazel_privacy_raw(&event.raw, event.simple());
+        let corr_raw = bazel_privacy_raw(&correction.raw, correction.simple());
+        if privacy::unsafe_command(&event_raw, &event.env, self.root)
+            || privacy::unsafe_command(&corr_raw, &correction.env, self.root)
+            || justless_core::redact::finds_secret(&event.raw)
+            || justless_core::redact::finds_secret(&correction.raw)
+            || event
+                .env
+                .iter()
+                .any(|e| justless_core::redact::finds_secret(e))
+            || correction
+                .env
+                .iter()
+                .any(|e| justless_core::redact::finds_secret(e))
         {
             self.credentials += u64::from(first);
             return;
@@ -1275,6 +1484,53 @@ impl Builder<'_> {
             );
         }
     }
+}
+
+/// Whether `word` is a workspace-local Bazel target/package label (`//pkg:target`,
+/// `//:target`, `//pkg/...`, `//...`). External repos (`@repo//...`), UNC paths
+/// without `:`, and parent traversals (`..`) are rejected.
+fn is_bazel_target_word(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix("//") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.split('/').any(|part| part == "..")
+        && !word.contains("://")
+        && (rest.contains(':') || rest == "..." || rest.ends_with("/..."))
+}
+
+/// Strip leading `//` from workspace-local Bazel targets in `bazel`/`bazelisk`
+/// commands before `privacy::unsafe_command` so Bazel labels are not mistaken
+/// for out-of-workspace filesystem paths. Every other word (including flags,
+/// credentials, and real `/abs/paths`) is passed through verbatim.
+fn bazel_privacy_raw<'a>(raw: &'a str, cmd: Option<&Cmd>) -> std::borrow::Cow<'a, str> {
+    let is_bazel = cmd.is_some_and(|c| matches!(basename(c.program()), "bazel" | "bazelisk"));
+    if !is_bazel || !raw.contains("//") {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let ws = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..ws]);
+        rest = &rest[ws..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        let trimmed = word.trim_matches(['\'', '"']);
+        if is_bazel_target_word(trimmed)
+            && let Some(pos) = word.find("//")
+        {
+            out.push_str(&word[..pos]);
+            out.push_str(&word[pos + 2..]);
+        } else {
+            out.push_str(word);
+        }
+        rest = &rest[end..];
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn thread_has(thread: &Thread, event: &Event, kind: &Hit) -> bool {
@@ -1340,7 +1596,10 @@ fn find_prereq(thread: &Thread, at: usize, hit: &Hit, f: &Cmd) -> Option<(usize,
             | Hit::TerraformInit
             | Hit::TerraformWorkspace(_)
             | Hit::TerraformWorkspaceError
+            | Hit::TflintInit
             | Hit::HelmDeps
+            | Hit::CargoDenyFetch
+            | Hit::BundleInstall
             | Hit::KubectlContext
             | Hit::DockerDaemon
             | Hit::UvSync
@@ -1383,13 +1642,21 @@ fn pair(hit: &Hit, event: &Event, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome
         | Hit::NoGoMod
         | Hit::NoPubspecYaml
         | Hit::NoTerraformConfig
-        | Hit::NoChartYaml => wrong_directory(hit, f, g),
+        | Hit::NoChartYaml
+        | Hit::NoBazelWorkspace
+        | Hit::NoBuildZig
+        | Hit::NoRakefile
+        | Hit::NoGemfile => wrong_directory(hit, f, g),
         Hit::NoDockerfile => wrong_directory(hit, f, g).or_else(|| docker_option(hit, f, g)),
         Hit::NoRule(_) => wrong_directory(hit, f, g).or_else(|| unknown_target(hit, f, g)),
         Hit::CargoPackage(_)
         | Hit::CargoTarget(..)
         | Hit::NoSuchCommand(_)
         | Hit::MissingScript(_)
+        | Hit::BazelTarget(_)
+        | Hit::ZigStep(_)
+        | Hit::RakeTask(_)
+        | Hit::DockerTarget(_)
         | Hit::TerraformWorkspace(_)
         | Hit::UvPackage(_)
         | Hit::PnpmFilter => unknown_target(hit, f, g),
@@ -1397,7 +1664,7 @@ fn pair(hit: &Hit, event: &Event, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome
         Hit::RequiredOption(flag) => missing_option(f, g, Some(flag), event),
         Hit::TestPath(path) => wrong_test_path(path, f, code, g),
         Hit::WorkspaceProtocol | Hit::Corepack(_) => wrong_package_manager(hit, f, g),
-        Hit::FlutterSdkMismatch | Hit::ModuleNotFound | Hit::DockerBuildx => {
+        Hit::FlutterSdkMismatch | Hit::ModuleNotFound | Hit::DockerBuildx | Hit::BundlerExec => {
             toolchain_wrapper(hit, f, g)
         }
         Hit::TerraformUpgrade | Hit::TerraformStateLock => terraform_option(hit, f, g),
@@ -1409,7 +1676,10 @@ fn pair(hit: &Hit, event: &Event, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome
         | Hit::DartCodegen
         | Hit::TerraformInit
         | Hit::TerraformWorkspaceError
+        | Hit::TflintInit
         | Hit::HelmDeps
+        | Hit::CargoDenyFetch
+        | Hit::BundleInstall
         | Hit::UvSync => None,
     }
 }
@@ -1563,6 +1833,49 @@ fn unknown_target(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             let (x, y, flag) = flag_of(&["-F", "--filter"])?;
             ("filter", "pnpm".to_owned(), x, y, vec![("flag", flag)])
         }
+        Hit::BazelTarget(name)
+            if matches!(program, "bazel" | "bazelisk")
+                && is_bazel_target_word(&wrong)
+                && is_bazel_target_word(&right) =>
+        {
+            let wrong_norm = wrong.trim_start_matches("//");
+            let right_norm = right.trim_start_matches("//");
+            let matches_hit = wrong_norm == *name
+                || wrong_norm.split(':').next() == Some(name.as_str())
+                || wrong_norm.strip_suffix("/...") == Some(name.as_str());
+            matches_hit.then_some(())?;
+            (
+                "bazel",
+                stem(&f.argv),
+                wrong_norm.to_owned(),
+                right_norm.to_owned(),
+                vec![],
+            )
+        }
+        Hit::ZigStep(name)
+            if program == "zig"
+                && before.get(1).map(String::as_str) == Some("build")
+                && index == 2
+                && wrong == *name =>
+        {
+            ("zig", "zig build".to_owned(), wrong, right, vec![])
+        }
+        Hit::RakeTask(name) if program == "rake" && wrong == *name => {
+            ("rake", "rake".to_owned(), wrong, right, vec![])
+        }
+        Hit::DockerTarget(name)
+            if matches!(program, "docker" | "podman") && is_docker_build(&f.argv) =>
+        {
+            let (x, y, flag) = flag_of(&["--target"])?;
+            (x == *name).then_some(())?;
+            (
+                "docker_target",
+                docker_build_stem(&f.argv),
+                x,
+                y,
+                vec![("flag", flag)],
+            )
+        }
         _ => return None,
     };
     if y.is_empty() || y.starts_with('-') {
@@ -1671,8 +1984,8 @@ fn wrong_test_path(path: &str, f: &Cmd, code: i32, g: &Cmd) -> Option<Outcome> {
     let runner = events::runner(&f.argv)?;
     let valid = match runner {
         Runner::Pytest => code == 4,
-        Runner::NodeTest => code != 0,
-        Runner::Cargo => false,
+        Runner::NodeTest | Runner::Mocha | Runner::Minitest | Runner::Zig => code != 0,
+        Runner::Cargo | Runner::Bazel => false,
     };
     if !valid || !f.same_place(g) || stem(&f.argv) != stem(&g.argv) {
         return None;
@@ -1880,6 +2193,41 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                 docker_build_stem(&f.argv),
             )
         }
+        Hit::TflintInit
+            if f_prog == "tflint"
+                && !f.argv.iter().any(|w| w == "--init")
+                && g_prog == "tflint"
+                && g_tail.contains(&"--init") =>
+        {
+            (
+                "tflint_init",
+                "tflint --init".to_owned(),
+                "tflint".to_owned(),
+            )
+        }
+        Hit::CargoDenyFetch
+            if f_prog == "cargo"
+                && f_sub == "deny"
+                && f_words.get(2).map(String::as_str) != Some("fetch")
+                && g_prog == "cargo"
+                && matches!(g_tail.as_slice(), ["deny", "fetch", ..]) =>
+        {
+            (
+                "cargo_deny_fetch",
+                "cargo deny fetch".to_owned(),
+                stem(&f.argv),
+            )
+        }
+        Hit::BundleInstall
+            if matches!(
+                f_prog,
+                "rails" | "rake" | "rspec" | "rubocop" | "ruby" | "bundle"
+            ) && !(f_prog == "bundle" && f_sub == "install")
+                && g_prog == "bundle"
+                && matches!(g_tail.as_slice(), ["install", ..]) =>
+        {
+            ("bundle_install", "bundle install".to_owned(), stem(&f.argv))
+        }
         Hit::UvSync | Hit::ModuleNotFound
             if g_prog == "uv"
                 && (basename(f.program()) == "uv"
@@ -1887,7 +2235,10 @@ fn prerequisite_step(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                         f.argv.get(1).map(String::as_str),
                         Some("sync" | "lock" | "venv")
                     )
-                    || matches!(f_prog, "python" | "python3" | "pytest" | "ruff" | "mypy")) =>
+                    || matches!(
+                        f_prog,
+                        "python" | "python3" | "pytest" | "ruff" | "mypy" | "bandit" | "semgrep"
+                    )) =>
         {
             let [action @ ("sync" | "lock"), ..] = g_tail.as_slice() else {
                 return None;
@@ -1933,8 +2284,10 @@ fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
             ("fvm", f_prog.to_owned(), format!("fvm {f_prog}"))
         }
         Hit::ModuleNotFound
-            if matches!(f_prog, "python" | "python3" | "pytest" | "ruff" | "mypy")
-                && g_prog == "uv"
+            if matches!(
+                f_prog,
+                "python" | "python3" | "pytest" | "ruff" | "mypy" | "bandit" | "semgrep"
+            ) && g_prog == "uv"
                 && g.argv.get(1).map(String::as_str) == Some("run")
                 && g.argv.len() == f.argv.len() + 2
                 && g.argv[3..] == f.argv[1..] =>
@@ -1946,6 +2299,20 @@ fn toolchain_wrapper(hit: &Hit, f: &Cmd, g: &Cmd) -> Option<Outcome> {
                     ("python", "python3") | ("python3", "python")
                 );
             same_tool.then(|| ("uv", f_prog.to_owned(), format!("uv run {inner}")))?
+        }
+        Hit::BundlerExec
+            if matches!(f_prog, "rails" | "rake" | "rspec" | "rubocop")
+                && g_prog == "bundle"
+                && g.argv.get(1).map(String::as_str) == Some("exec")
+                && g.argv.len() == f.argv.len() + 2
+                && g.argv.get(2).map(String::as_str) == Some(f_prog)
+                && g.argv[3..] == f.argv[1..] =>
+        {
+            (
+                "bundler",
+                f_prog.to_owned(),
+                format!("bundle exec {f_prog}"),
+            )
         }
         Hit::DockerBuildx
             if f_prog == "docker"
@@ -2236,6 +2603,14 @@ fn empty_run(event: &Event, f: &Cmd) -> Option<Runner> {
             Some(Runner::Cargo)
         }
         (Runner::Pytest, Status::Code(5)) => Some(Runner::Pytest),
+        (Runner::Bazel, Status::Code(4))
+            if event
+                .texts
+                .iter()
+                .any(|t| t.body.contains("No test targets were found")) =>
+        {
+            Some(Runner::Bazel)
+        }
         _ => None,
     }
 }
@@ -2245,7 +2620,9 @@ fn ran_tests(runner: Runner, event: &Event) -> bool {
         Runner::Cargo => event.tests.ran,
         // ExitCode.OK and TESTS_FAILED [source].
         Runner::Pytest => matches!(event.status, Status::Code(0 | 1)),
-        Runner::NodeTest => false,
+        // Bazel ExitCode.SUCCESS (0) and ExitCode.TESTS_FAILED (3) [source].
+        Runner::Bazel => matches!(event.status, Status::Code(0 | 3)),
+        Runner::NodeTest | Runner::Mocha | Runner::Minitest | Runner::Zig => false,
     }
 }
 
@@ -2379,6 +2756,26 @@ fn related(kind: Missing, operand: &str, failed: &Cmd, words: &[String]) -> bool
                 ],
                 "ruff" => &[&["uv", "run", "ruff"], &[".venv/bin/ruff"]],
                 "mypy" => &[&["uv", "run", "mypy"], &[".venv/bin/mypy"]],
+                "bandit" => &[
+                    &["uv", "run", "bandit"],
+                    &["poetry", "run", "bandit"],
+                    &[".venv/bin/bandit"],
+                ],
+                "semgrep" => &[
+                    &["uv", "run", "semgrep"],
+                    &["poetry", "run", "semgrep"],
+                    &[".venv/bin/semgrep"],
+                ],
+                "mocha" => &[
+                    &["npx", "mocha"],
+                    &["pnpm", "exec", "mocha"],
+                    &["yarn", "mocha"],
+                ],
+                "oxlint" => &[&["npx", "oxlint"], &["pnpm", "exec", "oxlint"]],
+                "rails" => &[&["bundle", "exec", "rails"]],
+                "rake" => &[&["bundle", "exec", "rake"]],
+                "bazel" => &[&["bazelisk"]],
+                "bazelisk" => &[&["bazel"]],
                 "flutter" => &[&["fvm", "flutter"]],
                 "dart" => &[&["fvm", "dart"]],
                 "terraform" => &[&["tofu"]],
@@ -2478,6 +2875,10 @@ const TEST_FAILED: &[&str] = &[
     "FAILED (",
     "tests failed",
     "Tests failed",
+    "tests FAILED",
+    "FAILED TO BUILD",
+    " failing",
+    "test_failure",
 ];
 
 /// A test run: a known runner, a program or subcommand named for tests, or output
@@ -2524,6 +2925,20 @@ pub fn stem(argv: &[String]) -> String {
     match events::runner(words) {
         Some(Runner::Pytest) => return "pytest".into(),
         Some(Runner::NodeTest) => return "node --test".into(),
+        Some(Runner::Mocha) => return "mocha".into(),
+        _ => {}
+    }
+    match (
+        program,
+        words.get(1).map(String::as_str),
+        words.get(2).map(String::as_str),
+    ) {
+        ("cargo", Some("deny"), Some("check")) => return "cargo deny check".into(),
+        ("zig", Some("build"), Some("test")) => return "zig build test".into(),
+        ("swift", Some("package"), Some("show-dependencies")) => {
+            return "swift package show-dependencies".into();
+        }
+        ("dotnet", Some("list"), Some("package")) => return "dotnet list package".into(),
         _ => {}
     }
     if matches!(
@@ -2607,7 +3022,7 @@ fn path_like(word: &str) -> bool {
     !word.starts_with('-')
         && (word.contains('/')
             || [
-                ".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx",
+                ".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".rb", ".zig",
             ]
             .iter()
             .any(|extension| word.ends_with(extension)))
@@ -2687,6 +3102,7 @@ pub fn scope(class: Class, slots: &BTreeMap<String, String>) -> Scope {
                 "terraform",
                 "tofu",
                 "terragrunt",
+                "tflint",
                 "kubectl",
                 "helm",
                 "docker",
@@ -2694,6 +3110,13 @@ pub fn scope(class: Class, slots: &BTreeMap<String, String>) -> Scope {
                 "flutter",
                 "dart",
                 "uv",
+                "bazel",
+                "bazelisk",
+                "zig",
+                "semgrep",
+                "bandit",
+                "rails",
+                "rake",
             ];
             let head = get("stem").split(' ').next().unwrap_or("");
             if head == "kubectl" && get("flag") == "--context" {
@@ -2843,12 +3266,16 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                     Check::Stale(format!("{} has no .tf files", get("to")))
                 };
             }
-            let names: &[&str] = if manifest == "Makefile" {
-                &MAKEFILES
-            } else {
-                std::slice::from_ref(&manifest)
+            let names: &[&str] = match manifest {
+                "Makefile" => &MAKEFILES,
+                "MODULE.bazel" => &BAZEL_WORKSPACES,
+                "Rakefile" => &RAKEFILES,
+                _ => std::slice::from_ref(&manifest),
             };
-            let upward = !matches!(manifest, "Makefile" | "Dockerfile" | "Chart.yaml");
+            let upward = !matches!(
+                manifest,
+                "Makefile" | "Dockerfile" | "Chart.yaml" | "build.zig"
+            );
             let find = |dir: &str| {
                 if upward {
                     find_upward(root, dir, names)
@@ -2936,6 +3363,112 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                 }
                 "filter" => find_upward(root, dir, &["pnpm-workspace.yaml"])
                     .map_or(Check::Unverified, Check::Verified),
+                "bazel" => {
+                    let check_target = |target: &str| -> Option<String> {
+                        let (pkg, rule) = match target.split_once(':') {
+                            Some((p, r)) => (p, Some(r)),
+                            None => (
+                                target.trim_end_matches("/...").trim_end_matches("..."),
+                                None,
+                            ),
+                        };
+                        if !pkg.is_empty()
+                            && !Path::new(pkg)
+                                .components()
+                                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                        {
+                            return None;
+                        }
+                        let (build_name, text) = ["BUILD.bazel", "BUILD"].iter().find_map(|n| {
+                            Some((
+                                *n,
+                                justless_core::text::read_regular_to_string(&at(pkg).join(n))
+                                    .ok()?,
+                            ))
+                        })?;
+                        let rel = joined(pkg, build_name);
+                        match rule {
+                            Some(r) if r != "all" => {
+                                let pat = format!(r#"name\s*=\s*["']{}["']"#, regex::escape(r));
+                                Regex::new(&pat)
+                                    .is_ok_and(|re| re.is_match(&text))
+                                    .then_some(rel)
+                            }
+                            _ => Some(rel),
+                        }
+                    };
+                    if let Some(path) = check_target(x) {
+                        Check::Stale(format!("{path} defines //{x}"))
+                    } else if let Some(path) = check_target(y) {
+                        Check::Verified(path)
+                    } else {
+                        Check::Unverified
+                    }
+                }
+                "zig" => {
+                    let Some(rel) = find_upward(root, dir, &["build.zig"]) else {
+                        return Check::Unverified;
+                    };
+                    let Ok(text) = justless_core::text::read_regular_to_string(&root.join(&rel))
+                    else {
+                        return Check::Unverified;
+                    };
+                    let defines = |step: &str| {
+                        Regex::new(&format!(r#"\.step\(\s*"{}"\s*,"#, regex::escape(step)))
+                            .is_ok_and(|re| re.is_match(&text))
+                    };
+                    if defines(x) {
+                        Check::Stale(format!("{rel} defines {x}"))
+                    } else if defines(y) {
+                        Check::Verified(rel)
+                    } else {
+                        Check::Unverified
+                    }
+                }
+                "rake" => {
+                    let Some(rel) = find_upward(root, dir, &RAKEFILES) else {
+                        return Check::Unverified;
+                    };
+                    let Ok(text) = justless_core::text::read_regular_to_string(&root.join(&rel))
+                    else {
+                        return Check::Unverified;
+                    };
+                    let defines = |task: &str| {
+                        Regex::new(&format!(
+                            r#"(?m)^\s*task\s+[:'"]{}['"]?\b"#,
+                            regex::escape(task)
+                        ))
+                        .is_ok_and(|re| re.is_match(&text))
+                    };
+                    if defines(x) {
+                        Check::Stale(format!("{rel} defines {x}"))
+                    } else if defines(y) {
+                        Check::Verified(rel)
+                    } else {
+                        Check::Unverified
+                    }
+                }
+                "docker_target" => {
+                    let rel = joined(dir, "Dockerfile");
+                    let Ok(text) = justless_core::text::read_regular_to_string(&root.join(&rel))
+                    else {
+                        return Check::Unverified;
+                    };
+                    let defines = |stage: &str| {
+                        Regex::new(&format!(
+                            r"(?im)^\s*FROM\s+.*\bAS\s+{}\b",
+                            regex::escape(stage)
+                        ))
+                        .is_ok_and(|re| re.is_match(&text))
+                    };
+                    if defines(x) {
+                        Check::Stale(format!("{rel} defines stage {x}"))
+                    } else if defines(y) {
+                        Check::Verified(rel)
+                    } else {
+                        Check::Unverified
+                    }
+                }
                 _ => Check::Unverified,
             }
         }
@@ -2952,7 +3485,12 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
             }
             let found = match stem_text.split(' ').next().unwrap_or("") {
                 "terraform" | "tofu" | "terragrunt" => find_tf_manifest(root, dir),
+                "tflint" => {
+                    find_upward(root, dir, &[".tflint.hcl"]).or_else(|| find_tf_manifest(root, dir))
+                }
                 "docker" | "podman" => find_upward(root, dir, DOCKER_MANIFESTS),
+                "bazel" | "bazelisk" => find_upward(root, dir, &BAZEL_WORKSPACES),
+                "zig" => find_upward(root, dir, &["build.zig"]),
                 _ => None,
             };
             found.map_or(Check::Unverified, Check::Verified)
@@ -3037,6 +3575,11 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                 }
                 "uv_sync" => find_upward(root, dir, &["uv.lock", "pyproject.toml"]),
                 "docker_context" => find_upward(root, dir, &DOCKER_MANIFESTS[..4]),
+                "tflint_init" => {
+                    find_upward(root, dir, &[".tflint.hcl"]).or_else(|| find_tf_manifest(root, dir))
+                }
+                "cargo_deny_fetch" => find_upward(root, dir, &["deny.toml", "Cargo.toml"]),
+                "bundle_install" => find_upward(root, dir, &["Gemfile", "Gemfile.lock"]),
                 _ => None,
             };
             found.map_or(Check::Unverified, Check::Verified)
@@ -3047,6 +3590,7 @@ pub fn check(root: &Path, env: &Env, class: Class, slots: &BTreeMap<String, Stri
                 "fvm" => find_upward(root, dir, &[".fvmrc", ".fvm/fvm_config.json"]),
                 "uv" => find_upward(root, dir, &["uv.lock", "pyproject.toml"]),
                 "buildx" => find_upward(root, dir, &DOCKER_MANIFESTS[..4]),
+                "bundler" => find_upward(root, dir, &["Gemfile.lock", "Gemfile"]),
                 _ => None,
             };
             found.map_or(Check::Unverified, Check::Verified)
@@ -3168,6 +3712,21 @@ const PREREQ_META: &[(&str, &str, &str)] = &[
         "when the environment or uv.lock is out of date",
         "uv: sync required",
     ),
+    (
+        "tflint_init",
+        "when TFLint plugins are not installed",
+        "tflint: init required",
+    ),
+    (
+        "cargo_deny_fetch",
+        "when the advisory database is missing",
+        "cargo-deny: fetch required",
+    ),
+    (
+        "bundle_install",
+        "when Bundler gems are missing or out of date",
+        "bundler: install required",
+    ),
 ];
 
 /// The rule's text from its slots, or `None` when a slot is not safe to show.
@@ -3221,10 +3780,10 @@ pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> 
             let (program, from, to, manifest) =
                 (get("program"), get("from"), get("to"), get("manifest"));
             safe(&[program, manifest]).then_some(())?;
-            let manifest_label = if manifest == ".tf" {
-                "Terraform files"
-            } else {
-                manifest
+            let manifest_label = match manifest {
+                ".tf" => "Terraform files",
+                "MODULE.bazel" => "Bazel workspace file",
+                _ => manifest,
             };
             if to.is_empty() {
                 safe(&[from]).then_some(())?;
@@ -3263,6 +3822,18 @@ pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> 
                 }
                 "script" => format!("Run `{stem} {y}`; there is no `{x}` script."),
                 "make" => format!("Run `make {y}`; there is no `{x}` target."),
+                "bazel" => format!("Use `{stem} //{y}`; there is no Bazel target `//{x}`."),
+                "zig" => format!("Run `zig build {y}`; there is no `{x}` build step."),
+                "rake" => format!("Run `rake {y}`; there is no `{x}` task."),
+                "docker_target" => {
+                    let flag = if get("flag").is_empty() {
+                        "--target"
+                    } else {
+                        get("flag")
+                    };
+                    safe(&[flag]).then_some(())?;
+                    format!("Use `{stem} {flag} {y}`; there is no build stage `{x}`.")
+                }
                 _ => format!("Use `{stem} {y}`, not `{stem} {x}`; `{stem} {x}` is not available here."),
             }
         }
@@ -3353,11 +3924,15 @@ pub fn render(class: Class, slots: &BTreeMap<String, String>, check: &Check) -> 
                 ("buildx", _) => {
                     format!("Use `{right}`, not `{wrong}`, for BuildKit features here.")
                 }
+                ("bundler", Check::Verified(detail)) => {
+                    let file = basename(detail);
+                    format!("Use `{right}`, not `{wrong}`; this project has {file}.")
+                }
                 _ => format!("Use `{right}`, not `{wrong}`, in this project."),
             }
         }
     };
-    privacy::safe_rule_text(&text).then_some(text)
+    (privacy::safe_rule_text(&text) && !justless_core::redact::finds_secret(&text)).then_some(text)
 }
 
 /// A short wrong and right pair from the rule's slots, never from raw commands.
@@ -3373,7 +3948,7 @@ pub fn example(
             format!(" (in {dir}/)")
         }
     };
-    Some(match class {
+    let pair = match class {
         Class::MissingProgram | Class::ZshEquals => return None,
         Class::ZshGlob => {
             let (wrong, right) = glob_example(get("example"));
@@ -3402,6 +3977,10 @@ pub fn example(
                 ".tf" => "terraform: no configuration files",
                 "Dockerfile" => "docker: no Dockerfile",
                 "Chart.yaml" => "helm: no Chart.yaml",
+                "MODULE.bazel" => "bazel: not in workspace",
+                "build.zig" => "zig: no build.zig",
+                "Rakefile" => "rake: no Rakefile",
+                "Gemfile" => "bundler: no Gemfile",
                 _ => "uv: no pyproject.toml",
             };
             (wrong, format!("{command}{}", within(get("to"))), signal)
@@ -3453,6 +4032,29 @@ pub fn example(
                     format!("make {y}"),
                     "make: no rule to make target",
                 ),
+                "bazel" => (
+                    format!("{stem} //{x}"),
+                    format!("{stem} //{y}"),
+                    "bazel: unknown target",
+                ),
+                "zig" => (
+                    format!("zig build {x}"),
+                    format!("zig build {y}"),
+                    "zig: unknown build step",
+                ),
+                "rake" => (
+                    format!("rake {x}"),
+                    format!("rake {y}"),
+                    "rake: unknown task",
+                ),
+                "docker_target" => {
+                    let flag = if flag.is_empty() { "--target" } else { flag };
+                    (
+                        format!("{stem} {flag} {x}"),
+                        format!("{stem} {flag} {y}"),
+                        "docker: unknown build stage",
+                    )
+                }
                 _ => (
                     format!("{stem} {x}"),
                     format!("{stem} {y}"),
@@ -3525,11 +4127,15 @@ pub fn example(
                 "fvm" => "flutter: SDK version mismatch",
                 "uv" => "python: module missing outside uv",
                 "buildx" => "docker: buildx required",
+                "bundler" => "bundler: gem mismatch outside bundle exec",
                 _ => "toolchain wrapper",
             };
             (wrong.to_owned(), right.to_owned(), signal)
         }
-    })
+    };
+    let (wrong, right, signal) = pair;
+    (!justless_core::redact::finds_secret(&wrong) && !justless_core::redact::finds_secret(&right))
+        .then_some((wrong, right, signal))
 }
 
 /// Recency-weighted sessions: each session counts 0.5^(age/14) by its last failure.
@@ -4779,6 +5385,563 @@ mod tests {
                 ),
                 "expected stale for {flag} {value}"
             );
+        }
+    }
+
+    #[test]
+    fn normalizes_volatile_noise_and_clusters_wave_10_to_25_toolchains_without_leaks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+
+        // Workspace manifests for check() verification.
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("MODULE.bazel"), "module(name = \"app\")\n").unwrap();
+        std::fs::write(
+            root.join("pkg/BUILD.bazel"),
+            "cc_test(name = \"integration_tests\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build.zig"),
+            "const run_step = b.step(\"run-server\", \"Run server\");\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Rakefile"), "task :integration_suite do\nend\n").unwrap();
+        std::fs::write(root.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(root.join("Gemfile.lock"), "GEM\n").unwrap();
+        std::fs::write(root.join(".tflint.hcl"), "plugin \"aws\" {}\n").unwrap();
+        std::fs::write(root.join("deny.toml"), "[advisories]\n").unwrap();
+        std::fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(
+            root.join("Dockerfile"),
+            "FROM rust:1.91 AS release-builder\nRUN echo ok\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("e2e_spec")).unwrap();
+        std::fs::create_dir_all(root.join("spec_tests")).unwrap();
+        std::fs::create_dir_all(root.join("zig_tests")).unwrap();
+
+        let mk = |thread: &str, time_ms: u64, dir: &str, argv: &[&str], code: i32, body: &str| {
+            let cmd = Cmd {
+                checkout: String::new(),
+                dir: dir.to_owned(),
+                argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+                masked: false,
+            };
+            Event {
+                thread: thread.to_owned(),
+                session: thread.to_owned(),
+                transcript: false,
+                codex: false,
+                time_ms,
+                raw: argv.join(" "),
+                env: Vec::new(),
+                shape: events::Shape::Simple(cmd),
+                status: Status::Code(code),
+                texts: vec![events::Text {
+                    run: Some(format!("run-{thread}-{time_ms}")),
+                    stream: "stderr",
+                    body: body.to_owned(),
+                }],
+                tests: events::Tests::default(),
+                failure_bytes: body.len() as u64,
+                pointer: Pointer::Run {
+                    id: format!("run-{thread}-{time_ms}"),
+                    stream: "stderr",
+                },
+            }
+        };
+
+        let do_token = concat!(
+            "dop_v1_",
+            "a1b2c3d4e5f6789012345678901234567890abcdef0123456789abcdef012345"
+        );
+        let shopify_token = concat!("shpat_", "0123456789abcdef0123456789abcdef");
+
+        let events = vec![
+            // 1. Bazel target failure across 2 sessions with different clock stamps & execroot hashes -> clusters into ONE candidate!
+            mk(
+                "bz1",
+                1_000,
+                "",
+                &["bazel", "test", "//pkg:old_unit"],
+                1,
+                "(09:12:01) ERROR: /var/tmp/_bazel_dev/0123456789abcdef0123456789abcdef/execroot/_main/pkg/BUILD.bazel:12:1: no such target '//pkg:old_unit': target 'old_unit' not declared in package 'pkg'\n",
+            ),
+            mk(
+                "bz1",
+                2_000,
+                "",
+                &["bazel", "test", "//pkg:integration_tests"],
+                0,
+                "PASSED\n",
+            ),
+            mk(
+                "bz2",
+                3_000,
+                "",
+                &["bazel", "test", "//pkg:old_unit"],
+                1,
+                "(14:55:42) ERROR: /var/tmp/_bazel_dev/fedcba9876543210fedcba9876543210/execroot/_main/pkg/BUILD.bazel:99:4: no such target '@//pkg:old_unit': target 'old_unit' not declared in package 'pkg'\n",
+            ),
+            mk(
+                "bz2",
+                4_000,
+                "",
+                &["bazel", "test", "//pkg:integration_tests"],
+                0,
+                "PASSED\n",
+            ),
+            // 2. BuildKit stage failure across 2 sessions with different #N step numbers and elapsed times -> clusters into ONE candidate!
+            mk(
+                "dk1",
+                10_000,
+                "",
+                &["docker", "build", "--target", "legacy-builder", "."],
+                1,
+                "#7 0.42 ERROR: target stage \"legacy-builder\" could not be found\n",
+            ),
+            mk(
+                "dk1",
+                11_000,
+                "",
+                &["docker", "build", "--target", "release-builder", "."],
+                0,
+                "DONE\n",
+            ),
+            mk(
+                "dk2",
+                12_000,
+                "",
+                &["docker", "build", "--target", "legacy-builder", "."],
+                1,
+                "#19 [internal] ERROR: target stage \"legacy-builder\" could not be found\n",
+            ),
+            mk(
+                "dk2",
+                13_000,
+                "",
+                &["docker", "build", "--target", "release-builder", "."],
+                0,
+                "DONE\n",
+            ),
+            // 3. Zig build step + Zig test path with different temp/line decorations -> clusters cleanly!
+            mk(
+                "zg1",
+                20_000,
+                "",
+                &["zig", "build", "old-step"],
+                1,
+                "error: no step named 'old-step'\n",
+            ),
+            mk(
+                "zg1",
+                21_000,
+                "",
+                &["zig", "build", "run-server"],
+                0,
+                "ok\n",
+            ),
+            mk(
+                "zg2",
+                22_000,
+                "",
+                &["zig", "test", "old_zig/tax.zig"],
+                1,
+                "error: unable to open '/var/folders/aa/bb/T/tmp111/old_zig/tax.zig:42:5': FileNotFound\n",
+            ),
+            mk(
+                "zg2",
+                23_000,
+                "",
+                &["zig", "test", "zig_tests/tax.zig"],
+                0,
+                "All 1 tests passed.\n",
+            ),
+            mk(
+                "zg3",
+                24_000,
+                "",
+                &["zig", "test", "old_zig/tax.zig"],
+                1,
+                "error: unable to open '/tmp/run999/old_zig/tax.zig:108:1': FileNotFound\n",
+            ),
+            mk(
+                "zg3",
+                25_000,
+                "",
+                &["zig", "test", "zig_tests/tax.zig"],
+                0,
+                "All 1 tests passed.\n",
+            ),
+            // 4. Rails/Rake/Bundler: Rake task, Bundler exec wrapper, bundle install, Minitest path.
+            mk(
+                "rb1",
+                30_000,
+                "",
+                &["rake", "old_task"],
+                1,
+                "rake aborted!\nDon't know how to build task 'old_task'\n",
+            ),
+            mk("rb1", 31_000, "", &["rake", "integration_suite"], 0, "ok\n"),
+            mk(
+                "rb2",
+                32_000,
+                "",
+                &["rails", "test"],
+                1,
+                "You have already activated rack 3.0.0, but your Gemfile requires rack 2.2.8. Prepending `bundle exec` to your command may solve this.\n",
+            ),
+            mk(
+                "rb2",
+                33_000,
+                "",
+                &["bundle", "exec", "rails", "test"],
+                0,
+                "1 runs, 1 assertions\n",
+            ),
+            mk(
+                "rb3",
+                34_000,
+                "",
+                &["rails", "test"],
+                1,
+                "Could not find gem 'pg-1.5.6' in locally installed gems.\nRun `bundle install` to install missing gems.\n",
+            ),
+            mk(
+                "rb3",
+                35_000,
+                "",
+                &["bundle", "install"],
+                0,
+                "Bundle complete!\n",
+            ),
+            mk(
+                "rb4",
+                36_000,
+                "",
+                &["rails", "test", "old_tests/user_test.rb"],
+                1,
+                "cannot load such file -- old_tests/user_test.rb\n",
+            ),
+            mk(
+                "rb4",
+                37_000,
+                "",
+                &["rails", "test", "spec_tests/user_test.rb"],
+                0,
+                "1 runs, 1 assertions\n",
+            ),
+            // 5. Mocha: unknown option (verifies fixed Sig::GitOption without `----` bug) + wrong test path.
+            mk(
+                "mc1",
+                40_000,
+                "",
+                &["mocha", "--bad-reporter", "test/"],
+                1,
+                "error: unknown option '--bad-reporter'\n",
+            ),
+            mk(
+                "mc1",
+                41_000,
+                "",
+                &["mocha", "--reporter", "test/"],
+                0,
+                "1 passing\n",
+            ),
+            mk(
+                "mc2",
+                42_000,
+                "",
+                &["mocha", "old_spec/api.spec.js"],
+                1,
+                "Error: No test files found: \"old_spec/api.spec.js\"\n",
+            ),
+            mk(
+                "mc2",
+                43_000,
+                "",
+                &["mocha", "e2e_spec/api.spec.js"],
+                0,
+                "1 passing\n",
+            ),
+            // 6. TFLint (with Terraform box-drawing gutter), Helm (Cobra flag), Semgrep (Click required option + uv wrapper), Cargo-deny fetch.
+            mk(
+                "tf1",
+                50_000,
+                "",
+                &["tflint"],
+                1,
+                "2026-05-01T10:00:01Z │ Plugin \"aws\" not found. Did you run \"tflint --init\"?\n",
+            ),
+            mk(
+                "tf1",
+                51_000,
+                "",
+                &["tflint", "--init"],
+                0,
+                "Installed aws\n",
+            ),
+            mk(
+                "hm1",
+                52_000,
+                "",
+                &["helm", "lint", "--bad-helm", "."],
+                1,
+                "Error: unknown flag: --bad-helm\n",
+            ),
+            mk(
+                "hm1",
+                53_000,
+                "",
+                &["helm", "lint", "--strict", "."],
+                0,
+                "1 chart(s) linted\n",
+            ),
+            mk(
+                "sg1",
+                54_000,
+                "",
+                &["semgrep", "scan", "src"],
+                2,
+                "Error: Missing option '--config'.\n",
+            ),
+            mk(
+                "sg1",
+                55_000,
+                "",
+                &["semgrep", "scan", "--config", "auto", "src"],
+                0,
+                "0 findings\n",
+            ),
+            mk(
+                "bd1",
+                56_000,
+                "",
+                &["bandit", "-r", "src"],
+                1,
+                "ModuleNotFoundError: No module named 'stevedore'\n",
+            ),
+            mk(
+                "bd1",
+                57_000,
+                "",
+                &["uv", "run", "bandit", "-r", "src"],
+                0,
+                "No issues identified.\n",
+            ),
+            mk(
+                "cd1",
+                58_000,
+                "",
+                &["cargo", "deny", "check"],
+                1,
+                "error: unable to find advisory database; run `cargo deny fetch`\n",
+            ),
+            mk(
+                "cd1",
+                59_000,
+                "",
+                &["cargo", "deny", "fetch"],
+                0,
+                "fetched advisories\n",
+            ),
+            // 7. Modern secret tokens must be dropped as credentials and NEVER emitted.
+            mk(
+                "sec1",
+                60_000,
+                "",
+                &[
+                    "docker",
+                    "build",
+                    "--target",
+                    "legacy-builder",
+                    "--label",
+                    do_token,
+                    ".",
+                ],
+                1,
+                "ERROR: target stage \"legacy-builder\" could not be found\n",
+            ),
+            mk(
+                "sec1",
+                61_000,
+                "",
+                &[
+                    "docker",
+                    "build",
+                    "--target",
+                    "release-builder",
+                    "--label",
+                    do_token,
+                    ".",
+                ],
+                0,
+                "DONE\n",
+            ),
+            mk(
+                "sec2",
+                62_000,
+                "",
+                &[
+                    "bazel",
+                    "test",
+                    "--test_env",
+                    shopify_token,
+                    "//pkg:old_unit",
+                ],
+                1,
+                "ERROR: no such target '//pkg:old_unit'\n",
+            ),
+            mk(
+                "sec2",
+                63_000,
+                "",
+                &[
+                    "bazel",
+                    "test",
+                    "--test_env",
+                    shopify_token,
+                    "//pkg:integration_tests",
+                ],
+                0,
+                "PASSED\n",
+            ),
+        ];
+
+        let analysis = analyze(root, &events);
+        assert!(
+            analysis.credentials >= 2,
+            "expected modern secret tokens to be dropped as credentials, got {}",
+            analysis.credentials
+        );
+
+        let env = Env {
+            path: None,
+            shell: None,
+        };
+        let rendered: Vec<_> = analysis
+            .candidates
+            .iter()
+            .map(|c| {
+                let chk = check(root, &env, c.class, &c.slots);
+                let text = render(c.class, &c.slots, &chk).expect("renderable");
+                (c.class, chk, text, c.failures, c.sessions.len())
+            })
+            .collect();
+
+        for (expected_class, expected_text, expected_check, min_failures) in [
+            (
+                Class::UnknownTarget,
+                "Use `bazel test //pkg:integration_tests`; there is no Bazel target `//pkg:old_unit`.",
+                Some(Check::Verified("pkg/BUILD.bazel".into())),
+                2,
+            ),
+            (
+                Class::UnknownTarget,
+                "Use `docker build --target release-builder`; there is no build stage `legacy-builder`.",
+                Some(Check::Verified("Dockerfile".into())),
+                2,
+            ),
+            (
+                Class::UnknownTarget,
+                "Run `zig build run-server`; there is no `old-step` build step.",
+                Some(Check::Verified("build.zig".into())),
+                1,
+            ),
+            (
+                Class::WrongTestPath,
+                "`zig test` tests are under `zig_tests/`, not `old_zig/`.",
+                Some(Check::Verified("zig_tests/".into())),
+                2,
+            ),
+            (
+                Class::UnknownTarget,
+                "Run `rake integration_suite`; there is no `old_task` task.",
+                Some(Check::Verified("Rakefile".into())),
+                1,
+            ),
+            (
+                Class::ToolchainWrapper,
+                "Use `bundle exec rails`, not `rails`; this project has Gemfile.lock.",
+                Some(Check::Verified("Gemfile.lock".into())),
+                1,
+            ),
+            (
+                Class::PrerequisiteStep,
+                "Run `bundle install` before `rails test` when Bundler gems are missing or out of date.",
+                Some(Check::Verified("Gemfile".into())),
+                1,
+            ),
+            (
+                Class::WrongTestPath,
+                "`rails test` tests are under `spec_tests/`, not `old_tests/`.",
+                Some(Check::Verified("spec_tests/".into())),
+                1,
+            ),
+            (
+                Class::UnknownOption,
+                "`mocha` here does not accept `--bad-reporter`; use `--reporter`.",
+                None,
+                1,
+            ),
+            (
+                Class::WrongTestPath,
+                "`mocha` tests are under `e2e_spec/`, not `old_spec/`.",
+                Some(Check::Verified("e2e_spec/".into())),
+                1,
+            ),
+            (
+                Class::PrerequisiteStep,
+                "Run `tflint --init` before `tflint` when TFLint plugins are not installed.",
+                Some(Check::Verified(".tflint.hcl".into())),
+                1,
+            ),
+            (
+                Class::UnknownOption,
+                "`helm lint` here does not accept `--bad-helm`; use `--strict`.",
+                None,
+                1,
+            ),
+            (
+                Class::MissingOption,
+                "Pass `--config` to `semgrep scan`.",
+                None,
+                1,
+            ),
+            (
+                Class::ToolchainWrapper,
+                "Use `uv run bandit`, not `bandit`; this project has uv.lock.",
+                Some(Check::Verified("uv.lock".into())),
+                1,
+            ),
+            (
+                Class::PrerequisiteStep,
+                "Run `cargo deny fetch` before `cargo deny check` when the advisory database is missing.",
+                Some(Check::Verified("deny.toml".into())),
+                1,
+            ),
+        ] {
+            let found = rendered
+                .iter()
+                .find(|(c, _, text, _, _)| *c == expected_class && text == expected_text);
+            let Some((_, chk, _, failures, sessions)) = found else {
+                panic!(
+                    "missing expected rule {expected_text:?} ({expected_class:?}) in:\n{rendered:#?}"
+                );
+            };
+            assert!(
+                *failures >= min_failures && *sessions >= min_failures as usize,
+                "expected clustering (>= {min_failures}) for {expected_text:?}, got failures={failures} sessions={sessions}"
+            );
+            if let Some(want) = expected_check {
+                assert_eq!(chk, &want, "check mismatch for {expected_text:?}");
+            }
+        }
+
+        for (_, _, text, _, _) in &rendered {
+            assert!(!text.contains(do_token), "{text}");
+            assert!(!text.contains(shopify_token), "{text}");
         }
     }
 }

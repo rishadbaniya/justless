@@ -730,12 +730,17 @@ fn release(texts: &mut [Text], status: Status) {
     }
 }
 
-/// A test runner whose output or exit status reports how many tests ran.
+/// A test runner whose output or exit status reports how many tests ran or
+/// takes explicit test paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runner {
     Cargo,
     Pytest,
     NodeTest,
+    Mocha,
+    Minitest,
+    Zig,
+    Bazel,
 }
 
 pub fn runner(argv: &[String]) -> Option<Runner> {
@@ -745,6 +750,14 @@ pub fn runner(argv: &[String]) -> Option<Runner> {
         ("cargo", Some("test")) => Some(Runner::Cargo),
         ("pytest" | "py.test", _) => Some(Runner::Pytest),
         ("node", _) if words.iter().any(|w| w == "--test") => Some(Runner::NodeTest),
+        ("mocha", _) => Some(Runner::Mocha),
+        ("yarn", Some("mocha")) => Some(Runner::Mocha),
+        ("rails" | "rake", Some("test")) => Some(Runner::Minitest),
+        ("zig", Some("test")) => Some(Runner::Zig),
+        ("zig", Some("build")) if words.get(2).map(String::as_str) == Some("test") => {
+            Some(Runner::Zig)
+        }
+        ("bazel" | "bazelisk", Some("test")) => Some(Runner::Bazel),
         _ => None,
     }
 }
@@ -1139,7 +1152,11 @@ impl<'a> Normalizer<'a> {
 
     /// Move a tool's directory flag into the directory, as in `make -C server test`.
     fn fold(&self, dir: &mut String, argv: &mut Vec<String>) -> Option<()> {
-        let is_cargo = argv[0] == "cargo";
+        let manifest_file = match argv[0].as_str() {
+            "cargo" => Some("Cargo.toml"),
+            "zig" => Some("build.zig"),
+            _ => None,
+        };
         let (flags, leading): (&[&str], bool) = match argv[0].as_str() {
             "make" | "gmake" => (&["-C", "--directory"], false),
             "git" | "go" => (&["-C"], true),
@@ -1147,10 +1164,14 @@ impl<'a> Normalizer<'a> {
             "npm" => (&["--prefix"], false),
             "yarn" | "bun" => (&["--cwd"], true),
             "cargo" => (&["--manifest-path"], false),
+            "zig" => (&["--build-file"], false),
             "just" => (&["--working-directory"], false),
             "terraform" | "tofu" => (&["-chdir"], true),
+            "tflint" => (&["--chdir"], false),
             "terragrunt" => (&["--working-dir", "--terragrunt-working-dir"], false),
             "uv" => (&["--directory", "--project"], true),
+            "poetry" => (&["-C", "--directory"], false),
+            "composer" => (&["-d", "--working-dir"], false),
             _ => return Some(()),
         };
         let mut index = 1;
@@ -1169,9 +1190,12 @@ impl<'a> Normalizer<'a> {
                     continue;
                 }
             };
-            let target = if is_cargo {
+            let target = if let Some(expected_manifest) = manifest_file {
                 let path = Path::new(&value);
-                if path.file_name().is_none_or(|name| name != "Cargo.toml") {
+                if path
+                    .file_name()
+                    .is_none_or(|name| name != expected_manifest)
+                {
                     index += width;
                     continue;
                 }
