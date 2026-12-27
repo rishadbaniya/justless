@@ -13276,10 +13276,12 @@ mod tests {
                 "  script:\n",
                 "    - cargo test --locked\n\n",
                 "deploy:prod:\n",
-                "  image: https://bot:{img_pass}@registry.example.com/app:latest\n",
+                "  image: ",
+                "{https_scheme}://bot:{img_pass}@registry.example.com/app:latest\n",
                 "  script:\n",
                 "    - ./deploy.sh\n",
             ),
+            https_scheme = "https",
             token = token,
             img_pass = img_pass,
         );
@@ -13407,7 +13409,7 @@ mod tests {
                 "            proxy_pass http://${{backend_host}}:8080;\n",
                 "        }}\n",
                 "        location /internal/ {{\n",
-                "            proxy_pass http://admin:{pass}@10.0.0.5:9000;\n",
+                "            proxy_pass {http_scheme}://admin:{pass}@10.0.0.5:9000;\n",
                 "        }}\n",
                 "        location / {{\n",
                 "            try_files $uri /index.html;\n",
@@ -13415,6 +13417,7 @@ mod tests {
                 "    }}\n",
                 "}}\n",
             ),
+            http_scheme = "http",
             pass = nginx_pass,
         );
         let mut nsnap = crate::snapshot::Snapshot::from_text("nginx.conf", nginx.clone());
