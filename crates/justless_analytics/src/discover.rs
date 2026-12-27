@@ -811,8 +811,8 @@ fn refine_stage_label(words: &[&str]) -> Option<String> {
 /// `stdbuf`, `env`). Keeps watch modes, streaming forms, and machine formats
 /// (`-w`, `-o yaml`, `--format json`, `--porcelain`) in `PassedThrough` instead
 /// of `NotSupported`, while leaving unsupported commands like `kubectl get
-/// secrets`, `poetry show`, `git worktree add`, `trivy fs`, `checkov`, `detekt`,
-/// and `gitleaks` in `NotSupported`.
+/// secrets`, `poetry show`, `git worktree add`, `syft`, and `grype` in
+/// `NotSupported`.
 fn has_supported_tool_prefix(command: &str, routes: &impl Fn(&str, &Exclusions) -> bool) -> bool {
     let none = Exclusions::default();
     let is_subword = |word: &str| {
@@ -7035,12 +7035,49 @@ mod wave28_discover_tests {
             );
         }
 
-        // 4. Genuinely unsupported tools and non-routed subcommands stay NotSupported.
-        for unsupported in [
+        // 3b. Wave 27 security/lint tools are now routed on display forms and pass through on JSON/SARIF.
+        for supported_sec in [
             "trivy fs .",
             "checkov -d infra",
             "detekt --input src",
             "gitleaks detect --source .",
+        ] {
+            let label = discover_label(supported_sec);
+            assert_eq!(
+                Route::unrouted(
+                    supported_sec,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::SupportedNotRouted,
+                "claude: expected SupportedNotRouted for `{supported_sec}` (label `{label}`)"
+            );
+        }
+        for passthrough_sec in [
+            "trivy fs -f json .",
+            "checkov -o json -d infra",
+            "gitleaks detect -f sarif",
+        ] {
+            let label = discover_label(passthrough_sec);
+            assert_eq!(
+                Route::unrouted(
+                    passthrough_sec,
+                    &label,
+                    &none,
+                    true,
+                    justless_hooks::agents::would_route,
+                ),
+                Route::PassedThrough,
+                "claude: expected PassedThrough for `{passthrough_sec}` (label `{label}`)"
+            );
+        }
+
+        // 4. Genuinely unsupported tools and non-routed subcommands stay NotSupported.
+        for unsupported in [
+            "syft dir:.",
+            "grype dir:.",
             "poetry show requests",
             "composer show vendor/pkg",
             "git worktree add ../wt",
@@ -7118,9 +7155,9 @@ mod wave28_discover_tests {
             serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:01Z","message":{"content":[
                 {"type":"tool_result","tool_use_id":"c1","content":&big_out}
             ]}}).to_string(),
-            // Safe unsupported tool (`trivy`).
+            // Safe unsupported tool (`syft`).
             serde_json::json!({"role":"assistant","cwd":&root_str,"timestamp":"2099-01-01T00:00:02Z","message":{"content":[
-                {"type":"tool_use","id":"c2","name":"Shell","input":{"command":"trivy fs /private/client/app --token-secret"}}
+                {"type":"tool_use","id":"c2","name":"Shell","input":{"command":"syft /private/client/app --token-secret"}}
             ]}}).to_string(),
             serde_json::json!({"role":"user","cwd":&root_str,"timestamp":"2099-01-01T00:00:03Z","message":{"content":[
                 {"type":"tool_result","tool_use_id":"c2","content":&big_out}
@@ -7168,12 +7205,12 @@ mod wave28_discover_tests {
         let json = report.to_json(30, true);
         let json_str = serde_json::to_string_pretty(&json).unwrap();
 
-        // Actionable plan suggestions appear for safe unsupported tool (`trivy fs`), with token estimates labeled.
+        // Actionable plan suggestions appear for safe unsupported tool (`syft`), with token estimates labeled.
         assert!(text.contains("bazel test ×1"), "{text}");
         assert!(text.contains("tokens est."), "{text}");
         assert!(
-            text.contains("filters eject -- trivy fs") && text.contains("route_commands"),
-            "expected actionable next step for `trivy fs`:\n{text}"
+            text.contains("filters eject -- syft") && text.contains("route_commands"),
+            "expected actionable next step for `syft`:\n{text}"
         );
         // Unsafe tools (`ssh`, `other`) NEVER receive filter/routing suggestions.
         assert!(!text.contains("filters eject -- ssh"), "{text}");
@@ -7182,16 +7219,16 @@ mod wave28_discover_tests {
         assert!(!text.contains("add \"other\" to route_commands"), "{text}");
 
         let unsupported_opps = json["unsupported_opportunities"].as_array().unwrap();
-        let trivy_opp = unsupported_opps
+        let syft_opp = unsupported_opps
             .iter()
-            .find(|v| v["label"] == "trivy fs")
-            .expect("trivy fs unsupported opportunity");
+            .find(|v| v["label"] == "syft")
+            .expect("syft unsupported opportunity");
         assert_eq!(
-            trivy_opp["suggested_filter_eject"],
-            "justless filters eject -- trivy fs"
+            syft_opp["suggested_filter_eject"],
+            "justless filters eject -- syft"
         );
-        assert_eq!(trivy_opp["suggested_route_command"], "trivy fs");
-        assert!(trivy_opp["estimated_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(syft_opp["suggested_route_command"], "syft");
+        assert!(syft_opp["estimated_tokens"].as_u64().unwrap() > 0);
         let ssh_opp = unsupported_opps
             .iter()
             .find(|v| v["label"] == "ssh")
