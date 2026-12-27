@@ -11,7 +11,9 @@
 //! - OpenAI `/responses`: trailing contiguous run of `type: "function_call_output"`
 //!   items (including single-item deltas when `previous_response_id` is set).
 //! - Google Gemini `:generateContent` / `:streamGenerateContent`: `functionResponse`
-//!   parts in the final `user` or `function` entry of `contents[]`.
+//!   parts in the final `user` / `function` (or omitted-role) entry of `contents[]`,
+//!   strictly preserving Gemini's JSON-object invariant on `functionResponse.response`
+//!   and leaving `thought` / `thoughtSignature` parts untouched.
 //!
 //! Once upstream returns 2xx for Turn K, each newly compacted replacement is
 //! committed to an in-memory bounded LRU [`StickyCache`] keyed by provider call
@@ -29,8 +31,8 @@
 //!    envelope unwrapping, `jsonview`, deterministic HTML/DOM compaction,
 //!    unified diff index, `buildkit`, `tableview`, `csvview`, test-runner
 //!    summaries, compiler/linter rule grouping, search/grep file grouping,
-//!    directory/file listings, `logview`, `stacktrace`, `floor` +
-//!    failure-preserving bounded preview).
+//!    dependency trees/graphs via `deptree`, directory/file listings, `logview`,
+//!    `stacktrace`, `floor` + failure-preserving bounded preview).
 //! 3. Replaced **only** when the compacted text plus its exact recall footer fits
 //!    within `compact_live_budget` and saves at least 30% of the original bytes.
 //! 4. Archived verbatim via `justless_state::observations::archive` *before* replacement so
@@ -40,7 +42,7 @@
 //! Any parse, archive, or format error fails open and forwards the original block.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
@@ -137,8 +139,14 @@ pub enum StickyLocator {
         call_id: String,
         field_key: Option<String>,
     },
-    /// Unkeyed Gemini `functionResponse` (absent `id`): keyed by `(fn_name, field_key)`.
-    GeminiUnkeyed { fn_name: String, field_key: String },
+    /// Unkeyed Gemini `functionResponse` (absent `id`): keyed by
+    /// `(fn_name, field_key, part_idx)` so a skipped earlier sibling in the
+    /// same turn with identical text can never collide on StickyCache replay.
+    GeminiUnkeyed {
+        fn_name: String,
+        field_key: String,
+        part_idx: usize,
+    },
 }
 
 /// Exact lookup key for replaying a previously compacted tool result on later turns.
@@ -272,7 +280,9 @@ fn sticky_weight(key: &StickyKey, entry: &StickyEntry) -> usize {
         StickyLocator::CallId { call_id, field_key } => {
             call_id.len() + field_key.as_ref().map_or(0, String::len)
         }
-        StickyLocator::GeminiUnkeyed { fn_name, field_key } => fn_name.len() + field_key.len(),
+        StickyLocator::GeminiUnkeyed {
+            fn_name, field_key, ..
+        } => fn_name.len() + field_key.len() + 8,
     };
     entry.encoded_json.len() + locator_bytes + 96
 }
@@ -430,6 +440,9 @@ pub fn compact_live_zone(
             let file_hint = call_id
                 .as_deref()
                 .and_then(|id| call_ctx.file_paths.get(id).map(String::as_str));
+            let cmd_hint = call_id
+                .as_deref()
+                .and_then(|id| call_ctx.commands.get(id).map(String::as_str));
             let locator = call_id.map(|call_id| StickyLocator::CallId {
                 call_id,
                 field_key: None,
@@ -443,6 +456,7 @@ pub fn compact_live_zone(
                 StickyEndpoint::Anthropic,
                 locator.as_ref(),
                 file_hint,
+                cmd_hint,
                 last_idx,
                 sticky,
                 None,
@@ -602,6 +616,9 @@ pub fn compact_openai_chat_live_zone(
             let file_hint = call_id
                 .as_deref()
                 .and_then(|id| call_ctx.file_paths.get(id).map(String::as_str));
+            let cmd_hint = call_id
+                .as_deref()
+                .and_then(|id| call_ctx.commands.get(id).map(String::as_str));
             let locator = call_id.map(|call_id| StickyLocator::CallId {
                 call_id,
                 field_key: None,
@@ -615,6 +632,7 @@ pub fn compact_openai_chat_live_zone(
                 StickyEndpoint::OpenAiChat,
                 locator.as_ref(),
                 file_hint,
+                cmd_hint,
                 live_start + offset,
                 sticky,
                 None,
@@ -759,6 +777,9 @@ pub fn compact_openai_responses_live_zone(
             let file_hint = call_id
                 .as_deref()
                 .and_then(|id| call_ctx.file_paths.get(id).map(String::as_str));
+            let cmd_hint = call_id
+                .as_deref()
+                .and_then(|id| call_ctx.commands.get(id).map(String::as_str));
             let locator = call_id.map(|call_id| StickyLocator::CallId {
                 call_id,
                 field_key: None,
@@ -772,6 +793,7 @@ pub fn compact_openai_responses_live_zone(
                 StickyEndpoint::OpenAiResponses,
                 locator.as_ref(),
                 file_hint,
+                cmd_hint,
                 live_start + offset,
                 sticky,
                 None,
@@ -820,8 +842,7 @@ pub fn compact_gemini_live_zone(
     if contents.len() >= 2
         && has_role(&contents[..last_idx], "model")
         && let Some(last_members) = plan::parse_members(contents[last_idx].get())
-        && member_str(&last_members, "role")
-            .is_some_and(|role| matches!(role.as_str(), "user" | "function"))
+        && is_gemini_response_role(&last_members)
         && !has_non_null_member(&last_members, "cache_control")
         && let Some(raw_parts) = member(&last_members, "parts")
         && raw_parts.get().trim_start().starts_with('[')
@@ -848,9 +869,7 @@ pub fn compact_gemini_live_zone(
             let Some(entry_members) = plan::parse_members(raw_entry.get()) else {
                 continue;
             };
-            let is_tool_turn = member_str(&entry_members, "role")
-                .is_some_and(|role| matches!(role.as_str(), "user" | "function"));
-            if !is_tool_turn {
+            if !is_gemini_response_role(&entry_members) {
                 continue;
             }
             let Some(raw_parts) = member(&entry_members, "parts") else {
@@ -889,11 +908,12 @@ pub fn compact_gemini_live_zone(
 
     // 2. Compact eligible `functionResponse` parts in the final live turn.
     if !live_parts.is_empty() {
-        let guard = gemini_call_context(&contents[..last_idx]);
+        let mut call_ctx = gemini_call_context(&contents[..last_idx], &earlier_last_parts);
         let mut redactor: Option<Option<&'static justless_core::redact::Redactor>> = None;
-        let mut fr_ordinal = count_gemini_function_responses(&earlier_last_parts);
+        let part_base = earlier_last_parts.len();
 
-        for raw_part in live_parts {
+        for (live_offset, raw_part) in live_parts.into_iter().enumerate() {
+            let part_idx = part_base + live_offset;
             let Some(part_members) = plan::parse_members(raw_part.get()) else {
                 continue;
             };
@@ -902,15 +922,28 @@ pub fn compact_gemini_live_zone(
             else {
                 continue;
             };
-            let current_ordinal = fr_ordinal;
-            fr_ordinal += 1;
-            if has_non_null_member(&part_members, "cache_control") {
-                continue;
-            }
             let Some(fr_members) = plan::parse_members(fr_raw.get()) else {
                 continue;
             };
-            if has_non_null_member(&fr_members, "cache_control") || guard.is_skipped(&fr_members) {
+            // Always pair/consume from the FIFO queue first so skipping a
+            // protected part never desynchronizes subsequent unkeyed parts.
+            let matched = call_ctx.take_match(&fr_members);
+            if is_gemini_thought_part(&part_members)
+                || has_non_null_member(&part_members, "cache_control")
+                || has_non_null_member(&fr_members, "cache_control")
+            {
+                continue;
+            }
+            let call_id = non_empty_member_str(&fr_members, "id");
+            let fn_name = member_str(&fr_members, "name").unwrap_or_default();
+            let is_skipped = is_retrieval_tool_name(&fn_name)
+                || matched.as_ref().is_some_and(|m| m.is_retrieval)
+                || (matched.is_none()
+                    && call_id.is_none()
+                    && call_ctx
+                        .last_model_unkeyed_retrieval_names
+                        .contains(&fn_name));
+            if is_skipped {
                 continue;
             }
             let Some(resp_raw) = member(&fr_members, "response") else {
@@ -922,21 +955,32 @@ pub fn compact_gemini_live_zone(
             if has_non_null_member(&resp_members, "cache_control") {
                 continue;
             }
-            let call_id = member_str(&fr_members, "id");
-            let fn_name = member_str(&fr_members, "name").unwrap_or_default();
             let resp_path_hint = envelope_file_hint(&resp_members);
-            let file_hint = guard
-                .file_path_for(&fr_members, current_ordinal)
+            let file_hint = matched
+                .as_ref()
+                .and_then(|m| m.file_path.as_deref())
                 .or(resp_path_hint.as_deref());
+            let cmd_hint = matched.as_ref().and_then(|m| m.command.as_deref());
             let has_binary_mime = member_str(&resp_members, "mimeType")
                 .or_else(|| member_str(&resp_members, "mime_type"))
                 .is_some_and(|m| {
                     let lower = m.to_ascii_lowercase();
                     !lower.starts_with("text/") && lower != "application/json"
                 });
+            let before_reps = replacements.len();
+            let mut had_oversized_string_field = false;
             for (key, val_raw) in &resp_members {
-                if key == "cache_control" || (has_binary_mime && key == "data") {
+                if key == "cache_control"
+                    || matches!(
+                        key.as_str(),
+                        "inlineData" | "inline_data" | "fileData" | "file_data"
+                    )
+                    || (has_binary_mime && key == "data")
+                {
                     continue;
+                }
+                if field_has_oversized_string(val_raw, options.compact_live_min_bytes) {
+                    had_oversized_string_field = true;
                 }
                 let locator = match &call_id {
                     Some(id) => Some(StickyLocator::CallId {
@@ -946,6 +990,7 @@ pub fn compact_gemini_live_zone(
                     None if !fn_name.is_empty() => Some(StickyLocator::GeminiUnkeyed {
                         fn_name: fn_name.clone(),
                         field_key: key.clone(),
+                        part_idx,
                     }),
                     None => None,
                 };
@@ -958,6 +1003,7 @@ pub fn compact_gemini_live_zone(
                     StickyEndpoint::Gemini,
                     locator.as_ref(),
                     file_hint,
+                    cmd_hint,
                     last_idx,
                     sticky,
                     Some(&earlier_raw_unkeyed),
@@ -965,6 +1011,44 @@ pub fn compact_gemini_live_zone(
                     &mut replacements,
                     &mut pending_sticky,
                 );
+            }
+            // Structured non-string `functionResponse.response` objects (e.g.
+            // `{"items": [...]}`): compact via jsonview and wrap inside
+            // `{"output": "..."}` so Gemini's JSON-object invariant is preserved.
+            if replacements.len() == before_reps
+                && !had_oversized_string_field
+                && !has_binary_mime
+                && resp_raw.get().len() >= options.compact_live_min_bytes
+                && !raw_has_cache_control(resp_raw.get())
+                && !raw_has_gemini_media(resp_raw.get())
+                && !response_has_justless_marker(&resp_members)
+            {
+                let obj_locator = match &call_id {
+                    Some(id) => Some(StickyLocator::CallId {
+                        call_id: id.clone(),
+                        field_key: None,
+                    }),
+                    None if !fn_name.is_empty() => Some(StickyLocator::GeminiUnkeyed {
+                        fn_name: fn_name.clone(),
+                        field_key: String::new(),
+                        part_idx,
+                    }),
+                    None => None,
+                };
+                if let Some(rep) = compact_gemini_structured_response_raw(
+                    ws,
+                    body,
+                    resp_raw,
+                    options,
+                    obj_locator.as_ref(),
+                    last_idx,
+                    sticky,
+                    Some(&earlier_raw_unkeyed),
+                    &mut redactor,
+                    &mut pending_sticky,
+                ) {
+                    replacements.push(rep);
+                }
             }
         }
     }
@@ -983,10 +1067,13 @@ fn replay_gemini_parts(
     earlier_raw_unkeyed: &mut HashSet<StickyKey>,
     replacements: &mut Vec<Replacement>,
 ) {
-    for raw_part in parts {
+    for (part_idx, raw_part) in parts.iter().enumerate() {
         let Some(part_members) = plan::parse_members(raw_part.get()) else {
             continue;
         };
+        if is_gemini_thought_part(&part_members) {
+            continue;
+        }
         let Some(fr_raw) = member(&part_members, "functionResponse")
             .or_else(|| member(&part_members, "function_response"))
         else {
@@ -1001,10 +1088,66 @@ fn replay_gemini_parts(
         let Some(resp_members) = plan::parse_members(resp_raw.get()) else {
             continue;
         };
-        let call_id = member_str(&fr_members, "id");
+        let call_id = non_empty_member_str(&fr_members, "id");
         let fn_name = member_str(&fr_members, "name").unwrap_or_default();
+
+        // Try whole-object structured response sticky replay first (`field_key: None` / `""`).
+        let resp_wire = resp_raw.get();
+        let obj_locator = match &call_id {
+            Some(id) => Some((
+                StickyLocator::CallId {
+                    call_id: id.clone(),
+                    field_key: None,
+                },
+                false,
+            )),
+            None if !fn_name.is_empty() => Some((
+                StickyLocator::GeminiUnkeyed {
+                    fn_name: fn_name.clone(),
+                    field_key: String::new(),
+                    part_idx,
+                },
+                true,
+            )),
+            None => None,
+        };
+        if let Some((locator, track_unkeyed)) = obj_locator {
+            let can_hit_sticky = min_before.is_some_and(|m| resp_wire.len() >= m);
+            let can_track = track_unkeyed && resp_wire.len() >= live_min_bytes;
+            if can_hit_sticky || can_track {
+                let key = StickyKey {
+                    endpoint: StickyEndpoint::Gemini,
+                    locator,
+                    raw_sha256: sha256_str(resp_wire),
+                };
+                if can_hit_sticky
+                    && let Some(entry) = sticky_lookup(sticky, &key, turn_idx)
+                    && entry.encoded_json.len() < resp_wire.len()
+                {
+                    let (start, end) = body.span(resp_raw);
+                    replacements.push(Replacement {
+                        start,
+                        end,
+                        encoded_json: entry.encoded_json,
+                        before_bytes: entry.before_bytes,
+                        after_bytes: entry.after_bytes,
+                        is_sticky_replay: true,
+                    });
+                    continue;
+                }
+                if can_track {
+                    earlier_raw_unkeyed.insert(key);
+                }
+            }
+        }
+
         for (key, val_raw) in &resp_members {
-            if key == "cache_control" {
+            if key == "cache_control"
+                || matches!(
+                    key.as_str(),
+                    "inlineData" | "inline_data" | "fileData" | "file_data"
+                )
+            {
                 continue;
             }
             let (locator, track_unkeyed) = match &call_id {
@@ -1019,6 +1162,7 @@ fn replay_gemini_parts(
                     StickyLocator::GeminiUnkeyed {
                         fn_name: fn_name.clone(),
                         field_key: key.clone(),
+                        part_idx,
                     },
                     true,
                 ),
@@ -1041,6 +1185,66 @@ fn replay_gemini_parts(
     }
 }
 
+fn is_gemini_response_role(members: &[(String, &RawValue)]) -> bool {
+    match member_str(members, "role") {
+        Some(role) => matches!(role.as_str(), "user" | "function" | "tool"),
+        // In Gemini GenerateContent, omitted `role` defaults to `"user"`.
+        None => true,
+    }
+}
+
+fn is_gemini_thought_part(members: &[(String, &RawValue)]) -> bool {
+    let thought_true = member(members, "thought").is_some_and(|raw| raw.get().trim() == "true");
+    let has_sig = |key: &str| {
+        member(members, key).is_some_and(|raw| {
+            let trimmed = raw.get().trim();
+            trimmed != "null" && trimmed != "\"\""
+        })
+    };
+    thought_true || has_sig("thoughtSignature") || has_sig("thought_signature")
+}
+
+fn non_empty_member_str(members: &[(String, &RawValue)], key: &str) -> Option<String> {
+    member_str(members, key).filter(|s| !s.is_empty())
+}
+
+fn field_has_oversized_string(field_raw: &RawValue, min_bytes: usize) -> bool {
+    let trimmed = field_raw.get().trim_start();
+    if trimmed.starts_with('"') {
+        return trimmed.len() >= min_bytes.saturating_add(2)
+            && serde_json::from_str::<String>(trimmed).is_ok_and(|s| s.len() >= min_bytes);
+    }
+    if trimmed.starts_with('[')
+        && let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(trimmed)
+    {
+        return items.iter().any(|item| {
+            plan::parse_members(item.get()).is_some_and(|m| {
+                member(&m, "text").is_some_and(|t| {
+                    t.get().len() >= min_bytes.saturating_add(2)
+                        && serde_json::from_str::<String>(t.get())
+                            .is_ok_and(|s| s.len() >= min_bytes)
+                })
+            })
+        });
+    }
+    false
+}
+
+fn raw_has_gemini_media(raw: &str) -> bool {
+    ["inlineData", "inline_data", "fileData", "file_data"]
+        .iter()
+        .any(|k| raw.contains(k))
+}
+
+fn response_has_justless_marker(resp_members: &[(String, &RawValue)]) -> bool {
+    resp_members.iter().any(|(_, v)| {
+        let trimmed = v.get().trim_start();
+        trimmed.starts_with('"')
+            && trimmed.contains("[justless ")
+            && serde_json::from_str::<String>(trimmed).is_ok_and(|s| already_justless_payload(&s))
+    })
+}
+
 fn member_str(members: &[(String, &RawValue)], key: &str) -> Option<String> {
     serde_json::from_str::<String>(member(members, key)?.get()).ok()
 }
@@ -1058,31 +1262,26 @@ fn is_retrieval_result(
 struct CallContext {
     retrieval_ids: HashSet<String>,
     file_paths: HashMap<String, String>,
+    commands: HashMap<String, String>,
 }
 
-const FILE_PATH_KEYS: [&str; 9] = [
+const FILE_PATH_KEYS: [&str; 13] = [
     "file_path",
     "path",
+    "file",
     "Path",
     "TargetFile",
     "AbsolutePath",
     "filePath",
+    "filepath",
     "target_file",
     "absolute_path",
     "notebook_path",
+    "file_name",
+    "filename",
 ];
 
-fn count_gemini_function_responses(parts: &[&RawValue]) -> usize {
-    parts
-        .iter()
-        .filter(|raw| {
-            plan::parse_members(raw.get()).is_some_and(|pm| {
-                member(&pm, "functionResponse").is_some()
-                    || member(&pm, "function_response").is_some()
-            })
-        })
-        .count()
-}
+const COMMAND_KEYS: [&str; 5] = ["command", "cmd", "command_line", "CommandLine", "script"];
 
 fn is_non_read_tool_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -1218,8 +1417,59 @@ fn envelope_file_hint(members: &[(String, &RawValue)]) -> Option<String> {
     None
 }
 
-/// Collects retrieval call IDs and paired read file paths from prior Anthropic
-/// assistant `tool_use` / `mcp_tool_use` blocks.
+/// Extracts a shell command hint from tool-call arguments (`command`, `cmd`,
+/// `command_line`, `CommandLine`, `script`), supporting string commands and
+/// string argv arrays (as well as stringified JSON arguments).
+fn extract_command_from_args(args_raw: Option<&RawValue>) -> Option<String> {
+    let raw = args_raw?.get();
+    if !COMMAND_KEYS
+        .iter()
+        .any(|k| raw.contains(k) || raw.contains("\\u"))
+    {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let owned_inner: Value;
+    let obj = match &val {
+        Value::Object(map) => map,
+        Value::String(s) => {
+            let trimmed = s.trim_start();
+            if !trimmed.starts_with('{') {
+                return None;
+            }
+            owned_inner = serde_json::from_str::<Value>(trimmed).ok()?;
+            owned_inner.as_object()?
+        }
+        _ => return None,
+    };
+    for key in COMMAND_KEYS {
+        let Some(v) = obj.get(key) else {
+            continue;
+        };
+        match v {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 4096 && !trimmed.contains('\0') {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_string) => {
+                let argv: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                if let Ok(joined) = shlex::try_join(argv)
+                    && !joined.is_empty()
+                    && joined.len() <= 4096
+                {
+                    return Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Collects retrieval call IDs, paired read file paths, and command hints from
+/// prior Anthropic assistant `tool_use` / `mcp_tool_use` blocks.
 fn anthropic_call_context(messages: &[&RawValue]) -> CallContext {
     let mut ctx = CallContext::default();
     for raw_msg in messages {
@@ -1257,16 +1507,21 @@ fn anthropic_call_context(messages: &[&RawValue]) -> CallContext {
                 && is_retrieval_op_name(&name);
             if is_mcp_justless_retrieval || is_retrieval_call(&name, input_raw) {
                 ctx.retrieval_ids.insert(id);
-            } else if let Some(path) = extract_file_path_from_args(&name, input_raw) {
-                ctx.file_paths.insert(id, path);
+            } else {
+                if let Some(path) = extract_file_path_from_args(&name, input_raw) {
+                    ctx.file_paths.insert(id.clone(), path);
+                }
+                if let Some(cmd) = extract_command_from_args(input_raw) {
+                    ctx.commands.insert(id, cmd);
+                }
             }
         }
     }
     ctx
 }
 
-/// Collects retrieval call IDs and paired read file paths from prior OpenAI
-/// Chat assistant `tool_calls[]`.
+/// Collects retrieval call IDs, paired read file paths, and command hints from
+/// prior OpenAI Chat assistant `tool_calls[]`.
 fn openai_chat_call_context(messages: &[&RawValue]) -> CallContext {
     let mut ctx = CallContext::default();
     for raw_msg in messages {
@@ -1299,16 +1554,21 @@ fn openai_chat_call_context(messages: &[&RawValue]) -> CallContext {
             let args_raw = member(&fm, "arguments");
             if is_retrieval_call(&name, args_raw) {
                 ctx.retrieval_ids.insert(id);
-            } else if let Some(path) = extract_file_path_from_args(&name, args_raw) {
-                ctx.file_paths.insert(id, path);
+            } else {
+                if let Some(path) = extract_file_path_from_args(&name, args_raw) {
+                    ctx.file_paths.insert(id.clone(), path);
+                }
+                if let Some(cmd) = extract_command_from_args(args_raw) {
+                    ctx.commands.insert(id, cmd);
+                }
             }
         }
     }
     ctx
 }
 
-/// Collects retrieval call IDs and paired read file paths from prior OpenAI
-/// Responses `function_call` items.
+/// Collects retrieval call IDs, paired read file paths, and command hints from
+/// prior OpenAI Responses `function_call` items.
 fn openai_responses_call_context(items: &[&RawValue]) -> CallContext {
     let mut ctx = CallContext::default();
     for raw_item in items {
@@ -1325,88 +1585,87 @@ fn openai_responses_call_context(items: &[&RawValue]) -> CallContext {
         let args_raw = member(&im, "arguments");
         if is_retrieval_call(&name, args_raw) {
             ctx.retrieval_ids.insert(id);
-        } else if let Some(path) = extract_file_path_from_args(&name, args_raw) {
-            ctx.file_paths.insert(id, path);
+        } else {
+            if let Some(path) = extract_file_path_from_args(&name, args_raw) {
+                ctx.file_paths.insert(id.clone(), path);
+            }
+            if let Some(cmd) = extract_command_from_args(args_raw) {
+                ctx.commands.insert(id, cmd);
+            }
         }
     }
     ctx
 }
 
+#[derive(Clone)]
+struct GeminiCallMeta {
+    id: Option<String>,
+    is_retrieval: bool,
+    file_path: Option<String>,
+    command: Option<String>,
+}
+
+/// Stateful keyed + FIFO-by-name Gemini `functionCall` matcher mirroring
+/// `justless_state::observations::gemini_outputs`.
+#[derive(Default)]
 struct GeminiCallContext {
-    retrieval_ids: HashSet<String>,
-    last_model_retrieval_names: HashSet<String>,
+    calls_by_id: HashMap<String, (String, GeminiCallMeta)>,
+    calls_by_name: HashMap<String, VecDeque<GeminiCallMeta>>,
     last_model_unkeyed_retrieval_names: HashSet<String>,
-    file_paths_by_id: HashMap<String, String>,
-    /// Ordered `(fn_name, optional_file_path)` for every `functionCall` part in
-    /// the latest prior `model` turn so unkeyed `functionResponse` parts pair by
-    /// call ordinal and function name.
-    last_model_calls: Vec<(String, Option<String>)>,
 }
 
 impl GeminiCallContext {
-    fn is_skipped(&self, resp_members: &[(String, &RawValue)]) -> bool {
-        let name = member_str(resp_members, "name").unwrap_or_default();
-        if is_retrieval_tool_name(&name) {
-            return true;
-        }
-        match member_str(resp_members, "id") {
-            Some(id) => {
-                self.retrieval_ids.contains(&id)
-                    || self.last_model_unkeyed_retrieval_names.contains(&name)
+    fn take_match(&mut self, fr_members: &[(String, &RawValue)]) -> Option<GeminiCallMeta> {
+        let fr_id = non_empty_member_str(fr_members, "id");
+        let fr_name = member_str(fr_members, "name").unwrap_or_default();
+        if let Some(id) = fr_id {
+            if let Some((fc_name, meta)) = self.calls_by_id.get(&id).cloned() {
+                let lookup_name = if !fc_name.is_empty() {
+                    fc_name
+                } else {
+                    fr_name
+                };
+                if let Some(queue) = self.calls_by_name.get_mut(&lookup_name)
+                    && let Some(pos) = queue
+                        .iter()
+                        .position(|call| call.id.as_deref() == Some(id.as_str()))
+                {
+                    queue.remove(pos);
+                }
+                return Some(meta);
             }
-            None => self.last_model_retrieval_names.contains(&name),
-        }
-    }
-
-    fn file_path_for(
-        &self,
-        resp_members: &[(String, &RawValue)],
-        fr_ordinal: usize,
-    ) -> Option<&str> {
-        if let Some(id) = member_str(resp_members, "id") {
-            return self.file_paths_by_id.get(&id).map(String::as_str);
-        }
-        let name = member_str(resp_members, "name").unwrap_or_default();
-        if let Some((call_name, path)) = self.last_model_calls.get(fr_ordinal)
-            && *call_name == name
-        {
-            return path.as_deref();
-        }
-        // Fallback when response order differs: match only if there is a unique
-        // call with this function name in the latest prior model turn.
-        let mut matching = self
-            .last_model_calls
-            .iter()
-            .filter(|(call_name, _)| *call_name == name);
-        let first = matching.next()?;
-        if matching.next().is_some() {
+            if let Some(queue) = self.calls_by_name.get_mut(&fr_name)
+                && let Some(pos) = queue.iter().position(|call| call.id.is_none())
+            {
+                return queue.remove(pos);
+            }
             return None;
         }
-        first.1.as_deref()
+        let queue = self.calls_by_name.get_mut(&fr_name)?;
+        let pos = queue
+            .iter()
+            .position(|call| call.id.is_none())
+            .or_else(|| (!queue.is_empty()).then_some(0))?;
+        queue.remove(pos)
     }
 }
 
-/// Collects Gemini `functionCall` retrieval guards and paired read file paths
-/// from prior `model` turns (matching by `id` when present, and by call
-/// index/name on the latest prior `model` turn).
-fn gemini_call_context(contents: &[&RawValue]) -> GeminiCallContext {
-    let mut ctx = GeminiCallContext {
-        retrieval_ids: HashSet::new(),
-        last_model_retrieval_names: HashSet::new(),
-        last_model_unkeyed_retrieval_names: HashSet::new(),
-        file_paths_by_id: HashMap::new(),
-        last_model_calls: Vec::new(),
-    };
-    let last_model_idx = contents.iter().rposition(|raw| {
+/// Collects Gemini `functionCall` retrieval guards, paired read file paths, and
+/// command hints across prior `contents` turns and any pre-`cache_control` parts
+/// of the final turn, consuming prior `functionResponse` entries so keyed and
+/// unkeyed FIFO queues stay aligned with `observations::gemini_outputs`.
+fn gemini_call_context(
+    prior_contents: &[&RawValue],
+    earlier_last_parts: &[&RawValue],
+) -> GeminiCallContext {
+    let mut ctx = GeminiCallContext::default();
+    let last_model_idx = prior_contents.iter().rposition(|raw| {
         plan::parse_members(raw.get()).is_some_and(|m| member_str_eq(&m, "role", "model"))
     });
-    for (idx, raw_entry) in contents.iter().enumerate() {
+    for (idx, raw_entry) in prior_contents.iter().enumerate() {
         let Some(entry_members) = plan::parse_members(raw_entry.get()) else {
             continue;
         };
-        if !member_str_eq(&entry_members, "role", "model") {
-            continue;
-        }
         let Some(parts_raw) = member(&entry_members, "parts") else {
             continue;
         };
@@ -1418,38 +1677,50 @@ fn gemini_call_context(contents: &[&RawValue]) -> GeminiCallContext {
             let Some(pm) = plan::parse_members(part.get()) else {
                 continue;
             };
-            let Some(fc_raw) = member(&pm, "functionCall").or_else(|| member(&pm, "function_call"))
-            else {
-                continue;
-            };
-            let Some(fc_members) = plan::parse_members(fc_raw.get()) else {
-                continue;
-            };
-            let name = member_str(&fc_members, "name").unwrap_or_default();
-            let args_raw = member(&fc_members, "args");
-            let call_id = member_str(&fc_members, "id");
-            if is_retrieval_call(&name, args_raw) {
+            if let Some(fc_raw) =
+                member(&pm, "functionCall").or_else(|| member(&pm, "function_call"))
+                && let Some(fc_members) = plan::parse_members(fc_raw.get())
+            {
+                let name = member_str(&fc_members, "name").unwrap_or_default();
+                let args_raw = member(&fc_members, "args");
+                let call_id = non_empty_member_str(&fc_members, "id");
+                let is_retrieval = is_retrieval_call(&name, args_raw);
+                let file_path = (!is_retrieval)
+                    .then(|| extract_file_path_from_args(&name, args_raw))
+                    .flatten();
+                let command = (!is_retrieval)
+                    .then(|| extract_command_from_args(args_raw))
+                    .flatten();
+                let meta = GeminiCallMeta {
+                    id: call_id.clone(),
+                    is_retrieval,
+                    file_path,
+                    command,
+                };
                 if let Some(id) = call_id {
-                    ctx.retrieval_ids.insert(id);
-                    if is_last_model {
-                        ctx.last_model_retrieval_names.insert(name.clone());
-                    }
-                } else if is_last_model {
+                    ctx.calls_by_id.insert(id, (name.clone(), meta.clone()));
+                } else if is_retrieval && is_last_model && !name.is_empty() {
                     ctx.last_model_unkeyed_retrieval_names.insert(name.clone());
-                    ctx.last_model_retrieval_names.insert(name.clone());
                 }
-                if is_last_model {
-                    ctx.last_model_calls.push((name, None));
+                if !name.is_empty() {
+                    ctx.calls_by_name.entry(name).or_default().push_back(meta);
                 }
-                continue;
             }
-            let file_path = extract_file_path_from_args(&name, args_raw);
-            if let (Some(id), Some(path)) = (call_id, file_path.as_ref()) {
-                ctx.file_paths_by_id.insert(id, path.clone());
+            if let Some(fr_raw) =
+                member(&pm, "functionResponse").or_else(|| member(&pm, "function_response"))
+                && let Some(fr_members) = plan::parse_members(fr_raw.get())
+            {
+                let _ = ctx.take_match(&fr_members);
             }
-            if is_last_model {
-                ctx.last_model_calls.push((name, file_path));
-            }
+        }
+    }
+    for part in earlier_last_parts {
+        if let Some(pm) = plan::parse_members(part.get())
+            && let Some(fr_raw) =
+                member(&pm, "functionResponse").or_else(|| member(&pm, "function_response"))
+            && let Some(fr_members) = plan::parse_members(fr_raw.get())
+        {
+            let _ = ctx.take_match(&fr_members);
         }
     }
     ctx
@@ -1797,6 +2068,7 @@ fn compact_field_raw(
     endpoint: StickyEndpoint,
     locator: Option<&StickyLocator>,
     file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
     turn_idx: usize,
     sticky: Option<&Mutex<StickyCache>>,
     earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
@@ -1814,6 +2086,7 @@ fn compact_field_raw(
             endpoint,
             locator,
             file_hint,
+            cmd_hint,
             turn_idx,
             sticky,
             earlier_raw_unkeyed,
@@ -1855,6 +2128,7 @@ fn compact_field_raw(
                 endpoint,
                 locator,
                 file_hint,
+                cmd_hint,
                 turn_idx,
                 sticky,
                 earlier_raw_unkeyed,
@@ -1952,6 +2226,7 @@ fn compact_string_raw(
     endpoint: StickyEndpoint,
     locator: Option<&StickyLocator>,
     file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
     turn_idx: usize,
     sticky: Option<&Mutex<StickyCache>>,
     earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
@@ -2010,6 +2285,7 @@ fn compact_string_raw(
         options,
         effective_target,
         file_hint,
+        cmd_hint,
     ) {
         envelope_json
     } else {
@@ -2020,7 +2296,7 @@ fn compact_string_raw(
             return None;
         }
 
-        let compacted = compact_payload(safe.as_ref(), body_budget, &ws.root, file_hint)?;
+        let compacted = compact_payload(safe.as_ref(), body_budget, &ws.root, file_hint, cmd_hint)?;
         let compacted_body = compacted.body.trim_end_matches('\n');
         if compacted_body.is_empty() {
             return None;
@@ -2078,6 +2354,168 @@ fn compact_string_raw(
     }
 
     let (start, end) = body.span(raw_string);
+    Some(Replacement {
+        start,
+        end,
+        encoded_json,
+        before_bytes: before as u64,
+        after_bytes,
+        is_sticky_replay: false,
+    })
+}
+
+/// Compacts a structured non-string Gemini `functionResponse.response` JSON
+/// object (e.g. `{"items": [...]}`) into `{"output": "<compacted>\n[justless recall ...]"}`,
+/// preserving Gemini's strict JSON-object invariant while archiving the exact
+/// unredacted original `Value::Object` for lossless `justless recall`.
+#[allow(clippy::too_many_arguments)]
+fn compact_gemini_structured_response_raw(
+    ws: &Workspace,
+    body: &Body<'_>,
+    resp_raw: &RawValue,
+    options: &Options,
+    locator: Option<&StickyLocator>,
+    turn_idx: usize,
+    sticky: Option<&Mutex<StickyCache>>,
+    earlier_raw_unkeyed: Option<&HashSet<StickyKey>>,
+    redactor: &mut Option<Option<&'static justless_core::redact::Redactor>>,
+    pending_sticky: &mut Vec<(StickyKey, StickyEntry)>,
+) -> Option<Replacement> {
+    let raw_obj = resp_raw.get();
+    let before = raw_obj.len();
+    if before < options.compact_live_min_bytes || raw_obj.contains('\0') {
+        return None;
+    }
+    let orig_val: Value = serde_json::from_str(raw_obj).ok()?;
+    if !orig_val.is_object() {
+        return None;
+    }
+
+    let sticky_key = locator.map(|loc| StickyKey {
+        endpoint: StickyEndpoint::Gemini,
+        locator: loc.clone(),
+        raw_sha256: sha256_str(raw_obj),
+    });
+
+    if let Some(key) = sticky_key.as_ref()
+        && let Some(entry) = sticky_lookup(sticky, key, turn_idx)
+        && entry.encoded_json.len() < before
+    {
+        let (start, end) = body.span(resp_raw);
+        return Some(Replacement {
+            start,
+            end,
+            encoded_json: entry.encoded_json,
+            before_bytes: entry.before_bytes,
+            after_bytes: entry.after_bytes,
+            is_sticky_replay: false,
+        });
+    }
+
+    let active_redactor = *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
+    let safe: Cow<'_, str> = match active_redactor {
+        Some(r) => r.text(raw_obj),
+        None => Cow::Borrowed(raw_obj),
+    };
+
+    let max_for_30pct = before.saturating_mul(100 - MIN_SAVED_PERCENT) / 100;
+    let effective_target = options.compact_live_budget.min(max_for_30pct);
+    // `{"output":"..."}` wrapper (13 bytes) + JSON-escaped footer overhead.
+    let footer_json_reserve = footer_len_upper_bound(before, effective_target, false) + 18;
+    let content_budget = effective_target.saturating_sub(footer_json_reserve);
+    if content_budget < 128 {
+        return None;
+    }
+
+    let dummy_id = "0".repeat(OBSERVATION_ID_LEN);
+    let mut try_budget = (content_budget * 85 / 100).max(128);
+    let mut accepted: Option<(String, usize)> = None;
+
+    for _ in 0..3 {
+        let Some(compacted) = compact_payload(safe.as_ref(), try_budget, &ws.root, None, None)
+        else {
+            break;
+        };
+        let compacted_body = compacted.body.trim_end_matches('\n');
+        if compacted_body.is_empty() {
+            break;
+        }
+        let mut guess = effective_target;
+        let mut solved_total = None;
+        let mut last_len = 0usize;
+        for _ in 0..4 {
+            let inner = format!(
+                "{compacted_body}\n[justless recall {dummy_id} · compacted {guess} of {before} bytes]"
+            );
+            let encoded = format!("{{\"output\":{}}}", serde_json::to_string(&inner).ok()?);
+            last_len = encoded.len();
+            if last_len == guess {
+                solved_total = Some(last_len);
+                break;
+            }
+            guess = last_len;
+        }
+        if let Some(total) = solved_total
+            && total <= effective_target
+            && total <= options.compact_live_budget
+            && total < before
+            && total.saturating_mul(100) <= before.saturating_mul(100 - MIN_SAVED_PERCENT)
+        {
+            accepted = Some((compacted_body.to_owned(), total));
+            break;
+        }
+        if last_len > effective_target {
+            let over = last_len - effective_target;
+            let next_budget = compacted_body
+                .len()
+                .min(try_budget)
+                .saturating_sub(over + over / 4 + 48);
+            if next_budget < 128 || next_budget >= try_budget {
+                break;
+            }
+            try_budget = next_budget;
+        } else {
+            break;
+        }
+    }
+
+    let (compacted_body, expected_total) = accepted?;
+
+    // Archive the exact unredacted original JSON object BEFORE replacing.
+    let id = justless_state::observations::archive(ws, &orig_val).ok()?;
+    if id.len() != OBSERVATION_ID_LEN {
+        return None;
+    }
+    let inner = format!(
+        "{compacted_body}\n[justless recall {id} · compacted {expected_total} of {before} bytes]"
+    );
+    let encoded_json = format!("{{\"output\":{}}}", serde_json::to_string(&inner).ok()?);
+    debug_assert_eq!(encoded_json.len(), expected_total);
+    if encoded_json.len() >= before {
+        return None;
+    }
+
+    let after_bytes = encoded_json.len() as u64;
+    if let Some(key) = sticky_key {
+        let min_turn_index = if matches!(key.locator, StickyLocator::GeminiUnkeyed { .. })
+            && earlier_raw_unkeyed.is_some_and(|seen| seen.contains(&key))
+        {
+            turn_idx
+        } else {
+            0
+        };
+        pending_sticky.push((
+            key,
+            StickyEntry {
+                encoded_json: encoded_json.clone(),
+                before_bytes: before as u64,
+                after_bytes,
+                min_turn_index,
+            },
+        ));
+    }
+
+    let (start, end) = body.span(resp_raw);
     Some(Replacement {
         start,
         end,
@@ -2249,6 +2687,7 @@ fn encode_json_envelope(
 /// compacts the dominant string field, embeds the exact recall footer inside
 /// that string field, archives the exact unredacted original `raw_text`, and
 /// returns a **100% valid JSON object** strictly within `effective_target`.
+#[allow(clippy::too_many_arguments)]
 fn compact_json_envelope_for_live(
     ws: &Workspace,
     raw_text: &str,
@@ -2256,6 +2695,7 @@ fn compact_json_envelope_for_live(
     options: &Options,
     effective_target: usize,
     file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
 ) -> Option<String> {
     let env = find_json_envelope(safe)?;
     let env_path = envelope_file_hint(&env.members);
@@ -2275,9 +2715,14 @@ fn compact_json_envelope_for_live(
     let mut accepted: Option<(String, usize)> = None;
 
     for _ in 0..3 {
-        let Some(compacted) =
-            compact_payload_depth(&env.inner, try_budget, &ws.root, 1, inner_file_hint)
-        else {
+        let Some(compacted) = compact_payload_depth(
+            &env.inner,
+            try_budget,
+            &ws.root,
+            1,
+            inner_file_hint,
+            cmd_hint,
+        ) else {
             break;
         };
         let compacted_inner = compacted.body.trim_end_matches('\n');
@@ -2349,6 +2794,7 @@ fn try_compact_json_envelope_inner(
     workspace_root: &Path,
     depth: usize,
     file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
 ) -> Option<String> {
     if depth >= MAX_ENVELOPE_DEPTH {
         return None;
@@ -2370,6 +2816,7 @@ fn try_compact_json_envelope_inner(
             workspace_root,
             depth + 1,
             inner_file_hint,
+            cmd_hint,
         )?;
         let compacted_inner = compacted.body.trim_end_matches('\n');
         if compacted_inner.is_empty() {
@@ -2735,17 +3182,19 @@ impl CompactedPayload {
 /// 8. Test-runner outputs (`cargo test`/`nextest`, `pytest`, `go test`, `jest`/`vitest`, etc.) → failure-first summary
 /// 9. Compiler / linter diagnostics (`rustc`/`clippy`, `tsc`, `eslint`, `ruff`, `mypy`, etc.) → rule-grouped report
 /// 10. Search / grep / ripgrep outputs → file-grouped matches with `[LA-LB]`
-/// 11. File / directory listings (`find`/`fd`/`Glob`, `ls -l`, `tree`) → directory-grouped listing
-/// 12. Structured text logs → `logview::format`
-/// 13. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
-/// 14. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
+/// 11. Dependency trees/graphs (`cargo tree`, `npm ls`, `poetry show --tree`, `dotnet list package`, `flutter pub deps`, etc.) → `deptree` with `[LA-LB]`
+/// 12. File / directory listings (`find`/`fd`/`Glob`, `ls -l`, `tree`) → directory-grouped listing
+/// 13. Structured text logs → `logview::format`
+/// 14. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
+/// 15. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
 fn compact_payload(
     text: &str,
     budget: usize,
     workspace_root: &Path,
     file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
 ) -> Option<CompactedPayload> {
-    compact_payload_depth(text, budget, workspace_root, 0, file_hint)
+    compact_payload_depth(text, budget, workspace_root, 0, file_hint, cmd_hint)
 }
 
 fn compact_payload_depth(
@@ -2754,6 +3203,7 @@ fn compact_payload_depth(
     workspace_root: &Path,
     depth: usize,
     file_hint: Option<&str>,
+    cmd_hint: Option<&str>,
 ) -> Option<CompactedPayload> {
     if text.is_empty() || budget < 128 {
         return None;
@@ -2785,9 +3235,14 @@ fn compact_payload_depth(
                 if best.len() <= budget {
                     return Some(CompactedPayload::plain(best));
                 }
-                if let Some(unwrapped) =
-                    try_compact_json_envelope_inner(text, budget, workspace_root, depth, file_hint)
-                {
+                if let Some(unwrapped) = try_compact_json_envelope_inner(
+                    text,
+                    budget,
+                    workspace_root,
+                    depth,
+                    file_hint,
+                    cmd_hint,
+                ) {
                     return Some(CompactedPayload::plain(unwrapped));
                 }
                 if let Some(clipped) = bound_json_view(&best, budget) {
@@ -2795,9 +3250,14 @@ fn compact_payload_depth(
                 }
             }
         }
-        if let Some(unwrapped) =
-            try_compact_json_envelope_inner(text, budget, workspace_root, depth, file_hint)
-        {
+        if let Some(unwrapped) = try_compact_json_envelope_inner(
+            text,
+            budget,
+            workspace_root,
+            depth,
+            file_hint,
+            cmd_hint,
+        ) {
             return Some(CompactedPayload::plain(unwrapped));
         }
     }
@@ -2851,10 +3311,13 @@ fn compact_payload_depth(
         return Some(CompactedPayload::plain(csv));
     }
 
-    // 7–10. Structured test-runner, compiler/linter, search/grep, and directory
-    //       listing compactors (strictly fail-closed; skipped for known source/config
-    //       file reads whose outline did not apply, and placed before `logview` /
-    //       `stacktrace` so embedded failure tracebacks stay grouped in test/lint reports).
+    // 7–11. Structured test-runner, compiler/linter, search/grep, dependency
+    //       tree/graph (`deptree`), and directory listing compactors (strictly
+    //       fail-closed; skipped for known source/config file reads whose
+    //       outline did not apply, and placed before `logview` / `stacktrace`
+    //       so embedded failure tracebacks stay grouped in test/lint reports).
+    //       `compact_deptree` runs before `compact_listing` so dependency trees
+    //       are deduplicated by package/version rather than treated as `tree`.
     if !file_hint.is_some_and(is_outline_supported_path) && text.len() <= MAX_STRUCTURED_BYTES {
         if let Some(tests) = tool_views::compact_tests(text, budget)
             && tests.len() <= budget
@@ -2870,6 +3333,11 @@ fn compact_payload_depth(
             && search.len() <= budget
         {
             return Some(CompactedPayload::plain(search));
+        }
+        if let Some(deptree) = tool_views::compact_deptree(text, budget, cmd_hint)
+            && deptree.len() <= budget
+        {
+            return Some(CompactedPayload::plain(deptree));
         }
         if let Some(listing) = tool_views::compact_listing(text, budget)
             && listing.len() <= budget
@@ -6041,6 +6509,399 @@ mod tests {
                 && (env_compacted.contains("[redacted:vault-token]")
                     || env_compacted.contains("[redacted:vault-token:")),
             ".env secrets must be redacted before compaction:\n{env_compacted}"
+        );
+    }
+
+    fn large_cargo_tree() -> String {
+        let mut out = String::from("billing-api v0.4.2 (/workspace/billing-api)\n");
+        for i in 0..18 {
+            let syn_ver = if i % 6 == 0 { "v1.0.109" } else { "v2.0.87" };
+            out.push_str(&format!(
+                "├── billing-crate-{i:02} v1.{i}.0\n\
+                 │   ├── serde v1.0.215\n\
+                 │   │   └── serde_derive v1.0.215 (proc-macro)\n\
+                 │   │       ├── proc-macro2 v1.0.89\n\
+                 │   │       │   └── unicode-ident v1.0.13\n\
+                 │   │       ├── quote v1.0.37\n\
+                 │   │       │   └── proc-macro2 v1.0.89 (*)\n\
+                 │   │       └── syn {syn_ver}\n\
+                 │   │           ├── proc-macro2 v1.0.89 (*)\n\
+                 │   │           ├── quote v1.0.37 (*)\n\
+                 │   │           └── unicode-ident v1.0.13 (*)\n\
+                 │   └── tokio v1.40.0\n\
+                 │       ├── bytes v1.7.2\n\
+                 │       ├── mio v1.0.2\n\
+                 │       │   └── libc v0.2.159\n\
+                 │       └── pin-project-lite v0.2.14\n"
+            ));
+        }
+        out.push_str(
+            "[dev-dependencies]\n\
+             └── tempfile v3.13.0\n\
+             \x20   ├── cfg-if v1.0.0\n\
+             \x20   └── fastrand v2.1.1\n",
+        );
+        out
+    }
+
+    fn large_npm_ls() -> String {
+        let mut out = String::from("web-console@1.2.0 /workspace/web-console\n");
+        out.push_str("├── UNMET PEER DEPENDENCY react@^18.0.0\n");
+        for i in 0..32 {
+            out.push_str(&format!(
+                "├─┬ @acme/feature-{i:02}@2.{i}.0\n\
+                 │ ├─┬ express@4.21.1\n\
+                 │ │ ├─┬ body-parser@1.20.3\n\
+                 │ │ │ ├── bytes@3.1.2\n\
+                 │ │ │ ├── debug@2.6.9\n\
+                 │ │ │ │ └── ms@2.0.0\n\
+                 │ │ │ └── raw-body@2.5.2\n\
+                 │ │ ├── cookie@0.7.1\n\
+                 │ │ └── debug@2.6.9 deduped\n\
+                 │ └── semver@7.6.3\n"
+            ));
+        }
+        out.push_str("└── lodash@4.17.21 deduped\n");
+        out
+    }
+
+    #[test]
+    fn gemini_fifo_keyed_pairing_thought_safety_env_guard_and_structured_object_sticky_replay() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+        let rs = large_rust_source();
+        let py = large_python_source();
+        let cargo_tree = large_cargo_tree();
+        assert!(rs.len() > 8_192 && py.len() > 8_192 && cargo_tree.len() > 8_192);
+
+        // 1. Unkeyed FIFO pairing across mixed tool names returned in DIFFERENT global order,
+        //    including `"file"` arg key + two unkeyed `run_shell` calls where #0 is `justless recall`
+        //    (skipped!) and #1 is `cargo tree` (compacted via deptree!).
+        let t1_req = json!({
+            "systemInstruction": {"parts": [{"text": "You are Gemini."}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "Inspect billing and dependencies."}]},
+                {"role": "model", "parts": [
+                    {"thought": true, "text": "Plan: recall old obs, check cargo tree, read two files."},
+                    {"thoughtSignature": "sig_t1_001", "functionCall": {"name": "run_shell", "args": {"command": "justless recall deadbeef"}}},
+                    {"functionCall": {"name": "run_shell", "args": {"command": "cargo tree"}}},
+                    {"functionCall": {"name": "read_file", "args": {"file": "src/billing.rs"}}},
+                    {"functionCall": {"name": "read_file", "args": {"file_path": "src/reconcile.py"}}}
+                ]},
+                // Intentionally omit `role` (defaults to `"user"` in Gemini) AND reorder tool names
+                // while keeping per-name FIFO order (`read_file` #0 -> billing.rs, `read_file` #1 -> reconcile.py).
+                {"parts": [
+                    {"functionResponse": {"id": "", "name": "read_file", "response": {"content": rs}}},
+                    {"functionResponse": {"name": "read_file", "response": {"content": py}}},
+                    {"functionResponse": {"name": "run_shell", "response": {"output": cargo_tree}}},
+                    {"functionResponse": {"name": "run_shell", "response": {"output": cargo_tree}}}
+                ]}
+            ]
+        });
+        let t1_bytes = serde_json::to_vec(&t1_req).unwrap();
+        let r1 = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&t1_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 1 should compact reads + non-retrieval cargo tree");
+        // 3 compacted: read_file #0, read_file #1, run_shell #1; run_shell #0 (justless recall) skipped!
+        assert_eq!(r1.stats.results, 3);
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        // `thought` and `thoughtSignature` parts are 100% untouched!
+        assert_eq!(out1["contents"][1], t1_req["contents"][1]);
+
+        let out_rs = out1["contents"][2]["parts"][0]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out_py = out1["contents"][2]["parts"][1]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out_recall_skipped =
+            out1["contents"][2]["parts"][2]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap();
+        let out_tree = out1["contents"][2]["parts"][3]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        assert!(
+            out_rs.starts_with("[outline: src/billing.rs · "),
+            "{out_rs}"
+        );
+        assert!(
+            out_py.starts_with("[outline: src/reconcile.py · "),
+            "{out_py}"
+        );
+        assert_eq!(
+            out_recall_skipped, cargo_tree,
+            "FIFO #0 run_shell (justless recall) must stay untouched"
+        );
+        assert!(
+            out_tree.starts_with("cargo tree: billing-api v0.4.2"),
+            "FIFO #1 run_shell should compact via deptree:\n{out_tree}"
+        );
+        assert!(!out_tree.contains("[stdout:"), "{out_tree}");
+
+        // Commit Turn 1 sticky entries.
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+
+        // 2. Turn 2: keyed `id` pairing (out of order!), `.env` secret redaction & outline guard,
+        //    inlineData protection, AND structured non-string JSON object `functionResponse.response`!
+        let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
+        let fake_vault = format!("{}{}CAESIJ9kLmNpQrStUvW8xY2z4B6cD0fG3hJ5", "hv", "s.");
+        let mut env_raw = format!("GITHUB_TOKEN={fake_gh}\nVAULT_TOKEN={fake_vault}\n");
+        for i in 0..220 {
+            env_raw.push_str(&format!(
+                "SERVICE_FEATURE_FLAG_{i:03}=enabled_for_cluster_us_east_{i:03}\n"
+            ));
+        }
+        let structured_items: Vec<Value> = (0..180)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "service": "billing-api",
+                    "region": "us-east-1",
+                    "status": if i == 42 { "degraded" } else { "healthy" },
+                    "latency_ms": 15 + (i % 40)
+                })
+            })
+            .collect();
+        let structured_resp = json!({
+            "service": "billing-api",
+            "total": 180,
+            "items": structured_items
+        });
+        let inline_blob = "iVBORw0KGgoAAAANSUhEUg".repeat(600);
+
+        let mut t2_req = t1_req.clone();
+        t2_req["contents"].as_array_mut().unwrap().push(json!({
+            "role": "model",
+            "parts": [
+                {"thought": true, "text": "Checking .env, structured orders, and screenshot."},
+                {"thoughtSignature": "sig_t2_002", "functionCall": {"id": "gem_env", "name": "read_file", "args": {"file": "deploy/.env.production"}}},
+                {"functionCall": {"id": "gem_struct", "name": "list_orders", "args": {"limit": 180}}},
+                {"functionCall": {"id": "gem_img", "name": "capture_screen", "args": {}}}
+            ]
+        }));
+        t2_req["contents"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "parts": [
+                // Out of order relative to functionCalls!
+                {"functionResponse": {"id": "gem_struct", "name": "list_orders", "response": structured_resp}},
+                {"functionResponse": {"id": "gem_env", "name": "read_file", "response": {"content": env_raw}}},
+                {"functionResponse": {"id": "gem_img", "name": "capture_screen", "response": {"mimeType": "image/png", "data": inline_blob, "inlineData": {"mimeType": "image/png", "data": inline_blob}}}}
+            ]
+        }));
+        let t2_bytes = serde_json::to_vec(&t2_req).unwrap();
+        let r2 = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&t2_bytes).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 should replay Turn 1 sticky entries and compact Turn 2");
+        assert_eq!(r2.sticky_replayed, 3);
+        assert_eq!(r2.stats.results, 2);
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+
+        // Turn 1 replayed 100% byte-identically!
+        assert_eq!(
+            out2["contents"][2]["parts"][0]["functionResponse"]["response"]["content"],
+            out_rs
+        );
+        assert_eq!(
+            out2["contents"][2]["parts"][1]["functionResponse"]["response"]["content"],
+            out_py
+        );
+        assert_eq!(
+            out2["contents"][2]["parts"][3]["functionResponse"]["response"]["output"],
+            out_tree
+        );
+        // Turn 2 thought & thoughtSignature parts untouched!
+        assert_eq!(out2["contents"][3], t2_req["contents"][3]);
+
+        // Structured JSON object response stayed a JSON object `{"output": "..."}`!
+        let struct_obj = &out2["contents"][4]["parts"][0]["functionResponse"]["response"];
+        assert!(
+            struct_obj.is_object(),
+            "Gemini functionResponse.response MUST remain a JSON object: {struct_obj}"
+        );
+        let struct_out = struct_obj["output"].as_str().unwrap().to_owned();
+        assert!(struct_out.contains("degraded"), "{struct_out}");
+        let struct_id = struct_out
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("[justless recall ")
+            .and_then(|s| s.split_once(" · compacted "))
+            .expect("structured recall footer")
+            .0;
+        let archived_struct: Value = serde_json::from_slice(
+            &std::fs::read(ws.state.join(format!("observations/{struct_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            archived_struct, structured_resp,
+            "structured JSON object recall must reproduce exact original object"
+        );
+
+        // `.env` was NEVER outlined and redacted all secrets while archiving exact original!
+        let env_out = out2["contents"][4]["parts"][1]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!env_out.starts_with("[outline:"), "{env_out}");
+        assert!(
+            !env_out.contains(&fake_gh) && !env_out.contains(&fake_vault),
+            "secrets leaked into Gemini compacted output:\n{env_out}"
+        );
+        assert!(
+            (env_out.contains("[redacted:github-token]")
+                || env_out.contains("[redacted:github-token:"))
+                && (env_out.contains("[redacted:vault-token]")
+                    || env_out.contains("[redacted:vault-token:")),
+            "secrets must be redacted:\n{env_out}"
+        );
+        let env_id = env_out
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("[justless recall ")
+            .and_then(|s| s.split_once(" · compacted "))
+            .expect("env recall footer")
+            .0;
+        let recovered_env: String = serde_json::from_slice(
+            &std::fs::read(ws.state.join(format!("observations/{env_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recovered_env, env_raw);
+
+        // Binary `mimeType: "image/png"` + `inlineData` stayed 100% untouched!
+        assert_eq!(
+            out2["contents"][4]["parts"][2],
+            t2_req["contents"][4]["parts"][2]
+        );
+
+        // 3. Commit Turn 2 -> Turn 3 replays BOTH structured JSON object AND `.env` verbatim!
+        sticky.lock().unwrap().commit_all(r2.pending_sticky);
+        let mut t3_req = t2_req.clone();
+        t3_req["contents"].as_array_mut().unwrap().push(json!({
+            "role": "model",
+            "parts": [{"text": "All clear."}]
+        }));
+        t3_req["contents"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "parts": [{"text": "Next step?"}]
+        }));
+        let r3 = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t3_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 3 must replay all 5 sticky Gemini results");
+        assert_eq!(r3.sticky_replayed, 5);
+        assert_eq!(r3.stats.results, 0);
+        let out3: Value = serde_json::from_slice(&r3.body).unwrap();
+        assert_eq!(
+            out3["contents"][4]["parts"][0]["functionResponse"]["response"],
+            out2["contents"][4]["parts"][0]["functionResponse"]["response"]
+        );
+        assert_eq!(
+            out3["contents"][4]["parts"][1]["functionResponse"]["response"]["content"],
+            env_out
+        );
+    }
+
+    #[test]
+    fn compact_payload_compacts_deptree_with_recall_and_fails_closed_on_prose_and_code() {
+        let (_dir, ws) = workspace();
+        let cargo = large_cargo_tree();
+        let npm = large_npm_ls();
+        assert!(cargo.len() > 8_192 && npm.len() > 8_192);
+
+        // 1. Live-zone compaction of `cargo tree` and `npm ls` with exact archive recall.
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_cargo_tree", "name": "Bash", "input": {"command": "cargo tree"}},
+                    {"type": "tool_use", "id": "tu_npm_ls", "name": "Bash", "input": {"command": "./scripts/show-deps.sh"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_cargo_tree", "content": cargo},
+                    {"type": "tool_result", "tool_use_id": "tu_npm_ls", "content": npm}
+                ]}
+            ]
+        });
+        let res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("cargo tree and npm ls should compact via deptree");
+        assert_eq!(res.stats.results, 2);
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let cargo_out = out["messages"][1]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        let npm_out = out["messages"][1]["content"][1]["content"]
+            .as_str()
+            .unwrap();
+
+        assert!(
+            cargo_out.starts_with("cargo tree: billing-api v0.4.2"),
+            "{cargo_out}"
+        );
+        assert!(cargo_out.contains("syn (v1.0.109"), "{cargo_out}");
+        assert!(!cargo_out.contains("[stdout:"), "{cargo_out}");
+        assert!(
+            npm_out.starts_with("npm ls: web-console@1.2.0"),
+            "{npm_out}"
+        );
+        assert!(npm_out.contains("UNMET PEER DEPENDENCY"), "{npm_out}");
+        assert!(!npm_out.contains("[stdout:"), "{npm_out}");
+
+        for (label, compacted, orig) in [("cargo", cargo_out, &cargo), ("npm", npm_out, &npm)] {
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{label} recall mismatch");
+        }
+
+        // 2. Fail-closed negative check: ordinary prose and source code never trigger deptree!
+        let prose =
+            "We inspected cargo tree output in CI and reviewed serde v1.0.215 dependencies.\n\
+                     Engineering note: keep dependency trees shallow and avoid duplicate crates.\n"
+                .repeat(90);
+        let prose_compacted = compact_payload(&prose, 2000, &ws.root, None, None)
+            .expect("prose still compacts via head/tail fallback");
+        assert!(
+            !prose_compacted.body.starts_with("cargo tree:")
+                && !prose_compacted.body.starts_with("npm ls:"),
+            "prose must not be classified as deptree:\n{}",
+            prose_compacted.body
+        );
+        let code = large_rust_source();
+        let code_compacted = compact_payload(&code, 2000, &ws.root, None, None)
+            .expect("code compacts via head/tail fallback without file_hint");
+        assert!(
+            !code_compacted.body.starts_with("cargo tree:"),
+            "Rust source must not be classified as deptree:\n{}",
+            code_compacted.body
         );
     }
 }

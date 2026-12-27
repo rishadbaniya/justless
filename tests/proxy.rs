@@ -4639,3 +4639,587 @@ fn live_zone_compacts_search_listing_lint_and_test_outputs_across_providers_with
         );
     }
 }
+
+#[test]
+fn gemini_multi_turn_parity_fifo_keyed_thoughts_env_guard_structured_object_and_mask_round_trip() {
+    let gemini_reply = |req: &Message| {
+        if req.target().contains("streamGenerateContent") {
+            stream(vec![
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Analyzed.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+                    .into(),
+            ])
+        } else {
+            Reply::Json(
+                200,
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}),
+            )
+        }
+    };
+    let (dir, mock, proxy) = session(gemini_reply, "--compact-live");
+    let root = dir.path();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "AIza-parity-test"),
+    ];
+
+    // Large Rust source (> 9 KB) for unkeyed FIFO outline with `"file"` arg.
+    let mut rs_src = String::from(
+        "use std::collections::HashMap;\n\n\
+         pub struct SettlementLedger {\n\
+         \x20   pub entries: HashMap<String, i64>,\n\
+         }\n\n",
+    );
+    for i in 0..30 {
+        rs_src.push_str(&format!(
+            "pub fn apply_settlement_step_{i:02}(subtotal_cents: i64, bps: i64) -> i64 {{\n\
+             \x20   let tax = subtotal_cents.saturating_mul(bps) / 10_000;\n\
+             \x20   let fee = (subtotal_cents + tax) / 100;\n\
+             \x20   let tag = format!(\"step-{i:02}-{{tax}}-{{fee}}\");\n\
+             \x20   let _ = tag.len();\n\
+             \x20   subtotal_cents + tax + fee + {i}\n\
+             }}\n\n"
+        ));
+    }
+    assert!(rs_src.len() > 8_192);
+
+    // Large `cargo test` output (> 9 KB) with 1 failure.
+    let mut cargo_test_raw = String::from(
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.41s\n\
+         \x20    Running unittests src/lib.rs (target/debug/deps/billing-7a8b9c)\n\n\
+         running 191 tests\n",
+    );
+    for i in 0..190 {
+        cargo_test_raw.push_str(&format!("test billing::ledger::test_case_{i:03} ... ok\n"));
+    }
+    cargo_test_raw.push_str(
+        "test billing::ledger::test_overdraft_reject ... FAILED\n\n\
+         failures:\n\n\
+         ---- billing::ledger::test_overdraft_reject stdout ----\n\
+         thread 'billing::ledger::test_overdraft_reject' panicked at src/ledger.rs:94:5:\n\
+         assertion `left == right` failed\n  \
+           left: -10\n \
+          right: 0\n\n\
+         failures:\n    \
+         billing::ledger::test_overdraft_reject\n\n\
+         test result: FAILED. 190 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s\n",
+    );
+    assert!(cargo_test_raw.len() > 8_192);
+
+    // Large `cargo tree` output (> 9 KB).
+    let mut cargo_tree_raw = String::from("billing-api v0.4.2 (/workspace/billing-api)\n");
+    for i in 0..18 {
+        let syn_ver = if i % 6 == 0 { "v1.0.109" } else { "v2.0.87" };
+        cargo_tree_raw.push_str(&format!(
+            "├── billing-crate-{i:02} v1.{i}.0\n\
+             │   ├── serde v1.0.215\n\
+             │   │   └── serde_derive v1.0.215 (proc-macro)\n\
+             │   │       ├── proc-macro2 v1.0.89\n\
+             │   │       │   └── unicode-ident v1.0.13\n\
+             │   │       ├── quote v1.0.37\n\
+             │   │       │   └── proc-macro2 v1.0.89 (*)\n\
+             │   │       └── syn {syn_ver}\n\
+             │   │           ├── proc-macro2 v1.0.89 (*)\n\
+             │   │           ├── quote v1.0.37 (*)\n\
+             │   │           └── unicode-ident v1.0.13 (*)\n\
+             │   └── tokio v1.40.0\n\
+             │       ├── bytes v1.7.2\n\
+             │       └── mio v1.0.2\n"
+        ));
+    }
+    assert!(cargo_tree_raw.len() > 8_192);
+
+    // Turn 1: Unkeyed FIFO pairing (`read_file` with `"file"`, `run_shell` cargo test + cargo tree)
+    // plus `thought: true` + `thoughtSignature` over `:streamGenerateContent?alt=sse`.
+    let t1 = json!({
+        "systemInstruction": {"parts": [{"text": "You are Gemini coding agent."}]},
+        "tools": [{"functionDeclarations": [
+            {"name": "read_file", "description": "Read source"},
+            {"name": "run_shell", "description": "Run shell"}
+        ]}],
+        "contents": [
+            {"role": "user", "parts": [{"text": "Debug billing ledger and inspect deps."}]},
+            {"role": "model", "parts": [
+                {"thought": true, "text": "Read ledger.rs, run tests, inspect cargo tree."},
+                {"thoughtSignature": "sig_gem_parity_01", "functionCall": {"name": "run_shell", "args": {"command": "cargo test"}}},
+                {"functionCall": {"name": "read_file", "args": {"file": "src/ledger.rs"}}},
+                {"functionCall": {"name": "run_shell", "args": {"command": "cargo tree"}}}
+            ]},
+            // Tool names reordered relative to calls while preserving per-name FIFO!
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"content": rs_src}}},
+                {"functionResponse": {"name": "run_shell", "response": {"output": cargo_test_raw, "exitCode": 101}}},
+                {"functionResponse": {"name": "run_shell", "response": {"output": cargo_tree_raw, "exitCode": 0}}}
+            ]}
+        ]
+    });
+    let t1_target = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+    let resp1 = proxy.send(
+        "POST",
+        t1_target,
+        &headers,
+        &serde_json::to_vec(&t1).unwrap(),
+    );
+    assert_eq!(resp1.status(), 200);
+    let fwd1 = mock.seen().pop().unwrap();
+    assert_eq!(fwd1.target(), t1_target);
+    assert!(fwd1.header("anthropic-beta").is_none());
+    let sent1 = fwd1.json();
+    assert_eq!(
+        sent1["contents"][1], t1["contents"][1],
+        "thought & thoughtSignature untouched"
+    );
+
+    let t1_rs = sent1["contents"][2]["parts"][0]["functionResponse"]["response"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let t1_test = sent1["contents"][2]["parts"][1]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let t1_tree = sent1["contents"][2]["parts"][2]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        sent1["contents"][2]["parts"][1]["functionResponse"]["response"]["exitCode"],
+        101
+    );
+    assert_eq!(
+        sent1["contents"][2]["parts"][2]["functionResponse"]["response"]["exitCode"],
+        0
+    );
+    contains(&t1_rs, "[outline: src/ledger.rs · ");
+    contains(&t1_rs, "struct SettlementLedger");
+    contains(&t1_test, "billing::ledger::test_overdraft_reject");
+    contains(&t1_test, "190 passed; 1 failed");
+    contains(&t1_tree, "cargo tree: billing-api v0.4.2");
+    contains(&t1_tree, "syn (v1.0.109");
+    assert!(!t1_test.contains("[stdout:") && !t1_tree.contains("[stdout:"));
+
+    let rs_id = extract_recall_id(&t1_rs);
+    let test_id = extract_recall_id(&t1_test);
+    let tree_id = extract_recall_id(&t1_tree);
+
+    // Turn 2: StickyCache replays Turn 1 byte-identically + keyed `id` calls for `.env`
+    // (redacted & never outlined!) and structured non-string JSON object response!
+    let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
+    let mut env_raw = format!("GITHUB_TOKEN={fake_gh}\n");
+    for i in 0..220 {
+        env_raw.push_str(&format!("BILLING_FLAG_{i:03}=enabled_cluster_{i:03}\n"));
+    }
+    let structured_items: Vec<Value> = (0..180)
+        .map(|i| {
+            json!({
+                "order_id": format!("ord-{i:04}"),
+                "region": "us-east-1",
+                "status": if i == 77 { "failed" } else { "settled" },
+                "amount_cents": 1000 + i
+            })
+        })
+        .collect();
+    let structured_resp = json!({
+        "service": "billing-api",
+        "count": 180,
+        "items": structured_items
+    });
+
+    let mut t2 = t1.clone();
+    t2["contents"].as_array_mut().unwrap().push(json!({
+        "role": "model",
+        "parts": [
+            {"thought": true, "text": "Inspect .env and orders object."},
+            {"thoughtSignature": "sig_gem_parity_02", "functionCall": {"id": "gc_env", "name": "read_file", "args": {"path": "deploy/.env.production"}}},
+            {"functionCall": {"id": "gc_orders", "name": "list_orders", "args": {"limit": 180}}}
+        ]
+    }));
+    t2["contents"].as_array_mut().unwrap().push(json!({
+        "role": "function",
+        "parts": [
+            {"functionResponse": {"id": "gc_orders", "name": "list_orders", "response": structured_resp}},
+            {"functionResponse": {"id": "gc_env", "name": "read_file", "response": {"content": env_raw}}}
+        ]
+    }));
+    let t2_target = "/v1beta/models/gemini-2.5-pro:generateContent";
+    let resp2 = proxy.send(
+        "POST",
+        t2_target,
+        &headers,
+        &serde_json::to_vec(&t2).unwrap(),
+    );
+    assert_eq!(resp2.status(), 200);
+    let fwd2 = mock.seen().pop().unwrap();
+    assert_eq!(fwd2.target(), t2_target);
+    let sent2 = fwd2.json();
+
+    // Turn 1 prefix is 100% byte-identical via StickyCache!
+    for i in 0..=2 {
+        assert_eq!(
+            sent2["contents"][i], sent1["contents"][i],
+            "Turn 2 contents[{i}] must match Turn 1 outbound prefix"
+        );
+    }
+    assert_eq!(
+        sent2["contents"][3], t2["contents"][3],
+        "Turn 2 thoughts untouched"
+    );
+
+    // Structured response stayed a valid JSON object `{"output": "..."}`!
+    let struct_obj = &sent2["contents"][4]["parts"][0]["functionResponse"]["response"];
+    assert!(
+        struct_obj.is_object(),
+        "response must stay a JSON object: {struct_obj}"
+    );
+    let struct_out = struct_obj["output"].as_str().unwrap().to_owned();
+    contains(&struct_out, "failed");
+    let struct_id = extract_recall_id(&struct_out);
+
+    // `.env` was never outlined and redacted the GitHub token!
+    let env_out = sent2["contents"][4]["parts"][1]["functionResponse"]["response"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!env_out.starts_with("[outline:"), "{env_out}");
+    assert!(!env_out.contains(&fake_gh), "secret leaked:\n{env_out}");
+    assert!(
+        env_out.contains("[redacted:github-token]") || env_out.contains("[redacted:github-token:"),
+        "missing redaction marker:\n{env_out}"
+    );
+    let env_id = extract_recall_id(&env_out);
+
+    // Turn 3 over Vertex AI path verifies path preservation and StickyCache replay for both turns!
+    let mut t3 = t2.clone();
+    t3["contents"].as_array_mut().unwrap().push(json!({
+        "role": "model",
+        "parts": [{"text": "Root cause found."}]
+    }));
+    t3["contents"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "parts": [{"text": "Summarize briefly."}]
+    }));
+    let vertex_target = "/v1/projects/acme-prod/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent";
+    let resp3 = proxy.send(
+        "POST",
+        vertex_target,
+        &headers,
+        &serde_json::to_vec(&t3).unwrap(),
+    );
+    assert_eq!(resp3.status(), 200);
+    let fwd3 = mock.seen().pop().unwrap();
+    assert_eq!(fwd3.target(), vertex_target);
+    let sent3 = fwd3.json();
+    assert_eq!(sent3["contents"][2], sent1["contents"][2]);
+    assert_eq!(sent3["contents"][4], sent2["contents"][4]);
+
+    proxy.stop();
+
+    // Verify exact byte-for-byte recall for every archived result (including JSON object & raw .env)!
+    assert_eq!(recall(root, &rs_id).stdout, rs_src.as_bytes());
+    assert_eq!(recall(root, &test_id).stdout, cargo_test_raw.as_bytes());
+    assert_eq!(recall(root, &tree_id).stdout, cargo_tree_raw.as_bytes());
+    assert_eq!(recall(root, &env_id).stdout, env_raw.as_bytes());
+    let recalled_struct: Value =
+        serde_json::from_slice(&recall(root, &format!("{struct_id} --json")).stdout).unwrap();
+    assert_eq!(recalled_struct, structured_resp);
+
+    // Verify zero prefix drift across all 3 Gemini turns!
+    let records = ledger(root);
+    assert_eq!(records.len(), 3);
+    for (idx, rec) in records.iter().enumerate() {
+        assert_eq!(rec["path"], "gemini");
+        assert_eq!(rec["model"], "gemini-2.5-pro");
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+
+    // Verify `justless mask --model gemini-2.5-pro --keep 1` cleanly retires old Gemini turns
+    // while keeping every `functionResponse.response` a valid JSON object and round-tripping!
+    let mut mask_cmd = Command::new(BIN);
+    mask_cmd
+        .current_dir(root)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "mask",
+            "--model",
+            "gemini-2.5-pro",
+            "--keep",
+            "1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut mask_child = mask_cmd.spawn().unwrap();
+    mask_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&t2).unwrap())
+        .unwrap();
+    let mask_out = mask_child.wait_with_output().unwrap();
+    assert!(mask_out.status.success(), "{}", text(&mask_out.stderr));
+    let masked: Value = serde_json::from_slice(&mask_out.stdout).unwrap();
+    assert!(masked["contents"][2]["parts"][0]["functionResponse"]["response"].is_object());
+    assert!(masked["contents"][4]["parts"][0]["functionResponse"]["response"].is_object());
+    contains(
+        masked["contents"][2]["parts"][0]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap(),
+        "[justless recall ",
+    );
+    // `justless mask --restore` reproduces the exact original Gemini request!
+    let mut restore_cmd = Command::new(BIN);
+    restore_cmd
+        .current_dir(root)
+        .args(["--root", root.to_str().unwrap(), "mask", "--restore"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut restore_child = restore_cmd.spawn().unwrap();
+    restore_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&mask_out.stdout)
+        .unwrap();
+    let restore_out = restore_child.wait_with_output().unwrap();
+    assert!(
+        restore_out.status.success(),
+        "{}",
+        text(&restore_out.stderr)
+    );
+    let restored: Value = serde_json::from_slice(&restore_out.stdout).unwrap();
+    assert_eq!(restored, t2);
+}
+
+#[test]
+fn live_zone_compacts_deptree_outputs_with_range_recall_and_fails_closed_on_prose_and_fs_tree() {
+    let reply = |req: &Message| {
+        if req.target().contains("generateContent") {
+            Reply::Json(
+                200,
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}),
+            )
+        } else {
+            ok_json()
+        }
+    };
+    let (dir, mock, proxy) = session(reply, "--compact-live");
+    let root = dir.path();
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+    ];
+    let openai_headers = [
+        ("content-type", "application/json"),
+        ("authorization", "Bearer sk-test"),
+    ];
+    let gemini_headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "gem-test"),
+    ];
+
+    // 1. `poetry show --tree` (> 9 KB)
+    let mut poetry_raw = String::from(
+        "Warning: The lock file is not up to date with the latest changes in pyproject.toml.\n",
+    );
+    for i in 0..22 {
+        let core_ver = if i == 21 { "2.20.1" } else { "2.23.4" };
+        poetry_raw.push_str(&format!(
+            "service-pkg-{i:02} 1.{i}.0 Internal HTTP and validation framework package #{i} for billing workers\n\
+             ├── pydantic >=1.7.4,<3.0.0\n\
+             │   ├── annotated-types >=0.4.0\n\
+             │   ├── pydantic-core {core_ver}\n\
+             │   │   └── typing-extensions >=4.6.0\n\
+             │   └── typing-extensions >=4.6.1\n\
+             └── starlette >=0.37.2,<0.40.0\n\
+             \x20   └── anyio >=3.4.0,<5\n\
+             \x20       ├── idna >=2.8\n\
+             \x20       └── sniffio >=1.1\n"
+        ));
+    }
+    assert!(poetry_raw.len() > 8_192);
+
+    // 2. `dotnet list package --include-transitive` (> 8.5 KB)
+    let mut dotnet_raw = String::from(
+        "Project 'Billing.Api' has the following package references\n\
+         \x20  [net8.0]: \n\
+         \x20  Top-level Package                     Requested   Resolved\n\
+         \x20  > Microsoft.AspNetCore.OpenApi        8.0.8       8.0.8\n\
+         \x20  > Newtonsoft.Json                     13.0.1      13.0.1\n\
+         \x20  > Serilog.AspNetCore                  8.0.2       8.0.2   (A)\n\n\
+         \x20  Transitive Package                                Resolved\n",
+    );
+    for i in 1..=85 {
+        dotnet_raw.push_str(&format!(
+            "   > Microsoft.Extensions.Component{i:03}           8.0.0\n"
+        ));
+    }
+    for i in 1..=70 {
+        dotnet_raw.push_str(&format!(
+            "   > System.Runtime.Feature{i:03}                   8.0.4\n"
+        ));
+    }
+    dotnet_raw.push_str("   > Polly                                          8.4.1\n");
+    assert!(dotnet_raw.len() > 8_192);
+
+    // 3. `flutter pub deps` (> 9 KB)
+    let mut flutter_raw = String::from(
+        "Dart SDK 3.5.4\n\
+         Flutter SDK 3.24.5\n\
+         billing_mobile 1.0.0+1\n\
+         dependencies:\n",
+    );
+    for i in 0..24 {
+        flutter_raw.push_str(&format!(
+            "├── feature_module_{i:02} 1.{i}.0\n\
+             │   ├── http 1.2.2\n\
+             │   │   ├── async 2.11.0\n\
+             │   │   ├── http_parser 4.0.2\n\
+             │   │   │   ├── collection 1.18.0\n\
+             │   │   │   ├── source_span 1.10.0\n\
+             │   │   │   └── typed_data 1.3.2\n\
+             │   │   └── meta 1.15.0\n\
+             │   └── provider 6.1.2\n\
+             │       └── nested 1.0.0\n"
+        ));
+    }
+    flutter_raw.push_str("└── intl 0.19.0\n");
+    assert!(flutter_raw.len() > 8_192);
+
+    // 4. Filesystem `tree` (> 8.5 KB) — must route to `listing`, NEVER `deptree`!
+    let mut fs_tree_raw = String::from(".\n");
+    for i in 0..115 {
+        fs_tree_raw.push_str(&format!(
+            "├── crates/billing_module_{i:03}\n│   ├── lib.rs\n│   └── settlement_{i:03}.rs\n"
+        ));
+    }
+    fs_tree_raw.push_str("115 directories, 230 files\n");
+    assert!(fs_tree_raw.len() > 8_192);
+
+    // Anthropic: poetry show --tree + filesystem tree (fail-closed deptree check)
+    let anth_req = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_poetry", "name": "Bash", "input": {"command": "poetry show --tree"}},
+                {"type": "tool_use", "id": "tu_fstree", "name": "Bash", "input": {"command": "tree"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_poetry", "content": poetry_raw},
+                {"type": "tool_result", "tool_use_id": "tu_fstree", "content": fs_tree_raw}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_anth = mock.seen().pop().unwrap().json();
+    let poetry_out = sent_anth["messages"][1]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fstree_out = sent_anth["messages"][1]["content"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&poetry_out, "poetry show --tree:");
+    contains(&poetry_out, "pydantic-core");
+    assert!(!poetry_out.contains("[stdout:"), "{poetry_out}");
+    contains(&fstree_out, "listing:");
+    let poetry_id = extract_recall_id(&poetry_out);
+    let fstree_id = extract_recall_id(&fstree_out);
+
+    // OpenAI Chat: dotnet list package --include-transitive (without cmd_hint!)
+    let chat_req = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_dotnet", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_dotnet", "content": dotnet_raw}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &openai_headers,
+                &serde_json::to_vec(&chat_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let dotnet_out = mock.seen().pop().unwrap().json()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&dotnet_out, "dotnet list package:");
+    contains(&dotnet_out, "Microsoft.* ×85");
+    assert!(!dotnet_out.contains("[stdout:"), "{dotnet_out}");
+    let dotnet_id = extract_recall_id(&dotnet_out);
+
+    // Gemini: flutter pub deps
+    let gem_req = json!({
+        "contents": [
+            {"role": "model", "parts": [{"functionCall": {"name": "run_shell", "args": {"command": "flutter pub deps"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "run_shell", "response": {"output": flutter_raw}}}]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gemini_headers,
+                &serde_json::to_vec(&gem_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let flutter_out = mock.seen().pop().unwrap().json()["contents"][1]["parts"][0]
+        ["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&flutter_out, "flutter pub deps: billing_mobile 1.0.0+1");
+    contains(&flutter_out, "Flutter SDK 3.24.5");
+    assert!(!flutter_out.contains("[stdout:"), "{flutter_out}");
+    let flutter_id = extract_recall_id(&flutter_out);
+
+    proxy.stop();
+
+    // Exact full recall for every deptree output + filesystem tree!
+    assert_eq!(recall(root, &poetry_id).stdout, poetry_raw.as_bytes());
+    assert_eq!(recall(root, &dotnet_id).stdout, dotnet_raw.as_bytes());
+    assert_eq!(recall(root, &flutter_id).stdout, flutter_raw.as_bytes());
+    assert_eq!(recall(root, &fstree_id).stdout, fs_tree_raw.as_bytes());
+
+    // Extract an emitted `[LA-LB]` span from `poetry_out` and verify range recall!
+    let pkg_line = poetry_out
+        .lines()
+        .find(|l| l.contains("service-pkg-00") && l.contains("[L"))
+        .expect("service-pkg-00 pointer line in poetry output");
+    let (_, after_open) = pkg_line.rsplit_once("[L").expect("[L pointer");
+    let span = after_open.split(']').next().unwrap();
+    let (from_s, to_s) = span.split_once("-L").unwrap_or((span, span));
+    let range = justless(
+        root,
+        &["recall", &poetry_id, "--from", from_s, "--to", to_s],
+    );
+    assert!(range.status.success(), "{}", text(&range.stderr));
+    contains(&text(&range.stdout), "service-pkg-00 1.0.0");
+    contains(&text(&range.stdout), "pydantic >=1.7.4,<3.0.0");
+}

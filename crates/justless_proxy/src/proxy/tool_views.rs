@@ -1,16 +1,17 @@
 //! Structured proxy live-zone compactors for search, directory listing,
-//! compiler/linter diagnostic, and test-runner tool outputs.
+//! dependency tree/graph, compiler/linter diagnostic, and test-runner outputs.
 //!
-//! All four compactors are **strictly fail-closed**: prose paragraphs, logs,
+//! All five compactors are **strictly fail-closed**: prose paragraphs, logs,
 //! timestamps, URLs, YAML/JSON configs, source code without a `file_hint`,
 //! stack traces, and already-compacted `[justless ...]` payloads return `None`
 //! so higher-priority compactors or the failure-preserving head/tail fallback
 //! handle them safely.
 //!
-//! Whenever a `justless_reports` compactor emits `[stdout:A-B]` / `[stdout:A]`
-//! line references, we rewrite them to proxy-native `[LA-LB]` / `[LA]` spans
-//! matching `justless recall <id> --from A --to B` (since proxy observations
-//! archive a single text value rather than separate `--stream stdout` logs).
+//! Whenever a `justless_reports` or `justless_views` compactor emits
+//! `[stdout:A-B]` / `[stdout:A]` line references, we rewrite them to
+//! proxy-native `[LA-LB]` / `[LA]` spans matching
+//! `justless recall <id> --from A --to B` (since proxy observations archive a
+//! single text value rather than separate `--stream stdout` logs).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -390,6 +391,57 @@ pub(super) fn compact_search(text: &str, budget: usize, workspace_root: &Path) -
             }
             SearchLayout::Heading => {
                 return compact_heading_search_groups(text, budget);
+            }
+        }
+    }
+
+    None
+}
+
+/// Attempts to compact dependency tree and dependency graph outputs (`cargo tree`,
+/// `npm ls`, `pnpm list`, `yarn list`, `pipdeptree`, `uv tree`, `poetry show --tree`,
+/// `composer show --tree`, `mix deps.tree`, `swift package show-dependencies`,
+/// `dotnet list package`, `go mod graph`, `mvn dependency:tree`,
+/// `gradle dependencies`, `dart pub deps`, `flutter pub deps`) via
+/// `justless_views::deptree`, rewriting `[stdout:A-B]` pointers to proxy-native
+/// `[LA-LB]` spans.
+///
+/// Uses `cmd_hint` (when paired from the invoking tool call) first so flags like
+/// `cargo tree -i` / `cargo tree -d` / `pipdeptree -r` / `uv tree --invert`
+/// render in their exact mode and explicit machine-mode flags (`--json`,
+/// `--parseable`, `--long`, `--prefix none`, etc.) fail closed. When no direct
+/// command hint is present, falls back to strict fail-closed content
+/// classification so ordinary prose, source code, and filesystem `tree` listings
+/// always return `None`.
+pub(super) fn compact_deptree(text: &str, budget: usize, cmd_hint: Option<&str>) -> Option<String> {
+    if !eligible_input(text, budget) {
+        return None;
+    }
+
+    if let Some(cmd) = cmd_hint {
+        match classify_deptree_cmd_hint(cmd) {
+            DeptreeCmdHint::Supported(words) => {
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let report = justless_views::deptree::format_words(&refs, text, budget)?;
+                let normalized = normalize_proxy_refs(&report);
+                return (!normalized.is_empty()
+                    && normalized.len() <= budget
+                    && normalized.len() < text.len())
+                .then_some(normalized);
+            }
+            DeptreeCmdHint::ExplicitMachineMode => return None,
+            DeptreeCmdHint::Unknown => {}
+        }
+    }
+
+    let candidates = detect_deptree_candidates(text);
+    for (tool, args) in candidates {
+        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(report) = justless_views::deptree::format(tool, &owned_args, text, budget) {
+            let normalized = normalize_proxy_refs(&report);
+            if !normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len()
+            {
+                return Some(normalized);
             }
         }
     }
@@ -2572,6 +2624,876 @@ fn classify_listing_path(line: &str) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------
+// 5. Dependency tree / graph command-hint & strict content classification
+
+enum DeptreeCmdHint {
+    Supported(Vec<String>),
+    ExplicitMachineMode,
+    Unknown,
+}
+
+fn classify_deptree_cmd_hint(cmd: &str) -> DeptreeCmdHint {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return DeptreeCmdHint::Unknown;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::deptree::is_supported(&refs) {
+        return DeptreeCmdHint::Supported(words);
+    }
+    if is_rejected_deptree_command(&refs) {
+        return DeptreeCmdHint::ExplicitMachineMode;
+    }
+    DeptreeCmdHint::Unknown
+}
+
+fn extract_final_simple_command(cmd: &str, depth: usize) -> Option<Vec<String>> {
+    if depth > 1 || cmd.trim().is_empty() {
+        return None;
+    }
+    // Reject commands with unquoted pipes or non-stderr redirections so we never
+    // apply a raw deptree profile to piped/filtered output.
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'|' => return None,
+            b'>' => {
+                let rest = &cmd[i + 1..];
+                let harmless = rest.starts_with("&1")
+                    || rest.starts_with("&2")
+                    || rest.trim_start().starts_with("/dev/null");
+                if !harmless {
+                    return None;
+                }
+            }
+            b';' | b'\n' => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                start = i + 1;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = cmd[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    let last = *segments.last()?;
+    let mut tokens = shlex::split(last)?;
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // Unwrap one level of `bash -lc "..."` / `sh -c "..."`.
+    let base = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&tokens[0])
+        .to_ascii_lowercase();
+    if matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash") && tokens.len() >= 3 {
+        for idx in 1..tokens.len() - 1 {
+            let flag = tokens[idx].as_str();
+            if matches!(flag, "-c" | "-lc" | "-cl") {
+                return extract_final_simple_command(&tokens[idx + 1], depth + 1);
+            }
+        }
+    }
+
+    // Strip harmless trailing stderr redirection tokens like `2>&1`.
+    while let Some(tok) = tokens.last() {
+        if matches!(tok.as_str(), "2>&1" | "1>&2" | "2>/dev/null" | ">/dev/null") {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn is_rejected_deptree_command(words: &[&str]) -> bool {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let w = words[idx];
+        if (w.contains('=') && !w.starts_with('-') && !w.starts_with('='))
+            || matches!(w, "env" | "command" | "nice" | "nohup" | "time")
+        {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(&prog_raw) = words.get(idx) else {
+        return false;
+    };
+    let rest = &words[idx + 1..];
+    let prog = Path::new(prog_raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(prog_raw)
+        .to_ascii_lowercase();
+    let prog = prog
+        .strip_suffix(".exe")
+        .or_else(|| prog.strip_suffix(".cmd"))
+        .or_else(|| prog.strip_suffix(".bat"))
+        .unwrap_or(&prog);
+
+    match prog {
+        "cargo" => rest.contains(&"tree"),
+        "npm" | "pnpm" | "yarn" => rest.iter().any(|&a| matches!(a, "ls" | "list")),
+        "pipdeptree" => true,
+        "python" | "python3" => matches!(rest, ["-m", "pipdeptree", ..]),
+        "uv" => rest.contains(&"tree"),
+        "poetry" => rest.contains(&"show") && rest.iter().any(|&a| a == "--tree" || a == "-t"),
+        "composer" | "composer.phar" => {
+            rest.contains(&"show") && rest.iter().any(|&a| a == "--tree" || a.starts_with("-t"))
+        }
+        "mix" => rest.contains(&"deps.tree"),
+        "swift" => rest.contains(&"package") && rest.contains(&"show-dependencies"),
+        "dotnet" => rest.contains(&"list") && rest.contains(&"package"),
+        "dart" | "flutter" => rest.contains(&"pub") && rest.contains(&"deps"),
+        "go" => rest.windows(2).any(|w| w == ["mod", "graph"]),
+        "mvn" | "mvnw" | "mvnd" => rest.iter().any(|&a| a.contains("dependency:tree")),
+        "gradle" | "gradlew" => rest
+            .iter()
+            .any(|&a| a == "dependencies" || a.ends_with(":dependencies")),
+        _ => false,
+    }
+}
+
+/// Mirrors `justless_views::deptree::split_tree_prefix` for fail-closed
+/// content-based detection in proxy live-zone compaction.
+fn split_deptree_branch(line: &str) -> Option<(usize, &str, bool)> {
+    let mut char_col = 0usize;
+    let mut byte_pos = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if matches!(ch, ' ' | '│' | '|') {
+            if ch == '|' && ascii_deptree_branch_len(&line[idx..]).is_some() {
+                byte_pos = idx;
+                break;
+            }
+            char_col += 1;
+            byte_pos = idx + ch.len_utf8();
+        } else {
+            byte_pos = idx;
+            break;
+        }
+    }
+    let tail = &line[byte_pos..];
+    if tail.is_empty() {
+        return None;
+    }
+    if let Some((len, single_dash)) = utf8_deptree_branch_len(tail) {
+        return Some((char_col, &tail[len..], single_dash));
+    }
+    if let Some(len) = ascii_deptree_branch_len(tail) {
+        return Some((char_col, &tail[len..], false));
+    }
+    None
+}
+
+fn utf8_deptree_branch_len(s: &str) -> Option<(usize, bool)> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !matches!(first, '├' | '└') {
+        return None;
+    }
+    let mut dashes = 0usize;
+    let mut saw_tee = false;
+    for (idx, ch) in chars {
+        match ch {
+            '─' if !saw_tee && dashes < 4 => dashes += 1,
+            '┬' if dashes >= 1 && !saw_tee => saw_tee = true,
+            ' ' if dashes >= 1 => return Some((idx + 1, dashes == 1 && !saw_tee)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn ascii_deptree_branch_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    if !matches!(first, b'+' | b'|' | b'`' | b'\\' | b'\'') {
+        return None;
+    }
+    let mut dashes = 0usize;
+    let mut i = 1;
+    while i < bytes.len() && bytes[i] == b'-' && dashes < 4 {
+        dashes += 1;
+        i += 1;
+    }
+    let min_dashes = if first == b'\'' { 2 } else { 1 };
+    if dashes >= min_dashes && bytes.get(i) == Some(&b' ') {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn is_pkg_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_v_prefixed_ver(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('v') else {
+        return false;
+    };
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_' | b'!'))
+}
+
+fn is_bare_semver_tok(s: &str) -> bool {
+    let first = s.as_bytes().first().copied().unwrap_or(0);
+    first.is_ascii_digit()
+        && s.contains('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+}
+
+fn looks_like_js_at_pkg(s: &str) -> bool {
+    let tok = s.split_whitespace().next().unwrap_or("");
+    if tok.is_empty() || tok.contains('<') || tok.contains('>') {
+        return false;
+    }
+    let search_start = if let Some(rest) = tok.strip_prefix('@') {
+        let Some(slash) = rest.find('/') else {
+            return false;
+        };
+        slash + 2
+    } else {
+        0
+    };
+    let Some(rel) = tok[search_start..].find('@') else {
+        return false;
+    };
+    let name = &tok[..search_start + rel];
+    let ver = &tok[search_start + rel + 1..];
+    if name.is_empty() || ver.is_empty() {
+        return false;
+    }
+    let valid_ver = ver.as_bytes()[0].is_ascii_digit()
+        || ver.starts_with("npm:")
+        || ver.starts_with("workspace:")
+        || ver.starts_with("file:")
+        || ver.starts_with("git+")
+        || ver.starts_with('^')
+        || ver.starts_with('~');
+    if !valid_ver {
+        return false;
+    }
+    if let Some(scoped) = name.strip_prefix('@') {
+        scoped
+            .split_once('/')
+            .is_some_and(|(sc, pkg)| is_pkg_ident(sc) && is_pkg_ident(pkg))
+    } else {
+        is_pkg_ident(name)
+    }
+}
+
+fn looks_like_maven_coord(raw: &str) -> bool {
+    let s = raw.trim().trim_start_matches('(');
+    let first = s.split_whitespace().next().unwrap_or("");
+    let first = first.trim_end_matches(')');
+    if first.is_empty() || first.contains('/') || first.contains("://") {
+        return false;
+    }
+    let parts: Vec<&str> = first.split(':').collect();
+    (4..=6).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty())
+}
+
+fn looks_like_gradle_node(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with("project :") {
+        return true;
+    }
+    let lhs = s.split(" -> ").next().unwrap_or(s).trim();
+    let first = lhs.split_whitespace().next().unwrap_or("");
+    if first.contains('/') || first.contains("://") {
+        return false;
+    }
+    let parts: Vec<&str> = first.split(':').collect();
+    (2..=3).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty())
+}
+
+fn looks_like_composer_vendor_pkg(tok: &str) -> bool {
+    let Some((vendor, pkg)) = tok.split_once('/') else {
+        return false;
+    };
+    !vendor.starts_with('@') && !pkg.contains('/') && is_pkg_ident(vendor) && is_pkg_ident(pkg)
+}
+
+fn looks_like_constraint_tok(tok: &str) -> bool {
+    tok == "*"
+        || tok.starts_with(">=")
+        || tok.starts_with("<=")
+        || tok.starts_with("!=")
+        || tok.starts_with("==")
+        || tok.starts_with('^')
+        || tok.starts_with('~')
+        || tok.starts_with('>')
+        || tok.starts_with('<')
+        || tok.starts_with("git+")
+}
+
+fn looks_like_cargo_or_uv_v_node(raw: &str) -> (bool, bool) {
+    let mut parts = raw.split_whitespace();
+    let Some(name) = parts.next() else {
+        return (false, false);
+    };
+    let Some(second) = parts.next() else {
+        return (false, false);
+    };
+    if second == "feature" && parts.next().is_some_and(|f| f.starts_with('"')) {
+        return (is_pkg_ident(name), false);
+    }
+    if !is_v_prefixed_ver(second) {
+        return (false, false);
+    }
+    if let Some((base, rest)) = name.split_once('[') {
+        let uv_extra = rest.ends_with(']') && is_pkg_ident(base);
+        return (uv_extra, uv_extra);
+    }
+    (is_pkg_ident(name), false)
+}
+
+fn looks_like_go_mod_edge(trimmed: &str) -> Option<bool> {
+    let mut parts = trimmed.split_whitespace();
+    let p = parts.next()?;
+    let c = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_tok = |tok: &str| -> Option<bool> {
+        if tok.is_empty()
+            || tok.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'{' | b'}' | b'[' | b']' | b'"' | b'\'' | b',' | b';' | b'=' | b':'
+                )
+            })
+        {
+            return None;
+        }
+        let (path, ver) = match tok.split_once('@') {
+            Some((pa, ve)) if !pa.is_empty() && !ve.is_empty() => (pa, Some(ve)),
+            Some(_) => return None,
+            None => (tok, None),
+        };
+        if !path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~' | b'+')
+        }) {
+            return None;
+        }
+        let is_go_mod_path = (path.contains('/') && path.contains('.'))
+            || matches!(path, "go" | "toolchain")
+            || path.contains('/');
+        if !is_go_mod_path {
+            return None;
+        }
+        let has_go_ver = ver.is_some_and(|v| {
+            (v.starts_with('v') && v.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+                || (matches!(path, "go" | "toolchain")
+                    && (v.as_bytes()[0].is_ascii_digit() || v.starts_with("go")))
+        });
+        Some(has_go_ver)
+    };
+    let pv = valid_tok(p)?;
+    let cv = valid_tok(c)?;
+    Some(pv || cv)
+}
+
+fn detect_deptree_candidates(text: &str) -> Vec<(&'static str, &'static [&'static str])> {
+    let mut non_empty = 0usize;
+    let mut tree_branches = 0usize;
+
+    let mut dotnet_project_hdr = 0usize;
+    let mut dotnet_tfm_hdr = 0usize;
+    let mut dotnet_table_hdr = 0usize;
+    let mut dotnet_rows = 0usize;
+
+    let mut mvn_branches = 0usize;
+    let mut gradle_branches = 0usize;
+    let mut swift_angle_branches = 0usize;
+    let mut mix_branches = 0usize;
+
+    let mut pub_sdk_dart = false;
+    let mut pub_sdk_flutter = false;
+    let mut pub_sections = 0usize;
+    let mut pub_semver_branches = 0usize;
+
+    let mut pip_eq_roots = 0usize;
+    let mut pip_forward_children = 0usize;
+    let mut pip_reverse_children = 0usize;
+    let mut pip_dash_eq_children = 0usize;
+
+    let mut composer_vendor_roots = 0usize;
+    let mut composer_vendor_branches = 0usize;
+
+    let mut cargo_v_roots = 0usize;
+    let mut cargo_v_root_versions: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut cargo_v_branches = 0usize;
+    let mut cargo_depth_lines = 0usize;
+    let mut cargo_specific = false;
+    let mut uv_specific = false;
+    let mut uv_invert = false;
+
+    let mut js_at_branches = 0usize;
+    let mut js_root_path = false;
+    let mut pnpm_sections = 0usize;
+    let mut pnpm_section_deps = 0usize;
+    let mut in_pnpm_section = false;
+    let mut pnpm_legend = false;
+    let mut yarn_banner = false;
+    let mut yarn_single_dash_at = 0usize;
+
+    let mut poetry_roots = 0usize;
+    let mut poetry_constraint_branches = 0usize;
+    let mut poetry_semver_branches = 0usize;
+
+    let mut go_mod_lines = 0usize;
+    let mut go_mod_versioned = 0usize;
+    let mut non_go_mod_lines = 0usize;
+
+    for raw in text.lines() {
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_pnpm_section = false;
+            continue;
+        }
+        non_empty += 1;
+        if non_empty > 512 {
+            break;
+        }
+
+        // Go mod graph check on every non-`go: ` line.
+        if !trimmed.starts_with("go: ") {
+            if let Some(versioned) = looks_like_go_mod_edge(trimmed) {
+                go_mod_lines += 1;
+                if versioned {
+                    go_mod_versioned += 1;
+                }
+            } else {
+                non_go_mod_lines += 1;
+            }
+        }
+
+        // Dotnet list package signals.
+        if let Some(rest) = trimmed.strip_prefix("Project ")
+            && matches!(rest.as_bytes().first(), Some(b'\'' | b'`' | b'"'))
+            && rest.contains(" has ")
+        {
+            dotnet_project_hdr += 1;
+            continue;
+        }
+        if trimmed.starts_with('[')
+            && trimmed.ends_with("]:")
+            && !trimmed.contains(char::is_whitespace)
+        {
+            dotnet_tfm_hdr += 1;
+            continue;
+        }
+        if (trimmed.starts_with("Top-level Package") || trimmed.starts_with("Transitive Package"))
+            && trimmed.contains("Resolved")
+        {
+            dotnet_table_hdr += 1;
+            continue;
+        }
+        if trimmed.starts_with("> ") {
+            dotnet_rows += 1;
+            continue;
+        }
+
+        // Dart / Flutter pub SDK banners and section headers.
+        if let Some(ver) = trimmed.strip_prefix("Flutter SDK ")
+            && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            pub_sdk_flutter = true;
+            continue;
+        }
+        if let Some(ver) = trimmed.strip_prefix("Dart SDK ")
+            && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            pub_sdk_dart = true;
+            continue;
+        }
+        if matches!(
+            trimmed,
+            "dev dependencies:"
+                | "dev_dependencies:"
+                | "transitive dependencies:"
+                | "dependency overrides:"
+                | "dependency_overrides:"
+        ) {
+            pub_sections += 1;
+            continue;
+        }
+
+        // Cargo / uv banners & section markers.
+        if matches!(
+            trimmed,
+            "[build-dependencies]" | "[dev-dependencies]" | "[dependencies]"
+        ) {
+            cargo_specific = true;
+            continue;
+        }
+        if trimmed.starts_with("(*) Package tree already displayed")
+            || trimmed.starts_with("Using Python ")
+            || trimmed.starts_with("Resolved ")
+        {
+            uv_specific = true;
+            continue;
+        }
+
+        // JS banners & pnpm section headers.
+        if trimmed.starts_with("yarn list v") {
+            yarn_banner = true;
+            continue;
+        }
+        if trimmed.starts_with("Legend:") {
+            pnpm_legend = true;
+            continue;
+        }
+        if matches!(
+            trimmed,
+            "dependencies:"
+                | "devDependencies:"
+                | "optionalDependencies:"
+                | "peerDependencies:"
+                | "unsavedDependencies:"
+        ) {
+            pnpm_sections += 1;
+            in_pnpm_section = true;
+            continue;
+        }
+
+        // Legacy `pipdeptree` indented `- ` children.
+        if line.starts_with("  ")
+            && let Some(rest) = trimmed.strip_prefix("- ")
+        {
+            if rest.contains("[required:") && rest.contains("installed:") {
+                pip_forward_children += 1;
+            } else if rest.contains("==") && rest.contains("[requires:") {
+                pip_reverse_children += 1;
+            } else if let Some((n, v)) = rest.split_once("==")
+                && is_pkg_ident(n)
+                && !v.is_empty()
+                && !v.contains(' ')
+            {
+                pip_dash_eq_children += 1;
+            }
+            continue;
+        }
+
+        // Branch lines (optionally prefixed with Maven `[INFO] `).
+        let maybe_mvn = line.strip_prefix("[INFO] ");
+        let branch_line = maybe_mvn.unwrap_or(line);
+        if let Some((_, rest, single_dash)) = split_deptree_branch(branch_line) {
+            tree_branches += 1;
+            let node = rest.trim();
+
+            if looks_like_maven_coord(node) {
+                mvn_branches += 1;
+            }
+            if maybe_mvn.is_none()
+                && (branch_line.contains("+--- ") || branch_line.contains("\\--- "))
+                && looks_like_gradle_node(node)
+            {
+                gradle_branches += 1;
+            }
+            if let Some((before, after)) = node.split_once('<')
+                && after.ends_with('>')
+                && !before.trim().is_empty()
+                && is_pkg_ident(before.trim())
+            {
+                swift_angle_branches += 1;
+            }
+            if node.contains("(Hex package)")
+                || node.contains(" ~> ")
+                || node.ends_with(" * override")
+                || node.ends_with(" (override)")
+            {
+                mix_branches += 1;
+            }
+            if node.contains("[required:") && node.contains("installed:") {
+                pip_forward_children += 1;
+            } else if node.contains("==") && node.contains("[requires:") {
+                pip_reverse_children += 1;
+            }
+            if node.contains("(proc-macro)") || node.contains(" feature \"") {
+                cargo_specific = true;
+            }
+            if node.contains("(group:")
+                || node.contains("(extra:")
+                || node.contains("(editable)")
+                || node.contains("[required:")
+                || node.contains("[requires:")
+            {
+                let (is_v, _) = looks_like_cargo_or_uv_v_node(node);
+                if is_v {
+                    uv_specific = true;
+                    if node.contains("[requires:") {
+                        uv_invert = true;
+                    }
+                }
+            }
+            let (is_v_node, is_uv_extra) = looks_like_cargo_or_uv_v_node(node);
+            if is_v_node {
+                cargo_v_branches += 1;
+                if is_uv_extra {
+                    uv_specific = true;
+                }
+            }
+            if looks_like_js_at_pkg(node)
+                || node.starts_with("UNMET DEPENDENCY ")
+                || node.starts_with("UNMET PEER DEPENDENCY ")
+            {
+                js_at_branches += 1;
+                if single_dash {
+                    yarn_single_dash_at += 1;
+                }
+            }
+            let mut node_parts = node.split_whitespace();
+            if let Some(first) = node_parts.next() {
+                if let Some(second) = node_parts.next() {
+                    if looks_like_composer_vendor_pkg(first)
+                        && (looks_like_constraint_tok(second)
+                            || is_bare_semver_tok(second)
+                            || is_v_prefixed_ver(second))
+                    {
+                        composer_vendor_branches += 1;
+                    } else if is_pkg_ident(first) {
+                        if looks_like_constraint_tok(second) {
+                            poetry_constraint_branches += 1;
+                        } else if is_bare_semver_tok(second) {
+                            pub_semver_branches += 1;
+                            poetry_semver_branches += 1;
+                        }
+                    }
+                } else if let Some(stem) = first.strip_suffix("...")
+                    && is_pkg_ident(stem)
+                {
+                    pub_semver_branches += 1;
+                }
+            }
+            continue;
+        }
+
+        // `cargo tree --prefix depth` lines (`0my-app v0.1.0`, `1serde v1.0.215`).
+        if !line.starts_with(' ') {
+            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=3).contains(&digits) {
+                let after = &trimmed[digits..];
+                if !after.starts_with(' ') && looks_like_cargo_or_uv_v_node(after).0 {
+                    cargo_depth_lines += 1;
+                    cargo_specific = true;
+                    continue;
+                }
+            }
+        }
+
+        // Column-0 root lines.
+        if !line.starts_with(' ') {
+            if let Some((n, v)) = trimmed.split_once("==")
+                && is_pkg_ident(n)
+                && !v.is_empty()
+                && !v.contains(' ')
+            {
+                pip_eq_roots += 1;
+                continue;
+            }
+            let (is_v_root, is_uv_extra) = looks_like_cargo_or_uv_v_node(trimmed);
+            if is_v_root {
+                cargo_v_roots += 1;
+                if is_uv_extra {
+                    uv_specific = true;
+                }
+                let mut parts = trimmed.split_whitespace();
+                if let (Some(n), Some(v)) = (parts.next(), parts.next()) {
+                    cargo_v_root_versions
+                        .entry(n.to_owned())
+                        .or_default()
+                        .insert(v.to_owned());
+                }
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            if let Some(first) = parts.next() {
+                let second = parts.next();
+                if looks_like_js_at_pkg(first)
+                    && second.is_some_and(|p| {
+                        p.starts_with('/')
+                            || p.starts_with("./")
+                            || p.starts_with("../")
+                            || p == "(PRIVATE)"
+                    })
+                {
+                    js_root_path = true;
+                    continue;
+                }
+                if let Some(sec) = second {
+                    if in_pnpm_section
+                        && (is_pkg_ident(first) || first.starts_with('@') && first.contains('/'))
+                        && (is_bare_semver_tok(sec) || sec.starts_with("link:"))
+                    {
+                        pnpm_section_deps += 1;
+                        continue;
+                    }
+                    if looks_like_composer_vendor_pkg(first)
+                        && (is_v_prefixed_ver(sec) || is_bare_semver_tok(sec))
+                    {
+                        composer_vendor_roots += 1;
+                        continue;
+                    }
+                    if is_pkg_ident(first) && is_bare_semver_tok(sec) {
+                        poetry_roots += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+
+    if dotnet_project_hdr >= 1 && dotnet_tfm_hdr >= 1 && dotnet_table_hdr >= 1 && dotnet_rows >= 3 {
+        out.push(("dotnet", &["list", "package"]));
+    }
+    if mvn_branches >= 3 {
+        out.push(("mvn", &["dependency:tree"]));
+    }
+    if gradle_branches >= 3 {
+        out.push(("gradle", &["dependencies"]));
+    }
+    if swift_angle_branches >= 3 {
+        out.push(("swift", &["package", "show-dependencies"]));
+    }
+    if mix_branches >= 3 {
+        out.push(("mix", &["deps.tree"]));
+    }
+    if (pub_sdk_flutter || pub_sdk_dart || pub_sections >= 1)
+        && (tree_branches >= 3 || pub_semver_branches >= 3)
+    {
+        if pub_sdk_flutter {
+            out.push(("flutter", &["pub", "deps"]));
+        } else {
+            out.push(("dart", &["pub", "deps"]));
+        }
+    }
+    if pip_eq_roots >= 1
+        && (pip_forward_children >= 2
+            || pip_reverse_children >= 2
+            || (pip_dash_eq_children >= 3 && pip_eq_roots >= 2))
+    {
+        if pip_reverse_children > pip_forward_children {
+            out.push(("pipdeptree", &["-r"]));
+        } else {
+            out.push(("pipdeptree", &[]));
+        }
+    }
+    if composer_vendor_branches >= 3 && composer_vendor_roots >= 1 {
+        out.push(("composer", &["show", "--tree"]));
+    }
+    if cargo_v_branches >= 3 || cargo_depth_lines >= 4 {
+        let has_dup_roots = cargo_v_root_versions.values().any(|vers| vers.len() >= 2);
+        if uv_specific && !cargo_specific {
+            if uv_invert {
+                out.push(("uv", &["tree", "--invert"]));
+            } else if cargo_v_roots >= 2 {
+                out.push(("uv", &["pip", "tree"]));
+                out.push(("uv", &["tree"]));
+            } else {
+                out.push(("uv", &["tree"]));
+                out.push(("uv", &["pip", "tree"]));
+            }
+        } else {
+            if has_dup_roots {
+                out.push(("cargo", &["tree", "-d"]));
+            }
+            out.push(("cargo", &["tree"]));
+            out.push(("uv", &["tree"]));
+        }
+    }
+    if (pnpm_sections >= 1 || pnpm_legend)
+        && (tree_branches >= 2 || js_at_branches >= 2 || (js_root_path && pnpm_section_deps >= 6))
+    {
+        out.push(("pnpm", &["list"]));
+    }
+    if (yarn_banner || yarn_single_dash_at >= 3) && (js_at_branches >= 3 || tree_branches >= 3) {
+        out.push(("yarn", &["list"]));
+    }
+    if js_at_branches >= 3 {
+        out.push(("npm", &["ls"]));
+        out.push(("yarn", &["list"]));
+    }
+    if poetry_roots >= 1
+        && (poetry_constraint_branches >= 2
+            || (poetry_semver_branches >= 3
+                && !pub_sdk_dart
+                && !pub_sdk_flutter
+                && pub_sections == 0
+                && pnpm_sections == 0))
+    {
+        out.push(("poetry", &["show", "--tree"]));
+    }
+    if go_mod_lines >= 12
+        && non_go_mod_lines == 0
+        && go_mod_versioned.saturating_mul(100) >= go_mod_lines.saturating_mul(80)
+    {
+        out.push(("go", &["mod", "graph"]));
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 
 #[cfg(test)]
@@ -3531,5 +4453,303 @@ mod tests {
                      Line five of plain prose.\n\
                      Line six of plain prose.\n";
         assert!(compact_tests(prose, 3900).is_none());
+    }
+
+    fn sample_cargo_tree_output() -> String {
+        let mut out = String::from("billing-api v0.4.2 (/workspace/billing-api)\n");
+        for i in 0..14 {
+            let syn_ver = if i % 5 == 0 { "v1.0.109" } else { "v2.0.87" };
+            out.push_str(&format!(
+                "├── billing-crate-{i:02} v1.{i}.0\n\
+                 │   ├── serde v1.0.215\n\
+                 │   │   └── serde_derive v1.0.215 (proc-macro)\n\
+                 │   │       ├── proc-macro2 v1.0.89\n\
+                 │   │       │   └── unicode-ident v1.0.13\n\
+                 │   │       ├── quote v1.0.37\n\
+                 │   │       │   └── proc-macro2 v1.0.89 (*)\n\
+                 │   │       └── syn {syn_ver}\n\
+                 │   │           ├── proc-macro2 v1.0.89 (*)\n\
+                 │   │           ├── quote v1.0.37 (*)\n\
+                 │   │           └── unicode-ident v1.0.13 (*)\n\
+                 │   └── tokio v1.40.0\n\
+                 │       ├── bytes v1.7.2\n\
+                 │       ├── mio v1.0.2\n\
+                 │       │   └── libc v0.2.159\n\
+                 │       └── pin-project-lite v0.2.14\n"
+            ));
+        }
+        out.push_str(
+            "[dev-dependencies]\n\
+             └── tempfile v3.13.0\n\
+             \x20   ├── cfg-if v1.0.0\n\
+             \x20   └── fastrand v2.1.1\n",
+        );
+        out
+    }
+
+    fn sample_npm_ls_output() -> String {
+        let mut out = String::from("web-console@1.2.0 /workspace/web-console\n");
+        out.push_str("├── UNMET PEER DEPENDENCY react@^18.0.0\n");
+        for i in 0..14 {
+            out.push_str(&format!(
+                "├─┬ @acme/feature-{i:02}@2.{i}.0\n\
+                 │ ├─┬ express@4.21.1\n\
+                 │ │ ├─┬ body-parser@1.20.3\n\
+                 │ │ │ ├── bytes@3.1.2\n\
+                 │ │ │ ├── debug@2.6.9\n\
+                 │ │ │ │ └── ms@2.0.0\n\
+                 │ │ │ └── raw-body@2.5.2\n\
+                 │ │ ├── cookie@0.7.1\n\
+                 │ │ └── debug@2.6.9 deduped\n\
+                 │ └── semver@7.6.3\n"
+            ));
+        }
+        out.push_str("└── lodash@4.17.21 deduped\n");
+        out
+    }
+
+    fn sample_poetry_tree_output() -> String {
+        let mut out = String::from(
+            "Warning: The lock file is not up to date with the latest changes in pyproject.toml.\n",
+        );
+        for i in 0..10 {
+            let core_ver = if i == 9 { "2.20.1" } else { "2.23.4" };
+            out.push_str(&format!(
+                "service-pkg-{i:02} 1.{i}.0 Internal HTTP and validation framework package #{i} for billing workers\n\
+                 ├── pydantic >=1.7.4,<3.0.0\n\
+                 │   ├── annotated-types >=0.4.0\n\
+                 │   ├── pydantic-core {core_ver}\n\
+                 │   │   └── typing-extensions >=4.6.0\n\
+                 │   └── typing-extensions >=4.6.1\n\
+                 └── starlette >=0.37.2,<0.40.0\n\
+                 \x20   └── anyio >=3.4.0,<5\n\
+                 \x20       ├── idna >=2.8\n\
+                 \x20       └── sniffio >=1.1\n"
+            ));
+        }
+        out
+    }
+
+    fn sample_dotnet_package_output() -> String {
+        let mut out = String::from(
+            "Project 'Billing.Api' has the following package references\n\
+             \x20  [net8.0]: \n\
+             \x20  Top-level Package                     Requested   Resolved\n\
+             \x20  > Microsoft.AspNetCore.OpenApi        8.0.8       8.0.8\n\
+             \x20  > Newtonsoft.Json                     13.0.1      13.0.1\n\
+             \x20  > Serilog.AspNetCore                  8.0.2       8.0.2   (A)\n\n\
+             \x20  Transitive Package                                Resolved\n",
+        );
+        for i in 1..=45 {
+            out.push_str(&format!(
+                "   > Microsoft.Extensions.Component{i:02}            8.0.0\n"
+            ));
+        }
+        for i in 1..=40 {
+            out.push_str(&format!(
+                "   > System.Runtime.Feature{i:02}                    8.0.4\n"
+            ));
+        }
+        out.push_str("   > Polly                                           8.4.1\n");
+        out
+    }
+
+    fn sample_flutter_pub_deps_output() -> String {
+        let mut out = String::from(
+            "Dart SDK 3.5.4\n\
+             Flutter SDK 3.24.5\n\
+             billing_mobile 1.0.0+1\n\
+             dependencies:\n",
+        );
+        for i in 0..14 {
+            out.push_str(&format!(
+                "├── feature_module_{i:02} 1.{i}.0\n\
+                 │   ├── http 1.2.2\n\
+                 │   │   ├── async 2.11.0\n\
+                 │   │   ├── http_parser 4.0.2\n\
+                 │   │   │   ├── collection 1.18.0\n\
+                 │   │   │   ├── source_span 1.10.0\n\
+                 │   │   │   └── typed_data 1.3.2\n\
+                 │   │   └── meta 1.15.0\n\
+                 │   └── provider 6.1.2\n\
+                 │       └── nested 1.0.0\n"
+            ));
+        }
+        out.push_str("└── intl 0.19.0\n");
+        out
+    }
+
+    #[test]
+    fn compacts_polyglot_dependency_trees_with_and_without_cmd_hints() {
+        let cargo = sample_cargo_tree_output();
+        let npm = sample_npm_ls_output();
+        let poetry = sample_poetry_tree_output();
+        let dotnet = sample_dotnet_package_output();
+        let flutter = sample_flutter_pub_deps_output();
+
+        // 1. Pure content-based auto-detection (cmd_hint = None).
+        for (label, raw, expected_prefix, expected_detail) in [
+            (
+                "cargo",
+                &cargo,
+                "cargo tree: billing-api v0.4.2",
+                "syn (v1.0.109",
+            ),
+            (
+                "npm",
+                &npm,
+                "npm ls: web-console@1.2.0",
+                "UNMET PEER DEPENDENCY",
+            ),
+            ("poetry", &poetry, "poetry show --tree:", "pydantic-core"),
+            ("dotnet", &dotnet, "dotnet list package:", "Microsoft.* ×45"),
+            (
+                "flutter",
+                &flutter,
+                "flutter pub deps: billing_mobile 1.0.0+1",
+                "Flutter SDK 3.24.5",
+            ),
+        ] {
+            let out = compact_deptree(raw, 3900, None)
+                .unwrap_or_else(|| panic!("{label} should auto-compact via deptree"));
+            assert!(
+                out.starts_with(expected_prefix),
+                "{label} prefix mismatch:\n{out}"
+            );
+            assert!(
+                out.contains(expected_detail),
+                "{label} missing `{expected_detail}`:\n{out}"
+            );
+            assert!(
+                out.contains("[L"),
+                "{label} missing [L...] pointers:\n{out}"
+            );
+            assert!(
+                !out.contains("[stdout:"),
+                "{label} must rewrite [stdout:] to [L]:\n{out}"
+            );
+            let pct = (raw.len() - out.len()) * 100 / raw.len();
+            assert!(pct >= 65, "{label} saved only {pct}%:\n{out}");
+        }
+
+        // 2. Command-hint assisted inverted mode (`cargo tree -i syn`) and chained `cd && ...`.
+        let cargo_inv = "\
+syn v2.0.87
+├── serde_derive v1.0.215 (proc-macro)
+│   └── serde v1.0.215
+│       ├── api-server v0.1.0 (/home/dev/enterprise-monorepo/crates/api-server)
+│       ├── cli-tool v0.1.0 (/home/dev/enterprise-monorepo/crates/cli-tool)
+│       └── worker-svc v0.1.0 (/home/dev/enterprise-monorepo/crates/worker-svc)
+├── thiserror-impl v1.0.64 (proc-macro)
+│   └── thiserror v1.0.64
+│       └── api-server v0.1.0 (/home/dev/enterprise-monorepo/crates/api-server)
+├── clap_derive v4.5.18 (proc-macro)
+│   └── clap v4.5.20
+│       └── cli-tool v0.1.0 (/home/dev/enterprise-monorepo/crates/cli-tool)
+[build-dependencies]
+├── tree-sitter-rust v0.23.0
+│   └── api-server v0.1.0 (/home/dev/enterprise-monorepo/crates/api-server)
+├── tree-sitter-python v0.25.0
+│   └── api-server v0.1.0 (/home/dev/enterprise-monorepo/crates/api-server)
+├── tree-sitter-go v0.25.0
+│   └── api-server v0.1.0 (/home/dev/enterprise-monorepo/crates/api-server)
+└── tree-sitter-bash v0.25.0
+    └── api-server v0.1.0 (/home/dev/enterprise-monorepo/crates/api-server)
+";
+        let inv_out = compact_deptree(cargo_inv, 3900, Some("cd /repo && cargo tree -i syn 2>&1"))
+            .expect("cargo tree -i with cmd_hint should compact in inverted mode");
+        assert!(
+            inv_out.starts_with("cargo tree -i: syn v2.0.87"),
+            "{inv_out}"
+        );
+        assert!(!inv_out.contains("[stdout:"), "{inv_out}");
+
+        // 3. Additional polyglot formats: go mod graph, pipdeptree, uv tree, mvn, gradle, mix, swift, composer.
+        let mut go_graph = String::new();
+        for i in 0..40 {
+            go_graph.push_str(&format!(
+                "github.com/acme/billing github.com/acme/service-{i:02}@v1.{i}.0\n\
+                 github.com/acme/service-{i:02}@v1.{i}.0 github.com/pkg/errors@v0.9.1\n\
+                 github.com/acme/service-{i:02}@v1.{i}.0 golang.org/x/sync@v0.8.0\n"
+            ));
+        }
+        let go_out = compact_deptree(&go_graph, 3900, None).expect("go mod graph compacted");
+        assert!(go_out.starts_with("go mod graph:"), "{go_out}");
+        assert!(!go_out.contains("[stdout:"), "{go_out}");
+
+        let mut uv_raw =
+            String::from("Using Python 3.12.7 environment at: .venv\nbilling-app v0.1.0\n");
+        for i in 0..12 {
+            uv_raw.push_str(&format!(
+                "├── worker-mod-{i:02} v1.{i}.0\n\
+                 │   ├── pydantic v2.9.2 [required: >=2.7.0]\n\
+                 │   │   ├── annotated-types v0.7.0 [required: >=0.6.0]\n\
+                 │   │   └── typing-extensions v4.12.2 [required: >=4.6.0]\n\
+                 │   └── anyio v4.6.2 [required: >=3.4.0] (*)\n"
+            ));
+        }
+        uv_raw.push_str("(*) Package tree already displayed\n");
+        let uv_out = compact_deptree(&uv_raw, 3900, None).expect("uv tree compacted");
+        assert!(uv_out.starts_with("uv tree:"), "{uv_out}");
+        assert!(!uv_out.contains("[stdout:"), "{uv_out}");
+
+        let mut pip_raw = String::new();
+        for i in 0..10 {
+            pip_raw.push_str(&format!(
+                "service-worker-{i:02}==1.{i}.0\n\
+                 ├── requests [required: >=2.31.0, installed: 2.32.3]\n\
+                 │   ├── certifi [required: >=2017.4.17, installed: 2024.8.30]\n\
+                 │   ├── charset-normalizer [required: >=2,<4, installed: 3.4.0]\n\
+                 │   ├── idna [required: >=2.5,<4, installed: 3.10]\n\
+                 │   └── urllib3 [required: >=1.21.1,<3, installed: 2.2.3]\n\
+                 └── pydantic [required: >=2.0, installed: 2.9.2]\n\
+                 \x20   └── typing-extensions [required: >=4.6.1, installed: 4.12.2]\n"
+            ));
+        }
+        let pip_out = compact_deptree(&pip_raw, 3900, None).expect("pipdeptree compacted");
+        assert!(pip_out.starts_with("pipdeptree:"), "{pip_out}");
+        assert!(!pip_out.contains("[stdout:"), "{pip_out}");
+
+        // 4. Fail-closed checks: filesystem `tree`, prose, source code, Markdown bullets,
+        //    JSON, and explicit machine-mode command flags must all return `None`.
+        let mut fs_tree = String::from(".\n");
+        for i in 0..25 {
+            fs_tree.push_str(&format!(
+                "├── crates/module_{i:02}\n│   ├── lib.rs\n│   └── tests.rs\n"
+            ));
+        }
+        fs_tree.push_str("25 directories, 50 files\n");
+        assert!(
+            compact_deptree(&fs_tree, 3900, None).is_none(),
+            "filesystem tree must NOT be claimed by deptree"
+        );
+        assert!(
+            compact_listing(&fs_tree, 3900).is_some(),
+            "filesystem tree should still compact via compact_listing"
+        );
+
+        let prose = "Dependency trees show transitive crates such as serde v1.0.215.\n\
+                     We discussed how npm ls and cargo tree visualize graphs.\n\
+                     This paragraph is ordinary engineering documentation.\n"
+            .repeat(20);
+        assert!(compact_deptree(&prose, 3900, None).is_none());
+
+        let code = (0..60)
+            .map(|i| format!("pub fn helper_{i:02}(v: &str) -> usize {{ v.len() + {i} }}\n"))
+            .collect::<String>();
+        assert!(compact_deptree(&code, 3900, None).is_none());
+
+        let md_bullets = (0..60)
+            .map(|i| format!("- Item {i}: summary note\n  - Sub-item {i}: extra detail\n"))
+            .collect::<String>();
+        assert!(compact_deptree(&md_bullets, 3900, None).is_none());
+
+        assert!(compact_deptree("{\"dependencies\":{}}", 3900, None).is_none());
+        // Explicit machine-mode command hints fail closed.
+        assert!(compact_deptree(&cargo, 3900, Some("cargo tree --prefix none")).is_none());
+        assert!(compact_deptree(&npm, 3900, Some("npm ls --long")).is_none());
+        assert!(
+            compact_deptree(&dotnet, 3900, Some("dotnet list package --format json")).is_none()
+        );
     }
 }

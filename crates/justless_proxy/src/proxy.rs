@@ -558,9 +558,14 @@ enum Endpoint {
 fn gemini_model_from_path(path: &str) -> Option<&str> {
     let without_action = path
         .strip_suffix(":generateContent")
-        .or_else(|| path.strip_suffix(":streamGenerateContent"))?;
+        .or_else(|| path.strip_suffix(":streamGenerateContent"))
+        .or_else(|| path.strip_suffix("%3AgenerateContent"))
+        .or_else(|| path.strip_suffix("%3agenerateContent"))
+        .or_else(|| path.strip_suffix("%3AstreamGenerateContent"))
+        .or_else(|| path.strip_suffix("%3astreamGenerateContent"))?;
     let (_, model) = without_action.rsplit_once("/models/")?;
-    (!model.is_empty() && !model.contains('/') && !model.contains(':')).then_some(model)
+    (!model.is_empty() && !model.contains('/') && !model.contains(':') && !model.contains('%'))
+        .then_some(model)
 }
 
 impl Endpoint {
@@ -1587,5 +1592,43 @@ mod tests {
             lock(&shared.store).get("toolu_00").unwrap().boundaries,
             ["toolu_03", "toolu_07"]
         );
+    }
+
+    #[test]
+    fn gemini_model_from_path_matches_standard_vertex_and_encoded_paths() {
+        assert_eq!(
+            gemini_model_from_path("/v1beta/models/gemini-2.5-pro:generateContent"),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            gemini_model_from_path("/v1/models/gemini-2.5-flash:streamGenerateContent"),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            gemini_model_from_path(
+                "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
+            ),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            gemini_model_from_path("/v1beta/models/gemini-2.5-pro%3AgenerateContent"),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            gemini_model_from_path("/v1beta/models/gemini-2.5-flash%3astreamGenerateContent"),
+            Some("gemini-2.5-flash")
+        );
+        for invalid in [
+            "/v1/messages",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1beta/models/:generateContent",
+            "/v1beta/models/gemini-2.5-pro:countTokens",
+            "/v1beta/models/a/b:generateContent",
+            "/v1beta/models/a:b:generateContent",
+            "/v1beta/models/a%2Fb:generateContent",
+        ] {
+            assert_eq!(gemini_model_from_path(invalid), None, "{invalid}");
+        }
     }
 }
