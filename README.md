@@ -40,14 +40,14 @@ Instead of gluing together separate shell wrappers, repo-map tools, AST servers,
 
 | Capability | Replaces / consolidates | Key commands |
 | --- | --- | --- |
-| **Command compaction & custom filters** | **RTK**, **tokf**, ad-hoc shell wrappers | Auto hooks for 12 agents (9 hooked, 7 `--global`), `run`, `log`, `search`, `exec --intent`, `filters list\|show\|eject\|check\|test`; grouped views for tests (including container `exec`), 33+ linters (`tflint`, `bandit`, `semgrep`, `helm lint`, `cargo deny`), builds, diffs, 22 lockfiles, 15 deptrees, 10-runtime stacks, `logfmt`/CLF access logs, 60 progress rules, Git worktree/submodule, K8s top/rollout & Docker stats/inventories, CSV & bijective JSON; rerun diffs, exit-code-aware `[[filters]]` |
-| **26-language code graph & visual map** | **graphify**, **Aider Repo-Map**, **codebase-memory-mcp**, **ctags** | `query` (16-hop tests, Rust `pub mod`, smart-pointer & 11-language receivers), hub-avoiding `path`, `map`, `map --explain`, `map --cycles`, conservative `map --unused`, offline zero-CDN `map --html` (Routes/Cycles/Unused/Coverage-gaps panels), route-boosted `lookup --graph` (`syn` + Tree-sitter, worktree cache sharing) |
-| **Outlines, verified edits & AST refactoring** | **Serena** *(static AST, no LSP)*, **ast-grep** *(symbol/import refactors)* | 48+ format `read --outline` (code w/ `#[cfg]` tags, Markdown, `.ipynb`, K8s/Compose/HCL/OpenAPI), read-gate outline hooks (Claude, Agy, Cursor, Gemini, Windsurf, Kiro), exact `expand`, verified `edit`, AST `rename`, atomic `move` |
-| **PR blast-radius review** | **code-review-graph** | `review [--base REF]` (semantic diff, 22 lockfiles, reverse dependents, PageRank hubs/bridges, test gaps, workspace-native test commands), `map --unused`, and `map --html --changed` (with `Coverage gaps`) |
-| **Repo skeletons & task packs** | **Repomix**, **gitingest**, **code2prompt** | Budgeted `read DIR --outline`, `pack TASK`, `context --base REF\|--staged`, `affected --base REF\|--staged`, paginated `find` |
+| **Command compaction & custom filters** | **RTK**, **tokf**, ad-hoc shell wrappers | Auto hooks for 12 agents (9 hooked, 7 `--global`), `run`, `log`, `search`, `exec --intent`, full-pipeline `filters list\|show\|eject\|check\|test`; grouped views for tests (incl. `bazel test`, `rails test`/Minitest, `zig test`, `mocha`, container `exec`), 33+ linters (`tflint`, `bandit`, `semgrep`, `helm lint`, `cargo deny`), builds, diffs, 22 lockfiles, 15 deptrees, 10-runtime stacks, `logfmt`/CLF access logs, 60 progress rules, Git worktree/submodule, K8s top/rollout & Docker stats/inventories, CSV & bijective JSON; rerun diffs, exit-code-aware `[[filters]]` |
+| **29-language code graph & visual map** | **graphify**, **Aider Repo-Map**, **codebase-memory-mcp**, **ctags** | `query` (16-hop tests, Rust `pub mod`, smart-pointer, enum/pattern & 11-language receivers, Protobuf/GraphQL/Prisma IDL & expanded SQL), hub-avoiding `path`, `map`, `map --explain`, `map --cycles`, conservative `map --unused`, offline zero-CDN `map --html` (Routes/Cycles/Unused/Coverage-gaps panels), route- & IDL-boosted `lookup --graph` (`syn` + Tree-sitter + zero-dep IDL, worktree cache sharing) |
+| **Outlines, verified edits & AST refactoring** | **Serena** *(static AST, no LSP)*, **ast-grep** *(symbol/import refactors)* | 54+ format `read --outline` (code w/ `#[cfg]` tags, Markdown/`.mdx`, `.ipynb`, Bazel/Starlark, CMake, JSON5, `.plist`/`.svg`, secret-safe `.env*`, K8s/Compose/HCL/OpenAPI), read-gate outline hooks (Claude, Agy, Cursor, Gemini, Windsurf, Kiro), exact `expand`, verified `edit`, AST `rename`, atomic `move` |
+| **PR blast-radius review** | **code-review-graph** | `review [--base REF]` (semantic diff, 22 lockfiles, IDL/SQL schema bridges & zero false coverage gaps, reverse dependents, PageRank hubs/bridges, test gaps, workspace-native test commands), `map --unused`, and `map --html --changed` (with `Coverage gaps`) |
+| **Repo skeletons & task packs** | **Repomix**, **gitingest**, **code2prompt** | Budgeted `read DIR --outline`, `pack TASK` (w/ IDL/SQL schema cone boosting), `context --base REF\|--staged`, `affected --base REF\|--staged`, paginated `find` |
 | **Affected tests & regression diff** | **pytest-testmon**, **Jest `--onlyChanged`**, monorepo scripts | `test --affected` across **18 test runners** (`tsconfig` aliases, Python `__init__` re-exports, multi-line Go tests), `test --compare REF`, `test --why` |
-| **Cache-safe API proxy & recall** | **Headroom**, **context-mode** | `wrap claude\|codex\|gemini`, sticky multi-turn `proxy --compact-live` (source/Markdown outlining, HTML/DOM, search/listing/lint/test, JSON/diff/`logfmt`/CLF logs & 10-runtime stacks across Anthropic, OpenAI & Gemini) with prefix-drift detection, `mask` (incl. Gemini `contents`/`functionResponse`) & `recall` |
-| **Built-in secret redaction** | **gitleaks** / output DLP wrappers | 40-rule keyed redaction across previews, logs, hooks, handoffs, and MCP before secrets reach model context (`--unredacted` on demand) |
+| **Cache-safe API proxy & recall** | **Headroom**, **context-mode** | `wrap claude\|codex\|gemini`, sticky multi-turn `proxy --compact-live` (54+-format source/Markdown/build/config outlining excl. `.env*`, HTML/DOM, search/listing/lint/test incl. Bazel/Minitest/Zig/Mocha, JSON/diff/`logfmt`/CLF logs & 10-runtime stacks across Anthropic, OpenAI & Gemini) with prefix-drift detection, `mask` (incl. Gemini `contents`/`functionResponse`) & `recall` |
+| **Built-in secret redaction** | **gitleaks** / output DLP wrappers | 52-rule keyed redaction (`RULES_VERSION = "7"`) across previews, logs, hooks, handoffs, and MCP before secrets reach model context (`--unredacted` on demand) |
 | **Analytics, status line & rule learning** | **ccusage**, manual prompt audits | Calibrated `stats` (`--sessions`, `--all`), Claude Code `statusline`, `discover --all --plan`, `learn --apply`, `doctor --fix` |
 
 <sub>Detailed flags and workflows: [Command reference](docs/reference.md) · [Worked examples](docs/examples.md) · [Honest trade-offs vs. each tool](docs/comparison.md)</sub>
@@ -125,7 +125,7 @@ Instead of gluing together separate shell wrappers, repo-map tools, AST servers,
 
 ## Measured savings
 
-Offline measurements ([full 32-workload suite &amp; methodology](docs/benchmarks.md)):
+Offline measurements ([full 35-workload suite &amp; methodology](docs/benchmarks.md)):
 
 | Workload | Raw | With justless | Reduction |
 | --- | ---: | ---: | ---: |
@@ -133,7 +133,7 @@ Offline measurements ([full 32-workload suite &amp; methodology](docs/benchmarks
 | Live source search (`rg -n "fn " src`) | 438.0 KB | 4.0 KB | **111x** |
 | Code-graph query (`justless query X`, 13 functions) | 1,095.3 KB | 14.9 KB | **71x** median |
 | Failing Rust test (`cargo test`, 380 -> 9 lines) | 18.0 KB | 517 B | **35x** |
-| Full 32-workload compactor suite (`scripts/suite_benchmark.py`) | 2,369.3 KB | 87.5 KB | **27.1x** (96.3%) |
+| Full 35-workload compactor suite (`scripts/suite_benchmark.py`) | 2,492.2 KB | 107.3 KB | **23.2x** (95.7%) |
 | Three-turn repair task (provider input tokens) | 22.4-22.8k | ~2.85k | **8x** |
 
 **Latency:** ~1.5 ms hook rewrite · ~3 ms `run` overhead · 17-26 ms warm `query` · 34-50 ms warm `map`. On short tasks where tool output stays under ~9 KB, controlled runs show no net difference; Justless pays off on noisy commands, large files, and long sessions.

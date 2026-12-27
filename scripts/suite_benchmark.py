@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Wave 1-17 benchmark suite exercising 32 real Justless compactors.
+"""Reproducible Wave 1-24 benchmark suite exercising 35 real Justless compactors.
 
 Every byte measured here is genuinely produced by the target `justless` binary
 inside an isolated temporary workspace (never modifying the repository's own
@@ -3693,8 +3693,9 @@ def case_30_path_and_polyglot_graph(binary: Path, work: Path, home: Path) -> dic
         repo / "src/service/server.go",
         json_path,
     ]
-    raw_bytes = sum(p.stat().st_size for p in workspace_files)
-    raw_lines = sum(count_lines(p.read_bytes()) for p in workspace_files)
+    raw_diff = run_cmd(["git", "diff", "HEAD"], repo, env)
+    raw_bytes = sum(p.stat().st_size for p in workspace_files) + len(raw_diff.stdout)
+    raw_lines = sum(count_lines(p.read_bytes()) for p in workspace_files) + count_lines(raw_diff.stdout)
 
     t0 = time.monotonic()
     q_ts = run_cmd([str(binary), "query", "CartStore::charge"], repo, env)
@@ -4389,6 +4390,1012 @@ def case_32_modern_locks_ops_and_deptree(binary: Path, work: Path, home: Path) -
     )
 
 
+# ---------------------------------------------------------------------------
+# Case 33: idl_and_sql_graph (.proto, .graphql, .prisma, expanded .sql + callers)
+# ---------------------------------------------------------------------------
+def case_33_idl_and_sql_graph(binary: Path, work: Path, home: Path) -> dict[str, Any]:
+    repo = work / "case33_repo"
+    for sub in ("proto", "schema", "prisma", "db", "src", "web", "backend", "tests", "docs"):
+        (repo / sub).mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    # Shared Protobuf schema imported by orders.proto
+    proto_common_extra = "\n".join(
+        f"// MetadataTag{i:02d} carries structured audit labels for ledger shard {i:02d}.\n"
+        f"message MetadataTag{i:02d} {{\n"
+        f"  string key = 1;\n"
+        f"  string value = 2;\n"
+        f"  string namespace = 3;\n"
+        f"  string source_region = 4;\n"
+        f"  int64 updated_at = 5;\n"
+        f"}}\n"
+        for i in range(1, 25)
+    )
+    (repo / "proto/common.proto").write_text(
+        'syntax = "proto3";\n'
+        "package billing.common;\n\n"
+        "message Money {\n"
+        "  int64 cents = 1;\n"
+        "  string currency = 2;\n"
+        "}\n\n"
+        f"{proto_common_extra}",
+        encoding="utf-8",
+    )
+
+    proto_orders_extra = "\n".join(
+        f"// OrderMetric{i:02d} reports settled volume and latency for shard {i:02d}.\n"
+        f"message OrderMetric{i:02d} {{\n"
+        f"  string shard = 1;\n"
+        f"  billing.common.Money volume = 2;\n"
+        f"  int64 settled_count = 3;\n"
+        f"  int64 failed_count = 4;\n"
+        f"}}\n"
+        for i in range(1, 25)
+    )
+    proto_orders_v1 = (
+        'syntax = "proto3";\n'
+        "package billing.orders;\n\n"
+        'import "proto/common.proto";\n\n'
+        "enum OrderState {\n"
+        "  ORDER_STATE_UNSPECIFIED = 0;\n"
+        "  ORDER_STATE_PENDING = 1;\n"
+        "  ORDER_STATE_PAID = 2;\n"
+        "}\n\n"
+        "message CreateOrderRequest {\n"
+        "  string customer_id = 1;\n"
+        "  billing.common.Money total = 2;\n"
+        "}\n\n"
+        "message ProtoOrder {\n"
+        "  string id = 1;\n"
+        "  billing.common.Money total = 2;\n"
+        "  OrderState state = 3;\n"
+        "}\n\n"
+        "service OrderService {\n"
+        "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n"
+        "}\n\n"
+        f"{proto_orders_extra}"
+    )
+    (repo / "proto/orders.proto").write_text(proto_orders_v1, encoding="utf-8")
+
+    gql_extra = "\n".join(
+        f'"""AuditRecord{i:02d} captures GraphQL mutation telemetry for shard {i:02d}."""\n'
+        f"type AuditRecord{i:02d} {{\n"
+        f"  id: ID!\n"
+        f"  actor: String!\n"
+        f"  action: String!\n"
+        f"  recordedAt: String!\n"
+        f"}}\n"
+        for i in range(1, 25)
+    )
+    gql_v1 = (
+        "enum InvoiceStatus {\n"
+        "  DRAFT\n"
+        "  OPEN\n"
+        "  PAID\n"
+        "}\n\n"
+        "type GraphCustomer {\n"
+        "  id: ID!\n"
+        "  email: String!\n"
+        "}\n\n"
+        "type GraphOrder {\n"
+        "  id: ID!\n"
+        "  customer: GraphCustomer!\n"
+        "  status: InvoiceStatus!\n"
+        "}\n\n"
+        "type Query {\n"
+        "  graphOrder(id: ID!): GraphOrder\n"
+        "}\n\n"
+        f"{gql_extra}"
+    )
+    (repo / "schema/api.graphql").write_text(gql_v1, encoding="utf-8")
+
+    prisma_extra = "\n".join(
+        f"/// LedgerSnapshot{i:02d} stores reconciled end-of-day totals for shard {i:02d}.\n"
+        f"model LedgerSnapshot{i:02d} {{\n"
+        f"  id        Int      @id @default(autoincrement())\n"
+        f"  bucket    String\n"
+        f"  currency  String\n"
+        f"  total     Int\n"
+        f"}}\n"
+        for i in range(1, 25)
+    )
+    prisma_v1 = (
+        "datasource db {\n"
+        '  provider = "postgresql"\n'
+        '  url      = env("DATABASE_URL")\n'
+        "}\n\n"
+        "model CustomerAccount {\n"
+        "  id      Int              @id @default(autoincrement())\n"
+        "  email   String           @unique\n"
+        "  ledgers PurchaseLedger[]\n"
+        "}\n\n"
+        "model PurchaseLedger {\n"
+        "  id         Int             @id @default(autoincrement())\n"
+        "  customerId Int\n"
+        "  totalCents Int\n"
+        "  customer   CustomerAccount @relation(fields: [customerId], references: [id])\n"
+        "}\n\n"
+        f"{prisma_extra}"
+    )
+    (repo / "prisma/schema.prisma").write_text(prisma_v1, encoding="utf-8")
+
+    sql_extra = "\n".join(
+        f"CREATE TABLE reporting_bucket_{i:02d} (\n"
+        f"  bucket_id INT PRIMARY KEY,\n"
+        f"  label TEXT NOT NULL,\n"
+        f"  currency TEXT NOT NULL,\n"
+        f"  amount_cents INT NOT NULL\n"
+        f");\n"
+        for i in range(1, 21)
+    )
+    sql_v1 = (
+        "CREATE TYPE order_status AS ENUM ('pending', 'paid', 'refunded');\n\n"
+        "CREATE TABLE customers (\n"
+        "  customer_id INT PRIMARY KEY,\n"
+        "  email TEXT NOT NULL\n"
+        ");\n\n"
+        "CREATE TABLE purchase_orders (\n"
+        "  order_id INT PRIMARY KEY,\n"
+        "  customer_id INT REFERENCES customers(customer_id),\n"
+        "  status order_status NOT NULL,\n"
+        "  total_cents INT NOT NULL\n"
+        ");\n\n"
+        "CREATE VIEW active_orders AS\n"
+        "  SELECT order_id, customer_id, total_cents\n"
+        "  FROM purchase_orders\n"
+        "  WHERE status = 'pending';\n\n"
+        "CREATE INDEX idx_purchase_orders_customer ON purchase_orders (customer_id);\n\n"
+        "CREATE FUNCTION record_audit_event() RETURNS VOID AS $$\n"
+        "BEGIN\n"
+        "  INSERT INTO customers (customer_id, email) VALUES (0, 'audit@local');\n"
+        "END;\n"
+        "$$ LANGUAGE plpgsql;\n\n"
+        "CREATE FUNCTION audit_order_change() RETURNS TRIGGER AS $$\n"
+        "BEGIN\n"
+        "  PERFORM record_audit_event();\n"
+        "  RETURN NEW;\n"
+        "END;\n"
+        "$$ LANGUAGE plpgsql;\n\n"
+        "CREATE TRIGGER trg_purchase_orders_audit\n"
+        "  AFTER INSERT ON purchase_orders\n"
+        "  FOR EACH ROW EXECUTE FUNCTION audit_order_change();\n\n"
+        f"{sql_extra}"
+    )
+    (repo / "db/schema.sql").write_text(sql_v1, encoding="utf-8")
+
+    # Downstream Rust caller + test referencing Protobuf messages (without local struct shadowing)
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "order_service"\nversion = "0.1.0"\nedition = "2024"\n',
+        encoding="utf-8",
+    )
+    rust_pad = "\n".join(
+        f"pub fn format_proto_metric_{i:02d}(cents: i64) -> String {{\n"
+        f'    format!("metric-{i:02d}:{{cents}}")\n'
+        f"}}\n"
+        for i in range(1, 13)
+    )
+    (repo / "src/lib.rs").write_text(
+        "pub fn submit_proto_order(req: pb::CreateOrderRequest) -> pb::ProtoOrder {\n"
+        "    let _ = req;\n"
+        "    todo!()\n"
+        "}\n\n"
+        f"{rust_pad}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n\n"
+        "    #[test]\n"
+        "    fn test_submit_proto_order() {\n"
+        "        let _f: fn(pb::CreateOrderRequest) -> pb::ProtoOrder = submit_proto_order;\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # Downstream TypeScript caller + Vitest test referencing Prisma + GraphQL (without local interface shadowing)
+    (repo / "package.json").write_text(
+        '{"name":"web-orders","devDependencies":{"vitest":"^2.0.0"}}\n',
+        encoding="utf-8",
+    )
+    ts_pad = "\n".join(
+        f"export function renderLedgerRow{i:02d}(cents: number): string {{\n"
+        f'  return `row-{i:02d}:${{cents}}`;\n'
+        f"}}\n"
+        for i in range(1, 13)
+    )
+    (repo / "web/orders.ts").write_text(
+        "import { PrismaClient } from '@prisma/client';\n"
+        "import type { GraphOrder } from '../generated/graphql';\n\n"
+        "export async function loadPurchaseLedger(prisma: PrismaClient, customerId: number) {\n"
+        "  return prisma.purchaseLedger.findMany({ where: { customerId } });\n"
+        "}\n\n"
+        "export function summarizeGraphOrder(order: GraphOrder): string {\n"
+        "  return `${order.id}:${order.status}`;\n"
+        "}\n\n"
+        f"{ts_pad}",
+        encoding="utf-8",
+    )
+    (repo / "web/orders.test.ts").write_text(
+        "import { test, expect } from 'vitest';\n"
+        "import { loadPurchaseLedger, summarizeGraphOrder } from './orders';\n\n"
+        "test('summarizes schema orders', () => {\n"
+        "  expect(summarizeGraphOrder({ id: 'o1', status: 'OPEN' })).toBe('o1:OPEN');\n"
+        "  expect(typeof loadPurchaseLedger).toBe('function');\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    # Downstream Python caller + pytest referencing SQL tables & views
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+    py_pad = "\n".join(
+        f"def format_sql_bucket_{i:02d}(total: int) -> str:\n"
+        f'    return f"bucket-{i:02d}:{{total}}"\n'
+        for i in range(1, 13)
+    )
+    (repo / "backend/ledger.py").write_text(
+        "def fetch_active_orders(db):\n"
+        '    return db.execute("SELECT order_id, total_cents FROM active_orders JOIN purchase_orders USING (order_id)")\n\n'
+        f"{py_pad}",
+        encoding="utf-8",
+    )
+    (repo / "tests/test_ledger.py").write_text(
+        "from backend.ledger import fetch_active_orders\n\n"
+        "def test_fetch_active_orders():\n"
+        "    class DummyDb:\n"
+        "        def execute(self, sql):\n"
+        "            return sql\n"
+        "    assert 'purchase_orders' in fetch_active_orders(DummyDb())\n",
+        encoding="utf-8",
+    )
+
+    # Narrative doc that must not crowd out schema definitions in `pack`
+    (repo / "docs/schemas.md").write_text(
+        "# Order Schemas Guide\n\n"
+        "Protobuf CreateOrderRequest, GraphOrder, PurchaseLedger, and purchase_orders guide.\n"
+        + ("Schema documentation notes for CreateOrderRequest and ProtoOrder.\n" * 18),
+        encoding="utf-8",
+    )
+
+    git_run(repo, env, "add", "-A")
+    git_run(repo, env, "commit", "-q", "-m", "initial polyglot schema workspace")
+
+    # Edit all four declarative schema files to exercise cross-language blast-radius review
+    (repo / "proto/orders.proto").write_text(
+        proto_orders_v1.replace(
+            "  billing.common.Money total = 2;\n}\n\nmessage ProtoOrder",
+            "  billing.common.Money total = 2;\n  string promo_code = 3;\n}\n\nmessage ProtoOrder",
+        ),
+        encoding="utf-8",
+    )
+    (repo / "schema/api.graphql").write_text(
+        gql_v1.replace(
+            "  status: InvoiceStatus!\n}\n\ntype Query",
+            "  status: InvoiceStatus!\n  notes: String\n}\n\ntype Query",
+        ),
+        encoding="utf-8",
+    )
+    (repo / "prisma/schema.prisma").write_text(
+        prisma_v1.replace(
+            "  totalCents Int\n",
+            "  totalCents Int\n  memo       String?\n",
+        ),
+        encoding="utf-8",
+    )
+    (repo / "db/schema.sql").write_text(
+        sql_v1.replace(
+            "  total_cents INT NOT NULL\n);",
+            "  total_cents INT NOT NULL,\n  memo TEXT\n);",
+        ),
+        encoding="utf-8",
+    )
+
+    workspace_files = [
+        repo / "proto/common.proto",
+        repo / "proto/orders.proto",
+        repo / "schema/api.graphql",
+        repo / "prisma/schema.prisma",
+        repo / "db/schema.sql",
+        repo / "src/lib.rs",
+        repo / "web/orders.ts",
+        repo / "web/orders.test.ts",
+        repo / "backend/ledger.py",
+        repo / "tests/test_ledger.py",
+        repo / "docs/schemas.md",
+    ]
+    raw_diff = run_cmd(["git", "diff", "HEAD"], repo, env)
+    raw_bytes = sum(p.stat().st_size for p in workspace_files) + len(raw_diff.stdout)
+    raw_lines = sum(count_lines(p.read_bytes()) for p in workspace_files) + count_lines(raw_diff.stdout)
+
+    t0 = time.monotonic()
+    q_proto = run_cmd([str(binary), "query", "proto/orders.proto::CreateOrderRequest"], repo, env)
+    q_sql = run_cmd([str(binary), "query", "purchase_orders"], repo, env)
+    lk_graph = run_cmd(
+        [str(binary), "lookup", "--graph", "how does loadPurchaseLedger connect to PurchaseLedger?"],
+        repo,
+        env,
+    )
+    aff_sql = run_cmd([str(binary), "affected", "purchase_orders"], repo, env)
+    rev_text = run_cmd([str(binary), "review"], repo, env)
+    rev_json_proc = run_cmd([str(binary), "review", "--json"], repo, env)
+    pack_proto = run_cmd(
+        [str(binary), "pack", "update Protobuf CreateOrderRequest order schema"],
+        repo,
+        env,
+    )
+    unused_json_proc = run_cmd([str(binary), "map", "--unused", "--json"], repo, env)
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for label, proc in [
+        ("query CreateOrderRequest", q_proto),
+        ("query purchase_orders", q_sql),
+        ("lookup --graph", lk_graph),
+        ("affected purchase_orders", aff_sql),
+        ("review", rev_text),
+        ("review --json", rev_json_proc),
+        ("pack", pack_proto),
+        ("map --unused --json", unused_json_proc),
+    ]:
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[idl_and_sql_graph] {label} failed: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+
+    q_proto_out = q_proto.stdout.decode("utf-8")
+    q_sql_out = q_sql.stdout.decode("utf-8")
+    lk_out = lk_graph.stdout.decode("utf-8")
+    aff_out = aff_sql.stdout.decode("utf-8")
+    rev_out = rev_text.stdout.decode("utf-8")
+    rev_data = json.loads(rev_json_proc.stdout.decode("utf-8"))
+    pack_out = pack_proto.stdout.decode("utf-8")
+    unused_data = json.loads(unused_json_proc.stdout.decode("utf-8"))
+
+    # Verify Protobuf & expanded SQL links (views, triggers, indexes, FKs, downstream callers)
+    assert_contains(q_proto_out, "proto/common.proto::Money", "idl_query_proto")
+    assert_contains(q_proto_out, "submit_proto_order", "idl_query_proto")
+    assert_contains(q_sql_out, "active_orders", "idl_query_sql")
+    assert_contains(q_sql_out, "trg_purchase_orders_audit", "idl_query_sql")
+    assert_contains(q_sql_out, "fetch_active_orders", "idl_query_sql")
+
+    # Verify lookup --graph traces TS -> Prisma schema as first-class Code
+    assert_contains(lk_out, "Graph paths", "idl_lookup_graph")
+    assert_contains(lk_out, "PurchaseLedger", "idl_lookup_graph")
+
+    # Verify affected walks expanded SQL + Python test
+    assert_contains(aff_out, "active_orders", "idl_affected_sql")
+    assert_contains(aff_out, "fetch_active_orders", "idl_affected_sql")
+    assert_contains(aff_out, "test_fetch_active_orders", "idl_affected_sql")
+
+    # Verify review parity: all 4 schemas are Source, cross-language bridges surfaced, 0 Coverage gaps
+    if rev_data["files"]["source"] != 4 or rev_data["files"]["other"] != 0:
+        raise AssertionError(f"[idl_review] expected 4 source schema files, got: {rev_data['files']}")
+    if rev_data["untested_symbols"]:
+        raise AssertionError(
+            f"[idl_review] declarative schema symbols emitted false Coverage gaps: {rev_data['untested_symbols']}"
+        )
+    if "Coverage gaps" in rev_out:
+        raise AssertionError(f"[idl_review] unexpected Coverage gaps section:\n{rev_out}")
+    assert_contains(rev_out, "[bridge:Protobuf↔Rust]", "idl_review")
+    assert_contains(rev_out, "[bridge:Prisma↔TypeScript]", "idl_review")
+    assert_contains(rev_out, "[bridge:SQL↔Python]", "idl_review")
+
+    # Verify pack ranks Protobuf schema + Rust caller ahead of narrative docs
+    assert_contains(pack_out, "CreateOrderRequest", "idl_pack")
+    assert_contains(pack_out, "submit_proto_order", "idl_pack")
+    doc_pos = pack_out.find("docs/schemas.md")
+    if doc_pos != -1 and pack_out.find("CreateOrderRequest") > doc_pos:
+        raise AssertionError(f"[idl_pack] schema definition did not beat docs:\n{pack_out}")
+
+    # Verify map --unused emits 0 false positives on schema files
+    schema_unused = [
+        item
+        for tier in ("private", "exported")
+        for item in unused_data.get(tier, [])
+        if item.get("file", "").endswith((".proto", ".graphql", ".gql", ".prisma", ".sql"))
+    ]
+    if schema_unused:
+        raise AssertionError(f"[idl_unused] false unused hits on schema files: {schema_unused}")
+
+    jl_bytes = (
+        len(q_proto.stdout)
+        + len(q_sql.stdout)
+        + len(lk_graph.stdout)
+        + len(aff_sql.stdout)
+        + len(rev_text.stdout)
+        + len(pack_proto.stdout)
+    )
+    jl_lines = (
+        count_lines(q_proto.stdout)
+        + count_lines(q_sql.stdout)
+        + count_lines(lk_graph.stdout)
+        + count_lines(aff_sql.stdout)
+        + count_lines(rev_text.stdout)
+        + count_lines(pack_proto.stdout)
+    )
+
+    return make_case(
+        case_id="idl_and_sql_graph",
+        label="IDL + SQL code graph",
+        subtitle="proto/gql/prisma/SQL review+pack",
+        category="code_graph",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "Protobuf, GraphQL, Prisma, and expanded SQL (views/triggers/enums/FKs) indexed across 29 languages",
+            "review reports 4 schema source files with cross-language bridges and 0 false Coverage gaps",
+            "lookup --graph, affected, pack, and map --unused (0 schema unused FPs) verified end to end",
+        ],
+        subcases=[
+            {"id": "query_idl_sql", "raw_bytes": (repo / "proto/orders.proto").stat().st_size + (repo / "db/schema.sql").stat().st_size, "justless_bytes": len(q_proto.stdout) + len(q_sql.stdout)},
+            {"id": "lookup_and_affected", "raw_bytes": (repo / "prisma/schema.prisma").stat().st_size + (repo / "web/orders.ts").stat().st_size + (repo / "backend/ledger.py").stat().st_size, "justless_bytes": len(lk_graph.stdout) + len(aff_sql.stdout)},
+            {"id": "review_and_pack", "raw_bytes": (repo / "proto/common.proto").stat().st_size + (repo / "schema/api.graphql").stat().st_size + (repo / "src/lib.rs").stat().st_size + (repo / "docs/schemas.md").stat().st_size + len(raw_diff.stdout), "justless_bytes": len(rev_text.stdout) + len(pack_proto.stdout)},
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 34: bazel_minitest_zig_mocha_and_build_outlines
+# ---------------------------------------------------------------------------
+def case_34_bazel_minitest_zig_mocha_and_build_outlines(
+    binary: Path, work: Path, home: Path
+) -> dict[str, Any]:
+    case_dir = work / "case34"
+    bin_dir = case_dir / "bin"
+    ws = case_dir / "ws"
+    ws.mkdir(parents=True)
+    (ws / ".justless.toml").write_text("", encoding="utf-8")
+
+    # 34a: bazel test //... (40 targets: 39 cached PASSED + 1 FAILED)
+    bazel_lines = [
+        "INFO: Analyzed 40 targets (12 packages loaded, 300 targets configured).",
+        "INFO: Found 40 test targets...",
+    ]
+    for i in range(1, 40):
+        bazel_lines.append(
+            f"//services/auth:token_test_{i:02d}                                  (cached) PASSED in 0.2s"
+        )
+    bazel_lines.extend(
+        [
+            "//services/orders:checkout_test                                          FAILED in 1.4s",
+            "  /private/var/tmp/_bazel_dev/testlogs/services/orders/checkout_test/test.log",
+            "Executed 39 out of 40 tests: 39 tests pass and 1 fails locally.",
+        ]
+    )
+    bazel_out = "\n".join(bazel_lines) + "\n"
+
+    # 34b: rails test (Minitest: 60 tests, 59 pass + 1 failure with seed)
+    minitest_lines = [
+        "Running 60 tests in a single process (parallelization threshold is 50)",
+        "Run options: --seed 42109",
+        "",
+        "# Running:",
+        "",
+    ]
+    for i in range(1, 60):
+        minitest_lines.append(f"OrderTest#test_ok_case_{i:02d} = 0.01 s = .")
+    minitest_lines.extend(
+        [
+            "",
+            "Finished in 1.123456s, 53.4066 runs/s, 120.1650 assertions/s.",
+            "",
+            "  1) Failure:",
+            "OrderTest#test_applies_vat [test/models/order_test.rb:14]:",
+            "Expected: 120",
+            "  Actual: 100",
+            "",
+            "60 runs, 135 assertions, 1 failures, 0 errors, 0 skips",
+        ]
+    )
+    minitest_out = "\n".join(minitest_lines) + "\n"
+
+    # 34c: zig test src/tax.zig (stderr-driven: 47 OK + 1 FAIL)
+    zig_lines = [f"{i}/48 test.parse_case_{i:02d}...OK" for i in range(1, 48)]
+    zig_lines.extend(
+        [
+            "48/48 test.calculate_vat...FAIL (TestExpectedEqual)",
+            "/workspace/src/tax.zig:42:5: 0x104a2b3c in calculateVat (test)",
+            "    return error.TestExpectedEqual;",
+            "47 passed; 0 skipped; 1 failed.",
+        ]
+    )
+    zig_err = "\n".join(zig_lines) + "\n"
+
+    # 34d: mocha (48 passing + 1 pending + 1 failing)
+    mocha_lines = ["", "  OrderService"]
+    for i in range(1, 49):
+        mocha_lines.append(f"    ✓ computes subtotal case #{i:02d} (2ms)")
+    mocha_lines.extend(
+        [
+            "    1) applies VAT to EU orders",
+            "    - skips legacy tax",
+            "",
+            "  48 passing (182ms)",
+            "  1 pending",
+            "  1 failing",
+            "",
+            "  1) OrderService",
+            "       applies VAT to EU orders:",
+            "     AssertionError: expected 100 to equal 120",
+            "      + expected - actual",
+            "      -100",
+            "      +120",
+            "      at Context.<anonymous> (test/orders.test.js:42:14)",
+        ]
+    )
+    mocha_out = "\n".join(mocha_lines) + "\n"
+
+    write_fixture_shim(bin_dir, "bazel", case_dir, bazel_out, "", exit_code=3)
+    write_fixture_shim(bin_dir, "rails", case_dir, minitest_out, "", exit_code=1)
+    write_fixture_shim(bin_dir, "zig", case_dir, "", zig_err, exit_code=1)
+    write_fixture_shim(bin_dir, "mocha", case_dir, mocha_out, "", exit_code=1)
+
+    # 34e: Wave 20 zero-dependency outlines (BUILD.bazel, CMakeLists.txt, guide.mdx, config.json5, .env)
+    bazel_build = (
+        'load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")\n'
+        'load("//tools/bazel:lint.bzl", "lint_target")\n\n'
+        'package(default_visibility = ["//visibility:public"])\n\n'
+        + "\n".join(
+            f"rust_library(\n"
+            f'    name = "billing_module_{i:02d}",\n'
+            f"    srcs = [\n"
+            f'        "src/module_{i:02d}.rs",\n'
+            f'        "src/module_{i:02d}_helpers.rs",\n'
+            f"    ],\n"
+            f"    deps = [\n"
+            f'        "//crates/core:ledger",\n'
+            f'        "//crates/proto:billing_proto",\n'
+            f"    ],\n"
+            f")\n"
+            for i in range(1, 51)
+        )
+    )
+    cmake_lists = (
+        "cmake_minimum_required(VERSION 3.24)\n"
+        "project(BillingEngine LANGUAGES CXX)\n"
+        "set(CMAKE_CXX_STANDARD 20)\n\n"
+        + "\n".join(
+            f"add_library(billing_stage_{i:02d} STATIC\n"
+            f"    src/stage_{i:02d}.cc\n"
+            f"    src/stage_{i:02d}_validator.cc\n"
+            f"    src/stage_{i:02d}_metrics.cc\n"
+            f")\n"
+            f"target_include_directories(billing_stage_{i:02d} PUBLIC include)\n"
+            for i in range(1, 51)
+        )
+    )
+    guide_mdx = (
+        "---\n"
+        "title: Billing Architecture\n"
+        "sidebar_position: 2\n"
+        "---\n\n"
+        "import { Callout } from '@components/Callout';\n"
+        "import { MetricsCard } from '@components/MetricsCard';\n\n"
+        "# Billing Architecture\n\n"
+        "<Callout type=\"info\">All amounts are integer minor units.</Callout>\n\n"
+        + "\n".join(
+            f"## Stage {i:02d} Settlement\n\n"
+            f"Stage {i:02d} reconciles invoices and verifies deterministic rounding across regions.\n"
+            f"Ensure retries remain idempotent across shard {i:02d} workers and audit ledgers.\n"
+            f"Capture every settlement event with replayable checkpoints and ledger digests.\n"
+            for i in range(1, 35)
+        )
+    )
+    config_json5 = (
+        "{\n"
+        "  // Primary runtime settings (JSON5 with unquoted keys & trailing commas)\n"
+        "  serviceName: 'billing-gateway',\n"
+        + "\n".join(
+            f"  workerPool{i:02d}: {{\n"
+            f"    concurrency: {4 + (i % 8)},\n"
+            f"    queueName: 'billing.stage.{i:02d}',\n"
+            f"    retryBackoffMs: {100 * i},\n"
+            f"    maxAttempts: 5,\n"
+            f"    timeoutMs: 30000,\n"
+            f"  }},"
+            for i in range(1, 41)
+        )
+        + "\n}\n"
+    )
+    # Secret-safe .env: synthetic sensitive values that MUST NEVER appear in outline output
+    secret_sentinels = [
+        "BENCH_SENTINEL_DB_PASS_9981",
+        "BENCH_SENTINEL_SIGNING_KEY_7742",
+        "BENCH_SENTINEL_WEBHOOK_VAL_5519",
+    ]
+    env_lines = [
+        "# Database",
+        f"DATABASE_URL=postgres://app:{secret_sentinels[0]}@db.internal:5432/billing",
+        f"DATABASE_REPLICA_PASS={secret_sentinels[0]}_ro",
+        "",
+        "# Authentication & Signing",
+        f"JWT_SIGNING_SECRET={secret_sentinels[1]}",
+        f"WEBHOOK_HMAC_SECRET={secret_sentinels[2]}",
+        "",
+        "# Feature Flags & Workers",
+    ]
+    for i in range(1, 45):
+        env_lines.append(f"WORKER_SHARD_{i:02d}_TOKEN=bench_shard_val_{i:02d}_never_print_in_outline_padding_0123456789")
+    env_content = "\n".join(env_lines) + "\n"
+
+    outline_files = {
+        "BUILD.bazel": bazel_build,
+        "CMakeLists.txt": cmake_lists,
+        "guide.mdx": guide_mdx,
+        "config.json5": config_json5,
+        ".env": env_content,
+    }
+    for rel, text in outline_files.items():
+        (ws / rel).write_text(text, encoding="utf-8")
+
+    env = clean_env(home, bin_dir)
+
+    t0 = time.monotonic()
+    raw_bz, jl_bz, rid_bz = run_hook_pair(binary, ws, env, ["bazel", "test", "//..."])
+    raw_rb, jl_rb, rid_rb = run_hook_pair(binary, ws, env, ["rails", "test"])
+    raw_zg, jl_zg, rid_zg = run_hook_pair(binary, ws, env, ["zig", "test", "src/tax.zig"])
+    raw_mc, jl_mc, rid_mc = run_hook_pair(binary, ws, env, ["mocha"])
+
+    outline_procs: dict[str, subprocess.CompletedProcess[bytes]] = {}
+    for rel in outline_files:
+        proc = run_cmd([str(binary), "read", rel, "--outline"], ws, env)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"[case34] read {rel} --outline failed: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+        outline_procs[rel] = proc
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    # Verify exit codes preserved
+    if jl_bz.returncode != 3 or jl_rb.returncode != 1 or jl_zg.returncode != 1 or jl_mc.returncode != 1:
+        raise AssertionError(
+            f"[case34] unexpected test exit codes: "
+            f"bazel={jl_bz.returncode}, rails={jl_rb.returncode}, zig={jl_zg.returncode}, mocha={jl_mc.returncode}"
+        )
+
+    out_bz = jl_bz.stdout.decode("utf-8", errors="replace")
+    out_rb = jl_rb.stdout.decode("utf-8", errors="replace")
+    out_zg = (jl_zg.stdout + jl_zg.stderr).decode("utf-8", errors="replace")
+    out_mc = jl_mc.stdout.decode("utf-8", errors="replace")
+
+    assert_contains(out_bz, "//services/orders:checkout_test", "bazel_test")
+    assert_range_replays(binary, ws, env, rid_bz, out_bz, {"stdout": bazel_out}, "bazel_test", "stdout")
+
+    assert_contains(out_rb, "OrderTest#test_applies_vat", "rails_minitest")
+    assert_contains(out_rb, "--seed 42109", "rails_minitest")
+    assert_range_replays(binary, ws, env, rid_rb, out_rb, {"stdout": minitest_out}, "rails_minitest", "stdout")
+
+    assert_contains(out_zg, "test.calculate_vat", "zig_test")
+    assert_contains(out_zg, "/workspace/src/tax.zig:42:5", "zig_test")
+    assert_range_replays(binary, ws, env, rid_zg, out_zg, {"stderr": zig_err}, "zig_test", "stderr")
+
+    assert_contains(out_mc, "OrderService > applies VAT to EU orders", "mocha_test")
+    assert_contains(out_mc, "test/orders.test.js:42:14", "mocha_test")
+    assert_range_replays(binary, ws, env, rid_mc, out_mc, {"stdout": mocha_out}, "mocha_test", "stdout")
+
+    # Verify Wave 20 outlines + exact expand round-trip + ZERO secret bytes in .env outline
+    bz_outline = outline_procs["BUILD.bazel"].stdout.decode("utf-8")
+    cm_outline = outline_procs["CMakeLists.txt"].stdout.decode("utf-8")
+    mdx_outline = outline_procs["guide.mdx"].stdout.decode("utf-8")
+    j5_outline = outline_procs["config.json5"].stdout.decode("utf-8")
+    env_outline = outline_procs[".env"].stdout.decode("utf-8")
+
+    assert_contains(bz_outline, "billing_module_01", "bazel_outline")
+    assert_contains(cm_outline, "billing_stage_01", "cmake_outline")
+    assert_contains(mdx_outline, "Billing Architecture", "mdx_outline")
+    assert_contains(j5_outline, "workerPool01", "json5_outline")
+    assert_contains(env_outline, "DATABASE_URL", "env_outline")
+    assert_contains(env_outline, "JWT_SIGNING_SECRET", "env_outline")
+
+    # Strict secret-safety invariant: ZERO secret value bytes may ever appear in .env outline!
+    for sentinel in secret_sentinels + ["postgres://", "bench_shard_val_"]:
+        if sentinel in env_outline:
+            raise AssertionError(
+                f"[env_outline] secret value bytes {sentinel!r} leaked into .env outline:\n{env_outline}"
+            )
+
+    # Exact expand check on BUILD.bazel and CMakeLists.txt
+    for rel, expected_snippet in [
+        ("BUILD.bazel", 'name = "billing_module_01"'),
+        ("CMakeLists.txt", "add_library(billing_stage_01 STATIC"),
+        ("config.json5", "queueName: 'billing.stage.01'"),
+    ]:
+        out_txt = outline_procs[rel].stdout.decode("utf-8")
+        rev_m = re.search(r"^revision ([0-9a-f]+)", out_txt, re.MULTILINE)
+        row_m = re.search(r"^(#\d+) L\d+-\d+ .*(?:billing_module_01|billing_stage_01|workerPool01)", out_txt, re.MULTILINE)
+        if not rev_m or not row_m:
+            raise AssertionError(f"[case34] missing revision/row for {rel}:\n{out_txt}")
+        exp = run_cmd([str(binary), "expand", rel, f"{rev_m.group(1)}{row_m.group(1)}"], ws, env)
+        if exp.returncode != 0:
+            raise AssertionError(f"[case34] expand {rel} failed: {exp.stderr.decode('utf-8', 'replace')}")
+        assert_contains(exp.stdout.decode("utf-8"), expected_snippet, f"expand_{rel}")
+
+    raw_bytes = (
+        len(raw_bz.stdout)
+        + len(raw_rb.stdout)
+        + len(raw_zg.stderr)
+        + len(raw_mc.stdout)
+        + sum(len(t.encode("utf-8")) for t in outline_files.values())
+    )
+    jl_bytes = (
+        len(jl_bz.stdout) + len(jl_bz.stderr)
+        + len(jl_rb.stdout) + len(jl_rb.stderr)
+        + len(jl_zg.stdout) + len(jl_zg.stderr)
+        + len(jl_mc.stdout) + len(jl_mc.stderr)
+        + sum(len(p.stdout) for p in outline_procs.values())
+    )
+    raw_lines = (
+        count_lines(raw_bz.stdout)
+        + count_lines(raw_rb.stdout)
+        + count_lines(raw_zg.stderr)
+        + count_lines(raw_mc.stdout)
+        + sum(t.count("\n") for t in outline_files.values())
+    )
+    jl_lines = (
+        count_lines(jl_bz.stdout) + count_lines(jl_bz.stderr)
+        + count_lines(jl_rb.stdout) + count_lines(jl_rb.stderr)
+        + count_lines(jl_zg.stdout) + count_lines(jl_zg.stderr)
+        + count_lines(jl_mc.stdout) + count_lines(jl_mc.stderr)
+        + sum(count_lines(p.stdout) for p in outline_procs.values())
+    )
+
+    return make_case(
+        case_id="bazel_minitest_zig_mocha_and_build_outlines",
+        label="bazel/rails/zig/mocha + outlines",
+        subtitle="4 test compactors + BUILD/CMake/MDX/JSON5/.env",
+        category="tests",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "bazel test (exit 3), rails test/Minitest (exit 1), zig test (exit 1), mocha (exit 1) compacted with exact log replays",
+            "BUILD.bazel, CMakeLists.txt, guide.mdx, config.json5 outlined with exact expand verification",
+            "secret-safe .env outline prints keys/groups only with ZERO secret value bytes",
+        ],
+        subcases=[
+            {"id": "bazel_test", "raw_bytes": len(raw_bz.stdout), "justless_bytes": len(jl_bz.stdout) + len(jl_bz.stderr), "run_id": rid_bz},
+            {"id": "rails_minitest", "raw_bytes": len(raw_rb.stdout), "justless_bytes": len(jl_rb.stdout) + len(jl_rb.stderr), "run_id": rid_rb},
+            {"id": "zig_test", "raw_bytes": len(raw_zg.stderr), "justless_bytes": len(jl_zg.stdout) + len(jl_zg.stderr), "run_id": rid_zg},
+            {"id": "mocha_test", "raw_bytes": len(raw_mc.stdout), "justless_bytes": len(jl_mc.stdout) + len(jl_mc.stderr), "run_id": rid_mc},
+            {"id": "wave20_outlines", "raw_bytes": sum(len(t.encode("utf-8")) for t in outline_files.values()), "justless_bytes": sum(len(p.stdout) for p in outline_procs.values())},
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Case 35: rust_enum_patterns_and_filters_show
+# ---------------------------------------------------------------------------
+def case_35_rust_enum_patterns_and_filters_show(
+    binary: Path, work: Path, home: Path
+) -> dict[str, Any]:
+    repo = work / "case35_repo"
+    (repo / "src").mkdir(parents=True)
+    env = clean_env(home)
+    git_run(repo, env, "init", "-q", "-b", "main")
+    (repo / ".justless.toml").write_text("", encoding="utf-8")
+    (repo / ".git/info/exclude").write_text(".justless/\n.justless.toml\n", encoding="utf-8")
+
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "pattern_dispatch"\nversion = "0.1.0"\nedition = "2024"\n',
+        encoding="utf-8",
+    )
+
+    handlers_pad = "\n".join(
+        f"pub fn format_stage_label_{i:02d}(code: u32) -> String {{\n"
+        f'    format!("stage-{i:02d}:{{code}}")\n'
+        f"}}\n"
+        for i in range(1, 21)
+    )
+    handlers_v1 = (
+        "pub struct BazelHandler { pub target_count: usize }\n"
+        "impl BazelHandler {\n"
+        "    pub fn handle(&self, line: &str) -> String {\n"
+        '        format!("bazel[{}]: {line}", self.target_count)\n'
+        "    }\n"
+        "}\n\n"
+        "pub struct MinitestHandler { pub seed: u32 }\n"
+        "impl MinitestHandler {\n"
+        "    pub fn handle(&self, line: &str) -> String {\n"
+        '        format!("minitest[{}]: {line}", self.seed)\n'
+        "    }\n"
+        "}\n\n"
+        "pub struct DispatchError { pub code: u16 }\n"
+        "impl DispatchError {\n"
+        "    pub fn format_report(&self) -> String {\n"
+        '        format!("dispatch-error:{}", self.code)\n'
+        "    }\n"
+        "}\n\n"
+        "pub enum RunnerKind {\n"
+        "    Bazel(Box<BazelHandler>),\n"
+        "    Minitest { runner: MinitestHandler },\n"
+        "}\n\n"
+        f"{handlers_pad}"
+    )
+    (repo / "src/handlers.rs").write_text(handlers_v1, encoding="utf-8")
+
+    dispatch_pad = "\n".join(
+        f"pub fn classify_status_{i:02d}(ok: bool) -> &'static str {{\n"
+        f'    if ok {{ "ok-{i:02d}" }} else {{ "fail-{i:02d}" }}\n'
+        f"}}\n"
+        for i in range(1, 21)
+    )
+    (repo / "src/lib.rs").write_text(
+        "pub mod handlers;\n\n"
+        "use handlers::{BazelHandler, DispatchError, MinitestHandler, RunnerKind};\n\n"
+        "pub fn parse_runner(kind: &str) -> Result<RunnerKind, DispatchError> {\n"
+        '    if kind == "bazel" {\n'
+        "        Ok(RunnerKind::Bazel(Box::new(BazelHandler { target_count: 40 })))\n"
+        '    } else if kind == "minitest" {\n'
+        "        Ok(RunnerKind::Minitest { runner: MinitestHandler { seed: 42109 } })\n"
+        "    } else {\n"
+        "        Err(DispatchError { code: 404 })\n"
+        "    }\n"
+        "}\n\n"
+        "pub fn execute_dispatch(kind: &str, line: &str) -> String {\n"
+        "    let Ok(runner) = parse_runner(kind) else {\n"
+        "        if let Err(err) = parse_runner(kind) {\n"
+        "            return err.format_report();\n"
+        "        }\n"
+        '        return String::from("unreachable");\n'
+        "    };\n"
+        "    match runner {\n"
+        "        RunnerKind::Bazel(handler) => handler.handle(line),\n"
+        "        RunnerKind::Minitest { runner } => runner.handle(line),\n"
+        "    }\n"
+        "}\n\n"
+        "pub fn preview_bazel_only(kind: &str, line: &str) -> Option<String> {\n"
+        "    if let Ok(runner) = parse_runner(kind)\n"
+        "        && let RunnerKind::Bazel(handler) = runner\n"
+        "    {\n"
+        "        return Some(handler.handle(line));\n"
+        "    }\n"
+        "    None\n"
+        "}\n\n"
+        f"{dispatch_pad}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n\n"
+        "    #[test]\n"
+        "    fn test_execute_dispatch_patterns() {\n"
+        '        assert_eq!(execute_dispatch("bazel", "ok"), "bazel[40]: ok");\n'
+        '        assert_eq!(execute_dispatch("minitest", "ok"), "minitest[42109]: ok");\n'
+        '        assert_eq!(execute_dispatch("unknown", "ok"), "dispatch-error:404");\n'
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    git_run(repo, env, "add", "-A")
+    git_run(repo, env, "commit", "-q", "-m", "initial rust pattern dispatch")
+
+    # Edit BazelHandler::handle and DispatchError::format_report to exercise review reachability
+    (repo / "src/handlers.rs").write_text(
+        handlers_v1.replace(
+            'format!("bazel[{}]: {line}", self.target_count)',
+            'format!("bazel({}): {line}", self.target_count)',
+        ).replace(
+            'format!("dispatch-error:{}", self.code)',
+            'format!("dispatch-err:{}", self.code)',
+        ),
+        encoding="utf-8",
+    )
+
+    raw_files = [repo / "src/handlers.rs", repo / "src/lib.rs"]
+    raw_diff = run_cmd(["git", "diff", "HEAD"], repo, env)
+
+    t0 = time.monotonic()
+    q_bazel = run_cmd([str(binary), "query", "BazelHandler::handle"], repo, env)
+    q_err = run_cmd([str(binary), "query", "DispatchError::format_report"], repo, env)
+    rev_text = run_cmd([str(binary), "review"], repo, env)
+    rev_json_proc = run_cmd([str(binary), "review", "--json"], repo, env)
+
+    # Wave 24-2: Verify full built-in compactor visibility & negative display gating in `filters show --json`
+    positive_checks = [
+        (["cargo", "test"], "builtin_profile", "test summary (cargo)"),
+        (["bazel", "test", "//..."], "builtin_profile", "test summary (bazel)"),
+        (["git", "diff"], "builtin_profile", "diff summary (git diff)"),
+        (["tflint"], "builtin_profile", "lint"),
+        (["terraform", "plan"], "builtin_progress", "plan summary (terraform)"),
+    ]
+    negative_checks = [
+        ["go", "test", "-json", "./..."],
+        ["git", "diff", "--name-only"],
+    ]
+    filter_procs: list[tuple[list[str], subprocess.CompletedProcess[bytes]]] = []
+    for cmd, expected_kind, expected_profile in positive_checks:
+        p = run_cmd([str(binary), "filters", "show", "--json", "--", *cmd], repo, env)
+        if p.returncode != 0:
+            raise AssertionError(f"[case35] filters show {cmd} failed: {p.stderr.decode('utf-8', 'replace')}")
+        data = json.loads(p.stdout.decode("utf-8"))
+        if data.get("match_kind") != expected_kind or data.get("profile") != expected_profile:
+            raise AssertionError(
+                f"[case35] filters show {cmd} mismatch: expected ({expected_kind}, {expected_profile}), got {data}"
+            )
+        filter_procs.append((cmd, p))
+    for cmd in negative_checks:
+        p = run_cmd([str(binary), "filters", "show", "--json", "--", *cmd], repo, env)
+        if p.returncode != 0:
+            raise AssertionError(f"[case35] filters show {cmd} failed: {p.stderr.decode('utf-8', 'replace')}")
+        data = json.loads(p.stdout.decode("utf-8"))
+        if data.get("match_kind") != "none" or data.get("profile") is not None:
+            raise AssertionError(f"[case35] negative gating failed for {cmd}: {data}")
+        filter_procs.append((cmd, p))
+    elapsed = (time.monotonic() - t0) * 1000.0
+
+    for label, proc in [
+        ("query BazelHandler::handle", q_bazel),
+        ("query DispatchError::format_report", q_err),
+        ("review", rev_text),
+        ("review --json", rev_json_proc),
+    ]:
+        if proc.returncode != 0:
+            raise AssertionError(f"[case35] {label} failed: {proc.stderr.decode('utf-8', 'replace')}")
+
+    q_bazel_out = q_bazel.stdout.decode("utf-8")
+    q_err_out = q_err.stdout.decode("utf-8")
+    rev_out = rev_text.stdout.decode("utf-8")
+    rev_data = json.loads(rev_json_proc.stdout.decode("utf-8"))
+
+    # Verify certain pattern-inferred links (enum Box<BazelHandler>, struct variant, && let-chain, Result Err(err), let ... else)
+    assert_contains(q_bazel_out, "execute_dispatch", "rust_pattern_bazel")
+    assert_contains(q_bazel_out, "preview_bazel_only", "rust_pattern_bazel")
+    assert_contains(q_bazel_out, "test_execute_dispatch_patterns", "rust_pattern_bazel")
+    if "possible" in q_bazel_out:
+        raise AssertionError(f"[rust_pattern_bazel] expected certain link via Box<BazelHandler>:\n{q_bazel_out}")
+
+    assert_contains(q_err_out, "execute_dispatch", "rust_pattern_err")
+    assert_contains(q_err_out, "test_execute_dispatch_patterns", "rust_pattern_err")
+    if "possible" in q_err_out:
+        raise AssertionError(f"[rust_pattern_err] expected certain link via Result Err(err):\n{q_err_out}")
+
+    # Verify review reaches test_execute_dispatch_patterns with 0 false Coverage gaps
+    if rev_data["untested_symbols"]:
+        raise AssertionError(
+            f"[case35] dispatched methods emitted false Coverage gaps: {rev_data['untested_symbols']}"
+        )
+    if "Coverage gaps" in rev_out:
+        raise AssertionError(f"[case35] unexpected Coverage gaps in review:\n{rev_out}")
+    assert_contains(rev_out, "execute_dispatch", "case35_review")
+    assert_contains(rev_out, "test_execute_dispatch_patterns", "case35_review")
+
+    raw_bytes = sum(p.stat().st_size for p in raw_files) + len(raw_diff.stdout)
+    raw_lines = sum(count_lines(p.read_bytes()) for p in raw_files) + count_lines(raw_diff.stdout)
+    jl_bytes = len(q_bazel.stdout) + len(q_err.stdout) + len(rev_text.stdout)
+    jl_lines = count_lines(q_bazel.stdout) + count_lines(q_err.stdout) + count_lines(rev_text.stdout)
+
+    return make_case(
+        case_id="rust_enum_patterns_and_filters_show",
+        label="Rust patterns + filters show",
+        subtitle="Box<T>/Err(e)/let-else + built-in profiles",
+        category="code_graph",
+        raw_bytes=raw_bytes,
+        justless_bytes=jl_bytes,
+        raw_lines=raw_lines,
+        justless_lines=jl_lines,
+        exit_code=0,
+        expected_exit=0,
+        elapsed_ms=elapsed,
+        checks=[
+            "enum Box<BazelHandler>, Result Err(e), and let..else resolve as certain links to execute_dispatch & unit test",
+            "review reports 0 false Coverage gaps across both pattern-dispatched methods",
+            "filters show --json reports cargo/bazel/git diff/tflint/terraform plan profiles and gates go test -json & git diff --name-only to none",
+        ],
+        subcases=[
+            {"id": "rust_pattern_queries", "raw_bytes": sum(p.stat().st_size for p in raw_files), "justless_bytes": len(q_bazel.stdout) + len(q_err.stdout)},
+            {"id": "rust_pattern_review", "raw_bytes": len(raw_diff.stdout), "justless_bytes": len(rev_text.stdout)},
+        ],
+    )
+
+
 def format_bytes(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
@@ -4469,6 +5476,9 @@ def run_suite(binary: Path) -> dict[str, Any]:
             lambda: case_30_path_and_polyglot_graph(binary, work, home),
             lambda: case_31_logfmt_access_and_stacks(binary, work, home),
             lambda: case_32_modern_locks_ops_and_deptree(binary, work, home),
+            lambda: case_33_idl_and_sql_graph(binary, work, home),
+            lambda: case_34_bazel_minitest_zig_mocha_and_build_outlines(binary, work, home),
+            lambda: case_35_rust_enum_patterns_and_filters_show(binary, work, home),
         ]
 
         def run_repo_cases() -> list[dict[str, Any]]:
@@ -4533,15 +5543,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify all 32 invariants, exit codes, strict compression, and exact replays",
+        help="Verify all 35 invariants, exit codes, strict compression, and exact replays",
     )
     args = parser.parse_args(argv)
 
     report = run_suite(args.binary)
 
     if args.check:
-        if len(report["cases"]) != 32:
-            raise AssertionError(f"expected 32 benchmark cases, got {len(report['cases'])}")
+        if len(report["cases"]) != 35:
+            raise AssertionError(f"expected 35 benchmark cases, got {len(report['cases'])}")
         for c in report["cases"]:
             if not c["checks"]:
                 raise AssertionError(f"[{c['id']}] recorded no invariant checks")

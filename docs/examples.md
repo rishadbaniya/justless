@@ -703,7 +703,7 @@ Custom filters: 1 configured (0 user, 1 project)
 Sources:
   user:    …/justless/filters.toml (0 rules)
   project: …/.justless.toml (1 rule)
-Built-in progress filters: 60 (249 routed commands in justless_shell::known)
+Built-in progress filters: 60 (251 routed commands in justless_shell::known)
 Precedence: project overrides user on equal command length; longest command prefix wins; custom rules override built-in progress rules.
 
   [user   ] absent  …/justless/filters.toml (0 rules)
@@ -927,35 +927,72 @@ Import cycles: none
 
 The interactive graph explorer (`justless map --html`) surfaces the same findings behind an `Unused (N)` toolbar toggle and inspector panel with `All` / `Private/internal` / `Exported` filter pills, while `justless map --html --changed` highlights untested changed symbols with a `Coverage gaps (K)` pill and dashed canvas rings.
 
-## Inspect built-in structured profiles (`deptree`, `kubectl top`, `git worktree`)
+## Inspect built-in structured compactors (`filters show`)
 
-`justless filters show` inspects which built-in structured profile, progress rule, or custom `[[filters]]` rule handles a command — including the expanded 15-ecosystem dependency tree compactors (`poetry show --tree`, `composer show --tree`, `mix deps.tree`, `swift package show-dependencies`, `dotnet list package`) and ops/Git views (`git worktree list`, `git submodule status`, `kubectl top pods`, `docker stats --no-stream`, `kubectl rollout status`):
+`justless filters show` inspects the full built-in compactor and rule pipeline for any command without running it — reporting test summaries (`cargo test`, `bazel test`, `rails test`/Minitest, `zig test`, `mocha`, etc.), diff and lockfile summaries (`git diff`, `git show`, `git log -p`, `gh pr diff`), IaC/container/cloud plans and builds (`terraform plan`, `docker build`, `kubectl diff`), all 33+ compilers and linters (`tflint`, `bandit`, `semgrep`, `cargo clippy`), 15-ecosystem `deptree` views (`poetry show --tree`, `dotnet list package`), and Git/ops inventories (`git worktree list`, `kubectl top pods`, `docker stats --no-stream`), while strictly gating machine-format and interactive flags back to `none (ordinary preview)`:
 
 ```sh
-justless filters show -- git worktree list
-justless filters show -- kubectl top pods
-justless filters show -- poetry show --tree
-justless filters show -- dotnet list package --include-transitive
+justless filters show -- cargo test
+justless filters show -- bazel test //...
+justless filters show -- git diff
+justless filters show -- terraform plan
+justless filters show -- go test -json ./...
 ```
 
 ```text
-Command:         git worktree list
-Match:           built-in structured profile (git worktree list)
+Command:         cargo test
+Match:           built-in structured profile (test summary (cargo))
 Shadowed:        none
 Routed by hooks: yes (built-in hook)
 
-Command:         kubectl top pods
-Match:           built-in structured profile (kubectl top)
+Command:         bazel test //...
+Match:           built-in structured profile (test summary (bazel))
 Shadowed:        none
 Routed by hooks: yes (built-in known::routes)
 
-Command:         poetry show --tree
-Match:           built-in structured profile (deptree)
+Command:         git diff
+Match:           built-in structured profile (diff summary (git diff))
+Shadowed:        none
+Routed by hooks: yes (built-in hook)
+
+Command:         terraform plan
+Match:           built-in progress rule (terraform plan)
+  command:       ["terraform", "plan"]
+  omit:          : (Refreshing state\.\.\.|Reading\.\.\.|Still reading\.\.\.|Read complete after )
+Structured view: plan summary (terraform) (built-in structured profile also applies)
 Shadowed:        none
 Routed by hooks: yes (built-in known::routes)
 
-Command:         dotnet list package --include-transitive
-Match:           built-in structured profile (deptree)
+Command:         go test -json ./...
+Match:           none (ordinary preview)
 Shadowed:        none
-Routed by hooks: yes (built-in known::routes)
+Routed by hooks: no (machine-format or interactive flag keeps command unrouted)
+```
+
+## Outline `.env` files without exposing secret values
+
+`read --outline` supports **54+ formats** including Bazel/Starlark (`BUILD.bazel`, `*.bzl`), CMake (`CMakeLists.txt`), `.mdx`, `.json5`, `.plist`/`.svg`, and secret-safe `.env*` files. For `.env`, `.env.*`, and `*.env`, the outline prints section headers and variable key names only — zero value bytes ever appear — while preserving exact line ranges for explicit `expand`:
+
+```sh
+env_demo=$(mktemp -d)
+cat > "$env_demo/.env" <<'EOF'
+# Database
+DATABASE_URL=postgres://app:local_dev_example@localhost:5432/shop
+DATABASE_POOL_SIZE=16
+
+# Auth
+JWT_SIGNING_SECRET=local_dev_placeholder_value
+SESSION_COOKIE_SECRET=another_local_placeholder
+EOF
+justless --root "$env_demo" read .env --outline
+```
+
+```text
+revision afd8ac3fcc7349acb2d33e35 · 7 lines
+#1 L1-3 section Database
+#2 L2-2 var DATABASE_URL
+#3 L3-3 var DATABASE_POOL_SIZE
+#4 L5-7 section Auth
+#5 L6-6 var JWT_SIGNING_SECRET
+#6 L7-7 var SESSION_COOKIE_SECRET
 ```
