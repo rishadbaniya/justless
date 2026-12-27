@@ -13,10 +13,11 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::runners::{
-    Cargo, Kind, Package, Runner, Target, cargo_user_args, enabled_features, holds_indexed_test,
-    in_test_tree, is_bun_test_file, is_dart_test_file, is_dart_test_path, is_deno_test_file,
-    is_dot_test_or_spec_file, is_node_test_file, nested_test_holders, polyglot_collects,
-    test_classes, under,
+    Cargo, Kind, Package, Runner, Target, cargo_user_args, enabled_features, has_mocha_array_opt,
+    holds_indexed_test, in_test_tree, is_bun_test_file, is_dart_test_file, is_dart_test_path,
+    is_deno_test_file, is_dot_test_or_spec_file, is_minitest_file, is_mocha_helper_or_setup,
+    is_node_test_file, mocha_collects, mocha_requires_file, nested_test_holders, polyglot_collects,
+    strip_jsonc, test_classes, under,
 };
 use justless_core::workspace::{Location, Workspace};
 use justless_graph::context::{Change, Since, changes, relationship};
@@ -849,7 +850,7 @@ fn comment_only(line: &str) -> bool {
 }
 
 /// Whether a file is code in a language some runner tests: Rust, Python,
-/// JavaScript, TypeScript and their components, Dart, Ruby, Go, C#, Java,
+/// JavaScript, TypeScript and their components, Dart, Ruby, Go, Zig, C#, Java,
 /// Kotlin, PHP, Elixir or Swift. Anything else changes tests only as data.
 fn runner_language(file: &str) -> bool {
     file.ends_with(".rs")
@@ -857,6 +858,7 @@ fn runner_language(file: &str) -> bool {
         || file.ends_with(".go")
         || file.ends_with(".rb")
         || file.ends_with(".dart")
+        || file.ends_with(".zig")
         || is_js_file(file)
         || Family::of(file).is_some()
 }
@@ -1190,6 +1192,8 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
             kind == Kind::DenoTest
         }
         "go.sum" | "go.mod" | "go.work" => kind == Kind::Go,
+        "build.zig" | "build.zig.zon" => kind == Kind::ZigTest,
+        "Rakefile" => matches!(kind, Kind::Rspec | Kind::Minitest),
         "pom.xml" | "mvnw" | "mvnw.cmd" => kind == Kind::Maven,
         "build.gradle"
         | "build.gradle.kts"
@@ -1224,12 +1228,15 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
         _ if name.starts_with("requirements") && name.ends_with(".txt") => kind == Kind::Pytest,
         _ if has_dir_segment(file, ".cargo/config") => kind.is_cargo(),
         _ if is_shared_dart_helper(file) => kind == Kind::DartTest,
-        // Elixir and PHP keep helpers under `test/support` too.
-        _ if (is_shared_ruby_helper(file) && Family::of(file).is_none())
+        // Elixir, PHP, and JS/Mocha keep helpers under `test/support` too, so
+        // only Ruby files and Ruby manifests belong exclusively to RSpec/Minitest.
+        _ if (is_shared_ruby_helper(file)
+            && (file.ends_with(".rb")
+                || matches!(name, ".rspec" | "Gemfile" | "Gemfile.lock")))
             || name == ".ruby-version"
             || name.ends_with(".gemspec") =>
         {
-            kind == Kind::Rspec
+            matches!(kind, Kind::Rspec | Kind::Minitest)
         }
         _ if name.starts_with("jest.config.") || name.starts_with("jest.setup.") => {
             kind == Kind::Jest
@@ -1241,6 +1248,7 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
             kind == Kind::Vitest
         }
         _ if name.starts_with("playwright.config.") => kind == Kind::Playwright,
+        _ if name.starts_with(".mocharc.") => kind == Kind::Mocha,
         _ if ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
             || name.starts_with("babel.config.")
@@ -1283,7 +1291,9 @@ fn file_trigger(
         | "deno.json"
         | "deno.jsonc"
         | "import_map.json"
-        | "import-map.json" => true,
+        | "import-map.json"
+        | "build.zig"
+        | "build.zig.zon" => true,
         "pyproject.toml"
         | "setup.py"
         | "setup.cfg"
@@ -1295,7 +1305,8 @@ fn file_trigger(
         | "turbo.json"
         | "nx.json"
         | "lerna.json"
-        | "Gemfile" => at_root,
+        | "Gemfile"
+        | "Rakefile" => at_root,
         _ => {
             has_dir_segment(file, ".cargo/config")
                 || (name.starts_with("build.") && name.ends_with(".yaml"))
@@ -1316,8 +1327,9 @@ fn file_trigger(
         || (name == "conftest.py" && at_root)
         || (runner.kind == Kind::Nextest && name == "nextest.toml")
         || (runner.kind.is_js() && is_shared_js_config_or_setup(file))
+        || (runner.kind == Kind::Mocha && name.starts_with(".mocharc."))
         || (runner.kind == Kind::DartTest && is_shared_dart_helper(file))
-        || (runner.kind == Kind::Rspec && is_shared_ruby_helper(file))
+        || (matches!(runner.kind, Kind::Rspec | Kind::Minitest) && is_shared_ruby_helper(file))
         || name == ".env"
         || name.starts_with(".env.");
     if test_config {
@@ -1325,6 +1337,43 @@ fn file_trigger(
             "test-config",
             format!("{file} changed: runner configuration"),
         ));
+    }
+    if runner.kind == Kind::Mocha {
+        if mocha_requires_file(runner, file) {
+            return Some(Reason::new(
+                "test-config",
+                format!("{file} changed: loaded by Mocha --require/config"),
+            ));
+        }
+        if is_mocha_helper_or_setup(&runner.root, file) {
+            return Some(Reason::new(
+                "test-config",
+                format!("{file} changed: shared Mocha test helper, setup, or fixture"),
+            ));
+        }
+    }
+    if runner.kind == Kind::Minitest && runner.contains(file) {
+        let rel = runner.relative(file);
+        if rel.starts_with("config/") || rel == "db/schema.rb" || rel == "db/structure.sql" {
+            return Some(Reason::new(
+                "workspace-config",
+                format!(
+                    "{file} changed: Rails application or schema configuration can affect every test"
+                ),
+            ));
+        }
+        if rel == "test/test_helper.rb"
+            || rel == "test/application_system_test_case.rb"
+            || rel.starts_with("test/support/")
+            || rel.starts_with("test/fixtures/")
+            || rel.starts_with("test/factories/")
+            || (rel.starts_with("test/") && !rel.ends_with("_test.rb"))
+        {
+            return Some(Reason::new(
+                "test-config",
+                format!("{file} changed: shared Minitest helper, fixture, or support file"),
+            ));
+        }
     }
     if runner.kind.is_js()
         && let Some(config) = config_reference(workspace, index, &runner.root, file)
@@ -4748,6 +4797,138 @@ fn plan_runner(
         }
     }
 
+    // Directly changed Mocha test files (even outside a `describe`/`it` block)
+    // must still select themselves rather than collapsing to `Mode::Nothing`.
+    if runner.kind == Kind::Mocha {
+        for (file, _) in &analysis.files {
+            if !analysis.deleted.contains(file) && mocha_collects(index, runner, file) {
+                insert_better_hit(
+                    &mut extra_files,
+                    file.clone(),
+                    Hit {
+                        hops: 0,
+                        possible: false,
+                        why: "changed test".into(),
+                    },
+                );
+            }
+        }
+    }
+
+    // For Ruby Minitest / Rails test, propagate from changed/reached `.rb` files
+    // via `RubyGraph` (`require_relative`/`require`), Rails autoloaded class/module
+    // constant references, controller route helpers, and Rails/Ruby path conventions.
+    let mut minitest_seed_files = HashMap::<usize, BTreeMap<String, Hit>>::new();
+    if runner.kind == Kind::Minitest {
+        let changed_rb: Vec<String> = analysis
+            .files
+            .iter()
+            .filter(|(f, _)| {
+                f.ends_with(".rb") && runner.contains(f) && !analysis.deleted.contains(f)
+            })
+            .map(|(f, _)| f.clone())
+            .collect();
+        if !changed_rb.is_empty() {
+            let mt_graph =
+                MinitestGraph::build(workspace, index, runner, analysis.ruby_graph.as_ref());
+            for (idx, seed) in analysis.seeds.iter().enumerate() {
+                let seed_def = &definitions[seed.id];
+                let seed_file = &seed_def.location.file;
+                if !seed_file.ends_with(".rb") || !runner.contains(seed_file) {
+                    continue;
+                }
+                if is_minitest_file(&runner.root, seed_file) {
+                    let hit = Hit {
+                        hops: 0,
+                        possible: false,
+                        why: "changed test".into(),
+                    };
+                    insert_better_hit(
+                        minitest_seed_files.entry(idx).or_default(),
+                        seed_file.clone(),
+                        Hit {
+                            hops: 0,
+                            possible: false,
+                            why: "changed test".into(),
+                        },
+                    );
+                    insert_better_hit(&mut extra_files, seed_file.clone(), hit);
+                    continue;
+                }
+                let map = minitest_seed_files.entry(idx).or_default();
+                let mut starts = vec![seed_file.clone()];
+                let mut seen_starts = HashSet::from([seed_file.as_str()]);
+                for (&dep, &hops) in &seed.dependents {
+                    let dep_def = &definitions[dep];
+                    let dep_file = &dep_def.location.file;
+                    if !dep_file.ends_with(".rb") || !runner.contains(dep_file) {
+                        continue;
+                    }
+                    if is_minitest_file(&runner.root, dep_file) {
+                        let possible = !seed.exact_dependents.contains(&dep);
+                        let why =
+                            format!("{} in {dep_file} reaches {}", name(dep_def), name(seed_def));
+                        insert_better_hit(
+                            map,
+                            dep_file.clone(),
+                            Hit {
+                                hops,
+                                possible,
+                                why: why.clone(),
+                            },
+                        );
+                        insert_better_hit(
+                            &mut extra_files,
+                            dep_file.clone(),
+                            Hit {
+                                hops,
+                                possible,
+                                why,
+                            },
+                        );
+                    } else if seen_starts.insert(dep_file.as_str()) {
+                        starts.push(dep_file.clone());
+                    }
+                }
+                for (test_file, why) in mt_graph.reach(index, runner, &starts) {
+                    insert_better_hit(map, test_file.clone(), Hit::direct(why.clone()));
+                    insert_better_hit(&mut extra_files, test_file, Hit::direct(why));
+                }
+            }
+            // Directly changed Minitest files (even outside any method/class).
+            for file in &changed_rb {
+                if is_minitest_file(&runner.root, file) {
+                    insert_better_hit(
+                        &mut extra_files,
+                        file.clone(),
+                        Hit {
+                            hops: 0,
+                            possible: false,
+                            why: "changed test".into(),
+                        },
+                    );
+                }
+            }
+            // Non-test `.rb` files edited outside any symbol seed (e.g. top-level DSL).
+            let seeded_rb: HashSet<&str> = analysis
+                .seeds
+                .iter()
+                .map(|s| definitions[s.id].location.file.as_str())
+                .filter(|f| f.ends_with(".rb"))
+                .collect();
+            let unseeded_rb: Vec<String> = changed_rb
+                .iter()
+                .filter(|f| !is_minitest_file(&runner.root, f) && !seeded_rb.contains(f.as_str()))
+                .cloned()
+                .collect();
+            if !unseeded_rb.is_empty() {
+                for (test_file, why) in mt_graph.reach(index, runner, &unseeded_rb) {
+                    insert_better_hit(&mut extra_files, test_file, Hit::direct(why));
+                }
+            }
+        }
+    }
+
     for (seed_idx, seed) in analysis.seeds.iter().enumerate() {
         let definition = &definitions[seed.id];
         if !seed.rules
@@ -4777,6 +4958,14 @@ fn plan_runner(
             )
             .chain(
                 py_seed_files
+                    .get(&seed_idx)
+                    .into_iter()
+                    .flat_map(|map| map.iter())
+                    .filter(|(file, _)| runnable(file))
+                    .map(|(_, hit)| hit),
+            )
+            .chain(
+                minitest_seed_files
                     .get(&seed_idx)
                     .into_iter()
                     .flat_map(|map| map.iter())
@@ -4961,10 +5150,16 @@ fn plan_runner(
 
     // Conservative Ruby dynamic-loader & Dart reflection guards: widen to full
     // suite when non-test code changes alongside a dynamic loader / `dart:mirrors`.
-    if runner.kind == Kind::Rspec
+    if matches!(runner.kind, Kind::Rspec | Kind::Minitest)
         && let Some(ruby_graph) = &analysis.ruby_graph
         && analysis.files.iter().any(|(file, _)| {
-            file.ends_with(".rb") && runner.contains(file) && !file.ends_with("_spec.rb")
+            file.ends_with(".rb")
+                && runner.contains(file)
+                && match runner.kind {
+                    Kind::Rspec => !file.ends_with("_spec.rb"),
+                    Kind::Minitest => !is_minitest_file(&runner.root, file),
+                    _ => true,
+                }
         })
         && let Some((loader, line, kind)) = ruby_graph
             .dynamic_loaders
@@ -4998,8 +5193,13 @@ fn plan_runner(
         reasons.push(Reason::new("test-config", why.clone()));
     }
     // Conservative discovery guards: never select a test file that custom runner
-    // configuration (`dart_test.yaml` or `deno.json`/`deno.jsonc`) would exclude
-    // or miss custom-matched test paths.
+    // configuration (`dart_test.yaml`, `deno.json`/`deno.jsonc`, or `.mocharc.*`)
+    // would exclude or miss custom-matched test paths.
+    if runner.kind == Kind::Mocha
+        && let Some(why) = &runner.discovery.custom
+    {
+        reasons.push(Reason::new("test-config", why.clone()));
+    }
     if runner.kind == Kind::DartTest
         && let Some(why) = dart_custom_test_config(workspace, runner)
     {
@@ -5009,6 +5209,20 @@ fn plan_runner(
         && let Some(why) = deno_custom_test_config(workspace, index, runner)
     {
         reasons.push(Reason::new("test-config", why));
+    }
+    // Zig soundness guards: `zig build test` has no universal filter flag;
+    // `zig test <file.zig>` only subsets when changes stay within `<file.zig>`,
+    // the Zig grammar indexed every test block, and no `refAllDecls`/`@import`
+    // indirection can pull in untraced tests.
+    if runner.kind == Kind::ZigTest {
+        zig_soundness_checks(
+            workspace,
+            index,
+            runner,
+            analysis,
+            &triggered_files,
+            &mut reasons,
+        );
     }
     // C#, Java, Kotlin, PHP, Elixir and Swift runners: projects that each run
     // their own tests, test discovery configured past what Justless reads,
@@ -5056,10 +5270,19 @@ fn plan_runner(
         | Kind::Bun
         | Kind::NodeTest
         | Kind::Playwright
+        | Kind::Mocha
         | Kind::DenoTest
         | Kind::DartTest
-        | Kind::Rspec => file_plan(workspace, index, runner, analysis, false, &extra_files),
+        | Kind::Rspec
+        | Kind::Minitest => file_plan(workspace, index, runner, analysis, false, &extra_files),
         Kind::Go => go_plan(workspace, index, runner, analysis),
+        Kind::ZigTest => match zig_plan(workspace, index, runner, analysis) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                reasons.push(reason);
+                full_plan(runner, Vec::new())
+            }
+        },
         Kind::Phpunit | Kind::Mix => {
             file_plan(workspace, index, runner, analysis, false, &extra_files)
         }
@@ -5074,6 +5297,11 @@ fn plan_runner(
         }
         Kind::Command => full_plan(runner, Vec::new()),
     };
+    // Preserve runner-limit/glob-path fallback reasons from `file_plan` if
+    // other fallback reasons also apply.
+    if plan.mode == Mode::Full && !plan.reasons.is_empty() && !reasons.is_empty() {
+        reasons.append(&mut plan.reasons);
+    }
     // Package scope is a subset reason, not a fallback; say why it widened.
     let mut package_reasons: Vec<Reason> = package_scope.into_values().collect();
     package_reasons.sort_by(|a, b| a.message.cmp(&b.message));
@@ -5105,10 +5333,12 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
         | Kind::Bun
         | Kind::NodeTest
         | Kind::Playwright
+        | Kind::Mocha
         | Kind::DenoTest => is_js_file(file),
         Kind::DartTest => file.ends_with(".dart"),
-        Kind::Rspec => file.ends_with(".rb"),
+        Kind::Rspec | Kind::Minitest => file.ends_with(".rb"),
         Kind::Go => file.ends_with(".go"),
+        Kind::ZigTest => file.ends_with(".zig"),
         Kind::Dotnet => Family::of(file) == Some(Family::Dotnet),
         Kind::Maven | Kind::Gradle => Family::of(file) == Some(Family::Jvm),
         Kind::Phpunit => Family::of(file) == Some(Family::Php),
@@ -5194,82 +5424,6 @@ fn deno_custom_test_config(
         }
     }
     None
-}
-
-/// Copies a JSON string literal starting at `bytes[*i] == b'"'` verbatim into `out`.
-fn copy_json_string(src: &str, bytes: &[u8], i: &mut usize, out: &mut String) {
-    out.push('"');
-    *i += 1;
-    while *i < bytes.len() {
-        let b = bytes[*i];
-        let ch = src[*i..].chars().next().unwrap();
-        out.push(ch);
-        if b == b'\\' && *i + 1 < bytes.len() {
-            let next = src[*i + 1..].chars().next().unwrap();
-            out.push(next);
-            *i += 1 + next.len_utf8();
-            continue;
-        }
-        *i += ch.len_utf8();
-        if b == b'"' {
-            break;
-        }
-    }
-}
-
-/// Strips JSONC `//` / `/* */` comments and trailing commas outside string
-/// literals so `serde_json` can parse `deno.jsonc`.
-fn strip_jsonc(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut no_comments = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => copy_json_string(text, bytes, &mut i, &mut no_comments),
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            _ => {
-                let ch = text[i..].chars().next().unwrap();
-                no_comments.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    let nb = no_comments.as_bytes();
-    let mut out = String::with_capacity(no_comments.len());
-    let mut j = 0;
-    while j < nb.len() {
-        match nb[j] {
-            b'"' => copy_json_string(&no_comments, nb, &mut j, &mut out),
-            b',' => {
-                let mut k = j + 1;
-                while k < nb.len() && nb[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if !matches!(nb.get(k), Some(b'}' | b']')) {
-                    out.push(',');
-                }
-                j += 1;
-            }
-            _ => {
-                let ch = no_comments[j..].chars().next().unwrap();
-                out.push(ch);
-                j += ch.len_utf8();
-            }
-        }
-    }
-    out
 }
 
 /// Everything selected for one runner, with the strongest evidence per unit.
@@ -7303,12 +7457,17 @@ fn collects(index: &Index, runner: &Runner, file: &str) -> bool {
             Kind::Pytest => runner.pytest_collects(file),
             Kind::Jest => collectable_js(file),
             Kind::Vitest | Kind::Playwright => is_dot_test_or_spec_file(file),
+            Kind::Mocha => mocha_collects(index, runner, file),
             Kind::Bun => is_bun_test_file(file),
             Kind::NodeTest => is_node_test_file(file),
             Kind::DenoTest => is_deno_test_file(file),
             Kind::DartTest => is_dart_test_file(&runner.root, file),
             Kind::Rspec => file.ends_with("_spec.rb"),
+            Kind::Minitest => is_minitest_file(&runner.root, file),
             Kind::Go => go_collects(index, runner, file),
+            Kind::ZigTest => {
+                runner.zig.as_ref().and_then(|z| z.target_file.as_deref()) == Some(file)
+            }
             Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Phpunit | Kind::Mix | Kind::Swift => {
                 polyglot_collects(index, runner, file)
             }
@@ -7421,6 +7580,8 @@ fn file_plan(
     let convention: Option<(ConventionFinder, &str)> = match runner.kind {
         Kind::DartTest => Some((dart_convention_tests, "Dart")),
         Kind::DenoTest => Some((deno_convention_tests, "Deno")),
+        Kind::Mocha => Some((mocha_convention_tests, "Mocha")),
+        Kind::Minitest => Some((minitest_convention_tests, "Rails/Ruby")),
         _ => None,
     };
     if let Some((find_tests, label)) = convention {
@@ -7553,9 +7714,8 @@ fn file_plan(
                 }
             }
         }
-        // `node --test` expands glob patterns in its arguments on Node 21+
-        // and not before, so no escaping holds.
-        Kind::NodeTest => {
+        // `node --test` and Mocha expand glob patterns in positional file args.
+        Kind::NodeTest | Kind::Mocha => {
             if let Some(id) = ids.iter().find(|id| id.contains(GLOB_CHARS)) {
                 let label = runner.kind.label();
                 return full_plan(
@@ -7576,7 +7736,30 @@ fn file_plan(
         }
         _ => {}
     }
-    if !ids.is_empty() && runner.kind == Kind::Phpunit {
+    if !ids.is_empty() && runner.kind == Kind::Minitest && runner.minitest_rake {
+        // `rake test TEST=<file>` preserves prerequisite tasks without rewriting
+        // `rake` into `ruby`, but only safely addresses a single file.
+        if ids.len() == 1 {
+            let mut argv = runner.base.clone();
+            argv.push(format!("TEST={}", ids[0]));
+            plan.steps.push(Step::new(StepKind::Filtered, argv));
+        } else {
+            let mut full = full_plan(
+                runner,
+                vec![Reason::new(
+                    "runner-limit",
+                    format!(
+                        "rake test TEST= only selects a single file ({} test files affected); running the full suite",
+                        ids.len()
+                    ),
+                )],
+            );
+            full.indexed = indexed;
+            full.selected = count;
+            full.tests = units.into_values().collect();
+            return full;
+        }
+    } else if !ids.is_empty() && runner.kind == Kind::Phpunit {
         // PHPUnit before 10 reads a second path as the file of a class named
         // by the first, so each file runs in a step of its own.
         for id in &ids {
@@ -7593,6 +7776,14 @@ fn file_plan(
             // remain forwarded to `Deno.args`.
             argv.splice(sep..sep, ids.iter().cloned());
         } else {
+            if runner.kind == Kind::Mocha
+                && !argv.iter().any(|word| word == "--")
+                && (has_mocha_array_opt(&argv) || ids.iter().any(|id| id.starts_with('-')))
+            {
+                // Separate file arguments from Mocha's array-valued options (`-r`,
+                // `--require`, `--extension`) so yargs never swallows test files.
+                argv.push("--".into());
+            }
             argv.extend(ids.iter().cloned());
         }
         plan.steps.push(Step::new(StepKind::Filtered, argv));
@@ -8140,6 +8331,737 @@ fn go_plan(
     }
     plan.tests = selected;
     plan
+}
+
+/// Maps a changed JS/TS source file under `root` to existing Mocha convention
+/// test files (`test/<stem>.{test,spec}.<ext>`, `test/<stem>.<ext>`, `tests/`,
+/// `spec/`, and colocated `*.{test,spec}.<ext>`). `file_plan` filters every
+/// candidate through `mocha_collects` so only files the base command runs stay.
+fn mocha_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
+    if !under(file, root) || is_dot_test_or_spec_file(file) {
+        return Vec::new();
+    }
+    let relative = if root.is_empty() {
+        file
+    } else {
+        match file.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+            Some(rel) => rel,
+            None => return Vec::new(),
+        }
+    };
+    const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+    let Some((stem_path, ext)) = EXTS.iter().find_map(|ext| {
+        relative
+            .strip_suffix(&format!(".{ext}"))
+            .map(|stem| (stem, *ext))
+    }) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    let mut push_if_exists = |candidate: String| {
+        if candidate != file
+            && index.files.contains_key(&candidate)
+            && !matches.contains(&candidate)
+        {
+            matches.push(candidate);
+        }
+    };
+    let mut try_stem = |base_stem: &str, allow_plain: bool| {
+        for cand_ext in std::iter::once(ext).chain(EXTS.iter().copied()) {
+            for suffix in [".test", ".spec"] {
+                push_if_exists(join_rel(root, &format!("{base_stem}{suffix}.{cand_ext}")));
+            }
+            if allow_plain {
+                push_if_exists(join_rel(root, &format!("{base_stem}.{cand_ext}")));
+            }
+        }
+    };
+    try_stem(stem_path, false);
+    let inner = stem_path
+        .strip_prefix("src/")
+        .or_else(|| stem_path.strip_prefix("lib/"))
+        .unwrap_or(stem_path);
+    try_stem(&format!("test/{inner}"), true);
+    try_stem(&format!("tests/{inner}"), false);
+    try_stem(&format!("spec/{inner}"), false);
+    matches
+}
+
+/// Maps a changed Ruby/Rails source file under `root` to existing Minitest
+/// convention test files:
+/// - `app/models/order.rb` -> `test/models/order_test.rb`
+/// - `app/controllers/orders_controller.rb` -> `test/controllers/orders_controller_test.rb`
+/// - `lib/foo/bar.rb` -> `test/foo/bar_test.rb`, `test/lib/foo/bar_test.rb`
+fn minitest_convention_tests(index: &Index, root: &str, file: &str) -> Vec<String> {
+    if !under(file, root) || is_minitest_file(root, file) {
+        return Vec::new();
+    }
+    let relative = if root.is_empty() {
+        file
+    } else {
+        match file.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+            Some(rel) => rel,
+            None => return Vec::new(),
+        }
+    };
+    let Some(stem) = relative.strip_suffix(".rb") else {
+        return Vec::new();
+    };
+    if relative.starts_with("test/") {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    if let Some(inner) = stem.strip_prefix("app/") {
+        candidates.push(join_rel(root, &format!("test/{inner}_test.rb")));
+    } else if let Some(inner) = stem.strip_prefix("lib/") {
+        candidates.push(join_rel(root, &format!("test/{inner}_test.rb")));
+        candidates.push(join_rel(root, &format!("test/lib/{inner}_test.rb")));
+    } else {
+        candidates.push(join_rel(root, &format!("test/{stem}_test.rb")));
+    }
+    let mut matches = Vec::new();
+    for candidate in candidates {
+        if index.files.contains_key(&candidate)
+            && is_minitest_file(root, &candidate)
+            && !matches.contains(&candidate)
+        {
+            matches.push(candidate);
+        }
+    }
+    matches
+}
+
+/// Transitive dependency graph for Ruby Minitest / Rails test suites: combines
+/// explicit `require_relative`/`require` edges, Rails autoloaded class/module
+/// constant references, and controller URL/path helper mentions.
+struct MinitestGraph {
+    /// `target_rb_file -> [(dependent_rb_file, why)]`
+    edges: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl MinitestGraph {
+    fn build(
+        workspace: &Workspace,
+        index: &Index,
+        runner: &Runner,
+        ruby_graph: Option<&RubyGraph>,
+    ) -> Self {
+        let mut edges = BTreeMap::<String, Vec<(String, String)>>::new();
+        if let Some(rg) = ruby_graph {
+            for (target, list) in &rg.requires {
+                if !runner.contains(target) {
+                    continue;
+                }
+                for edge in list {
+                    if runner.contains(&edge.from) && edge.from != *target {
+                        edges.entry(target.clone()).or_default().push((
+                            edge.from.clone(),
+                            format!("{} at {}:{} → {target}", edge.kind, edge.from, edge.line),
+                        ));
+                    }
+                }
+            }
+        }
+        let rb_files: Vec<String> = index
+            .files
+            .keys()
+            .filter(|f| f.ends_with(".rb") && runner.contains(f))
+            .cloned()
+            .collect();
+        let mut texts = Texts::new(workspace);
+        // Map declared Ruby class/module names in non-test files to their defining files.
+        let mut const_owners = BTreeMap::<String, BTreeSet<String>>::new();
+        for def in &index.definitions {
+            if !def.location.file.ends_with(".rb")
+                || !runner.contains(&def.location.file)
+                || is_minitest_file(&runner.root, &def.location.file)
+                || !matches!(def.kind.as_str(), "class" | "module")
+            {
+                continue;
+            }
+            let sym = short(def);
+            if sym.len() >= 3 && !UBIQUITOUS.contains(&sym) {
+                const_owners
+                    .entry(sym.to_owned())
+                    .or_default()
+                    .insert(def.location.file.clone());
+            }
+        }
+        for (sym, owners) in &const_owners {
+            let fp = Fingerprint::new(sym);
+            for file in &rb_files {
+                if owners.contains(file)
+                    || !index
+                        .fingerprints
+                        .get(file)
+                        .is_some_and(|candidate| candidate.includes(fp))
+                {
+                    continue;
+                }
+                let Some(text) = texts.get(file) else {
+                    continue;
+                };
+                if !text.contains(sym.as_str()) {
+                    continue;
+                }
+                if let Some((idx, _)) = text
+                    .lines()
+                    .enumerate()
+                    .find(|(_, line)| !comment_only(line) && has_word(line, sym))
+                {
+                    let line_no = idx + 1;
+                    for owner in owners {
+                        edges.entry(owner.clone()).or_default().push((
+                            file.clone(),
+                            format!("references {sym} at {file}:{line_no} → {owner}"),
+                        ));
+                    }
+                }
+            }
+        }
+        // Controller route-helper links: `app/controllers/.../orders_controller.rb`
+        // -> Minitest files referencing `orders_url`, `orders_path`, `order_url`, `order_path`.
+        let mt_test_files: Vec<&String> = rb_files
+            .iter()
+            .filter(|f| is_minitest_file(&runner.root, f))
+            .collect();
+        for file in &rb_files {
+            let rel = runner.relative(file);
+            let Some(rest) = rel.strip_prefix("app/controllers/") else {
+                continue;
+            };
+            let Some(stem) = file_name(rest).strip_suffix("_controller.rb") else {
+                continue;
+            };
+            if stem.len() < 3 {
+                continue;
+            }
+            let mut helpers = vec![format!("{stem}_url"), format!("{stem}_path")];
+            if let Some(singular) = stem.strip_suffix('s')
+                && singular.len() >= 3
+            {
+                helpers.push(format!("{singular}_url"));
+                helpers.push(format!("{singular}_path"));
+            }
+            for test_file in &mt_test_files {
+                let Some(text) = texts.get(test_file) else {
+                    continue;
+                };
+                if let Some(helper) = helpers.iter().find(|h| text.contains(h.as_str()))
+                    && let Some((idx, _)) = text
+                        .lines()
+                        .enumerate()
+                        .find(|(_, line)| !comment_only(line) && has_word(line, helper))
+                {
+                    edges.entry(file.clone()).or_default().push((
+                        (*test_file).clone(),
+                        format!(
+                            "uses route helper {helper} at {test_file}:{} → {file}",
+                            idx + 1
+                        ),
+                    ));
+                }
+            }
+        }
+        Self { edges }
+    }
+
+    fn reach(&self, index: &Index, runner: &Runner, starts: &[String]) -> BTreeMap<String, String> {
+        let mut test_files = BTreeMap::<String, String>::new();
+        let mut visited = HashSet::<String>::new();
+        let mut queue = VecDeque::<(String, String)>::new();
+        for start in starts {
+            if visited.insert(start.clone()) {
+                queue.push_back((start.clone(), String::new()));
+            }
+        }
+        while let Some((current, prefix_why)) = queue.pop_front() {
+            for candidate in minitest_convention_tests(index, &runner.root, &current) {
+                let why = if prefix_why.is_empty() {
+                    format!("matches {current} by Rails/Ruby test convention")
+                } else {
+                    format!("matches {current} by Rails/Ruby test convention · {prefix_why}")
+                };
+                test_files.entry(candidate).or_insert(why);
+            }
+            for (next, edge_why) in self.edges.get(&current).into_iter().flatten() {
+                let why = if prefix_why.is_empty() {
+                    edge_why.clone()
+                } else {
+                    format!("{edge_why} · {prefix_why}")
+                };
+                if is_minitest_file(&runner.root, next) {
+                    test_files.entry(next.clone()).or_insert(why);
+                } else if visited.insert(next.clone()) {
+                    queue.push_back((next.clone(), why));
+                }
+            }
+        }
+        test_files
+    }
+}
+
+/// Static lexical scan of a single `.zig` file for soundness guards.
+#[derive(Default)]
+struct ZigScan {
+    external_imports: Vec<String>,
+    dynamic_markers: Vec<&'static str>,
+    has_anonymous_test: bool,
+    named_test_count: usize,
+    has_complex_test_name: bool,
+}
+
+fn skip_zig_ws_and_comments(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() {
+        if bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        } else if bytes.get(*i..*i + 2) == Some(b"//") {
+            *i += 2;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Reads a Zig double-quoted string literal starting at `bytes[*i] == b'"'`.
+/// Returns `(raw_body, had_escape)` and advances `*i` past the closing `"`.
+fn read_zig_string(src: &str, bytes: &[u8], i: &mut usize) -> Option<(String, bool)> {
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    let mut escaped = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                escaped = true;
+                *i = (*i + 2).min(bytes.len());
+            }
+            b'"' => {
+                let body = src[start..*i].to_owned();
+                *i += 1;
+                return Some((body, escaped));
+            }
+            b'\n' => return None,
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn scan_zig_source(src: &str) -> ZigScan {
+    let mut scan = ZigScan::default();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line/doc comment `//...`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Multiline string `\\...`
+        if b == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // String literal `"..."`
+        if b == b'"' {
+            if read_zig_string(src, bytes, &mut i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        // Character literal `'...'`
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Builtin `@name` or quoted identifier `@"..."`
+        if b == b'@' {
+            if bytes.get(i + 1) == Some(&b'"') {
+                i += 1;
+                let _ = read_zig_string(src, bytes, &mut i);
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let builtin = &src[start..end];
+            i = end;
+            match builtin {
+                "cImport" => {
+                    if !scan.dynamic_markers.contains(&"@cImport") {
+                        scan.dynamic_markers.push("@cImport");
+                    }
+                }
+                "embedFile" => {
+                    if !scan.dynamic_markers.contains(&"@embedFile") {
+                        scan.dynamic_markers.push("@embedFile");
+                    }
+                }
+                "import" => {
+                    let mut k = i;
+                    skip_zig_ws_and_comments(bytes, &mut k);
+                    if bytes.get(k) == Some(&b'(') {
+                        k += 1;
+                        skip_zig_ws_and_comments(bytes, &mut k);
+                        if let Some((arg, escaped)) = read_zig_string(src, bytes, &mut k) {
+                            skip_zig_ws_and_comments(bytes, &mut k);
+                            if !escaped && bytes.get(k) == Some(&b')') {
+                                if arg != "std" && arg != "builtin" {
+                                    scan.external_imports.push(arg);
+                                }
+                                i = k + 1;
+                            } else {
+                                scan.external_imports.push("<dynamic>".into());
+                            }
+                        } else {
+                            scan.external_imports.push("<dynamic>".into());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // Identifier / keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            match word {
+                "refAllDecls" => {
+                    if !scan.dynamic_markers.contains(&"refAllDecls") {
+                        scan.dynamic_markers.push("refAllDecls");
+                    }
+                }
+                "refAllDeclsRecursive" => {
+                    if !scan.dynamic_markers.contains(&"refAllDeclsRecursive") {
+                        scan.dynamic_markers.push("refAllDeclsRecursive");
+                    }
+                }
+                "usingnamespace" => {
+                    if !scan.dynamic_markers.contains(&"usingnamespace") {
+                        scan.dynamic_markers.push("usingnamespace");
+                    }
+                }
+                "test" => {
+                    let mut k = i;
+                    skip_zig_ws_and_comments(bytes, &mut k);
+                    match bytes.get(k) {
+                        Some(b'{') => {
+                            scan.has_anonymous_test = true;
+                        }
+                        Some(b'"') => match read_zig_string(src, bytes, &mut k) {
+                            Some((body, escaped)) => {
+                                if body.is_empty() || escaped {
+                                    scan.has_complex_test_name = true;
+                                }
+                                skip_zig_ws_and_comments(bytes, &mut k);
+                                if bytes.get(k) == Some(&b'{') {
+                                    scan.named_test_count += 1;
+                                }
+                                i = k;
+                            }
+                            None => {
+                                scan.has_complex_test_name = true;
+                            }
+                        },
+                        Some(b'\\') if bytes.get(k + 1) == Some(&b'\\') => {
+                            scan.has_complex_test_name = true;
+                        }
+                        Some(b'@') if bytes.get(k + 1) == Some(&b'"') => {
+                            scan.has_complex_test_name = true;
+                        }
+                        Some(&c) if c.is_ascii_alphabetic() || c == b'_' => {
+                            k += 1;
+                            while k < bytes.len()
+                                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                            {
+                                k += 1;
+                            }
+                            skip_zig_ws_and_comments(bytes, &mut k);
+                            if bytes.get(k) == Some(&b'{') {
+                                scan.named_test_count += 1;
+                            }
+                            i = k;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        i += 1;
+    }
+    scan
+}
+
+/// Extracts the exact `--test-filter` string for a Zig `test "..."` or
+/// `test ident` declaration from its source text.
+fn extract_zig_test_filter(texts: &mut Texts, def: &Definition) -> Option<String> {
+    let slice = texts.line_range(&def.location.file, def.declaration, def.location.end)?;
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    skip_zig_ws_and_comments(bytes, &mut i);
+    if !slice[i..].starts_with("test") {
+        return None;
+    }
+    let after_kw = i + 4;
+    if bytes
+        .get(after_kw)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    i = after_kw;
+    skip_zig_ws_and_comments(bytes, &mut i);
+    match bytes.get(i) {
+        Some(b'"') => {
+            let (body, escaped) = read_zig_string(slice, bytes, &mut i)?;
+            if body.is_empty() || escaped {
+                return None;
+            }
+            Some(body)
+        }
+        Some(&c) if c.is_ascii_alphabetic() || c == b'_' => {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            Some(slice[start..i].to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn zig_soundness_checks(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    analysis: &Analysis,
+    triggered_files: &BTreeSet<&str>,
+    reasons: &mut Vec<Reason>,
+) {
+    let Some(zig) = &runner.zig else {
+        return;
+    };
+    if zig.is_build {
+        reasons.push(Reason::new(
+            "runner-limit",
+            "zig build test has no universal test-filter flag across build.zig scripts; running the full suite",
+        ));
+        return;
+    }
+    let Some(target_file) = zig.target_file.as_deref() else {
+        return;
+    };
+    let ignored_files: HashSet<&str> = analysis
+        .ignored
+        .iter()
+        .map(|n| n.subject.as_str())
+        .collect();
+    for (file, _) in &analysis.files {
+        if ignored_files.contains(file.as_str()) || triggered_files.contains(file.as_str()) {
+            continue;
+        }
+        if !file.ends_with(".zig") {
+            reasons.push(Reason::new(
+                "non-zig-change",
+                format!("{file} changed: non-Zig changes cannot be proven safe for zig test --test-filter"),
+            ));
+        } else if file != target_file {
+            reasons.push(Reason::new(
+                "multi-file",
+                format!("{file} changed outside {target_file}'s single-file Zig test graph"),
+            ));
+        }
+    }
+    if !analysis.files.iter().any(|(f, _)| f == target_file) {
+        return;
+    }
+    if index.grammar(target_file) != Some(Grammar::Zig) {
+        reasons.push(Reason::new(
+            "unindexed",
+            format!("{target_file} was not indexed with the Zig grammar"),
+        ));
+        return;
+    }
+    let Some(text) = workspace
+        .source_path(target_file)
+        .ok()
+        .and_then(|p| justless_core::text::read_regular_to_string(&p).ok())
+    else {
+        reasons.push(Reason::new(
+            "unindexed",
+            format!("{target_file} could not be read for Zig test analysis"),
+        ));
+        return;
+    };
+    let scan = scan_zig_source(&text);
+    if !scan.dynamic_markers.is_empty() {
+        reasons.push(Reason::new(
+            "dynamic-import",
+            format!(
+                "{target_file} uses {}, which can pull in tests outside direct symbol links",
+                scan.dynamic_markers.join(", ")
+            ),
+        ));
+    }
+    if let Some(imp) = scan.external_imports.first() {
+        reasons.push(Reason::new(
+            "dynamic-import",
+            format!(
+                "{target_file} uses @import({imp}) outside std/builtin, which can pull in tests outside direct symbol links"
+            ),
+        ));
+    }
+    if scan.has_anonymous_test {
+        reasons.push(Reason::new(
+            "test-config",
+            format!(
+                "{target_file} contains an unnamed `test {{ ... }}` block that cannot be filtered by name"
+            ),
+        ));
+    }
+    if scan.has_complex_test_name {
+        reasons.push(Reason::new(
+            "test-config",
+            format!(
+                "{target_file} contains a complex or escaped Zig test name that cannot be filtered reliably"
+            ),
+        ));
+    }
+    let indexed_tests = index
+        .definitions
+        .iter()
+        .filter(|d| d.test && d.location.file == target_file)
+        .count();
+    if scan.named_test_count != indexed_tests {
+        reasons.push(Reason::new(
+            "test-config",
+            format!(
+                "{target_file} has {} Zig test declarations but {} indexed; running the full suite",
+                scan.named_test_count, indexed_tests
+            ),
+        ));
+    }
+    if analysis.compile_files.contains(target_file)
+        && !analysis
+            .seeds
+            .iter()
+            .any(|s| index.definitions[s.id].location.file == target_file)
+    {
+        reasons.push(Reason::new(
+            "unlinked-change",
+            format!("{target_file} changed outside indexed Zig definitions"),
+        ));
+    }
+}
+
+/// Zig (`zig test <file.zig>`): emit `--test-filter <name>` only when a single
+/// unambiguous affected test block matches; otherwise fall back cleanly.
+fn zig_plan(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    analysis: &Analysis,
+) -> std::result::Result<RunnerPlan, Reason> {
+    let Some(zig) = &runner.zig else {
+        return Ok(full_plan(runner, Vec::new()));
+    };
+    if zig.is_build {
+        return Ok(full_plan(runner, Vec::new()));
+    }
+    let Some(target_file) = zig.target_file.as_deref() else {
+        return Ok(full_plan(runner, Vec::new()));
+    };
+    let definitions = &index.definitions;
+    let indexed = definitions
+        .iter()
+        .filter(|d| d.test && d.location.file == target_file)
+        .count();
+    let (tests, _) = gather(index, runner, analysis);
+    let mut texts = Texts::new(workspace);
+    let mut chosen = BTreeMap::<String, Selected>::new();
+    for (&id, hit) in &tests {
+        let def = &definitions[id];
+        if !def.test || def.location.file != target_file {
+            continue;
+        }
+        let Some(filter) = extract_zig_test_filter(&mut texts, def) else {
+            return Err(Reason::new(
+                "test-config",
+                format!(
+                    "could not extract an unambiguous Zig --test-filter name for {}",
+                    name(def)
+                ),
+            ));
+        };
+        chosen.entry(filter.clone()).or_insert(Selected {
+            id: filter,
+            target: target_file.to_owned(),
+            confidence: confidence(hit),
+            why: hit.why.clone(),
+        });
+    }
+    let mut plan = full_plan(runner, Vec::new());
+    plan.indexed = indexed;
+    plan.steps.clear();
+    if chosen.is_empty() {
+        plan.mode = Mode::Nothing;
+        return Ok(plan);
+    }
+    if chosen.len() > 1 {
+        return Err(Reason::new(
+            "runner-limit",
+            format!(
+                "{} Zig tests affected in {target_file}; single --test-filter requires 1 matching test for cross-version soundness",
+                chosen.len()
+            ),
+        ));
+    }
+    let filter = chosen.keys().next().cloned().unwrap();
+    let mut argv = runner.base.clone();
+    argv.push("--test-filter".into());
+    argv.push(filter.clone());
+    let mut step = Step::new(StepKind::Filtered, argv);
+    step.names.insert("*".into(), vec![filter]);
+    plan.mode = Mode::Subset;
+    plan.selected = 1;
+    plan.steps.push(step);
+    plan.tests = chosen.into_values().collect();
+    Ok(plan)
 }
 
 /// Every runner's full suite, for plain `justless test`.
@@ -11038,5 +11960,640 @@ mod tests {
             "{:?}",
             reason_lines(r)
         );
+    }
+
+    #[test]
+    fn mocha_selects_subset_respects_mocharc_and_falls_back_on_config_and_helpers() {
+        let (dir, workspace) = git_repo(&[
+            (
+                "package.json",
+                r#"{"scripts":{"test":"mocha --require ./test/setup.js"}}"#,
+            ),
+            ("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+            ("babel.config.js", "module.exports = {};\n"),
+            (".babelrc", "{}\n"),
+            ("test/setup.js", "global.SETUP_DONE = true;\n"),
+            (
+                "test/helpers/db.js",
+                "export function makeDb() { return {}; }\n",
+            ),
+            ("test/fixtures/order.json", "{\"id\":1}\n"),
+            ("test/support/env.js", "export const ENV = 'test';\n"),
+            ("test/hooks.js", "export const mochaHooks = {};\n"),
+            ("test/bootstrap.js", "export const booted = true;\n"),
+            (
+                "test/utils.js",
+                "export function fmt(x) { return String(x); }\n",
+            ),
+            ("scripts/custom_hook.js", "global.CUSTOM = true;\n"),
+            (
+                "src/tax.js",
+                "export function vat(n) {\n  return n / 5;\n}\n",
+            ),
+            ("src/other.js", "export function noop() {\n  return 1;\n}\n"),
+            (
+                "src/order.js",
+                "export function price(n) {\n  return n * 2;\n}\n",
+            ),
+            (
+                "test/tax.test.js",
+                "import { vat } from '../src/tax.js';\ndescribe('tax', () => {\n  it('computes vat', () => {\n    vat(10);\n  });\n});\n",
+            ),
+            (
+                "test/other.test.js",
+                "import { noop } from '../src/other.js';\ndescribe('other', () => {\n  it('runs', () => {\n    noop();\n  });\n});\n",
+            ),
+            (
+                "test/order.js",
+                "import { price } from '../src/order.js';\ndescribe('order', () => {\n  it('prices', () => {\n    price(5);\n  });\n});\n",
+            ),
+            (
+                "test/third.test.js",
+                "describe('third', () => {\n  it('ok', () => {});\n});\n",
+            ),
+            (
+                "test/nested/deep.test.js",
+                "import { vat } from '../../src/tax.js';\ndescribe('deep', () => {\n  it('deep vat', () => {\n    vat(20);\n  });\n});\n",
+            ),
+        ]);
+
+        // 1. Direct mocha, npx/yarn/pnpm/bunx mocha, and npm test subset cleanly;
+        //    non-recursive default excludes `test/nested/deep.test.js`!
+        let tax = dir.path().join("src/tax.js");
+        let orig_tax = fs::read_to_string(&tax).unwrap();
+        fs::write(&tax, orig_tax.replace("n / 5", "n * 0.2")).unwrap();
+
+        let direct = plan_for(&workspace, Some(&["mocha", "--reporter", "spec"]), false);
+        assert_eq!(direct.runners[0].runner, Kind::Mocha);
+        assert_eq!(direct.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            direct.runners[0].steps[0].argv,
+            ["mocha", "--reporter", "spec", "test/tax.test.js"]
+        );
+
+        let via_yarn = plan_for(&workspace, Some(&["yarn", "mocha", "--bail"]), false);
+        assert_eq!(via_yarn.runners[0].runner, Kind::Mocha);
+        assert_eq!(via_yarn.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            via_yarn.runners[0].steps[0].argv,
+            ["yarn", "mocha", "--bail", "test/tax.test.js"]
+        );
+
+        // `-r` / `--require` inserts `--` so yargs never swallows the selected test file.
+        let with_req = plan_for(
+            &workspace,
+            Some(&["npx", "mocha", "-r", "./scripts/custom_hook.js"]),
+            false,
+        );
+        assert_eq!(with_req.runners[0].runner, Kind::Mocha);
+        assert_eq!(with_req.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            with_req.runners[0].steps[0].argv,
+            [
+                "npx",
+                "mocha",
+                "-r",
+                "./scripts/custom_hook.js",
+                "--",
+                "test/tax.test.js"
+            ]
+        );
+
+        // `npm test` resolves `package.json` `scripts.test`.
+        let via_npm = plan_for(&workspace, Some(&["npm", "test"]), false);
+        assert_eq!(via_npm.runners[0].runner, Kind::Mocha);
+        assert_eq!(via_npm.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            via_npm.runners[0].steps[0].argv,
+            [
+                "node_modules/.bin/mocha",
+                "--require",
+                "./test/setup.js",
+                "--",
+                "test/tax.test.js"
+            ]
+        );
+
+        // With `--recursive`, `test/nested/deep.test.js` IS collected too.
+        let rec = plan_for(&workspace, Some(&["mocha", "--recursive"]), false);
+        assert_eq!(rec.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            rec.runners[0].steps[0].argv,
+            [
+                "mocha",
+                "--recursive",
+                "test/nested/deep.test.js",
+                "test/tax.test.js"
+            ]
+        );
+
+        // Filtering / positional flags keep the command as given (`Mode::Command`).
+        let grep = plan_for(&workspace, Some(&["mocha", "--grep", "vat"]), false);
+        assert_eq!(grep.runners[0].mode, Mode::Command);
+        let pos = plan_for(&workspace, Some(&["mocha", "test/tax.test.js"]), false);
+        assert_eq!(pos.runners[0].mode, Mode::Command);
+        let watch = plan_for(&workspace, Some(&["mocha", "--watch"]), false);
+        assert_eq!(watch.runners[0].mode, Mode::Full);
+        assert_eq!(watch.runners[0].reasons[0].code, "unknown-runner");
+
+        fs::write(&tax, &orig_tax).unwrap();
+
+        // 2. Plain Mocha test file `test/order.js` (with `describe`/`it`, not a helper)
+        //    is selected when `src/order.js` changes.
+        let order = dir.path().join("src/order.js");
+        let orig_order = fs::read_to_string(&order).unwrap();
+        fs::write(&order, orig_order.replace("n * 2", "n * 3")).unwrap();
+        let order_p = plan_for(&workspace, Some(&["mocha"]), false);
+        assert_eq!(order_p.runners[0].mode, Mode::Subset);
+        assert_eq!(order_p.runners[0].steps[0].argv, ["mocha", "test/order.js"]);
+        fs::write(&order, &orig_order).unwrap();
+
+        // 3. Modifying `--require` setup file (even outside `test/`), helpers, fixtures,
+        //    non-`.test.` support files, or JS/TS/Babel configs falls back to full suite.
+        let custom_hook = dir.path().join("scripts/custom_hook.js");
+        let orig_hook = fs::read_to_string(&custom_hook).unwrap();
+        fs::write(&custom_hook, "global.CUSTOM = false;\n").unwrap();
+        let hook_p = plan_for(
+            &workspace,
+            Some(&["mocha", "--require", "./scripts/custom_hook.js"]),
+            false,
+        );
+        assert_eq!(hook_p.runners[0].mode, Mode::Full);
+        assert_eq!(hook_p.runners[0].reasons[0].code, "test-config");
+        fs::write(&custom_hook, orig_hook).unwrap();
+
+        for (rel, expected_code) in [
+            ("test/setup.js", "test-config"),
+            ("test/helpers/db.js", "test-config"),
+            ("test/fixtures/order.json", "test-config"),
+            ("test/support/env.js", "test-config"),
+            ("test/hooks.js", "test-config"),
+            ("test/bootstrap.js", "test-config"),
+            ("test/utils.js", "test-config"),
+            ("package.json", "workspace-config"),
+            ("tsconfig.json", "workspace-config"),
+            ("babel.config.js", "workspace-config"),
+            (".babelrc", "workspace-config"),
+        ] {
+            let path = dir.path().join(rel);
+            let orig = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{orig}\n")).unwrap();
+            let p = plan_for(&workspace, Some(&["mocha"]), false);
+            assert_eq!(
+                p.runners[0].mode,
+                Mode::Full,
+                "{rel} edit must fall back to full suite: {:?}",
+                reason_lines(&p.runners[0])
+            );
+            assert!(
+                p.runners[0].reasons.iter().any(|r| r.code == expected_code),
+                "{rel} expected {expected_code}, got {:?}",
+                reason_lines(&p.runners[0])
+            );
+            fs::write(&path, orig).unwrap();
+        }
+
+        // 4. `.mocharc.json` edit falls back to full suite; committed `.mocharc.json`
+        //    with `spec` scopes selection cleanly; `.mocharc.js` falls back conservatively.
+        let mocharc_json = dir.path().join(".mocharc.json");
+        fs::write(&mocharc_json, r#"{"spec":"test/nested/**/*.test.js"}"#).unwrap();
+        let rc_dirty = plan_for(&workspace, Some(&["mocha"]), false);
+        assert_eq!(rc_dirty.runners[0].mode, Mode::Full);
+        assert_eq!(rc_dirty.runners[0].reasons[0].code, "test-config");
+
+        commit_all(dir.path(), "add mocharc.json");
+        fs::write(&tax, orig_tax.replace("n / 5", "n * 0.25")).unwrap();
+        // Only 1 test matches `test/nested/**/*.test.js`, so 1/1 = 100% -> too-broad,
+        // add a second nested test so 1/2 = 50% -> Subset with ONLY nested spec!
+        fs::write(
+            dir.path().join("test/nested/second.test.js"),
+            "describe('second', () => { it('ok', () => {}); });\n",
+        )
+        .unwrap();
+        commit_all(dir.path(), "add second nested test");
+        fs::write(&tax, orig_tax.replace("n / 5", "n * 0.3")).unwrap();
+        let rc_scoped = plan_for(&workspace, Some(&["mocha"]), false);
+        assert_eq!(rc_scoped.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            rc_scoped.runners[0].steps[0].argv,
+            ["mocha", "test/nested/deep.test.js"]
+        );
+
+        // Dynamic `.mocharc.js` takes precedence and forces conservative full suite.
+        fs::write(
+            dir.path().join(".mocharc.js"),
+            "module.exports = { spec: 'test/**/*.test.js' };\n",
+        )
+        .unwrap();
+        commit_all(dir.path(), "add dynamic mocharc.js");
+        fs::write(&tax, orig_tax.replace("n / 5", "n * 0.4")).unwrap();
+        let dynamic_rc = plan_for(&workspace, Some(&["mocha"]), false);
+        assert_eq!(dynamic_rc.runners[0].mode, Mode::Full);
+        assert!(
+            dynamic_rc.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "test-config")
+        );
+    }
+
+    #[test]
+    fn minitest_selects_rails_and_rake_subsets_and_falls_back_on_helpers_config_and_schema() {
+        let (dir, workspace) = git_repo(&[
+            ("Gemfile", "gem 'rails'\ngem 'minitest'\n"),
+            ("Gemfile.lock", "GEM\n  specs:\n    rails (7.1.0)\n"),
+            (
+                "Rakefile",
+                "require_relative 'config/application'\nRails.application.load_tasks\n",
+            ),
+            (".ruby-version", "3.3.0\n"),
+            ("bin/rails", "#!/usr/bin/env ruby\n"),
+            (
+                "config/routes.rb",
+                "Rails.application.routes.draw do\n  resources :orders\nend\n",
+            ),
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+            ("db/structure.sql", "CREATE TABLE orders (id integer);\n"),
+            ("test/test_helper.rb", "require 'rails/test_help'\n"),
+            (
+                "test/application_system_test_case.rb",
+                "class ApplicationSystemTestCase < ActionDispatch::SystemTestCase\nend\n",
+            ),
+            ("test/support/auth.rb", "module AuthHelper\nend\n"),
+            ("test/fixtures/orders.yml", "one:\n  total: 10\n"),
+            ("test/factories/orders.rb", "# factories\n"),
+            ("test/custom_util.rb", "module CustomUtil\nend\n"),
+            (
+                "app/models/order.rb",
+                "class Order\n  def total(x)\n    x + 1\n  end\nend\n",
+            ),
+            (
+                "app/models/user.rb",
+                "class User\n  def active?\n    true\n  end\nend\n",
+            ),
+            (
+                "app/controllers/orders_controller.rb",
+                "class OrdersController\n  def index\n    Order.new.total(1)\n  end\nend\n",
+            ),
+            (
+                "lib/foo/bar.rb",
+                "module Foo\n  class Bar\n    def calc(n)\n      n * 2\n    end\n  end\nend\n",
+            ),
+            (
+                "test/models/order_test.rb",
+                "require 'test_helper'\nclass OrderTest < ActiveSupport::TestCase\n  def test_total\n    assert_equal 2, Order.new.total(1)\n  end\nend\n",
+            ),
+            (
+                "test/models/user_test.rb",
+                "require 'test_helper'\nclass UserTest < ActiveSupport::TestCase\n  def test_active\n    assert User.new.active?\n  end\nend\n",
+            ),
+            (
+                "test/controllers/orders_controller_test.rb",
+                "require 'test_helper'\nclass OrdersControllerTest < ActionDispatch::IntegrationTest\n  def test_index\n    get orders_url\n  end\nend\n",
+            ),
+            (
+                "test/foo/bar_test.rb",
+                "require 'test_helper'\nclass BarTest < Minitest::Test\n  def test_calc\n    assert_equal 4, Foo::Bar.new.calc(2)\n  end\nend\n",
+            ),
+            (
+                "test/lib/foo/bar_test.rb",
+                "require 'test_helper'\nclass LibBarTest < Minitest::Test\n  def test_lib_calc\n    assert_equal 6, Foo::Bar.new.calc(3)\n  end\nend\n",
+            ),
+            (
+                "test/models/extra_a_test.rb",
+                "require 'test_helper'\nclass ExtraATest < ActiveSupport::TestCase\n  def test_a; end\nend\n",
+            ),
+            (
+                "test/models/extra_b_test.rb",
+                "require 'test_helper'\nclass ExtraBTest < ActiveSupport::TestCase\n  def test_b; end\nend\n",
+            ),
+        ]);
+
+        // 1. Editing `app/models/user.rb` auto-detects `bin/rails test` and selects
+        //    only `test/models/user_test.rb`.
+        let user = dir.path().join("app/models/user.rb");
+        let orig_user = fs::read_to_string(&user).unwrap();
+        fs::write(&user, orig_user.replace("true", "false")).unwrap();
+
+        let auto_p = plan_for(&workspace, None, false);
+        assert_eq!(auto_p.runners[0].runner, Kind::Minitest);
+        assert_eq!(auto_p.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            auto_p.runners[0].steps[0].argv,
+            ["bin/rails", "test", "test/models/user_test.rb"]
+        );
+
+        // `bundle exec rails test -v --seed 42` preserves display flags.
+        let rails_flags = plan_for(
+            &workspace,
+            Some(&["bundle", "exec", "rails", "test", "-v", "--seed", "42"]),
+            false,
+        );
+        assert_eq!(rails_flags.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            rails_flags.runners[0].steps[0].argv,
+            [
+                "bundle",
+                "exec",
+                "rails",
+                "test",
+                "-v",
+                "--seed",
+                "42",
+                "test/models/user_test.rb"
+            ]
+        );
+
+        // `rake test` with 1 affected file uses `TEST=<file>` (never rewrites to `ruby`!).
+        let rake_one = plan_for(&workspace, Some(&["bundle", "exec", "rake", "test"]), false);
+        assert_eq!(rake_one.runners[0].runner, Kind::Minitest);
+        assert_eq!(rake_one.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            rake_one.runners[0].steps[0].argv,
+            [
+                "bundle",
+                "exec",
+                "rake",
+                "test",
+                "TEST=test/models/user_test.rb"
+            ]
+        );
+
+        // Explicit scoping flags/dirs keep the command as given (never select outside `test/models`).
+        for cmd in [
+            &["rails", "test", "test/models"][..],
+            &["rails", "test", "test/models/user_test.rb:4"][..],
+            &["rails", "test", "-n", "test_active"][..],
+            &["rails", "test", "--exclude", "slow"][..],
+            &["rails", "test:models"][..],
+            &["rails", "test:system"][..],
+        ] {
+            let p = plan_for(&workspace, Some(cmd), false);
+            assert_eq!(
+                p.runners[0].mode,
+                Mode::Command,
+                "{cmd:?} should stay Mode::Command"
+            );
+        }
+        fs::write(&user, &orig_user).unwrap();
+
+        // 2. Editing `app/controllers/orders_controller.rb` selects `test/controllers/orders_controller_test.rb`.
+        let ctrl = dir.path().join("app/controllers/orders_controller.rb");
+        let orig_ctrl = fs::read_to_string(&ctrl).unwrap();
+        fs::write(&ctrl, orig_ctrl.replace("total(1)", "total(2)")).unwrap();
+        let ctrl_p = plan_for(&workspace, Some(&["rails", "test"]), false);
+        assert_eq!(ctrl_p.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            ctrl_p.runners[0].steps[0].argv,
+            [
+                "rails",
+                "test",
+                "test/controllers/orders_controller_test.rb"
+            ]
+        );
+        fs::write(&ctrl, &orig_ctrl).unwrap();
+
+        // 3. Editing `lib/foo/bar.rb` selects BOTH `test/foo/bar_test.rb` and
+        //    `test/lib/foo/bar_test.rb` under `rails test`, and falls back honestly
+        //    under `rake test` (>1 file).
+        let bar = dir.path().join("lib/foo/bar.rb");
+        let orig_bar = fs::read_to_string(&bar).unwrap();
+        fs::write(&bar, orig_bar.replace("n * 2", "n * 3")).unwrap();
+        let rails_multi = plan_for(&workspace, Some(&["rails", "test"]), false);
+        assert_eq!(rails_multi.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            rails_multi.runners[0].steps[0].argv,
+            [
+                "rails",
+                "test",
+                "test/foo/bar_test.rb",
+                "test/lib/foo/bar_test.rb"
+            ]
+        );
+        let rake_multi = plan_for(&workspace, Some(&["rake", "test"]), false);
+        assert_eq!(rake_multi.runners[0].mode, Mode::Full);
+        assert!(
+            rake_multi.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "runner-limit"),
+            "{:?}",
+            reason_lines(&rake_multi.runners[0])
+        );
+        fs::write(&bar, &orig_bar).unwrap();
+
+        // 4. Directly editing a `test/**/*_test.rb` selects just that file.
+        let ut = dir.path().join("test/models/user_test.rb");
+        let orig_ut = fs::read_to_string(&ut).unwrap();
+        fs::write(
+            &ut,
+            orig_ut.replace("assert User", "assert_equal true, User"),
+        )
+        .unwrap();
+        let ut_p = plan_for(&workspace, Some(&["rails", "test"]), false);
+        assert_eq!(ut_p.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            ut_p.runners[0].steps[0].argv,
+            ["rails", "test", "test/models/user_test.rb"]
+        );
+        fs::write(&ut, &orig_ut).unwrap();
+
+        // 5. All helper/fixture/factory/config/schema/lockfile edits fall back cleanly.
+        for rel in [
+            "test/test_helper.rb",
+            "test/application_system_test_case.rb",
+            "test/support/auth.rb",
+            "test/fixtures/orders.yml",
+            "test/factories/orders.rb",
+            "test/custom_util.rb",
+            "Gemfile",
+            "Gemfile.lock",
+            "Rakefile",
+            "config/routes.rb",
+            "db/schema.rb",
+            "db/structure.sql",
+            ".ruby-version",
+        ] {
+            let path = dir.path().join(rel);
+            let orig = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{orig}\n# touched\n")).unwrap();
+            let p = plan_for(&workspace, Some(&["rails", "test"]), false);
+            assert_eq!(
+                p.runners[0].mode,
+                Mode::Full,
+                "{rel} edit must fall back to full suite: {:?}",
+                reason_lines(&p.runners[0])
+            );
+            fs::write(&path, orig).unwrap();
+        }
+    }
+
+    #[test]
+    fn zig_selects_single_test_subset_and_falls_back_conservatively() {
+        let billing_src = concat!(
+            "const std = @import(\"std\");\n",
+            "\n",
+            "pub fn add(a: i32, b: i32) i32 {\n",
+            "    return a + b;\n",
+            "}\n",
+            "\n",
+            "pub fn sub(a: i32, b: i32) i32 {\n",
+            "    return a - b;\n",
+            "}\n",
+            "\n",
+            "pub fn shared(x: i32) i32 {\n",
+            "    return x * 2;\n",
+            "}\n",
+            "\n",
+            "test \"adds numbers\" {\n",
+            "    try std.testing.expectEqual(@as(i32, 3), add(1, 2));\n",
+            "    _ = shared(1);\n",
+            "}\n",
+            "\n",
+            "test \"subtracts numbers\" {\n",
+            "    try std.testing.expectEqual(@as(i32, 1), sub(3, 2));\n",
+            "    _ = shared(2);\n",
+            "}\n",
+            "\n",
+            "test sub {\n",
+            "    try std.testing.expectEqual(@as(i32, 0), sub(2, 2));\n",
+            "}\n",
+        );
+        let (dir, workspace) = git_repo(&[
+            (
+                "build.zig",
+                "const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n",
+            ),
+            (
+                "build.zig.zon",
+                ".{ .name = \"demo\", .version = \"0.1.0\" }\n",
+            ),
+            ("src/billing.zig", billing_src),
+            ("src/other.zig", "pub fn helper() i32 { return 1; }\n"),
+            ("data.json", "{\"rate\": 5}\n"),
+        ]);
+
+        // 1. Editing `add` affects ONLY `test "adds numbers"` (1 of 3) -> `--test-filter`.
+        let billing = dir.path().join("src/billing.zig");
+        fs::write(
+            &billing,
+            billing_src.replace("return a + b;", "return a + b + 0;"),
+        )
+        .unwrap();
+
+        let sub = plan_for(&workspace, Some(&["zig", "test", "src/billing.zig"]), false);
+        assert_eq!(sub.runners[0].runner, Kind::ZigTest);
+        assert_eq!(sub.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            sub.runners[0].steps[0].argv,
+            [
+                "zig",
+                "test",
+                "src/billing.zig",
+                "--test-filter",
+                "adds numbers"
+            ]
+        );
+
+        // 2. `zig build test` ALWAYS falls back honestly with a clear stated reason.
+        let build_p = plan_for(&workspace, Some(&["zig", "build", "test"]), false);
+        assert_eq!(build_p.runners[0].runner, Kind::ZigTest);
+        assert_eq!(build_p.runners[0].mode, Mode::Full);
+        assert!(
+            build_p.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "runner-limit"),
+            "{:?}",
+            reason_lines(&build_p.runners[0])
+        );
+
+        // 3. Existing `--test-filter` keeps the command as given (`Mode::Command`).
+        let prefiltered = plan_for(
+            &workspace,
+            Some(&["zig", "test", "--test-filter", "adds", "src/billing.zig"]),
+            false,
+        );
+        assert_eq!(prefiltered.runners[0].mode, Mode::Command);
+
+        // 4. Editing `shared` (reaches 2 tests) falls back honestly (cross-version
+        //    single `--test-filter` soundness / too-broad).
+        fs::write(
+            &billing,
+            billing_src.replace("return x * 2;", "return x * 3;"),
+        )
+        .unwrap();
+        let multi = plan_for(&workspace, Some(&["zig", "test", "src/billing.zig"]), false);
+        assert_eq!(multi.runners[0].mode, Mode::Full);
+        assert!(
+            multi.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "runner-limit"),
+            "{:?}",
+            reason_lines(&multi.runners[0])
+        );
+
+        // 5. Editing `test sub` directly subsets to `--test-filter sub`.
+        fs::write(&billing, billing_src.replace("sub(2, 2)", "sub(3, 3)")).unwrap();
+        let decl = plan_for(&workspace, Some(&["zig", "test", "src/billing.zig"]), false);
+        assert_eq!(decl.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            decl.runners[0].steps[0].argv,
+            ["zig", "test", "src/billing.zig", "--test-filter", "sub"]
+        );
+        fs::write(&billing, billing_src).unwrap();
+
+        // 6. `build.zig`, `build.zig.zon`, non-Zig files, and other `.zig` files fall back.
+        for (rel, expected) in [
+            ("build.zig", "workspace-config"),
+            ("build.zig.zon", "workspace-config"),
+            ("data.json", "non-zig-change"),
+            ("src/other.zig", "multi-file"),
+        ] {
+            let path = dir.path().join(rel);
+            let orig = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{orig}\n")).unwrap();
+            let p = plan_for(&workspace, Some(&["zig", "test", "src/billing.zig"]), false);
+            assert_eq!(p.runners[0].mode, Mode::Full, "{rel} must fall back");
+            assert!(
+                p.runners[0].reasons.iter().any(|r| r.code == expected),
+                "{rel} expected {expected}, got {:?}",
+                reason_lines(&p.runners[0])
+            );
+            fs::write(&path, orig).unwrap();
+        }
+
+        // 7. `refAllDecls`, external `@import("other.zig")`, and anonymous `test { ... }`
+        //    blocks all force full-suite fallback.
+        for (snippet, expected) in [
+            (
+                "test \"refs\" {\n    std.testing.refAllDecls(@This());\n}\n",
+                "dynamic-import",
+            ),
+            ("const other = @import(\"other.zig\");\n", "dynamic-import"),
+            (
+                "test {\n    try std.testing.expect(true);\n}\n",
+                "test-config",
+            ),
+        ] {
+            let with_hazard = format!("{billing_src}\n{snippet}");
+            fs::write(&billing, &with_hazard).unwrap();
+            commit_all(dir.path(), "add zig hazard");
+            fs::write(
+                &billing,
+                with_hazard.replace("return a + b;", "return a + b + 1;"),
+            )
+            .unwrap();
+            let p = plan_for(&workspace, Some(&["zig", "test", "src/billing.zig"]), false);
+            assert_eq!(p.runners[0].mode, Mode::Full, "{snippet} must fall back");
+            assert!(
+                p.runners[0].reasons.iter().any(|r| r.code == expected),
+                "{snippet} expected {expected}, got {:?}",
+                reason_lines(&p.runners[0])
+            );
+            fs::write(&billing, billing_src).unwrap();
+            commit_all(dir.path(), "reset zig billing");
+        }
     }
 }

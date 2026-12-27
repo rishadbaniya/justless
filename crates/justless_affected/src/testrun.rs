@@ -829,9 +829,9 @@ fn widening(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> Option<(usiz
     Some((count, selection::cargo_argv(&runner.base, &flags, &[])))
 }
 
-/// Whether a filtered JS/TS, Deno, Dart/Flutter, or RSpec step matched zero
-/// tests (and had no failures or suite load errors), requiring a conservative
-/// fallback to the full suite.
+/// Whether a filtered JS/TS, Mocha, Deno, Dart/Flutter, RSpec, Minitest, or Zig
+/// step matched zero tests (and had no failures or suite load errors), requiring
+/// a conservative fallback to the full suite.
 fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> bool {
     if step.kind != StepKind::Filtered || outcome.unavailable.is_some() {
         return false;
@@ -843,9 +843,12 @@ fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> 
             | Kind::Bun
             | Kind::NodeTest
             | Kind::Playwright
+            | Kind::Mocha
             | Kind::Rspec
+            | Kind::Minitest
             | Kind::DenoTest
             | Kind::DartTest
+            | Kind::ZigTest
     ) {
         return false;
     }
@@ -2198,6 +2201,74 @@ mod tests {
             Kind::Gradle,
             "com.acme.TaxTestOther",
             "com.acme.TaxTest"
+        ));
+    }
+
+    #[test]
+    fn mocha_minitest_and_zig_zero_ran_widens_unless_failed_errored_or_skipped() {
+        let check = |kind: Kind, status: i32, out: &str, err: &str| {
+            let plan = runner_plan(kind, &[kind.label()]);
+            let step = filtered(&[], &[kind.label(), "target"]);
+            let outcome = Outcome {
+                status,
+                run: None,
+                tally: runners::tally(kind, out, err),
+                elapsed_ms: 0,
+                shown: 0,
+                raw: 0,
+                unavailable: None,
+            };
+            file_runner_ran_zero(&plan, &step, &outcome)
+        };
+
+        // Zero tests matched -> MUST widen!
+        assert!(check(Kind::Mocha, 0, "  0 passing (1ms)\n", ""));
+        assert!(check(
+            Kind::Mocha,
+            1,
+            "",
+            "Error: No test files found: \"test\"\n"
+        ));
+        assert!(check(
+            Kind::Minitest,
+            0,
+            "0 runs, 0 assertions, 0 failures, 0 errors, 0 skips\n",
+            ""
+        ));
+        assert!(check(Kind::ZigTest, 0, "", "All 0 tests passed.\n"));
+        assert!(check(
+            Kind::ZigTest,
+            0,
+            "",
+            "0 passed; 0 skipped; 0 failed.\n"
+        ));
+
+        // Passing, failing, skipped, or compile errors -> MUST NOT widen!
+        assert!(!check(Kind::Mocha, 0, "  2 passing (5ms)\n", ""));
+        assert!(!check(
+            Kind::Mocha,
+            1,
+            "  0 passing (1ms)\n  1 failing\n\n  1) before all hook:\n",
+            ""
+        ));
+        assert!(!check(
+            Kind::Minitest,
+            0,
+            "1 runs, 0 assertions, 0 failures, 0 errors, 1 skips\n",
+            ""
+        ));
+        assert!(!check(
+            Kind::Minitest,
+            1,
+            "1 runs, 1 assertions, 1 failures, 0 errors, 0 skips\n",
+            ""
+        ));
+        assert!(!check(Kind::ZigTest, 0, "", "All 1 tests passed.\n"));
+        assert!(!check(
+            Kind::ZigTest,
+            1,
+            "",
+            "src/billing.zig:4:5: error: syntax error\n"
         ));
     }
 }

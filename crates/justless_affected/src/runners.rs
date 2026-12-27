@@ -26,11 +26,13 @@ pub enum Kind {
     #[serde(rename = "node-test")]
     NodeTest,
     Playwright,
+    Mocha,
     #[serde(rename = "deno-test")]
     DenoTest,
     #[serde(rename = "dart-test")]
     DartTest,
     Rspec,
+    Minitest,
     Go,
     Dotnet,
     Maven,
@@ -38,11 +40,13 @@ pub enum Kind {
     Phpunit,
     Mix,
     Swift,
+    #[serde(rename = "zig-test")]
+    ZigTest,
     Command,
 }
 
 impl Kind {
-    const META: [(Self, &'static str, &'static str); 19] = [
+    const META: [(Self, &'static str, &'static str); 22] = [
         (Self::Cargo, "cargo", "cargo test"),
         (Self::Nextest, "cargo nextest", "cargo nextest"),
         (Self::Pytest, "pytest", "pytest"),
@@ -51,9 +55,11 @@ impl Kind {
         (Self::Bun, "bun test", "bun test"),
         (Self::NodeTest, "node --test", "node --test"),
         (Self::Playwright, "playwright", "playwright test"),
+        (Self::Mocha, "mocha", "mocha"),
         (Self::DenoTest, "deno test", "deno test"),
         (Self::DartTest, "dart test", "dart test"),
         (Self::Rspec, "rspec", "rspec"),
+        (Self::Minitest, "minitest", "minitest"),
         (Self::Go, "go", "go test"),
         (Self::Dotnet, "dotnet test", "dotnet test"),
         (Self::Maven, "maven", "mvn test"),
@@ -61,6 +67,7 @@ impl Kind {
         (Self::Phpunit, "phpunit", "phpunit"),
         (Self::Mix, "mix test", "mix test"),
         (Self::Swift, "swift test", "swift test"),
+        (Self::ZigTest, "zig test", "zig test"),
         (Self::Command, "command", ""),
     ];
 
@@ -75,7 +82,12 @@ impl Kind {
 
     /// What one selected unit is for this runner.
     pub fn unit(self) -> &'static str {
-        if self.is_js() || matches!(self, Self::DartTest | Self::Phpunit | Self::Mix) {
+        if self.is_js()
+            || matches!(
+                self,
+                Self::DartTest | Self::Minitest | Self::Phpunit | Self::Mix
+            )
+        {
             "test file"
         } else if self == Self::Rspec {
             "spec file"
@@ -115,9 +127,41 @@ impl Kind {
                 | Self::Bun
                 | Self::NodeTest
                 | Self::Playwright
+                | Self::Mocha
                 | Self::DenoTest
         )
     }
+}
+
+/// Mocha discovery and setup facts read from CLI flags, `.mocharc.*`, or
+/// `package.json`'s `"mocha"` section.
+#[derive(Debug, Default)]
+pub struct MochaConfig {
+    /// Explicit spec patterns from `.mocharc.*` / `package.json["mocha"]`.
+    /// Empty means Mocha's default directory (`test`).
+    pub specs: Vec<String>,
+    /// Allowed file extensions (without leading dot) for directory specs.
+    /// Empty means Mocha's defaults (`js`, `cjs`, `mjs`).
+    pub extensions: Vec<String>,
+    /// Whether `--recursive` or `.mocharc` `recursive: true` is active.
+    pub recursive: bool,
+    /// Setup/loader modules from `--require`/`-r` or `.mocharc` `require`/`file`.
+    pub requires: Vec<String>,
+    /// Whether CLI passed `--no-config`.
+    pub no_config: bool,
+    /// Whether CLI passed `--no-package`.
+    pub no_package: bool,
+    /// Whether CLI passed `--extension` (overrides config `extension`).
+    pub cli_extensions: bool,
+}
+
+/// Target facts for `zig test <file.zig>` and `zig build test`.
+#[derive(Debug, Default)]
+pub struct ZigConfig {
+    /// Workspace-relative `.zig` file passed to `zig test <file.zig>`.
+    pub target_file: Option<String>,
+    /// True for `zig build test`, which has no universal test-filter flag.
+    pub is_build: bool,
 }
 
 /// One runner and the directory it starts in.
@@ -145,6 +189,12 @@ pub struct Runner {
     pub testpaths: Vec<String>,
     /// Where the C#, Java, Kotlin, PHP, Elixir and Swift runners find tests.
     pub discovery: Discovery,
+    /// Mocha configuration and `--require` facts.
+    pub mocha: MochaConfig,
+    /// True when Minitest runs via `rake test` (subset only via `TEST=<single_file>`).
+    pub minitest_rake: bool,
+    /// Zig test target / build-step facts.
+    pub zig: Option<ZigConfig>,
 }
 
 /// What a runner's project files say about where its full suite finds tests,
@@ -184,6 +234,9 @@ impl Runner {
             python_files: Vec::new(),
             testpaths: Vec::new(),
             discovery: Discovery::default(),
+            mocha: MochaConfig::default(),
+            minitest_rake: false,
+            zig: None,
         }
     }
 
@@ -1106,18 +1159,44 @@ pub fn detect(
             }
             (false, false) => {}
         }
-        // Check scripts.test for explicit `bun test`, `node --test`, or `playwright test`.
-        if let Some(script) = json["scripts"]["test"].as_str()
-            && let Some(mut runner) = resolve_script(&directory, script, false).ok().flatten()
-        {
-            if runner.kind == Kind::Playwright
-                && runner
-                    .base
-                    .first()
-                    .is_some_and(|b| b.starts_with("node_modules/"))
-            {
-                runner.check_local_bin(&workspace.root);
+        // Check scripts.test for explicit `bun test`, `node --test`, `playwright test`,
+        // `deno test`, or `mocha`.
+        let mut script_rejected = false;
+        if let Some(script) = json["scripts"]["test"].as_str() {
+            match resolve_script(&directory, script, false) {
+                Ok(Some(mut runner)) => {
+                    if matches!(runner.kind, Kind::Playwright | Kind::Mocha)
+                        && runner
+                            .base
+                            .first()
+                            .is_some_and(|b| b.starts_with("node_modules/"))
+                    {
+                        runner.check_local_bin(&workspace.root);
+                    }
+                    if runner.kind == Kind::Mocha && runner.selects.is_none() {
+                        mocha_facts(workspace, &mut runner);
+                    }
+                    js_roots.insert(directory);
+                    runners.push(runner);
+                    continue;
+                }
+                Err(_) => script_rejected = true,
+                Ok(None) => {}
             }
+        }
+        // Mocha via package.json dependency/config or `.mocharc.*` when scripts.test
+        // does not already define a different custom command.
+        if !script_rejected
+            && json["scripts"]["test"].is_null()
+            && (listed("mocha") || json.get("mocha").is_some() || configured(".mocharc."))
+        {
+            let mut runner = Runner::new(
+                Kind::Mocha,
+                directory.clone(),
+                words(&["node_modules/.bin/mocha"]),
+            );
+            runner.check_local_bin(&workspace.root);
+            mocha_facts(workspace, &mut runner);
             js_roots.insert(directory);
             runners.push(runner);
             continue;
@@ -1213,6 +1292,65 @@ pub fn detect(
             words(&["rspec"])
         };
         runners.push(Runner::new(Kind::Rspec, root, base));
+    }
+    // Ruby Minitest / Rails test: `bin/rails` or a Gemfile listing `rails` or
+    // `minitest`, alongside at least one `test/**/*_test.rb`.
+    let mut minitest_roots = BTreeSet::new();
+    for file in index.files.keys() {
+        let directory = if file == "bin/rails" || file.ends_with("/bin/rails") {
+            Some(parent(parent(file)).to_owned())
+        } else if basename(file) == "Gemfile"
+            && (contains(workspace, file, "rails") || contains(workspace, file, "minitest"))
+        {
+            Some(parent(file).to_owned())
+        } else {
+            None
+        };
+        if let Some(directory) = directory
+            && index
+                .files
+                .keys()
+                .any(|other| is_minitest_file(&directory, other))
+        {
+            minitest_roots.insert(directory);
+        }
+    }
+    for root in minitest_roots {
+        let has_bin_rails = index.files.contains_key(&join_rel(&root, "bin/rails"))
+            || workspace.root.join(&root).join("bin/rails").is_file();
+        let gemfile = join_rel(&root, "Gemfile");
+        let has_gemfile = index.files.contains_key(&gemfile);
+        if has_bin_rails {
+            runners.push(Runner::new(
+                Kind::Minitest,
+                root,
+                words(&["bin/rails", "test"]),
+            ));
+        } else if has_gemfile && contains(workspace, &gemfile, "rails") {
+            runners.push(Runner::new(
+                Kind::Minitest,
+                root,
+                words(&["bundle", "exec", "rails", "test"]),
+            ));
+        } else if index.files.contains_key(&join_rel(&root, "Rakefile")) {
+            let base = if has_gemfile {
+                words(&["bundle", "exec", "rake", "test"])
+            } else {
+                words(&["rake", "test"])
+            };
+            let mut runner = Runner::new(Kind::Minitest, root, base);
+            runner.minitest_rake = true;
+            runners.push(runner);
+        }
+    }
+    // Zig: top-level `build.zig` projects (`zig build test` falls back honestly).
+    for root in top_dirs(index, |name| name == "build.zig") {
+        let mut runner = Runner::new(Kind::ZigTest, root, words(&["zig", "build", "test"]));
+        runner.zig = Some(ZigConfig {
+            target_file: None,
+            is_build: true,
+        });
+        runners.push(runner);
     }
     // Go: each module.
     for file in index.files.keys() {
@@ -3162,6 +3300,1040 @@ pub fn is_dart_test_file(root: &str, file: &str) -> bool {
     under(file, root) && file.ends_with("_test.dart") && rel_to(file, root).starts_with("test/")
 }
 
+/// Whether `file` is a Ruby Minitest / Rails test file under `<root>/test/`
+/// (`*_test.rb`), excluding support/fixture/factory directories.
+pub fn is_minitest_file(root: &str, file: &str) -> bool {
+    if !under(file, root) {
+        return false;
+    }
+    let rel = rel_to(file, root);
+    rel.starts_with("test/")
+        && rel.ends_with("_test.rb")
+        && !rel.starts_with("test/support/")
+        && !rel.starts_with("test/fixtures/")
+        && !rel.starts_with("test/factories/")
+}
+
+/// Copies a JSON string literal starting at `bytes[*i] == b'"'` verbatim into `out`.
+fn copy_json_string(src: &str, bytes: &[u8], i: &mut usize, out: &mut String) {
+    out.push('"');
+    *i += 1;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        let ch = src[*i..].chars().next().unwrap();
+        out.push(ch);
+        if b == b'\\' && *i + 1 < bytes.len() {
+            let next = src[*i + 1..].chars().next().unwrap();
+            out.push(next);
+            *i += 1 + next.len_utf8();
+            continue;
+        }
+        *i += ch.len_utf8();
+        if b == b'"' {
+            break;
+        }
+    }
+}
+
+/// Strips JSONC `//` / `/* */` comments and trailing commas outside string
+/// literals so `serde_json` can parse `.jsonc` files (`deno.jsonc`, `.mocharc.jsonc`).
+pub(crate) fn strip_jsonc(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut no_comments = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => copy_json_string(text, bytes, &mut i, &mut no_comments),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                no_comments.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    while j < nb.len() {
+        match nb[j] {
+            b'"' => copy_json_string(&no_comments, nb, &mut j, &mut out),
+            b',' => {
+                let mut k = j + 1;
+                while k < nb.len() && nb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if !matches!(nb.get(k), Some(b'}' | b']')) {
+                    out.push(',');
+                }
+                j += 1;
+            }
+            _ => {
+                let ch = no_comments[j..].chars().next().unwrap();
+                out.push(ch);
+                j += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Segment-aware path glob matcher: `*` and `?` stay inside one path segment,
+/// and `**` matches zero or more whole segments.
+pub fn glob_match_path(pattern: &str, path: &str) -> bool {
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut dp = vec![vec![false; segs.len() + 1]; pat.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=pat.len() {
+        if pat[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+            for j in 1..=segs.len() {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            }
+        } else {
+            for j in 1..=segs.len() {
+                if dp[i - 1][j - 1] && wildcard(pat[i - 1], segs[j - 1]) {
+                    dp[i][j] = true;
+                }
+            }
+        }
+    }
+    dp[pat.len()][segs.len()]
+}
+
+/// Expands simple single-level `{a,b,c}` braces in a Mocha spec pattern,
+/// rejecting negations, absolute paths, `..`, character classes, or extglobs.
+fn expand_mocha_spec(raw: &str) -> Result<Vec<String>, ()> {
+    let clean = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty()
+        || clean.starts_with(['!', '/'])
+        || clean.contains(['[', ']', '(', ')'])
+        || clean.split('/').any(|seg| seg == "..")
+    {
+        return Err(());
+    }
+    let mut queue = vec![clean.to_owned()];
+    let mut out = Vec::new();
+    while let Some(item) = queue.pop() {
+        if let Some(open) = item.find('{') {
+            let rest = &item[open + 1..];
+            let Some(rel_close) = rest.find('}') else {
+                return Err(());
+            };
+            let inner = &rest[..rel_close];
+            if inner.contains('{') || inner.is_empty() {
+                return Err(());
+            }
+            let prefix = &item[..open];
+            let suffix = &rest[rel_close + 1..];
+            let parts: Vec<&str> = inner.split(',').collect();
+            if parts.len() + queue.len() + out.len() > 16 {
+                return Err(());
+            }
+            for part in parts {
+                queue.push(format!("{prefix}{part}{suffix}"));
+            }
+        } else if item.contains('}') {
+            return Err(());
+        } else {
+            out.push(item);
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
+fn is_mocha_code_file(file: &str) -> bool {
+    matches!(
+        Path::new(file).extension().and_then(|e| e.to_str()),
+        Some("js" | "cjs" | "mjs" | "ts" | "cts" | "mts" | "jsx" | "tsx")
+    )
+}
+
+fn mocha_test_tree_tail(rel: &str) -> Option<&str> {
+    for dir in ["test/", "tests/", "spec/"] {
+        if let Some(rest) = rel.strip_prefix(dir) {
+            return Some(rest);
+        }
+        let mid = format!("/{dir}");
+        if let Some((_, rest)) = rel.split_once(&mid) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn has_mocha_helper_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "helper",
+        "setup",
+        "fixture",
+        "support",
+        "hooks",
+        "bootstrap",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Whether `rel` (relative to the Mocha runner root) names a helper/setup/fixture
+/// path under `test/`/`tests/`/`spec/`.
+fn is_mocha_helper_path(rel: &str) -> bool {
+    let Some(tail) = mocha_test_tree_tail(rel) else {
+        return false;
+    };
+    tail.split('/').any(has_mocha_helper_keyword)
+}
+
+/// Whether a changed file under a Mocha runner root is a test helper, setup,
+/// fixture, or non-test support file under `test/`/`tests/`/`spec/` that must
+/// trigger a conservative full-suite fallback.
+pub fn is_mocha_helper_or_setup(root: &str, file: &str) -> bool {
+    if !under(file, root) {
+        return false;
+    }
+    let rel = rel_to(file, root);
+    if mocha_test_tree_tail(rel).is_none() {
+        return false;
+    }
+    is_mocha_helper_path(rel) || !is_dot_test_or_spec_file(file)
+}
+
+/// Normalizes a relative path without filesystem access, returning `None` if it
+/// climbs above the workspace root or is absolute.
+fn normalize_rel(path: &str) -> Option<String> {
+    if path.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether `file` matches a `--require` / `.mocharc` `require` or `file` entry.
+pub fn mocha_requires_file(runner: &Runner, file: &str) -> bool {
+    const EXTS: &[&str] = &["js", "cjs", "mjs", "ts", "cts", "mts", "jsx", "tsx"];
+    for req in &runner.mocha.requires {
+        let trimmed = req.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') {
+            continue;
+        }
+        let joined = join_rel(&runner.root, trimmed.trim_start_matches("./"));
+        let Some(norm) = normalize_rel(&joined) else {
+            continue;
+        };
+        if norm.is_empty() {
+            continue;
+        }
+        if file == norm {
+            return true;
+        }
+        for ext in EXTS {
+            if file == format!("{norm}.{ext}") || file == format!("{norm}/index.{ext}") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether Mocha's CLI `argv` includes an array-valued option (like `-r`/`--require`
+/// or `--extension`) where trailing positional test files must be separated by `--`
+/// so yargs never swallows them into the option.
+pub fn has_mocha_array_opt(argv: &[String]) -> bool {
+    argv.iter().any(|word| {
+        let flag = word.split_once('=').map_or(word.as_str(), |(f, _)| f);
+        matches!(
+            flag,
+            "-r" | "--require"
+                | "--extension"
+                | "--globals"
+                | "--global"
+                | "-O"
+                | "--reporter-option"
+                | "--reporter-options"
+                | "-n"
+                | "--node-option"
+        )
+    })
+}
+
+/// Whether Mocha's full suite collects `file`, respecting `.mocharc.*`,
+/// `--extension`, and `--recursive` defaults conservatively.
+pub fn mocha_collects(index: &Index, runner: &Runner, file: &str) -> bool {
+    if !runner.contains(file) || !is_mocha_code_file(file) {
+        return false;
+    }
+    let rel = runner.relative(file);
+    if is_mocha_helper_path(rel) {
+        return false;
+    }
+    if !is_dot_test_or_spec_file(file) && !holds_indexed_test(index, file) {
+        return false;
+    }
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let default_exts = ["js", "cjs", "mjs"];
+    let ext_allowed = if runner.mocha.extensions.is_empty() {
+        default_exts.contains(&ext)
+    } else {
+        runner.mocha.extensions.iter().any(|allowed| allowed == ext)
+    };
+    let matches_dir = |dir: &str| {
+        let prefix = format!("{dir}/");
+        let Some(rest) = rel.strip_prefix(&prefix) else {
+            return false;
+        };
+        ext_allowed && (runner.mocha.recursive || !rest.contains('/'))
+    };
+    if runner.mocha.specs.is_empty() {
+        return matches_dir("test");
+    }
+    for spec in &runner.mocha.specs {
+        let Ok(expanded) = expand_mocha_spec(spec) else {
+            return false;
+        };
+        for pat in expanded {
+            let is_glob = pat.contains(['*', '?']);
+            let last = pat.rsplit('/').next().unwrap_or(&pat);
+            let is_dir = !is_glob && !last.contains('.');
+            if (is_dir && matches_dir(&pat)) || (!is_dir && glob_match_path(&pat, rel)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const MOCHA_OPTIONS: Options = Options {
+    plain: &[
+        "--color",
+        "-c",
+        "--colors",
+        "--no-color",
+        "--no-colors",
+        "--bail",
+        "-b",
+        "--no-bail",
+        "--parallel",
+        "-p",
+        "--no-parallel",
+        "--exit",
+        "--no-exit",
+        "--forbid-only",
+        "--forbid-pending",
+        "--check-leaks",
+        "--recursive",
+        "--sort",
+        "--full-trace",
+        "--diff",
+        "--no-diff",
+        "--inline-diffs",
+        "--allow-uncaught",
+        "--async-only",
+        "-A",
+        "--delay",
+        "--fail-zero",
+        "--no-fail-zero",
+        "--growl",
+        "-G",
+        "--no-timeouts",
+        "--enable-source-maps",
+        "--trace-warnings",
+        "--no-config",
+        "--no-package",
+    ],
+    values: &[
+        "--reporter",
+        "-R",
+        "--reporter-option",
+        "--reporter-options",
+        "-O",
+        "--timeout",
+        "-t",
+        "--timeouts",
+        "--require",
+        "-r",
+        "--extension",
+        "--jobs",
+        "-j",
+        "--retries",
+        "--ui",
+        "-u",
+        "--slow",
+        "-s",
+        "--globals",
+        "--global",
+        "--node-option",
+        "-n",
+    ],
+    // Filtering, explicit spec/file/exclude, or custom config path keep the
+    // command as given. `--invert`/`-i` is unlisted so `strict_scan` also marks
+    // it `Word::Selects`.
+    select_values: &[
+        "--grep",
+        "-g",
+        "--fgrep",
+        "-f",
+        "--spec",
+        "--file",
+        "--exclude",
+        "--config",
+        "--package",
+    ],
+    unknown: &[
+        "--watch",
+        "-w",
+        "--watch-files",
+        "--watch-ignore",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--dry-run",
+        "--list-interfaces",
+        "--list-reporters",
+    ],
+};
+
+fn missing_value_flag(tail: &[&str], value_flags: &[&str]) -> Option<String> {
+    let mut words = tail.iter();
+    while let Some(&word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if !word.contains('=') && value_flags.contains(&word) && words.next().is_none() {
+            return Some(word.to_owned());
+        }
+    }
+    None
+}
+
+fn push_mocha_extensions(target: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let ext = part.trim().trim_start_matches('.');
+        if !ext.is_empty() && !target.iter().any(|existing| existing == ext) {
+            target.push(ext.to_owned());
+        }
+    }
+}
+
+/// Scans Mocha CLI flags without reading workspace files (reusable in both
+/// `classify` and `resolve_script`).
+fn mocha_scan_runner(cwd: &str, base: Vec<String>, tail: &[&str]) -> Result<Runner, String> {
+    let scan = strict_scan(tail, &MOCHA_OPTIONS, &|word| {
+        if word.starts_with('-') && !word.starts_with("--") && word.len() > 2 && !word.contains('=')
+        {
+            // Bundled short flags like `-bw` (watch) or `-bh` (help).
+            let bytes = &word.as_bytes()[1..];
+            for &b in bytes {
+                if matches!(b, b'w' | b'h' | b'V') {
+                    return Some(Word::Unknown);
+                }
+                if matches!(b, b'g' | b'f' | b'i') {
+                    return Some(Word::Selects);
+                }
+                if matches!(b, b'R' | b'O' | b't' | b'r' | b'j' | b'u' | b's' | b'n') {
+                    return Some(Word::Selects);
+                }
+            }
+            return Some(Word::Selects);
+        }
+        None
+    });
+    if let Some(mode) = scan.unknown {
+        return Err(format!("mocha {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| missing_value_flag(tail, MOCHA_OPTIONS.values))
+        .or_else(|| scan.positional.first().map(|word| (*word).to_owned()));
+    let mut runner = Runner::with_selects(Kind::Mocha, cwd, base, selects);
+    if runner.selects.is_none() {
+        let mut words = tail.iter();
+        while let Some(&word) = words.next() {
+            if word == "--" {
+                break;
+            }
+            match word {
+                "--recursive" => runner.mocha.recursive = true,
+                "--no-config" => runner.mocha.no_config = true,
+                "--no-package" => runner.mocha.no_package = true,
+                "-r" | "--require" => {
+                    if let Some(&val) = words.next() {
+                        runner.mocha.requires.push(val.to_owned());
+                    }
+                }
+                "--extension" => {
+                    if let Some(&val) = words.next() {
+                        runner.mocha.cli_extensions = true;
+                        push_mocha_extensions(&mut runner.mocha.extensions, val);
+                    }
+                }
+                other => {
+                    if let Some(val) = other.strip_prefix("--require=") {
+                        runner.mocha.requires.push(val.to_owned());
+                    } else if let Some(val) = other.strip_prefix("--extension=") {
+                        runner.mocha.cli_extensions = true;
+                        push_mocha_extensions(&mut runner.mocha.extensions, val);
+                    } else if !other.contains('=') && MOCHA_OPTIONS.values.contains(&other) {
+                        words.next();
+                    }
+                }
+            }
+        }
+    }
+    Ok(runner)
+}
+
+fn mocha_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    match mocha_scan_runner(cwd, base.clone(), tail) {
+        Ok(mut runner) => {
+            if runner.selects.is_none() {
+                mocha_facts(workspace, &mut runner);
+            }
+            runner
+        }
+        Err(reason) => Runner::unknown(cwd, base, reason),
+    }
+}
+
+/// Applies a parsed JSON Mocha configuration object (`.mocharc.json`,
+/// `.mocharc.jsonc`, or `package.json["mocha"]`) onto `runner`.
+fn apply_mocha_json_config(rel: &str, obj: &serde_json::Map<String, Value>, runner: &mut Runner) {
+    const SENSITIVE: &[&str] = &[
+        "exclude",
+        "ignore",
+        "grep",
+        "fgrep",
+        "invert",
+        "watch",
+        "watch-files",
+        "watch-ignore",
+        "watchFiles",
+        "watchIgnore",
+    ];
+    for key in SENSITIVE {
+        if let Some(val) = obj.get(*key) {
+            let active = match val {
+                Value::Bool(b) => *b,
+                Value::Null => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                _ => true,
+            };
+            if active {
+                runner.discovery.custom = Some(format!(
+                    "{rel} configures Mocha `{key}` filtering/watch rules"
+                ));
+                return;
+            }
+        }
+    }
+    let read_strings = |key: &str| -> Result<Vec<String>, ()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::String(s)) => Ok(vec![s.clone()]),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or(()))
+                .collect(),
+            _ => Err(()),
+        }
+    };
+    if let Ok(reqs) = read_strings("require") {
+        runner.mocha.requires.extend(reqs);
+    } else {
+        runner.discovery.custom = Some(format!("{rel} has non-string Mocha `require` settings"));
+        return;
+    }
+    if let Ok(files) = read_strings("file") {
+        runner.mocha.requires.extend(files);
+    } else {
+        runner.discovery.custom = Some(format!("{rel} has non-string Mocha `file` settings"));
+        return;
+    }
+    if !runner.mocha.cli_extensions {
+        if let Ok(exts) = read_strings("extension") {
+            for ext in exts {
+                push_mocha_extensions(&mut runner.mocha.extensions, &ext);
+            }
+        } else {
+            runner.discovery.custom =
+                Some(format!("{rel} has non-string Mocha `extension` settings"));
+            return;
+        }
+    }
+    if obj.get("recursive").and_then(Value::as_bool) == Some(true) {
+        runner.mocha.recursive = true;
+    }
+    if let Ok(specs) = read_strings("spec") {
+        for spec in &specs {
+            if expand_mocha_spec(spec).is_err() {
+                runner.discovery.custom = Some(format!(
+                    "{rel} uses a Mocha `spec` pattern ({spec}) Justless cannot narrow safely"
+                ));
+                return;
+            }
+        }
+        runner.mocha.specs = specs;
+    } else {
+        runner.discovery.custom = Some(format!("{rel} has non-string Mocha `spec` settings"));
+    }
+}
+
+/// Applies simple top-level YAML Mocha configuration (`.mocharc.yml`/`.yaml`)
+/// onto `runner`, falling back conservatively on complex or filtering keys.
+fn apply_mocha_yaml_config(rel: &str, text: &str, runner: &mut Runner) {
+    let mut map = BTreeMap::<String, Vec<String>>::new();
+    let mut current_key: Option<String> = None;
+    for raw in text.lines() {
+        let stripped = strip_yaml_comment(raw);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        if raw.starts_with([' ', '\t']) {
+            let Some(key) = &current_key else {
+                continue;
+            };
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let val = unquote_yaml_scalar(item.trim());
+                if !val.is_empty() {
+                    map.entry(key.clone()).or_default().push(val);
+                }
+            } else if matches!(
+                key.as_str(),
+                "spec" | "require" | "file" | "extension" | "exclude" | "ignore"
+            ) {
+                runner.discovery.custom =
+                    Some(format!("{rel} uses complex YAML syntax under `{key}`"));
+                return;
+            }
+            continue;
+        }
+        let Some((k, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_owned();
+        let val = rest.trim();
+        if val.starts_with(['|', '>', '&', '*']) {
+            runner.discovery.custom = Some(format!("{rel} uses complex YAML syntax under `{key}`"));
+            return;
+        }
+        current_key = Some(key.clone());
+        if val.is_empty() {
+            map.entry(key).or_default();
+        } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let items: Vec<String> = inner
+                .split(',')
+                .map(|part| unquote_yaml_scalar(part.trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            map.entry(key).or_default().extend(items);
+        } else {
+            map.entry(key).or_default().push(unquote_yaml_scalar(val));
+        }
+    }
+    for sensitive in [
+        "exclude",
+        "ignore",
+        "grep",
+        "fgrep",
+        "invert",
+        "watch",
+        "watch-files",
+        "watch-ignore",
+        "watchFiles",
+        "watchIgnore",
+    ] {
+        if let Some(vals) = map.get(sensitive)
+            && vals
+                .iter()
+                .any(|v| !v.is_empty() && v != "false" && v != "null" && v != "~")
+        {
+            runner.discovery.custom = Some(format!(
+                "{rel} configures Mocha `{sensitive}` filtering/watch rules"
+            ));
+            return;
+        }
+    }
+    if let Some(reqs) = map.get("require") {
+        runner.mocha.requires.extend(reqs.iter().cloned());
+    }
+    if let Some(files) = map.get("file") {
+        runner.mocha.requires.extend(files.iter().cloned());
+    }
+    if !runner.mocha.cli_extensions
+        && let Some(exts) = map.get("extension")
+    {
+        for ext in exts {
+            push_mocha_extensions(&mut runner.mocha.extensions, ext);
+        }
+    }
+    if map
+        .get("recursive")
+        .is_some_and(|vals| vals.iter().any(|v| v == "true"))
+    {
+        runner.mocha.recursive = true;
+    }
+    if let Some(specs) = map.get("spec") {
+        for spec in specs {
+            if expand_mocha_spec(spec).is_err() {
+                runner.discovery.custom = Some(format!(
+                    "{rel} uses a Mocha `spec` pattern ({spec}) Justless cannot narrow safely"
+                ));
+                return;
+            }
+        }
+        runner.mocha.specs = specs.clone();
+    }
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match (quote, bytes[i]) {
+            (Some(b'"'), b'\\') => i += 1,
+            (Some(q), b) if b == q => quote = None,
+            (None, b'"' | b'\'') => quote = Some(bytes[i]),
+            (None, b'#') if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    for q in ['"', '\''] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)) {
+            return inner.to_owned();
+        }
+    }
+    s.to_owned()
+}
+
+/// Reads `.mocharc.*` and `package.json["mocha"]` under `runner.root`.
+fn mocha_facts(workspace: &Workspace, runner: &mut Runner) {
+    if !runner.mocha.no_config {
+        for js_cfg in [".mocharc.js", ".mocharc.cjs", ".mocharc.mjs"] {
+            let rel = join_rel(&runner.root, js_cfg);
+            match read_config(workspace, &rel) {
+                Ok(Some(_)) => {
+                    runner.discovery.custom = Some(format!(
+                        "{rel} is a JavaScript Mocha config whose test rules cannot be verified statically"
+                    ));
+                    return;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    runner.unreadable = Some(why);
+                    return;
+                }
+            }
+        }
+        for yaml_cfg in [".mocharc.yaml", ".mocharc.yml"] {
+            let rel = join_rel(&runner.root, yaml_cfg);
+            match read_config(workspace, &rel) {
+                Ok(Some(text)) => {
+                    apply_mocha_yaml_config(&rel, &text, runner);
+                    return;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    runner.unreadable = Some(why);
+                    return;
+                }
+            }
+        }
+        for json_cfg in [".mocharc.jsonc", ".mocharc.json"] {
+            let rel = join_rel(&runner.root, json_cfg);
+            match read_config(workspace, &rel) {
+                Ok(Some(text)) => {
+                    let cleaned = strip_jsonc(&text);
+                    match serde_json::from_str::<Value>(&cleaned) {
+                        Ok(Value::Object(obj)) => apply_mocha_json_config(&rel, &obj, runner),
+                        _ => {
+                            runner.discovery.custom =
+                                Some(format!("{rel} could not be parsed as a Mocha JSON object"));
+                        }
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    runner.unreadable = Some(why);
+                    return;
+                }
+            }
+        }
+    }
+    if !runner.mocha.no_package {
+        let pkg_rel = join_rel(&runner.root, "package.json");
+        match read_config(workspace, &pkg_rel) {
+            Ok(Some(text)) => {
+                if let Ok(json) = serde_json::from_str::<Value>(&text)
+                    && let Some(mocha) = json.get("mocha")
+                    && !mocha.is_null()
+                {
+                    match mocha.as_object() {
+                        Some(obj) => apply_mocha_json_config(&pkg_rel, obj, runner),
+                        None => {
+                            runner.discovery.custom =
+                                Some(format!("{pkg_rel} has a non-object `mocha` configuration"));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                runner.unreadable = Some(why);
+            }
+        }
+    }
+}
+
+const MINITEST_OPTIONS: Options = Options {
+    plain: &[
+        "-v",
+        "--verbose",
+        "-f",
+        "--fail-fast",
+        "-b",
+        "--backtrace",
+        "-d",
+        "--defer-output",
+        "-c",
+        "--color",
+        "--no-color",
+        "--pride",
+        "-w",
+        "--warnings",
+        "--no-plugins",
+    ],
+    values: &["-s", "--seed"],
+    select_values: &["-n", "--name", "-e", "--exclude", "-l", "--line"],
+    unknown: &["-h", "--help", "--version"],
+};
+
+/// `rails test`, `bin/rails test`, `bundle exec rails test`, etc.
+fn minitest_command(cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let scan = strict_scan(tail, &MINITEST_OPTIONS, &|_| None);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("rails test {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| missing_value_flag(tail, MINITEST_OPTIONS.values))
+        .or_else(|| scan.positional.first().map(|word| (*word).to_owned()));
+    Runner::with_selects(Kind::Minitest, cwd, base, selects)
+}
+
+const RAKE_OPTIONS: Options = Options {
+    plain: &[
+        "-q",
+        "--quiet",
+        "-s",
+        "--silent",
+        "-v",
+        "--verbose",
+        "-t",
+        "--trace",
+        "--backtrace",
+        "-m",
+        "--multitask",
+    ],
+    values: &["-j", "--jobs"],
+    select_values: &["-f", "--rakefile", "-C", "--directory"],
+    unknown: &[
+        "-h",
+        "-H",
+        "--help",
+        "-V",
+        "--version",
+        "-T",
+        "--tasks",
+        "-D",
+        "--describe",
+        "-P",
+        "--prereqs",
+        "-n",
+        "--dry-run",
+    ],
+};
+
+/// `rake test` / `bundle exec rake test`: recognized only when Minitest tests
+/// exist under `test/**/*_test.rb` and `Rakefile` is not an RSpec task; subset
+/// runs via `TEST=<single_file>` (never rewritten to `ruby`) and falls back on >1.
+fn rake_test_command(
+    workspace: &Workspace,
+    index: &Index,
+    cwd: &str,
+    base: Vec<String>,
+    tail: &[&str],
+) -> Runner {
+    let rakefile = join_rel(cwd, "Rakefile");
+    if contains(workspace, &rakefile, "RSpec::Core::RakeTask") {
+        return Runner::unknown(cwd, base, "rake test (RSpec RakeTask)");
+    }
+    if !index.files.keys().any(|file| is_minitest_file(cwd, file)) {
+        return Runner::unknown(cwd, base, "rake test (no test/*_test.rb files)");
+    }
+    let scan = strict_scan(tail, &RAKE_OPTIONS, &|_| None);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("rake test {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| missing_value_flag(tail, RAKE_OPTIONS.values))
+        .or_else(|| scan.positional.first().map(|word| (*word).to_owned()));
+    let mut runner = Runner::with_selects(Kind::Minitest, cwd, base, selects);
+    runner.minitest_rake = true;
+    runner
+}
+
+const ZIG_TEST_OPTIONS: Options = Options {
+    plain: &[
+        "-fno-emit-bin",
+        "-freference-trace",
+        "-fno-reference-trace",
+        "-fsingle-threaded",
+        "-fno-single-threaded",
+        "-fstrip",
+        "-fno-strip",
+        "-lc",
+        "-lc++",
+        "-fllvm",
+        "-fno-llvm",
+        "-flld",
+        "-fno-lld",
+        "--test-evented-io",
+        "--verbose-link",
+        "--verbose-cc",
+        "--verbose-cimport",
+        "--verbose-llvm-ir",
+        "--verbose-air",
+        "--verbose-mir",
+        "--verbose-llvm-bc",
+        "--verbose-llvm-cpu-features",
+        "--verbose-zcu",
+    ],
+    values: &[
+        "-O",
+        "-target",
+        "--target",
+        "-mcpu",
+        "-femit-bin",
+        "--cache-dir",
+        "--global-cache-dir",
+        "--zig-lib-dir",
+        "--name",
+        "-I",
+        "-L",
+        "-l",
+        "-D",
+        "--color",
+    ],
+    // Existing filter, custom runner, name prefix, or external modules keep the
+    // command as given.
+    select_values: &[
+        "--test-filter",
+        "--test-name-prefix",
+        "--test-runner",
+        "--test-cmd",
+        "--test-cmd-bin",
+        "--main-pkg-path",
+        "-M",
+        "--mod",
+        "--dep",
+        "--deps",
+    ],
+    unknown: &[
+        "-h",
+        "--help",
+        "--version",
+        "--show-builtin",
+        "--listen",
+        "--test-no-exec",
+    ],
+};
+
+/// `zig test <file.zig>`.
+fn zig_test_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&str]) -> Runner {
+    let scan = strict_scan(tail, &ZIG_TEST_OPTIONS, &|word| {
+        if matches!(
+            word,
+            "-ODebug" | "-OReleaseSafe" | "-OReleaseFast" | "-OReleaseSmall"
+        ) {
+            return Some(Word::Plain);
+        }
+        None
+    });
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("zig test {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| missing_value_flag(tail, ZIG_TEST_OPTIONS.values));
+    if selects.is_some() {
+        return Runner::with_selects(Kind::ZigTest, cwd, base, selects);
+    }
+    if scan.positional.len() != 1 || !scan.positional[0].ends_with(".zig") {
+        return Runner::unknown(cwd, base, "zig test (expected a single .zig file)");
+    }
+    let pos = scan.positional[0];
+    let target_file = if Path::new(pos).is_absolute() {
+        Path::new(pos)
+            .strip_prefix(&workspace.root)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(normalize_rel)
+    } else {
+        normalize_rel(&join_rel(cwd, pos))
+    };
+    let Some(target_file) = target_file.filter(|f| !f.is_empty()) else {
+        return Runner::unknown(cwd, base, "zig test target outside workspace");
+    };
+    let root = if under(&target_file, cwd) {
+        cwd.to_owned()
+    } else {
+        String::new()
+    };
+    let mut runner = Runner::new(Kind::ZigTest, root, base);
+    runner.zig = Some(ZigConfig {
+        target_file: Some(target_file),
+        is_build: false,
+    });
+    runner
+}
+
 /// The runner behind a command the user gave after `--`.
 fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String]) -> Runner {
     let all: Vec<&str> = command.iter().map(String::as_str).collect();
@@ -3264,6 +4436,8 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
             }
             Runner::with_selects(Kind::Playwright, cwd, base, playwright_selects(tail))
         }
+        ("mocha", tail) => mocha_command(workspace, cwd, base, tail),
+        ("yarn" | "pnpm", ["mocha", tail @ ..]) => mocha_command(workspace, cwd, base, tail),
         ("deno", ["test", tail @ ..]) => {
             if has_flag(tail, &["--watch", "--watch-hmr"]) {
                 return Runner::unknown(cwd, base, "deno test in watch mode");
@@ -3288,8 +4462,36 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
             }
             Runner::with_selects(Kind::Rspec, cwd, base, rspec_selects(tail))
         }
+        ("rails", ["test", tail @ ..]) => minitest_command(cwd, base, tail),
+        ("ruby", [script, "test", tail @ ..]) if basename(script) == "rails" => {
+            minitest_command(cwd, base, tail)
+        }
+        ("rails", [subcmd, ..]) if subcmd.starts_with("test:") => {
+            Runner::with_selects(Kind::Minitest, cwd, base, Some((*subcmd).to_owned()))
+        }
+        ("ruby", [script, subcmd, ..])
+            if basename(script) == "rails" && subcmd.starts_with("test:") =>
+        {
+            Runner::with_selects(Kind::Minitest, cwd, base, Some((*subcmd).to_owned()))
+        }
+        ("rake", ["test", tail @ ..]) => rake_test_command(workspace, index, cwd, base, tail),
+        ("rake", [subcmd, ..]) if subcmd.starts_with("test:") => {
+            Runner::with_selects(Kind::Minitest, cwd, base, Some((*subcmd).to_owned()))
+        }
         ("go", ["test", tail @ ..]) => {
             Runner::with_selects(Kind::Go, cwd, base, scan_selects(tail, &GO_SPEC))
+        }
+        ("zig", ["test", tail @ ..]) => zig_test_command(workspace, cwd, base, tail),
+        ("zig", ["build", "test", tail @ ..]) => {
+            if has_flag(tail, &["-h", "--help"]) {
+                return Runner::unknown(cwd, base, "zig build test --help");
+            }
+            let mut runner = Runner::new(Kind::ZigTest, cwd.to_owned(), base);
+            runner.zig = Some(ZigConfig {
+                target_file: None,
+                is_build: true,
+            });
+            runner
         }
         ("dotnet", ["test", tail @ ..]) => dotnet_command(workspace, index, cwd, base, tail),
         ("mvn" | "mvnw" | "mvnd", tail) => maven_command(workspace, cwd, base, tail),
@@ -3460,6 +4662,26 @@ fn resolve_script(
                 playwright_selects(tail),
             )))
         }
+        [prog, tail @ ..] if basename(prog) == "mocha" => {
+            match mocha_scan_runner(
+                directory,
+                append_tail(&["node_modules/.bin/mocha"], tail),
+                tail,
+            ) {
+                Ok(runner) => Ok(Some(runner)),
+                Err(_) => Err("mocha watch/help"),
+            }
+        }
+        ["yarn" | "pnpm", "mocha", tail @ ..] => {
+            match mocha_scan_runner(
+                directory,
+                append_tail(&["node_modules/.bin/mocha"], tail),
+                tail,
+            ) {
+                Ok(runner) => Ok(Some(runner)),
+                Err(_) => Err("mocha watch/help"),
+            }
+        }
         ["deno", "test", tail @ ..] => {
             if has_flag(
                 tail,
@@ -3496,7 +4718,12 @@ fn script_runner(workspace: &Workspace, cwd: &str, program: &str, base: Vec<Stri
             .and_then(|json| json["scripts"]["test"].as_str().map(str::to_owned));
     if let Some(script) = script.as_deref() {
         match resolve_script(cwd, script, true) {
-            Ok(Some(runner)) => return runner,
+            Ok(Some(mut runner)) => {
+                if runner.kind == Kind::Mocha && runner.selects.is_none() {
+                    mocha_facts(workspace, &mut runner);
+                }
+                return runner;
+            }
             Err(reason) => return Runner::unknown(cwd, base, format!("{program} test ({reason})")),
             Ok(None) => {}
         }
@@ -4202,9 +5429,11 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
         Kind::Bun => bun_tally(&combined()),
         Kind::NodeTest => node_test_tally(&combined()),
         Kind::Playwright => playwright_tally(&combined()),
+        Kind::Mocha => mocha_tally(&combined()),
         Kind::DenoTest => deno_tally(&combined()),
         Kind::DartTest => dart_tally(&combined()),
         Kind::Rspec => rspec_tally(&combined()),
+        Kind::Minitest => minitest_tally(&combined()),
         Kind::Go => go_tally(stdout),
         Kind::Dotnet => dotnet_tally(&combined()),
         Kind::Maven => maven_tally(&combined()),
@@ -4212,9 +5441,10 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
         Kind::Phpunit => phpunit_tally(&combined()),
         Kind::Mix => mix_tally(&combined()),
         Kind::Swift => swift_tally(&combined()),
+        Kind::ZigTest => zig_tally(&combined()),
         Kind::Command => {
             let both = combined();
-            let parsers: [&dyn Fn() -> Tally; 17] = [
+            let parsers: [&dyn Fn() -> Tally; 20] = [
                 &|| cargo_tally(stdout, stderr),
                 &|| nextest_tally(stdout, stderr),
                 &|| pytest_tally(stdout),
@@ -4222,15 +5452,18 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
                 &|| bun_tally(&both),
                 &|| node_test_tally(&both),
                 &|| playwright_tally(&both),
+                &|| mocha_tally(&both),
                 &|| deno_tally(&both),
                 &|| dart_tally(&both),
                 &|| rspec_tally(&both),
+                &|| minitest_tally(&both),
                 &|| dotnet_tally(&both),
                 &|| maven_tally(&both),
                 &|| gradle_tally(&both),
                 &|| phpunit_tally(&both),
                 &|| mix_tally(&both),
                 &|| swift_tally(&both),
+                &|| zig_tally(&both),
                 &|| go_tally(stdout),
             ];
             let mut last = Tally::default();
@@ -5599,6 +6832,189 @@ fn swift_tally(text: &str) -> Tally {
         }
     }
     count_failures(&mut tally, counted);
+    tally.mark_empty_if_zero();
+    tally
+}
+
+fn mocha_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let (mut passed, mut failed, mut pending) = (0usize, 0usize, 0usize);
+    let mut saw_failing_summary = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("No test files found") {
+            tally.known = true;
+            tally.no_tests_matched = true;
+            continue;
+        }
+        // Mocha summary lines: `4 passing (12ms)`, `1 pending`, `2 failing`.
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(num), Some(word)) = (parts.next(), parts.next())
+            && let Ok(count) = num.parse::<usize>()
+        {
+            let rest: Vec<&str> = parts.collect();
+            let timing_only = rest.is_empty()
+                || (rest.len() == 1 && rest[0].starts_with('(') && rest[0].ends_with(')'));
+            if timing_only {
+                match word {
+                    "passing" => {
+                        tally.known = true;
+                        passed = count;
+                        continue;
+                    }
+                    "failing" => {
+                        tally.known = true;
+                        failed = count;
+                        saw_failing_summary = true;
+                        continue;
+                    }
+                    "pending" => {
+                        tally.known = true;
+                        pending = count;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Failure heading after `N failing`: `1) Calculator adds numbers:`
+        if saw_failing_summary
+            && let Some((num, rest)) = trimmed.split_once(") ")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            let title = rest.trim().trim_end_matches(':').trim();
+            if !title.is_empty() {
+                tally.push_failed(title);
+            }
+        }
+    }
+    tally.ran = passed + failed;
+    tally.ignored = pending;
+    count_failures(&mut tally, failed);
+    tally.mark_empty_if_zero();
+    tally
+}
+
+fn minitest_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut expect_failure_header = false;
+    let mut failure_count = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "Failure:" || trimmed == "Error:" {
+            expect_failure_header = true;
+            continue;
+        }
+        if expect_failure_header {
+            expect_failure_header = false;
+            let header = trimmed
+                .split_once(" [")
+                .map_or(trimmed.trim_end_matches(':'), |(name, _)| name)
+                .trim();
+            if !header.is_empty() {
+                tally.push_failed(header);
+            }
+            continue;
+        }
+        // Rails rerun hint: `rails test test/models/order_test.rb:5`
+        if let Some(rest) = trimmed
+            .strip_prefix("rails test ")
+            .or_else(|| trimmed.strip_prefix("bin/rails test "))
+        {
+            let target = rest.split_whitespace().next().unwrap_or(rest).trim();
+            if target.contains("_test.rb") {
+                tally.push_failed(target);
+            }
+            continue;
+        }
+        // Summary: `3 runs, 5 assertions, 1 failures, 0 errors, 1 skips`
+        if (trimmed.contains(" runs,") || trimmed.contains(" run,"))
+            && (trimmed.contains(" assertions,") || trimmed.contains(" assertion,"))
+            && (trimmed.contains(" failures,") || trimmed.contains(" failure,"))
+            && let Some(runs) = count_before_any(trimmed, &["runs", "run"])
+        {
+            let failures = count_before_any(trimmed, &["failures", "failure"]).unwrap_or(0);
+            let errors = count_before_any(trimmed, &["errors", "error"]).unwrap_or(0);
+            let skips = count_before_any(trimmed, &["skips", "skip"]).unwrap_or(0);
+            tally.known = true;
+            tally.ignored = skips;
+            tally.ran = runs.saturating_sub(skips);
+            failure_count = failures + errors;
+            if runs == 0 && errors > 0 {
+                tally.errors += errors;
+            }
+        }
+    }
+    count_failures(&mut tally, failure_count);
+    tally.mark_empty_if_zero();
+    tally
+}
+
+fn zig_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut saw_compile_error = false;
+    let mut failed_count = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // `All 3 tests passed.` / `All 0 tests passed.`
+        if let Some(rest) = trimmed.strip_prefix("All ")
+            && let Some(count) = count_before_any(rest, &["tests", "test"])
+            && rest.contains("passed")
+        {
+            tally.known = true;
+            tally.ran = count;
+            continue;
+        }
+        // `1 passed; 0 skipped; 1 failed.`
+        if trimmed.contains("passed;") && trimmed.contains("skipped;") && trimmed.contains("failed")
+        {
+            let passed = count_before(trimmed, "passed").unwrap_or(0);
+            let skipped = count_before(trimmed, "skipped").unwrap_or(0);
+            let failed = count_before_any(trimmed.trim_end_matches('.'), &["failed"]).unwrap_or(0);
+            tally.known = true;
+            tally.ran = passed + failed;
+            tally.ignored = skipped;
+            failed_count = failed;
+            continue;
+        }
+        // Failure lines:
+        // `1/3 billing.test.adds tax...FAIL (TestExpectedEqual)`
+        // `Test [1/3] billing.test.adds tax... FAIL (TestExpectedEqual)`
+        if let Some((before_fail, _)) = trimmed
+            .split_once("...FAIL")
+            .or_else(|| trimmed.split_once("... FAIL"))
+        {
+            let name = before_fail
+                .strip_prefix("Test ")
+                .unwrap_or(before_fail)
+                .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '[' | ']' | '/'))
+                .trim();
+            if !name.is_empty() {
+                tally.push_failed(name);
+            }
+            continue;
+        }
+        if trimmed.contains(": error:") {
+            saw_compile_error = true;
+        }
+    }
+    if saw_compile_error && !tally.known && tally.failed.is_empty() {
+        tally.errors += 1;
+    }
+    count_failures(&mut tally, failed_count);
     tally.mark_empty_if_zero();
     tally
 }
@@ -7024,5 +8440,338 @@ error: test run failed
             escaped.error.is_some() && escaped.discovery.dirs.is_empty(),
             "phpunit -c ../outside.xml must refuse paths outside the workspace"
         );
+    }
+
+    #[test]
+    fn mocha_command_recognition_flags_and_config_parsing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"test":"mocha --reporter spec"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace {
+            root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_path_buf(),
+        };
+        let index = Index::empty(&ws);
+
+        // Direct, local bin, npx, pnpm exec/dlx, yarn, bunx, and package.json scripts.
+        for cmd in [
+            &["mocha"][..],
+            &["./node_modules/.bin/mocha"][..],
+            &["npx", "mocha"][..],
+            &["pnpm", "exec", "mocha"][..],
+            &["pnpm", "dlx", "mocha"][..],
+            &["yarn", "mocha"][..],
+            &["bunx", "mocha"][..],
+            &["npm", "test"][..],
+            &["pnpm", "test"][..],
+            &["yarn", "test"][..],
+            &["bun", "run", "test"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Mocha, "{cmd:?}");
+            assert_eq!(r.selects, None, "{cmd:?}");
+            assert_eq!(r.unknown, None, "{cmd:?}");
+        }
+
+        // All safe value-taking and plain flags must NOT be misread as positional paths.
+        let safe = classify(
+            &ws,
+            &index,
+            "",
+            &words(&[
+                "mocha",
+                "--reporter",
+                "spec",
+                "-R",
+                "dot",
+                "--timeout",
+                "5000",
+                "-t",
+                "2000",
+                "--require",
+                "./test/setup.js",
+                "-r",
+                "ts-node/register",
+                "--extension",
+                "ts,js",
+                "--jobs",
+                "4",
+                "-j",
+                "2",
+                "--retries",
+                "1",
+                "--ui",
+                "bdd",
+                "-u",
+                "tdd",
+                "--slow",
+                "75",
+                "-s",
+                "50",
+                "--color",
+                "--no-color",
+                "--bail",
+                "-b",
+                "--parallel",
+                "-p",
+                "--exit",
+                "--forbid-only",
+                "--check-leaks",
+            ]),
+        );
+        assert_eq!(safe.kind, Kind::Mocha);
+        assert_eq!(safe.selects, None);
+        assert_eq!(safe.unknown, None);
+        assert_eq!(safe.mocha.requires, ["./test/setup.js", "ts-node/register"]);
+        assert_eq!(safe.mocha.extensions, ["ts", "js"]);
+
+        // Watch / help / version -> unknown (non-subsettable).
+        for cmd in [
+            &["mocha", "--watch"][..],
+            &["mocha", "-w"][..],
+            &["mocha", "-bw"][..],
+            &["mocha", "--help"][..],
+            &["mocha", "-h"][..],
+            &["mocha", "--version"][..],
+            &["mocha", "-V"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert!(r.unknown.is_some(), "{cmd:?} should be unknown");
+        }
+
+        // Filtering / scoping / custom config / positional / dangling value -> selects.
+        for cmd in [
+            &["mocha", "--grep", "tax"][..],
+            &["mocha", "-g", "tax"][..],
+            &["mocha", "-gtax"][..],
+            &["mocha", "--fgrep", "tax"][..],
+            &["mocha", "-f", "tax"][..],
+            &["mocha", "--invert"][..],
+            &["mocha", "-i"][..],
+            &["mocha", "--spec", "test/a.test.js"][..],
+            &["mocha", "--file", "test/pre.js"][..],
+            &["mocha", "--exclude", "test/slow/**"][..],
+            &["mocha", "--config", "custom.mocharc.json"][..],
+            &["mocha", "test/a.test.js"][..],
+            &["mocha", "--reporter"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert!(r.selects.is_some(), "{cmd:?} should set selects");
+        }
+
+        // Glob matching: `*` does not cross `/`, `**` crosses 0..N segments.
+        assert!(glob_match_path("test/*.test.js", "test/a.test.js"));
+        assert!(!glob_match_path("test/*.test.js", "test/sub/a.test.js"));
+        assert!(glob_match_path("test/**/*.test.js", "test/a.test.js"));
+        assert!(glob_match_path(
+            "test/**/*.test.js",
+            "test/sub/deep/a.test.js"
+        ));
+
+        // YAML `.mocharc.yml` parsing: specs, requires, and exclude fallback.
+        fs::write(
+            dir.path().join(".mocharc.yml"),
+            "require:\n  - ./test/setup.ts\nextension: [ts]\nspec: 'tests/**/*.spec.ts'\nrecursive: true\n",
+        )
+        .unwrap();
+        let yaml_r = classify(&ws, &index, "", &words(&["mocha"]));
+        assert_eq!(yaml_r.discovery.custom, None);
+        assert_eq!(yaml_r.mocha.specs, ["tests/**/*.spec.ts"]);
+        assert_eq!(yaml_r.mocha.extensions, ["ts"]);
+        assert_eq!(yaml_r.mocha.requires, ["./test/setup.ts"]);
+        assert!(yaml_r.mocha.recursive);
+
+        fs::write(
+            dir.path().join(".mocharc.yml"),
+            "exclude:\n  - test/slow/**\n",
+        )
+        .unwrap();
+        let excluded = classify(&ws, &index, "", &words(&["mocha"]));
+        assert!(excluded.discovery.custom.is_some());
+    }
+
+    #[test]
+    fn minitest_and_rake_command_recognition_and_flag_scanning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("test/models")).unwrap();
+        fs::write(
+            dir.path().join("test/models/order_test.rb"),
+            "class OrderTest < Minitest::Test\n  def test_ok; end\nend\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("Rakefile"), "Rake::TestTask.new\n").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root,
+        };
+        let index = Index::open(&ws).unwrap();
+
+        for cmd in [
+            &["rails", "test"][..],
+            &["bin/rails", "test"][..],
+            &["bundle", "exec", "rails", "test"][..],
+            &["bundle", "exec", "bin/rails", "test"][..],
+            &[
+                "rails", "test", "-v", "-f", "-b", "-d", "-c", "--seed", "42",
+            ][..],
+            &["rake", "test"][..],
+            &["bundle", "exec", "rake", "test"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Minitest, "{cmd:?}");
+            assert_eq!(r.selects, None, "{cmd:?}");
+            assert_eq!(r.unknown, None, "{cmd:?}");
+        }
+
+        let rake = classify(&ws, &index, "", &words(&["rake", "test"]));
+        assert!(rake.minitest_rake);
+
+        for cmd in [
+            &["rails", "test", "test/models"][..],
+            &["rails", "test", "test/models/order_test.rb:5"][..],
+            &["rails", "test", "-n", "test_ok"][..],
+            &["rails", "test", "--name=/ok/"][..],
+            &["rails", "test", "-e", "slow"][..],
+            &["rails", "test", "--exclude", "slow"][..],
+            &["rails", "test:models"][..],
+            &["bundle", "exec", "rails", "test:system"][..],
+            &["rake", "test", "TEST=test/models/order_test.rb"][..],
+            &["rake", "test:models"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Minitest, "{cmd:?}");
+            assert!(r.selects.is_some(), "{cmd:?} should set selects");
+        }
+
+        for cmd in [
+            &["rails", "test", "--help"][..],
+            &["rails", "test", "-h"][..],
+            &["rails", "test", "--version"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(cmd));
+            assert!(r.unknown.is_some(), "{cmd:?} should be unknown");
+        }
+
+        // Rakefile with RSpec task must NOT be classified as Minitest.
+        fs::write(
+            dir.path().join("Rakefile"),
+            "RSpec::Core::RakeTask.new(:test)\n",
+        )
+        .unwrap();
+        let rspec_rake = classify(&ws, &index, "", &words(&["rake", "test"]));
+        assert!(rspec_rake.unknown.is_some());
+    }
+
+    #[test]
+    fn zig_command_recognition_and_new_runner_tallies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = Workspace {
+            root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            state: dir.path().join(".justless"),
+            origin: dir.path().to_path_buf(),
+        };
+        let index = Index::empty(&ws);
+
+        let zig_file = classify(
+            &ws,
+            &index,
+            "",
+            &words(&["zig", "test", "-O", "ReleaseSafe", "src/billing.zig"]),
+        );
+        assert_eq!(zig_file.kind, Kind::ZigTest);
+        assert_eq!(zig_file.selects, None);
+        assert_eq!(
+            zig_file.zig.as_ref().and_then(|z| z.target_file.as_deref()),
+            Some("src/billing.zig")
+        );
+        assert!(!zig_file.zig.as_ref().unwrap().is_build);
+
+        let zig_build = classify(&ws, &index, "", &words(&["zig", "build", "test"]));
+        assert_eq!(zig_build.kind, Kind::ZigTest);
+        assert!(zig_build.zig.as_ref().unwrap().is_build);
+
+        let zig_filtered = classify(
+            &ws,
+            &index,
+            "",
+            &words(&["zig", "test", "--test-filter", "adds", "src/billing.zig"]),
+        );
+        assert!(zig_filtered.selects.is_some());
+
+        for bad in [
+            &["zig", "test", "--help"][..],
+            &["zig", "test"][..],
+            &["zig", "test", "a.zig", "b.zig"][..],
+            &["zig", "test", "../outside.zig"][..],
+        ] {
+            let r = classify(&ws, &index, "", &words(bad));
+            assert!(r.unknown.is_some(), "{bad:?} should be unknown");
+        }
+
+        // Mocha tallies
+        let mocha = tally(
+            Kind::Mocha,
+            "  2 passing (15ms)\n  1 pending\n  1 failing\n\n  1) Tax computes vat:\n     AssertionError\n",
+            "",
+        );
+        assert!(mocha.known);
+        assert_eq!((mocha.ran, mocha.ignored), (3, 1));
+        assert_eq!(mocha.failed, ["Tax computes vat"]);
+        assert!(!mocha.no_tests_matched);
+        assert!(tally(Kind::Mocha, "  0 passing (1ms)\n", "").no_tests_matched);
+        assert!(tally(Kind::Mocha, "", "Error: No test files found: \"test\"\n").no_tests_matched);
+
+        // Minitest tallies
+        let mt = tally(
+            Kind::Minitest,
+            "Failure:\nOrderTest#test_total [test/models/order_test.rb:5]:\nExpected 3, got 2\n\nrails test test/models/order_test.rb:4\n\n3 runs, 4 assertions, 1 failures, 0 errors, 1 skips\n",
+            "",
+        );
+        assert!(mt.known);
+        assert_eq!((mt.ran, mt.ignored), (2, 1));
+        assert!(mt.failed.iter().any(|f| f.contains("OrderTest#test_total")));
+        assert!(
+            tally(
+                Kind::Minitest,
+                "0 runs, 0 assertions, 0 failures, 0 errors, 0 skips\n",
+                ""
+            )
+            .no_tests_matched
+        );
+
+        // Zig tallies
+        let zig_ok = tally(Kind::ZigTest, "", "All 2 tests passed.\n");
+        assert!(zig_ok.known);
+        assert_eq!(zig_ok.ran, 2);
+        assert!(!zig_ok.no_tests_matched);
+
+        let zig_fail = tally(
+            Kind::ZigTest,
+            "",
+            "1/2 billing.test.adds numbers...FAIL (TestExpectedEqual)\n1 passed; 0 skipped; 1 failed.\n",
+        );
+        assert!(zig_fail.known);
+        assert_eq!(zig_fail.ran, 2);
+        assert_eq!(zig_fail.failed, ["billing.test.adds numbers"]);
+
+        let zig_zero = tally(Kind::ZigTest, "", "All 0 tests passed.\n");
+        assert!(zig_zero.no_tests_matched);
+
+        let zig_err = tally(
+            Kind::ZigTest,
+            "",
+            "src/billing.zig:4:5: error: expected type 'i32'\n",
+        );
+        assert_eq!(zig_err.errors, 1);
+        assert!(!zig_err.no_tests_matched);
     }
 }
