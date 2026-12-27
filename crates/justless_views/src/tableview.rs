@@ -19,14 +19,16 @@
 //! byte savings.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use justless_core::view_util::tabular::{
-    ColMode, ParsedRow, SourceLine, decode_col_spec, decode_tsv_rows, encode_tsv_row, escape_cell,
-    has_disallowed_control_bytes, plan_column_mode, saves_enough, unescape_cell, write_cols_header,
+    ColMode, ParsedRow, SourceLine, escape_cell, has_disallowed_control_bytes, plan_column_mode,
+    saves_enough, unescape_cell,
 };
 use justless_core::view_util::{
-    decimal_digits, row_elision_line as elision_line, row_elision_line_len as elision_line_len,
+    any_eq_ascii_ci, decimal_digits, row_elision_line as elision_line,
+    row_elision_line_len as elision_line_len,
     starts_with_ascii_ci as starts_with_ignore_ascii_case,
 };
 
@@ -36,12 +38,22 @@ pub const LIMIT: usize = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 /// Minimum columns required to treat output as a table.
 const MIN_COLS: usize = 2;
-/// Minimum data rows for ASCII grid, `psql` aligned, and Unicode tables.
+/// Minimum data rows for ASCII grid, `psql` aligned, simple underlined, and Unicode tables.
 const MIN_ROWS: usize = 4;
-/// Minimum data rows for standalone Markdown pipe tables.
+/// Minimum data rows for standalone Markdown pipe tables and whitespace-aligned CLI tables.
 const MIN_MARKDOWN_ROWS: usize = 6;
+/// Minimum data rows for whitespace-aligned ALL-CAPS CLI tables (`kubectl`, `docker`, `helm`).
+const MIN_WHITESPACE_ROWS: usize = 6;
 /// Maximum leading title or trailing footer metadata lines outside the table.
 const MAX_META_LINES: usize = 2;
+/// Minimum 100%-row shared string prefix length before hoisting `col^=PREFIX`.
+const MIN_TABLE_PREFIX_LEN: usize = 9;
+/// Maximum routine head rows kept in bounded Tier 2 previews.
+const MAX_TIER2_HEAD: usize = 10;
+/// Maximum routine tail rows kept in bounded Tier 2 previews.
+const MAX_TIER2_TAIL: usize = 5;
+/// Maximum anomaly/error rows pinned from the omitted middle in Tier 2 previews.
+const MAX_TIER2_ANOMALIES: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TableKind {
@@ -50,6 +62,14 @@ enum TableKind {
     UnicodeBox,
     UnicodeAligned,
     MarkdownPipe,
+    SimpleUnderlined,
+    WhitespaceAligned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TableColMode<'a> {
+    Base(ColMode<'a>),
+    Prefix(Cow<'a, str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,10 +91,12 @@ struct DecodedTable<'a> {
     footers: Vec<Cow<'a, str>>,
 }
 
-struct CompiledTable {
+struct CompiledTable<'a> {
+    modes: Vec<TableColMode<'a>>,
     varying: Vec<usize>,
     has_const: bool,
     has_default: bool,
+    has_prefix: bool,
     has_types: bool,
     prefix_block: String,
     encoded_rows: Vec<String>,
@@ -148,6 +170,8 @@ fn parse_table(stdout: &str) -> Option<ParsedTable<'_>> {
         .or_else(|| parse_markdown_pipe(slice))
         .or_else(|| parse_psql_aligned(slice))
         .or_else(|| parse_unicode_aligned(slice))
+        .or_else(|| parse_simple_underlined(slice))
+        .or_else(|| parse_whitespace_aligned(slice))
 }
 
 fn leading_spaces(s: &str) -> usize {
@@ -909,15 +933,15 @@ fn is_v_bar(c: char) -> bool {
 }
 
 fn is_top_left(c: char) -> bool {
-    matches!(c, '┌' | '╭' | '┏' | '╔' | '╒' | '╓')
+    matches!(c, '┌' | '╭' | '┏' | '╔' | '╒' | '╓' | '┍' | '┎')
 }
 
 fn is_top_right(c: char) -> bool {
-    matches!(c, '┐' | '╮' | '┓' | '╗' | '╕' | '╖')
+    matches!(c, '┐' | '╮' | '┓' | '╗' | '╕' | '╖' | '┑' | '┒')
 }
 
 fn is_top_joint(c: char) -> bool {
-    matches!(c, '┬' | '┳' | '╦' | '╤' | '╥')
+    matches!(c, '┬' | '┳' | '╦' | '╤' | '╥' | '┯' | '┰')
 }
 
 fn is_mid_left(c: char) -> bool {
@@ -936,15 +960,15 @@ fn is_mid_joint(c: char) -> bool {
 }
 
 fn is_bot_left(c: char) -> bool {
-    matches!(c, '└' | '╰' | '┗' | '╚' | '╘' | '╙')
+    matches!(c, '└' | '╰' | '┗' | '╚' | '╘' | '╙' | '┕' | '┖')
 }
 
 fn is_bot_right(c: char) -> bool {
-    matches!(c, '┘' | '╯' | '┛' | '╝' | '╛' | '╜')
+    matches!(c, '┘' | '╯' | '┛' | '╝' | '╛' | '╜' | '┙' | '┚')
 }
 
 fn is_bot_joint(c: char) -> bool {
-    matches!(c, '┴' | '┻' | '╩' | '╧' | '╨')
+    matches!(c, '┴' | '┻' | '╩' | '╧' | '╨' | '┷' | '┸')
 }
 
 fn parse_unicode_border(
@@ -999,6 +1023,96 @@ fn strip_unicode_vbar_outer(s: &str) -> Option<(char, &str)> {
     } else {
         None
     }
+}
+
+fn slice_unicode_boxed_by_joints<'a>(
+    line: &'a str,
+    outer_bar: char,
+    inner_bar: char,
+    joints: &[usize],
+    use_display_width: bool,
+) -> Option<Vec<Cow<'a, str>>> {
+    let mut joint_bytes = Vec::with_capacity(joints.len());
+    let mut col = 0usize;
+    let mut j_idx = 0usize;
+    let last_j = joints.len().saturating_sub(1);
+    for (byte_idx, c) in line.char_indices() {
+        let w = if use_display_width {
+            char_display_width(c)
+        } else {
+            1
+        };
+        if j_idx < joints.len() && col == joints[j_idx] && w > 0 {
+            let expected = if j_idx == 0 || j_idx == last_j {
+                outer_bar
+            } else {
+                inner_bar
+            };
+            if c != expected {
+                return None;
+            }
+            joint_bytes.push(byte_idx);
+            j_idx += 1;
+        }
+        col += w;
+    }
+    if j_idx != joints.len() || col != *joints.last()? + 1 {
+        return None;
+    }
+    let mut trimmed = Vec::with_capacity(joints.len() - 1);
+    for (seg_idx, pair) in joint_bytes.windows(2).enumerate() {
+        let left_bar = if seg_idx == 0 { outer_bar } else { inner_bar };
+        let piece = &line[pair[0] + left_bar.len_utf8()..pair[1]];
+        trimmed.push(Cow::Borrowed(piece.trim_matches(' ')));
+    }
+    Some(trimmed)
+}
+
+/// Split a Unicode boxed row (`│ a │ b │`, `║ a │ b ║`, `┃ a │ b ┃`) into exact `ncols` cells.
+fn split_unicode_boxed_row<'a>(
+    line: &'a str,
+    outer_bar: char,
+    inner_bar: char,
+    joints: &[usize],
+    ncols: usize,
+) -> Option<Vec<Cow<'a, str>>> {
+    let inner = line.strip_prefix(outer_bar)?.strip_suffix(outer_bar)?;
+    let mut cells = Vec::with_capacity(ncols);
+    let mut overflow = false;
+    for piece in inner.split(inner_bar) {
+        if cells.len() == ncols {
+            overflow = true;
+            break;
+        }
+        cells.push(Cow::Borrowed(piece.trim_matches(' ')));
+    }
+    if !overflow && cells.len() == ncols {
+        return Some(cells);
+    }
+    if overflow {
+        return slice_unicode_boxed_by_joints(line, outer_bar, inner_bar, joints, false)
+            .or_else(|| slice_unicode_boxed_by_joints(line, outer_bar, inner_bar, joints, true));
+    }
+    None
+}
+
+/// Detect `(outer_bar, inner_bar)` for a Unicode boxed row (handling double-outer/single-inner
+/// like `║ a │ b ║` and heavy-outer/light-inner like `┃ a │ b ┃`).
+fn detect_unicode_row_bars<'a>(
+    line: &'a str,
+    joints: &[usize],
+    ncols: usize,
+) -> Option<(char, char, Vec<Cow<'a, str>>)> {
+    let (outer, _) = strip_unicode_vbar_outer(line)?;
+    if let Some(cells) = split_unicode_boxed_row(line, outer, outer, joints, ncols) {
+        return Some((outer, outer, cells));
+    }
+    if outer != '│'
+        && let Some(cells) = split_unicode_boxed_row(line, outer, '│', joints, ncols)
+    {
+        return Some((outer, '│', cells));
+    }
+    None
 }
 
 fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
@@ -1075,13 +1189,13 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
     }
     idx += 1;
 
-    // Header row 1
+    // Header row 1 (supports uniform `│`/`┃`/`║` as well as mixed `║..│..║` / `┃..│..┃`)
     let h1_trimmed = trim_horizontal_end(lines.get(idx)?.text);
     if leading_spaces(h1_trimmed) != indent {
         return None;
     }
-    let (vbar, _) = strip_unicode_vbar_outer(&h1_trimmed[indent..])?;
-    let headers = split_boxed_row(&h1_trimmed[indent..], vbar, &top.joints, ncols)?;
+    let (hdr_outer, hdr_inner, headers) =
+        detect_unicode_row_bars(&h1_trimmed[indent..], &top.joints, ncols)?;
     if headers.iter().all(|h| h.is_empty()) {
         return None;
     }
@@ -1100,11 +1214,8 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
         }
         idx += 1;
     } else {
-        let (row_bar, _) = strip_unicode_vbar_outer(next_body)?;
-        if row_bar != vbar {
-            return None;
-        }
-        let maybe_types = split_boxed_row(next_body, vbar, &top.joints, ncols)?;
+        let maybe_types =
+            split_unicode_boxed_row(next_body, hdr_outer, hdr_inner, &top.joints, ncols)?;
         if !maybe_types.iter().all(|c| is_column_type(c)) {
             return None;
         }
@@ -1127,7 +1238,9 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
         idx += 1;
     }
 
-    // Data rows + optional per-row dividers + bottom border (or DuckDB merged footer band)
+    // Data rows + optional per-row dividers + bottom border (or DuckDB merged footer band).
+    // Supports `HEAVY_HEAD`/`DOUBLE_HEAD` where header uses `┃`/`║` and body consistently uses `│`.
+    let mut body_bars: Option<(char, char)> = None;
     let mut rows: Vec<ParsedRow<'a>> = Vec::with_capacity(lines.len().saturating_sub(idx));
     let mut box_footers: Vec<Cow<'a, str>> = Vec::new();
     let mut used_row_dividers = false;
@@ -1162,6 +1275,7 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
             if rows_since_divider == 0 || (used_row_dividers && rows_since_divider != 1) {
                 return None;
             }
+            let expected_foot_bar = body_bars.map_or(hdr_outer, |(o, _)| o);
             idx += 1;
             let mut inner_closed = false;
             while idx < lines.len() {
@@ -1179,7 +1293,7 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
                     break;
                 }
                 let (bar, inner) = strip_unicode_vbar_outer(fb)?;
-                if bar != vbar || box_footers.len() >= MAX_META_LINES {
+                if bar != expected_foot_bar || box_footers.len() >= MAX_META_LINES {
                     return None;
                 }
                 let text = inner.trim();
@@ -1210,15 +1324,22 @@ fn parse_unicode_box<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
             continue;
         }
 
-        // Data row (`│ ... │`)
-        let (row_bar, _) = strip_unicode_vbar_outer(body)?;
-        if row_bar != vbar {
-            return None;
-        }
+        // Data row (`│ ... │`, `┃ ... ┃`, `║ ... ║`, or mixed outer/inner)
         if used_row_dividers && rows_since_divider >= 1 {
             return None;
         }
-        let cells = split_boxed_row(body, vbar, &top.joints, ncols)?;
+        let cells = if let Some((b_out, b_in)) = body_bars {
+            split_unicode_boxed_row(body, b_out, b_in, &top.joints, ncols)?
+        } else {
+            let (b_out, b_in, parsed_cells) = detect_unicode_row_bars(body, &top.joints, ncols)?;
+            let compatible = (b_out == hdr_outer && b_in == hdr_inner)
+                || (b_out == '│' && b_in == '│' && matches!(hdr_outer, '┃' | '║'));
+            if !compatible {
+                return None;
+            }
+            body_bars = Some((b_out, b_in));
+            parsed_cells
+        };
         rows.push(ParsedRow {
             line_no: lines[idx].line_no,
             cells,
@@ -1428,6 +1549,15 @@ fn parse_psql_aligned<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
         |c| c == '-',
         |c| c == '+',
     )
+    .or_else(|| {
+        parse_aligned_table(
+            lines,
+            TableKind::PsqlAligned,
+            '|',
+            |c| c == '=',
+            |c| c == '+',
+        )
+    })
 }
 
 fn parse_unicode_aligned<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
@@ -1604,46 +1734,653 @@ fn parse_markdown_pipe<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> 
     })
 }
 
+// --- Parser 5: Simple Underlined Columns (`sqlite3 -column`, `tabulate simple`, `az --output table`) ---
+
+/// Parse a dashed underline line (`----  -------  ----------`) into `(start_col, end_col)` char spans.
+fn parse_underline_spans(s: &str) -> Option<Vec<(usize, usize)>> {
+    let mut fill: Option<char> = None;
+    let mut spans = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut char_idx = 0usize;
+    for c in s.chars() {
+        if c == ' ' {
+            if let Some(st) = cur_start.take() {
+                if char_idx - st < 2 {
+                    return None;
+                }
+                spans.push((st, char_idx));
+            }
+        } else if matches!(c, '-' | '=' | '─' | '━' | '═') {
+            if let Some(f) = fill {
+                if f != c {
+                    return None;
+                }
+            } else {
+                fill = Some(c);
+            }
+            if cur_start.is_none() {
+                cur_start = Some(char_idx);
+            }
+        } else {
+            return None;
+        }
+        char_idx += 1;
+    }
+    if let Some(st) = cur_start {
+        if char_idx - st < 2 {
+            return None;
+        }
+        spans.push((st, char_idx));
+    }
+    (spans.len() >= MIN_COLS).then_some(spans)
+}
+
+/// Char at display-column offset `col` (or `' '` if past line end).
+fn char_at_col(s: &str, target_col: usize) -> Option<char> {
+    let mut col = 0usize;
+    for c in s.chars() {
+        let w = char_display_width(c);
+        if col == target_col && w > 0 {
+            return Some(c);
+        }
+        if col > target_col {
+            return None;
+        }
+        col += w;
+    }
+    Some(' ')
+}
+
+/// Slice a line at exact display-column `cuts` (every `cut` must be `' '` or past EOL).
+fn slice_by_gutter_cuts<'a>(line: &'a str, cuts: &[usize]) -> Option<Vec<Cow<'a, str>>> {
+    let mut cut_bytes = Vec::with_capacity(cuts.len());
+    let mut col = 0usize;
+    let mut c_idx = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        let w = char_display_width(ch);
+        while c_idx < cuts.len() && col == cuts[c_idx] && w > 0 {
+            if ch != ' ' {
+                return None;
+            }
+            cut_bytes.push(byte_idx);
+            c_idx += 1;
+        }
+        if c_idx < cuts.len() && col > cuts[c_idx] {
+            return None;
+        }
+        col += w;
+    }
+    while c_idx < cuts.len() {
+        cut_bytes.push(line.len());
+        c_idx += 1;
+    }
+    let mut cells = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0usize;
+    for &end in &cut_bytes {
+        let piece = &line[start..end];
+        cells.push(Cow::Borrowed(piece.trim_matches(' ')));
+        start = end;
+    }
+    cells.push(Cow::Borrowed(line[start..].trim_matches(' ')));
+    Some(cells)
+}
+
+fn find_gutter_cuts(lines: &[&str], spans: &[(usize, usize)]) -> Option<Vec<usize>> {
+    let mut cuts = Vec::with_capacity(spans.len().saturating_sub(1));
+    for pair in spans.windows(2) {
+        let lo = pair[0].1;
+        let hi = pair[1].0;
+        if lo >= hi {
+            return None;
+        }
+        // Prefer the column right before the next column starts (keeps trailing spaces cleanly out).
+        let mut chosen = None;
+        for col in (lo..hi).rev() {
+            if lines.iter().all(|l| char_at_col(l, col) == Some(' ')) {
+                chosen = Some(col);
+                break;
+            }
+        }
+        cuts.push(chosen?);
+    }
+    Some(cuts)
+}
+
+fn parse_simple_underlined<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
+    let max_sep_idx = (MAX_META_LINES + 3).min(lines.len().saturating_sub(MIN_ROWS));
+    let mut found = None;
+    for (sep_idx, line) in lines.iter().enumerate().take(max_sep_idx + 1).skip(1) {
+        let trimmed = trim_horizontal_end(line.text);
+        let indent = leading_spaces(trimmed);
+        if let Some(spans) = parse_underline_spans(&trimmed[indent..]) {
+            found = Some((sep_idx, indent, spans));
+            break;
+        }
+    }
+    let (sep_idx, indent, spans) = found?;
+    let header_idx = sep_idx - 1;
+    let header_raw = trim_horizontal_end(lines[header_idx].text);
+    if is_blank(header_raw)
+        || leading_spaces(header_raw) < indent
+        || header_raw.contains('\t')
+        || header_raw.contains('|')
+        || header_raw.contains('│')
+    {
+        return None;
+    }
+    let header_body = &header_raw[indent..];
+
+    let mut titles: Vec<Cow<'a, str>> = Vec::new();
+    for line in &lines[..header_idx] {
+        if is_blank(line.text) {
+            continue;
+        }
+        if titles.len() >= MAX_META_LINES || !is_valid_title_line(line.text, false) {
+            return None;
+        }
+        titles.push(Cow::Borrowed(line.text.trim()));
+    }
+
+    let mut body_slices: Vec<(usize, &'a str)> = Vec::new();
+    let mut idx = sep_idx + 1;
+    while idx < lines.len() {
+        let raw = lines[idx].text;
+        if is_blank(raw) {
+            break;
+        }
+        let trimmed = trim_horizontal_end(raw);
+        if leading_spaces(trimmed) < indent {
+            if is_valid_footer_line(raw) {
+                break;
+            }
+            return None;
+        }
+        let body = &trimmed[indent..];
+        // Stop cleanly at an optional closing underline matching the header separator.
+        if parse_underline_spans(body).as_deref() == Some(spans.as_slice()) {
+            idx += 1;
+            break;
+        }
+        if body.contains('\t') {
+            return None;
+        }
+        body_slices.push((lines[idx].line_no, body));
+        idx += 1;
+    }
+
+    if body_slices.len() < MIN_ROWS {
+        return None;
+    }
+
+    let mut all_lines: Vec<&str> = Vec::with_capacity(body_slices.len() + 1);
+    all_lines.push(header_body);
+    all_lines.extend(body_slices.iter().map(|(_, s)| *s));
+    let cuts = find_gutter_cuts(&all_lines, &spans)?;
+    let headers = slice_by_gutter_cuts(header_body, &cuts)?;
+    if headers.iter().any(|h| h.is_empty()) {
+        return None;
+    }
+
+    let mut rows = Vec::with_capacity(body_slices.len());
+    for (line_no, body) in body_slices {
+        let cells = slice_by_gutter_cuts(body, &cuts)?;
+        if cells.iter().all(|c| c.is_empty()) {
+            return None;
+        }
+        rows.push(ParsedRow { line_no, cells });
+    }
+
+    let footers = collect_footers(&lines[idx..], &[])?;
+    Some(ParsedTable {
+        kind: TableKind::SimpleUnderlined,
+        titles,
+        headers,
+        col_types: None,
+        rows,
+        footers,
+    })
+}
+
+// --- Parser 6: Strict ALL-CAPS Whitespace-Aligned CLI Table (`kubectl`, `docker`, `helm`, `gh`) ---
+
+fn is_cli_caps_header_cell(s: &str) -> bool {
+    if s.len() < 2 || s.len() > 32 {
+        return false;
+    }
+    let mut has_upper = false;
+    let mut prev_space = false;
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            has_upper = true;
+            prev_space = false;
+        } else if c.is_ascii_digit() || matches!(c, '_' | '-' | '/' | '%' | '.') {
+            prev_space = false;
+        } else if c == ' ' && !prev_space {
+            prev_space = true;
+        } else {
+            return false;
+        }
+    }
+    has_upper && !prev_space
+}
+
+/// Split an ALL-CAPS header line on `>= 2` consecutive spaces into `(start_col, end_col)` spans.
+fn parse_caps_header_spans(line: &str) -> Option<Vec<(usize, usize)>> {
+    if line.is_empty()
+        || line.starts_with(' ')
+        || line.contains('\t')
+        || line.contains('|')
+        || line.contains('│')
+        || line.contains('{')
+        || line.contains('}')
+        || line.contains(';')
+        || line.contains('=')
+        || line.contains(':')
+    {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            let gap_start = i;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i - gap_start >= 2 {
+                let token = &line[start..gap_start];
+                if !is_cli_caps_header_cell(token) {
+                    return None;
+                }
+                spans.push((start, gap_start));
+                start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        let token = &line[start..];
+        if !is_cli_caps_header_cell(token) {
+            return None;
+        }
+        spans.push((start, bytes.len()));
+    }
+    (3..=32).contains(&spans.len()).then_some(spans)
+}
+
+fn parse_whitespace_aligned<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
+    if lines.len() < MIN_WHITESPACE_ROWS + 1 {
+        return None;
+    }
+    let header_trimmed = trim_horizontal_end(lines[0].text);
+    let indent = leading_spaces(header_trimmed);
+    let header_body = &header_trimmed[indent..];
+    let spans = parse_caps_header_spans(header_body)?;
+    let ncols = spans.len();
+
+    let mut body_slices: Vec<(usize, &'a str)> = Vec::new();
+    let mut idx = 1usize;
+    while idx < lines.len() {
+        let raw = lines[idx].text;
+        if is_blank(raw) {
+            break;
+        }
+        let trimmed = trim_horizontal_end(raw);
+        if leading_spaces(trimmed) < indent {
+            if is_valid_footer_line(raw) {
+                break;
+            }
+            return None;
+        }
+        let body = &trimmed[indent..];
+        if body.contains('\t')
+            || body.contains('|')
+            || body.contains('│')
+            || body.contains('{')
+            || body.contains('}')
+        {
+            return None;
+        }
+        // Reject indented continuation rows (column 0 must start flush with header col 0).
+        if body.starts_with(' ') {
+            return None;
+        }
+        body_slices.push((lines[idx].line_no, body));
+        idx += 1;
+    }
+
+    if body_slices.len() < MIN_WHITESPACE_ROWS {
+        return None;
+    }
+
+    let mut all_lines: Vec<&str> = Vec::with_capacity(body_slices.len() + 1);
+    all_lines.push(header_body);
+    all_lines.extend(body_slices.iter().map(|(_, s)| *s));
+    let cuts = find_gutter_cuts(&all_lines, &spans)?;
+    let headers = slice_by_gutter_cuts(header_body, &cuts)?;
+    if headers.len() != ncols || headers.iter().any(|h| h.is_empty()) {
+        return None;
+    }
+
+    let mut rows = Vec::with_capacity(body_slices.len());
+    for (line_no, body) in body_slices {
+        let cells = slice_by_gutter_cuts(body, &cuts)?;
+        if cells.len() != ncols
+            || cells[0].is_empty()
+            || cells.iter().filter(|c| !c.is_empty()).count() < 2
+        {
+            return None;
+        }
+        rows.push(ParsedRow { line_no, cells });
+    }
+
+    let footers = collect_footers(&lines[idx..], &[])?;
+    Some(ParsedTable {
+        kind: TableKind::WhitespaceAligned,
+        titles: Vec::new(),
+        headers,
+        col_types: None,
+        rows,
+        footers,
+    })
+}
+
 // ---------------------------------------------------------------------------
-// Tier 1 & Tier 2 rendering
+// Bijective prefix-aware column planning, Tier 1 & Anomaly-Aware Tier 2
 // ---------------------------------------------------------------------------
+
+fn utf8_lcp<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut len = 0usize;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        len += ca.len_utf8();
+    }
+    &a[..len]
+}
+
+fn trim_mid_number_prefix<'a>(prefix: &'a str, rows: &[ParsedRow<'_>], col: usize) -> &'a str {
+    let splits_number = prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        && rows.iter().any(|r| {
+            r.cells[col]
+                .as_bytes()
+                .get(prefix.len())
+                .is_some_and(u8::is_ascii_digit)
+        });
+    if splits_number {
+        prefix.trim_end_matches(|c: char| c.is_ascii_digit())
+    } else {
+        prefix
+    }
+}
+
+fn plan_table_col_mode<'a>(rows: &[ParsedRow<'a>], col: usize) -> TableColMode<'a> {
+    let base = plan_column_mode(rows, col);
+    if !matches!(base, ColMode::Plain) {
+        return TableColMode::Base(base);
+    }
+    let mut prefix: &str = rows[0].cells[col].as_ref();
+    if prefix.len() < MIN_TABLE_PREFIX_LEN {
+        return TableColMode::Base(ColMode::Plain);
+    }
+    for row in &rows[1..] {
+        prefix = utf8_lcp(prefix, row.cells[col].as_ref());
+        if prefix.len() < MIN_TABLE_PREFIX_LEN {
+            return TableColMode::Base(ColMode::Plain);
+        }
+    }
+    prefix = trim_mid_number_prefix(prefix, rows, col);
+    if prefix.len() < MIN_TABLE_PREFIX_LEN {
+        return TableColMode::Base(ColMode::Plain);
+    }
+    let esc_len = escape_cell(prefix).len();
+    // Require strict savings over header `^=PREFIX` (2 + esc_len) and legend `, col^=P prefix` (15) + margin.
+    if rows.len().saturating_mul(esc_len) > esc_len + 22 {
+        let cow = match &rows[0].cells[col] {
+            Cow::Borrowed(s) => Cow::Borrowed(&s[..prefix.len()]),
+            Cow::Owned(_) => Cow::Owned(prefix.to_owned()),
+        };
+        TableColMode::Prefix(cow)
+    } else {
+        TableColMode::Base(ColMode::Plain)
+    }
+}
+
+fn escape_table_col_name(s: &str) -> Cow<'_, str> {
+    if !s
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?' | b'^'))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '=' => out.push_str("\\="),
+            '?' => out.push_str("\\?"),
+            '^' => out.push_str("\\^"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn write_table_cols_header(headers: &[Cow<'_, str>], modes: &[TableColMode<'_>], out: &mut String) {
+    out.push_str("cols: ");
+    for (c, name) in headers.iter().enumerate() {
+        if c > 0 {
+            out.push('\t');
+        }
+        out.push_str(&escape_table_col_name(name));
+        match &modes[c] {
+            TableColMode::Base(ColMode::Plain) => {}
+            TableColMode::Base(ColMode::Constant(val)) => {
+                out.push('=');
+                out.push_str(&escape_cell(val));
+            }
+            TableColMode::Base(ColMode::Default(val)) => {
+                out.push_str("?=");
+                out.push_str(&escape_cell(val));
+            }
+            TableColMode::Prefix(prefix) => {
+                out.push_str("^=");
+                out.push_str(&escape_cell(prefix));
+            }
+        }
+    }
+    out.push('\n');
+}
+
+fn decode_table_col_spec(spec: &str) -> Option<(Cow<'_, str>, TableColMode<'_>)> {
+    if !spec
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?' | b'^'))
+    {
+        return Some((Cow::Borrowed(spec), TableColMode::Base(ColMode::Plain)));
+    }
+    let mut name = String::with_capacity(spec.len());
+    let mut chars = spec.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next()?.1 {
+                '\\' => name.push('\\'),
+                't' => name.push('\t'),
+                'n' => name.push('\n'),
+                'r' => name.push('\r'),
+                '=' => name.push('='),
+                '?' => name.push('?'),
+                '^' => name.push('^'),
+                _ => return None,
+            },
+            '=' => {
+                let val = unescape_cell(&spec[idx + 1..])?;
+                return Some((Cow::Owned(name), TableColMode::Base(ColMode::Constant(val))));
+            }
+            '?' => {
+                let rest = spec[idx + 1..].strip_prefix('=')?;
+                let val = unescape_cell(rest)?;
+                return Some((Cow::Owned(name), TableColMode::Base(ColMode::Default(val))));
+            }
+            '^' => {
+                let rest = spec[idx + 1..].strip_prefix('=')?;
+                let prefix = unescape_cell(rest)?;
+                if prefix.is_empty() {
+                    return None;
+                }
+                return Some((Cow::Owned(name), TableColMode::Prefix(prefix)));
+            }
+            '\t' | '\n' | '\r' => return None,
+            other => name.push(other),
+        }
+    }
+    Some((Cow::Owned(name), TableColMode::Base(ColMode::Plain)))
+}
+
+fn encode_table_row(
+    cells: &[Cow<'_, str>],
+    varying: &[usize],
+    modes: &[TableColMode<'_>],
+    out: &mut String,
+) {
+    for (i, &c) in varying.iter().enumerate() {
+        if i > 0 {
+            out.push('\t');
+        }
+        let cell = cells[c].as_ref();
+        match &modes[c] {
+            TableColMode::Base(ColMode::Plain) => out.push_str(&escape_cell(cell)),
+            TableColMode::Base(ColMode::Default(default_val)) => {
+                if cell == default_val.as_ref() {
+                    out.push('.');
+                } else if cell == "." {
+                    out.push_str("\\.");
+                } else {
+                    out.push_str(&escape_cell(cell));
+                }
+            }
+            TableColMode::Prefix(prefix) => {
+                let suffix = cell.strip_prefix(prefix.as_ref()).unwrap_or(cell);
+                out.push_str(&escape_cell(suffix));
+            }
+            TableColMode::Base(ColMode::Constant(_)) => {
+                unreachable!("constant columns are omitted from rows")
+            }
+        }
+    }
+}
+
+fn decode_table_rows<'a, I: Iterator<Item = &'a str>>(
+    lines: &mut I,
+    row_count: usize,
+    modes: &[TableColMode<'a>],
+    has_varying: bool,
+) -> Option<Vec<Vec<Cow<'a, str>>>> {
+    let mut rows = Vec::with_capacity(row_count);
+    if !has_varying {
+        let const_row: Vec<Cow<'_, str>> = modes
+            .iter()
+            .map(|m| match m {
+                TableColMode::Base(ColMode::Constant(v)) => v.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        for _ in 0..row_count {
+            rows.push(const_row.clone());
+        }
+        return Some(rows);
+    }
+    for _ in 0..row_count {
+        let line = lines.next()?;
+        let mut parts = line.split('\t');
+        let mut full_row = Vec::with_capacity(modes.len());
+        for mode in modes {
+            match mode {
+                TableColMode::Base(ColMode::Constant(val)) => full_row.push(val.clone()),
+                TableColMode::Base(ColMode::Plain) => {
+                    full_row.push(unescape_cell(parts.next()?)?);
+                }
+                TableColMode::Base(ColMode::Default(default_val)) => {
+                    let part = parts.next()?;
+                    if part == "." {
+                        full_row.push(default_val.clone());
+                    } else if part == "\\." {
+                        full_row.push(Cow::Borrowed("."));
+                    } else {
+                        full_row.push(unescape_cell(part)?);
+                    }
+                }
+                TableColMode::Prefix(prefix) => {
+                    let suffix = unescape_cell(parts.next()?)?;
+                    let mut full = String::with_capacity(prefix.len() + suffix.len());
+                    full.push_str(prefix);
+                    full.push_str(&suffix);
+                    full_row.push(Cow::Owned(full));
+                }
+            }
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        rows.push(full_row);
+    }
+    Some(rows)
+}
 
 fn legend_suffix(
     has_tsv: bool,
     has_types: bool,
     has_const: bool,
     has_default: bool,
-) -> &'static str {
-    match (has_tsv, has_types, has_const, has_default) {
-        (false, false, false, false) => "",
-        (false, false, false, true) => "; col?=V default (.=V)",
-        (false, false, true, false) => "; col=V const",
-        (false, false, true, true) => "; col=V const, col?=V default (.=V)",
-        (false, true, false, false) => ", typed",
-        (false, true, false, true) => ", typed; col?=V default (.=V)",
-        (false, true, true, false) => ", typed; col=V const",
-        (false, true, true, true) => ", typed; col=V const, col?=V default (.=V)",
-        (true, false, false, false) => ", TSV",
-        (true, false, false, true) => ", TSV; col?=V default (.=V)",
-        (true, false, true, false) => ", TSV; col=V const",
-        (true, false, true, true) => ", TSV; col=V const, col?=V default (.=V)",
-        (true, true, false, false) => ", TSV, typed",
-        (true, true, false, true) => ", TSV, typed; col?=V default (.=V)",
-        (true, true, true, false) => ", TSV, typed; col=V const",
-        (true, true, true, true) => ", TSV, typed; col=V const, col?=V default (.=V)",
+    has_prefix: bool,
+) -> String {
+    let mut out = String::new();
+    if has_tsv {
+        out.push_str(", TSV");
     }
+    if has_types {
+        out.push_str(", typed");
+    }
+    let mut first_note = true;
+    let mut push_note = |note: &str| {
+        out.push_str(if first_note { "; " } else { ", " });
+        first_note = false;
+        out.push_str(note);
+    };
+    if has_const {
+        push_note("col=V const");
+    }
+    if has_default {
+        push_note("col?=V default (.=V)");
+    }
+    if has_prefix {
+        push_note("col^=P prefix");
+    }
+    out
 }
 
-fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
+fn compile_table<'a>(table: &'a ParsedTable<'a>) -> CompiledTable<'a> {
     let ncols = table.headers.len();
-    let modes: Vec<ColMode<'_>> = (0..ncols)
-        .map(|c| plan_column_mode(&table.rows, c))
+    let modes: Vec<TableColMode<'a>> = (0..ncols)
+        .map(|c| plan_table_col_mode(&table.rows, c))
         .collect();
     let varying: Vec<usize> = (0..ncols)
-        .filter(|&c| !matches!(modes[c], ColMode::Constant(_)))
+        .filter(|&c| !matches!(modes[c], TableColMode::Base(ColMode::Constant(_))))
         .collect();
-    let has_const = modes.iter().any(|m| matches!(m, ColMode::Constant(_)));
-    let has_default = modes.iter().any(|m| matches!(m, ColMode::Default(_)));
+    let has_const = modes
+        .iter()
+        .any(|m| matches!(m, TableColMode::Base(ColMode::Constant(_))));
+    let has_default = modes
+        .iter()
+        .any(|m| matches!(m, TableColMode::Base(ColMode::Default(_))));
+    let has_prefix = modes.iter().any(|m| matches!(m, TableColMode::Prefix(_)));
     let has_types = table.col_types.is_some();
 
     let est_prefix = table.titles.iter().map(|t| t.len() + 8).sum::<usize>()
@@ -1652,9 +2389,9 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
         + modes
             .iter()
             .map(|m| match m {
-                ColMode::Plain => 0,
-                ColMode::Constant(v) => v.len() + 1,
-                ColMode::Default(v) => v.len() + 2,
+                TableColMode::Base(ColMode::Plain) => 0,
+                TableColMode::Base(ColMode::Constant(v)) => v.len() + 1,
+                TableColMode::Base(ColMode::Default(v)) | TableColMode::Prefix(v) => v.len() + 2,
             })
             .sum::<usize>()
         + table
@@ -1667,7 +2404,7 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
         prefix_block.push_str(&escape_cell(title));
         prefix_block.push('\n');
     }
-    write_cols_header(&table.headers, &modes, &mut prefix_block);
+    write_table_cols_header(&table.headers, &modes, &mut prefix_block);
     if let Some(types) = &table.col_types {
         prefix_block.push_str("types: ");
         for (c, ty) in types.iter().enumerate() {
@@ -1688,7 +2425,7 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
             .map(|row| {
                 let est: usize = varying.iter().map(|&c| row.cells[c].len() + 1).sum();
                 let mut line = String::with_capacity(est);
-                encode_tsv_row(&row.cells, &varying, &modes, &mut line);
+                encode_table_row(&row.cells, &varying, &modes, &mut line);
                 line
             })
             .collect()
@@ -1702,9 +2439,11 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
     }
 
     CompiledTable {
+        modes,
         varying,
         has_const,
         has_default,
+        has_prefix,
         has_types,
         prefix_block,
         encoded_rows,
@@ -1712,13 +2451,14 @@ fn compile_table(table: &ParsedTable<'_>) -> CompiledTable {
     }
 }
 
-fn render_tier1(table: &ParsedTable<'_>, compiled: &CompiledTable) -> String {
+fn render_tier1(table: &ParsedTable<'_>, compiled: &CompiledTable<'_>) -> String {
     let has_tsv = !compiled.varying.is_empty();
     let suffix = legend_suffix(
         has_tsv,
         compiled.has_types,
         compiled.has_const,
         compiled.has_default,
+        compiled.has_prefix,
     );
     let rows_bytes: usize = compiled.encoded_rows.iter().map(|r| r.len() + 1).sum();
     let legend_cap = "[table:  rows]\n".len() + decimal_digits(table.rows.len()) + suffix.len();
@@ -1735,9 +2475,286 @@ fn render_tier1(table: &ParsedTable<'_>, compiled: &CompiledTable) -> String {
     out
 }
 
+fn is_status_header(header: &str) -> bool {
+    any_eq_ascii_ci(
+        header.trim(),
+        &[
+            "status",
+            "state",
+            "health",
+            "result",
+            "level",
+            "severity",
+            "phase",
+            "conclusion",
+            "condition",
+            "ready",
+            "outcome",
+            "exit",
+            "code",
+        ],
+    )
+}
+
+fn is_healthy_token(val: &str) -> bool {
+    any_eq_ascii_ci(
+        val.trim(),
+        &[
+            "running",
+            "healthy",
+            "ok",
+            "active",
+            "pass",
+            "passed",
+            "ready",
+            "success",
+            "succeeded",
+            "true",
+            "up",
+            "open",
+            "online",
+            "normal",
+            "completed",
+            "200",
+        ],
+    )
+}
+
+fn is_status_anomaly_value(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if any_eq_ascii_ci(
+        t,
+        &[
+            "error",
+            "err",
+            "fail",
+            "failed",
+            "failing",
+            "failure",
+            "fatal",
+            "panic",
+            "critical",
+            "crit",
+            "crash",
+            "crashloopbackoff",
+            "oomkilled",
+            "imagepullbackoff",
+            "errimagepull",
+            "createcontainerconfigerror",
+            "evicted",
+            "unhealthy",
+            "degraded",
+            "warn",
+            "warning",
+            "timeout",
+            "timed_out",
+            "down",
+            "dead",
+            "broken",
+            "aborted",
+            "killed",
+            "rejected",
+            "denied",
+            "blocked",
+            "unready",
+            "notready",
+            "terminated",
+            "exited",
+            "stopped",
+            "pending",
+            "unknown",
+            "false",
+        ],
+    ) {
+        return true;
+    }
+    // Kubernetes READY `0/N` (e.g., `0/1`, `0/2`) or HTTP 5xx status code.
+    if let Some(rest) = t.strip_prefix("0/")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if t.len() == 3 && t.starts_with('5') && t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Docker `Exited (1) ...` or `Restarting ...` or `Unhealthy`.
+    starts_with_ignore_ascii_case(t, "exited (")
+        || starts_with_ignore_ascii_case(t, "restarting")
+        || starts_with_ignore_ascii_case(t, "err")
+        || starts_with_ignore_ascii_case(t, "fail")
+}
+
+fn is_strong_anomaly_value(val: &str) -> bool {
+    let t = val.trim();
+    any_eq_ascii_ci(
+        t,
+        &[
+            "error",
+            "failed",
+            "failing",
+            "fatal",
+            "panic",
+            "critical",
+            "crashloopbackoff",
+            "oomkilled",
+            "imagepullbackoff",
+            "errimagepull",
+            "createcontainerconfigerror",
+            "evicted",
+            "degraded",
+            "unhealthy",
+            "timeout",
+        ],
+    )
+}
+
+/// Collect anomaly row indices in priority order: first one representative per
+/// distinct `(col, anomaly_value)` pair, then additional anomalies alternating
+/// earliest and latest up to `MAX_TIER2_ANOMALIES`.
+fn prioritized_anomaly_rows(table: &ParsedTable<'_>, modes: &[TableColMode<'_>]) -> Vec<usize> {
+    let n = table.rows.len();
+    let ncols = table.headers.len();
+
+    let status_cols: Vec<bool> = (0..ncols)
+        .map(|c| {
+            is_status_header(&table.headers[c])
+                || matches!(&modes[c], TableColMode::Base(ColMode::Default(d)) if is_healthy_token(d))
+        })
+        .collect();
+
+    // Frequency table for non-status strong-anomaly checks so routine columns never trigger.
+    let mut strong_counts: Vec<HashMap<&str, usize>> = (0..ncols).map(|_| HashMap::new()).collect();
+    for row in &table.rows {
+        for (c, cell) in row.cells.iter().enumerate() {
+            if !status_cols[c] && is_strong_anomaly_value(cell) {
+                *strong_counts[c].entry(cell.trim()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut tagged: Vec<(usize, (usize, &str))> = Vec::new();
+    for (row_idx, row) in table.rows.iter().enumerate() {
+        let mut found: Option<(usize, &str)> = None;
+        for (c, cell) in row.cells.iter().enumerate() {
+            let trimmed = cell.trim();
+            if status_cols[c] {
+                let is_default = matches!(
+                    &modes[c],
+                    TableColMode::Base(ColMode::Default(d)) if d.as_ref() == cell.as_ref()
+                );
+                if !is_default && is_status_anomaly_value(trimmed) {
+                    found = Some((c, trimmed));
+                    break;
+                }
+            } else if is_strong_anomaly_value(trimmed)
+                && strong_counts[c]
+                    .get(trimmed)
+                    .is_some_and(|&cnt| cnt.saturating_mul(10) < n.saturating_mul(3))
+            {
+                found = Some((c, trimmed));
+                break;
+            }
+        }
+        if let Some(sig) = found {
+            tagged.push((row_idx, sig));
+        }
+    }
+
+    if tagged.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Represent every distinct `(col, value)` anomaly category first.
+    let mut seen_sigs: HashSet<(usize, &str)> = HashSet::new();
+    let mut chosen: Vec<usize> = Vec::with_capacity(MAX_TIER2_ANOMALIES);
+    let mut used = vec![false; tagged.len()];
+    for (pos, &(row_idx, sig)) in tagged.iter().enumerate() {
+        if seen_sigs.insert(sig) {
+            chosen.push(row_idx);
+            used[pos] = true;
+            if chosen.len() >= MAX_TIER2_ANOMALIES {
+                return chosen;
+            }
+        }
+    }
+
+    // 2. Fill remaining anomaly slots alternating earliest and latest occurrences.
+    let mut lo = 0usize;
+    let mut hi = tagged.len();
+    let mut take_front = true;
+    while chosen.len() < MAX_TIER2_ANOMALIES && lo < hi {
+        if take_front {
+            while lo < hi && used[lo] {
+                lo += 1;
+            }
+            if lo < hi {
+                chosen.push(tagged[lo].0);
+                used[lo] = true;
+                lo += 1;
+            }
+        } else {
+            while lo < hi && used[hi - 1] {
+                hi -= 1;
+            }
+            if lo < hi {
+                hi -= 1;
+                chosen.push(tagged[hi].0);
+                used[hi] = true;
+            }
+        }
+        take_front = !take_front;
+    }
+    chosen
+}
+
+fn tier2_size_for_kept(
+    table: &ParsedTable<'_>,
+    compiled: &CompiledTable<'_>,
+    suffix_len: usize,
+    kept: &[usize],
+) -> usize {
+    let n = table.rows.len();
+    let shown = kept.len();
+    let legend_len = "[table preview:  of  rows]\n".len()
+        + decimal_digits(shown)
+        + decimal_digits(n)
+        + suffix_len;
+    let mut total = legend_len + compiled.prefix_block.len() + compiled.footer_block.len();
+    let mut prev: Option<usize> = None;
+    for &idx in kept {
+        if let Some(p) = prev
+            && idx > p + 1
+        {
+            let omitted = idx - p - 1;
+            total += elision_line_len(
+                omitted,
+                table.rows[p + 1].line_no,
+                table.rows[idx - 1].line_no,
+            );
+        }
+        total += compiled.encoded_rows[idx].len() + 1;
+        prev = Some(idx);
+    }
+    if let Some(last) = prev
+        && last + 1 < n
+    {
+        let omitted = n - 1 - last;
+        total += elision_line_len(
+            omitted,
+            table.rows[last + 1].line_no,
+            table.rows[n - 1].line_no,
+        );
+    }
+    total
+}
+
 fn render_tier2(
     table: &ParsedTable<'_>,
-    compiled: &CompiledTable,
+    compiled: &CompiledTable<'_>,
     budget: usize,
 ) -> Option<String> {
     let n = table.rows.len();
@@ -1750,85 +2767,107 @@ fn render_tier2(
         compiled.has_types,
         compiled.has_const,
         compiled.has_default,
+        compiled.has_prefix,
     );
-    let fixed_bytes = compiled.prefix_block.len() + compiled.footer_block.len();
-
-    let total_for = |head_k: usize, tail_m: usize, head_bytes: usize, tail_bytes: usize| -> usize {
-        let shown = head_k + tail_m;
-        let omitted = n - shown;
-        let first_line = table.rows[head_k].line_no;
-        let last_line = table.rows[n - tail_m - 1].line_no;
-        let legend_len = "[table preview:  of  rows]\n".len()
-            + decimal_digits(shown)
-            + decimal_digits(n)
-            + suffix.len();
-        let elision_len = elision_line_len(omitted, first_line, last_line);
-        legend_len + fixed_bytes + head_bytes + elision_len + tail_bytes
-    };
 
     // Start with (1 head, 1 tail) if it fits, else (1 head, 0 tail).
-    let row0_bytes = compiled.encoded_rows[0].len() + 1;
-    let last_row_bytes = compiled.encoded_rows[n - 1].len() + 1;
-
-    let (mut head_k, mut tail_m, mut head_bytes, mut tail_bytes) =
-        if n >= 3 && total_for(1, 1, row0_bytes, last_row_bytes) <= budget {
-            (1, 1, row0_bytes, last_row_bytes)
-        } else if total_for(1, 0, row0_bytes, 0) <= budget {
-            (1, 0, row0_bytes, 0)
+    let mut kept: Vec<usize> =
+        if n >= 3 && tier2_size_for_kept(table, compiled, suffix.len(), &[0, n - 1]) <= budget {
+            vec![0, n - 1]
+        } else if tier2_size_for_kept(table, compiled, suffix.len(), &[0]) <= budget {
+            vec![0]
         } else {
             return None;
         };
 
-    // Greedily grow head and tail in ~2:1 ratio while keeping >= 1 row omitted.
-    while head_k + tail_m + 1 < n {
-        let prefer_head = head_k <= tail_m * 2;
-        let next_head_bytes = compiled.encoded_rows[head_k].len() + 1;
-        let next_tail_bytes = compiled.encoded_rows[n - tail_m - 1].len() + 1;
-
-        let try_head = |hk: usize, tm: usize, hb: usize, tb: usize| {
-            total_for(hk + 1, tm, hb + next_head_bytes, tb) <= budget
+    let try_insert = |kept: &mut Vec<usize>, idx: usize| -> bool {
+        if kept.len() + 1 >= n {
+            return false;
+        }
+        let Err(pos) = kept.binary_search(&idx) else {
+            return true;
         };
-        let try_tail = |hk: usize, tm: usize, hb: usize, tb: usize| {
-            total_for(hk, tm + 1, hb, tb + next_tail_bytes) <= budget
-        };
+        kept.insert(pos, idx);
+        if tier2_size_for_kept(table, compiled, suffix.len(), kept) <= budget {
+            true
+        } else {
+            kept.remove(pos);
+            false
+        }
+    };
 
+    // 1. Prioritize anomaly/error rows ahead of routine head/tail expansion.
+    for anomaly_idx in prioritized_anomaly_rows(table, &compiled.modes) {
+        let _ = try_insert(&mut kept, anomaly_idx);
+    }
+
+    // 2. Grow routine head (up to MAX_TIER2_HEAD) and tail (up to MAX_TIER2_TAIL) in ~2:1 ratio.
+    let max_head = MAX_TIER2_HEAD.min(n - 1);
+    let max_tail = MAX_TIER2_TAIL.min(n - 1);
+    let mut head_k = 1usize;
+    let mut tail_m = usize::from(kept.last() == Some(&(n - 1)));
+    while kept.len() + 1 < n && (head_k < max_head || tail_m < max_tail) {
+        let can_head = head_k < max_head && head_k < n - tail_m;
+        let can_tail = tail_m < max_tail && n - tail_m > head_k;
+        if !can_head && !can_tail {
+            break;
+        }
+        let prefer_head = can_head && (!can_tail || head_k <= tail_m * 2);
         if prefer_head {
-            if try_head(head_k, tail_m, head_bytes, tail_bytes) {
+            if try_insert(&mut kept, head_k) {
                 head_k += 1;
-                head_bytes += next_head_bytes;
-            } else if try_tail(head_k, tail_m, head_bytes, tail_bytes) {
+            } else if can_tail && try_insert(&mut kept, n - tail_m - 1) {
                 tail_m += 1;
-                tail_bytes += next_tail_bytes;
             } else {
                 break;
             }
-        } else if try_tail(head_k, tail_m, head_bytes, tail_bytes) {
+        } else if try_insert(&mut kept, n - tail_m - 1) {
             tail_m += 1;
-            tail_bytes += next_tail_bytes;
-        } else if try_head(head_k, tail_m, head_bytes, tail_bytes) {
+        } else if can_head && try_insert(&mut kept, head_k) {
             head_k += 1;
-            head_bytes += next_head_bytes;
         } else {
             break;
         }
     }
 
-    let shown = head_k + tail_m;
-    let omitted = n - shown;
-    let first_line = table.rows[head_k].line_no;
-    let last_line = table.rows[n - tail_m - 1].line_no;
+    let shown = kept.len();
+    if shown >= n {
+        return None;
+    }
 
-    let mut out = String::with_capacity(budget.min(fixed_bytes + head_bytes + tail_bytes + 128));
+    let final_size = tier2_size_for_kept(table, compiled, suffix.len(), &kept);
+    if final_size > budget {
+        return None;
+    }
+
+    let mut out = String::with_capacity(final_size);
     let _ = writeln!(out, "[table preview: {shown} of {n} rows{suffix}]");
     out.push_str(&compiled.prefix_block);
-    for row in &compiled.encoded_rows[..head_k] {
-        out.push_str(row);
+    let mut prev: Option<usize> = None;
+    for &idx in &kept {
+        if let Some(p) = prev
+            && idx > p + 1
+        {
+            let omitted = idx - p - 1;
+            out.push_str(&elision_line(
+                omitted,
+                table.rows[p + 1].line_no,
+                table.rows[idx - 1].line_no,
+            ));
+        }
+        out.push_str(&compiled.encoded_rows[idx]);
         out.push('\n');
+        prev = Some(idx);
     }
-    out.push_str(&elision_line(omitted, first_line, last_line));
-    for row in &compiled.encoded_rows[n - tail_m..] {
-        out.push_str(row);
-        out.push('\n');
+    if let Some(last) = prev
+        && last + 1 < n
+    {
+        let omitted = n - 1 - last;
+        out.push_str(&elision_line(
+            omitted,
+            table.rows[last + 1].line_no,
+            table.rows[n - 1].line_no,
+        ));
     }
     out.push_str(&compiled.footer_block);
 
@@ -1865,12 +2904,30 @@ fn decode_table(view: &str) -> Option<DecodedTable<'_>> {
     } else {
         false
     };
-    if !matches!(
-        rest,
-        "" | "; col=V const" | "; col?=V default (.=V)" | "; col=V const, col?=V default (.=V)"
-    ) {
-        return None;
-    }
+    let (expect_const, expect_default, expect_prefix) = if rest.is_empty() {
+        (false, false, false)
+    } else {
+        let mut notes = rest.strip_prefix("; ")?;
+        let mut c = false;
+        let mut d = false;
+        let mut p = false;
+        if let Some(after) = notes.strip_prefix("col=V const") {
+            c = true;
+            notes = after.strip_prefix(", ").unwrap_or(after);
+        }
+        if let Some(after) = notes.strip_prefix("col?=V default (.=V)") {
+            d = true;
+            notes = after.strip_prefix(", ").unwrap_or(after);
+        }
+        if let Some(after) = notes.strip_prefix("col^=P prefix") {
+            p = true;
+            notes = after;
+        }
+        if !notes.is_empty() || (!c && !d && !p) {
+            return None;
+        }
+        (c, d, p)
+    };
 
     // 2. Optional `title: ` lines
     let mut titles = Vec::new();
@@ -1890,7 +2947,7 @@ fn decode_table(view: &str) -> Option<DecodedTable<'_>> {
     let mut headers = Vec::with_capacity(8);
     let mut modes = Vec::with_capacity(8);
     for spec in cols_line.split('\t') {
-        let (name, mode) = decode_col_spec(spec)?;
+        let (name, mode) = decode_table_col_spec(spec)?;
         headers.push(name);
         modes.push(mode);
     }
@@ -1899,7 +2956,20 @@ fn decode_table(view: &str) -> Option<DecodedTable<'_>> {
         return None;
     }
 
-    let has_varying = modes.iter().any(|m| !matches!(m, ColMode::Constant(_)));
+    let has_const = modes
+        .iter()
+        .any(|m| matches!(m, TableColMode::Base(ColMode::Constant(_))));
+    let has_default = modes
+        .iter()
+        .any(|m| matches!(m, TableColMode::Base(ColMode::Default(_))));
+    let has_prefix = modes.iter().any(|m| matches!(m, TableColMode::Prefix(_)));
+    if has_const != expect_const || has_default != expect_default || has_prefix != expect_prefix {
+        return None;
+    }
+
+    let has_varying = modes
+        .iter()
+        .any(|m| !matches!(m, TableColMode::Base(ColMode::Constant(_))));
     if has_tsv != has_varying {
         return None;
     }
@@ -1920,7 +2990,7 @@ fn decode_table(view: &str) -> Option<DecodedTable<'_>> {
     };
 
     // 5. Exact `row_count` data rows
-    let rows = decode_tsv_rows(&mut lines, row_count, &modes, has_varying)?;
+    let rows = decode_table_rows(&mut lines, row_count, &modes, has_varying)?;
 
     // 6. Remaining lines are exact footers
     let mut footers = Vec::new();
@@ -2616,5 +3686,237 @@ worker-1 | 2026-11-25T10:00:06Z INFO job 42 done
 ";
         assert!(parse_table(md_truncated).is_none());
         assert!(format(md_truncated, 8192).is_none());
+    }
+
+    #[test]
+    fn prefix_hoisting_and_anomaly_priority_on_500_row_psql_table() {
+        let mut psql = String::from(
+            "  id  |   region   |  status  |        endpoint        \n\
+             ------+------------+----------+------------------------\n",
+        );
+        for i in 1..=500 {
+            let status = match i {
+                37 => "degraded",
+                214 => "failed",
+                488 => "warn",
+                _ => "healthy",
+            };
+            let _ = writeln!(
+                psql,
+                " {i:>4} | us-east-1  | {status:<8} | /v1/orders/shard-{i:03}   "
+            );
+        }
+        psql.push_str("(500 rows)\n");
+
+        // Tier 1 lossless: hoists constant `region`, default `status`, and prefix `endpoint`.
+        let tier1 = format(&psql, 32 * 1024).expect("Tier 1 lossless should compact");
+        assert!(
+            tier1.starts_with(
+                "[table: 500 rows, TSV; col=V const, col?=V default (.=V), col^=P prefix]\n"
+            ),
+            "{tier1}"
+        );
+        assert!(tier1.contains("region=us-east-1"), "{tier1}");
+        assert!(tier1.contains("status?=healthy"), "{tier1}");
+        assert!(tier1.contains("endpoint^=/v1/orders/shard-"), "{tier1}");
+        assert_bijective(&psql, &tier1);
+        assert!(
+            tier1.len() < 6_000,
+            "expected massive Tier 1 prefix savings (<6KB vs 28KB raw), got {} B",
+            tier1.len()
+        );
+
+        // Tier 2 bounded (budget 1,200 B): preserves ALL 3 middle anomalies (37, 214, 488)
+        // ahead of routine healthy rows, with exact [stdout:A-B] pointers on every gap.
+        let tier2 = format(&psql, 1_200).expect("Tier 2 bounded should compact");
+        assert!(tier2.len() <= 1_200, "len={}", tier2.len());
+        assert!(tier2.contains("37\tdegraded\t037\n"), "{tier2}");
+        assert!(tier2.contains("214\tfailed\t214\n"), "{tier2}");
+        assert!(tier2.contains("488\twarn\t488\n"), "{tier2}");
+        assert!(tier2.ends_with("(500 rows)\n"), "{tier2}");
+
+        // Verify every [stdout:A-B] pointer matches exact 1-based lines in raw stdout.
+        let raw_lines: Vec<&str> = psql.lines().collect();
+        let mut elision_count = 0usize;
+        for line in tier2.lines() {
+            if let Some(after) = line.split("[stdout:").nth(1) {
+                elision_count += 1;
+                let range = after.split(']').next().unwrap();
+                let (a, b): (usize, usize) = if let Some((x, y)) = range.split_once('-') {
+                    (x.parse().unwrap(), y.parse().unwrap())
+                } else {
+                    let v: usize = range.parse().unwrap();
+                    (v, v)
+                };
+                assert!(raw_lines[a - 1].contains("/v1/orders/shard-"));
+                assert!(raw_lines[b - 1].contains("/v1/orders/shard-"));
+            }
+        }
+        assert!(
+            elision_count >= 3,
+            "expected split gaps around anomalies:\n{tier2}"
+        );
+    }
+
+    #[test]
+    fn unicode_heavy_double_and_mixed_box_variants_round_trip() {
+        // 1. Python `rich` HEAVY_HEAD (heavy header `┃`, light body `│`, mixed `┡━╇━┩`)
+        let rich_heavy = "\
+┏━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┓
+┃ id ┃ namespace ┃ image                        ┃ status   ┃
+┡━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━┩
+│  1 │ prod-core │ ghcr.io/acme/platform/api    │ Running  │
+│  2 │ prod-core │ ghcr.io/acme/platform/web    │ Running  │
+│  3 │ prod-core │ ghcr.io/acme/platform/worker │ Failed   │
+│  4 │ prod-core │ ghcr.io/acme/platform/cron   │ Running  │
+│  5 │ prod-core │ ghcr.io/acme/platform/auth   │ Running  │
+└────┴───────────┴──────────────────────────────┴──────────┘
+";
+        let out_rh = format(rich_heavy, 8192).expect("rich HEAVY_HEAD should compact");
+        assert!(out_rh.contains("namespace=prod-core"), "{out_rh}");
+        assert!(out_rh.contains("image^=ghcr.io/acme/platform/"), "{out_rh}");
+        assert_bijective(rich_heavy, &out_rh);
+
+        // 2. Double-outer / single-inner box (`╔═╤═╗` / `║ a │ b ║` / `╠═╪═╣` / `╚═╧═╝`)
+        let double_mixed = "\
+╔════╤═══════════╤════════════════════════════╤═════════╗
+║ id │ region    │ arn                        │ state   ║
+╠════╪═══════════╪════════════════════════════╪═════════╣
+║  1 │ us-east-1 │ arn:aws:s3:::acme-prod-01  │ active  ║
+║  2 │ us-east-1 │ arn:aws:s3:::acme-prod-02  │ active  ║
+║  3 │ us-east-1 │ arn:aws:s3:::acme-prod-03  │ active  ║
+║  4 │ us-east-1 │ arn:aws:s3:::acme-prod-04  │ failed  ║
+║  5 │ us-east-1 │ arn:aws:s3:::acme-prod-05  │ active  ║
+╚════╧═══════════╧════════════════════════════╧═════════╝
+";
+        let out_dm = format(double_mixed, 8192).expect("double-outer/single-inner should compact");
+        assert!(out_dm.contains("region=us-east-1"), "{out_dm}");
+        assert!(out_dm.contains("arn^=arn:aws:s3:::acme-prod-"), "{out_dm}");
+        assert_bijective(double_mixed, &out_dm);
+
+        // 3. Heavy-outer / light-inner box (`┏━┯━┓` / `┃ a │ b ┃` / `┣━┿━┫` / `┗━┷━┛`)
+        let heavy_mixed = "\
+┏━━━━┯━━━━━━━━━━━┯━━━━━━━━━━━━┯━━━━━━━━━┓
+┃ id │ env       │ service    │ state   ┃
+┣━━━━┿━━━━━━━━━━━┿━━━━━━━━━━━━┿━━━━━━━━━┫
+┃  1 │ staging   │ auth-api   │ healthy ┃
+┃  2 │ staging   │ ledger-api │ healthy ┃
+┃  3 │ staging   │ order-api  │ healthy ┃
+┃  4 │ staging   │ search-api │ healthy ┃
+┃  5 │ staging   │ mail-api   │ warn    ┃
+┗━━━━┷━━━━━━━━━━━┷━━━━━━━━━━━━┷━━━━━━━━━┛
+";
+        let out_hm = format(heavy_mixed, 8192).expect("heavy-outer/light-inner should compact");
+        assert!(out_hm.contains("env=staging"), "{out_hm}");
+        assert_bijective(heavy_mixed, &out_hm);
+
+        // 4. Full double-line box (`╔═╦═╗` / `║ a ║ b ║` / `╠═╬═╣` / `╚═╩═╝`)
+        let double_full = "\
+╔════╦═══════════╦════════════╦═════════╗
+║ id ║ env       ║ service    ║ state   ║
+╠════╬═══════════╬════════════╬═════════╣
+║  1 ║ prod      ║ auth-api   ║ healthy ║
+║  2 ║ prod      ║ ledger-api ║ healthy ║
+║  3 ║ prod      ║ order-api  ║ healthy ║
+║  4 ║ prod      ║ search-api ║ healthy ║
+║  5 ║ prod      ║ mail-api   ║ healthy ║
+╚════╩═══════════╩════════════╩═════════╝
+";
+        let out_df = format(double_full, 8192).expect("full double box should compact");
+        assert!(out_df.contains("env=prod"), "{out_df}");
+        assert!(out_df.contains("state=healthy"), "{out_df}");
+        assert_bijective(double_full, &out_df);
+    }
+
+    #[test]
+    fn sqlite_underlined_and_wide_whitespace_cli_tables_preserve_anomalies() {
+        // 1. `sqlite3 -header -column` dashed-underline table
+        let mut sqlite = String::from(
+            "id    region     env         status    endpoint            \n\
+             ----  ---------  ----------  --------  --------------------\n",
+        );
+        for i in 1..=20 {
+            let status = if i == 11 { "error" } else { "healthy" };
+            let _ = writeln!(
+                sqlite,
+                "{i:<4}  us-west-2  production  {status:<8}  /v2/billing/node-{i:02}"
+            );
+        }
+        let parsed_sq = parse_table(&sqlite).expect("sqlite3 underlined table should parse");
+        assert_eq!(parsed_sq.kind, TableKind::SimpleUnderlined);
+        let out_sq = format(&sqlite, 8192).expect("sqlite3 underlined table should compact");
+        assert!(out_sq.contains("region=us-west-2"), "{out_sq}");
+        assert!(out_sq.contains("env=production"), "{out_sq}");
+        assert!(out_sq.contains("endpoint^=/v2/billing/node-"), "{out_sq}");
+        assert_bijective(&sqlite, &out_sq);
+
+        // 2. Wide whitespace-padded `kubectl get pods` table (40 rows, 3 anomalies in middle)
+        let mut kube = String::from(
+            "NAME                                 NAMESPACE    READY   STATUS             RESTARTS   AGE\n",
+        );
+        for i in 1..=40 {
+            let (ready, status, restarts) = match i {
+                14 => ("0/1", "CrashLoopBackOff", "9"),
+                23 => ("0/1", "OOMKilled", "4"),
+                31 => ("0/1", "ImagePullBackOff", "0"),
+                _ => ("1/1", "Running", "0"),
+            };
+            let _ = writeln!(
+                kube,
+                "payments-worker-7c9d8b5f-{i:03}         production   {ready:<5}   {status:<16}   {restarts:<8}   12d"
+            );
+        }
+        let parsed_k = parse_table(&kube).expect("kubectl whitespace table should parse");
+        assert_eq!(parsed_k.kind, TableKind::WhitespaceAligned);
+
+        let k_t1 = format(&kube, 8192).expect("kubectl Tier 1 should compact");
+        assert!(k_t1.contains("NAMESPACE=production"), "{k_t1}");
+        assert!(k_t1.contains("AGE=12d"), "{k_t1}");
+        assert!(k_t1.contains("STATUS?=Running"), "{k_t1}");
+        assert!(k_t1.contains("NAME^=payments-worker-7c9d8b5f-"), "{k_t1}");
+        assert_bijective(&kube, &k_t1);
+
+        // Tier 2 tight budget: MUST keep CrashLoopBackOff, OOMKilled, and ImagePullBackOff!
+        let k_t2 = format(&kube, 650).expect("kubectl Tier 2 should compact");
+        assert!(k_t2.len() <= 650, "len={}", k_t2.len());
+        assert!(k_t2.contains("CrashLoopBackOff"), "{k_t2}");
+        assert!(k_t2.contains("OOMKilled"), "{k_t2}");
+        assert!(k_t2.contains("ImagePullBackOff"), "{k_t2}");
+
+        // 3. `docker ps` multi-word ALL-CAPS headers with `Exited (1)` anomaly
+        let mut docker = String::from(
+            "CONTAINER ID   IMAGE                         STATUS                 NAMES\n",
+        );
+        for i in 1..=12 {
+            let status = if i == 7 {
+                "Exited (1) 2m ago"
+            } else {
+                "Up 3 days"
+            };
+            let _ = writeln!(
+                docker,
+                "a1b2c3d4e5{i:02}   ghcr.io/acme/backend/svc-{i:02}   {status:<20}   acme-svc-{i:02}"
+            );
+        }
+        let d_out = format(&docker, 8192).expect("docker ps table should compact");
+        assert!(
+            d_out.contains("IMAGE^=ghcr.io/acme/backend/svc-"),
+            "{d_out}"
+        );
+        assert!(d_out.contains("STATUS?=Up 3 days"), "{d_out}");
+        assert_bijective(&docker, &d_out);
+
+        // 4. Column name containing literal `^` escapes cleanly and round-trips;
+        //    corrupted empty prefix `col^=` fails closed.
+        assert!(
+            decode_table(
+                "[table: 4 rows, TSV; col^=P prefix]\ncols: a\tb^=\n1\t2\n3\t4\n5\t6\n7\t8\n"
+            )
+            .is_none()
+        );
+        assert!(
+            decode_table("[table: 4 rows, TSV]\ncols: a\tb^=abc\n1\t2\n3\t4\n5\t6\n7\t8\n")
+                .is_none()
+        );
     }
 }

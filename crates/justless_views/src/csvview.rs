@@ -1,19 +1,23 @@
-//! Universal zero-semantic-loss compactor for RFC 4180 CSV and TSV output.
+//! Universal zero-semantic-loss compactor for RFC 4180 CSV (comma and semicolon)
+//! and TSV output, including quoted commas, doubled quotes, and quoted multi-line cells.
 //!
 //! Two-tier output:
 //! - **Tier 1 (bijective lossless):** when the compacted table fits within
 //!   `budget`, hoists 100% constant columns into the header (`col=VAL`, omitted
-//!   from data rows) and `>= 70%` majority-default columns (`col?=VAL`, `.` on
-//!   matching rows with literal `.` escaped as `\.`), strips redundant RFC 4180
-//!   quoting into compact TSV rows, and round-trip verifies via `decode_csv`
-//!   that decoding reproduces the exact header and exact cell matrix.
+//!   from data rows), `>= 70%` majority-default columns (`col?=VAL`, `.` on
+//!   matching rows with literal `.` escaped as `\.`), and 100%-row long shared
+//!   prefixes (`col^=PREFIX`), strips redundant RFC 4180 quoting into compact
+//!   TSV rows, and round-trip verifies via `decode_csv` that decoding reproduces
+//!   the exact header and exact cell matrix.
 //! - **Tier 2 (bounded schema + summary preview):** when raw input and Tier 1
 //!   exceed `budget`, emits a concise `[CSV <rows> rows × <cols> cols · exact
-//!   data in full log]` header (or `TSV`), a per-column schema summary (inferred
-//!   type `int`/`float`/`bool`/`date`/`str`, constant/majority values, null or
-//!   empty counts, numeric `min..max` ranges, and distinct counts + top values
-//!   for low-cardinality categoricals), plus head K + tail M sample rows and an
-//!   exact 1-based `[stdout:A-B]` elision line for the omitted middle rows.
+//!   data in full log]` header (or `TSV` / `CSV;`), a per-column schema summary
+//!   (inferred type `int`/`float`/`bool`/`date`/`str`, constant/majority values,
+//!   null or empty counts, numeric `min..max` ranges, and distinct counts + top
+//!   values for low-cardinality categoricals), plus head K + tail M sample rows
+//!   with an exact 1-based `[stdout:A-B]` elision line, and surfaces any hidden
+//!   middle anomaly rows with exact `[stdout:L]` pointers when they are absent
+//!   from head and tail.
 //!
 //! Fails closed (`None`) on prose, source code, logs, JSON, CLI tables, NUL or
 //! control bytes, malformed RFC 4180 quoting, inconsistent column counts,
@@ -25,29 +29,34 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use justless_core::view_util::tabular::{
-    ColMode, ParsedRow, SourceLine, decode_col_spec, decode_tsv_row, decode_tsv_rows,
-    encode_tsv_row, has_disallowed_control_bytes, plan_column_mode, saves_enough,
-    write_cols_header,
+    ColMode, ParsedRow, escape_cell, has_disallowed_control_bytes, plan_column_mode, saves_enough,
+    unescape_cell,
 };
 use justless_core::view_util::{
     any_eq_ascii_ci, decimal_digits, row_elision_line as elision_line,
-    row_elision_line_len as elision_line_len,
+    row_elision_line_len as elision_line_len, starts_with_ascii_ci,
 };
 
 /// Largest stdout payload inspected by this module (2 MiB, matching `exec::TEXT_SHAPE_LIMIT`).
 pub const LIMIT: usize = 2 * 1024 * 1024;
-/// Reject inputs with single lines wider than this (matches `tableview::MAX_LINE_BYTES`).
+/// Reject inputs with single records wider than this (matches `tableview::MAX_LINE_BYTES`).
 const MAX_LINE_BYTES: usize = 256 * 1024;
+/// Maximum physical lines spanned by a single RFC 4180 quoted multi-line record.
+const MAX_QUOTED_RECORD_LINES: usize = 16;
 /// Minimum columns required to treat output as CSV/TSV.
 const MIN_COLS: usize = 2;
 /// Maximum columns accepted so pathological wide lines fail closed cheaply.
 const MAX_COLS: usize = 512;
 /// Minimum data rows required (excluding the header row).
 const MIN_ROWS: usize = 8;
+/// Minimum 100%-row shared string prefix length before hoisting `col^=PREFIX`.
+const MIN_CSV_PREFIX_LEN: usize = 9;
 /// Maximum head sample rows emitted in Tier 2.
 const MAX_TIER2_HEAD: usize = 8;
 /// Maximum tail sample rows emitted in Tier 2.
 const MAX_TIER2_TAIL: usize = 4;
+/// Maximum hidden middle anomaly rows surfaced in Tier 2's `notable:` block.
+const MAX_TIER2_NOTABLE: usize = 4;
 /// Maximum display characters for a value snippet inside the Tier 2 schema summary.
 const MAX_SCHEMA_VAL_CHARS: usize = 40;
 /// Cardinality threshold for enumerating top categorical values inline in Tier 2.
@@ -58,6 +67,7 @@ const MAX_TOP_VALUES: usize = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Delim {
     Comma,
+    Semicolon,
     Tab,
 }
 
@@ -65,6 +75,7 @@ impl Delim {
     fn as_byte(self) -> u8 {
         match self {
             Self::Comma => b',',
+            Self::Semicolon => b';',
             Self::Tab => b'\t',
         }
     }
@@ -72,9 +83,16 @@ impl Delim {
     fn label(self) -> &'static str {
         match self {
             Self::Comma => "CSV",
+            Self::Semicolon => "CSV;",
             Self::Tab => "TSV",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CsvColMode<'a> {
+    Base(ColMode<'a>),
+    Prefix(Cow<'a, str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +100,9 @@ struct ParsedCsv<'a> {
     delim: Delim,
     headers: Vec<Cow<'a, str>>,
     rows: Vec<ParsedRow<'a>>,
+    /// Exact 1-based physical end line number of each row (differs from `row.line_no`
+    /// only when a row contains RFC 4180 quoted newlines).
+    row_end_lines: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,10 +113,11 @@ struct DecodedCsv<'a> {
 }
 
 struct ColumnPlan<'a> {
-    modes: Vec<ColMode<'a>>,
+    modes: Vec<CsvColMode<'a>>,
     varying: Vec<usize>,
     has_const: bool,
     has_default: bool,
+    has_prefix: bool,
     cols_line: String,
 }
 
@@ -140,7 +162,7 @@ pub fn format(stdout: &str, budget: usize) -> Option<String> {
     }
 
     let csv = parse_csv(stdout)?;
-    let plan = build_column_plan(&csv);
+    let plan = build_column_plan(&csv, csv.rows.len());
 
     if let Some(tier1) = try_render_tier1(&csv, &plan, budget, stdout.len()) {
         if !verify_round_trip(&csv, &tier1) {
@@ -154,13 +176,24 @@ pub fn format(stdout: &str, budget: usize) -> Option<String> {
         return None;
     }
 
-    let tier2 = render_tier2(&csv, &plan, budget)?;
+    let tier2 = render_tier2(&csv, budget)?;
     (tier2.len() <= budget && saves_enough(tier2.len(), stdout.len())).then_some(tier2)
 }
 
 // ---------------------------------------------------------------------------
-// Strict RFC 4180 CSV & TSV parser and validation
+// Strict RFC 4180 CSV (comma & semicolon) & TSV parser and validation
 // ---------------------------------------------------------------------------
+
+struct RawRecord<'a> {
+    start_line: usize,
+    end_line: usize,
+    cells: Vec<Cow<'a, str>>,
+}
+
+fn is_outer_blank_line(s: &str) -> bool {
+    let trimmed = s.strip_suffix('\r').unwrap_or(s);
+    trimmed.is_empty() || trimmed.bytes().all(|b| b == b' ')
+}
 
 fn parse_csv(stdout: &str) -> Option<ParsedCsv<'_>> {
     // Strip a leading UTF-8 BOM (common in Excel/BI CSV exports) before
@@ -171,82 +204,273 @@ fn parse_csv(stdout: &str) -> Option<ParsedCsv<'_>> {
         return None;
     }
 
-    let raw = input.strip_suffix('\n').unwrap_or(input);
-    let line_count = raw.bytes().filter(|&b| b == b'\n').count() + 1;
-    if line_count < MIN_ROWS + 1 {
+    let raw = input
+        .strip_suffix("\r\n")
+        .or_else(|| input.strip_suffix('\n'))
+        .unwrap_or(input);
+    let total_lines = raw.bytes().filter(|&b| b == b'\n').count() + 1;
+    if total_lines < MIN_ROWS + 1 {
         return None;
     }
-    let mut lines: Vec<SourceLine<'_>> = Vec::with_capacity(line_count);
-    for (idx, piece) in raw.split('\n').enumerate() {
-        let text = piece.strip_suffix('\r').unwrap_or(piece);
-        if text.len() > MAX_LINE_BYTES {
+
+    // Skip leading blank lines (spaces only; keep `\t` intact for TSV) while
+    // tracking exact 1-based physical line numbers.
+    let mut start_byte = 0usize;
+    let mut start_line = 1usize;
+    while start_byte < raw.len() {
+        let next_nl = raw[start_byte..]
+            .find('\n')
+            .map_or(raw.len(), |off| start_byte + off);
+        let line_slice = &raw[start_byte..next_nl];
+        if !is_outer_blank_line(line_slice) {
+            break;
+        }
+        if next_nl == raw.len() {
             return None;
         }
-        lines.push(SourceLine {
-            line_no: idx + 1,
-            text,
-        });
+        start_byte = next_nl + 1;
+        start_line += 1;
     }
 
-    // Trim leading/trailing blank lines (spaces only; keep `\t` lines intact for TSV).
-    let is_outer_blank = |s: &str| s.is_empty() || s.bytes().all(|b| b == b' ');
-    let first = lines.iter().position(|l| !is_outer_blank(l.text))?;
-    let last = lines.iter().rposition(|l| !is_outer_blank(l.text))?;
-    let slice = &lines[first..=last];
-    if slice.len() < MIN_ROWS + 1 {
+    // Trim trailing blank lines.
+    let mut end_byte = raw.len();
+    while end_byte > start_byte {
+        let prev_nl = raw[start_byte..end_byte]
+            .rfind('\n')
+            .map(|off| start_byte + off);
+        let line_start = prev_nl.map_or(start_byte, |nl| nl + 1);
+        if is_outer_blank_line(&raw[line_start..end_byte]) {
+            end_byte = prev_nl.unwrap_or(start_byte);
+        } else {
+            break;
+        }
+    }
+    if end_byte <= start_byte {
         return None;
     }
+    let body = &raw[start_byte..end_byte];
+    let first_line_end = body.find('\n').unwrap_or(body.len());
+    let header_raw = body[..first_line_end]
+        .strip_suffix('\r')
+        .unwrap_or(&body[..first_line_end]);
 
-    // Reject internal blank lines (prose paragraphs, code blocks, multi-section output).
-    if slice.iter().any(|l| is_outer_blank(l.text)) {
-        return None;
-    }
-
-    let header_raw = slice[0].text;
     let has_tab = header_raw.contains('\t');
     let has_comma = header_raw.contains(',');
-    if !has_tab && !has_comma {
+    let has_semicolon = header_raw.contains(';');
+    if !has_tab && !has_comma && !has_semicolon {
         return None;
     }
 
-    // Try TSV first when the header contains tabs (TSV values often contain commas);
-    // fall back to CSV when tabs are incidental or absent.
-    if has_tab && let Some(parsed) = parse_with_delim(slice, Delim::Tab) {
+    // Try TSV first when the header contains tabs (TSV values often contain commas),
+    // then comma CSV, then semicolon CSV (European/Excel locale exports).
+    if has_tab && let Some(parsed) = parse_with_delim(body, start_line, Delim::Tab) {
         return Some(parsed);
     }
-    if has_comma {
-        return parse_with_delim(slice, Delim::Comma);
+    if has_comma && let Some(parsed) = parse_with_delim(body, start_line, Delim::Comma) {
+        return Some(parsed);
+    }
+    if has_semicolon {
+        return parse_with_delim(body, start_line, Delim::Semicolon);
     }
     None
 }
 
-fn parse_with_delim<'a>(slice: &[SourceLine<'a>], delim: Delim) -> Option<ParsedCsv<'a>> {
-    let delim_byte = delim.as_byte();
-    let headers = parse_rfc4180_line(slice[0].text, delim_byte, 0)?;
-    let ncols = headers.len();
-    if !(MIN_COLS..=MAX_COLS).contains(&ncols) {
+/// Strict RFC 4180 record-level parser supporting quoted delimiters, doubled quotes
+/// (`""`), AND quoted multi-line fields (`\n` / `\r\n` inside quotes), while tracking
+/// exact 1-based physical `start_line` and `end_line` for every record.
+fn parse_rfc4180_records<'a>(
+    body: &'a str,
+    start_line: usize,
+    delim: u8,
+) -> Option<Vec<RawRecord<'a>>> {
+    let bytes = body.as_bytes();
+    let mut records: Vec<RawRecord<'a>> = Vec::new();
+    let mut expected_cols = 0usize;
+    let mut i = 0usize;
+    let mut line_no = start_line;
+
+    while i <= bytes.len() {
+        let rec_start = i;
+        let rec_start_line = line_no;
+
+        // Reject internal blank lines between records (prose paragraphs, multi-section output).
+        let line_end = body[i..].find('\n').map_or(bytes.len(), |off| i + off);
+        if is_outer_blank_line(&body[i..line_end]) {
+            return None;
+        }
+
+        let mut fields = Vec::with_capacity(if expected_cols > 0 { expected_cols } else { 8 });
+        loop {
+            if expected_cols > 0 && fields.len() >= expected_cols {
+                return None;
+            }
+            if i - rec_start > MAX_LINE_BYTES {
+                return None;
+            }
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let mut owned: Option<String> = None;
+                let mut closed = false;
+                let mut chunk_start = i;
+                while i < bytes.len() {
+                    if i - rec_start > MAX_LINE_BYTES {
+                        return None;
+                    }
+                    match bytes[i] {
+                        b'"' => {
+                            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                                let buf = match &mut owned {
+                                    Some(s) => {
+                                        s.push_str(&body[chunk_start..i]);
+                                        s
+                                    }
+                                    None => {
+                                        let mut s = String::with_capacity((i - chunk_start) + 16);
+                                        s.push_str(&body[chunk_start..i]);
+                                        owned.insert(s)
+                                    }
+                                };
+                                buf.push('"');
+                                i += 2;
+                                chunk_start = i;
+                            } else {
+                                let cell = match owned {
+                                    Some(mut s) => {
+                                        s.push_str(&body[chunk_start..i]);
+                                        Cow::Owned(s)
+                                    }
+                                    None => Cow::Borrowed(&body[chunk_start..i]),
+                                };
+                                fields.push(cell);
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                        }
+                        b'\n' => {
+                            line_no += 1;
+                            if line_no - rec_start_line >= MAX_QUOTED_RECORD_LINES {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        _ => {
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                if i == bytes.len() {
+                    break;
+                }
+                if bytes[i] == delim {
+                    i += 1;
+                } else if bytes[i] == b'\n' {
+                    break;
+                } else if bytes[i] == b'\r'
+                    && (i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'\n'))
+                {
+                    i += 1;
+                    break;
+                } else {
+                    return None;
+                }
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != delim && bytes[i] != b'\n' {
+                    if bytes[i] == b'"' {
+                        return None;
+                    }
+                    if bytes[i] == b'\r'
+                        && (i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'\n'))
+                    {
+                        break;
+                    }
+                    i += 1;
+                    if i - rec_start > MAX_LINE_BYTES {
+                        return None;
+                    }
+                }
+                fields.push(Cow::Borrowed(&body[start..i]));
+                if i == bytes.len() {
+                    break;
+                }
+                if bytes[i] == delim {
+                    i += 1;
+                } else if bytes[i] == b'\n' {
+                    break;
+                } else if bytes[i] == b'\r'
+                    && (i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'\n'))
+                {
+                    i += 1;
+                    break;
+                } else {
+                    return None;
+                }
+            }
+        }
+
+        if expected_cols == 0 {
+            expected_cols = fields.len();
+            if !(MIN_COLS..=MAX_COLS).contains(&expected_cols) {
+                return None;
+            }
+        } else if fields.len() != expected_cols {
+            return None;
+        }
+
+        let rec_end_line = line_no;
+        records.push(RawRecord {
+            start_line: rec_start_line,
+            end_line: rec_end_line,
+            cells: fields,
+        });
+
+        if i == bytes.len() {
+            break;
+        }
+        // Advance past record-terminating `\n`.
+        debug_assert_eq!(bytes[i], b'\n');
+        i += 1;
+        line_no += 1;
+        if i == bytes.len() {
+            break;
+        }
+    }
+
+    Some(records)
+}
+
+fn parse_with_delim<'a>(body: &'a str, start_line: usize, delim: Delim) -> Option<ParsedCsv<'a>> {
+    let mut records = parse_rfc4180_records(body, start_line, delim.as_byte())?;
+    if records.len() < MIN_ROWS + 1 {
         return None;
     }
+    let header_rec = records.remove(0);
+    // Reject multi-line headers (keep headers strictly single-line identifiers).
+    if header_rec.start_line != header_rec.end_line {
+        return None;
+    }
+    let headers = header_rec.cells;
     if !is_plausible_header(&headers, delim) {
         return None;
     }
 
-    let mut rows = Vec::with_capacity(slice.len() - 1);
-    for line in &slice[1..] {
-        let cells = parse_rfc4180_line(line.text, delim_byte, ncols)?;
-        if cells.len() != ncols {
-            return None;
-        }
+    let mut rows = Vec::with_capacity(records.len());
+    let mut row_end_lines = Vec::with_capacity(records.len());
+    for rec in records {
         rows.push(ParsedRow {
-            line_no: line.line_no,
-            cells,
+            line_no: rec.start_line,
+            cells: rec.cells,
         });
+        row_end_lines.push(rec.end_line);
     }
 
     if rows.len() < MIN_ROWS {
         return None;
     }
-
     if !is_plausible_table(&headers, &rows, delim) {
         return None;
     }
@@ -255,91 +479,8 @@ fn parse_with_delim<'a>(slice: &[SourceLine<'a>], delim: Delim) -> Option<Parsed
         delim,
         headers,
         rows,
+        row_end_lines,
     })
-}
-
-/// Strict single-line RFC 4180 parser parameterized by `delim` (`b','` or `b'\t'`).
-///
-/// Rejects unclosed quotes, trailing non-delimiter text after a closing quote,
-/// and unescaped double quotes inside unquoted fields. Borrows unquoted and
-/// escape-free quoted fields directly from `line` without heap allocation.
-fn parse_rfc4180_line<'a>(
-    line: &'a str,
-    delim: u8,
-    expected_cols: usize,
-) -> Option<Vec<Cow<'a, str>>> {
-    let bytes = line.as_bytes();
-    let mut fields = Vec::with_capacity(if expected_cols > 0 { expected_cols } else { 8 });
-    let mut i = 0usize;
-    loop {
-        if expected_cols > 0 && fields.len() >= expected_cols {
-            return None;
-        }
-        if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let mut owned: Option<String> = None;
-            let mut closed = false;
-            let mut chunk_start = i;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        let buf = match &mut owned {
-                            Some(s) => {
-                                s.push_str(&line[chunk_start..i]);
-                                s
-                            }
-                            None => {
-                                let mut s = String::with_capacity((i - chunk_start) + 16);
-                                s.push_str(&line[chunk_start..i]);
-                                owned.insert(s)
-                            }
-                        };
-                        buf.push('"');
-                        i += 2;
-                        chunk_start = i;
-                    } else {
-                        let cell = match owned {
-                            Some(mut s) => {
-                                s.push_str(&line[chunk_start..i]);
-                                Cow::Owned(s)
-                            }
-                            None => Cow::Borrowed(&line[chunk_start..i]),
-                        };
-                        fields.push(cell);
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return None;
-            }
-            if i == bytes.len() {
-                break;
-            }
-            if bytes[i] != delim {
-                return None;
-            }
-            i += 1;
-        } else {
-            let start = i;
-            while i < bytes.len() && bytes[i] != delim {
-                if bytes[i] == b'"' {
-                    return None;
-                }
-                i += 1;
-            }
-            fields.push(Cow::Borrowed(&line[start..i]));
-            if i == bytes.len() {
-                break;
-            }
-            i += 1;
-        }
-    }
-    Some(fields)
 }
 
 fn has_balanced_delimiters(s: &str) -> bool {
@@ -430,7 +571,7 @@ fn is_plausible_header(headers: &[Cow<'_, str>], delim: Delim) -> bool {
         if raw.len() - t.len() > 2 {
             return false;
         }
-        if delim == Delim::Comma && raw.contains('\t') {
+        if delim != Delim::Tab && raw.contains('\t') {
             return false;
         }
         if !seen.insert(t) {
@@ -623,6 +764,31 @@ fn is_plausible_table(headers: &[Cow<'_, str>], rows: &[ParsedRow<'_>], delim: D
         return false;
     }
 
+    // Extra guard for semicolon-delimited CSV so semicolon-separated code statements fail closed.
+    if delim == Delim::Semicolon {
+        if ncols == 2 {
+            let empty_last = rows.iter().filter(|r| r.cells[1].trim().is_empty()).count();
+            if empty_last.saturating_mul(2) >= n {
+                return false;
+            }
+        }
+        let code_rows = rows
+            .iter()
+            .filter(|r| {
+                r.cells.iter().any(|c| {
+                    c.contains(" = ")
+                        || c.contains("=>")
+                        || c.contains("->")
+                        || c.contains("::")
+                        || c.contains("==")
+                })
+            })
+            .count();
+        if code_rows.saturating_mul(2) >= n {
+            return false;
+        }
+    }
+
     // Reject 2-column comma-separated English prose where rows are punctuated multi-word clauses.
     if delim == Delim::Comma && ncols == 2 {
         let prose_rows = rows
@@ -653,33 +819,310 @@ fn is_plausible_table(headers: &[Cow<'_, str>], rows: &[ParsedRow<'_>], delim: D
 // Column planning, Tier 1 bijective encoding & decoding
 // ---------------------------------------------------------------------------
 
-fn build_column_plan<'a>(csv: &ParsedCsv<'a>) -> ColumnPlan<'a> {
+fn utf8_lcp<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut len = 0usize;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        len += ca.len_utf8();
+    }
+    &a[..len]
+}
+
+fn trim_mid_number_prefix<'a>(prefix: &'a str, rows: &[ParsedRow<'_>], col: usize) -> &'a str {
+    let splits_number = prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        && rows.iter().any(|r| {
+            r.cells[col]
+                .as_bytes()
+                .get(prefix.len())
+                .is_some_and(u8::is_ascii_digit)
+        });
+    if splits_number {
+        prefix.trim_end_matches(|c: char| c.is_ascii_digit())
+    } else {
+        prefix
+    }
+}
+
+fn is_structured_csv_prefix(prefix: &str) -> bool {
+    if prefix.len() >= 16 {
+        return true;
+    }
+    if prefix
+        .bytes()
+        .any(|b| matches!(b, b'/' | b':' | b',' | b'.' | b'\\' | b'@'))
+    {
+        return true;
+    }
+    // ISO date prefix like `2026-01-01T` or `2026-01-01 `
+    let b = prefix.as_bytes();
+    b.len() >= 11
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && matches!(b[10], b'T' | b' ')
+}
+
+fn plan_csv_col_mode<'a>(
+    rows: &[ParsedRow<'a>],
+    col: usize,
+    emitted_row_count: usize,
+) -> CsvColMode<'a> {
+    let base = plan_column_mode(rows, col);
+    if !matches!(base, ColMode::Plain) {
+        return CsvColMode::Base(base);
+    }
+    let mut prefix: &str = rows[0].cells[col].as_ref();
+    if prefix.len() < MIN_CSV_PREFIX_LEN {
+        return CsvColMode::Base(ColMode::Plain);
+    }
+    for row in &rows[1..] {
+        prefix = utf8_lcp(prefix, row.cells[col].as_ref());
+        if prefix.len() < MIN_CSV_PREFIX_LEN {
+            return CsvColMode::Base(ColMode::Plain);
+        }
+    }
+    prefix = trim_mid_number_prefix(prefix, rows, col);
+    if prefix.len() < MIN_CSV_PREFIX_LEN || !is_structured_csv_prefix(prefix) {
+        return CsvColMode::Base(ColMode::Plain);
+    }
+    let esc_len = escape_cell(prefix).len();
+    if emitted_row_count.saturating_mul(esc_len) > esc_len + 22 {
+        let cow = match &rows[0].cells[col] {
+            Cow::Borrowed(s) => Cow::Borrowed(&s[..prefix.len()]),
+            Cow::Owned(_) => Cow::Owned(prefix.to_owned()),
+        };
+        CsvColMode::Prefix(cow)
+    } else {
+        CsvColMode::Base(ColMode::Plain)
+    }
+}
+
+fn escape_csv_col_name(s: &str) -> Cow<'_, str> {
+    if !s
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?' | b'^'))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '=' => out.push_str("\\="),
+            '?' => out.push_str("\\?"),
+            '^' => out.push_str("\\^"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn write_csv_cols_header(headers: &[Cow<'_, str>], modes: &[CsvColMode<'_>], out: &mut String) {
+    out.push_str("cols: ");
+    for (c, name) in headers.iter().enumerate() {
+        if c > 0 {
+            out.push('\t');
+        }
+        out.push_str(&escape_csv_col_name(name));
+        match &modes[c] {
+            CsvColMode::Base(ColMode::Plain) => {}
+            CsvColMode::Base(ColMode::Constant(val)) => {
+                out.push('=');
+                out.push_str(&escape_cell(val));
+            }
+            CsvColMode::Base(ColMode::Default(val)) => {
+                out.push_str("?=");
+                out.push_str(&escape_cell(val));
+            }
+            CsvColMode::Prefix(prefix) => {
+                out.push_str("^=");
+                out.push_str(&escape_cell(prefix));
+            }
+        }
+    }
+    out.push('\n');
+}
+
+fn decode_csv_col_spec(spec: &str) -> Option<(Cow<'_, str>, CsvColMode<'_>)> {
+    if !spec
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r' | b'=' | b'?' | b'^'))
+    {
+        return Some((Cow::Borrowed(spec), CsvColMode::Base(ColMode::Plain)));
+    }
+    let mut name = String::with_capacity(spec.len());
+    let mut chars = spec.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next()?.1 {
+                '\\' => name.push('\\'),
+                't' => name.push('\t'),
+                'n' => name.push('\n'),
+                'r' => name.push('\r'),
+                '=' => name.push('='),
+                '?' => name.push('?'),
+                '^' => name.push('^'),
+                _ => return None,
+            },
+            '=' => {
+                let val = unescape_cell(&spec[idx + 1..])?;
+                return Some((Cow::Owned(name), CsvColMode::Base(ColMode::Constant(val))));
+            }
+            '?' => {
+                let rest = spec[idx + 1..].strip_prefix('=')?;
+                let val = unescape_cell(rest)?;
+                return Some((Cow::Owned(name), CsvColMode::Base(ColMode::Default(val))));
+            }
+            '^' => {
+                let rest = spec[idx + 1..].strip_prefix('=')?;
+                let prefix = unescape_cell(rest)?;
+                if prefix.is_empty() {
+                    return None;
+                }
+                return Some((Cow::Owned(name), CsvColMode::Prefix(prefix)));
+            }
+            '\t' | '\n' | '\r' => return None,
+            other => name.push(other),
+        }
+    }
+    Some((Cow::Owned(name), CsvColMode::Base(ColMode::Plain)))
+}
+
+fn encode_csv_row_into(
+    cells: &[Cow<'_, str>],
+    varying: &[usize],
+    modes: &[CsvColMode<'_>],
+    out: &mut String,
+) {
+    for (i, &c) in varying.iter().enumerate() {
+        if i > 0 {
+            out.push('\t');
+        }
+        let cell = cells[c].as_ref();
+        match &modes[c] {
+            CsvColMode::Base(ColMode::Plain) => out.push_str(&escape_cell(cell)),
+            CsvColMode::Base(ColMode::Default(default_val)) => {
+                if cell == default_val.as_ref() {
+                    out.push('.');
+                } else if cell == "." {
+                    out.push_str("\\.");
+                } else {
+                    out.push_str(&escape_cell(cell));
+                }
+            }
+            CsvColMode::Prefix(prefix) => {
+                let suffix = cell.strip_prefix(prefix.as_ref()).unwrap_or(cell);
+                out.push_str(&escape_cell(suffix));
+            }
+            CsvColMode::Base(ColMode::Constant(_)) => {
+                unreachable!("constant columns are omitted from rows")
+            }
+        }
+    }
+}
+
+fn decode_csv_row<'a>(line: &'a str, modes: &[CsvColMode<'a>]) -> Option<Vec<Cow<'a, str>>> {
+    let mut parts = line.split('\t');
+    let mut full_row = Vec::with_capacity(modes.len());
+    for mode in modes {
+        match mode {
+            CsvColMode::Base(ColMode::Constant(val)) => full_row.push(val.clone()),
+            CsvColMode::Base(ColMode::Plain) => {
+                full_row.push(unescape_cell(parts.next()?)?);
+            }
+            CsvColMode::Base(ColMode::Default(default_val)) => {
+                let part = parts.next()?;
+                if part == "." {
+                    full_row.push(default_val.clone());
+                } else if part == "\\." {
+                    full_row.push(Cow::Borrowed("."));
+                } else {
+                    full_row.push(unescape_cell(part)?);
+                }
+            }
+            CsvColMode::Prefix(prefix) => {
+                let suffix = unescape_cell(parts.next()?)?;
+                let mut full = String::with_capacity(prefix.len() + suffix.len());
+                full.push_str(prefix);
+                full.push_str(&suffix);
+                full_row.push(Cow::Owned(full));
+            }
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(full_row)
+}
+
+fn decode_csv_rows<'a, I: Iterator<Item = &'a str>>(
+    lines: &mut I,
+    row_count: usize,
+    modes: &[CsvColMode<'a>],
+    has_varying: bool,
+) -> Option<Vec<Vec<Cow<'a, str>>>> {
+    let mut rows = Vec::with_capacity(row_count);
+    if !has_varying {
+        let const_row: Vec<Cow<'_, str>> = modes
+            .iter()
+            .map(|m| match m {
+                CsvColMode::Base(ColMode::Constant(v)) => v.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        for _ in 0..row_count {
+            rows.push(const_row.clone());
+        }
+    } else {
+        for _ in 0..row_count {
+            rows.push(decode_csv_row(lines.next()?, modes)?);
+        }
+    }
+    Some(rows)
+}
+
+fn build_column_plan<'a>(csv: &'a ParsedCsv<'a>, emitted_row_count: usize) -> ColumnPlan<'a> {
     let ncols = csv.headers.len();
-    let modes: Vec<ColMode<'a>> = (0..ncols).map(|c| plan_column_mode(&csv.rows, c)).collect();
-    let varying: Vec<usize> = (0..ncols)
-        .filter(|&c| !matches!(modes[c], ColMode::Constant(_)))
+    let modes: Vec<CsvColMode<'a>> = (0..ncols)
+        .map(|c| plan_csv_col_mode(&csv.rows, c, emitted_row_count))
         .collect();
-    let has_const = modes.iter().any(|m| matches!(m, ColMode::Constant(_)));
-    let has_default = modes.iter().any(|m| matches!(m, ColMode::Default(_)));
+    let varying: Vec<usize> = (0..ncols)
+        .filter(|&c| !matches!(modes[c], CsvColMode::Base(ColMode::Constant(_))))
+        .collect();
+    let has_const = modes
+        .iter()
+        .any(|m| matches!(m, CsvColMode::Base(ColMode::Constant(_))));
+    let has_default = modes
+        .iter()
+        .any(|m| matches!(m, CsvColMode::Base(ColMode::Default(_))));
+    let has_prefix = modes.iter().any(|m| matches!(m, CsvColMode::Prefix(_)));
 
     let est_cols_len: usize = 7
         + csv.headers.iter().map(|h| h.len() + 1).sum::<usize>()
         + modes
             .iter()
             .map(|m| match m {
-                ColMode::Plain => 0,
-                ColMode::Constant(v) => v.len() + 1,
-                ColMode::Default(v) => v.len() + 2,
+                CsvColMode::Base(ColMode::Plain) => 0,
+                CsvColMode::Base(ColMode::Constant(v)) => v.len() + 1,
+                CsvColMode::Base(ColMode::Default(v)) | CsvColMode::Prefix(v) => v.len() + 2,
             })
             .sum::<usize>();
     let mut cols_line = String::with_capacity(est_cols_len);
-    write_cols_header(&csv.headers, &modes, &mut cols_line);
+    write_csv_cols_header(&csv.headers, &modes, &mut cols_line);
 
     ColumnPlan {
         modes,
         varying,
         has_const,
         has_default,
+        has_prefix,
         cols_line,
     }
 }
@@ -687,7 +1130,7 @@ fn build_column_plan<'a>(csv: &ParsedCsv<'a>) -> ColumnPlan<'a> {
 fn encode_row(row: &ParsedRow<'_>, plan: &ColumnPlan<'_>) -> String {
     let est: usize = plan.varying.iter().map(|&c| row.cells[c].len() + 1).sum();
     let mut line = String::with_capacity(est);
-    encode_tsv_row(&row.cells, &plan.varying, &plan.modes, &mut line);
+    encode_csv_row_into(&row.cells, &plan.varying, &plan.modes, &mut line);
     line
 }
 
@@ -696,17 +1139,28 @@ fn tier1_legend_suffix(
     has_varying: bool,
     has_const: bool,
     has_default: bool,
-) -> &'static str {
-    match (delim == Delim::Comma && has_varying, has_const, has_default) {
-        (true, true, true) => " · TSV · col=V const, col?=V default (.=V)",
-        (true, true, false) => " · TSV · col=V const",
-        (true, false, true) => " · TSV · col?=V default (.=V)",
-        (true, false, false) => " · TSV",
-        (false, true, true) => " · col=V const, col?=V default (.=V)",
-        (false, true, false) => " · col=V const",
-        (false, false, true) => " · col?=V default (.=V)",
-        (false, false, false) => "",
+    has_prefix: bool,
+) -> String {
+    let mut out = String::new();
+    if delim != Delim::Tab && has_varying {
+        out.push_str(" · TSV");
     }
+    let mut first_note = true;
+    let mut push_note = |note: &str| {
+        out.push_str(if first_note { " · " } else { ", " });
+        first_note = false;
+        out.push_str(note);
+    };
+    if has_const {
+        push_note("col=V const");
+    }
+    if has_default {
+        push_note("col?=V default (.=V)");
+    }
+    if has_prefix {
+        push_note("col^=P prefix");
+    }
+    out
 }
 
 /// Attempts to render the full Tier 1 bijective lossless view, bailing out early
@@ -718,7 +1172,13 @@ fn try_render_tier1(
     raw_len: usize,
 ) -> Option<String> {
     let has_varying = !plan.varying.is_empty();
-    let suffix = tier1_legend_suffix(csv.delim, has_varying, plan.has_const, plan.has_default);
+    let suffix = tier1_legend_suffix(
+        csv.delim,
+        has_varying,
+        plan.has_const,
+        plan.has_default,
+        plan.has_prefix,
+    );
     let est_cap = if has_varying {
         raw_len.min(budget).max(plan.cols_line.len() + 96)
     } else {
@@ -738,7 +1198,7 @@ fn try_render_tier1(
     }
     if has_varying {
         for row in &csv.rows {
-            encode_tsv_row(&row.cells, &plan.varying, &plan.modes, &mut out);
+            encode_csv_row_into(&row.cells, &plan.varying, &plan.modes, &mut out);
             out.push('\n');
             if out.len() > budget {
                 return None;
@@ -751,10 +1211,12 @@ fn try_render_tier1(
 fn decode_csv(view: &str) -> Option<DecodedCsv<'_>> {
     let mut lines = view.strip_suffix('\n')?.split('\n');
 
-    // 1. Legend line: `[CSV 50 rows × 6 cols · TSV · col=V const, col?=V default (.=V)]`
+    // 1. Legend line: `[CSV 50 rows × 6 cols · TSV · col=V const, col?=V default (.=V), col^=P prefix]`
     let legend = lines.next()?;
     let inner = legend.strip_prefix('[')?.strip_suffix(']')?;
-    let (delim, rest) = if let Some(r) = inner.strip_prefix("CSV ") {
+    let (delim, rest) = if let Some(r) = inner.strip_prefix("CSV; ") {
+        (Delim::Semicolon, r)
+    } else if let Some(r) = inner.strip_prefix("CSV ") {
         (Delim::Comma, r)
     } else {
         (Delim::Tab, inner.strip_prefix("TSV ")?)
@@ -782,12 +1244,29 @@ fn decode_csv(view: &str) -> Option<DecodedCsv<'_>> {
     } else {
         false
     };
-    let (expect_const, expect_default) = match rest {
-        "" => (false, false),
-        " · col=V const" => (true, false),
-        " · col?=V default (.=V)" => (false, true),
-        " · col=V const, col?=V default (.=V)" => (true, true),
-        _ => return None,
+    let (expect_const, expect_default, expect_prefix) = if rest.is_empty() {
+        (false, false, false)
+    } else {
+        let mut notes = rest.strip_prefix(" · ")?;
+        let mut c = false;
+        let mut d = false;
+        let mut p = false;
+        if let Some(after) = notes.strip_prefix("col=V const") {
+            c = true;
+            notes = after.strip_prefix(", ").unwrap_or(after);
+        }
+        if let Some(after) = notes.strip_prefix("col?=V default (.=V)") {
+            d = true;
+            notes = after.strip_prefix(", ").unwrap_or(after);
+        }
+        if let Some(after) = notes.strip_prefix("col^=P prefix") {
+            p = true;
+            notes = after;
+        }
+        if !notes.is_empty() || (!c && !d && !p) {
+            return None;
+        }
+        (c, d, p)
     };
 
     // 2. Schema line (`cols: ...`)
@@ -795,7 +1274,7 @@ fn decode_csv(view: &str) -> Option<DecodedCsv<'_>> {
     let mut headers = Vec::with_capacity(col_count);
     let mut modes = Vec::with_capacity(col_count);
     for spec in cols_line.split('\t') {
-        let (name, mode) = decode_col_spec(spec)?;
+        let (name, mode) = decode_csv_col_spec(spec)?;
         headers.push(name);
         modes.push(mode);
     }
@@ -803,20 +1282,27 @@ fn decode_csv(view: &str) -> Option<DecodedCsv<'_>> {
         return None;
     }
 
-    let has_const = modes.iter().any(|m| matches!(m, ColMode::Constant(_)));
-    let has_default = modes.iter().any(|m| matches!(m, ColMode::Default(_)));
-    if has_const != expect_const || has_default != expect_default {
+    let has_const = modes
+        .iter()
+        .any(|m| matches!(m, CsvColMode::Base(ColMode::Constant(_))));
+    let has_default = modes
+        .iter()
+        .any(|m| matches!(m, CsvColMode::Base(ColMode::Default(_))));
+    let has_prefix = modes.iter().any(|m| matches!(m, CsvColMode::Prefix(_)));
+    if has_const != expect_const || has_default != expect_default || has_prefix != expect_prefix {
         return None;
     }
 
-    let has_varying = modes.iter().any(|m| !matches!(m, ColMode::Constant(_)));
-    let expect_tsv_flag = delim == Delim::Comma && has_varying;
+    let has_varying = modes
+        .iter()
+        .any(|m| !matches!(m, CsvColMode::Base(ColMode::Constant(_))));
+    let expect_tsv_flag = delim != Delim::Tab && has_varying;
     if has_tsv_flag != expect_tsv_flag {
         return None;
     }
 
     // 3. Exact `row_count` data rows
-    let rows = decode_tsv_rows(&mut lines, row_count, &modes, has_varying)?;
+    let rows = decode_csv_rows(&mut lines, row_count, &modes, has_varying)?;
 
     // Reject trailing garbage lines.
     if lines.next().is_some() {
@@ -1258,9 +1744,197 @@ fn format_top_values(ranked: &[(&str, usize)], limit: usize, skip_empty: bool) -
     items.join(", ")
 }
 
-fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Option<String> {
+fn is_csv_status_header(header: &str) -> bool {
+    any_eq_ascii_ci(
+        header.trim(),
+        &[
+            "status",
+            "state",
+            "health",
+            "result",
+            "level",
+            "severity",
+            "phase",
+            "conclusion",
+            "condition",
+            "outcome",
+            "error",
+            "code",
+        ],
+    )
+}
+
+fn is_csv_healthy_token(val: &str) -> bool {
+    any_eq_ascii_ci(
+        val.trim(),
+        &[
+            "running",
+            "healthy",
+            "ok",
+            "active",
+            "pass",
+            "passed",
+            "ready",
+            "success",
+            "succeeded",
+            "true",
+            "up",
+            "open",
+            "online",
+            "normal",
+            "completed",
+            "200",
+        ],
+    )
+}
+
+fn is_csv_anomaly_token(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if any_eq_ascii_ci(
+        t,
+        &[
+            "error",
+            "err",
+            "fail",
+            "failed",
+            "failing",
+            "failure",
+            "fatal",
+            "panic",
+            "critical",
+            "crit",
+            "crash",
+            "crashloopbackoff",
+            "oomkilled",
+            "imagepullbackoff",
+            "evicted",
+            "unhealthy",
+            "degraded",
+            "warn",
+            "warning",
+            "timeout",
+            "timed_out",
+            "down",
+            "aborted",
+            "killed",
+            "rejected",
+            "denied",
+            "exception",
+        ],
+    ) {
+        return true;
+    }
+    if t.len() == 3 && t.starts_with('5') && t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    starts_with_ascii_ci(t, "err") || starts_with_ascii_ci(t, "fail")
+}
+
+/// Find omitted middle rows whose anomaly `(col, value)` does not already appear
+/// in the emitted head or tail sample rows, returning up to `MAX_TIER2_NOTABLE`
+/// distinct-category rows with exact 1-based physical line ranges.
+fn hidden_middle_anomalies(
+    csv: &ParsedCsv<'_>,
+    plan: &ColumnPlan<'_>,
+    head_k: usize,
+    tail_m: usize,
+) -> Vec<usize> {
     let n = csv.rows.len();
-    if plan.varying.is_empty() || n < 2 {
+    let mid_end = n.saturating_sub(tail_m);
+    if head_k >= mid_end {
+        return Vec::new();
+    }
+    let ncols = csv.headers.len();
+    let status_cols: Vec<bool> = (0..ncols)
+        .map(|c| {
+            is_csv_status_header(&csv.headers[c])
+                || matches!(&plan.modes[c], CsvColMode::Base(ColMode::Default(d)) if is_csv_healthy_token(d))
+        })
+        .collect();
+    if !status_cols.iter().any(|&s| s) {
+        return Vec::new();
+    }
+
+    let mut seen_in_sample: HashSet<(usize, &str)> = HashSet::new();
+    let sample_indices = (0..head_k).chain(mid_end..n);
+    for idx in sample_indices {
+        let row = &csv.rows[idx];
+        for (c, cell) in row.cells.iter().enumerate() {
+            if !status_cols[c] {
+                continue;
+            }
+            let is_default = matches!(
+                &plan.modes[c],
+                CsvColMode::Base(ColMode::Default(d)) if d.as_ref() == cell.as_ref()
+            );
+            if !is_default && is_csv_anomaly_token(cell) {
+                seen_in_sample.insert((c, cell.trim()));
+            }
+        }
+    }
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(MAX_TIER2_NOTABLE);
+    for idx in head_k..mid_end {
+        let row = &csv.rows[idx];
+        let mut adds_hidden = false;
+        for (c, cell) in row.cells.iter().enumerate() {
+            if !status_cols[c] {
+                continue;
+            }
+            let is_default = matches!(
+                &plan.modes[c],
+                CsvColMode::Base(ColMode::Default(d)) if d.as_ref() == cell.as_ref()
+            );
+            if !is_default && is_csv_anomaly_token(cell) && seen_in_sample.insert((c, cell.trim()))
+            {
+                adds_hidden = true;
+            }
+        }
+        if adds_hidden {
+            chosen.push(idx);
+            if chosen.len() >= MAX_TIER2_NOTABLE {
+                break;
+            }
+        }
+    }
+    chosen
+}
+
+fn sample_header_line(has_const: bool, has_default: bool, has_prefix: bool) -> String {
+    let mut out = String::from("sample (TSV");
+    let mut first = true;
+    let mut push = |note: &str| {
+        out.push_str(if first { "; " } else { ", " });
+        first = false;
+        out.push_str(note);
+    };
+    if has_const {
+        push("col=V const");
+    }
+    if has_default {
+        push("col?=V default (.=V)");
+    }
+    if has_prefix {
+        push("col^=P prefix");
+    }
+    out.push_str("):\n");
+    out
+}
+
+fn render_tier2(csv: &ParsedCsv<'_>, budget: usize) -> Option<String> {
+    let n = csv.rows.len();
+    if n < 2 {
+        return None;
+    }
+
+    let max_head = MAX_TIER2_HEAD.min(n - 1);
+    let max_tail = MAX_TIER2_TAIL.min(n - 1);
+    let expected_sample_rows = (max_head + max_tail).min(n - 1);
+    let plan = build_column_plan(csv, expected_sample_rows);
+    if plan.varying.is_empty() {
         return None;
     }
 
@@ -1271,22 +1945,14 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
         csv.headers.len()
     );
 
-    let sample_header = match (plan.has_const, plan.has_default) {
-        (true, true) => "sample (TSV; col=V const, col?=V default (.=V)):\n",
-        (true, false) => "sample (TSV; col=V const):\n",
-        (false, true) => "sample (TSV; col?=V default (.=V)):\n",
-        (false, false) => "sample (TSV):\n",
-    };
+    let sample_header = sample_header_line(plan.has_const, plan.has_default, plan.has_prefix);
 
     // Lazily encode only the candidate head and tail sample rows, verifying every
     // encoded sample row round-trips back to its exact original cells.
-    let max_head = MAX_TIER2_HEAD.min(n - 1);
-    let max_tail = MAX_TIER2_TAIL.min(n - 1);
-
     let mut head_rows = Vec::with_capacity(max_head);
     for row in &csv.rows[..max_head] {
-        let enc = encode_row(row, plan);
-        if decode_tsv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
+        let enc = encode_row(row, &plan);
+        if decode_csv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
             return None;
         }
         head_rows.push(enc);
@@ -1294,8 +1960,8 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
 
     let mut tail_rows = Vec::with_capacity(max_tail);
     for row in &csv.rows[n - max_tail..] {
-        let enc = encode_row(row, plan);
-        if decode_tsv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
+        let enc = encode_row(row, &plan);
+        if decode_csv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
             return None;
         }
         tail_rows.push(enc);
@@ -1306,11 +1972,11 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
     let last_row_bytes = tail_rows[max_tail - 1].len() + 1;
 
     let min_elision_1_1 = if n >= 3 {
-        elision_line_len(n - 2, csv.rows[1].line_no, csv.rows[n - 2].line_no)
+        elision_line_len(n - 2, csv.rows[1].line_no, csv.row_end_lines[n - 2])
     } else {
         usize::MAX / 4
     };
-    let min_elision_1_0 = elision_line_len(n - 1, csv.rows[1].line_no, csv.rows[n - 1].line_no);
+    let min_elision_1_0 = elision_line_len(n - 1, csv.rows[1].line_no, csv.row_end_lines[n - 1]);
 
     let min_sample_1_1 = sample_prefix_len + row0_bytes + min_elision_1_1 + last_row_bytes;
     let min_sample_1_0 = sample_prefix_len + row0_bytes + min_elision_1_0;
@@ -1369,7 +2035,7 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
     let total_for = |head_k: usize, tail_m: usize, head_bytes: usize, tail_bytes: usize| -> usize {
         let omitted = n - (head_k + tail_m);
         let first_line = csv.rows[head_k].line_no;
-        let last_line = csv.rows[n - tail_m - 1].line_no;
+        let last_line = csv.row_end_lines[n - tail_m - 1];
         let elision_len = elision_line_len(omitted, first_line, last_line);
         fixed_bytes + head_bytes + elision_len + tail_bytes
     };
@@ -1428,12 +2094,53 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
 
     let omitted = n - (head_k + tail_m);
     let first_line = csv.rows[head_k].line_no;
-    let last_line = csv.rows[n - tail_m - 1].line_no;
+    let last_line = csv.row_end_lines[n - tail_m - 1];
 
-    let mut out = String::with_capacity(budget.min(fixed_bytes + head_bytes + tail_bytes + 96));
+    // Surface hidden middle anomaly rows (not already visible in head/tail) with
+    // exact 1-based `[stdout:L]` pointers when they fit inside remaining budget.
+    let base_len = total_for(head_k, tail_m, head_bytes, tail_bytes);
+    let mut notable_block = String::new();
+    let hidden = hidden_middle_anomalies(csv, &plan, head_k, tail_m);
+    if !hidden.is_empty() {
+        let mut remaining = budget.saturating_sub(base_len);
+        let title = "notable (hidden anomaly rows):\n";
+        if remaining > title.len() {
+            let mut buf = String::new();
+            for row_idx in hidden {
+                let row = &csv.rows[row_idx];
+                let enc = encode_row(row, &plan);
+                if decode_csv_row(&enc, &plan.modes).as_deref() != Some(row.cells.as_slice()) {
+                    continue;
+                }
+                let start_l = row.line_no;
+                let end_l = csv.row_end_lines[row_idx];
+                let entry = if start_l == end_l {
+                    format!("[stdout:{start_l}] {enc}\n")
+                } else {
+                    format!("[stdout:{start_l}-{end_l}] {enc}\n")
+                };
+                let needed = if buf.is_empty() {
+                    title.len() + entry.len()
+                } else {
+                    entry.len()
+                };
+                if needed <= remaining {
+                    if buf.is_empty() {
+                        buf.push_str(title);
+                        remaining -= title.len();
+                    }
+                    buf.push_str(&entry);
+                    remaining -= entry.len();
+                }
+            }
+            notable_block = buf;
+        }
+    }
+
+    let mut out = String::with_capacity(budget.min(base_len + notable_block.len() + 32));
     out.push_str(&header_line);
     out.push_str(&schema_block);
-    out.push_str(sample_header);
+    out.push_str(&sample_header);
     out.push_str(&plan.cols_line);
     for row in &head_rows[..head_k] {
         out.push_str(row);
@@ -1444,6 +2151,7 @@ fn render_tier2(csv: &ParsedCsv<'_>, plan: &ColumnPlan<'_>, budget: usize) -> Op
         out.push_str(row);
         out.push('\n');
     }
+    out.push_str(&notable_block);
 
     (out.len() <= budget).then_some(out)
 }
@@ -1893,5 +2601,163 @@ Because the client retries, the request eventually succeeds
         for (dec, orig) in decoded_q.rows.iter().zip(&parsed_q.rows) {
             assert_eq!(dec, &orig.cells);
         }
+    }
+
+    #[test]
+    fn rfc4180_quoted_multiline_cells_and_prefix_hoisting_round_trip_losslessly() {
+        // 1. Wide RFC 4180 CSV with quoted commas, doubled quotes, quoted newlines (\n and \r\n),
+        //    constant columns, majority defaults, and long URL prefix hoisting.
+        let mut csv = String::from("id,service,env,status,endpoint,notes\n");
+        for i in 1..=20 {
+            let status = if i == 9 { "error" } else { "ok" };
+            let note = match i {
+                3 => "\"line one\nline two, with comma\"",
+                9 => "\"stack: timeout\nretry \"\"3\"\" failed\"",
+                15 => "\"alpha\r\nbeta\r\ngamma\"",
+                _ => "\"clean\"",
+            };
+            let _ = writeln!(
+                csv,
+                "{i},billing-api,production,{status},https://api.acme.dev/v2/invoices/inv_{i:04},{note}"
+            );
+        }
+
+        let parsed = parse_csv(&csv).expect("quoted multi-line CSV should parse");
+        assert_eq!(parsed.rows.len(), 20);
+        assert_eq!(parsed.rows[2].cells[5], "line one\nline two, with comma");
+        assert_eq!(parsed.rows[2].line_no, 4);
+        assert_eq!(parsed.row_end_lines[2], 5);
+        assert_eq!(
+            parsed.rows[8].cells[5],
+            "stack: timeout\nretry \"3\" failed"
+        );
+        assert_eq!(parsed.rows[14].cells[5], "alpha\r\nbeta\r\ngamma");
+
+        let view = format(&csv, 8192).expect("quoted multi-line CSV should compact in Tier 1");
+        assert!(view.contains("service=billing-api"), "{view}");
+        assert!(view.contains("env=production"), "{view}");
+        assert!(view.contains("status?=ok"), "{view}");
+        assert!(
+            view.contains("endpoint^=https://api.acme.dev/v2/invoices/inv_"),
+            "{view}"
+        );
+        assert!(view.contains("col^=P prefix"), "{view}");
+        let decoded = decode_csv(&view).expect("multi-line Tier 1 CSV must decode bijectively");
+        assert_eq!(decoded.delim, Delim::Comma);
+        assert_eq!(decoded.headers, parsed.headers);
+        for (i, (dec, orig)) in decoded.rows.iter().zip(&parsed.rows).enumerate() {
+            assert_eq!(dec, &orig.cells, "row {i} mismatch");
+        }
+
+        // 2. Quoted multi-line TSV parity
+        let mut tsv = String::from("id\tregion\tstatus\tdetail\n");
+        for i in 1..=14 {
+            let detail = if i == 6 {
+                "\"row six\nsecond line\twith tab\""
+            } else {
+                "ok_record"
+            };
+            let _ = writeln!(tsv, "{i}\tus-east-1\tready\t{detail}");
+        }
+        let parsed_t = parse_csv(&tsv).expect("multi-line TSV should parse");
+        assert_eq!(parsed_t.delim, Delim::Tab);
+        assert_eq!(parsed_t.rows[5].cells[3], "row six\nsecond line\twith tab");
+        let view_t = format(&tsv, 8192).expect("multi-line TSV should compact");
+        let decoded_t = decode_csv(&view_t).expect("multi-line TSV must decode bijectively");
+        assert_eq!(decoded_t.delim, Delim::Tab);
+        for (dec, orig) in decoded_t.rows.iter().zip(&parsed_t.rows) {
+            assert_eq!(dec, &orig.cells);
+        }
+    }
+
+    #[test]
+    fn semicolon_delimited_csv_and_code_false_positive_guard() {
+        // European Excel semicolon-delimited CSV with decimal commas and quoted semicolons.
+        let mut semi = String::from("id;service;region;amount_eur;status;note\n");
+        for i in 1..=24 {
+            let status = if i == 12 { "failed" } else { "settled" };
+            let note = if i % 6 == 0 {
+                format!("\"fee; promo #{i}\"")
+            } else {
+                format!("txn_ref_2026_{i:04}")
+            };
+            let _ = writeln!(
+                semi,
+                "{i};eu-ledger;eu-central-1;{},{:02};{status};{note}",
+                10 + i,
+                (i * 7) % 100
+            );
+        }
+
+        let parsed = parse_csv(&semi).expect("semicolon CSV should parse");
+        assert_eq!(parsed.delim, Delim::Semicolon);
+        assert_eq!(parsed.rows[5].cells[5], "fee; promo #6");
+        let view = format(&semi, 8192).expect("semicolon CSV should compact");
+        assert!(view.starts_with("[CSV; 24 rows × 6 cols · TSV"), "{view}");
+        assert!(view.contains("service=eu-ledger"), "{view}");
+        assert!(view.contains("region=eu-central-1"), "{view}");
+        assert!(view.contains("status?=settled"), "{view}");
+        let decoded = decode_csv(&view).expect("semicolon CSV must decode bijectively");
+        assert_eq!(decoded.delim, Delim::Semicolon);
+        for (dec, orig) in decoded.rows.iter().zip(&parsed.rows) {
+            assert_eq!(dec, &orig.cells);
+        }
+
+        // Semicolon-separated code statements must still fail closed!
+        let mut code_semi = String::from("alpha;beta;gamma\n");
+        for i in 1..=12 {
+            let _ = writeln!(code_semi, "x = {i}; y = x + 1; z = y * 2");
+        }
+        assert!(format(&code_semi, 8192).is_none());
+    }
+
+    #[test]
+    fn tier2_surfaces_hidden_middle_anomalies_with_exact_line_pointers() {
+        // 500-row CSV where head (rows 1..=8) and tail (rows 497..=500) are ALL `status=ok`,
+        // while 3 distinct anomalies sit buried in the omitted middle (rows 137, 289, 412).
+        let mut csv = String::from("id,service,env,region,status,endpoint,latency_ms\n");
+        let regions = ["us-east-1", "eu-west-1", "us-west-2", "ap-south-1"];
+        for i in 1..=500 {
+            let status = match i {
+                137 => "FAILED",
+                289 => "TIMEOUT",
+                412 => "OOMKilled",
+                _ => "ok",
+            };
+            let _ = writeln!(
+                csv,
+                "{i},checkout-worker,production,{},{status},https://svc.internal/v1/jobs/job_{i:04},{}",
+                regions[i % 4],
+                15 + (i % 90)
+            );
+        }
+
+        let view = format(&csv, 3072).expect("500-row CSV should produce Tier 2 preview");
+        assert!(view.len() <= 3072, "len={}", view.len());
+        assert!(
+            view.contains("... 488 rows omitted [stdout:10-497] ..."),
+            "{view}"
+        );
+        assert!(view.contains("notable (hidden anomaly rows):\n"), "{view}");
+        // Header is line 1 -> row `r` is physical line `r + 1`.
+        assert!(view.contains("[stdout:138] 137\t"), "{view}");
+        assert!(view.contains("FAILED"), "{view}");
+        assert!(view.contains("[stdout:290] 289\t"), "{view}");
+        assert!(view.contains("TIMEOUT"), "{view}");
+        assert!(view.contains("[stdout:413] 412\t"), "{view}");
+        assert!(view.contains("OOMKilled"), "{view}");
+
+        let raw_lines: Vec<&str> = csv.lines().collect();
+        assert!(raw_lines[137].starts_with("137,") && raw_lines[137].contains(",FAILED,"));
+        assert!(raw_lines[289].starts_with("289,") && raw_lines[289].contains(",TIMEOUT,"));
+        assert!(raw_lines[412].starts_with("412,") && raw_lines[412].contains(",OOMKilled,"));
+
+        // Corrupted empty prefix spec must fail closed in `decode_csv`.
+        assert!(
+            decode_csv(
+                "[CSV 8 rows × 2 cols · TSV · col^=P prefix]\ncols: a\tb^=\n1\t2\n3\t4\n5\t6\n7\t8\n9\t0\n1\t2\n3\t4\n5\t6\n"
+            )
+            .is_none()
+        );
     }
 }

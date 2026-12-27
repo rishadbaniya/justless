@@ -10,18 +10,20 @@
 //! drops, and `justless log` keeps the exact bytes.
 //!
 //! Format, after one legend line:
-//! - a table is `N objects; fields: a,b=V,c?=D,d{x,y=W},e:[u,v]` followed by N rows.
+//! - a table is `N objects; fields: a,b=V,c?=D,p^"P",d{x,y=W},e:[u,v]` followed by N rows.
 //!   - `b=V` means every conforming object holds `b` with value `V` at that position.
 //!   - `c?=D` means an empty cell decodes to `D`, and `~` decodes to an absent field.
+//!   - `p^"P"` hoists a shared string prefix `"P"`; string cells `"S"` decode to `"PS"`,
+//!     non-matching strings stay `="FULL"`, and non-strings (`null`, numbers, …) stay verbatim.
 //!   - `d{...}` unpacks a nested object column (up to depth 3); present unpacked
 //!     objects render as positional tuples `(...)` with trailing empty cells omitted,
 //!     and `null` or non-conforming objects stay compact JSON.
 //!   - `e:[...]` unpacks an array-of-objects column as an inline sub-table `[ (...), ... ]`.
 //!   - A row prefixed with `!` (`!{...}`) is a verbatim outlier object (used when a
-//!     minority of <=15% of rows reorder keys or hold duplicate keys).
-//!   - Each normal row holds the cells of the varying fields separated by commas; an
-//!     empty cell is absent (or the column's `?=D` default). A field name is bare
-//!     when it is a plain identifier and a JSON string otherwise.
+//!     minority of <=15% of rows reorder keys, hold duplicate keys, or overflow schema width).
+//!   - Each normal row holds the cells of the varying fields separated by commas, with
+//!     trailing empty cells omitted; an empty cell is absent (or the column's `?=D` default).
+//!     A field name is bare when it is a plain identifier and a JSON string otherwise.
 //! - with grouping, one field is marked `@a`, and a line `@ CELL` before a run of
 //!   rows gives their shared value of that field.
 //! - an object that holds a table is shown one member per line, `KEY: VALUE` with the
@@ -41,6 +43,10 @@ const DEPTH: usize = 128;
 const EXPAND_DEPTH: usize = 4;
 /// How deep nested object columns and inline sub-tables unpack recursively.
 const MAX_UNPACK_DEPTH: usize = 3;
+/// Minimum shared string prefix length (in raw JSON inner bytes) before hoisting `^"P"`.
+const MIN_PREFIX_LEN: usize = 8;
+/// Minimum net bytes saved by a hoisted prefix column (covers the 14-byte legend note).
+const MIN_PREFIX_SAVINGS: usize = 16;
 const LEGEND_PREFIX_NOTE: &str =
     "fields are named once, NAME=VALUE holds in every row, an empty cell is an absent field";
 const LEGEND_SUFFIX: &str = "; exact JSON in the full log]";
@@ -52,6 +58,7 @@ struct LegendFlags {
     nested: bool,
     subtable: bool,
     default: bool,
+    prefix: bool,
     outlier: bool,
 }
 
@@ -60,6 +67,7 @@ impl LegendFlags {
         self.nested |= other.nested;
         self.subtable |= other.subtable;
         self.default |= other.default;
+        self.prefix |= other.prefix;
         self.outlier |= other.outlier;
     }
 
@@ -67,6 +75,7 @@ impl LegendFlags {
         usize::from(self.nested) * ", {..} nested".len()
             + usize::from(self.subtable) * ", :[..] sub-table".len()
             + usize::from(self.default) * ", ?=V default (~ absent)".len()
+            + usize::from(self.prefix) * ", ^\"..\" prefix".len()
             + usize::from(self.outlier) * ", !JSON verbatim".len()
     }
 }
@@ -101,6 +110,9 @@ impl Root {
         if flags.default {
             out.push_str(", ?=V default (~ absent)");
         }
+        if flags.prefix {
+            out.push_str(", ^\"..\" prefix");
+        }
         if flags.outlier {
             out.push_str(", !JSON verbatim");
         }
@@ -127,6 +139,7 @@ impl Root {
         rest = rest
             .strip_prefix(", ?=V default (~ absent)")
             .unwrap_or(rest);
+        rest = rest.strip_prefix(", ^\"..\" prefix").unwrap_or(rest);
         rest = rest.strip_prefix(", !JSON verbatim").unwrap_or(rest);
         (rest == LEGEND_SUFFIX).then_some(root)
     }
@@ -628,19 +641,54 @@ fn columns_from_refs<'n, 'a>(
             return None;
         }
         let absent = items.len() * keys.len() - present;
-        if keys.len() > 2 * widest || absent >= inline + items.len() {
+        let standard_ok = keys.len() <= 2 * widest && absent < inline + items.len();
+        if standard_ok {
+            let rows = member_slices
+                .iter()
+                .map(|members| Some(extract_row(&keys, members)))
+                .collect();
+            return Some(Columns {
+                keys,
+                rows,
+                conforming: items.len(),
+                inline,
+            });
+        }
+        // When optional trailing fields push `keys.len()` above `2 * widest` (e.g.
+        // 18 core rows + 2-3 rows with extra error/redirect fields), trailing empty
+        // cell trimming avoids emitting commas on the core rows. Accept the merged
+        // schema if >=60% of present cells live in shared (>=2-row) keys AND actual
+        // non-trailing absent cells stay smaller than the inline JSON.
+        let mut key_counts = vec![0usize; keys.len()];
+        let mut rows_vec = Vec::with_capacity(items.len());
+        let mut non_trailing_absent = 0usize;
+        for members in &member_slices {
+            let row = extract_row(&keys, members);
+            let last_present = row.iter().rposition(Option::is_some);
+            for (idx, cell) in row.iter().enumerate() {
+                if cell.is_some() {
+                    key_counts[idx] += 1;
+                } else if last_present.is_some_and(|last| idx < last) {
+                    non_trailing_absent += 1;
+                }
+            }
+            rows_vec.push(Some(row));
+        }
+        let shared_present: usize = key_counts.iter().filter(|&&c| c >= 2).sum();
+        if shared_present > 0
+            && shared_present.saturating_mul(5) >= present.saturating_mul(3)
+            && non_trailing_absent < inline
+        {
+            return Some(Columns {
+                keys,
+                rows: rows_vec,
+                conforming: items.len(),
+                inline,
+            });
+        }
+        if !allow_outliers || items.len() < 7 {
             return None;
         }
-        let rows = member_slices
-            .iter()
-            .map(|members| Some(extract_row(&keys, members)))
-            .collect();
-        return Some(Columns {
-            keys,
-            rows,
-            conforming: items.len(),
-            inline,
-        });
     }
 
     // Slow path: allow <=15% outliers (conforming >= 85%, i.e. conforming * 20 >= total * 17).
@@ -731,13 +779,23 @@ fn columns_from_refs<'n, 'a>(
     let mut is_conforming = vec![false; items.len()];
     let mut conforming = 0usize;
     let (mut widest, mut present) = (0usize, 0usize);
-    for &(_, _, _, _, idx) in &ranked {
+    for &(_, freq, _, _, idx) in &ranked {
         let members = member_slices[idx];
         if let Some(merged) = try_merge_keys(&keys, members) {
+            let next_widest = members.len().max(widest);
+            // Skip singleton ultra-sparse outliers once a core schema is established
+            // so they escape via `!{...}` instead of blowing up schema width.
+            if freq == 1
+                && conforming.saturating_mul(2) >= items.len()
+                && merged.len() > 2 * widest
+                && merged.len() > keys.len()
+            {
+                continue;
+            }
             keys = merged;
             is_conforming[idx] = true;
             conforming += 1;
-            widest = members.len().max(widest);
+            widest = next_widest;
             present += members.len();
         }
     }
@@ -747,7 +805,29 @@ fn columns_from_refs<'n, 'a>(
     }
     let absent = conforming * keys.len() - present;
     if keys.len() > 2 * widest || absent >= inline + conforming {
-        return None;
+        let mut key_counts = vec![0usize; keys.len()];
+        let mut non_trailing_absent = 0usize;
+        for (idx, members) in member_slices.iter().enumerate() {
+            if !is_conforming[idx] {
+                continue;
+            }
+            let row = extract_row(&keys, members);
+            let last_present = row.iter().rposition(Option::is_some);
+            for (c, cell) in row.iter().enumerate() {
+                if cell.is_some() {
+                    key_counts[c] += 1;
+                } else if last_present.is_some_and(|last| c < last) {
+                    non_trailing_absent += 1;
+                }
+            }
+        }
+        let shared_present: usize = key_counts.iter().filter(|&&c| c >= 2).sum();
+        if shared_present == 0
+            || shared_present.saturating_mul(5) < present.saturating_mul(3)
+            || non_trailing_absent >= inline
+        {
+            return None;
+        }
     }
     let rows = member_slices
         .iter()
@@ -791,6 +871,129 @@ fn format_trimmed_tuple(cells: &[Option<String>]) -> String {
     }
     out.push(')');
     out
+}
+
+/// Longest common prefix of two raw JSON string inner slices (without outer
+/// quotes), guaranteed to end on both a UTF-8 char boundary and a JSON escape
+/// token boundary (`\\`, `\"`, `\uXXXX`, etc.) so splitting and recombining
+/// reproduces the exact original raw JSON string bytes.
+fn json_string_lcp(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let limit = ab.len().min(bb.len());
+    let mut i = 0usize;
+    while i < limit {
+        if ab[i] == b'\\' {
+            if bb[i] != b'\\' || i + 1 >= limit {
+                break;
+            }
+            let esc_len = if ab[i + 1] == b'u' { 6 } else { 2 };
+            if i + esc_len > limit || ab[i..i + esc_len] != bb[i..i + esc_len] {
+                break;
+            }
+            i += esc_len;
+        } else {
+            let ca = a[i..].chars().next().unwrap();
+            let cb = b[i..].chars().next().unwrap();
+            if ca != cb {
+                break;
+            }
+            i += ca.len_utf8();
+        }
+    }
+    i
+}
+
+/// Find the byte-optimal shared JSON string prefix (length >= `MIN_PREFIX_LEN`)
+/// over `strs` (raw JSON string inner slices without outer quotes) using an
+/// O(M log M) sorted LCP monotonic stack.
+fn choose_string_prefix_inner<'a>(
+    mut strs: Vec<&'a str>,
+    header_overhead_base: usize,
+) -> Option<&'a str> {
+    let total = strs.len();
+    if total < 2 {
+        return None;
+    }
+    strs.sort_unstable();
+    let mut lcp = Vec::with_capacity(total);
+    for pair in strs.windows(2) {
+        lcp.push(json_string_lcp(pair[0], pair[1]));
+    }
+    // Sentinel 0 flushes all remaining intervals on the monotonic stack.
+    lcp.push(0);
+
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(16);
+    let mut best: Option<(usize, usize, &'a str)> = None;
+    for (i, &cur_lcp) in lcp.iter().enumerate() {
+        let mut start = i;
+        while let Some(&(top_start, top_len)) = stack.last() {
+            if top_len < cur_lcp {
+                break;
+            }
+            stack.pop();
+            if top_len >= MIN_PREFIX_LEN {
+                let matched = i - top_start + 1;
+                if matched >= 2 && matched.saturating_mul(2) >= total {
+                    let unmatched = total - matched;
+                    let header_cost = header_overhead_base + top_len;
+                    let saved = matched * top_len;
+                    if saved > header_cost + unmatched {
+                        let net = saved - header_cost - unmatched;
+                        if net >= MIN_PREFIX_SAVINGS {
+                            let prefix = &strs[top_start][..top_len];
+                            let better = match best {
+                                None => true,
+                                Some((bn, bl, bp)) => {
+                                    (net, top_len, Reverse(prefix)) > (bn, bl, Reverse(bp))
+                                }
+                            };
+                            if better {
+                                best = Some((net, top_len, prefix));
+                            }
+                        }
+                    }
+                }
+            }
+            start = top_start;
+        }
+        if cur_lcp >= MIN_PREFIX_LEN {
+            stack.push((start, cur_lcp));
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+/// Encode one raw compact JSON cell under a string prefix `prefix_inner`.
+fn encode_prefixed_cell(raw: &str, prefix_inner: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        if let Some(suffix) = inner.strip_prefix(prefix_inner) {
+            let mut out = String::with_capacity(suffix.len() + 2);
+            out.push('"');
+            out.push_str(suffix);
+            out.push('"');
+            out
+        } else {
+            let mut out = String::with_capacity(raw.len() + 1);
+            out.push('=');
+            out.push_str(raw);
+            out
+        }
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Apply `prefix_inner` to all cells of a plain column.
+fn apply_prefix_to_cells(raw_texts: &[Option<String>], prefix_inner: &str) -> Vec<Option<String>> {
+    raw_texts
+        .iter()
+        .map(|cell| {
+            cell.as_deref()
+                .map(|r| encode_prefixed_cell(r, prefix_inner))
+        })
+        .collect()
 }
 
 /// Pick a majority-default value `V` when it appears in >=50% of rows (strictly more
@@ -996,12 +1199,12 @@ fn plan_column<'n, 'a>(
     let inside_tuple = depth > 0;
 
     // Candidate 1: Plain column with majority default `?=V`.
-    if let Some((default_val, default_cells, _)) = choose_majority_default(&raw_texts, inside_tuple)
-    {
+    let plain_default = choose_majority_default(&raw_texts, inside_tuple);
+    if let Some((ref default_val, ref default_cells, _)) = plain_default {
         let mut header_suffix = String::with_capacity(2 + default_val.len());
         header_suffix.push_str("?=");
-        header_suffix.push_str(&default_val);
-        let cost = header_suffix.len() + cells_byte_len(&default_cells);
+        header_suffix.push_str(default_val);
+        let cost = header_suffix.len() + cells_byte_len(default_cells);
         if cost < best.cost {
             let flags = LegendFlags {
                 default: true,
@@ -1009,7 +1212,7 @@ fn plan_column<'n, 'a>(
             };
             best = ColumnChoice {
                 header_suffix,
-                cells: default_cells,
+                cells: default_cells.clone(),
                 group_header_suffix: String::new(),
                 group_values: if need_group {
                     raw_texts.clone()
@@ -1022,6 +1225,135 @@ fn plan_column<'n, 'a>(
                 savings_vs_plain: plain_cost - cost,
                 is_constant: false,
             };
+        }
+    }
+
+    // Candidate 1b: Plain column with shared string prefix `^"PREFIX"` (optionally
+    // combined with majority default `^"PREFIX"?=D`).
+    {
+        let mut all_strs: Vec<&str> = Vec::new();
+        for cell in &raw_texts {
+            if let Some(s) = cell
+                && s.len() >= 2
+                && s.starts_with('"')
+                && s.ends_with('"')
+            {
+                all_strs.push(&s[1..s.len() - 1]);
+            }
+        }
+        if let Some(prefix_inner) = choose_string_prefix_inner(all_strs, 3) {
+            let prefixed_cells = apply_prefix_to_cells(&raw_texts, prefix_inner);
+            let mut base_suffix = String::with_capacity(prefix_inner.len() + 3);
+            base_suffix.push_str("^\"");
+            base_suffix.push_str(prefix_inner);
+            base_suffix.push('"');
+            let base_cost = base_suffix.len() + cells_byte_len(&prefixed_cells);
+            let p_flags = LegendFlags {
+                prefix: true,
+                ..LegendFlags::default()
+            };
+            if base_cost + MIN_PREFIX_SAVINGS <= best.cost {
+                best = ColumnChoice {
+                    header_suffix: base_suffix.clone(),
+                    group_header_suffix: if need_group {
+                        base_suffix
+                    } else {
+                        String::new()
+                    },
+                    group_values: if need_group {
+                        prefixed_cells.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    cells: prefixed_cells,
+                    group_flags: p_flags,
+                    cost: base_cost,
+                    flags: p_flags,
+                    savings_vs_plain: plain_cost.saturating_sub(base_cost),
+                    is_constant: false,
+                };
+            }
+        }
+
+        // Also test prefix over `{1x default} U {non-default strings}` so a heavy
+        // default like `registry.internal/envoy:1.29` doesn't mask `registry.internal/`.
+        if let Some((ref default_val, _, _)) = plain_default {
+            let mut reduced_strs: Vec<&str> = Vec::new();
+            let default_is_str = default_val.len() >= 2
+                && default_val.starts_with('"')
+                && default_val.ends_with('"');
+            if default_is_str {
+                reduced_strs.push(&default_val[1..default_val.len() - 1]);
+            }
+            for cell in &raw_texts {
+                if let Some(s) = cell
+                    && s != default_val
+                    && s.len() >= 2
+                    && s.starts_with('"')
+                    && s.ends_with('"')
+                {
+                    reduced_strs.push(&s[1..s.len() - 1]);
+                }
+            }
+            if let Some(prefix_inner) = choose_string_prefix_inner(reduced_strs, 3) {
+                let prefixed_cells = apply_prefix_to_cells(&raw_texts, prefix_inner);
+                let prefixed_default = encode_prefixed_cell(default_val, prefix_inner);
+                let rewritten: Vec<Option<String>> = raw_texts
+                    .iter()
+                    .zip(&prefixed_cells)
+                    .map(|(orig, pref)| match (orig, pref) {
+                        (Some(o), _) if o == default_val => None,
+                        (Some(_), Some(p)) => Some(p.clone()),
+                        (None, _) => Some(String::from("~")),
+                        _ => None,
+                    })
+                    .collect();
+                let mut base_suffix = String::with_capacity(prefix_inner.len() + 3);
+                base_suffix.push_str("^\"");
+                base_suffix.push_str(prefix_inner);
+                base_suffix.push('"');
+                let mut header_suffix =
+                    String::with_capacity(base_suffix.len() + 2 + prefixed_default.len());
+                header_suffix.push_str(&base_suffix);
+                header_suffix.push_str("?=");
+                header_suffix.push_str(&prefixed_default);
+                let cost = header_suffix.len() + cells_byte_len(&rewritten);
+                let threshold = if best.flags.prefix {
+                    best.cost
+                } else {
+                    best.cost.saturating_sub(MIN_PREFIX_SAVINGS)
+                };
+                if cost < threshold {
+                    let group_flags = LegendFlags {
+                        prefix: true,
+                        ..LegendFlags::default()
+                    };
+                    let flags = LegendFlags {
+                        default: true,
+                        prefix: true,
+                        ..LegendFlags::default()
+                    };
+                    best = ColumnChoice {
+                        header_suffix,
+                        cells: rewritten,
+                        group_header_suffix: if need_group {
+                            base_suffix
+                        } else {
+                            String::new()
+                        },
+                        group_values: if need_group {
+                            prefixed_cells
+                        } else {
+                            Vec::new()
+                        },
+                        group_flags,
+                        cost,
+                        flags,
+                        savings_vs_plain: plain_cost.saturating_sub(cost),
+                        is_constant: false,
+                    };
+                }
+            }
         }
     }
 
@@ -1343,6 +1675,11 @@ fn table(
     }
     block.push('\n');
 
+    let ungrouped_varying: Vec<usize> = varying
+        .iter()
+        .copied()
+        .filter(|&c| grouped != Some(c))
+        .collect();
     let mut current: Option<Option<&str>> = None;
     let mut conf_cursor = 0usize;
     for (item_idx, row) in rows.iter().enumerate() {
@@ -1367,14 +1704,17 @@ fn table(
             }
         }
         push_spaces(&mut block, indent);
-        let mut first = true;
-        for &column in varying.iter().filter(|&&c| grouped != Some(c)) {
-            if !first {
-                block.push(',');
-            }
-            first = false;
-            if let Some(cell) = &choices[column].cells[conf_cursor] {
-                block.push_str(cell);
+        if let Some(last) = ungrouped_varying
+            .iter()
+            .rposition(|&c| choices[c].cells[conf_cursor].is_some())
+        {
+            for (idx, &column) in ungrouped_varying[..=last].iter().enumerate() {
+                if idx > 0 {
+                    block.push(',');
+                }
+                if let Some(cell) = &choices[column].cells[conf_cursor] {
+                    block.push_str(cell);
+                }
             }
         }
         block.push('\n');
@@ -1586,7 +1926,7 @@ fn header_key(text: &str) -> Option<(Cow<'_, str>, &str)> {
         return Some((Cow::Borrowed(key), &text[reader.at..]));
     }
     let end = text
-        .find([',', '=', ':', '?', '{', '}', ']'])
+        .find([',', '=', ':', '?', '{', '}', ']', '^'])
         .unwrap_or(text.len());
     let name = &text[..end];
     bare(name).then(|| {
@@ -1634,6 +1974,8 @@ struct DecodedField<'v> {
 
 enum DecodedShape<'v> {
     Plain,
+    /// Shared string prefix (raw JSON string inner bytes, without outer quotes).
+    Prefix(&'v str),
     Object(DecodedSchema<'v>),
     SubTable(DecodedSchema<'v>),
 }
@@ -1689,6 +2031,15 @@ fn parse_schema(
             (text.as_bytes().get(next) == Some(&b']')).then_some(())?;
             at = next + 1;
             DecodedShape::SubTable(sub)
+        } else if text[at..].starts_with('^') {
+            let mut reader = Reader::new(text, at + 1);
+            let raw_prefix = reader.string()?;
+            let inner = &raw_prefix[1..raw_prefix.len() - 1];
+            if inner.is_empty() {
+                return None;
+            }
+            at = reader.at;
+            DecodedShape::Prefix(inner)
         } else {
             DecodedShape::Plain
         };
@@ -1736,6 +2087,25 @@ fn decode_present_value<'v>(
 ) -> Option<(Cow<'v, str>, usize)> {
     match shape {
         DecodedShape::Plain => value_at(text, at),
+        DecodedShape::Prefix(prefix_inner) => match text.as_bytes().get(at).copied()? {
+            b'"' => {
+                let mut reader = Reader::new(text, at);
+                let raw = reader.string()?;
+                let suffix = &raw[1..raw.len() - 1];
+                let mut full = String::with_capacity(2 + prefix_inner.len() + suffix.len());
+                full.push('"');
+                full.push_str(prefix_inner);
+                full.push_str(suffix);
+                full.push('"');
+                Some((Cow::Owned(full), reader.at))
+            }
+            b'=' => {
+                let mut reader = Reader::new(text, at + 1);
+                let raw = reader.string()?;
+                Some((Cow::Borrowed(raw), reader.at))
+            }
+            _ => value_at(text, at),
+        },
         DecodedShape::Object(sub) => {
             if text.as_bytes().get(at) == Some(&b'(') {
                 decode_tuple(sub, text, at)
@@ -1928,17 +2298,40 @@ fn decode_table_into<'v>(
             continue;
         }
         cells.clear();
+        if line.is_empty() {
+            for &field_idx in &schema.varying_indices {
+                let DecodedMode::Varying { default } = &schema.fields[field_idx].mode else {
+                    unreachable!()
+                };
+                cells.push(default.clone());
+            }
+            assemble_object_into(&schema, group.as_ref(), &cells, out)?;
+            decoded_rows += 1;
+            continue;
+        }
         let mut at = 0;
         for (index, &field_idx) in schema.varying_indices.iter().enumerate() {
             if index > 0 {
+                if at == line.len() {
+                    for &rem_idx in &schema.varying_indices[index..] {
+                        let DecodedMode::Varying { default } = &schema.fields[rem_idx].mode else {
+                            unreachable!()
+                        };
+                        cells.push(default.clone());
+                    }
+                    break;
+                }
                 (line.as_bytes().get(at) == Some(&b',')).then_some(())?;
                 at += 1;
+                if at == line.len() {
+                    return None;
+                }
             }
             let field = &schema.fields[field_idx];
             let DecodedMode::Varying { default } = &field.mode else {
                 unreachable!()
             };
-            if at == line.len() || line.as_bytes()[at] == b',' {
+            if line.as_bytes()[at] == b',' {
                 cells.push(default.clone());
             } else if line.as_bytes()[at] == b'~' {
                 default.as_ref()?;
@@ -2279,7 +2672,7 @@ mod tests {
         let _grouped = assert_lossless(&text, true);
         assert!(deep.contains("metadata{name,namespace=\"prod\",uid,labels{app,tier=\"backend\",env=\"production\"}}"), "{deep}");
         assert!(
-            deep.contains("containers:[name?=\"sidecar\",image?=\"registry.internal/envoy:1.29\",imagePullPolicy=\"IfNotPresent\",ports:[containerPort?=15001,protocol=\"TCP\"]?=[()]]"),
+            deep.contains("containers:[name?=\"sidecar\",image^\"registry.internal/\"?=\"envoy:1.29\",imagePullPolicy=\"IfNotPresent\",ports:[containerPort?=15001,protocol=\"TCP\"]?=[()]]"),
             "{deep}"
         );
         assert!(
@@ -2536,6 +2929,7 @@ mod tests {
             nested: true,
             subtable: true,
             default: true,
+            prefix: true,
             outlier: true,
         });
         let valid = format!(
@@ -2570,6 +2964,16 @@ mod tests {
             format!("{base_legend}1 objects; fields: @a,@b\n@ 1\n"),
             // Stray `@` line when no field is grouped.
             valid.replacen("1,,", "@ 1\n1,,", 1),
+            // Empty string prefix `^""`.
+            format!("{base_legend}1 objects; fields: id,url^\"\"\n1,\"a\"\n"),
+            // Non-string prefix `^123`.
+            format!("{base_legend}1 objects; fields: id,url^123\n1,\"a\"\n"),
+            // Constant `=` attached to prefix shape.
+            format!("{base_legend}1 objects; fields: id,url^\"https://\"=\"a\"\n1\n"),
+            // Raw `=` escape in prefix column followed by non-string.
+            format!("{base_legend}1 objects; fields: id,url^\"https://\"\n1,=123\n"),
+            // Trailing comma on a top-level row.
+            format!("{base_legend}1 objects; fields: id,a,b\n1,\"x\",\n"),
         ];
         for damaged in damaged_cases {
             assert_eq!(decode(&damaged), None, "expected None for:\n{damaged}");
@@ -2859,5 +3263,201 @@ mod tests {
                 assert_eq!(decoded_lines, expected_lines);
             }
         }
+    }
+
+    #[test]
+    fn stripe_aws_and_linear_real_world_payloads_hoist_prefixes_and_decode_losslessly() {
+        // 1. Stripe invoices with long shared URLs, optional sparse `last_payment_error`,
+        //    and `null` vs absent fields.
+        let mut invoices = Vec::new();
+        for i in 1..=24 {
+            let status = if i == 9 || i == 19 { "open" } else { "paid" };
+            let err_field = if i == 9 || i == 19 {
+                format!(
+                    r#","last_payment_error":{{"code":"card_declined","decline_code":"insufficient_funds","charge":"ch_3Q9x2kLkdIwHu7ix{i:04}"}}"#
+                )
+            } else {
+                String::new()
+            };
+            let url = if i == 22 {
+                // Non-matching string exercises `="..."` unprefixed escape.
+                "https://legacy-billing.example.com/inv/22".to_owned()
+            } else {
+                format!("https://invoice.stripe.com/i/acct_1N9x2kLkdIwHu7ix/live_inv_{i:04}")
+            };
+            let pdf = if i == 15 {
+                "null".to_owned()
+            } else {
+                format!(
+                    r#""https://pay.stripe.com/invoice/acct_1N9x2kLkdIwHu7ix/live_inv_{i:04}/pdf""#
+                )
+            };
+            invoices.push(format!(
+                r#"{{"id":"in_1Q9x2kLkdIwHu7ix{i:04}","object":"invoice","currency":"usd","status":"{status}","amount_due":{},"hosted_invoice_url":"{url}","invoice_pdf":{pdf}{err_field}}}"#,
+                1500 + i * 100
+            ));
+        }
+        let stripe_json = format!(
+            r#"{{"object":"list","url":"/v1/invoices","has_more":true,"data":[{}]}}"#,
+            invoices.join(",")
+        );
+        let stripe_view = assert_lossless(&stripe_json, false);
+        let _stripe_grouped = assert_lossless(&stripe_json, true);
+        assert!(
+            stripe_view.contains("hosted_invoice_url^\"https://invoice.stripe.com/i/acct_1N9x2kLkdIwHu7ix/live_inv_00\""),
+            "{stripe_view}"
+        );
+        assert!(
+            stripe_view.contains("=\"https://legacy-billing.example.com/inv/22\""),
+            "{stripe_view}"
+        );
+        assert!(
+            stripe_view.contains("last_payment_error{code=\"card_declined\""),
+            "{stripe_view}"
+        );
+        assert!(
+            stripe_view.len() * 100 <= stripe_json.len() * 35,
+            "expected >=65% savings on Stripe invoices: {} -> {}\n{stripe_view}",
+            stripe_json.len(),
+            stripe_view.len()
+        );
+
+        // 2. AWS CLI `aws lambda list-functions` JSON with long ARN prefixes and optional VpcConfig.
+        let mut funcs = Vec::new();
+        for i in 1..=20 {
+            let vpc = if i % 5 == 0 {
+                format!(
+                    r#","VpcConfig":{{"SubnetIds":["subnet-0a1b2c{i:02}"],"VpcId":"vpc-09f8e7d6"}}"#
+                )
+            } else {
+                String::new()
+            };
+            funcs.push(format!(
+                r#"{{"FunctionName":"billing-worker-{i:02}","FunctionArn":"arn:aws:lambda:us-east-1:123456789012:function:billing-worker-{i:02}","Runtime":"nodejs22.x","Role":"arn:aws:iam::123456789012:role/lambda-exec-worker-{i:02}","MemorySize":512,"Timeout":30,"LastModified":"2026-11-25T10:{:02}:00.000+0000"{vpc}}}"#,
+                i % 60
+            ));
+        }
+        let aws_json = format!(r#"{{"Functions":[{}]}}"#, funcs.join(","));
+        let aws_view = assert_lossless(&aws_json, false);
+        assert!(
+            aws_view.contains(
+                "FunctionArn^\"arn:aws:lambda:us-east-1:123456789012:function:billing-worker-\""
+            ),
+            "{aws_view}"
+        );
+        assert!(
+            aws_view.contains("Role^\"arn:aws:iam::123456789012:role/lambda-exec-worker-\""),
+            "{aws_view}"
+        );
+        assert!(
+            aws_view.len() * 100 <= aws_json.len() * 30,
+            "expected >=70% savings on AWS Lambda JSON: {} -> {}\n{aws_view}",
+            aws_json.len(),
+            aws_view.len()
+        );
+
+        // 3. Linear GraphQL nested response (`data.issues.nodes`) with URL prefixes & optional parent.
+        let mut nodes = Vec::new();
+        for i in 1..=18 {
+            let parent = if i % 6 == 0 {
+                format!(r#"{{"identifier":"ENG-{}"}}"#, 100 + i)
+            } else {
+                String::from("null")
+            };
+            nodes.push(format!(
+                r#"{{"identifier":"ENG-{:04}","title":"Harden compactor step {i:02}","url":"https://linear.app/acme-eng/issue/ENG-{:04}/harden-step-{i:02}","priority":2,"state":{{"name":"{}","type":"started"}},"parent":{parent}}}"#,
+                400 + i,
+                400 + i,
+                if i % 9 == 0 { "Blocked" } else { "In Progress" }
+            ));
+        }
+        let linear_json = format!(
+            r#"{{"data":{{"issues":{{"nodes":[{}],"pageInfo":{{"hasNextPage":false}}}}}}}}"#,
+            nodes.join(",")
+        );
+        let linear_view = assert_lossless(&linear_json, false);
+        assert!(
+            linear_view.contains("url^\"https://linear.app/acme-eng/issue/ENG-04"),
+            "{linear_view}"
+        );
+        assert!(
+            linear_view.contains("state{name?=\"In Progress\",type=\"started\"}"),
+            "{linear_view}"
+        );
+    }
+
+    #[test]
+    fn sparse_optional_trailing_keys_and_escaped_prefixes_round_trip_losslessly() {
+        // 20 rows: 17 share 4 core keys, 3 rows add 5 distinct trailing optional keys each
+        // (19 total keys > 2 * widest=9 -> previously bailed out of table mode!).
+        let mut rows = Vec::new();
+        for i in 1..=20 {
+            let extra = match i {
+                4 => {
+                    r#","err_code":"E_TIMEOUT","err_msg":"upstream timed out","retry_after":30,"upstream":"db-1","trace_id":"tr-004""#
+                }
+                11 => {
+                    r#","redirect_url":"https://api.acme.dev/v2/items","status_code":301,"cache_ctrl":"no-store","vary":"Accept","expires":"0""#
+                }
+                18 => {
+                    r#","deprecated":true,"sunset":"2027-01-01","successor":"v3","notice":"migrate","owner":"platform""#
+                }
+                _ => "",
+            };
+            rows.push(format!(
+                r#"{{"id":{i},"service":"payments-api","region":"us-east-1","status":"{}"{extra}}}"#,
+                if i == 4 { "error" } else { "ok" }
+            ));
+        }
+        let sparse_json = format!("[{}]", rows.join(","));
+        let view = assert_lossless(&sparse_json, false);
+        let _grouped = assert_lossless(&sparse_json, true);
+        assert!(view.contains("20 objects; fields:"), "{view}");
+        assert!(view.contains("service=\"payments-api\""), "{view}");
+        assert!(view.contains("region=\"us-east-1\""), "{view}");
+        // Core rows must NOT carry 15 trailing commas for the absent optional columns!
+        assert!(view.contains("\n1\n"), "expected trimmed core row:\n{view}");
+        assert!(view.contains("\n2\n"), "expected trimmed core row:\n{view}");
+
+        // Escaped sequences `\/` and `\u00e9` inside hoisted prefixes + `^` in key name + NDJSON!
+        let mut jsonl = String::new();
+        for i in 1..=16 {
+            let _ = writeln!(
+                jsonl,
+                r#"{{"id":{i},"a^b":"https:\/\/caf\u00e9.example.com\/v1\/items\/{i:03}","ts":"2026-11-25T10:{:02}:00Z","env":"prod"}}"#,
+                i % 60
+            );
+        }
+        let jsonl_view = assert_lossless(&jsonl, false);
+        assert!(
+            jsonl_view.contains("\"a^b\"^\"https:\\/\\/caf\\u00e9.example.com\\/v1\\/items\\/0\""),
+            "{jsonl_view}"
+        );
+        assert!(jsonl_view.contains("ts^\"2026-11-25T10:\""), "{jsonl_view}");
+
+        // Disruptive mid-schema sparse outlier rows (3 of 20 = 15%) where every normal row
+        // has a varying trailing field so merging would force 24+ empty commas per row:
+        // slow-path outlier extraction escapes those 3 rows as `!{...}` instead of bailing out.
+        let mut mid_sparse = Vec::new();
+        for i in 1..=20 {
+            match i {
+                4 => mid_sparse.push(
+                    r#"{"id":4,"a1":1,"a2":2,"a3":3,"a4":4,"a5":5,"a6":6,"a7":7,"a8":8,"a9":9,"a10":10,"a11":11,"a12":12,"a13":13,"a14":14,"a15":15,"a16":16,"a17":17,"a18":18,"a19":19,"a20":20,"k":"v","v":4}"#.to_owned(),
+                ),
+                11 => mid_sparse.push(
+                    r#"{"id":11,"b1":1,"b2":2,"b3":3,"b4":4,"b5":5,"b6":6,"b7":7,"b8":8,"b9":9,"b10":10,"b11":11,"b12":12,"b13":13,"b14":14,"b15":15,"b16":16,"b17":17,"b18":18,"b19":19,"b20":20,"k":"v","v":11}"#.to_owned(),
+                ),
+                17 => mid_sparse.push(
+                    r#"{"id":17,"c1":1,"c2":2,"c3":3,"c4":4,"c5":5,"c6":6,"c7":7,"c8":8,"c9":9,"c10":10,"c11":11,"c12":12,"c13":13,"c14":14,"c15":15,"c16":16,"c17":17,"c18":18,"c19":19,"c20":20,"k":"v","v":17}"#.to_owned(),
+                ),
+                _ => mid_sparse.push(format!(r#"{{"id":{i},"k":"v","v":{i}}}"#)),
+            }
+        }
+        let mid_sparse_json = format!("[{}]", mid_sparse.join(","));
+        let mid_view = assert_lossless(&mid_sparse_json, false);
+        assert!(mid_view.contains("!{\"id\":4,"), "{mid_view}");
+        assert!(mid_view.contains("!{\"id\":11,"), "{mid_view}");
+        assert!(mid_view.contains("!{\"id\":17,"), "{mid_view}");
+        assert!(mid_view.contains("k=\"v\""), "{mid_view}");
     }
 }
