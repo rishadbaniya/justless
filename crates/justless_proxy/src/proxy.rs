@@ -18,6 +18,7 @@ mod ledger;
 mod observe;
 mod plan;
 mod state;
+mod tool_views;
 mod upstream;
 mod wrap;
 

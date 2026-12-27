@@ -531,6 +531,7 @@ dependencies = [
  "clap",
  "httparse",
  "justless_core",
+ "justless_reports",
  "justless_state",
  "justless_syntax",
  "justless_views",

@@ -11,6 +11,7 @@ anyhow.workspace = true
 clap.workspace = true
 httparse.workspace = true
 justless_core.workspace = true
+justless_reports.workspace = true
 justless_state.workspace = true
 justless_syntax.workspace = true
 justless_views.workspace = true

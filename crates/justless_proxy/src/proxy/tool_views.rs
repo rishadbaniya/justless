@@ -1,0 +1,3052 @@
+//! Structured proxy live-zone compactors for search, directory listing,
+//! compiler/linter diagnostic, and test-runner tool outputs.
+//!
+//! All four compactors are **strictly fail-closed**: prose paragraphs, logs,
+//! timestamps, URLs, YAML/JSON configs, source code without a `file_hint`,
+//! stack traces, and already-compacted `[justless ...]` payloads return `None`
+//! so higher-priority compactors or the failure-preserving head/tail fallback
+//! handle them safely.
+//!
+//! Whenever a `justless_reports` compactor emits `[stdout:A-B]` / `[stdout:A]`
+//! line references, we rewrite them to proxy-native `[LA-LB]` / `[LA]` spans
+//! matching `justless recall <id> --from A --to B` (since proxy observations
+//! archive a single text value rather than separate `--stream stdout` logs).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use justless_core::text::Stream;
+use justless_core::view_util::strip_ansi_cow;
+use justless_reports::cargo_tests;
+use justless_reports::js_tests;
+use justless_reports::lint::Lint;
+use justless_reports::listing::{Listing, noise_prefix};
+use justless_reports::polyglot_tests::{self, Runner as PolyglotRunner};
+use justless_reports::search::{Search, clip, plural};
+use justless_reports::summary::{Parser as SummaryParser, short};
+
+/// Upper bound on text inspected by tool-view compactors (matches `compact::MAX_STRUCTURED_BYTES`).
+const MAX_TOOL_VIEW_BYTES: usize = 2 * 1024 * 1024;
+/// Minimum non-empty matching lines for flat search output.
+const MIN_SEARCH_LINES: usize = 12;
+/// Minimum non-empty lines for plain path listing output.
+const MIN_PATH_LISTING_LINES: usize = 20;
+/// Minimum `ls -l` permission rows required to classify as an `ls -l` listing.
+const MIN_LS_LONG_LINES: usize = 12;
+/// Minimum branch lines required to classify as `tree` output.
+const MIN_TREE_LINES: usize = 15;
+/// Maximum line length for a single fallback search snippet.
+const SEARCH_SNIPPET_BYTES: usize = 160;
+
+// ---------------------------------------------------------------------------
+// Regexes for strict fail-closed pre-classification
+
+static CARGO_RUNNING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^running \d+ tests?$").unwrap());
+static PYTEST_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^=*\s*(?:\d+\s+(?:failed|passed|skipped|xfailed|xpassed|errors?|warnings?|deselected)(?:,\s*)?)+\s+in\s+\d+(?:\.\d+)?s\b.*=*$",
+    )
+    .unwrap()
+});
+static BUN_PASS_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\s+pass$").unwrap());
+static BUN_RAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Ran \d+ tests? across \d+ files?\b").unwrap());
+static PLAYWRIGHT_RUNNING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Running \d+ tests? using \d+ workers?\b").unwrap());
+static PLAYWRIGHT_TOTAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\s+(?:passed|failed)\s+\(").unwrap());
+static UNITTEST_RAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Ran \d+ tests? in \d+(?:\.\d+)?s$").unwrap());
+static MIX_FINISHED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Finished in \d+(?:\.\d+)? seconds\b").unwrap());
+static MIX_TESTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+ tests?,\s+\d+ failures?\b").unwrap());
+static DART_TEST_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{2}:\d{2}\s+\+\d+").unwrap());
+static NONZERO_FAILED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([1-9]\d*)\s+failed\b").unwrap());
+
+// Compiler / linter pre-classification regexes (strictly unambiguous diagnostic forms).
+static LINT_RUST_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(error|warning)(?:\[([A-Za-z0-9_/-]+)\])?: .+$").unwrap());
+static LINT_ARROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:(?:-->|╭▸|┌─)\s*.+?:\d+|╭─\[.+?:\d+\]|at\s+(?:file://)?[^()\r\n]+?\.[A-Za-z0-9]+:\d+)")
+        .unwrap()
+});
+static LINT_CODE_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z]{1,4}\d{2,5}\s+(?:\[\*\]\s+)?.+$").unwrap());
+static LINT_DENO_CHECK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^TS\d+\s+\[(ERROR|WARNING)\]:\s+.+$").unwrap());
+static LINT_OXLINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[×✖!⚠]\s+[a-z0-9_-]+\([a-z0-9_/-]+\):\s+.+$").unwrap());
+static LINT_BIOME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\S.*?:\d+:\d+\s+(?:lint|format|organizeImports|assist|parse)[/\w-]+\s+━+")
+        .unwrap()
+});
+static LINT_TSC_MSBUILD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*\S.*?\(\d+,\d+\):\s+(error|warning)\s+[A-Z]{1,6}\d+:\s+.+$").unwrap()
+});
+static LINT_MAVEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(ERROR|WARNING)\]\s+.+?:\[\d+(?:,\d+)?\]\s+.+$").unwrap());
+static LINT_KOTLIN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ew]:\s+(?:file://)?.+?:\d+:\d+:?\s+.+$").unwrap());
+static LINT_CPPCHECK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:\[.+?:\d+(?::\d+)?\]\s*->\s*)?\[[^\[\]]+?:\d+(?::\d+)?\]:\s+\((error|warning|style|performance|portability|information)\)\s+.+$",
+    )
+    .unwrap()
+});
+static LINT_MARKDOWNLINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\S.*?:\d+(?::\d+)?:?\s+(?:(?:error|warning)\s+)?MD\d{3}(?:/[a-z0-9-]+)*\s+.+$")
+        .unwrap()
+});
+static LINT_STYLELINT_COMPACT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\S.*?:\s+line\s+\d+,\s+col\s+\d+,\s+(error|warning)\s+-\s+.+$").unwrap()
+});
+static LINT_PYRIGHT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+\S.*?:\d+:\d+\s+-\s+(error|warning|information):\s+.*$").unwrap()
+});
+static LINT_HADOLINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\S.*?:\d+(?::\d+)?\s+(?:DL|SC)\d{4}\s+(error|warning|info|style):\s+.+$").unwrap()
+});
+static LINT_DART_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?i)(error|warning|info|hint)\s+(?:•|-)\s+.+\.[A-Za-z0-9]+:\d+").unwrap()
+});
+static LINT_ESLINT_ROW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+\d+:\d+\s+(?:(error|warning)|(✖|×|⚠|‼|!))\s+.+").unwrap());
+static LINT_ESLINT_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:/|[A-Za-z]:[\\/])[^:]*?|(?:\.{0,2}/)?[^\s:]+)\.[A-Za-z0-9]+$").unwrap()
+});
+static LINT_SHELLCHECK_FILE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^In .+ line \d+:$").unwrap());
+static LINT_SHELLCHECK_ROW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\^--\s+SC\d{4}\s+\((error|warning|info|style)\):").unwrap());
+static LINT_SQLFLUFF_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^L:\s*\d+\s*\|\s*P:\s*\d+\s*\|\s*[A-Z][A-Z0-9]{1,5}\s*\|").unwrap()
+});
+static LINT_CREDO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[┃|]\s*)?\[[WDRFC]\]\s+[↑↗→↘↓]\s+").unwrap());
+static LINT_LOCATED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([^\s:](?:[^:]|:[^\s\d])*?\.[A-Za-z0-9]+):(\d+)(?::(\d+))?:\s+(.+)$").unwrap()
+});
+static LINT_SEVERITY_MSG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?i)(fatal error|error|warning|note|info|information|style|performance|portability|hint|refactor|convention)(?:\[[A-Za-z0-9_]+\])?:\s*.+$",
+    )
+    .unwrap()
+});
+static LINT_BRACKET_SEV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?i)\[(error|warning)\]\s+.+$").unwrap());
+static LINT_CODE_MSG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z]{1,4}\d{2,5}:?\s+(?:\[\*\]\s+)?.+$").unwrap());
+static LINT_RUBOCOP_MSG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[CWEFR]:\s+(?:\[Correctable\]\s+)?[A-Z][A-Za-z]+/[A-Za-z0-9]+:\s+.+$").unwrap()
+});
+static LINT_TRAILING_RULE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s+(?:\([a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]+)?\)|\[-?[A-Za-z][\w.:/,=-]*\])$")
+        .unwrap()
+});
+static LINT_GO_PKG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^# [A-Za-z0-9_./-]+(?: \[[A-Za-z0-9_./-]+\])?$").unwrap());
+static LINT_SNIPPET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:\d*\s*\||\d+\s*[+~-]\s)").unwrap());
+static LINT_TOTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:Found \d+ errors?|✖ \d+ problems?|\d+ problems? \(|warning: `[^`]+` .* generated \d+ warning|warning: \d+ warnings? emitted|error: could not compile|error: aborting due to|Finished |Compiling |Checking |Blocking |Running |For more information about|Some errors have detailed explanations|Checked \d+ files|Summary: \d+ error|\d+ issues? found)",
+    )
+    .unwrap()
+});
+
+// `ls -l` row prefix (mirrors `justless_reports::listing::LONG`).
+static LS_LONG_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[-dlcbpsDnw?][-rwxsStTl]{9}[@+.]?\s+\d+\s+\S+\s+\S+\s+(?:\d+,\s+)?\S+\s+(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}\s+\d{2}:\d{2}|\S+\s+\S+\s+(?:\d{1,2}:\d{2}|\d{4}))",
+    )
+    .unwrap()
+});
+
+// ---------------------------------------------------------------------------
+// Public entry points wired into `compact_payload_depth`
+
+/// Attempts to compact recognized test-runner outputs (`cargo test`, `cargo nextest`,
+/// `pytest`, `unittest`, `go test`, `jest`, `vitest`, `bun test`, `node --test`,
+/// `playwright`, `dotnet test`, `mvn test`, `gradle test`, `swift test`, `ctest`,
+/// `mix test`, `deno test`, `dart test`) with failures first and exact `[LA-LB]`
+/// recall line pointers.
+///
+/// Strictly fail-closed: returns `None` on non-test text, contradictions between
+/// declared failure counts and parsed failures, or if output cannot fit `budget`.
+pub(super) fn compact_tests(text: &str, budget: usize) -> Option<String> {
+    if !eligible_input(text, budget) {
+        return None;
+    }
+
+    let sig = scan_test_signals(text);
+    if sig.non_empty < 6 {
+        return None;
+    }
+
+    // 1. Cargo nextest
+    if sig.nextest_summary
+        && sig.nextest_status_lines >= 4
+        && let Some(out) = run_cargo_nextest(text, &sig, budget)
+    {
+        return Some(out);
+    }
+
+    // 2. Cargo test (`running N tests` + `test result: ok.|FAILED.`)
+    if sig.cargo_running_tests >= 1
+        && sig.cargo_test_results >= 1
+        && (sig.cargo_test_lines >= 6 || sig.cargo_declared_total >= 8)
+        && let Some(out) = run_cargo_test(text, &sig, budget)
+    {
+        return Some(out);
+    }
+
+    // 3. JS / TS / Playwright runners (`jest`, `vitest`, `bun`, `node --test`, `playwright`)
+    if sig.js_candidate()
+        && let Some(out) = run_js_tests(text, budget)
+    {
+        return Some(out);
+    }
+
+    // 4. Polyglot test runners (`pytest`, `go test`, `unittest`, `dotnet`, `maven`,
+    //    `gradle`, `swift`, `ctest`, `mix`, `deno`, `dart`)
+    if let Some(runner) = sig.polyglot_runner()
+        && let Some(out) = run_polyglot_tests(runner, text, budget)
+    {
+        return Some(out);
+    }
+
+    None
+}
+
+/// Attempts to compact compiler and linter diagnostics (`rustc`/`cargo clippy`,
+/// `tsc`, `eslint`, `ruff`, `mypy`, `flake8`, `pylint`, `golangci-lint`, `pyright`,
+/// `biome`, `oxlint`, `stylelint`, `yamllint`, `shellcheck`, `hadolint`, `phpstan`,
+/// `sqlfluff`, `rubocop`, `clang-tidy`, `cppcheck`, `maven`, `kotlin`, `msbuild`,
+/// `dart analyze`, `credo`, `markdownlint`) grouped by rule with errors first.
+///
+/// Strictly fail-closed: rejects plain grep output (`path:line: arbitrary code`),
+/// prose/logs quoting isolated warnings, or outputs where explicit errors failed
+/// to parse cleanly.
+pub(super) fn compact_lint(text: &str, budget: usize, workspace_root: &Path) -> Option<String> {
+    if !eligible_input(text, budget) {
+        return None;
+    }
+
+    let sig = scan_lint_signals(text);
+    if !sig.is_confident_lint() {
+        return None;
+    }
+
+    let mut lint = Lint::new(workspace_root);
+    for (idx, line) in text.lines().enumerate() {
+        lint.observe(line, idx + 1, Stream::Stdout);
+    }
+    let (report, summary) = lint.finish("lint", budget, None)?;
+    if summary.items.is_empty() {
+        return None;
+    }
+
+    let summary_error_groups = summary
+        .outcomes
+        .iter()
+        .filter(|o| o.starts_with("error "))
+        .count();
+    let report_error_groups = report
+        .lines()
+        .filter(|l| l.starts_with("error ") && l.contains(" ×"))
+        .count();
+
+    // Never silently drop or hide explicit compiler/lint errors.
+    if sig.saw_explicit_error && (summary_error_groups == 0 || report_error_groups == 0) {
+        return None;
+    }
+    if sig.saw_explicit_error && report.contains(", 0 error(s),") {
+        return None;
+    }
+
+    let normalized = normalize_proxy_refs(&report);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
+        .then_some(normalized)
+}
+
+/// Attempts to compact grep / ripgrep / `git grep` / `Grep` tool search outputs
+/// (`path:line[:col]:content`, `path:content`, or heading-grouped `rg --heading`)
+/// grouped by file with exact `[LA-LB]` recall line pointers.
+///
+/// Strictly fail-closed: requires `>= 12` matching lines and `>= 75%` density of
+/// valid file paths (rejecting timestamps, URLs, JSON/YAML keys, prose, and logs).
+pub(super) fn compact_search(text: &str, budget: usize, workspace_root: &Path) -> Option<String> {
+    if !eligible_input(text, budget) {
+        return None;
+    }
+
+    if let Some(layout) = detect_search_layout(text) {
+        match layout {
+            SearchLayout::Flat {
+                numbered,
+                has_col,
+                sample_paths,
+            } => {
+                // Fast path: when paths resolve to real files under `workspace_root`,
+                // delegate directly to `justless_reports::search::Search`.
+                if probe_paths_exist(workspace_root, &sample_paths) {
+                    let words: &[&str] = match (numbered, has_col) {
+                        (true, true) => &["rg", "-n", "--column"],
+                        (true, false) => &["rg", "-n"],
+                        (false, _) => &["rg", "-N"],
+                    };
+                    let mut search = Search::new(workspace_root, words);
+                    for (idx, line) in text.lines().enumerate() {
+                        search.observe(line, idx + 1);
+                    }
+                    if let Some((report, _)) = search.finish("search", budget, None, true) {
+                        let normalized = normalize_proxy_refs(&report);
+                        if !normalized.is_empty()
+                            && normalized.len() <= budget
+                            && normalized.len() < text.len()
+                        {
+                            return Some(normalized);
+                        }
+                    }
+                }
+                // Subdir `cd`, container/remote repo, or synthetic paths: use the
+                // matching zero-FS file-grouped search renderer.
+                return compact_flat_search_groups(text, numbered, has_col, budget);
+            }
+            SearchLayout::Heading => {
+                return compact_heading_search_groups(text, budget);
+            }
+        }
+    }
+
+    None
+}
+
+/// Attempts to compact file/directory listings (`find`, `fd`, `Glob`, `git ls-files`,
+/// `rg --files`, `ls -l`/`ls -la`/`ls -laR`, and `tree`) grouped by directory via
+/// `justless_reports::listing::Listing`.
+///
+/// Strictly fail-closed: requires `>= 12` `ls -l` rows (`>= 85%`), `>= 15` `tree`
+/// lines (`>= 90%`), or `>= 20` clean unique file paths (`>= 85%`) with zero prose,
+/// timestamps, URLs, or key-value syntax.
+pub(super) fn compact_listing(text: &str, budget: usize) -> Option<String> {
+    if !eligible_input(text, budget) {
+        return None;
+    }
+
+    let kind = detect_listing_kind(text)?;
+    let words: &[&str] = match kind {
+        ListingKind::LsSingle => &["ls", "-la"],
+        ListingKind::LsRecursive => &["ls", "-laR"],
+        ListingKind::Tree => &["tree"],
+        ListingKind::Paths => &["find"],
+    };
+
+    let mut listing = Listing::new(words);
+    for (idx, line) in text.lines().enumerate() {
+        listing.observe(line, idx + 1);
+    }
+    let (report, _) = listing.finish("listing", budget, None, true)?;
+    let normalized = normalize_proxy_refs(&report);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
+        .then_some(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Shared eligibility & proxy line-reference normalization
+
+fn eligible_input(text: &str, budget: usize) -> bool {
+    if text.is_empty() || text.len() > MAX_TOOL_VIEW_BYTES || budget < 128 || text.contains('\0') {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[justless ") {
+        return false;
+    }
+    !text
+        .trim_end()
+        .rsplit('\n')
+        .next()
+        .is_some_and(|last| last.starts_with("[justless recall ") && last.ends_with(']'))
+}
+
+/// Rewrites `[stdout:A-B]` / `[stdout:A]` (and `[stderr:...]`) into proxy-native
+/// `[LA-LB]` / `[LA]` spans matching `justless recall <id> --from A --to B`, and
+/// removes redundant leading `stdout: ` / `stderr: ` stream labels on summary notes.
+fn normalize_proxy_refs(report: &str) -> String {
+    let mut out = String::with_capacity(report.len());
+    for raw_line in report.split_inclusive('\n') {
+        let line = raw_line
+            .strip_prefix("stdout: ")
+            .or_else(|| raw_line.strip_prefix("stderr: "))
+            .unwrap_or(raw_line);
+        rewrite_stream_tags(line, &mut out);
+    }
+    out
+}
+
+fn rewrite_stream_tags(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(tag_prefix) = line[i..]
+                .strip_prefix("[stdout:")
+                .or_else(|| line[i..].strip_prefix("[stderr:"))
+        {
+            let rest_start = i + 8; // len("[stdout:") == len("[stderr:") == 8
+            if let Some(close_rel) = tag_prefix.find(']') {
+                let inner = &tag_prefix[..close_rel];
+                if let Some((a, b)) = parse_line_range(inner) {
+                    out.push_str(&line[cursor..i]);
+                    if a == b {
+                        let _ = write!(out, "[L{a}]");
+                    } else {
+                        let _ = write!(out, "[L{a}-L{b}]");
+                    }
+                    i = rest_start + close_rel + 1;
+                    cursor = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&line[cursor..]);
+}
+
+fn parse_line_range(inner: &str) -> Option<(usize, usize)> {
+    if let Some((a, b)) = inner.split_once('-') {
+        let start = parse_positive_line_num(a)?;
+        let end = parse_positive_line_num(b)?;
+        Some((start, end))
+    } else {
+        let n = parse_positive_line_num(inner)?;
+        Some((n, n))
+    }
+}
+
+fn parse_positive_line_num(s: &str) -> Option<usize> {
+    if s.is_empty() || s.len() > 8 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = s.parse().ok()?;
+    (1..=10_000_000).contains(&n).then_some(n)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Test-runner classification & execution
+
+#[derive(Default)]
+struct TestSignals {
+    non_empty: usize,
+    // Cargo test
+    cargo_running_tests: usize,
+    cargo_test_results: usize,
+    cargo_failed_results: usize,
+    cargo_declared_failed: usize,
+    cargo_declared_total: usize,
+    cargo_test_lines: usize,
+    cargo_failed_names: Vec<String>,
+    cargo_has_binary_header: bool,
+    cargo_recognized_lines: usize,
+    // Cargo nextest
+    nextest_summary: bool,
+    nextest_summary_failed: bool,
+    nextest_status_lines: usize,
+    // JS / TS / Playwright
+    jest_suites: bool,
+    jest_tests: bool,
+    vitest_files: bool,
+    bun_pass: bool,
+    bun_ran: bool,
+    node_tests: bool,
+    playwright_running: bool,
+    playwright_total: bool,
+    // Pytest
+    pytest_session: bool,
+    pytest_collected: bool,
+    pytest_summary: bool,
+    pytest_result_lines: usize,
+    // Go test
+    go_run_pass_fail: usize,
+    go_pkg_summary: usize,
+    go_bare_pass_fail: usize,
+    // Other polyglot runners
+    unittest_ran: bool,
+    unittest_outcome: bool,
+    dotnet_marker: bool,
+    maven_tests: bool,
+    maven_build: bool,
+    gradle_task: bool,
+    gradle_build: bool,
+    swift_suite: bool,
+    swift_executed: bool,
+    ctest_summary: bool,
+    mix_finished: bool,
+    mix_tests: bool,
+    deno_summary: bool,
+    dart_lines: usize,
+    dart_done: bool,
+}
+
+impl TestSignals {
+    fn js_candidate(&self) -> bool {
+        (self.jest_suites && self.jest_tests)
+            || self.vitest_files
+            || (self.bun_pass && self.bun_ran)
+            || self.node_tests
+            || (self.playwright_running && self.playwright_total)
+    }
+
+    fn polyglot_runner(&self) -> Option<PolyglotRunner> {
+        if self.pytest_summary
+            && (self.pytest_session || self.pytest_collected || self.pytest_result_lines >= 4)
+        {
+            return Some(PolyglotRunner::Pytest);
+        }
+        if (self.go_run_pass_fail >= 4 && (self.go_pkg_summary >= 1 || self.go_bare_pass_fail >= 1))
+            || self.go_pkg_summary >= 8
+        {
+            return Some(PolyglotRunner::GoTest);
+        }
+        if self.unittest_ran && self.unittest_outcome {
+            return Some(PolyglotRunner::Unittest);
+        }
+        if self.dotnet_marker {
+            return Some(PolyglotRunner::Dotnet);
+        }
+        if self.maven_tests && self.maven_build {
+            return Some(PolyglotRunner::Maven);
+        }
+        if self.gradle_task && self.gradle_build {
+            return Some(PolyglotRunner::Gradle);
+        }
+        if self.swift_suite && self.swift_executed {
+            return Some(PolyglotRunner::Swift);
+        }
+        if self.ctest_summary {
+            return Some(PolyglotRunner::Ctest);
+        }
+        if self.mix_finished && self.mix_tests {
+            return Some(PolyglotRunner::Mix);
+        }
+        if self.deno_summary {
+            return Some(PolyglotRunner::Deno);
+        }
+        if self.dart_lines >= 4 && self.dart_done {
+            return Some(PolyglotRunner::DartTest);
+        }
+        None
+    }
+}
+
+fn scan_test_signals(text: &str) -> TestSignals {
+    let mut sig = TestSignals::default();
+    let mut in_cargo_failure_section = false;
+
+    for raw in text.lines() {
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        sig.non_empty += 1;
+
+        // Cargo test & nextest
+        if CARGO_RUNNING_RE.is_match(line) {
+            sig.cargo_running_tests += 1;
+            sig.cargo_recognized_lines += 1;
+            in_cargo_failure_section = false;
+        } else if let Some(rest) = line.strip_prefix("test result:")
+            && rest.contains("passed;")
+            && rest.contains("failed;")
+        {
+            sig.cargo_test_results += 1;
+            sig.cargo_recognized_lines += 1;
+            in_cargo_failure_section = false;
+            if rest.trim_start().starts_with("FAILED.") {
+                sig.cargo_failed_results += 1;
+            }
+            let passed = count_before_word(rest, "passed").unwrap_or(0);
+            let failed = count_before_word(rest, "failed").unwrap_or(0);
+            let ignored = count_before_word(rest, "ignored").unwrap_or(0);
+            sig.cargo_declared_failed += failed;
+            sig.cargo_declared_total += passed + failed + ignored;
+        } else if line.starts_with("test ") && line.contains(" ... ") {
+            sig.cargo_test_lines += 1;
+            sig.cargo_recognized_lines += 1;
+            if let Some(name) = line
+                .strip_prefix("test ")
+                .and_then(|s| s.strip_suffix(" ... FAILED"))
+                && sig.cargo_failed_names.len() < 128
+            {
+                sig.cargo_failed_names.push(name.to_owned());
+            }
+        } else if line == "failures:" || line == "successes:" {
+            in_cargo_failure_section = true;
+            sig.cargo_recognized_lines += 1;
+        } else if in_cargo_failure_section {
+            sig.cargo_recognized_lines += 1;
+        } else if line.trim_start().starts_with("Running ")
+            || line.trim_start().starts_with("Doc-tests ")
+        {
+            sig.cargo_has_binary_header = true;
+            sig.cargo_recognized_lines += 1;
+        } else if justless_reports::lint::CARGO_STATUS.is_match(line)
+            || line.starts_with("error: test failed")
+        {
+            sig.cargo_recognized_lines += 1;
+        }
+
+        if trimmed.starts_with("Summary [")
+            && (trimmed.contains(" tests run:") || trimmed.contains(" test run:"))
+        {
+            sig.nextest_summary = true;
+            if NONZERO_FAILED_RE.is_match(trimmed)
+                || trimmed.contains("timed out")
+                || trimmed.contains("leaked")
+            {
+                sig.nextest_summary_failed = true;
+            }
+        } else if cargo_tests::nextest_status(trimmed).is_some() {
+            sig.nextest_status_lines += 1;
+        }
+
+        // JS / TS / Playwright
+        if trimmed.starts_with("Test Suites:") {
+            sig.jest_suites = true;
+        } else if trimmed.starts_with("Tests:") && trimmed.contains("total") {
+            sig.jest_tests = true;
+        } else if trimmed.starts_with("Test Files ")
+            && (trimmed.contains("passed") || trimmed.contains("failed"))
+        {
+            sig.vitest_files = true;
+        } else if BUN_PASS_LINE_RE.is_match(trimmed) {
+            sig.bun_pass = true;
+        } else if BUN_RAN_RE.is_match(trimmed) {
+            sig.bun_ran = true;
+        } else if trimmed.starts_with("ℹ tests ") || trimmed.starts_with("# tests ") {
+            sig.node_tests = true;
+        } else if PLAYWRIGHT_RUNNING_RE.is_match(trimmed) {
+            sig.playwright_running = true;
+        } else if PLAYWRIGHT_TOTAL_RE.is_match(trimmed) {
+            sig.playwright_total = true;
+        }
+
+        // Pytest
+        if trimmed.starts_with("===") && trimmed.contains("test session starts") {
+            sig.pytest_session = true;
+        } else if trimmed.starts_with("collected ") && trimmed.contains(" item") {
+            sig.pytest_collected = true;
+        } else if PYTEST_SUMMARY_RE.is_match(trimmed) {
+            sig.pytest_summary = true;
+        } else if trimmed.contains("::test_")
+            && (trimmed.contains(" PASSED")
+                || trimmed.contains(" FAILED")
+                || trimmed.contains(" ERROR")
+                || trimmed.contains(" SKIPPED"))
+            || trimmed.starts_with("FAILED ")
+        {
+            sig.pytest_result_lines += 1;
+        }
+
+        // Go test
+        if trimmed.starts_with("=== RUN ")
+            || trimmed.starts_with("--- PASS: ")
+            || trimmed.starts_with("--- FAIL: ")
+            || trimmed.starts_with("--- SKIP: ")
+        {
+            sig.go_run_pass_fail += 1;
+        } else if line.starts_with("ok  \t")
+            || line.starts_with("ok\t")
+            || line.starts_with("FAIL\t")
+            || line.starts_with("?   \t")
+        {
+            sig.go_pkg_summary += 1;
+        } else if trimmed == "PASS" || trimmed == "FAIL" {
+            sig.go_bare_pass_fail += 1;
+        }
+
+        // Other polyglot runners
+        if UNITTEST_RAN_RE.is_match(trimmed) {
+            sig.unittest_ran = true;
+        } else if trimmed == "OK" || trimmed.starts_with("OK (") || trimmed.starts_with("FAILED (")
+        {
+            sig.unittest_outcome = true;
+        }
+        if trimmed.starts_with("Passed!  - Failed:")
+            || trimmed.starts_with("Failed!  - Failed:")
+            || trimmed == "Test Run Successful."
+            || trimmed == "Test Run Failed."
+        {
+            sig.dotnet_marker = true;
+        }
+        if trimmed.starts_with("[INFO] Tests run:") || trimmed.starts_with("[ERROR] Tests run:") {
+            sig.maven_tests = true;
+        } else if trimmed == "[INFO] BUILD SUCCESS" || trimmed == "[INFO] BUILD FAILURE" {
+            sig.maven_build = true;
+        }
+        if trimmed.starts_with("> Task :") {
+            sig.gradle_task = true;
+        } else if trimmed.starts_with("BUILD SUCCESSFUL") || trimmed.starts_with("BUILD FAILED") {
+            sig.gradle_build = true;
+        }
+        if trimmed.starts_with("Test Suite '") {
+            sig.swift_suite = true;
+        } else if trimmed.starts_with("Executed ") && trimmed.contains(" tests, with ") {
+            sig.swift_executed = true;
+        }
+        if trimmed.contains("tests passed,") && trimmed.contains("tests failed out of") {
+            sig.ctest_summary = true;
+        }
+        if MIX_FINISHED_RE.is_match(trimmed) {
+            sig.mix_finished = true;
+        } else if MIX_TESTS_RE.is_match(trimmed) {
+            sig.mix_tests = true;
+        }
+        if (trimmed.starts_with("ok | ") || trimmed.starts_with("FAILED | "))
+            && trimmed.contains(" passed | ")
+            && trimmed.contains(" failed (")
+        {
+            sig.deno_summary = true;
+        }
+        if DART_TEST_LINE_RE.is_match(trimmed) {
+            sig.dart_lines += 1;
+            if trimmed.contains("All tests passed!") || trimmed.contains("Some tests failed.") {
+                sig.dart_done = true;
+            }
+        }
+    }
+
+    sig
+}
+
+fn count_before_word(line: &str, word: &str) -> Option<usize> {
+    let mut prev: Option<&str> = None;
+    for tok in line.split_whitespace() {
+        if tok.trim_end_matches([',', ';']) == word {
+            return prev.and_then(|p| p.parse().ok());
+        }
+        prev = Some(tok);
+    }
+    None
+}
+
+fn run_cargo_nextest(text: &str, sig: &TestSignals, budget: usize) -> Option<String> {
+    let mut parser = SummaryParser::new("cargo nextest", None);
+    for (idx, line) in text.lines().enumerate() {
+        parser.observe(line, idx + 1);
+    }
+    let summary = parser.finish();
+    let totals = summary.cargo.as_ref()?;
+    let status = i32::from(sig.nextest_summary_failed || !totals.nextest_failures.is_empty());
+    if status != 0 && totals.nextest_failures.is_empty() && summary.items.is_empty() {
+        return None;
+    }
+    let rendered = summary.render(None, status)?;
+    let normalized = normalize_proxy_refs(&rendered);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
+        .then_some(normalized)
+}
+
+fn run_cargo_test(text: &str, sig: &TestSignals, budget: usize) -> Option<String> {
+    let mut parser = SummaryParser::new("cargo test", None);
+    for (idx, line) in text.lines().enumerate() {
+        parser.observe(line, idx + 1);
+    }
+    let summary = parser.finish();
+
+    // Without Cargo's per-binary `Running ...` headers (`summary.cargo.is_none()`),
+    // require strong coverage of recognized cargo-test lines so prose quoting a
+    // short test snippet never triggers.
+    if summary.cargo.is_none()
+        && sig.cargo_recognized_lines.saturating_mul(100) < sig.non_empty * 60
+    {
+        return None;
+    }
+
+    let has_failures = sig.cargo_failed_results > 0
+        || sig.cargo_declared_failed > 0
+        || !sig.cargo_failed_names.is_empty();
+    let status = i32::from(has_failures);
+
+    if has_failures && summary.items.is_empty() {
+        return None;
+    }
+
+    let rendered = summary.render(None, status)?;
+
+    // Verify every observed failing test name is preserved in the compacted report.
+    if has_failures {
+        for failed_name in &sig.cargo_failed_names {
+            let needle = short(failed_name, 240);
+            if !rendered.contains(needle.as_str()) {
+                return None;
+            }
+        }
+    }
+
+    let normalized = normalize_proxy_refs(&rendered);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
+        .then_some(normalized)
+}
+
+fn run_js_tests(text: &str, budget: usize) -> Option<String> {
+    let mut scan = js_tests::Scan::default();
+    for (idx, line) in text.lines().enumerate() {
+        scan.observe(line, idx + 1, Stream::Stdout);
+    }
+    let report = scan.finish()?;
+    if report.passed.is_empty() && report.failures.is_empty() {
+        return None;
+    }
+    let totals_failed = report.totals.iter().any(|t| NONZERO_FAILED_RE.is_match(t));
+    if totals_failed && report.failures.is_empty() {
+        return None;
+    }
+    let rendered = report.render();
+    let normalized = normalize_proxy_refs(&rendered);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
+        .then_some(normalized)
+}
+
+fn run_polyglot_tests(runner: PolyglotRunner, text: &str, budget: usize) -> Option<String> {
+    let report = polyglot_tests::format(runner, text, "", None, budget)?;
+    let normalized = normalize_proxy_refs(&report.text);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len())
+        .then_some(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compiler / linter strict pre-classification
+
+#[derive(Default)]
+struct LintSignals {
+    non_empty: usize,
+    strong_blocks: usize,
+    strong_onelines: usize,
+    supporting_lines: usize,
+    unmarked_path_colon_lines: usize,
+    saw_explicit_error: bool,
+}
+
+impl LintSignals {
+    fn is_confident_lint(&self) -> bool {
+        let strong_total = self.strong_blocks + self.strong_onelines;
+        if strong_total < 3 && self.strong_blocks < 2 {
+            return false;
+        }
+        if self.non_empty == 0 {
+            return false;
+        }
+        // Reject grep output that happened to contain a few lines matching `error:`/`warning:`.
+        if self.strong_blocks == 0 && self.unmarked_path_colon_lines > self.strong_onelines {
+            return false;
+        }
+        let covered = strong_total + self.supporting_lines;
+        covered.saturating_mul(100) >= self.non_empty.saturating_mul(60)
+    }
+}
+
+fn scan_lint_signals(text: &str) -> LintSignals {
+    let mut sig = LintSignals::default();
+    let lines: Vec<Cow<'_, str>> = text
+        .lines()
+        .map(|l| strip_ansi_cow(l.trim_end_matches('\r')))
+        .collect();
+
+    let mut in_block_body = false;
+    let mut saw_go_pkg = false;
+    let mut in_eslint_file = false;
+    let mut in_shellcheck = false;
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.as_ref();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_eslint_file = false;
+            in_shellcheck = false;
+            continue;
+        }
+        sig.non_empty += 1;
+
+        // Multi-line block headers (rustc, clippy, ruff full, deno check, oxlint, biome)
+        if let Some(caps) = LINT_RUST_HEADER_RE.captures(line) {
+            if lookahead_has_arrow(&lines, idx, 5) {
+                sig.strong_blocks += 1;
+                in_block_body = true;
+                if &caps[1] == "error" {
+                    sig.saw_explicit_error = true;
+                }
+                continue;
+            }
+            if LINT_TOTAL_RE.is_match(line) {
+                sig.supporting_lines += 1;
+                in_block_body = false;
+                continue;
+            }
+        }
+        if let Some(caps) = LINT_DENO_CHECK_RE.captures(line)
+            && lookahead_has_arrow(&lines, idx, 4)
+        {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            if &caps[1] == "ERROR" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if LINT_CODE_HEADER_RE.is_match(line) && lookahead_has_arrow(&lines, idx, 3) {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            continue;
+        }
+        if LINT_OXLINT_RE.is_match(line) {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            if trimmed.starts_with(['×', '✖']) {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if LINT_BIOME_RE.is_match(line) {
+            sig.strong_blocks += 1;
+            in_block_body = true;
+            sig.saw_explicit_error = true;
+            continue;
+        }
+
+        // ShellCheck `In path line N:` + `^-- SCxxxx`
+        if LINT_SHELLCHECK_FILE_RE.is_match(line) {
+            in_shellcheck = true;
+            sig.supporting_lines += 1;
+            continue;
+        }
+        if in_shellcheck && let Some(caps) = LINT_SHELLCHECK_ROW_RE.captures(line) {
+            sig.strong_onelines += 1;
+            if &caps[1] == "error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+
+        // Unambiguous structured one-line diagnostics
+        if let Some(caps) = LINT_TSC_MSBUILD_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if let Some(caps) = LINT_MAVEN_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "ERROR" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if let Some(caps) = LINT_KOTLIN_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "e" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if let Some(caps) = LINT_CPPCHECK_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if LINT_MARKDOWNLINT_RE.is_match(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            continue;
+        }
+        if let Some(caps) = LINT_STYLELINT_COMPACT_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if let Some(caps) = LINT_PYRIGHT_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if let Some(caps) = LINT_HADOLINT_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if &caps[1] == "error" {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if let Some(caps) = LINT_DART_RE.captures(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            if caps[1].eq_ignore_ascii_case("error") {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if LINT_SQLFLUFF_ROW_RE.is_match(line) || LINT_CREDO_RE.is_match(line) {
+            sig.strong_onelines += 1;
+            in_block_body = false;
+            continue;
+        }
+
+        // ESLint / Stylelint / Yamllint file-header + indented row table
+        if in_eslint_file && let Some(caps) = LINT_ESLINT_ROW_RE.captures(line) {
+            sig.strong_onelines += 1;
+            if caps.get(1).is_some_and(|m| m.as_str() == "error")
+                || caps.get(2).is_some_and(|m| matches!(m.as_str(), "✖" | "×"))
+            {
+                sig.saw_explicit_error = true;
+            }
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace)
+            && LINT_ESLINT_FILE_RE.is_match(line)
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| LINT_ESLINT_ROW_RE.is_match(next.as_ref()))
+        {
+            in_eslint_file = true;
+            sig.supporting_lines += 1;
+            continue;
+        }
+
+        // Go package header (`# pkg/path`)
+        if LINT_GO_PKG_RE.is_match(line) {
+            saw_go_pkg = true;
+            sig.supporting_lines += 1;
+            continue;
+        }
+
+        // Strict one-line `path.ext:line[:col]: <diagnostic>` (ruff, flake8, pylint,
+        // mypy, golangci-lint, gcc, clang, clang-tidy, rustc short, rubocop, go build).
+        if !line.starts_with(char::is_whitespace)
+            && let Some(caps) = LINT_LOCATED_RE.captures(line)
+        {
+            let file = &caps[1];
+            let has_col = caps.get(3).is_some();
+            let msg = caps[4].trim();
+            let explicit_sev = LINT_SEVERITY_MSG_RE.captures(msg);
+            let bracket_sev = LINT_BRACKET_SEV_RE.captures(msg);
+            let explicit_code = LINT_CODE_MSG_RE.is_match(msg);
+            let rubocop = LINT_RUBOCOP_MSG_RE.is_match(msg);
+            let trailing_rule = has_col && LINT_TRAILING_RULE_RE.is_match(msg);
+            let go_build = saw_go_pkg && file.ends_with(".go");
+
+            if explicit_sev.is_some()
+                || bracket_sev.is_some()
+                || explicit_code
+                || rubocop
+                || trailing_rule
+                || go_build
+            {
+                sig.strong_onelines += 1;
+                in_block_body = false;
+                if let Some(s) = explicit_sev
+                    && (s[1].eq_ignore_ascii_case("error")
+                        || s[1].eq_ignore_ascii_case("fatal error"))
+                {
+                    sig.saw_explicit_error = true;
+                } else if let Some(s) = bracket_sev
+                    && s[1].eq_ignore_ascii_case("error")
+                {
+                    sig.saw_explicit_error = true;
+                } else if go_build {
+                    sig.saw_explicit_error = true;
+                }
+            } else {
+                sig.unmarked_path_colon_lines += 1;
+            }
+            continue;
+        }
+
+        // Supporting lines inside compiler/linter blocks or tool totals/status
+        if LINT_ARROW_RE.is_match(line)
+            || LINT_SNIPPET_RE.is_match(line)
+            || LINT_TOTAL_RE.is_match(trimmed)
+            || trimmed.starts_with("= note:")
+            || trimmed.starts_with("= help:")
+            || trimmed.starts_with("note:")
+            || trimmed.starts_with("help:")
+            || (in_block_body
+                && (line.starts_with(char::is_whitespace)
+                    || trimmed.starts_with('^')
+                    || trimmed.starts_with('~')
+                    || trimmed.starts_with('╰')
+                    || trimmed.starts_with('│')
+                    || trimmed.starts_with('─')))
+            || (in_shellcheck && line.starts_with(char::is_whitespace))
+        {
+            sig.supporting_lines += 1;
+        } else {
+            in_block_body = false;
+        }
+    }
+
+    sig
+}
+
+fn lookahead_has_arrow(lines: &[Cow<'_, str>], start: usize, window: usize) -> bool {
+    let end = (start + 1 + window).min(lines.len());
+    for line in &lines[start + 1..end] {
+        let s = line.as_ref();
+        if LINT_ARROW_RE.is_match(s) {
+            return true;
+        }
+        if LINT_RUST_HEADER_RE.is_match(s) || LINT_CODE_HEADER_RE.is_match(s) {
+            break;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 3. Search / grep / ripgrep classification & file-grouped rendering
+
+enum SearchLayout {
+    Flat {
+        numbered: bool,
+        has_col: bool,
+        sample_paths: Vec<String>,
+    },
+    Heading,
+}
+
+fn detect_search_layout(text: &str) -> Option<SearchLayout> {
+    if let Some(flat) = detect_flat_search(text) {
+        return Some(flat);
+    }
+    if looks_like_heading_search(text) {
+        return Some(SearchLayout::Heading);
+    }
+    None
+}
+
+fn detect_flat_search(text: &str) -> Option<SearchLayout> {
+    let mut non_empty = 0usize;
+    let mut matched_lines = 0usize;
+    let mut match_records = 0usize;
+    let mut numbered_matches = 0usize;
+    let mut col_matches = 0usize;
+    let mut slash_paths = 0usize;
+    let mut files: HashSet<String> = HashSet::new();
+    let mut sample_paths: Vec<String> = Vec::new();
+
+    for raw in text.lines() {
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        if line.trim().is_empty() || line == "--" {
+            continue;
+        }
+        non_empty += 1;
+
+        if let Some(path) = line
+            .strip_prefix("Binary file ")
+            .and_then(|rest| rest.strip_suffix(" matches"))
+            && is_valid_search_path(path)
+        {
+            matched_lines += 1;
+            match_records += 1;
+            if path.contains('/') || path.contains('\\') {
+                slash_paths += 1;
+            }
+            if files.insert(path.to_owned()) && sample_paths.len() < 5 {
+                sample_paths.push(path.to_owned());
+            }
+            continue;
+        }
+
+        if let Some(parsed) = parse_flat_search_line(line) {
+            matched_lines += 1;
+            if parsed.is_match {
+                match_records += 1;
+                if parsed.line_no.is_some() {
+                    numbered_matches += 1;
+                }
+                if parsed.has_col {
+                    col_matches += 1;
+                }
+            }
+            if parsed.path.contains('/') || parsed.path.contains('\\') {
+                slash_paths += 1;
+            }
+            if files.insert(parsed.path.to_owned()) && sample_paths.len() < 5 {
+                sample_paths.push(parsed.path.to_owned());
+            }
+        }
+    }
+
+    if non_empty < MIN_SEARCH_LINES || match_records < MIN_SEARCH_LINES {
+        return None;
+    }
+    if matched_lines.saturating_mul(100) < non_empty.saturating_mul(75) {
+        return None;
+    }
+
+    let numbered = numbered_matches.saturating_mul(2) >= match_records;
+    let has_col = numbered && col_matches.saturating_mul(2) >= numbered_matches;
+
+    if !numbered {
+        // Unnumbered `path:content` needs stricter validation so YAML/key-value
+        // text can never slip through.
+        if matched_lines.saturating_mul(100) < non_empty.saturating_mul(85) {
+            return None;
+        }
+        if files.len() < 2 {
+            return None;
+        }
+        if slash_paths.saturating_mul(100) < matched_lines.saturating_mul(75) {
+            return None;
+        }
+    } else if files.len() == 1 && numbered_matches < MIN_SEARCH_LINES {
+        return None;
+    }
+
+    Some(SearchLayout::Flat {
+        numbered,
+        has_col,
+        sample_paths,
+    })
+}
+
+struct FlatSearchLine<'a> {
+    path: &'a str,
+    line_no: Option<usize>,
+    has_col: bool,
+    is_match: bool,
+    content: &'a str,
+}
+
+fn parse_flat_search_line(line: &str) -> Option<FlatSearchLine<'_>> {
+    if line.is_empty() || line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    // Reject obvious URLs right away.
+    if line.starts_with("http://")
+        || line.starts_with("https://")
+        || line.starts_with("ftp://")
+        || line.starts_with("ws://")
+        || line.starts_with("wss://")
+        || line.starts_with("file://")
+    {
+        return None;
+    }
+
+    // Try `path:line[:col]:content` first (skip Windows drive colon at byte index 1).
+    let search_from = if is_windows_drive_prefix(line) { 2 } else { 0 };
+    for (rel_idx, _) in line[search_from..].match_indices(':').take(4) {
+        let colon = search_from + rel_idx;
+        let path = &line[..colon];
+        if !is_valid_search_path(path) {
+            continue;
+        }
+        let rest = &line[colon + 1..];
+        if rest.starts_with("//") {
+            continue;
+        }
+        if let Some((line_no, has_col, content)) = split_numbered_search_rest(rest, ':') {
+            return Some(FlatSearchLine {
+                path,
+                line_no: Some(line_no),
+                has_col,
+                is_match: true,
+                content,
+            });
+        }
+    }
+
+    // Try context line `path-line-content` (e.g. `rg -C 2`).
+    for (rel_idx, _) in line[search_from..].match_indices('-').take(6) {
+        let dash = search_from + rel_idx;
+        let path = &line[..dash];
+        if !is_valid_search_path(path) {
+            continue;
+        }
+        let rest = &line[dash + 1..];
+        if let Some((line_no, _, content)) = split_numbered_search_rest(rest, '-') {
+            return Some(FlatSearchLine {
+                path,
+                line_no: Some(line_no),
+                has_col: false,
+                is_match: false,
+                content,
+            });
+        }
+    }
+
+    // Fallback: unnumbered `path:content` where `path` is a strict valid file path.
+    if let Some(rel_idx) = line[search_from..].find(':') {
+        let colon = search_from + rel_idx;
+        let path = &line[..colon];
+        let rest = &line[colon + 1..];
+        if !rest.starts_with("//") && is_valid_search_path(path) {
+            return Some(FlatSearchLine {
+                path,
+                line_no: None,
+                has_col: false,
+                is_match: true,
+                content: rest,
+            });
+        }
+    }
+
+    None
+}
+
+fn split_numbered_search_rest(rest: &str, sep: char) -> Option<(usize, bool, &str)> {
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 8 {
+        return None;
+    }
+    let after = &rest[digits..];
+    if !after.starts_with(sep) {
+        return None;
+    }
+    let line_no = parse_positive_line_num(&rest[..digits])?;
+    let tail = &after[sep.len_utf8()..];
+    if sep == ':' {
+        let col_digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if col_digits > 0
+            && col_digits <= 6
+            && tail[col_digits..].starts_with(':')
+            && parse_positive_line_num(&tail[..col_digits]).is_some()
+        {
+            return Some((line_no, true, &tail[col_digits + 1..]));
+        }
+    }
+    Some((line_no, false, tail))
+}
+
+fn looks_like_heading_search(text: &str) -> bool {
+    let mut non_empty = 0usize;
+    let mut lines_in_valid_blocks = 0usize;
+    let mut valid_blocks = 0usize;
+    let mut total_matches = 0usize;
+
+    let mut current_block_lines = 0usize;
+    let mut current_block_matches = 0usize;
+    let mut current_block_valid = false;
+    let mut expect_header = true;
+
+    let flush = |valid_blocks: &mut usize,
+                 lines_in_valid: &mut usize,
+                 total_matches: &mut usize,
+                 block_valid: &mut bool,
+                 block_lines: &mut usize,
+                 block_matches: &mut usize| {
+        if *block_valid && *block_matches > 0 {
+            *valid_blocks += 1;
+            *lines_in_valid += *block_lines;
+            *total_matches += *block_matches;
+        }
+        *block_valid = false;
+        *block_lines = 0;
+        *block_matches = 0;
+    };
+
+    for raw in text.lines() {
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        if line.trim().is_empty() {
+            flush(
+                &mut valid_blocks,
+                &mut lines_in_valid_blocks,
+                &mut total_matches,
+                &mut current_block_valid,
+                &mut current_block_lines,
+                &mut current_block_matches,
+            );
+            expect_header = true;
+            continue;
+        }
+        non_empty += 1;
+        if line == "--" && current_block_valid {
+            current_block_lines += 1;
+            continue;
+        }
+        if expect_header {
+            expect_header = false;
+            if is_valid_search_path(line) && split_numbered_search_rest(line, ':').is_none() {
+                current_block_valid = true;
+                current_block_lines = 1;
+                current_block_matches = 0;
+            } else {
+                current_block_valid = false;
+            }
+            continue;
+        }
+        if !current_block_valid {
+            continue;
+        }
+        if split_numbered_search_rest(line, ':').is_some() {
+            current_block_lines += 1;
+            current_block_matches += 1;
+        } else if split_numbered_search_rest(line, '-').is_some() {
+            current_block_lines += 1;
+        } else {
+            current_block_valid = false;
+        }
+    }
+    flush(
+        &mut valid_blocks,
+        &mut lines_in_valid_blocks,
+        &mut total_matches,
+        &mut current_block_valid,
+        &mut current_block_lines,
+        &mut current_block_matches,
+    );
+
+    valid_blocks >= 2
+        && total_matches >= MIN_SEARCH_LINES
+        && lines_in_valid_blocks.saturating_mul(100) >= non_empty.saturating_mul(85)
+}
+
+fn probe_paths_exist(workspace_root: &Path, sample_paths: &[String]) -> bool {
+    if sample_paths.is_empty() {
+        return false;
+    }
+    let found = sample_paths
+        .iter()
+        .filter(|p| workspace_root.join(p).is_file())
+        .count();
+    found.saturating_mul(100) >= sample_paths.len().saturating_mul(80)
+}
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+/// Validates that `candidate` looks like a real workspace file path (never a
+/// timestamp, URL, YAML/JSON key, log level, or prose phrase).
+fn is_valid_search_path(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > 300 {
+        return false;
+    }
+    if candidate.starts_with(char::is_whitespace) || candidate.ends_with(char::is_whitespace) {
+        return false;
+    }
+    if candidate.ends_with(['/', '\\']) {
+        return false;
+    }
+    if candidate.contains("://")
+        || candidate.contains("//")
+        || candidate.contains("::")
+        || candidate.contains("..")
+            && !candidate.starts_with("../")
+            && !candidate.starts_with("..\\")
+            && !candidate.contains("/../")
+    {
+        return false;
+    }
+    let check_part = if is_windows_drive_prefix(candidate) {
+        &candidate[2..]
+    } else {
+        candidate
+    };
+    if check_part.bytes().any(|b| {
+        b < 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b' ' | b'\t'
+                    | b':'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'<'
+                    | b'>'
+                    | b'*'
+                    | b'?'
+                    | b'|'
+                    | b'{'
+                    | b'}'
+                    | b'('
+                    | b')'
+                    | b';'
+                    | b'='
+                    | b','
+                    | b'#'
+            )
+    }) {
+        return false;
+    }
+
+    if check_part.contains(['/', '\\']) {
+        let mut last_seg = "";
+        for seg in check_part.split(['/', '\\']) {
+            if seg.is_empty() {
+                continue;
+            }
+            last_seg = seg;
+        }
+        if last_seg.is_empty() || last_seg == "." || last_seg == ".." {
+            return false;
+        }
+        // Reject leading URL schemes or date prefixes (`2026-12-27/...`).
+        let first_seg = check_part
+            .trim_start_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        if matches!(
+            first_seg.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ftp" | "ws" | "wss" | "file" | "mailto"
+        ) {
+            return false;
+        }
+        has_plausible_filename(last_seg, false)
+    } else {
+        has_plausible_filename(check_part, true)
+    }
+}
+
+fn has_plausible_filename(name: &str, require_known_ext: bool) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if is_known_extensionless_filename(name) {
+        return true;
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if ext.is_empty() || ext.len() > 12 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        // Dotfiles like `.gitignore`, `.env`, `.editorconfig`
+        if stem.is_empty() {
+            return matches!(
+                name.to_ascii_lowercase().as_str(),
+                ".gitignore"
+                    | ".gitattributes"
+                    | ".gitmodules"
+                    | ".env"
+                    | ".editorconfig"
+                    | ".dockerignore"
+                    | ".eslintrc"
+                    | ".prettierrc"
+                    | ".npmrc"
+                    | ".nvmrc"
+                    | ".justfile"
+            );
+        }
+        // Reject pure numeric tokens like `12.34` or `1.0`
+        if stem.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return false;
+        }
+        if require_known_ext {
+            is_known_file_extension(ext)
+        } else {
+            // Extension must contain at least one ASCII letter (rejects `v1.2`, `app.0`).
+            ext.bytes().any(|b| b.is_ascii_alphabetic())
+        }
+    } else {
+        false
+    }
+}
+
+fn is_known_extensionless_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "Makefile"
+            | "GNUmakefile"
+            | "makefile"
+            | "Dockerfile"
+            | "Containerfile"
+            | "Justfile"
+            | "justfile"
+            | "Gemfile"
+            | "Rakefile"
+            | "Procfile"
+            | "Vagrantfile"
+            | "Jenkinsfile"
+            | "Caddyfile"
+            | "BUILD"
+            | "WORKSPACE"
+            | "LICENSE"
+            | "NOTICE"
+            | "README"
+            | "CHANGELOG"
+            | "AUTHORS"
+            | "CODEOWNERS"
+            | "CMakeLists.txt"
+    )
+}
+
+fn is_known_file_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "pyi"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "cs"
+            | "fs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "m"
+            | "mm"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "zig"
+            | "dart"
+            | "lua"
+            | "jl"
+            | "r"
+            | "pl"
+            | "pm"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "jsonc"
+            | "jsonl"
+            | "md"
+            | "markdown"
+            | "mdx"
+            | "rst"
+            | "txt"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "vue"
+            | "svelte"
+            | "xml"
+            | "svg"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "prisma"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "nix"
+            | "gradle"
+            | "groovy"
+            | "cmake"
+            | "mk"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "lock"
+            | "csv"
+            | "tsv"
+            | "log"
+            | "diff"
+            | "patch"
+            | "csproj"
+            | "fsproj"
+            | "vbproj"
+            | "sln"
+            | "props"
+            | "targets"
+            | "dockerfile"
+            | "ipynb"
+    )
+}
+
+struct SearchGroup {
+    path: String,
+    matches: usize,
+    first_line: usize,
+    last_line: usize,
+    samples: Vec<SearchSample>,
+    folded: HashMap<String, usize>,
+}
+
+struct SearchSample {
+    line_no: Option<usize>,
+    extra_line_nos: Vec<usize>,
+    count: usize,
+    text: String,
+}
+
+impl SearchGroup {
+    fn new(path: String, archive_line: usize) -> Self {
+        Self {
+            path,
+            matches: 0,
+            first_line: archive_line,
+            last_line: archive_line,
+            samples: Vec::new(),
+            folded: HashMap::new(),
+        }
+    }
+
+    fn record_match(&mut self, file_line: Option<usize>, content: &str, archive_line: usize) {
+        self.matches += 1;
+        self.first_line = self.first_line.min(archive_line);
+        self.last_line = self.last_line.max(archive_line);
+        let trimmed = content.trim();
+        let snippet = short(trimmed, SEARCH_SNIPPET_BYTES);
+        if let Some(&idx) = self.folded.get(&snippet) {
+            let sample = &mut self.samples[idx];
+            sample.count += 1;
+            if let Some(ln) = file_line
+                && sample.extra_line_nos.len() < 5
+            {
+                sample.extra_line_nos.push(ln);
+            }
+        } else if self.samples.len() < 8 {
+            let idx = self.samples.len();
+            self.folded.insert(snippet.clone(), idx);
+            self.samples.push(SearchSample {
+                line_no: file_line,
+                extra_line_nos: Vec::new(),
+                count: 1,
+                text: snippet,
+            });
+        }
+    }
+
+    fn record_context(&mut self, archive_line: usize) {
+        self.first_line = self.first_line.min(archive_line);
+        self.last_line = self.last_line.max(archive_line);
+    }
+}
+
+fn compact_flat_search_groups(
+    text: &str,
+    _numbered: bool,
+    _has_col: bool,
+    budget: usize,
+) -> Option<String> {
+    let mut groups: Vec<SearchGroup> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut total_matches = 0usize;
+    let mut unparsed = 0usize;
+    let mut first_unparsed: Option<(usize, String)> = None;
+
+    for (i, raw) in text.lines().enumerate() {
+        let archive_line = i + 1;
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        if line.trim().is_empty() || line == "--" {
+            continue;
+        }
+        if let Some(path) = line
+            .strip_prefix("Binary file ")
+            .and_then(|rest| rest.strip_suffix(" matches"))
+            && is_valid_search_path(path)
+        {
+            let idx = get_or_insert_group(&mut groups, &mut index, path, archive_line);
+            groups[idx].record_match(None, "(binary file matches)", archive_line);
+            total_matches += 1;
+            continue;
+        }
+        if let Some(parsed) = parse_flat_search_line(line) {
+            let idx = get_or_insert_group(&mut groups, &mut index, parsed.path, archive_line);
+            if parsed.is_match {
+                groups[idx].record_match(parsed.line_no, parsed.content, archive_line);
+                total_matches += 1;
+            } else {
+                groups[idx].record_context(archive_line);
+            }
+        } else {
+            unparsed += 1;
+            first_unparsed.get_or_insert_with(|| (archive_line, clip(line)));
+        }
+    }
+
+    render_search_groups(
+        groups,
+        total_matches,
+        unparsed,
+        first_unparsed,
+        text.len(),
+        budget,
+    )
+}
+
+fn compact_heading_search_groups(text: &str, budget: usize) -> Option<String> {
+    let mut groups: Vec<SearchGroup> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut total_matches = 0usize;
+    let mut current: Option<usize> = None;
+    let mut expect_header = true;
+
+    for (i, raw) in text.lines().enumerate() {
+        let archive_line = i + 1;
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        if line.trim().is_empty() {
+            current = None;
+            expect_header = true;
+            continue;
+        }
+        if line == "--" {
+            continue;
+        }
+        if expect_header {
+            expect_header = false;
+            if is_valid_search_path(line) {
+                current = Some(get_or_insert_group(
+                    &mut groups,
+                    &mut index,
+                    line,
+                    archive_line,
+                ));
+            }
+            continue;
+        }
+        if let Some(idx) = current {
+            if let Some((ln, _, content)) = split_numbered_search_rest(line, ':') {
+                groups[idx].record_match(Some(ln), content, archive_line);
+                total_matches += 1;
+            } else if split_numbered_search_rest(line, '-').is_some() {
+                groups[idx].record_context(archive_line);
+            }
+        }
+    }
+
+    render_search_groups(groups, total_matches, 0, None, text.len(), budget)
+}
+
+fn get_or_insert_group(
+    groups: &mut Vec<SearchGroup>,
+    index: &mut HashMap<String, usize>,
+    path: &str,
+    archive_line: usize,
+) -> usize {
+    if let Some(&idx) = index.get(path) {
+        return idx;
+    }
+    let idx = groups.len();
+    index.insert(path.to_owned(), idx);
+    groups.push(SearchGroup::new(path.to_owned(), archive_line));
+    idx
+}
+
+fn render_search_groups(
+    mut groups: Vec<SearchGroup>,
+    total_matches: usize,
+    unparsed: usize,
+    first_unparsed: Option<(usize, String)>,
+    raw_len: usize,
+    budget: usize,
+) -> Option<String> {
+    groups.retain(|g| g.matches > 0);
+    if groups.is_empty() || total_matches == 0 {
+        return None;
+    }
+    groups.sort_by(|a, b| b.matches.cmp(&a.matches).then(a.path.cmp(&b.path)));
+    let total_files = groups.len();
+
+    // Collapse noise directories (`node_modules`, `target`, `.git`, etc.).
+    let mut collapsed: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
+    let mut active: Vec<SearchGroup> = Vec::with_capacity(groups.len());
+    for g in groups {
+        if let Some(prefix) = noise_prefix(&g.path, &[]) {
+            let entry =
+                collapsed
+                    .entry(prefix.to_owned())
+                    .or_insert((0, 0, g.first_line, g.last_line));
+            entry.0 += 1;
+            entry.1 += g.matches;
+            entry.2 = entry.2.min(g.first_line);
+            entry.3 = entry.3.max(g.last_line);
+        } else {
+            active.push(g);
+        }
+    }
+
+    // Hoist deep shared directory prefix when all active files share >= 2 segments.
+    let hoisted_prefix = if collapsed.is_empty() && active.len() >= 2 {
+        let common = shared_dir_prefix(active.iter().map(|g| g.path.as_str()));
+        let depth = common
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .count();
+        (depth >= 2 && common.len() >= 10).then_some(common.to_owned())
+    } else {
+        None
+    };
+
+    let mut header = format!(
+        "search: {} in {}",
+        plural(total_matches, "match", "matches"),
+        plural(total_files, "file", "files")
+    );
+    if let Some(prefix) = &hoisted_prefix {
+        let _ = write!(header, ", under {prefix}");
+    }
+    header.push('\n');
+
+    let mut tail = String::new();
+    for (prefix, (files, matches, first, last)) in &collapsed {
+        let span = format_l_span(*first, *last);
+        let _ = writeln!(
+            tail,
+            "{prefix}/ {} in {} collapsed {span}",
+            plural(*matches, "match", "matches"),
+            plural(*files, "file", "files"),
+        );
+    }
+    if let Some((line_no, snippet)) = first_unparsed {
+        let _ = writeln!(
+            tail,
+            "{unparsed} other line(s), first: {snippet} [L{line_no}]"
+        );
+    }
+
+    let room = budget.saturating_sub(header.len() + tail.len());
+    if room < 32 {
+        return None;
+    }
+
+    // Progressive tiers: 4 samples -> 2 samples -> 1 sample -> file counts only.
+    for max_samples in [4usize, 2, 1, 0] {
+        let mut body = String::with_capacity(room.min(raw_len));
+        let mut fits_all = true;
+        for g in &active {
+            let entry = format_search_group_entry(g, hoisted_prefix.as_deref(), max_samples);
+            if body.len() + entry.len() > room {
+                fits_all = false;
+                break;
+            }
+            body.push_str(&entry);
+        }
+        if fits_all {
+            let mut out = String::with_capacity(header.len() + body.len() + tail.len());
+            out.push_str(&header);
+            out.push_str(&body);
+            out.push_str(&tail);
+            if out.len() <= budget && out.len() < raw_len {
+                return Some(out);
+            }
+        }
+    }
+
+    // Overflow tier: show top files by match count + exact remainder summary.
+    let overflow_reserve = 64usize;
+    let body_room = room.saturating_sub(overflow_reserve);
+    let mut body = String::with_capacity(body_room);
+    let mut shown = 0usize;
+    for g in &active {
+        let entry = format_search_group_entry(g, hoisted_prefix.as_deref(), 0);
+        if body.len() + entry.len() > body_room {
+            break;
+        }
+        body.push_str(&entry);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    let rest = &active[shown..];
+    if !rest.is_empty() {
+        let rem_matches: usize = rest.iter().map(|g| g.matches).sum();
+        let _ = writeln!(
+            body,
+            "+{} ({})",
+            plural(rest.len(), "more file", "more files"),
+            plural(rem_matches, "match", "matches")
+        );
+    }
+    let mut out = String::with_capacity(header.len() + body.len() + tail.len());
+    out.push_str(&header);
+    out.push_str(&body);
+    out.push_str(&tail);
+    (out.len() <= budget && out.len() < raw_len).then_some(out)
+}
+
+fn format_search_group_entry(
+    g: &SearchGroup,
+    hoisted_prefix: Option<&str>,
+    max_samples: usize,
+) -> String {
+    let shown_path = hoisted_prefix
+        .and_then(|p| g.path.strip_prefix(p))
+        .unwrap_or(&g.path);
+    let span = format_l_span(g.first_line, g.last_line);
+    let mut out = format!("{shown_path} ({}) {span}\n", g.matches);
+    if max_samples == 0 {
+        return out;
+    }
+    let mut shown_matches = 0usize;
+    for sample in g.samples.iter().take(max_samples) {
+        shown_matches += sample.count;
+        if sample.count >= 3 {
+            if let Some(first_ln) = sample.line_no {
+                let mut locs = format!("L{first_ln}");
+                for ln in sample.extra_line_nos.iter().take(3) {
+                    let _ = write!(locs, ",{ln}");
+                }
+                if sample.count > 1 + sample.extra_line_nos.len().min(3) {
+                    let _ = write!(locs, ",…");
+                }
+                let _ = writeln!(out, "  {locs} (×{}): {}", sample.count, sample.text);
+            } else {
+                let _ = writeln!(out, "  (×{}): {}", sample.count, sample.text);
+            }
+        } else if let Some(ln) = sample.line_no {
+            let _ = writeln!(out, "  {ln}: {}", sample.text);
+        } else {
+            let _ = writeln!(out, "  {}", sample.text);
+        }
+    }
+    if g.matches > shown_matches {
+        let _ = writeln!(out, "  +{} more", g.matches - shown_matches);
+    }
+    out
+}
+
+fn shared_dir_prefix<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'a str {
+    fn dir_of(p: &str) -> &str {
+        p.rfind('/').map_or("", |i| &p[..=i])
+    }
+    let Some(first) = paths.next() else {
+        return "";
+    };
+    let mut common = dir_of(first);
+    for path in paths {
+        let dir = dir_of(path);
+        let shared = common
+            .bytes()
+            .zip(dir.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let cut = common[..common.floor_char_boundary(shared)]
+            .rfind('/')
+            .map_or(0, |i| i + 1);
+        common = &common[..cut];
+        if common.is_empty() {
+            break;
+        }
+    }
+    common
+}
+
+fn format_l_span(first: usize, last: usize) -> String {
+    if first == last {
+        format!("[L{first}]")
+    } else {
+        format!("[L{first}-L{last}]")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Listing classification (`ls -l`, `tree`, `find`/`fd`/`Glob`)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListingKind {
+    LsSingle,
+    LsRecursive,
+    Tree,
+    Paths,
+}
+
+fn detect_listing_kind(text: &str) -> Option<ListingKind> {
+    let mut non_empty = 0usize;
+    let mut ls_long = 0usize;
+    let mut ls_total = 0usize;
+    let mut ls_sections = 0usize;
+    let mut tree_entries = 0usize;
+    let mut tree_count_line = 0usize;
+    let mut first_line_clean_root = false;
+
+    let mut valid_paths = 0usize;
+    let mut structured_paths = 0usize;
+    let mut flat_ext_or_dir = 0usize;
+    let mut unique_paths: HashSet<String> = HashSet::new();
+
+    let mut prev_blank = true;
+
+    for raw in text.lines() {
+        let clean = strip_ansi_cow(raw.trim_end_matches('\r'));
+        let line = clean.as_ref();
+        if line.trim().is_empty() {
+            prev_blank = true;
+            continue;
+        }
+        non_empty += 1;
+        if non_empty == 1 && is_clean_tree_root(line) {
+            first_line_clean_root = true;
+        }
+
+        // `ls -l` signals
+        if LS_LONG_ROW_RE.is_match(line) {
+            ls_long += 1;
+            prev_blank = false;
+            continue;
+        }
+        if line
+            .strip_prefix("total ")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(' '))
+        {
+            ls_total += 1;
+            prev_blank = false;
+            continue;
+        }
+        if prev_blank
+            && let Some(dir) = line.strip_suffix(':')
+            && !dir.is_empty()
+            && is_clean_tree_root(dir)
+        {
+            ls_sections += 1;
+            prev_blank = false;
+            continue;
+        }
+        prev_blank = false;
+
+        // `tree` signals
+        if is_tree_branch_line(line) {
+            tree_entries += 1;
+            continue;
+        }
+        if is_tree_summary_line(line) {
+            tree_count_line += 1;
+            continue;
+        }
+
+        // Plain path listing signals (`find`, `fd`, `Glob`, `git ls-files`, `rg --files`)
+        if let Some(has_slash) = classify_listing_path(line) {
+            valid_paths += 1;
+            if has_slash {
+                structured_paths += 1;
+            } else {
+                flat_ext_or_dir += 1;
+            }
+            unique_paths.insert(line.to_owned());
+        }
+    }
+
+    if ls_long >= MIN_LS_LONG_LINES
+        && (ls_long + ls_total + ls_sections).saturating_mul(100) >= non_empty.saturating_mul(85)
+    {
+        return Some(if ls_sections >= 2 {
+            ListingKind::LsRecursive
+        } else {
+            ListingKind::LsSingle
+        });
+    }
+
+    if first_line_clean_root
+        && tree_entries >= MIN_TREE_LINES
+        && (tree_entries + 1 + tree_count_line).saturating_mul(100) >= non_empty.saturating_mul(90)
+    {
+        return Some(ListingKind::Tree);
+    }
+
+    if non_empty >= MIN_PATH_LISTING_LINES
+        && valid_paths.saturating_mul(100) >= non_empty.saturating_mul(85)
+        && unique_paths.len().saturating_mul(100) >= valid_paths.saturating_mul(80)
+        && (structured_paths.saturating_mul(100) >= valid_paths.saturating_mul(60)
+            || flat_ext_or_dir.saturating_mul(100) >= valid_paths.saturating_mul(85))
+    {
+        return Some(ListingKind::Paths);
+    }
+
+    None
+}
+
+fn is_clean_tree_root(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 300 || trimmed.contains(['\t', '\0']) {
+        return false;
+    }
+    if trimmed == "." || trimmed == "./" || trimmed == "/" {
+        return true;
+    }
+    !trimmed.contains("://")
+        && !trimmed.contains(": ")
+        && !trimmed.ends_with(['.', ',', ';', '!', '?'])
+        && trimmed.split_whitespace().count() == 1
+}
+
+fn is_tree_branch_line(line: &str) -> bool {
+    line.contains("├── ")
+        || line.contains("└── ")
+        || line.contains("|-- ")
+        || line.contains("`-- ")
+        || line.contains("+-- ")
+        || line.contains("\\-- ")
+}
+
+fn is_tree_summary_line(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let rest = &line[digits..];
+    rest.starts_with(" directories") || rest.starts_with(" directory")
+}
+
+/// Returns `Some(true)` for a clean multi-segment path containing `/` (or `\`),
+/// `Some(false)` for a clean single-segment filename with a known extension or
+/// trailing `/`, and `None` for anything resembling prose, code, logs, URLs, or
+/// YAML/JSON key-value lines.
+fn classify_listing_path(line: &str) -> Option<bool> {
+    if line.is_empty() || line.len() > 512 {
+        return None;
+    }
+    if line.starts_with(char::is_whitespace) || line.ends_with(char::is_whitespace) {
+        return None;
+    }
+    if line.starts_with(['-', '#', '*', '>', '+', '"', '\'', '{', '[']) {
+        return None;
+    }
+    if line.ends_with(['.', ',', ';', ':', '!', '?']) && line != "." && line != ".." {
+        return None;
+    }
+    if line.contains("://")
+        || line.contains("//")
+        || line.contains(": ")
+        || line.contains(", ")
+        || line.contains("->")
+        || line.contains("=>")
+        || line.contains("::")
+        || line.contains("/*")
+        || line.contains("*/")
+    {
+        return None;
+    }
+
+    let check = if is_windows_drive_prefix(line) {
+        &line[2..]
+    } else {
+        line
+    };
+    if check.bytes().any(|b| {
+        b < 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b'\t'
+                    | b':'
+                    | b';'
+                    | b'='
+                    | b'<'
+                    | b'>'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'|'
+                    | b'&'
+                    | b'$'
+                    | b'!'
+                    | b'?'
+                    | b'*'
+                    | b'#'
+                    | b'{'
+                    | b'}'
+            )
+    }) {
+        return None;
+    }
+
+    // Reject multi-word prose sentences; allow at most one internal space only
+    // inside an explicit `/` path with a valid extension.
+    let spaces = check.bytes().filter(|&b| b == b' ').count();
+    let trimmed_slash = check.trim_end_matches(['/', '\\']);
+    let has_slash = trimmed_slash.contains(['/', '\\']);
+    if spaces > 0 {
+        if !has_slash || spaces > 1 {
+            return None;
+        }
+        let last = trimmed_slash.rsplit(['/', '\\']).next().unwrap_or("");
+        if !has_plausible_filename(last, false) {
+            return None;
+        }
+        return Some(true);
+    }
+
+    if has_slash {
+        let last = trimmed_slash.rsplit(['/', '\\']).next().unwrap_or("");
+        if last.is_empty() {
+            return None;
+        }
+        return Some(true);
+    }
+
+    // Single-segment entry: must end with `/` (directory) or have a known file extension.
+    if check.ends_with(['/', '\\']) || has_plausible_filename(check, true) {
+        return Some(false);
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ripgrep_output(lines: usize) -> String {
+        let files = [
+            "crates/billing/src/invoice.rs",
+            "crates/billing/src/ledger.rs",
+            "crates/billing/src/checkout.rs",
+            "crates/billing/src/settlement.rs",
+            "crates/billing/src/webhooks.rs",
+            "crates/billing/src/retry.rs",
+        ];
+        let mut out = String::new();
+        for i in 0..lines {
+            let file = files[i % files.len()];
+            let ln = 10 + (i / files.len()) * 7;
+            out.push_str(&format!(
+                "{file}:{ln}:    let settlement_result = dispatch_payment_intent(ctx, invoice_id, amount_cents, currency_code)?;\n"
+            ));
+        }
+        out
+    }
+
+    fn sample_find_listing(entries: usize) -> String {
+        let dirs = [
+            "crates/api/src/handlers",
+            "crates/api/src/models",
+            "crates/api/src/middleware",
+            "crates/worker/src/jobs",
+            "crates/worker/src/queues",
+            "web/src/components/checkout",
+            "web/src/hooks",
+            "docs/architecture",
+        ];
+        let mut out = String::new();
+        for i in 0..entries {
+            let dir = dirs[i % dirs.len()];
+            let ext = if dir.starts_with("web/") {
+                "tsx"
+            } else if dir.starts_with("docs/") {
+                "md"
+            } else {
+                "rs"
+            };
+            out.push_str(&format!("{dir}/module_component_handler_{i:03}.{ext}\n"));
+        }
+        out
+    }
+
+    fn sample_ls_la_output(rows: usize) -> String {
+        let mut out = String::from("total 2048\n");
+        for i in 0..rows {
+            let ext = match i % 3 {
+                0 => "rs",
+                1 => "ts",
+                _ => "md",
+            };
+            out.push_str(&format!(
+                "-rw-r--r--  1 developer  staff  {:>6} Dec 12 10:{:02} service_module_file_{i:03}.{ext}\n",
+                1200 + i * 37,
+                i % 60
+            ));
+        }
+        out
+    }
+
+    fn sample_clippy_output(warnings: usize) -> String {
+        let mut out = String::from("    Checking billing v0.1.0 (/workspace/crates/billing)\n");
+        out.push_str(
+            "error[E0308]: mismatched types\n \
+             --> src/ledger.rs:42:12\n  \
+              |\n\
+             42 |     return \"invalid\";\n  \
+              |            ^^^^^^^^^ expected `i64`, found `&str`\n\n",
+        );
+        for i in 0..warnings {
+            let file = format!("src/handler_{:02}.rs", i % 6);
+            let line = 10 + i * 5;
+            out.push_str(&format!(
+                "warning: unneeded `return` statement\n \
+                 --> {file}:{line}:5\n  \
+                  |\n\
+                 {line} |     return total_cents;\n  \
+                  |     ^^^^^^^^^^^^^^^^^^^\n  \
+                  |\n  \
+                  = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#needless_return\n  \
+                  = note: `#[warn(clippy::needless_return)]` on by default\n\n"
+            ));
+        }
+        out.push_str(&format!(
+            "warning: `billing` (lib) generated {warnings} warnings\n\
+             error: could not compile `billing` (lib) due to 1 previous error; {warnings} warnings emitted\n"
+        ));
+        out
+    }
+
+    fn sample_cargo_test_output(passing: usize) -> String {
+        let mut out = String::from(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s\n\
+             \x20    Running unittests src/lib.rs (target/debug/deps/billing-abc123)\n\n",
+        );
+        out.push_str(&format!("running {} tests\n", passing + 1));
+        for i in 0..passing {
+            out.push_str(&format!(
+                "test billing::settlement::test_valid_case_{i:03} ... ok\n"
+            ));
+        }
+        out.push_str("test billing::settlement::test_negative_refund ... FAILED\n\n");
+        out.push_str(
+            "failures:\n\n\
+             ---- billing::settlement::test_negative_refund stdout ----\n\
+             thread 'billing::settlement::test_negative_refund' panicked at crates/billing/src/settlement.rs:88:9:\n\
+             assertion `left == right` failed\n  \
+               left: -500\n \
+              right: 0\n\
+             note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\
+             failures:\n    \
+             billing::settlement::test_negative_refund\n\n",
+        );
+        out.push_str(&format!(
+            "test result: FAILED. {passing} passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s\n"
+        ));
+        out
+    }
+
+    fn sample_pytest_output(passing: usize) -> String {
+        let mut out = String::from(
+            "============================= test session starts ==============================\n\
+             platform darwin -- Python 3.12.4, pytest-8.3.2\n\
+             collected 51 items\n\n",
+        );
+        for i in 0..passing {
+            out.push_str(&format!(
+                "tests/test_billing_pipeline.py::test_settlement_case_{i:03} PASSED [ {:>2}%]\n",
+                (i * 100) / (passing + 1)
+            ));
+        }
+        out.push_str(
+            "tests/test_billing_pipeline.py::test_currency_overflow FAILED [100%]\n\n\
+             =================================== FAILURES ===================================\n\
+             ___________________________ test_currency_overflow _____________________________\n\n\
+             \x20   def test_currency_overflow():\n\
+             >       assert convert_cents(100, 'JPY') == 1000\n\
+             E       AssertionError: assert 100 == 1000\n\
+             E        +  where 100 = convert_cents(100, 'JPY')\n\n\
+             tests/test_billing_pipeline.py:142: AssertionError\n\
+             =========================== short test summary info ============================\n\
+             FAILED tests/test_billing_pipeline.py::test_currency_overflow - AssertionError: assert 100 == 1000\n\
+             ========================= 1 failed, 50 passed in 0.48s =========================\n",
+        );
+        out
+    }
+
+    fn sample_go_test_output(passing: usize) -> String {
+        let mut out = String::new();
+        for i in 0..passing {
+            out.push_str(&format!(
+                "=== RUN   TestSettlementCase{i:03}\n--- PASS: TestSettlementCase{i:03} (0.00s)\n"
+            ));
+        }
+        out.push_str(
+            "=== RUN   TestNegativeRefund\n\
+             \x20   settlement_test.go:74: expected 0, got -500\n\
+             --- FAIL: TestNegativeRefund (0.01s)\n\
+             FAIL\n\
+             FAIL\tgithub.com/acme/billing/settlement\t0.142s\n",
+        );
+        for i in 0..12 {
+            out.push_str(&format!(
+                "ok  \tgithub.com/acme/billing/pkg{i:02}\t0.015s\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn compacts_ripgrep_search_output_with_high_reduction_and_proxy_line_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = sample_ripgrep_output(120);
+        assert!(raw.len() > 12_000);
+        let out = compact_search(&raw, 3900, dir.path()).expect("search compacted");
+        let saved_pct = (raw.len() - out.len()) * 100 / raw.len();
+        assert!(
+            saved_pct >= 70,
+            "expected >=70% reduction, got {saved_pct}% ({} -> {})\n{out}",
+            raw.len(),
+            out.len()
+        );
+        assert!(out.starts_with("search: 120 matches in 6 files"), "{out}");
+        assert!(out.contains("invoice.rs (20)"), "{out}");
+        assert!(out.contains("[L"), "{out}");
+        assert!(!out.contains("[stdout:"), "must not leak stdout tag: {out}");
+    }
+
+    #[test]
+    fn compacts_heading_grouped_ripgrep_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = String::new();
+        for f in 0..6 {
+            raw.push_str(&format!("crates/core/src/mod_{f:02}.rs\n"));
+            for l in 0..20 {
+                raw.push_str(&format!(
+                    "{}:    let value = compute_invoice_total(ledger_state, item_{l:02});\n",
+                    10 + l * 3
+                ));
+            }
+            raw.push('\n');
+        }
+        let out = compact_search(&raw, 3900, dir.path()).expect("heading search compacted");
+        let saved_pct = (raw.len() - out.len()) * 100 / raw.len();
+        assert!(saved_pct >= 70, "got {saved_pct}%\n{out}");
+        assert!(out.starts_with("search: 120 matches in 6 files"), "{out}");
+        assert!(!out.contains("[stdout:"), "{out}");
+    }
+
+    #[test]
+    fn compacts_find_and_ls_la_listings_with_high_reduction() {
+        let find_raw = sample_find_listing(140);
+        assert!(find_raw.len() > 7_000);
+        let find_out = compact_listing(&find_raw, 3900).expect("find listing compacted");
+        let find_saved = (find_raw.len() - find_out.len()) * 100 / find_raw.len();
+        assert!(
+            find_saved >= 70,
+            "expected >=70% reduction on find listing, got {find_saved}% ({} -> {})\n{find_out}",
+            find_raw.len(),
+            find_out.len()
+        );
+        assert!(
+            find_out.starts_with("listing: 140 entries in 8 directories"),
+            "{find_out}"
+        );
+        assert!(!find_out.contains("[stdout:"), "{find_out}");
+
+        let ls_raw = sample_ls_la_output(160);
+        assert!(ls_raw.len() > 11_000);
+        let ls_out = compact_listing(&ls_raw, 3900).expect("ls -la listing compacted");
+        let ls_saved = (ls_raw.len() - ls_out.len()) * 100 / ls_raw.len();
+        assert!(
+            ls_saved >= 70,
+            "expected >=70% reduction on ls -la listing, got {ls_saved}% ({} -> {})\n{ls_out}",
+            ls_raw.len(),
+            ls_out.len()
+        );
+        assert!(
+            ls_out.contains("default: -rw-r--r-- 1 developer:staff"),
+            "{ls_out}"
+        );
+        assert!(!ls_out.contains("[stdout:"), "{ls_out}");
+    }
+
+    #[test]
+    fn compacts_clippy_tsc_and_ruff_lint_diagnostics_grouped_by_rule() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let clippy_raw = sample_clippy_output(45);
+        assert!(clippy_raw.len() > 11_000);
+        let clippy_out =
+            compact_lint(&clippy_raw, 3900, dir.path()).expect("clippy lint compacted");
+        let clippy_saved = (clippy_raw.len() - clippy_out.len()) * 100 / clippy_raw.len();
+        assert!(clippy_saved >= 70, "got {clippy_saved}%\n{clippy_out}");
+        assert!(clippy_out.contains("error E0308 ×1"), "{clippy_out}");
+        assert!(clippy_out.contains("src/ledger.rs:42:12"), "{clippy_out}");
+        assert!(
+            clippy_out.contains("warning clippy::needless_return ×45"),
+            "{clippy_out}"
+        );
+        assert!(!clippy_out.contains("[stdout:"), "{clippy_out}");
+
+        // TypeScript `tsc` output
+        let mut tsc_raw = String::new();
+        for i in 0..60 {
+            tsc_raw.push_str(&format!(
+                "src/components/form_{:02}.tsx({},5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+                i % 8,
+                12 + i
+            ));
+        }
+        let tsc_out = compact_lint(&tsc_raw, 3900, dir.path()).expect("tsc lint compacted");
+        assert!(tsc_out.contains("error TS2322 ×60"), "{tsc_out}");
+        assert!(!tsc_out.contains("[stdout:"), "{tsc_out}");
+
+        // Ruff concise output
+        let mut ruff_raw = String::new();
+        for i in 0..60 {
+            ruff_raw.push_str(&format!(
+                "services/billing/worker_{:02}.py:{}:5: F401 [*] `os` imported but unused\n",
+                i % 6,
+                1 + i
+            ));
+        }
+        let ruff_out = compact_lint(&ruff_raw, 3900, dir.path()).expect("ruff lint compacted");
+        assert!(ruff_out.contains("warning F401 ×60"), "{ruff_out}");
+        assert!(!ruff_out.contains("[stdout:"), "{ruff_out}");
+    }
+
+    #[test]
+    fn compacts_cargo_test_pytest_and_go_test_with_failures_first() {
+        let cargo_raw = sample_cargo_test_output(120);
+        let cargo_out = compact_tests(&cargo_raw, 3900).expect("cargo test compacted");
+        let cargo_saved = (cargo_raw.len() - cargo_out.len()) * 100 / cargo_raw.len();
+        assert!(cargo_saved >= 70, "got {cargo_saved}%\n{cargo_out}");
+        assert!(
+            cargo_out.contains("billing::settlement::test_negative_refund"),
+            "{cargo_out}"
+        );
+        assert!(
+            cargo_out.contains("crates/billing/src/settlement.rs:88:9"),
+            "{cargo_out}"
+        );
+        assert!(cargo_out.contains("120 passed; 1 failed"), "{cargo_out}");
+        assert!(!cargo_out.contains("[stdout:"), "{cargo_out}");
+
+        let pytest_raw = sample_pytest_output(50);
+        let pytest_out = compact_tests(&pytest_raw, 3900).expect("pytest compacted");
+        let pytest_saved = (pytest_raw.len() - pytest_out.len()) * 100 / pytest_raw.len();
+        assert!(pytest_saved >= 70, "got {pytest_saved}%\n{pytest_out}");
+        assert!(
+            pytest_out.contains("test_currency_overflow"),
+            "{pytest_out}"
+        );
+        assert!(pytest_out.contains("AssertionError"), "{pytest_out}");
+        assert!(pytest_out.contains("50 passed"), "{pytest_out}");
+        assert!(!pytest_out.contains("[stdout:"), "{pytest_out}");
+
+        let go_raw = sample_go_test_output(80);
+        let go_out = compact_tests(&go_raw, 3900).expect("go test compacted");
+        let go_saved = (go_raw.len() - go_out.len()) * 100 / go_raw.len();
+        assert!(go_saved >= 70, "got {go_saved}%\n{go_out}");
+        assert!(go_out.contains("TestNegativeRefund"), "{go_out}");
+        assert!(go_out.contains("settlement_test.go:74"), "{go_out}");
+        assert!(go_out.contains("12 passed package(s)"), "{go_out}");
+        assert!(!go_out.contains("[stdout:"), "{go_out}");
+    }
+
+    #[test]
+    fn fail_closed_on_prose_timestamps_urls_code_yaml_and_already_compacted() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Prose paragraphs with colons
+        let prose = "Note: the settlement worker retries failed webhooks automatically.\n\
+                     Reason: downstream providers may return HTTP 503 during deploys.\n\
+                     Action: inspect metrics before escalating to on-call engineering.\n"
+            .repeat(60);
+
+        // 2. Clock timestamps (`12:34:56 ...`)
+        let mut timestamps = String::new();
+        for i in 0..100 {
+            timestamps.push_str(&format!(
+                "12:{:02}:{:02} worker tick completed batch={i} status=ok\n",
+                i / 60,
+                i % 60
+            ));
+        }
+
+        // 3. URLs
+        let mut urls = String::new();
+        for i in 0..80 {
+            urls.push_str(&format!(
+                "https://api.example.com:8443/v1/settlements/batch_{i:03}/status\n"
+            ));
+        }
+
+        // 4. Rust source code without `file_hint`
+        let mut rust_code = String::new();
+        for i in 0..80 {
+            rust_code.push_str(&format!(
+                "pub fn process_item_{i:02}(ctx: &Context, id: u64) -> Result<i64, Error> {{\n\
+                     let value: i64 = ctx.lookup(id)?;\n\
+                     Ok(value + {i})\n\
+                 }}\n"
+            ));
+        }
+
+        // 5. YAML config
+        let mut yaml = String::from(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing\nspec:\n  containers:\n",
+        );
+        for i in 0..80 {
+            yaml.push_str(&format!(
+                "    - name: worker-{i:02}\n      image: registry.internal/billing:v1.{i}\n      port: 8080\n"
+            ));
+        }
+
+        // 6. Already-compacted `[justless ...]` payload
+        let already = format!(
+            "[justless recall {} · cached]\n{}",
+            "a".repeat(64),
+            sample_ripgrep_output(60)
+        );
+
+        // 7. Truncated failing cargo test where failure line is missing (must fail closed!)
+        let mut broken_cargo = String::from("running 40 tests\n");
+        for i in 0..39 {
+            broken_cargo.push_str(&format!("test suite::ok_{i:02} ... ok\n"));
+        }
+        broken_cargo.push_str("test result: FAILED. 39 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n");
+
+        for (label, payload) in [
+            ("prose", &prose),
+            ("timestamps", &timestamps),
+            ("urls", &urls),
+            ("rust_code", &rust_code),
+            ("yaml", &yaml),
+            ("already_compacted", &already),
+            ("broken_cargo", &broken_cargo),
+        ] {
+            assert!(
+                compact_tests(payload, 3900).is_none(),
+                "{label} must NOT match compact_tests"
+            );
+            assert!(
+                compact_lint(payload, 3900, dir.path()).is_none(),
+                "{label} must NOT match compact_lint"
+            );
+            assert!(
+                compact_search(payload, 3900, dir.path()).is_none(),
+                "{label} must NOT match compact_search"
+            );
+            assert!(
+                compact_listing(payload, 3900).is_none(),
+                "{label} must NOT match compact_listing"
+            );
+        }
+    }
+
+    #[test]
+    fn compacts_ripgrep_against_real_workspace_files_via_reports_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("crates/billing/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        for name in [
+            "invoice.rs",
+            "ledger.rs",
+            "checkout.rs",
+            "settlement.rs",
+            "webhooks.rs",
+            "retry.rs",
+        ] {
+            std::fs::write(src_dir.join(name), "// fixture\n").unwrap();
+        }
+        let raw = sample_ripgrep_output(120);
+        let out = compact_search(&raw, 3900, dir.path()).expect("real-file search compacted");
+        let saved_pct = (raw.len() - out.len()) * 100 / raw.len();
+        assert!(saved_pct >= 70, "got {saved_pct}%\n{out}");
+        assert!(out.starts_with("search: 120 matches in 6 files"), "{out}");
+        assert!(out.contains("invoice.rs"), "{out}");
+        assert!(out.contains("[L"), "{out}");
+        assert!(!out.contains("[stdout:"), "{out}");
+    }
+
+    #[test]
+    fn compacts_eslint_mypy_golangci_and_tree_ls_recursive() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // ESLint file-header table
+        let mut eslint_raw = String::new();
+        for f in 0..5 {
+            eslint_raw.push_str(&format!("/workspace/web/src/page_{f:02}.tsx\n"));
+            for r in 0..12 {
+                let sev = if r == 0 && f == 0 {
+                    "error  "
+                } else {
+                    "warning"
+                };
+                let rule = if r == 0 && f == 0 {
+                    "@typescript-eslint/no-explicit-any"
+                } else {
+                    "@typescript-eslint/no-unused-vars"
+                };
+                eslint_raw.push_str(&format!(
+                    "  {}:5  {sev}  Identifier 'val_{r}' issue description  {rule}\n",
+                    10 + r * 3
+                ));
+            }
+            eslint_raw.push('\n');
+        }
+        eslint_raw.push_str("✖ 60 problems (1 error, 59 warnings)\n");
+        let eslint_out = compact_lint(&eslint_raw, 3900, dir.path()).expect("eslint compacted");
+        assert!(
+            eslint_out.contains("error @typescript-eslint/no-explicit-any ×1"),
+            "{eslint_out}"
+        );
+        assert!(
+            eslint_out.contains("warning @typescript-eslint/no-unused-vars ×59"),
+            "{eslint_out}"
+        );
+        assert!(!eslint_out.contains("[stdout:"), "{eslint_out}");
+
+        // Mypy diagnostics
+        let mut mypy_raw = String::new();
+        for i in 0..50 {
+            mypy_raw.push_str(&format!(
+                "services/billing/calc_{:02}.py:{}: error: Incompatible types in assignment (expression has type \"str\", variable has type \"int\")  [assignment]\n",
+                i % 5,
+                10 + i
+            ));
+        }
+        mypy_raw.push_str("Found 50 errors in 5 files (checked 18 source files)\n");
+        let mypy_out = compact_lint(&mypy_raw, 3900, dir.path()).expect("mypy compacted");
+        assert!(mypy_out.contains("error assignment ×50"), "{mypy_out}");
+        assert!(!mypy_out.contains("[stdout:"), "{mypy_out}");
+
+        // golangci-lint diagnostics
+        let mut go_lint_raw = String::new();
+        for i in 0..45 {
+            go_lint_raw.push_str(&format!(
+                "pkg/billing/store_{:02}.go:{}:14: Error return value of `tx.Rollback` is not checked (errcheck)\n",
+                i % 5,
+                20 + i
+            ));
+        }
+        let go_lint_out =
+            compact_lint(&go_lint_raw, 3900, dir.path()).expect("golangci-lint compacted");
+        assert!(go_lint_out.contains("errcheck ×45"), "{go_lint_out}");
+        assert!(!go_lint_out.contains("[stdout:"), "{go_lint_out}");
+
+        // Recursive `ls -laR`
+        let mut ls_r = String::new();
+        for d in 0..6 {
+            ls_r.push_str(&format!("./crates/mod_{d:02}/src:\ntotal 128\n"));
+            for f in 0..20 {
+                ls_r.push_str(&format!(
+                    "-rw-r--r--  1 dev  staff  {:>5} Dec 12 10:{:02} handler_{f:02}.rs\n",
+                    1024 + f * 17,
+                    f
+                ));
+            }
+            ls_r.push('\n');
+        }
+        let ls_r_out = compact_listing(&ls_r, 3900).expect("ls -laR compacted");
+        let ls_r_saved = (ls_r.len() - ls_r_out.len()) * 100 / ls_r.len();
+        assert!(ls_r_saved >= 70, "got {ls_r_saved}%\n{ls_r_out}");
+        assert!(
+            ls_r_out.starts_with("listing: 120 entries in 6 directories"),
+            "{ls_r_out}"
+        );
+        assert!(!ls_r_out.contains("[stdout:"), "{ls_r_out}");
+
+        // `tree` listing
+        let mut tree_raw = String::from(".\n");
+        for d in 0..4 {
+            let branch = if d == 3 { "└──" } else { "├──" };
+            let bar = if d == 3 { "    " } else { "│   " };
+            tree_raw.push_str(&format!("{branch} dir_{d:02}\n"));
+            for f in 0..25 {
+                let leaf = if f == 24 { "└──" } else { "├──" };
+                tree_raw.push_str(&format!("{bar}{leaf} module_item_{f:02}.rs\n"));
+            }
+        }
+        tree_raw.push_str("\n4 directories, 100 files\n");
+        let tree_out = compact_listing(&tree_raw, 3900).expect("tree compacted");
+        let tree_saved = (tree_raw.len() - tree_out.len()) * 100 / tree_raw.len();
+        assert!(tree_saved >= 70, "got {tree_saved}%\n{tree_out}");
+        assert!(!tree_out.contains("[stdout:"), "{tree_out}");
+    }
+
+    #[test]
+    fn compacts_vitest_jest_bare_cargo_test_and_pytest_with_embedded_traceback() {
+        // Bare `cargo test` without `Running unittests ...` header
+        let mut bare_cargo = String::from("running 101 tests\n");
+        for i in 0..100 {
+            bare_cargo.push_str(&format!("test billing::case_{i:03} ... ok\n"));
+        }
+        bare_cargo.push_str(
+            "test billing::refund_fails ... FAILED\n\n\
+             failures:\n\n\
+             ---- billing::refund_fails stdout ----\n\
+             thread 'billing::refund_fails' panicked at src/billing.rs:51:5:\n\
+             assertion `left == right` failed\n  \
+               left: 10\n \
+              right: 20\n\n\
+             failures:\n    \
+             billing::refund_fails\n\n\
+             test result: FAILED. 100 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s\n",
+        );
+        let bare_out = compact_tests(&bare_cargo, 3900).expect("bare cargo test compacted");
+        assert!(bare_out.contains("billing::refund_fails"), "{bare_out}");
+        assert!(bare_out.contains("src/billing.rs:51:5"), "{bare_out}");
+        assert!(bare_out.contains("100 passed; 1 failed"), "{bare_out}");
+        assert!(!bare_out.contains("[stdout:"), "{bare_out}");
+
+        // Jest output with 40 PASS suites + 1 FAIL suite
+        let mut jest_raw = String::new();
+        for i in 0..40 {
+            jest_raw.push_str(&format!("PASS src/billing/suite_{i:02}.test.ts\n"));
+        }
+        jest_raw.push_str(
+            "FAIL src/billing/refund.test.ts\n\
+             \x20 ● refund › rejects negative total\n\n\
+             \x20   expect(received).toBe(expected) // Object.is equality\n\n\
+             \x20   Expected: 0\n\
+             \x20   Received: -500\n\n\
+             \x20     at Object.<anonymous> (src/billing/refund.test.ts:42:21)\n\n\
+             Test Suites: 1 failed, 40 passed, 41 total\n\
+             Tests:       1 failed, 160 passed, 161 total\n\
+             Snapshots:   0 total\n\
+             Time:        2.41 s\n",
+        );
+        let jest_out = compact_tests(&jest_raw, 3900).expect("jest compacted");
+        assert!(jest_out.contains("rejects negative total"), "{jest_out}");
+        assert!(jest_out.contains("Expected: 0"), "{jest_out}");
+        assert!(jest_out.contains("40 passed"), "{jest_out}");
+        assert!(!jest_out.contains("[stdout:"), "{jest_out}");
+
+        // Vitest output with 45 passing files + 1 failing file
+        let mut vitest_raw = String::from(" RUN  v2.1.4 /workspace\n\n");
+        for i in 0..45 {
+            vitest_raw.push_str(&format!(
+                " ✓ src/billing/case_{i:02}.test.ts (5 tests) 12ms\n"
+            ));
+        }
+        vitest_raw.push_str(
+            " ❯ src/billing/tax.test.ts (3 tests | 1 failed) 24ms\n\
+             \x20  × tax > calculates vat\n\
+             \x20    → expected 19 to be 20\n\n\
+             ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n\
+             FAIL  src/billing/tax.test.ts > tax > calculates vat\n\
+             AssertionError: expected 19 to be 20\n\
+             \x20❯ src/billing/tax.test.ts:18:17\n\n\
+             \x20Test Files  1 failed | 45 passed (46)\n\
+             \x20     Tests  1 failed | 227 passed (228)\n",
+        );
+        let vitest_out = compact_tests(&vitest_raw, 3900).expect("vitest compacted");
+        assert!(vitest_out.contains("calculates vat"), "{vitest_out}");
+        assert!(vitest_out.contains("expected 19 to be 20"), "{vitest_out}");
+        assert!(!vitest_out.contains("[stdout:"), "{vitest_out}");
+
+        // Pytest with an embedded 30-frame Python traceback inside the 1 failing test
+        let mut py_tb = String::from(
+            "============================= test session starts ==============================\n\
+             collected 51 items\n\n",
+        );
+        for i in 0..50 {
+            py_tb.push_str(&format!(
+                "tests/test_api.py::test_route_{i:03} PASSED [ {:>2}%]\n",
+                i * 2
+            ));
+        }
+        py_tb.push_str(
+            "tests/test_api.py::test_charge_declined FAILED [100%]\n\n\
+             =================================== FAILURES ===================================\n\
+             ____________________________ test_charge_declined ______________________________\n\
+             Traceback (most recent call last):\n",
+        );
+        for f in 0..25 {
+            py_tb.push_str(&format!(
+                "  File \"/usr/lib/python3.12/site-packages/starlette/mw_{f:02}.py\", line {}, in __call__\n    return await self.app(scope)\n",
+                100 + f
+            ));
+        }
+        py_tb.push_str(
+            "  File \"services/billing/charge.py\", line 92, in execute_charge\n\
+             \x20   raise ValueError('card expired')\n\
+             E   ValueError: card expired\n\n\
+             services/billing/charge.py:92: ValueError\n\
+             =========================== short test summary info ============================\n\
+             FAILED tests/test_api.py::test_charge_declined - ValueError: card expired\n\
+             ========================= 1 failed, 50 passed in 0.91s =========================\n",
+        );
+        let py_out = compact_tests(&py_tb, 3900).expect("pytest with traceback compacted");
+        assert!(py_out.contains("test_charge_declined"), "{py_out}");
+        assert!(py_out.contains("ValueError: card expired"), "{py_out}");
+        assert!(py_out.contains("services/billing/charge.py:92"), "{py_out}");
+        assert!(!py_out.contains("[stdout:"), "{py_out}");
+    }
+
+    #[test]
+    fn fail_closed_on_grep_matching_error_strings_stacktraces_and_truncated_failures() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Grep searching for `"error:"` across Rust files MUST route to search, NOT lint!
+        let mut grep_errors = String::new();
+        for i in 0..60 {
+            grep_errors.push_str(&format!(
+                "crates/api/src/mod_{:02}.rs:{}:    tracing::error!(\"error: downstream timeout on batch {i}\");\n",
+                i % 6,
+                15 + i * 2
+            ));
+        }
+        assert!(
+            compact_lint(&grep_errors, 3900, dir.path()).is_none(),
+            "grep matching error strings must NOT trigger lint"
+        );
+        let grep_out =
+            compact_search(&grep_errors, 3900, dir.path()).expect("grep must route to search");
+        assert!(
+            grep_out.starts_with("search: 60 matches in 6 files"),
+            "{grep_out}"
+        );
+
+        // Standalone Python traceback must NOT match test/lint/search/listing (leaves it for stacktrace::collapse!)
+        let mut tb = String::from("Traceback (most recent call last):\n");
+        for i in 0..80 {
+            tb.push_str(&format!(
+                "  File \"/usr/lib/python3.12/site-packages/pkg/layer_{i:02}.py\", line {}, in run\n    return nxt()\n",
+                50 + i
+            ));
+        }
+        tb.push_str("ValueError: unexpected negative balance\n");
+        assert!(compact_tests(&tb, 3900).is_none());
+        assert!(compact_lint(&tb, 3900, dir.path()).is_none());
+        assert!(compact_search(&tb, 3900, dir.path()).is_none());
+        assert!(compact_listing(&tb, 3900).is_none());
+
+        // Truncated pytest reporting `2 failed` with zero parsed failures MUST fail closed!
+        let mut broken_pytest = String::from(
+            "============================= test session starts ==============================\n\
+             collected 52 items\n\n",
+        );
+        for i in 0..50 {
+            broken_pytest.push_str(&format!("tests/test_a.py::test_ok_{i:02} PASSED\n"));
+        }
+        broken_pytest.push_str(
+            "========================= 2 failed, 50 passed in 0.40s =========================\n",
+        );
+        assert!(
+            compact_tests(&broken_pytest, 3900).is_none(),
+            "pytest with unparsed failures must fail closed"
+        );
+    }
+}

@@ -27,8 +27,10 @@
 //! 2. Compacted on its redacted text through Justless's content-aware compactors
 //!    (Tree-sitter/`syn` source-code & Markdown structural outlining, JSON
 //!    envelope unwrapping, `jsonview`, deterministic HTML/DOM compaction,
-//!    unified diff index, `buildkit`, `tableview`, `csvview`, `logview`,
-//!    `stacktrace`, `floor` + failure-preserving bounded preview).
+//!    unified diff index, `buildkit`, `tableview`, `csvview`, test-runner
+//!    summaries, compiler/linter rule grouping, search/grep file grouping,
+//!    directory/file listings, `logview`, `stacktrace`, `floor` +
+//!    failure-preserving bounded preview).
 //! 3. Replaced **only** when the compacted text plus its exact recall footer fits
 //!    within `compact_live_budget` and saves at least 30% of the original bytes.
 //! 4. Archived verbatim via `justless_state::observations::archive` *before* replacement so
@@ -51,6 +53,7 @@ use super::diff;
 use super::html;
 use super::ledger::LiveCompacted;
 use super::plan::{self, Body, Options};
+use super::tool_views;
 use justless_core::workspace::Workspace;
 use justless_state::history::human_bytes;
 use justless_syntax::polyglot::Grammar;
@@ -2698,9 +2701,13 @@ impl CompactedPayload {
 /// 5. BuildKit / Docker / Podman build logs → `buildkit::format`
 /// 6. ASCII/Markdown/CLI tables → `tableview::format`
 /// 7. RFC 4180 CSV/TSV → `csvview::format`
-/// 8. Structured text logs → `logview::format`
-/// 9. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
-/// 10. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
+/// 8. Test-runner outputs (`cargo test`/`nextest`, `pytest`, `go test`, `jest`/`vitest`, etc.) → failure-first summary
+/// 9. Compiler / linter diagnostics (`rustc`/`clippy`, `tsc`, `eslint`, `ruff`, `mypy`, etc.) → rule-grouped report
+/// 10. Search / grep / ripgrep outputs → file-grouped matches with `[LA-LB]`
+/// 11. File / directory listings (`find`/`fd`/`Glob`, `ls -l`, `tree`) → directory-grouped listing
+/// 12. Structured text logs → `logview::format`
+/// 13. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
+/// 14. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
 fn compact_payload(
     text: &str,
     budget: usize,
@@ -2813,7 +2820,34 @@ fn compact_payload_depth(
         return Some(CompactedPayload::plain(csv));
     }
 
-    // 7. Structured container / timestamped / level-prefixed logs.
+    // 7–10. Structured test-runner, compiler/linter, search/grep, and directory
+    //       listing compactors (strictly fail-closed; skipped for known source/config
+    //       file reads whose outline did not apply, and placed before `logview` /
+    //       `stacktrace` so embedded failure tracebacks stay grouped in test/lint reports).
+    if !file_hint.is_some_and(is_outline_supported_path) && text.len() <= MAX_STRUCTURED_BYTES {
+        if let Some(tests) = tool_views::compact_tests(text, budget)
+            && tests.len() <= budget
+        {
+            return Some(CompactedPayload::plain(tests));
+        }
+        if let Some(lint) = tool_views::compact_lint(text, budget, workspace_root)
+            && lint.len() <= budget
+        {
+            return Some(CompactedPayload::plain(lint));
+        }
+        if let Some(search) = tool_views::compact_search(text, budget, workspace_root)
+            && search.len() <= budget
+        {
+            return Some(CompactedPayload::plain(search));
+        }
+        if let Some(listing) = tool_views::compact_listing(text, budget)
+            && listing.len() <= budget
+        {
+            return Some(CompactedPayload::plain(listing));
+        }
+    }
+
+    // 11. Structured container / timestamped / level-prefixed logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && looks_like_structured_logs(text)
         && let Some(folded) = justless_views::logview::format(text, "", budget)
@@ -5195,6 +5229,327 @@ mod tests {
                 !text.starts_with("[html: compact DOM]"),
                 "{label} was misclassified as HTML:\n{text}"
             );
+        }
+    }
+
+    #[test]
+    fn live_zone_compacts_search_listing_lint_and_tests_with_sticky_cache_and_exact_recall() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        // 1. Multi-file ripgrep output (> 12 KB)
+        let mut grep_raw = String::new();
+        let files = [
+            "crates/billing/src/invoice.rs",
+            "crates/billing/src/ledger.rs",
+            "crates/billing/src/checkout.rs",
+            "crates/billing/src/settlement.rs",
+            "crates/billing/src/retry.rs",
+        ];
+        for i in 0..115 {
+            let file = files[i % files.len()];
+            let line_no = 12 + (i / files.len()) * 6;
+            grep_raw.push_str(&format!(
+                "{file}:{line_no}:    let settled = apply_settlement_entry(ctx, account_id, invoice_id, amount_cents)?;\n"
+            ));
+        }
+        assert!(grep_raw.len() > 11_000);
+
+        // 2. `cargo test` output with 150 passing tests + 1 failure (> 9 KB)
+        let mut cargo_test_raw = String::from(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.51s\n\
+             \x20    Running unittests src/lib.rs (target/debug/deps/billing-9f0a1b2c)\n\n\
+             running 151 tests\n",
+        );
+        for i in 0..150 {
+            cargo_test_raw.push_str(&format!(
+                "test billing::settlement::test_valid_case_{i:03} ... ok\n"
+            ));
+        }
+        cargo_test_raw.push_str(
+            "test billing::settlement::test_negative_refund ... FAILED\n\n\
+             failures:\n\n\
+             ---- billing::settlement::test_negative_refund stdout ----\n\
+             thread 'billing::settlement::test_negative_refund' panicked at crates/billing/src/settlement.rs:88:9:\n\
+             assertion `left == right` failed\n  \
+               left: -500\n \
+              right: 0\n\n\
+             failures:\n    \
+             billing::settlement::test_negative_refund\n\n\
+             test result: FAILED. 150 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
+        );
+        assert!(cargo_test_raw.len() > 8_192);
+
+        // 3. `find` listing (> 8.5 KB)
+        let mut listing_raw = String::new();
+        let dirs = [
+            "crates/api/src/handlers",
+            "crates/api/src/models",
+            "crates/worker/src/jobs",
+            "crates/worker/src/queues",
+            "web/src/components/checkout",
+            "docs/runbooks",
+        ];
+        for i in 0..180 {
+            let dir = dirs[i % dirs.len()];
+            let ext = if dir.starts_with("web/") {
+                "tsx"
+            } else if dir.starts_with("docs/") {
+                "md"
+            } else {
+                "rs"
+            };
+            listing_raw.push_str(&format!("{dir}/settlement_component_{i:03}.{ext}\n"));
+        }
+        assert!(listing_raw.len() > 8_192);
+
+        // 4. `cargo clippy` output with 45 repeated warnings + 1 error (> 11 KB)
+        let mut clippy_raw =
+            String::from("    Checking billing v0.1.0 (/workspace/crates/billing)\n");
+        clippy_raw.push_str(
+            "error[E0308]: mismatched types\n \
+             --> src/ledger.rs:42:12\n  \
+              |\n\
+             42 |     return \"invalid\";\n  \
+              |            ^^^^^^^^^ expected `i64`, found `&str`\n\n",
+        );
+        for i in 0..50 {
+            clippy_raw.push_str(&format!(
+                "warning: unneeded `return` statement\n \
+                 --> src/handler_{:02}.rs:{}:5\n  \
+                  |\n\
+                 {} |     return total_cents;\n  \
+                  |     ^^^^^^^^^^^^^^^^^^^\n  \
+                  |\n  \
+                  = note: `#[warn(clippy::needless_return)]` on by default\n\n",
+                i % 6,
+                10 + i * 4,
+                10 + i * 4
+            ));
+        }
+        clippy_raw.push_str(
+            "warning: `billing` (lib) generated 50 warnings\n\
+             error: could not compile `billing` (lib) due to 1 previous error; 50 warnings emitted\n",
+        );
+        assert!(clippy_raw.len() > 9_000);
+
+        // Anthropic Turn 1: live compaction of grep + cargo test
+        let t1_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "Search and run tests."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_grep", "name": "Grep", "input": {"pattern": "apply_settlement_entry"}},
+                    {"type": "tool_use", "id": "tu_test", "name": "Bash", "input": {"command": "cargo test"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_grep", "content": grep_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_test", "content": cargo_test_raw}
+                ]}
+            ]
+        });
+        let t1_res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 1 must compact grep + cargo test");
+        assert_eq!(t1_res.stats.results, 2);
+        sticky.lock().unwrap().commit_all(t1_res.pending_sticky);
+
+        let t1_out: Value = serde_json::from_slice(&t1_res.body).unwrap();
+        let grep_compacted = t1_out["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let test_compacted = t1_out["messages"][2]["content"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            grep_compacted.starts_with("search: 115 matches in 5 files"),
+            "{grep_compacted}"
+        );
+        assert!(!grep_compacted.contains("[stdout:"), "{grep_compacted}");
+        assert!(
+            test_compacted.contains("billing::settlement::test_negative_refund"),
+            "{test_compacted}"
+        );
+        assert!(
+            test_compacted.contains("150 passed; 1 failed"),
+            "{test_compacted}"
+        );
+        assert!(!test_compacted.contains("[stdout:"), "{test_compacted}");
+
+        // Anthropic Turn 2: StickyCache replays Turn 1 byte-for-byte + live compacts listing + clippy!
+        let mut t2_req = t1_req.clone();
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tu_find", "name": "Glob", "input": {"pattern": "**/*"}},
+                {"type": "tool_use", "id": "tu_clippy", "name": "Bash", "input": {"command": "cargo clippy"}}
+            ]
+        }));
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu_find", "content": listing_raw},
+                {"type": "tool_result", "tool_use_id": "tu_clippy", "content": clippy_raw}
+            ]
+        }));
+        let t2_res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 must replay sticky Turn 1 and compact listing + clippy");
+        assert_eq!(t2_res.sticky_replayed, 2);
+        assert_eq!(t2_res.stats.results, 2);
+        let t2_out: Value = serde_json::from_slice(&t2_res.body).unwrap();
+        assert_eq!(
+            t2_out["messages"][2]["content"][0]["content"]
+                .as_str()
+                .unwrap(),
+            grep_compacted,
+            "Turn 2 must replay Turn 1 grep compaction byte-for-byte"
+        );
+        assert_eq!(
+            t2_out["messages"][2]["content"][1]["content"]
+                .as_str()
+                .unwrap(),
+            test_compacted,
+            "Turn 2 must replay Turn 1 test compaction byte-for-byte"
+        );
+        let list_compacted = t2_out["messages"][4]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let lint_compacted = t2_out["messages"][4]["content"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            list_compacted.starts_with("listing: 180 entries in 6 directories"),
+            "{list_compacted}"
+        );
+        assert!(
+            lint_compacted.contains("error E0308 ×1"),
+            "{lint_compacted}"
+        );
+        assert!(
+            lint_compacted.contains("warning clippy::needless_return ×50"),
+            "{lint_compacted}"
+        );
+
+        // OpenAI Chat + OpenAI Responses + Gemini StickyCache round-trip on grep & test outputs!
+        let chat_t1 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_oai_grep", "type": "function", "function": {"name": "rg", "arguments": "{\"pattern\":\"apply\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_oai_grep", "content": grep_raw}
+            ]
+        });
+        let chat_res1 = compact_openai_chat_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&chat_t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("OpenAI Chat grep compacted");
+        sticky.lock().unwrap().commit_all(chat_res1.pending_sticky);
+        let chat_out1: Value = serde_json::from_slice(&chat_res1.body).unwrap();
+        let chat_grep = chat_out1["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(chat_grep.starts_with("search: 115 matches in 5 files"));
+
+        let mut chat_t2 = chat_t1.clone();
+        chat_t2["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": "Checking tests next."
+        }));
+        chat_t2["messages"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "content": "Proceed."
+        }));
+        let chat_res2 = compact_openai_chat_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&chat_t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("OpenAI Chat Turn 2 sticky replay");
+        assert_eq!(chat_res2.sticky_replayed, 1);
+        let chat_out2: Value = serde_json::from_slice(&chat_res2.body).unwrap();
+        assert_eq!(
+            chat_out2["messages"][1]["content"].as_str().unwrap(),
+            chat_grep
+        );
+
+        let gem_t1 = json!({
+            "contents": [
+                {"role": "model", "parts": [{"functionCall": {"id": "gem_1", "name": "run_shell", "args": {"command": "cargo test"}}}]},
+                {"role": "function", "parts": [{"functionResponse": {"id": "gem_1", "name": "run_shell", "response": {"output": cargo_test_raw}}}]}
+            ]
+        });
+        let gem_res1 = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&gem_t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Gemini cargo test compacted");
+        sticky.lock().unwrap().commit_all(gem_res1.pending_sticky);
+        let gem_out1: Value = serde_json::from_slice(&gem_res1.body).unwrap();
+        let gem_test =
+            gem_out1["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(gem_test.contains("billing::settlement::test_negative_refund"));
+
+        let mut gem_t2 = gem_t1.clone();
+        gem_t2["contents"].as_array_mut().unwrap().push(json!({
+            "role": "model",
+            "parts": [{"text": "Investigating."}]
+        }));
+        let gem_res2 = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&gem_t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Gemini Turn 2 sticky replay");
+        assert_eq!(gem_res2.sticky_replayed, 1);
+        let gem_out2: Value = serde_json::from_slice(&gem_res2.body).unwrap();
+        assert_eq!(
+            gem_out2["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap(),
+            gem_test
+        );
+
+        // Verify byte-for-byte recall for all four archived observations!
+        for (label, compacted, expected) in [
+            ("grep", &grep_compacted, &grep_raw),
+            ("cargo_test", &test_compacted, &cargo_test_raw),
+            ("listing", &list_compacted, &listing_raw),
+            ("clippy", &lint_compacted, &clippy_raw),
+        ] {
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .unwrap_or_else(|| panic!("{label} missing recall footer:\n{compacted}"))
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(recovered, *expected, "{label} recall mismatch");
         }
     }
 }

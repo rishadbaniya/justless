@@ -4245,3 +4245,397 @@ fn live_zone_compacts_playwright_html_dom_snapshots_and_rejects_non_html_code() 
     assert_eq!(recall(root, &raw_html_id).stdout, html_doc.as_bytes());
     assert_eq!(recall(root, &env_html_id).stdout, env_payload.as_bytes());
 }
+
+#[test]
+fn live_zone_compacts_search_listing_lint_and_test_outputs_across_providers_with_sticky_replay() {
+    let (dir, mock, proxy) = session(|_| ok_json(), "--compact-live");
+    let root = dir.path();
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-test"),
+    ];
+    let openai_headers = [
+        ("content-type", "application/json"),
+        ("authorization", "Bearer sk-test"),
+    ];
+    let gemini_headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "gem-test"),
+    ];
+
+    // 1. Multi-file ripgrep output (~12 KB)
+    let mut grep_raw = String::new();
+    let files = [
+        "crates/billing/src/invoice.rs",
+        "crates/billing/src/ledger.rs",
+        "crates/billing/src/checkout.rs",
+        "crates/billing/src/settlement.rs",
+        "crates/billing/src/webhooks.rs",
+    ];
+    for i in 0..115 {
+        let file = files[i % files.len()];
+        let ln = 10 + (i / files.len()) * 6;
+        grep_raw.push_str(&format!(
+            "{file}:{ln}:    let settled = dispatch_settlement_entry(ctx, account_id, invoice_id, amount_cents)?;\n"
+        ));
+    }
+    assert!(grep_raw.len() > 11_000);
+
+    // 2. `cargo test` with 150 passing tests + 1 failure (> 9 KB)
+    let mut cargo_test_raw = String::from(
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s\n\
+         \x20    Running unittests src/lib.rs (target/debug/deps/billing-a1b2c3d4)\n\n\
+         running 151 tests\n",
+    );
+    for i in 0..150 {
+        cargo_test_raw.push_str(&format!(
+            "test billing::settlement::test_valid_case_{i:03} ... ok\n"
+        ));
+    }
+    cargo_test_raw.push_str(
+        "test billing::settlement::test_negative_refund ... FAILED\n\n\
+         failures:\n\n\
+         ---- billing::settlement::test_negative_refund stdout ----\n\
+         thread 'billing::settlement::test_negative_refund' panicked at crates/billing/src/settlement.rs:88:9:\n\
+         assertion `left == right` failed\n  \
+           left: -500\n \
+          right: 0\n\n\
+         failures:\n    \
+         billing::settlement::test_negative_refund\n\n\
+         test result: FAILED. 150 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
+    );
+    assert!(cargo_test_raw.len() > 8_192);
+
+    // 3. `find` listing (~9 KB)
+    let mut find_raw = String::new();
+    let dirs = [
+        "crates/api/src/handlers",
+        "crates/api/src/models",
+        "crates/worker/src/jobs",
+        "web/src/components/checkout",
+        "docs/runbooks",
+    ];
+    for i in 0..190 {
+        let d = dirs[i % dirs.len()];
+        let ext = if d.starts_with("web/") {
+            "tsx"
+        } else if d.starts_with("docs/") {
+            "md"
+        } else {
+            "rs"
+        };
+        find_raw.push_str(&format!("{d}/settlement_module_unit_{i:03}.{ext}\n"));
+    }
+    assert!(find_raw.len() > 8_500);
+
+    // 4. `cargo clippy` output (~11 KB)
+    let mut clippy_raw = String::from("    Checking billing v0.1.0 (/workspace/crates/billing)\n");
+    clippy_raw.push_str(
+        "error[E0308]: mismatched types\n \
+         --> src/ledger.rs:42:12\n  \
+          |\n\
+         42 |     return \"invalid\";\n  \
+          |            ^^^^^^^^^ expected `i64`, found `&str`\n\n",
+    );
+    for i in 0..50 {
+        clippy_raw.push_str(&format!(
+            "warning: unneeded `return` statement\n \
+             --> src/handler_{:02}.rs:{}:5\n  \
+              |\n\
+             {} |     return total_cents;\n  \
+              |     ^^^^^^^^^^^^^^^^^^^\n  \
+              |\n  \
+              = note: `#[warn(clippy::needless_return)]` on by default\n\n",
+            i % 6,
+            10 + i * 4,
+            10 + i * 4
+        ));
+    }
+    clippy_raw.push_str(
+        "warning: `billing` (lib) generated 50 warnings\n\
+         error: could not compile `billing` (lib) due to 1 previous error; 50 warnings emitted\n",
+    );
+    assert!(clippy_raw.len() > 9_000);
+
+    // 5. `pytest` output with 50 passed + 1 failed (~9 KB)
+    let mut pytest_raw = String::from(
+        "============================= test session starts ==============================\n\
+         platform darwin -- Python 3.12.4, pytest-8.3.2\n\
+         collected 51 items\n\n",
+    );
+    for i in 0..50 {
+        pytest_raw.push_str(&format!(
+            "tests/test_billing_settlement_pipeline.py::test_valid_settlement_case_{i:03} PASSED [ {:>2}%]\n",
+            i * 2
+        ));
+    }
+    pytest_raw.push_str(
+        "tests/test_billing_settlement_pipeline.py::test_currency_overflow FAILED [100%]\n\n\
+         =================================== FAILURES ===================================\n\
+         ___________________________ test_currency_overflow _____________________________\n\n\
+         \x20   def test_currency_overflow():\n\
+         >       assert convert_cents(100, 'JPY') == 1000\n\
+         E       AssertionError: assert 100 == 1000\n\n",
+    );
+    for i in 0..45 {
+        pytest_raw.push_str(&format!(
+            "  File \"/usr/lib/python3.12/site-packages/framework/mw_{i:02}.py\", line {}, in call\n    return nxt()\n",
+            100 + i
+        ));
+    }
+    pytest_raw.push_str(
+        "tests/test_billing_settlement_pipeline.py:142: AssertionError\n\
+         =========================== short test summary info ============================\n\
+         FAILED tests/test_billing_settlement_pipeline.py::test_currency_overflow - AssertionError: assert 100 == 1000\n\
+         ========================= 1 failed, 50 passed in 0.48s =========================\n",
+    );
+    assert!(pytest_raw.len() > 8_192);
+
+    // 6. `go test` output (~9 KB)
+    let mut go_test_raw = String::new();
+    for i in 0..90 {
+        go_test_raw.push_str(&format!(
+            "=== RUN   TestBillingSettlementPipelineCase{i:03}\n--- PASS: TestBillingSettlementPipelineCase{i:03} (0.00s)\n"
+        ));
+    }
+    go_test_raw.push_str(
+        "=== RUN   TestNegativeRefund\n\
+         \x20   settlement_test.go:74: expected 0, got -500\n\
+         --- FAIL: TestNegativeRefund (0.01s)\n\
+         FAIL\n\
+         FAIL\tgithub.com/acme/billing/settlement\t0.142s\n",
+    );
+    for i in 0..12 {
+        go_test_raw.push_str(&format!(
+            "ok  \tgithub.com/acme/billing/pkg{i:02}\t0.015s\n"
+        ));
+    }
+    assert!(go_test_raw.len() > 8_192);
+
+    // Anthropic Turn 1: live compact Grep + cargo test
+    let anth_t1 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Investigate settlement failures."},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_grep_1", "name": "Grep", "input": {"pattern": "dispatch_settlement_entry"}},
+                {"type": "tool_use", "id": "tu_cargo_1", "name": "Bash", "input": {"command": "cargo test"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_grep_1", "content": grep_raw},
+                {"type": "tool_result", "tool_use_id": "tu_cargo_1", "content": cargo_test_raw}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t1 = mock.seen().pop().unwrap().json();
+    let grep_out = sent_t1["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cargo_out = sent_t1["messages"][2]["content"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&grep_out, "search: 115 matches in 5 files");
+    assert!(!grep_out.contains("[stdout:"), "{grep_out}");
+    assert!((grep_raw.len() - grep_out.len()) * 100 / grep_raw.len() >= 70);
+    contains(&cargo_out, "billing::settlement::test_negative_refund");
+    contains(&cargo_out, "150 passed; 1 failed");
+    assert!(!cargo_out.contains("[stdout:"), "{cargo_out}");
+    assert!((cargo_test_raw.len() - cargo_out.len()) * 100 / cargo_test_raw.len() >= 70);
+    let grep_id = extract_recall_id(&grep_out);
+    let cargo_id = extract_recall_id(&cargo_out);
+
+    // Anthropic Turn 2: StickyCache replays Turn 1 byte-for-byte + live compacts Glob + clippy!
+    let mut anth_t2 = anth_t1.clone();
+    anth_t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "tu_find_2", "name": "Glob", "input": {"pattern": "**/*"}},
+            {"type": "tool_use", "id": "tu_clippy_2", "name": "Bash", "input": {"command": "cargo clippy"}}
+        ]
+    }));
+    anth_t2["messages"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tu_find_2", "content": find_raw},
+            {"type": "tool_result", "tool_use_id": "tu_clippy_2", "content": clippy_raw}
+        ]
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_t2 = mock.seen().pop().unwrap().json();
+    assert_eq!(
+        sent_t2["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap(),
+        grep_out,
+        "Turn 2 must replay Turn 1 grep output byte-for-byte"
+    );
+    assert_eq!(
+        sent_t2["messages"][2]["content"][1]["content"]
+            .as_str()
+            .unwrap(),
+        cargo_out,
+        "Turn 2 must replay Turn 1 cargo test output byte-for-byte"
+    );
+    let find_out = sent_t2["messages"][4]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let clippy_out = sent_t2["messages"][4]["content"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&find_out, "listing: 190 entries in 5 directories");
+    assert!((find_raw.len() - find_out.len()) * 100 / find_raw.len() >= 70);
+    contains(&clippy_out, "error E0308 ×1");
+    contains(&clippy_out, "warning clippy::needless_return ×50");
+    assert!((clippy_raw.len() - clippy_out.len()) * 100 / clippy_raw.len() >= 70);
+    let find_id = extract_recall_id(&find_out);
+    let clippy_id = extract_recall_id(&clippy_out);
+
+    // OpenAI Chat: pytest with embedded traceback
+    let chat_req = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_pytest", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pytest\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_pytest", "content": pytest_raw}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &openai_headers,
+                &serde_json::to_vec(&chat_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let pytest_out = mock.seen().pop().unwrap().json()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&pytest_out, "test_currency_overflow");
+    contains(&pytest_out, "AssertionError");
+    contains(&pytest_out, "50 passed");
+    assert!(!pytest_out.contains("[stdout:"), "{pytest_out}");
+    let pytest_id = extract_recall_id(&pytest_out);
+
+    // OpenAI Responses: go test
+    let resp_req = json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "function_call", "call_id": "call_go", "name": "shell", "arguments": "{\"command\":\"go test -v ./...\"}" },
+            {"type": "function_call_output", "call_id": "call_go", "output": go_test_raw}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &openai_headers,
+                &serde_json::to_vec(&resp_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let go_out = mock.seen().pop().unwrap().json()["input"][1]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&go_out, "TestNegativeRefund");
+    contains(&go_out, "settlement_test.go:74");
+    contains(&go_out, "12 passed package(s)");
+    assert!(!go_out.contains("[stdout:"), "{go_out}");
+    let go_id = extract_recall_id(&go_out);
+
+    // Gemini: ripgrep search
+    let gem_req = json!({
+        "contents": [
+            {"role": "model", "parts": [{"functionCall": {"id": "gem_rg", "name": "grep", "args": {"pattern": "dispatch"}}}]},
+            {"role": "function", "parts": [{"functionResponse": {"id": "gem_rg", "name": "grep", "response": {"output": grep_raw}}}]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gemini_headers,
+                &serde_json::to_vec(&gem_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let gem_out = mock.seen().pop().unwrap().json()["contents"][1]["parts"][0]["functionResponse"]
+        ["response"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    contains(&gem_out, "search: 115 matches in 5 files");
+    assert!(!gem_out.contains("[stdout:"), "{gem_out}");
+
+    proxy.stop();
+
+    // Byte-for-byte recall verification across every compacted tool output!
+    assert_eq!(recall(root, &grep_id).stdout, grep_raw.as_bytes());
+    assert_eq!(recall(root, &cargo_id).stdout, cargo_test_raw.as_bytes());
+    assert_eq!(recall(root, &find_id).stdout, find_raw.as_bytes());
+    assert_eq!(recall(root, &clippy_id).stdout, clippy_raw.as_bytes());
+    assert_eq!(recall(root, &pytest_id).stdout, pytest_raw.as_bytes());
+    assert_eq!(recall(root, &go_id).stdout, go_test_raw.as_bytes());
+
+    // Extract the actual emitted `[LA-LB]` pointer for the failing test and verify
+    // `justless recall <id> --from A --to B` retrieves those exact panic lines!
+    let fail_line = cargo_out
+        .lines()
+        .find(|l| l.contains("billing::settlement::test_negative_refund"))
+        .expect("failure line in compacted cargo test output");
+    let (_, after_open) = fail_line
+        .rsplit_once("[L")
+        .expect("emitted [LA-LB] pointer");
+    let span = after_open.split(']').next().unwrap();
+    let (from_s, to_s) = span.split_once("-L").unwrap_or((span, span));
+    let range = justless(root, &["recall", &cargo_id, "--from", from_s, "--to", to_s]);
+    assert!(range.status.success(), "{}", text(&range.stderr));
+    contains(
+        &text(&range.stdout),
+        "panicked at crates/billing/src/settlement.rs:88:9",
+    );
+
+    // Zero prefix drift across Anthropic Turn 1 -> Turn 2!
+    let records = ledger(root);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}
