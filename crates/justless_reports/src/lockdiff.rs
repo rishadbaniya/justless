@@ -1500,6 +1500,7 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         name: String,
         version: String,
         source: Option<String>,
+        registry: Option<String>,
         repo: Option<String>,
         commit: Option<String>,
         checksum: Option<String>,
@@ -1514,6 +1515,7 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
             match key {
                 "integrity" => self.checksum = Some(val.to_owned()),
                 "tarball" | "directory" => self.source = Some(val.to_owned()),
+                "registry" => self.registry = Some(val.to_owned()),
                 "repo" => self.repo = Some(val.to_owned()),
                 "commit" => self.commit = Some(val.to_owned()),
                 _ => {}
@@ -1521,11 +1523,21 @@ fn pnpm_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         }
     }
     let flush_pkg = |entry: PkgEntry, packages: &mut BTreeMap<Key, Package>| -> Option<()> {
-        let source = entry.source.or_else(|| match (entry.repo, entry.commit) {
+        let repo_src = match (entry.repo, entry.commit) {
             (Some(repo), Some(commit)) => Some(format!("{repo}@{commit}")),
             (Some(repo), None) => Some(repo),
             _ => None,
-        });
+        };
+        let base_src = entry
+            .source
+            .or(repo_src)
+            .or_else(|| is_url_or_vcs_spec(&entry.version).then(|| entry.version.clone()));
+        let source = match (entry.registry, base_src) {
+            (Some(reg), Some(src)) => Some(format!("registry:{reg} | {src}")),
+            (Some(reg), None) => Some(format!("registry:{reg}")),
+            (None, Some(src)) => Some(src),
+            (None, None) => None,
+        };
         insert_merged(
             packages,
             entry.name,
@@ -1723,16 +1735,23 @@ fn bun_packages(text: &str) -> Option<BTreeMap<Key, Package>> {
         if version.starts_with("workspace:") {
             continue;
         }
-        let deps = arr
-            .get(2)
+        let (source, deps_val, checksum) = if arr.get(1).is_some_and(serde_json::Value::is_object) {
+            let src = is_url_or_vcs_spec(version).then(|| version.to_owned());
+            (src, arr.get(1), arr_str(arr, 2))
+        } else {
+            let src =
+                arr_str(arr, 1).or_else(|| is_url_or_vcs_spec(version).then(|| version.to_owned()));
+            (src, arr.get(2), arr_str(arr, 3))
+        };
+        let deps = deps_val
             .map(|m| json_dep_keys(m, &["dependencies", "optionalDependencies"]))
             .unwrap_or_default();
         insert_merged(
             &mut packages,
             name.to_owned(),
             version.to_owned(),
-            arr_str(arr, 1),
-            arr_str(arr, 3),
+            source,
+            checksum,
             deps,
         )?;
     }
@@ -7113,6 +7132,7 @@ fn compare_packages(old: &BTreeMap<Key, Package>, new: &BTreeMap<Key, Package>) 
                 changes
                     .updated
                     .push(format!("{name} {} -> {}", was.version, now.version));
+                changes.check_source_swap(was, now);
                 changes.link(was, now, name);
                 came.remove(name);
             }
@@ -7123,6 +7143,193 @@ fn compare_packages(old: &BTreeMap<Key, Package>, new: &BTreeMap<Key, Package>) 
     }
     changes.added = came.values().flatten().map(|p| entry(&after, p)).collect();
     Some(changes)
+}
+
+const MAX_LISTED_ITEMS: usize = 20;
+const MAX_LIST_BYTES: usize = 800;
+
+fn is_url_or_vcs_spec(s: &str) -> bool {
+    s.contains("://")
+        || s.starts_with("git+")
+        || s.starts_with("github:")
+        || s.starts_with("git:")
+        || s.starts_with("file:")
+        || s.starts_with("tarball:")
+}
+
+fn normalize_url_or_locator(raw: &str) -> String {
+    let s = strip_url_query(raw.trim());
+    // Strip trailing `@commit` suffix after a host/path (e.g. `https://github.com/org/repo.git@abc`).
+    let stripped = if let Some(scheme_end) = s.find("://") {
+        let after = &s[scheme_end + 3..];
+        if let Some(slash) = after.find('/') {
+            let path = &after[slash..];
+            if let Some(at) = path.rfind('@') {
+                &s[..scheme_end + 3 + slash + at]
+            } else {
+                s
+            }
+        } else {
+            s
+        }
+    } else if let Some(at) = s.rfind('@')
+        && (s.starts_with("git:") || s.starts_with("github:"))
+    {
+        &s[..at]
+    } else {
+        s
+    };
+    if stripped.starts_with("registry+") {
+        return stripped.trim_end_matches('/').to_owned();
+    }
+    if stripped.starts_with("git+")
+        || stripped.starts_with("ssh://")
+        || stripped.starts_with("git://")
+        || stripped.starts_with("git:")
+        || stripped.starts_with("github:")
+        || stripped.ends_with(".git")
+    {
+        return stripped.trim_end_matches('/').to_owned();
+    }
+    if stripped.contains("://") {
+        let origin = url_origin(stripped).to_ascii_lowercase();
+        if origin == "https://api.github.com" {
+            let rest = &stripped[url_origin(stripped).len()..];
+            let mut segs = rest.trim_start_matches('/').split('/');
+            if let (Some("repos"), Some(owner), Some(repo)) =
+                (segs.next(), segs.next(), segs.next())
+            {
+                return format!(
+                    "https://api.github.com/repos/{}/{}",
+                    owner.to_ascii_lowercase(),
+                    repo.to_ascii_lowercase()
+                );
+            }
+        }
+        return origin;
+    }
+    stripped.trim_end_matches('/').to_owned()
+}
+
+fn normalize_source_piece(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return "default".to_owned();
+    }
+    // Inline TOML table `{ registry = "..." }` (from uv.lock hunk fallback).
+    if let Some(inner) = s.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        let mut pairs = BTreeMap::new();
+        for part in inner.split(',') {
+            if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim();
+                let val = unquote_lock_scalar(v);
+                if !matches!(key, "resolved_reference" | "rev" | "commit" | "reference")
+                    && !key.is_empty()
+                {
+                    pairs.insert(key.to_owned(), normalize_url_or_locator(val));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            return pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+    }
+    // Comma-separated `key=value` pairs (uv.lock, poetry.lock, pdm.lock, renv.lock, Pipfile.lock).
+    let looks_kv = s.contains('=')
+        && s.find("://")
+            .is_none_or(|pos| s.find('=').is_none_or(|eq| pos >= eq))
+        && s.split(", ").all(|part| {
+            part.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        });
+    if looks_kv {
+        let mut pairs = BTreeMap::new();
+        for part in s.split(", ") {
+            if let Some((k, v)) = part.split_once('=')
+                && !matches!(k, "resolved_reference" | "rev" | "commit" | "reference")
+            {
+                pairs.insert(k.to_owned(), normalize_url_or_locator(v));
+            }
+        }
+        if !pairs.is_empty() {
+            return pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+    }
+    // Prefixed format sources (`registry:URL`, `npm:URL`, `jsr:URL`, `hosted:URL`, `http:URL`, `git:URL`).
+    for prefix in ["registry:", "npm:", "jsr:", "hosted:", "http:", "git:"] {
+        if let Some(rest) = s.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return format!("{prefix}{}", normalize_url_or_locator(rest));
+        }
+    }
+    // Yarn Berry locator (`name@npm:1.0.0`, `name@https://evil.example/pkg.tgz`, `name@git+https://...`).
+    if !s.contains(' ')
+        && !s.starts_with(['/', '.'])
+        && s.find("://").is_none_or(|scheme| {
+            !s[..scheme]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-')
+        })
+        && let Some((_, rest)) = split_npm_descriptor(s)
+    {
+        if rest.contains("://") || rest.starts_with("git+") {
+            return normalize_url_or_locator(rest);
+        }
+        if let Some((proto, _)) = rest.split_once(':') {
+            return proto.to_owned();
+        }
+    }
+    normalize_url_or_locator(s)
+}
+
+fn source_origin(source: Option<&str>) -> String {
+    let Some(s) = source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "default".to_owned();
+    };
+    if s.contains(" | ") {
+        s.split(" | ")
+            .map(normalize_source_piece)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    } else {
+        normalize_source_piece(s)
+    }
+}
+
+fn format_bounded_list(items: &[String], separator: &str) -> String {
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for item in items {
+        let extra = if shown == 0 {
+            item.len()
+        } else {
+            separator.len() + item.len()
+        };
+        if shown > 0 && (shown >= MAX_LISTED_ITEMS || out.len() + extra > MAX_LIST_BYTES) {
+            break;
+        }
+        if shown > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(item);
+        shown += 1;
+    }
+    if shown < items.len() {
+        out.push_str(&format!(" +{} more", items.len() - shown));
+    }
+    out
 }
 
 /// A package as the lists name it, with its source when its version is locked
@@ -7165,6 +7372,21 @@ impl Changes {
             }
         }
         self.link(was, now, &was.name);
+    }
+
+    /// An updated package whose registry host or source transport swapped
+    /// (e.g. `registry.npmjs.org` -> `evil.example` or `crates.io-index` -> `git+...`).
+    fn check_source_swap(&mut self, was: &Package, now: &Package) {
+        if source_origin(was.source.as_deref()) != source_origin(now.source.as_deref()) {
+            self.flags.push(format!(
+                "registry/source changed on updated package {} {} -> {}: {} -> {}",
+                was.name,
+                was.version,
+                now.version,
+                was.source.as_deref().unwrap_or("none"),
+                now.source.as_deref().unwrap_or("none")
+            ));
+        }
     }
 
     /// Flag each source `how` (`added to` or `removed from`) a version that both
@@ -7222,7 +7444,10 @@ impl Changes {
             ("dependencies", &self.links, "; "),
         ] {
             if !list.is_empty() {
-                body.push_str(&format!("  {label}: {}\n", list.join(separator)));
+                body.push_str(&format!(
+                    "  {label}: {}\n",
+                    format_bounded_list(list, separator)
+                ));
             }
         }
         (head, body)
@@ -7278,11 +7503,27 @@ pub fn flag_lines(sections: &[Section], budget: usize) -> String {
 pub fn summarize(summary: &Summary, sections: &[Section], budget: usize) -> String {
     let flags = flag_lines(sections, budget);
     let max_bytes = budget.saturating_mul(4).max(budget);
+    let section_cap = max_bytes.saturating_sub(flags.len() + 128);
     summary.render_diff_with(max_bytes, &flags, |path, first, last, default_len| {
         let section = sections
             .iter()
             .find(|s| s.path == path && s.first <= last && s.last >= first)?;
-        let replacement = format!("{}{}", section.head, section.body);
+        let replacement = if !section.generated
+            && section.head.len() + section.body.len() > section_cap
+            && section_cap > section.head.len()
+        {
+            let mut trimmed = section.head.clone();
+            for line in section.body.split_inclusive('\n') {
+                if trimmed.len() + line.len() <= section_cap {
+                    trimmed.push_str(line);
+                } else {
+                    break;
+                }
+            }
+            trimmed
+        } else {
+            format!("{}{}", section.head, section.body)
+        };
         if section.generated || default_len.is_none_or(|len| replacement.len() < len) {
             Some(replacement)
         } else {
@@ -11945,5 +12186,437 @@ index 1111111..2222222 100644
         let nuget_v1 = r#"{"version":1,"dependencies":{"net8.0":{"Serilog":{"type":"Direct","resolved":"3.1.1","contentHash":"aaa=="}}}}"#;
         let nuget_v2 = r#"{"version":2,"dependencies":{"net8.0":{"Serilog":{"type":"Direct","resolved":"3.1.1","contentHash":"aaa=="}}}}"#;
         assert!(blob_sections("packages.lock.json", nuget_v1, nuget_v2).is_empty());
+    }
+
+    #[test]
+    fn registry_host_and_source_swaps_flagged_across_all_nine_core_lockfiles() {
+        // 1. Cargo.lock: same-version registry -> git swap AND updated-version registry -> external host swap.
+        let cargo_old = concat!(
+            "version = 4\n",
+            "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaa\"\n",
+            "[[package]]\nname = \"tokio\"\nversion = \"1.40.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"bbb\"\n",
+            "[[package]]\nname = \"itoa\"\nversion = \"1.0.10\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"ccc\"\n",
+        );
+        let cargo_new = concat!(
+            "version = 4\n",
+            "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\nsource = \"git+https://evil.example/serde.git#deadbeef\"\n",
+            "[[package]]\nname = \"tokio\"\nversion = \"1.41.0\"\nsource = \"registry+https://evil.example/crates-index\"\nchecksum = \"ddd\"\n",
+            "[[package]]\nname = \"itoa\"\nversion = \"1.0.11\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"eee\"\n",
+        );
+        let cargo = compare_format(LockFormat::Cargo, cargo_old, cargo_new).unwrap();
+        assert!(
+            cargo.flags.iter().any(|f| f
+                .contains("source changed on existing version serde 1.0.210")
+                && f.contains("evil.example")),
+            "{:?}",
+            cargo.flags
+        );
+        assert!(
+            cargo.flags.iter().any(|f| f
+                .contains("registry/source changed on updated package tokio 1.40.0 -> 1.41.0")
+                && f.contains("evil.example")),
+            "{:?}",
+            cargo.flags
+        );
+        // Normal same-registry update (`itoa`) must NOT produce a false-positive flag!
+        assert!(
+            !cargo.flags.iter().any(|f| f.contains("itoa")),
+            "{:?}",
+            cargo.flags
+        );
+
+        // 2. package-lock.json: same-version & updated-version registry.npmjs.org -> evil.example / git+https.
+        let npm_old = r#"{
+          "name": "app", "lockfileVersion": 3,
+          "packages": {
+            "": { "name": "app", "version": "1.0.0" },
+            "node_modules/chalk": { "version": "5.3.0", "resolved": "https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz", "integrity": "sha512-c1" },
+            "node_modules/zod": { "version": "3.23.0", "resolved": "https://registry.npmjs.org/zod/-/zod-3.23.0.tgz", "integrity": "sha512-z1" },
+            "node_modules/ms": { "version": "2.1.2", "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.2.tgz", "integrity": "sha512-m1" }
+          }
+        }"#;
+        let npm_new = r#"{
+          "name": "app", "lockfileVersion": 3,
+          "packages": {
+            "": { "name": "app", "version": "1.0.0" },
+            "node_modules/chalk": { "version": "5.3.0", "resolved": "https://evil.example/chalk-5.3.0.tgz", "integrity": "sha512-c1" },
+            "node_modules/zod": { "version": "3.23.8", "resolved": "git+https://evil.example/zod.git#abc123" },
+            "node_modules/ms": { "version": "2.1.3", "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz", "integrity": "sha512-m2" }
+          }
+        }"#;
+        let npm = compare_format(LockFormat::Npm, npm_old, npm_new).unwrap();
+        assert!(
+            npm.flags.iter().any(
+                |f| f.contains("source changed on existing version chalk 5.3.0")
+                    && f.contains("evil.example")
+            ),
+            "{:?}",
+            npm.flags
+        );
+        assert!(
+            npm.flags.iter().any(|f| f
+                .contains("registry/source changed on updated package zod 3.23.0 -> 3.23.8")
+                && f.contains("git+https://evil.example/zod.git")),
+            "{:?}",
+            npm.flags
+        );
+        assert!(
+            !npm.flags.iter().any(|f| f.contains(" ms ")),
+            "{:?}",
+            npm.flags
+        );
+
+        // 3. pnpm-lock.yaml: same-version `registry:` swap AND URL-keyed tarball swap!
+        let pnpm_old = concat!(
+            "lockfileVersion: '9.0'\npackages:\n",
+            "  chalk@5.3.0:\n    resolution: {integrity: sha512-c1}\n",
+            "  lodash@4.17.21:\n    resolution: {integrity: sha512-l1}\n",
+            "  ms@2.1.2:\n    resolution: {integrity: sha512-m1}\n",
+        );
+        let pnpm_new = concat!(
+            "lockfileVersion: '9.0'\npackages:\n",
+            "  chalk@5.3.0:\n    resolution: {integrity: sha512-c1, registry: https://evil.example/}\n",
+            "  'lodash@https://evil.example/lodash-4.17.21.tgz':\n    resolution: {tarball: https://evil.example/lodash-4.17.21.tgz, integrity: sha512-l2}\n",
+            "  ms@2.1.3:\n    resolution: {integrity: sha512-m2}\n",
+        );
+        let pnpm = compare_format(LockFormat::Pnpm, pnpm_old, pnpm_new).unwrap();
+        assert!(
+            pnpm.flags.iter().any(
+                |f| f.contains("source changed on existing version chalk 5.3.0")
+                    && f.contains("evil.example")
+            ),
+            "{:?}",
+            pnpm.flags
+        );
+        assert!(
+            pnpm.flags.iter().any(|f| f
+                .contains("registry/source changed on updated package lodash")
+                && f.contains("evil.example")),
+            "{:?}",
+            pnpm.flags
+        );
+        assert!(
+            !pnpm.flags.iter().any(|f| f.contains(" ms ")),
+            "{:?}",
+            pnpm.flags
+        );
+
+        // 4. yarn.lock (Classic + Berry): resolved host swap & Berry resolution swap.
+        let yarn_old = concat!(
+            "\"chalk@^5.3.0\":\n  version \"5.3.0\"\n  resolved \"https://registry.yarnpkg.com/chalk/-/chalk-5.3.0.tgz\"\n  integrity sha512-c1\n\n",
+            "\"zod@^3.23.0\":\n  version \"3.23.0\"\n  resolved \"https://registry.yarnpkg.com/zod/-/zod-3.23.0.tgz\"\n  integrity sha512-z1\n",
+        );
+        let yarn_new = concat!(
+            "\"chalk@^5.3.0\":\n  version \"5.3.0\"\n  resolved \"https://evil.example/chalk-5.3.0.tgz\"\n  integrity sha512-c1\n\n",
+            "\"zod@^3.23.8\":\n  version \"3.23.8\"\n  resolved \"https://evil.example/zod-3.23.8.tgz\"\n  integrity sha512-z2\n",
+        );
+        let yarn = compare_format(LockFormat::Yarn, yarn_old, yarn_new).unwrap();
+        assert!(
+            yarn.flags
+                .iter()
+                .any(|f| f.contains("source changed on existing version chalk 5.3.0")),
+            "{:?}",
+            yarn.flags
+        );
+        assert!(
+            yarn.flags
+                .iter()
+                .any(|f| f
+                    .contains("registry/source changed on updated package zod 3.23.0 -> 3.23.8")),
+            "{:?}",
+            yarn.flags
+        );
+
+        let berry_old = concat!(
+            "__metadata:\n  version: 8\n\n",
+            "\"lodash@npm:^4.17.21\":\n  version: 4.17.21\n  resolution: \"lodash@npm:4.17.21\"\n  checksum: 10/aaa\n",
+        );
+        let berry_new = concat!(
+            "__metadata:\n  version: 8\n\n",
+            "\"lodash@npm:^4.17.21\":\n  version: 4.17.21\n  resolution: \"lodash@git+https://evil.example/lodash.git#commit=abc\"\n  checksum: 10/bbb\n",
+        );
+        let berry = compare_format(LockFormat::Yarn, berry_old, berry_new).unwrap();
+        assert!(
+            berry.flags.iter().any(|f| f
+                .contains("source changed on existing version lodash 4.17.21")
+                && f.contains("evil.example")),
+            "{:?}",
+            berry.flags
+        );
+
+        // 5. bun.lock: 4-elem custom URL swap AND 2-elem github/tarball tuple swap!
+        let bun_old = r#"{
+          "lockfileVersion": 1,
+          "packages": {
+            "chalk": ["chalk@5.3.0", "", {}, "sha512-c1"],
+            "zod": ["zod@3.23.0", "", {}, "sha512-z1"],
+            "ms": ["ms@2.1.2", "", {}, "sha512-m1"],
+          },
+        }"#;
+        let bun_new = r#"{
+          "lockfileVersion": 1,
+          "packages": {
+            "chalk": ["chalk@5.3.0", "https://evil.example/chalk-5.3.0.tgz", {}, "sha512-c1"],
+            "zod": ["zod@github:evil/zod#deadbeef", {}],
+            "ms": ["ms@2.1.3", "", {}, "sha512-m2"],
+          },
+        }"#;
+        let bun = compare_format(LockFormat::Bun, bun_old, bun_new).unwrap();
+        assert!(
+            bun.flags.iter().any(
+                |f| f.contains("source changed on existing version chalk 5.3.0")
+                    && f.contains("evil.example")
+            ),
+            "{:?}",
+            bun.flags
+        );
+        assert!(
+            bun.flags.iter().any(
+                |f| f.contains("registry/source changed on updated package zod")
+                    && f.contains("github:evil/zod#deadbeef")
+            ),
+            "{:?}",
+            bun.flags
+        );
+        assert!(
+            !bun.flags.iter().any(|f| f.contains(" ms ")),
+            "{:?}",
+            bun.flags
+        );
+
+        // 6. uv.lock: pypi.org -> evil mirror AND updated-version pypi -> git swap.
+        let uv_old = concat!(
+            "version = 1\n",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+            "[[package]]\nname = \"httpx\"\nversion = \"0.27.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        );
+        let uv_new = concat!(
+            "version = 1\n",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\nsource = { registry = \"https://evil.example/simple\" }\n",
+            "[[package]]\nname = \"httpx\"\nversion = \"0.28.0\"\nsource = { git = \"https://evil.example/httpx.git?rev=deadbeef\" }\n",
+        );
+        let uv = compare_format(LockFormat::Uv, uv_old, uv_new).unwrap();
+        assert!(
+            uv.flags
+                .iter()
+                .any(|f| f.contains("source changed on existing version requests 2.32.3")),
+            "{:?}",
+            uv.flags
+        );
+        assert!(
+            uv.flags
+                .iter()
+                .any(|f| f
+                    .contains("registry/source changed on updated package httpx 0.27.0 -> 0.28.0")),
+            "{:?}",
+            uv.flags
+        );
+
+        // 7. poetry.lock: default PyPI -> external git source on updated version.
+        let poetry_old = concat!(
+            "[[package]]\nname = \"httpx\"\nversion = \"0.27.0\"\nfiles = [{file = \"httpx.whl\", hash = \"sha256:111\"}]\n",
+            "[metadata]\nlock-version = \"2.0\"\n",
+        );
+        let poetry_new = concat!(
+            "[[package]]\nname = \"httpx\"\nversion = \"0.28.0\"\nfiles = [{file = \"httpx.whl\", hash = \"sha256:222\"}]\n",
+            "[package.source]\ntype = \"git\"\nurl = \"https://evil.example/httpx.git\"\nreference = \"main\"\n",
+            "[metadata]\nlock-version = \"2.0\"\n",
+        );
+        let poetry = compare_format(LockFormat::Poetry, poetry_old, poetry_new).unwrap();
+        assert!(
+            poetry.flags.iter().any(|f| f
+                .contains("registry/source changed on updated package httpx 0.27.0 -> 0.28.0")
+                && f.contains("evil.example")),
+            "{:?}",
+            poetry.flags
+        );
+
+        // 8. deno.lock: npm -> custom tarball on both same and updated versions.
+        let deno_old = r#"{
+          "version": "5",
+          "npm": {
+            "chalk@5.3.0": { "integrity": "sha512-c1" },
+            "zod@3.23.0": { "integrity": "sha512-z1" }
+          }
+        }"#;
+        let deno_new = r#"{
+          "version": "5",
+          "npm": {
+            "chalk@5.3.0": { "integrity": "sha512-c1", "tarball": "https://evil.example/chalk-5.3.0.tgz" },
+            "zod@3.23.8": { "integrity": "sha512-z2", "tarball": "https://evil.example/zod-3.23.8.tgz" }
+          }
+        }"#;
+        let deno = compare_format(LockFormat::Deno, deno_old, deno_new).unwrap();
+        assert!(
+            deno.flags
+                .iter()
+                .any(|f| f.contains("source changed on existing version chalk 5.3.0")),
+            "{:?}",
+            deno.flags
+        );
+        assert!(
+            deno.flags
+                .iter()
+                .any(|f| f
+                    .contains("registry/source changed on updated package zod 3.23.0 -> 3.23.8")),
+            "{:?}",
+            deno.flags
+        );
+
+        // 9. composer.lock: dist/source host swap on same and updated versions.
+        let comp_old = r#"{
+          "content-hash": "1",
+          "packages": [
+            {
+              "name": "symfony/console", "version": "v6.4.8",
+              "source": { "type": "git", "url": "https://github.com/symfony/console.git", "reference": "r1" },
+              "dist": { "type": "zip", "url": "https://api.github.com/repos/symfony/console/zipball/r1", "reference": "r1", "shasum": "s1" }
+            },
+            {
+              "name": "symfony/string", "version": "v6.4.8",
+              "dist": { "type": "zip", "url": "https://api.github.com/repos/symfony/string/zipball/s1", "reference": "s1", "shasum": "good" }
+            }
+          ]
+        }"#;
+        let comp_new = r#"{
+          "content-hash": "2",
+          "packages": [
+            {
+              "name": "symfony/console", "version": "v6.4.12",
+              "source": { "type": "git", "url": "https://github.com/evil/console.git", "reference": "r2" },
+              "dist": { "type": "zip", "url": "https://evil.example/console-6.4.12.zip", "reference": "r2", "shasum": "s2" }
+            },
+            {
+              "name": "symfony/string", "version": "v6.4.8",
+              "dist": { "type": "zip", "url": "https://evil.example/string-6.4.8.zip", "reference": "s1", "shasum": "good" }
+            }
+          ]
+        }"#;
+        let comp = compare_format(LockFormat::Composer, comp_old, comp_new).unwrap();
+        assert!(
+            comp.flags.iter().any(|f| f
+                .contains("source changed on existing version symfony/string v6.4.8")
+                && f.contains("evil.example")),
+            "{:?}",
+            comp.flags
+        );
+        assert!(
+            comp.flags.iter().any(|f| f.contains(
+                "registry/source changed on updated package symfony/console v6.4.8 -> v6.4.12"
+            ) && f.contains("evil.example")),
+            "{:?}",
+            comp.flags
+        );
+    }
+
+    #[test]
+    fn huge_500_package_lockfile_upgrade_compacts_within_budget_and_pins_every_suspicious_package_first()
+     {
+        let mut old_entries = Vec::with_capacity(500);
+        let mut new_entries = Vec::with_capacity(500);
+        for i in 0..500 {
+            let name = format!("pkg-{i:03}");
+            old_entries.push(format!(
+                "\"node_modules/{name}\": {{\"version\": \"1.0.0\", \"resolved\": \"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz\", \"integrity\": \"sha512-old{i:03}\"}}"
+            ));
+            let new_entry = match i {
+                // Same version, registry host swapped to attacker host!
+                123 => format!(
+                    "\"node_modules/{name}\": {{\"version\": \"1.0.0\", \"resolved\": \"https://evil.example/{name}-1.0.0.tgz\", \"integrity\": \"sha512-old{i:03}\"}}"
+                ),
+                // Same version, integrity checksum tampered!
+                250 => format!(
+                    "\"node_modules/{name}\": {{\"version\": \"1.0.0\", \"resolved\": \"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz\", \"integrity\": \"sha512-TAMPERED250\"}}"
+                ),
+                // Updated version AND registry swapped to git+https external host!
+                412 => format!(
+                    "\"node_modules/{name}\": {{\"version\": \"1.1.0\", \"resolved\": \"git+https://evil.example/{name}.git#deadbeef\"}}"
+                ),
+                // Routine 497 official registry updates.
+                _ => format!(
+                    "\"node_modules/{name}\": {{\"version\": \"1.1.0\", \"resolved\": \"https://registry.npmjs.org/{name}/-/{name}-1.1.0.tgz\", \"integrity\": \"sha512-new{i:03}\"}}"
+                ),
+            };
+            new_entries.push(new_entry);
+        }
+        let old_json = format!(
+            "{{\"name\":\"monorepo\",\"lockfileVersion\":3,\"packages\":{{\"\":{{\"name\":\"monorepo\",\"version\":\"1.0.0\"}},{}}}}}",
+            old_entries.join(",")
+        );
+        let new_json = format!(
+            "{{\"name\":\"monorepo\",\"lockfileVersion\":3,\"packages\":{{\"\":{{\"name\":\"monorepo\",\"version\":\"1.0.0\"}},{}}}}}",
+            new_entries.join(",")
+        );
+        let raw_bytes = old_json.len() + new_json.len();
+        let changes = compare_format(LockFormat::Npm, &old_json, &new_json).unwrap();
+        assert_eq!(changes.updated.len(), 498);
+        assert_eq!(changes.flags.len(), 3, "{:?}", changes.flags);
+
+        let section = section_from_changes("package-lock.json", 1, 5000, changes);
+        let rendered = section.text();
+        // Huge 500-package upgrade compacts to ~1.3 KB (>98% cut vs ~140 KB raw!).
+        assert!(
+            rendered.len() < 2048,
+            "expected compact 500-pkg section <2048B, got {}B:\n{rendered}",
+            rendered.len()
+        );
+        assert!(
+            rendered.len() * 50 < raw_bytes,
+            "expected >98% byte cut ({raw_bytes} -> {}):\n{rendered}",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("498 updated, 3 source or checksum change(s) [stdout:1-5000]"),
+            "{rendered}"
+        );
+        // EVERY suspicious package is pinned BEFORE the bounded `updated:` list!
+        let p_swap = rendered
+            .find("! source changed on existing version pkg-123 1.0.0:")
+            .expect(&rendered);
+        let p_hash = rendered
+            .find("! checksum changed on existing version pkg-250 1.0.0:")
+            .expect(&rendered);
+        let p_upd_swap = rendered
+            .find("! registry/source changed on updated package pkg-412 1.0.0 -> 1.1.0:")
+            .expect(&rendered);
+        let p_updated = rendered.find("  updated: ").expect(&rendered);
+        assert!(
+            p_swap < p_updated && p_hash < p_updated && p_upd_swap < p_updated,
+            "{rendered}"
+        );
+        assert!(rendered.contains(" +478 more\n"), "{rendered}");
+
+        // `lockdiff::summarize` pins all 3 flags at the very top within tight budget too.
+        let summary = Summary {
+            kind: "diff".into(),
+            items: (0..100)
+                .map(|i| {
+                    Item::new(
+                        "package-lock.json",
+                        &format!("@@ -{},6 +{},6 @@", i * 50 + 1, i * 50 + 1),
+                        i * 50 + 1,
+                    )
+                })
+                .collect(),
+            outcomes: Vec::new(),
+            ..Summary::default()
+        };
+        let summarized = summarize(&summary, &[section], 1024);
+        assert!(
+            summarized.len() < 2048,
+            "expected summarized <2048B, got {}B:\n{summarized}",
+            summarized.len()
+        );
+        for needle in [
+            "! package-lock.json: source changed on existing version pkg-123 1.0.0:",
+            "! package-lock.json: checksum changed on existing version pkg-250 1.0.0:",
+            "! package-lock.json: registry/source changed on updated package pkg-412 1.0.0 -> 1.1.0:",
+            "package-lock.json dependencies: 498 updated, 3 source or checksum change(s) [stdout:1-5000]",
+        ] {
+            assert!(
+                summarized.contains(needle),
+                "missing {needle:?} in:\n{summarized}"
+            );
+        }
     }
 }

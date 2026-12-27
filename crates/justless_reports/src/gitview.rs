@@ -153,6 +153,15 @@ fn starts_with_hex_id(line: &str, min_len: usize) -> bool {
     (min_len..=64).contains(&hex.len()) && is_lower_hex(hex)
 }
 
+fn is_graph_connector_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().any(|b| matches!(b, b'|' | b'/' | b'\\'))
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'/' | b'\\' | b'_' | b'-' | b' ' | b'*'))
+}
+
 /// How a log's commits are separated.
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
@@ -576,6 +585,10 @@ impl Log {
             return;
         }
         let line = text.trim_end_matches(['\n', '\r']);
+        if self.shape == Shape::Lines && is_graph_connector_line(line) {
+            self.unknown = true;
+            return;
+        }
         let starts = match self.shape {
             Shape::Headers => is_commit_header(line),
             Shape::Ids => starts_with_hex_id(line, 4),
@@ -887,9 +900,9 @@ impl State {
     }
 }
 
-/// Lines before the sections, such as the branch and an operation in progress,
-/// that a status report keeps at most.
-const LEAD_LINES: usize = 12;
+/// Lines before the sections, such as the branch and an operation in progress
+/// (including multi-step interactive rebase headers), that a status report keeps at most.
+const LEAD_LINES: usize = 24;
 
 /// Sections with at most this many entries stay verbatim (with change kinds,
 /// rename sources, and submodule notes preserved).
@@ -1099,9 +1112,14 @@ impl Status {
     }
 
     fn long_line(&mut self, line: &str, n: usize) -> bool {
-        // Usage hints such as `  (use "git add <file>..." to update …)`.
+        // Preserve `(all conflicts fixed: ...)` state notices during rebase/cherry-pick/revert;
+        // drop usage hints such as `  (use "git add <file>..." to update …)`.
         if line.starts_with("  (") {
-            self.hints += 1;
+            if self.section.is_none() && line.starts_with("  (all conflicts fixed:") {
+                self.lead.push(line.to_owned());
+            } else {
+                self.hints += 1;
+            }
             return true;
         }
         let Some(state) = self.section else {
@@ -2330,6 +2348,7 @@ pub struct Tag {
 }
 
 const TAG_TIGHTEN_MIN: usize = 30;
+const TAG_TIGHTEN_KEEP: usize = 10;
 
 impl Tag {
     fn new(args: &[&str]) -> Option<Self> {
@@ -2388,6 +2407,41 @@ impl Tag {
             return None;
         }
         let formatted: Vec<String> = self.entries.iter().map(format_tag_entry).collect();
+        let total = self.entries.len();
+
+        // For large descending tag lists (`git tag -l --sort=-v:refname`), keep the
+        // latest release tags verbatim and group older semver major series behind exact
+        // contiguous `[stdout:A-B]` links even when the raw list would fit under budget.
+        if self.descending && total >= TAG_TIGHTEN_MIN {
+            if let Some(grouped) =
+                render_descending_semver_tags(&self.entries, &formatted, &header, budget)
+                && grouped.len() < self.bytes
+            {
+                return Some(grouped);
+            }
+            if !over_budget {
+                let keep = TAG_TIGHTEN_KEEP.min(total);
+                let mut body = String::new();
+                for line in formatted.iter().take(keep) {
+                    body.push_str(line);
+                }
+                if keep < total {
+                    let rest = total - keep;
+                    let from = self.entries[keep].first_line;
+                    let to = self.entries[total - 1].last_line;
+                    let footer = format!(
+                        "+{} {}\n",
+                        plural(rest, "more tag", "more tags"),
+                        line_range_tag(from, to)
+                    );
+                    let out = format!("{header}{body}{footer}");
+                    if out.len() <= budget && out.len() < self.bytes {
+                        return Some(out);
+                    }
+                }
+            }
+        }
+
         let all_len: usize = header.len() + formatted.iter().map(String::len).sum::<usize>();
         if all_len <= budget {
             let mut out = String::with_capacity(all_len);
@@ -2400,7 +2454,6 @@ impl Tag {
         }
 
         // Fit newest entries (head when `--sort=-...`, otherwise small head + tail).
-        let total = self.entries.len();
         if self.descending {
             let mut body = String::new();
             let mut shown = 0usize;
@@ -2477,6 +2530,183 @@ impl Tag {
         }
         (out.len() <= budget && out.len() < self.bytes).then_some(out)
     }
+}
+
+fn semver_major_label(name: &str) -> Option<String> {
+    let (prefix, rest) = if let Some(rest) = name.strip_prefix('v') {
+        ("v", rest)
+    } else if let Some(rest) = name.strip_prefix('V') {
+        ("V", rest)
+    } else {
+        ("", name)
+    };
+    let (major, after_major) = rest.split_once('.')?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let minor = after_major.split(['.', '-', '+']).next().unwrap_or("");
+    if minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{prefix}{major}.x"))
+}
+
+fn render_descending_semver_tags(
+    entries: &[TagEntry],
+    formatted: &[String],
+    header: &str,
+    budget: usize,
+) -> Option<String> {
+    let labels: Vec<Option<String>> = entries
+        .iter()
+        .map(|e| semver_major_label(&e.name))
+        .collect();
+    let semver_count = labels.iter().filter(|l| l.is_some()).count();
+    if semver_count * 5 < entries.len() * 4 {
+        return None;
+    }
+    let mut distinct_majors = std::collections::BTreeSet::new();
+    for label in labels.iter().flatten() {
+        distinct_majors.insert(label.as_str());
+    }
+    if distinct_majors.len() < 2 {
+        return None;
+    }
+
+    struct TagRun {
+        label: String,
+        start: usize,
+        end: usize,
+    }
+    let mut runs: Vec<TagRun> = Vec::new();
+    for (idx, opt_label) in labels.iter().enumerate() {
+        let label = opt_label.as_deref().unwrap_or("other");
+        if let Some(last) = runs.last_mut()
+            && last.label == label
+        {
+            last.end = idx + 1;
+        } else {
+            runs.push(TagRun {
+                label: label.to_owned(),
+                start: idx,
+                end: idx + 1,
+            });
+        }
+    }
+    if runs.len() > 16 {
+        return None;
+    }
+
+    let format_older_run = |run: &TagRun| -> String {
+        let count = run.end - run.start;
+        let first = &entries[run.start];
+        let last = &entries[run.end - 1];
+        let range = line_range_tag(first.first_line, last.last_line);
+        if count == 1 {
+            match &first.annotation {
+                Some(note) => format!("{} {} {range}\n", first.name, note),
+                None => format!("{} {range}\n", first.name),
+            }
+        } else {
+            format!(
+                "{} ({}: {}..{}) {range}\n",
+                run.label,
+                plural(count, "tag", "tags"),
+                first.name,
+                last.name
+            )
+        }
+    };
+
+    let first_run = &runs[0];
+    let first_len = first_run.end - first_run.start;
+    let older_lines: Vec<String> = runs[1..].iter().map(format_older_run).collect();
+
+    for keep_target in [10usize, 8, 5, 3, 2, 1] {
+        let keep = keep_target.min(first_len);
+        let mut out = String::with_capacity(budget.min(1024));
+        out.push_str(header);
+        for line in formatted.iter().take(keep) {
+            out.push_str(line);
+        }
+        if keep < first_len {
+            let rem = first_len - keep;
+            let first = &entries[keep];
+            let last = &entries[first_run.end - 1];
+            let _ = writeln!(
+                out,
+                "{} (+{rem} older: {}..{}) {}",
+                first_run.label,
+                first.name,
+                last.name,
+                line_range_tag(first.first_line, last.last_line)
+            );
+        }
+        for line in &older_lines {
+            out.push_str(line);
+        }
+        if out.len() <= budget {
+            return Some(out);
+        }
+    }
+
+    // Very tight budget with many major runs: keep latest release tag(s), as many
+    // older major groups as fit, and fold the trailing runs with an exact range.
+    let keep = 2.min(first_len);
+    let mut out = String::with_capacity(budget);
+    out.push_str(header);
+    for line in formatted.iter().take(keep) {
+        if out.len() + line.len() + 64 <= budget {
+            out.push_str(line);
+        } else {
+            return None;
+        }
+    }
+    if keep < first_len {
+        let rem = first_len - keep;
+        let first = &entries[keep];
+        let last = &entries[first_run.end - 1];
+        let line = format!(
+            "{} (+{rem} older: {}..{}) {}\n",
+            first_run.label,
+            first.name,
+            last.name,
+            line_range_tag(first.first_line, last.last_line)
+        );
+        if out.len() + line.len() + 48 <= budget {
+            out.push_str(&line);
+        } else {
+            return None;
+        }
+    }
+    let mut shown_runs = 1usize;
+    for (idx, line) in older_lines.iter().enumerate() {
+        let has_more = idx + 1 < older_lines.len();
+        let reserve = if has_more { 48 } else { 0 };
+        if out.len() + line.len() + reserve <= budget {
+            out.push_str(line);
+            shown_runs += 1;
+        } else {
+            break;
+        }
+    }
+    if shown_runs < runs.len() {
+        let rest_start = runs[shown_runs].start;
+        let rest_count = entries.len() - rest_start;
+        let from = entries[rest_start].first_line;
+        let to = entries[entries.len() - 1].last_line;
+        let footer = format!(
+            "+{} {}\n",
+            plural(rest_count, "more tag", "more tags"),
+            line_range_tag(from, to)
+        );
+        if out.len() + footer.len() <= budget {
+            out.push_str(&footer);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn format_tag_entry(entry: &TagEntry) -> String {
@@ -2566,6 +2796,12 @@ fn is_stash_line(line: &str) -> bool {
     close > 0 && rest[close + 1..].starts_with(": ")
 }
 
+/// Minimum stash entries before sub-budget tightening folds older stashes.
+const STASH_TIGHTEN_MIN: usize = 20;
+
+/// Newest stash entries kept verbatim when tightening a long sub-budget stash list.
+const STASH_TIGHTEN_KEEP: usize = 10;
+
 /// A `git stash list` view that keeps the newest stashes and folds older ones
 /// with exact count and `[stdout:A-B]` links.
 pub struct Stash {
@@ -2622,8 +2858,17 @@ impl Stash {
     }
 
     fn finish(mut self, budget: usize) -> Option<String> {
-        if self.unknown || self.bytes <= budget || self.count == 0 {
+        let over_budget = self.bytes > budget;
+        if self.unknown || self.count == 0 || (!over_budget && self.count < STASH_TIGHTEN_MIN) {
             return None;
+        }
+        if !over_budget {
+            while self.kept.len() > STASH_TIGHTEN_KEEP {
+                let Some((dropped, _)) = self.kept.pop_back() else {
+                    break;
+                };
+                self.kept_bytes -= dropped.len();
+            }
         }
         loop {
             if self.kept.is_empty() {
@@ -5278,5 +5523,295 @@ mod tests {
             tight.contains("remotes/origin/") || tight.contains("more remote"),
             "{tight}"
         );
+    }
+
+    #[test]
+    fn git_log_graph_oneline_and_graph_lines_decline_cleanly() {
+        let mut graph = String::new();
+        for i in 0..80 {
+            let _ = writeln!(
+                graph,
+                "* {:07x} (HEAD -> main) merge feature {i}",
+                0xabc0000 + i
+            );
+            graph.push_str("|\\\n");
+            let _ = writeln!(graph, "| * {:07x} implement part {i}", 0xdef0000 + i);
+            graph.push_str("|/\n");
+        }
+        // `--graph` flags in any position cleanly decline so ASCII graph topology is never mangled.
+        for cmd in [
+            "git log --graph --oneline",
+            "git log --oneline --graph",
+            "git log --all --graph --oneline --decorate",
+            "git --no-pager log --graph --oneline -n 80",
+        ] {
+            assert_eq!(view(cmd, &graph, 512), None, "{cmd}");
+        }
+        // Even if a git alias or config injects graph lines into stdout without `--graph` in argv,
+        // `git log`, `git log --oneline`, and `git log --format=...` decline instead of miscounting `|\`.
+        for cmd in ["git log", "git log --oneline", "git log --format=%h %s"] {
+            assert_eq!(view(cmd, &graph, 512), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn git_stash_list_55_entries_folds_older_stashes_under_both_default_and_tight_budgets() {
+        let mut stashes = String::new();
+        for i in 0..55 {
+            let _ = writeln!(
+                stashes,
+                "stash@{{{i}}}: On feat/auth: {:07x} checkpoint step {i:02}",
+                0xabc0000 + i
+            );
+        }
+        // Under default 4096B budget (raw ~3.1 KB fits budget!), 55 stashes STILL tighten cleanly!
+        assert!(stashes.len() < 4096, "len={}", stashes.len());
+        let report = view("git stash list", &stashes, 4096).expect("55 stashes compacted");
+        let pct = (stashes.len() - report.len()) * 100 / stashes.len();
+        assert!(
+            pct >= 70,
+            "expected >=70% reduction on 55 stashes, got {pct}% ({} -> {}):\n{report}",
+            stashes.len(),
+            report.len()
+        );
+        assert!(report.starts_with("stash@{0}: On feat/auth:"), "{report}");
+        assert!(report.contains("stash@{9}: On feat/auth:"), "{report}");
+        assert!(!report.contains("stash@{10}:"), "{report}");
+        assert!(
+            report.ends_with("+45 older stashes [stdout:11-55]\n"),
+            "{report}"
+        );
+        // Exact line-range verification against raw lines.
+        let raw_lines: Vec<&str> = stashes.lines().collect();
+        assert!(raw_lines[10].starts_with("stash@{10}:"));
+        assert!(raw_lines[54].starts_with("stash@{54}:"));
+
+        // Tight budget (480B) stays bounded with exact `[stdout:A-55]`.
+        let tight = view("git stash list", &stashes, 480).expect("tight 55 stashes");
+        assert!(tight.len() <= 480, "len={}: {tight}", tight.len());
+        assert!(tight.starts_with("stash@{0}:"), "{tight}");
+        assert!(tight.contains("older stashes [stdout:"), "{tight}");
+        assert!(tight.ends_with("-55]\n"), "{tight}");
+    }
+
+    #[test]
+    fn git_tag_descending_120_semver_tags_keeps_latest_and_groups_older_majors_with_exact_links() {
+        let mut raw = String::new();
+        for minor in (0..30).rev() {
+            let _ = writeln!(raw, "v3.{minor}.0");
+        }
+        for minor in (0..35).rev() {
+            let _ = writeln!(raw, "v2.{minor}.0");
+        }
+        for minor in (0..35).rev() {
+            let _ = writeln!(raw, "v1.{minor}.0");
+        }
+        for minor in (0..20).rev() {
+            let _ = writeln!(raw, "v0.{minor}.0");
+        }
+        let raw_lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(raw_lines.len(), 120);
+
+        // Under default 4096B budget (raw ~980B!), keeps latest v3.x releases + groups older majors!
+        let report =
+            view("git tag -l --sort=-v:refname", &raw, 4096).expect("120 semver tags grouped");
+        let pct = (raw.len() - report.len()) * 100 / raw.len();
+        assert!(
+            pct >= 65,
+            "expected >=65% cut on 120 semver tags, got {pct}% ({} -> {}):\n{report}",
+            raw.len(),
+            report.len()
+        );
+        assert!(
+            report.starts_with("git tag: 120 tags\nv3.29.0\n"),
+            "{report}"
+        );
+        assert!(report.contains("v3.20.0\n"), "{report}");
+        assert!(
+            report.contains("v3.x (+20 older: v3.19.0..v3.0.0) [stdout:11-30]\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("v2.x (35 tags: v2.34.0..v2.0.0) [stdout:31-65]\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("v1.x (35 tags: v1.34.0..v1.0.0) [stdout:66-100]\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("v0.x (20 tags: v0.19.0..v0.0.0) [stdout:101-120]\n"),
+            "{report}"
+        );
+        // Verify every `[stdout:A-B]` boundary matches exact raw lines!
+        assert_eq!(raw_lines[10], "v3.19.0");
+        assert_eq!(raw_lines[29], "v3.0.0");
+        assert_eq!(raw_lines[30], "v2.34.0");
+        assert_eq!(raw_lines[64], "v2.0.0");
+        assert_eq!(raw_lines[65], "v1.34.0");
+        assert_eq!(raw_lines[99], "v1.0.0");
+        assert_eq!(raw_lines[100], "v0.19.0");
+        assert_eq!(raw_lines[119], "v0.0.0");
+
+        // Tight budget (260B) still keeps latest v3.29.0 and groups older majors within budget!
+        let tight =
+            view("git tag -l --sort=-v:refname", &raw, 260).expect("tight semver tags grouped");
+        assert!(tight.len() <= 260, "len={}: {tight}", tight.len());
+        assert!(tight.contains("v3.29.0\n"), "{tight}");
+        assert!(tight.contains("v2.x (35 tags:"), "{tight}");
+        assert!(tight.contains("v1.x (35 tags:"), "{tight}");
+        assert!(tight.contains("v0.x (20 tags:"), "{tight}");
+    }
+
+    #[test]
+    fn git_status_preserves_detached_head_interactive_rebase_merge_and_cherry_pick_banners() {
+        // 1. Detached HEAD (long and short `-sb`).
+        let mut detached = String::from(concat!(
+            "HEAD detached at v2.4.0\n",
+            "Changes not staged for commit:\n",
+            "  (use \"git add <file>...\" to update what will be committed)\n",
+            "  (use \"git restore <file>...\" to discard changes in working directory)\n",
+            "\tmodified:   src/config.rs\n",
+            "\n",
+            "Untracked files:\n",
+            "  (use \"git add <file>...\" to include in what will be committed)\n",
+        ));
+        for i in 0..14 {
+            let _ = writeln!(detached, "\tlogs/run_{i:02}.log");
+        }
+        let d_report = view("git status", &detached, 2048).expect("detached status compacted");
+        assert!(
+            d_report.starts_with(
+                "HEAD detached at v2.4.0\n0 conflicted · 0 staged · 1 modified · 14 untracked\n"
+            ),
+            "{d_report}"
+        );
+        assert!(!d_report.contains("(use "), "{d_report}");
+
+        let mut detached_sb = String::from("## HEAD (no branch)\n M src/config.rs\n");
+        for i in 0..25 {
+            let _ = writeln!(detached_sb, "?? logs/run_{i:02}.log");
+        }
+        let d_sb_report =
+            view("git status -sb", &detached_sb, 2048).expect("detached -sb compacted");
+        assert!(
+            d_sb_report.starts_with(
+                "## HEAD (no branch)\n0 conflicted · 0 staged · 1 modified · 25 untracked\n"
+            ),
+            "{d_sb_report}"
+        );
+
+        // 2. Interactive rebase with 14+ lead lines (5 done + 5 next todo commands) + conflicts + untracked sprawl!
+        let mut rebase = String::from(concat!(
+            "interactive rebase in progress; onto 9f8e7d6\n",
+            "Last commands done (5 commands done):\n",
+            "   pick 1111111 feat: add auth middleware\n",
+            "   pick 2222222 feat: parse jwt claims\n",
+            "   edit 3333333 fix: handle token expiry\n",
+            "   squash 4444444 fix: tighten clock skew\n",
+            "   pick 5555555 test: add auth unit tests\n",
+            "Next commands to do (5 remaining commands):\n",
+            "   pick 6666666 feat: add refresh endpoint\n",
+            "   reword 7777777 docs: document auth flow\n",
+            "   fixup 8888888 test: cover refresh rotation\n",
+            "   pick 9999999 refactor: simplify error types\n",
+            "   pick aaaaaaa chore: cleanup debug logs\n",
+            "  (use \"git rebase --edit-todo\" to view and edit)\n",
+            "You are currently rebasing branch 'feat/auth' on '9f8e7d6'.\n",
+            "  (fix conflicts and then run \"git rebase --continue\")\n",
+            "  (use \"git rebase --skip\" to skip this patch)\n",
+            "  (use \"git rebase --abort\" to check out the original branch)\n",
+            "\n",
+            "Unmerged paths:\n",
+            "  (use \"git restore --staged <file>...\" to unstage)\n",
+            "  (use \"git add <file>...\" to mark resolution)\n",
+            "\tboth modified:   src/auth/token.rs\n",
+            "\n",
+            "Untracked files:\n",
+            "  (use \"git add <file>...\" to include in what will be committed)\n",
+        ));
+        for i in 0..20 {
+            let _ = writeln!(rebase, "\tbuild/cache/item_{i:02}.tmp");
+        }
+        let r_report = view("git status", &rebase, 4096).expect("interactive rebase compacted");
+        assert!(r_report.len() < rebase.len(), "{r_report}");
+        for banner in [
+            "interactive rebase in progress; onto 9f8e7d6\n",
+            "Last commands done (5 commands done):\n",
+            "   edit 3333333 fix: handle token expiry\n",
+            "Next commands to do (5 remaining commands):\n",
+            "   pick 6666666 feat: add refresh endpoint\n",
+            "You are currently rebasing branch 'feat/auth' on '9f8e7d6'.\n",
+        ] {
+            assert!(
+                r_report.contains(banner),
+                "missing interactive rebase banner {banner:?}:\n{r_report}"
+            );
+        }
+        assert!(
+            r_report.contains("1 conflicted · 0 staged · 0 modified · 20 untracked\n"),
+            "{r_report}"
+        );
+        assert!(
+            r_report.contains("token.rs (both modified) [stdout:23]"),
+            "{r_report}"
+        );
+        assert!(!r_report.contains("(use "), "{r_report}");
+
+        // 3. Merge in progress (all conflicts resolved, still merging).
+        let mut merge = String::from(concat!(
+            "On branch main\n",
+            "All conflicts fixed but you are still merging.\n",
+            "  (use \"git commit\" to conclude merge)\n",
+            "\n",
+            "Changes to be committed:\n",
+            "  (use \"git restore --staged <file>...\" to unstage)\n",
+            "\tmodified:   src/lib.rs\n",
+            "\tnew file:   src/merged.rs\n",
+            "\n",
+            "Untracked files:\n",
+            "  (use \"git add <file>...\" to include in what will be committed)\n",
+        ));
+        for i in 0..12 {
+            let _ = writeln!(merge, "\ttmp/merge_{i:02}.out");
+        }
+        let m_report = view("git status", &merge, 2048).expect("merge status compacted");
+        assert!(
+            m_report.starts_with(
+                "On branch main\nAll conflicts fixed but you are still merging.\n0 conflicted · 2 staged · 0 modified · 12 untracked\n"
+            ),
+            "{m_report}"
+        );
+        assert!(!m_report.contains("(use "), "{m_report}");
+
+        // 4. Cherry-pick in progress with `(all conflicts fixed: ...)` preserved verbatim!
+        let mut cp = String::from(concat!(
+            "On branch release/v2\n",
+            "You are currently cherry-picking commit a1b2c3d.\n",
+            "  (all conflicts fixed: run \"git cherry-pick --continue\")\n",
+            "  (use \"git cherry-pick --skip\" to skip this patch)\n",
+            "  (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n",
+            "\n",
+            "Changes to be committed:\n",
+            "  (use \"git restore --staged <file>...\" to unstage)\n",
+            "\tmodified:   src/api/handler.rs\n",
+            "\n",
+            "Untracked files:\n",
+            "  (use \"git add <file>...\" to include in what will be committed)\n",
+        ));
+        for i in 0..12 {
+            let _ = writeln!(cp, "\ttmp/cp_{i:02}.log");
+        }
+        let cp_report = view("git status", &cp, 2048).expect("cherry-pick status compacted");
+        assert!(
+            cp_report.starts_with(concat!(
+                "On branch release/v2\n",
+                "You are currently cherry-picking commit a1b2c3d.\n",
+                "  (all conflicts fixed: run \"git cherry-pick --continue\")\n",
+                "0 conflicted · 1 staged · 0 modified · 12 untracked\n",
+            )),
+            "{cp_report}"
+        );
+        assert!(!cp_report.contains("(use "), "{cp_report}");
     }
 }

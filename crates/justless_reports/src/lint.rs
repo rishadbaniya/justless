@@ -323,10 +323,27 @@ static GITLEAKS_LOG_LEAKS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\d{1,2}:\d{2}(?:AM|PM)\s+)?WRN\s+leaks found:\s*(\d+)\s*$").unwrap()
 });
 static BIOME_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\S.*?):(\d+):(\d+)\s+((?:lint|format|organizeImports|assist|parse)[/\w-]+)\s+━+")
+    Regex::new(
+        r"^(\S.*?)(?::(\d+):(\d+))?\s+((?:lint|format|organizeImports|assist|parse|suppressions)[/\w-]*)(?:\s+\[?(FIXABLE)\]?)?\s+━{3,}",
+    )
+    .unwrap()
+});
+static BIOME_SUMMARY_BAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:check|lint|format|ci|migrate|search)\s+━{3,}").unwrap());
+static BIOME_MSG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+([×✖!⚠ℹ])\x{fe0f}?\s+(.+)$").unwrap());
+static BIOME_FIX_NOTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+[ℹi]\s+(?i:(safe|unsafe))\s+fix:").unwrap());
+static BIOME_SUMMARY_MSG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+[×✖!⚠ℹ]\x{fe0f}?\s+Some (?:errors|warnings|infos) were emitted while running ")
         .unwrap()
 });
-static BIOME_MSG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+([×✖!⚠ℹ])\s+(.+)$").unwrap());
+static BIOME_STATUS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:Checked|Formatted|Linted) \d+ files? in \S+(?:\.\s+(?:No fixes applied\.|Fixed \d+ files?\.|Applied \d+ (?:safe |unsafe )?fix(?:es)?\.))?$",
+    )
+    .unwrap()
+});
 static ARROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^\s*(?:(?:-->|╭▸|┌─)\s*(.+?):(\d+)(?::(\d+))?\s*|(?:╭─|,-)\[(.+?):(\d+)(?::(\d+))?\]\s*)$",
@@ -516,8 +533,32 @@ static CARGO_DENY_OUTCOME: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static RUBOCOP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([CWEFR]): (?:\[Correctable\] )?([A-Z][A-Za-z]+/[A-Za-z0-9]+): (.+)$").unwrap()
+    Regex::new(
+        r"^([CWEFRI]): (?:\[(?:Correctable|Corrected)\] )?([A-Z][A-Za-z0-9]*(?:/[A-Z][A-Za-z0-9_]*)+): (.+)$",
+    )
+    .unwrap()
 });
+static RUBOCOP_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^([^\s:][^:\r\n]*):(\d+):(\d+):\s+([CWEFRI]):\s+(?:\[(?:Correctable|Corrected)\]\s+)?([A-Z][A-Za-z0-9]*(?:/[A-Z][A-Za-z0-9_]*)+):\s+(.+)$",
+    )
+    .unwrap()
+});
+static RUBOCOP_SIMPLE_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^== (\S.*?) ==\s*$").unwrap());
+static RUBOCOP_SIMPLE_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^([CWEFRI]):\s*(\d+):\s*(\d+):\s+(?:\[(?:Correctable|Corrected)\]\s+)?([A-Z][A-Za-z0-9]*(?:/[A-Z][A-Za-z0-9_]*)+):\s+(.+)$",
+    )
+    .unwrap()
+});
+static RUBOCOP_CARET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\^+(?:\s*\^+)*\s*$").unwrap());
+static RUBOCOP_INSPECTING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Inspecting \d+ files?$").unwrap());
+static RUBOCOP_PROGRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[.CWEFRI]+$").unwrap());
+static RUBOCOP_CLEAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+ files? inspected, no offenses detected$").unwrap());
 static CREDO_FLYCHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([WDRFC]):\s+(.+)$").unwrap());
 static ANSIBLE_SUB_RULE: LazyLock<Regex> =
@@ -555,7 +596,7 @@ static PYRIGHT: LazyLock<Regex> = LazyLock::new(|| {
 static PYRIGHT_RULE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*?)\s*\((report[A-Za-z]+)\)\s*$").unwrap());
 static HADOLINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\S.*?):(\d+)(?::(\d+))? ((?:DL|SC)\d{4}) (error|warning|info|style): (.+)$")
+    Regex::new(r"^(\S.*?):(\d+)(?::(\d+))? ((?:DL|SC)\d{4}) (?i:(error|warning|info|style)): (.+)$")
         .unwrap()
 });
 static DART_ANALYZE_START: LazyLock<Regex> =
@@ -578,7 +619,7 @@ static SHELLCHECK_ROW: LazyLock<Regex> =
 // A tool's own count, kept so a mismatch with the grouped header stays visible.
 static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:Found \d+ (?:errors?|warnings?|problems?|issues?|diagnostics?)\b|\d+ (?:errors?|problems?|issues?|offenses?)\b|[1-9]\d* issue\(s\) found\b|\d+ files? inspected\b|Summary: [1-9]\d* error\(s\)|Failed: \d+ failure\(s\)|\d+ mods/funs, found [1-9]\d* |\d+ (?:warnings? and \d+ )?errors? generated\.?$)",
+        r"^(?:Found \d+ (?:errors?|warnings?|infos?|problems?|issues?|diagnostics?|fixable diagnostics?)\b|Skipped \d+ suggested fix(?:es)?\b|ESLint found too many warnings\b|\d+ (?:errors?|problems?|issues?|offenses?)\b|\d+ warnings? potentially fixable\b|[1-9]\d* issue\(s\) found\b|\d+ files? inspected\b|Summary: [1-9]\d* error\(s\)|Failed: \d+ failure\(s\)|\d+ mods/funs, found [1-9]\d* |\d+ (?:warnings? and \d+ )?errors? generated\.?$)",
     )
     .unwrap()
 });
@@ -864,6 +905,19 @@ fn build_status(line: &str) -> Option<(StatusKind, bool, bool)> {
     if SEMGREP_STATUS.is_match(line) {
         return Some((StatusKind::Lint, false, true));
     }
+    if (line.starts_with("Checked ")
+        || line.starts_with("Formatted ")
+        || line.starts_with("Linted "))
+        && BIOME_STATUS.is_match(line)
+    {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if line.starts_with("Inspecting ") && RUBOCOP_INSPECTING.is_match(line) {
+        return Some((StatusKind::Lint, false, true));
+    }
+    if first.is_ascii_digit() && RUBOCOP_CLEAN.is_match(line) {
+        return Some((StatusKind::Lint, true, false));
+    }
     if line.starts_with("Found 0 ") && OXLINT_ZERO.is_match(line) {
         return Some((StatusKind::Lint, true, false));
     }
@@ -917,12 +971,22 @@ fn is_build_outcome(text: &str) -> bool {
 static QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"`[^`]*`|'[^']*'|"[^"]*""#).unwrap());
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Fixability {
+    #[default]
+    None,
+    Fixable,
+    Safe,
+    Unsafe,
+}
+
 #[derive(Clone)]
 struct Finding {
     severity: Severity,
     /// Secondary priority rank within the same [`Severity`] (0 = highest; e.g.
     /// Trivy CRITICAL=0 ahead of HIGH=1, MEDIUM=2 ahead of LOW=3).
     priority: u8,
+    fixability: Fixability,
     rule: Option<String>,
     message: String,
     file: String,
@@ -943,6 +1007,7 @@ impl Finding {
         Self {
             severity,
             priority: 0,
+            fixability: Fixability::None,
             rule,
             message: short(message.trim(), 300),
             file: String::new(),
@@ -1168,6 +1233,14 @@ pub struct Lint {
     gitleaks_block: Option<GitleaksBlock>,
     /// The last one-line finding, which indented detail lines extend.
     open: Option<usize>,
+    /// Pending RuboCop source snippet (stage 1) and caret underline (stage 2).
+    rubocop_open: Option<(usize, u8)>,
+    /// Active RuboCop `--format simple` file header (`== path ==`).
+    rubocop_file: Option<String>,
+    /// Whether `Inspecting N files` has been observed (gates progress-dot status).
+    rubocop_inspecting: bool,
+    /// Whether a trailing Biome summary bar (`check ━━━`) was just seen.
+    biome_summary_bar: bool,
     /// Follow-up `note:` lines and their snippets extend only the preceding finding's
     /// archive span `[stream:A-B]` without adding to its excerpt or finding count.
     note_open: Option<usize>,
@@ -1247,6 +1320,10 @@ impl Lint {
             gitleaks_seen: false,
             gitleaks_block: None,
             open: None,
+            rubocop_open: None,
+            rubocop_file: None,
+            rubocop_inspecting: false,
+            biome_summary_bar: false,
             note_open: None,
             last_located: None,
             file_header: None,
@@ -1812,6 +1889,7 @@ impl Lint {
                 || CODE_HEADER.is_match(line)
                 || OXLINT_HEADER.is_match(line)
                 || BIOME_HEADER.is_match(line)
+                || BIOME_SUMMARY_BAR.is_match(line)
                 || MAVEN.is_match(line)
                 || KOTLIN.is_match(line)
                 || MSBUILD.is_match(line)
@@ -1838,13 +1916,23 @@ impl Lint {
                             position(&self.root, &c[1], &c[2], c.get(3));
                     }
                 }
+                if let Some(c) = BIOME_FIX_NOTE.captures(line) {
+                    block.fixability = if c[1].eq_ignore_ascii_case("safe") {
+                        Fixability::Safe
+                    } else {
+                        Fixability::Unsafe
+                    };
+                }
                 if block.message.is_empty()
                     && let Some(c) = BIOME_MSG.captures(line)
                 {
-                    block.severity = match &c[1] {
-                        "×" | "✖" => Severity::Error,
-                        _ => Severity::Warning,
+                    let (sev, prio) = match &c[1] {
+                        "×" | "✖" => (Severity::Error, 0),
+                        "ℹ" => (Severity::Warning, 1),
+                        _ => (Severity::Warning, 0),
                     };
+                    block.severity = sev;
+                    block.priority = prio;
                     block.message = short(c[2].trim(), 240);
                 }
                 if let Some(rule) = attribute(line) {
@@ -1858,6 +1946,45 @@ impl Lint {
                     block.excerpt.push(short(line, 240));
                 }
                 return Classify::Matched;
+            }
+        }
+        if let Some((index, stage)) = self.rubocop_open.take()
+            && self.findings[index].stream == stream
+        {
+            let trimmed_rc = line.trim();
+            let stops = trimmed_rc.is_empty()
+                || RUBOCOP_LINE.is_match(line)
+                || RUBOCOP_SIMPLE_FILE.is_match(line)
+                || (self.rubocop_file.is_some() && RUBOCOP_SIMPLE_ROW.is_match(line))
+                || LOCATED.is_match(line)
+                || TOTAL.is_match(trimmed_rc)
+                || build_status(line).is_some()
+                || UNLOCATED_ERROR.is_match(trimmed_rc)
+                || matches!(trimmed_rc, "Offenses:")
+                || starts_with_ignore_ascii_case(trimmed_rc, "error:")
+                || starts_with_ignore_ascii_case(trimmed_rc, "fatal:")
+                || trimmed_rc.starts_with("An error occurred");
+            if !stops {
+                if stage == 2 {
+                    if RUBOCOP_CARET.is_match(line) {
+                        let finding = &mut self.findings[index];
+                        finding.last = n;
+                        if finding.excerpt.len() < EXCERPT_LINES {
+                            finding.excerpt.push(short(line, 240));
+                        }
+                        self.open = None;
+                        return Classify::Matched;
+                    }
+                } else {
+                    let finding = &mut self.findings[index];
+                    finding.last = n;
+                    if finding.excerpt.len() < EXCERPT_LINES {
+                        finding.excerpt.push(short(line, 240));
+                    }
+                    self.rubocop_open = Some((index, 2));
+                    self.open = None;
+                    return Classify::Matched;
+                }
             }
         }
         let is_continuation = |line: &str| {
@@ -2378,8 +2505,35 @@ impl Lint {
             self.outcome(trimmed, &[], stream, n);
             return Classify::Matched;
         }
+        if self.biome_summary_bar {
+            if trimmed.is_empty() {
+                return Classify::Matched;
+            }
+            self.biome_summary_bar = false;
+            if BIOME_SUMMARY_MSG.is_match(line) && !self.findings.is_empty() {
+                return Classify::Matched;
+            }
+        }
+        if !line.starts_with(char::is_whitespace)
+            && line.contains('━')
+            && BIOME_SUMMARY_BAR.is_match(line)
+        {
+            self.biome_summary_bar = true;
+            return if !self.findings.is_empty() {
+                Classify::Matched
+            } else {
+                Classify::Other
+            };
+        }
+        if self.rubocop_inspecting && RUBOCOP_PROGRESS.is_match(trimmed) {
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
         if let Some(status) = build_status(line) {
+            if line.starts_with("Inspecting ") && RUBOCOP_INSPECTING.is_match(line) {
+                self.rubocop_inspecting = true;
+            }
             self.file_header = None;
+            self.rubocop_file = None;
             self.sqlfluff_file = None;
             self.last_located = None;
             if SEMGREP_BOX_BORDER.is_match(line) || SEMGREP_BOX_TITLE.is_match(line) {
@@ -2638,11 +2792,54 @@ impl Lint {
             && line.contains('━')
             && let Some(c) = BIOME_HEADER.captures(line)
         {
+            let file = &c[1];
+            let has_loc = c.get(2).is_some();
+            if has_loc || file.contains(['.', '/', '\\']) {
+                self.last_located = None;
+                let row = c.get(2).map_or("0", |m| m.as_str());
+                let mut finding = Finding::new(Severity::Error, Some(c[4].to_owned()), "", stream)
+                    .at(&self.root, file, row, c.get(3))
+                    .lines(n, line);
+                if c.get(5).is_some() {
+                    finding.fixability = Fixability::Fixable;
+                }
+                self.block = Some(finding);
+                return Classify::Matched;
+            }
+        }
+        if line.starts_with("== ")
+            && line.ends_with(" ==")
+            && let Some(c) = RUBOCOP_SIMPLE_FILE.captures(line)
+        {
+            self.rubocop_file = Some(c[1].trim().to_owned());
+            self.file_header = None;
             self.last_located = None;
-            let finding = Finding::new(Severity::Error, Some(c[4].to_owned()), "", stream)
+            return Classify::Matched;
+        }
+        if let Some(file) = &self.rubocop_file
+            && let Some(c) = RUBOCOP_SIMPLE_ROW.captures(line)
+        {
+            let (sev, prio) = rubocop_severity(&c[1]);
+            let mut finding = Finding::new(sev, Some(c[4].to_owned()), &c[5], stream)
+                .at(&self.root, file, &c[2], c.get(3))
+                .lines(n, line);
+            finding.priority = prio;
+            self.push(finding, false);
+            return Classify::Matched;
+        }
+        if !starts_ws
+            && line.contains(':')
+            && let Some(c) = RUBOCOP_LINE.captures(line)
+        {
+            let (sev, prio) = rubocop_severity(&c[4]);
+            let mut finding = Finding::new(sev, Some(c[5].to_owned()), &c[6], stream)
                 .at(&self.root, &c[1], &c[2], c.get(3))
                 .lines(n, line);
-            self.block = Some(finding);
+            finding.priority = prio;
+            self.push(finding, false);
+            let idx = self.findings.len() - 1;
+            self.rubocop_open = Some((idx, 1));
+            self.last_located = Some((idx, stream));
             return Classify::Matched;
         }
         if (line.starts_with("[ERROR] ") || line.starts_with("[WARNING] "))
@@ -2804,10 +3001,11 @@ impl Lint {
             && (line.contains(" DL") || line.contains(" SC"))
             && let Some(c) = HADOLINT.captures(line)
         {
-            let finding =
-                Finding::new(Severity::parse(&c[5]), Some(c[4].to_owned()), &c[6], stream)
-                    .at(&self.root, &c[1], &c[2], c.get(3))
-                    .lines(n, line);
+            let (sev, prio) = hadolint_severity(&c[5]);
+            let mut finding = Finding::new(sev, Some(c[4].to_owned()), &c[6], stream)
+                .at(&self.root, &c[1], &c[2], c.get(3))
+                .lines(n, line);
+            finding.priority = prio;
             self.push(finding, false);
             return Classify::Matched;
         }
@@ -2865,6 +3063,7 @@ impl Lint {
         // ESLint, stylelint and yamllint rows belong to the file named since the last blank or other line.
         if trimmed.is_empty() {
             self.file_header = None;
+            self.rubocop_file = None;
             self.sqlfluff_file = None;
             self.last_located = None;
             return Classify::Other;
@@ -2903,6 +3102,12 @@ impl Lint {
         if starts_with_ignore_ascii_case(text, "error")
             || starts_with_ignore_ascii_case(text, "fatal")
             || text.starts_with('✖')
+            || text.strip_prefix('×').is_some_and(|rest| {
+                rest.trim_start()
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+            })
             || TOTAL.is_match(text)
             || is_build_outcome(text)
         {
@@ -3306,9 +3511,18 @@ impl Lint {
             }
         }
         let mut streams = [false; 2];
+        let mut safe_fixes = 0usize;
+        let mut unsafe_fixes = 0usize;
+        let mut plain_fixes = 0usize;
         let mut groups: BTreeMap<(Severity, String), Vec<Finding>> = BTreeMap::new();
         for finding in self.findings {
             streams[finding.stream as usize] = true;
+            match finding.fixability {
+                Fixability::Safe => safe_fixes += 1,
+                Fixability::Unsafe => unsafe_fixes += 1,
+                Fixability::Fixable => plain_fixes += 1,
+                Fixability::None => {}
+            }
             let normalized = normalize(&finding.message);
             let key = finding
                 .rule
@@ -3352,6 +3566,22 @@ impl Lint {
             ordered.len(),
             files
         );
+        let fixable = safe_fixes + unsafe_fixes + plain_fixes;
+        if fixable > 0 {
+            let _ = write!(header, " · {fixable} fixable");
+            match (safe_fixes > 0, unsafe_fixes > 0) {
+                (true, true) => {
+                    let _ = write!(header, " ({safe_fixes} safe, {unsafe_fixes} unsafe)");
+                }
+                (true, false) => {
+                    let _ = write!(header, " ({safe_fixes} safe)");
+                }
+                (false, true) => {
+                    let _ = write!(header, " ({unsafe_fixes} unsafe)");
+                }
+                (false, false) => {}
+            }
+        }
         if self.unlocated_errors > 0 {
             header.push_str(&format!(
                 " · {} error(s) without a location",
@@ -3653,6 +3883,7 @@ fn located(file: &str, message: &str, stream: Stream, tool: Option<Tool>) -> Opt
         _ => Severity::Warning,
     };
     let (mut severity, mut text) = (default_severity, message.trim());
+    let mut priority = 0u8;
     let mut explicit = None;
     let mut rule = None;
     if let Some(c) = SEVERITY.captures(text) {
@@ -3675,7 +3906,7 @@ fn located(file: &str, message: &str, stream: Stream, tool: Option<Tool>) -> Opt
     if rule.is_some() {
         // rustc's short format names the error code in the level: `error[E0308]:`.
     } else if let Some(c) = RUBOCOP.captures(text) {
-        severity = Severity::parse(&c[1]);
+        (severity, priority) = rubocop_severity(&c[1]);
         rule = Some(c[2].to_owned());
         text = c.get(3).unwrap().as_str();
     } else if let Some(c) = CREDO_FLYCHECK.captures(text) {
@@ -3748,7 +3979,33 @@ fn located(file: &str, message: &str, stream: Stream, tool: Option<Tool>) -> Opt
     if explicit.as_deref() == Some("note") && rule.is_none() {
         return None;
     }
-    Some(Finding::new(severity, rule, text, stream))
+    let mut finding = Finding::new(severity, rule, text, stream);
+    finding.priority = priority;
+    Some(finding)
+}
+
+fn rubocop_severity(code: &str) -> (Severity, u8) {
+    match code {
+        "F" => (Severity::Error, 0),
+        "E" => (Severity::Error, 1),
+        "W" => (Severity::Warning, 0),
+        "R" => (Severity::Warning, 1),
+        "C" => (Severity::Warning, 2),
+        "I" => (Severity::Warning, 3),
+        _ => (Severity::Warning, 2),
+    }
+}
+
+fn hadolint_severity(level: &str) -> (Severity, u8) {
+    if level.eq_ignore_ascii_case("error") {
+        (Severity::Error, 0)
+    } else if level.eq_ignore_ascii_case("warning") {
+        (Severity::Warning, 0)
+    } else if level.eq_ignore_ascii_case("info") {
+        (Severity::Warning, 1)
+    } else {
+        (Severity::Warning, 2)
+    }
 }
 
 /// Parse Dart and Flutter analyzer lines in both modern bullet (`•`) and
@@ -7390,6 +7647,427 @@ Fingerprint: 11223344:scripts/release.sh:github-pat:19
             feed(non_verbose, "")
                 .finish("gitleaks detect", 4096, None)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn biome_v2_groups_rules_sorts_severity_counts_fixable_unsafe_and_links_exact_lines() {
+        let raw = "\
+src/auth/login.ts:14:9 lint/correctness/noUnusedVariables  FIXABLE  ━━━━━━━━━━━
+
+  ⚠ This variable session is unused.
+
+    12 │ export function login(user: string) {
+    13 │   const token = makeToken(user);
+  > 14 │   const session = token.slice(0, 8);
+       │         ^^^^^^^
+    15 │   return token;
+    16 │ }
+
+  ℹ Unsafe fix: If this is intentional, prepend session with an underscore.
+
+    14 │ - ··const·session·=·token.slice(0,·8);
+    14 │ + ··const·_session·=·token.slice(0,·8);
+
+src/auth/logout.ts:7:9 lint/correctness/noUnusedVariables  FIXABLE  ━━━━━━━━━━
+
+  ⚠ This variable expired is unused.
+
+  ℹ Unsafe fix: If this is intentional, prepend expired with an underscore.
+
+src/api/client.ts:28:3 lint/style/useConst  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This let declares a variable that is only assigned once.
+
+    26 │ export function fetchUser(id: string) {
+  > 28 │   let url = `/users/${id}`;
+       │       ^^^
+
+  ℹ Safe fix: Use const instead.
+
+src/api/orders.ts:19:3 lint/style/useConst  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This let declares a variable that is only assigned once.
+
+  ℹ Safe fix: Use const instead.
+
+src/api/billing.ts:44:3 lint/style/useConst  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This let declares a variable that is only assigned once.
+
+  ℹ Safe fix: Use const instead.
+
+src/api/types.ts:5:18 lint/suspicious/noExplicitAny ━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unexpected any. Specify a different type.
+
+src/ui/Card.tsx format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Formatter would have printed the following content:
+
+    1 │ -export  const Card = () => null
+    1 │ +export const Card = () => null;
+
+src/ui/List.tsx:3:1 assist/source/organizeImports  FIXABLE  ━━━━━━━━━━━━━━━━━━
+
+  ℹ The imports and exports are not sorted.
+
+  ℹ Safe fix: Organize imports.
+
+Checked 24 files in 14ms. No fixes applied.
+Found 5 errors.
+Found 2 warnings.
+Found 1 info.
+check ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
+";
+        let mut lint = Lint::new(Path::new("/repo"));
+        for (i, line) in raw.split_inclusive('\n').enumerate() {
+            lint.observe(line, i + 1, Stream::Stdout);
+        }
+        let (report, _) = lint.finish("biome check", 4096, None).unwrap();
+        assert!(
+            report.len() < raw.len(),
+            "expected byte reduction ({} vs {}):\n{report}",
+            report.len(),
+            raw.len()
+        );
+        // Header reports exact counts AND safe/unsafe fixable breakdown.
+        assert!(
+            report.starts_with(
+                "biome check: 8 finding(s), 5 error(s), 3 warning(s) · 5 rule(s) · 8 file(s) · 6 fixable (4 safe, 2 unsafe)\n"
+            ),
+            "{report}"
+        );
+        // Errors sort before warnings, and warnings sort before info!
+        let pos_use_const = report.find("error lint/style/useConst ×3").unwrap();
+        let pos_format = report.find("error format ×1").unwrap();
+        let pos_any = report
+            .find("error lint/suspicious/noExplicitAny ×1")
+            .unwrap();
+        let pos_unused = report
+            .find("warning lint/correctness/noUnusedVariables ×2")
+            .unwrap();
+        let pos_info = report
+            .find("warning assist/source/organizeImports ×1")
+            .unwrap();
+        assert!(
+            pos_use_const < pos_format
+                && pos_format < pos_any
+                && pos_any < pos_unused
+                && pos_unused < pos_info,
+            "{report}"
+        );
+        // Exact `[stdout:A-B]` pointers stop before trailing blank/footer lines!
+        assert!(
+            report.contains("src/auth/login.ts:14:9, src/auth/logout.ts:7:9 [stdout:1-15]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/ui/Card.tsx [stdout:49-54]"),
+            "{report}"
+        );
+        // Last diagnostic stops at line 60, NOT swallowing `Checked 24 files...` (line 62) or `check ━━━` (line 66)!
+        assert!(
+            report.contains("src/ui/List.tsx:3:1 [stdout:56-60]"),
+            "{report}"
+        );
+        assert!(report.contains("Found 5 errors. [stdout:63]"), "{report}");
+        assert!(report.contains("Found 2 warnings. [stdout:64]"), "{report}");
+        assert!(report.contains("Found 1 info. [stdout:65]"), "{report}");
+        assert!(
+            !report.contains("Some errors were emitted"),
+            "boilerplate footer should not leak into report:\n{report}"
+        );
+
+        // Clean `biome check` run collapses to a single status line.
+        let mut clean = Lint::new(Path::new("/repo"));
+        clean.observe(
+            "Checked 42 files in 11ms. No fixes applied.\n",
+            1,
+            Stream::Stdout,
+        );
+        assert_eq!(
+            clean.clean("biome check").as_deref(),
+            Some(
+                "biome check: 0 findings · 1 lint status line(s) [stdout:1-1] · Checked 42 files in 11ms. No fixes applied.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn rubocop_pins_fatals_and_errors_ahead_of_warnings_and_conventions_with_exact_spans() {
+        let raw = "\
+Inspecting 12 files
+..C.C.W.E.F.
+
+Offenses:
+
+app/models/user.rb:12:5: C: [Correctable] Style/StringLiterals: Prefer single-quoted strings when you don't need string interpolation or special symbols.
+    name = \"alice\"
+           ^^^^^^^
+app/models/order.rb:20:5: C: [Correctable] Style/StringLiterals: Prefer single-quoted strings when you don't need string interpolation or special symbols.
+    code = \"USD\"
+           ^^^^^
+app/models/order.rb:31:3: C: [Corrected] Layout/TrailingWhitespace: Trailing whitespace detected.
+  x = 1   
+       ^^^
+spec/features/login_spec.rb:18:5: C: RSpec/Capybara/FeatureMethods: Use `scenario` instead of `it`.
+    it 'signs in' do
+    ^^
+Gemfile:4:1: C: [Correctable] Bundler/OrderedGems: Gems should be sorted in an alphabetical order within their section of the Gemfile.
+gem 'rails'
+^^^^^^^^^^^
+app/services/metrics.rb:8:1: R: Metrics/AbcSize: Assignment Branch Condition size for run is too high. [<12, 20, 5> 23.85/17]
+def run(items)
+^^^^^^^^^^^^^^
+app/models/user.rb:18:1: W: Lint/UselessAssignment: Useless assignment to variable - `tmp`.
+tmp = 42
+^^^
+Rakefile:10:3: E: Lint/Syntax: unexpected token tEND
+  end
+  ^^^
+app/services/billing.rb:88:1: F: Lint/CircularArgumentReference: Circular argument reference - `amount`.
+def charge(amount = amount)
+                    ^^^^^^
+
+12 files inspected, 9 offenses detected, 3 offenses autocorrectable
+";
+        let mut lint = Lint::new(Path::new("/repo"));
+        for (i, line) in raw.split_inclusive('\n').enumerate() {
+            lint.observe(line, i + 1, Stream::Stdout);
+        }
+        let (report, _) = lint.finish("rubocop", 4096, None).unwrap();
+        assert!(
+            report.len() < raw.len(),
+            "expected byte reduction ({} vs {}):\n{report}",
+            report.len(),
+            raw.len()
+        );
+        assert!(
+            report.starts_with(
+                "rubocop: 9 finding(s), 2 error(s), 7 warning(s) · 8 rule(s) · 7 file(s)\n"
+            ),
+            "{report}"
+        );
+        // Priority order: F (fatal) < E (error) < W (warning) < R (refactor) < C (convention/layout)!
+        let p_fatal = report
+            .find("error Lint/CircularArgumentReference ×1")
+            .unwrap();
+        let p_err = report.find("error Lint/Syntax ×1").unwrap();
+        let p_warn = report.find("warning Lint/UselessAssignment ×1").unwrap();
+        let p_ref = report.find("warning Metrics/AbcSize ×1").unwrap();
+        let p_conv = report.find("warning Style/StringLiterals ×2").unwrap();
+        let p_rspec = report
+            .find("warning RSpec/Capybara/FeatureMethods ×1")
+            .unwrap();
+        let p_gem = report.find("warning Bundler/OrderedGems ×1").unwrap();
+        assert!(
+            p_fatal < p_err
+                && p_err < p_warn
+                && p_warn < p_ref
+                && p_ref < p_conv
+                && p_conv < p_rspec,
+            "{report}"
+        );
+        assert!(p_ref < p_gem, "{report}");
+        // Extensionless Gemfile & Rakefile + unindented column-1 snippets span exact `[stdout:A-B]`!
+        assert!(report.contains("Gemfile:4:1 [stdout:18-20]"), "{report}");
+        assert!(report.contains("Rakefile:10:3 [stdout:27-29]"), "{report}");
+        assert!(
+            report.contains("app/models/user.rb:18:1 [stdout:24-26]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("app/models/order.rb:20:5, app/models/user.rb:12:5 [stdout:6-8]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("12 files inspected, 9 offenses detected, 3 offenses autocorrectable"),
+            "{report}"
+        );
+
+        // `--format simple` works too.
+        let simple = "\
+== app/models/user.rb ==
+C: 12:  5: [Correctable] Style/StringLiterals: Prefer single-quoted strings.
+E: 20:  1: Lint/Syntax: unexpected token tEND
+
+1 file inspected, 2 offenses detected
+";
+        let mut s_lint = Lint::new(Path::new("/repo"));
+        for (i, line) in simple.split_inclusive('\n').enumerate() {
+            s_lint.observe(line, i + 1, Stream::Stdout);
+        }
+        let (s_report, _) = s_lint.finish("rubocop", 4096, None).unwrap();
+        let pe = s_report.find("error Lint/Syntax ×1").unwrap();
+        let pc = s_report.find("warning Style/StringLiterals ×1").unwrap();
+        assert!(pe < pc, "{s_report}");
+        assert!(
+            s_report.contains("app/models/user.rb:20:1 [stdout:3-3]"),
+            "{s_report}"
+        );
+
+        // Clean RuboCop run collapses via `clean()`.
+        let clean_raw = "\
+Inspecting 12 files
+............
+
+12 files inspected, no offenses detected
+";
+        let mut clean = Lint::new(Path::new("/repo"));
+        for (i, line) in clean_raw.split_inclusive('\n').enumerate() {
+            clean.observe(line, i + 1, Stream::Stdout);
+        }
+        assert_eq!(
+            clean.clean("rubocop").as_deref(),
+            Some(
+                "rubocop: 0 findings · 3 lint status line(s) [stdout:1-4] · 12 files inspected, no offenses detected\n"
+            )
+        );
+    }
+
+    #[test]
+    fn hadolint_groups_dl_and_sc_rules_with_severity_sorting_and_exact_pointers() {
+        let raw = "\
+Dockerfile:4 DL3009 style: Delete the apt-get lists after installing something
+Dockerfile:8 DL3059 info: Multiple consecutive `RUN` instructions. Consider consolidation.
+Dockerfile:12 DL3008 warning: Pin versions in apt get install. Instead of `apt-get install <package>` use `apt-get install <package>=<version>`
+Dockerfile:15 SC2086 warning: Double quote to prevent globbing and word splitting.
+Dockerfile:19 DL3008 warning: Pin versions in apt get install. Instead of `apt-get install <package>` use `apt-get install <package>=<version>`
+docker/api.Dockerfile:6 DL3008 warning: Pin versions in apt get install. Instead of `apt-get install <package>` use `apt-get install <package>=<version>`
+docker/api.Dockerfile:11 DL3020 error: Use COPY instead of ADD for files and folders
+docker/api.Dockerfile:14 SC2086 warning: Double quote to prevent globbing and word splitting.
+Containerfile:7 DL3059 info: Multiple consecutive `RUN` instructions. Consider consolidation.
+Containerfile:9 DL3009 style: Delete the apt-get lists after installing something
+";
+        let mut lint = Lint::new(Path::new("/repo"));
+        for (i, line) in raw.split_inclusive('\n').enumerate() {
+            lint.observe(line, i + 1, Stream::Stdout);
+        }
+        let (report, _) = lint.finish("hadolint", 4096, None).unwrap();
+        assert!(
+            report.len() < raw.len(),
+            "expected byte reduction ({} vs {}):\n{report}",
+            report.len(),
+            raw.len()
+        );
+        assert!(
+            report.starts_with(
+                "hadolint: 10 finding(s), 1 error(s), 9 warning(s) · 5 rule(s) · 3 file(s)\n"
+            ),
+            "{report}"
+        );
+        // Priority order: error (DL3020) < warning (DL3008, SC2086) < info (DL3059) < style (DL3009)!
+        let p_err = report.find("error DL3020 ×1").unwrap();
+        let p_dl3008 = report.find("warning DL3008 ×3").unwrap();
+        let p_sc2086 = report.find("warning SC2086 ×2").unwrap();
+        let p_info = report.find("warning DL3059 ×2").unwrap();
+        let p_style = report.find("warning DL3009 ×2").unwrap();
+        assert!(
+            p_err < p_dl3008 && p_dl3008 < p_sc2086 && p_sc2086 < p_info && p_info < p_style,
+            "{report}"
+        );
+        assert!(
+            report.contains("docker/api.Dockerfile:11 [stdout:7-7]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Dockerfile:12, 19, docker/api.Dockerfile:6 [stdout:3-3]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Dockerfile:15, docker/api.Dockerfile:14 [stdout:4-4]"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn eslint_v9_multifile_stylish_sorts_errors_before_warnings_and_keeps_totals() {
+        let raw = "\
+/repo/src/api/client.ts
+   4:11  warning  'unusedA' is assigned a value but never used                   @typescript-eslint/no-unused-vars
+   8:11  warning  'unusedB' is assigned a value but never used                   @typescript-eslint/no-unused-vars
+  12:5   error    Unexpected any. Specify a different type                       @typescript-eslint/no-explicit-any
+  18:3   warning  Unexpected console statement                                   no-console
+
+/repo/src/components/Button.tsx
+   6:14  warning  React Hook useEffect has a missing dependency: 'id'            react-hooks/exhaustive-deps
+  19:7   error    Unexpected console statement                                   no-console
+  24:5   error    Unexpected any. Specify a different type                       @typescript-eslint/no-explicit-any
+
+/repo/src/utils/format.mts
+   9:11  warning  'unusedC' is assigned a value but never used                   @typescript-eslint/no-unused-vars
+  14:1   error    Parsing error: Unexpected token }
+
+/repo/src/styles/tokens.ts
+   3:22  warning  Missing semicolon                                              @stylistic/js/semi
+   5:22  warning  Missing semicolon                                              @stylistic/js/semi
+
+✖ 11 problems (4 errors, 7 warnings)
+  2 warnings potentially fixable with the `--fix` option.
+ESLint found too many warnings (maximum: 0).
+";
+        let mut lint = Lint::new(Path::new("/repo"));
+        for (i, line) in raw.split_inclusive('\n').enumerate() {
+            lint.observe(line, i + 1, Stream::Stdout);
+        }
+        let (report, _) = lint.finish("eslint", 4096, None).unwrap();
+        assert!(
+            report.len() < raw.len(),
+            "expected byte reduction ({} vs {}):\n{report}",
+            report.len(),
+            raw.len()
+        );
+        assert!(
+            report.starts_with(
+                "eslint: 11 finding(s), 4 error(s), 7 warning(s) · 7 rule(s) · 4 file(s)\n"
+            ),
+            "{report}"
+        );
+        // Every error group MUST precede every warning group (even when warnings outnumber errors!).
+        let p_any = report
+            .find("error @typescript-eslint/no-explicit-any ×2")
+            .unwrap();
+        let p_parse = report
+            .find("error Parsing error: Unexpected token } ×1")
+            .unwrap();
+        let p_err_console = report.find("error no-console ×1").unwrap();
+        let p_unused = report
+            .find("warning @typescript-eslint/no-unused-vars ×3")
+            .unwrap();
+        let p_semi = report.find("warning @stylistic/js/semi ×2").unwrap();
+        let p_warn_console = report.find("warning no-console ×1").unwrap();
+        assert!(
+            p_any < p_parse
+                && p_parse < p_err_console
+                && p_err_console < p_unused
+                && p_unused < p_semi
+                && p_semi < p_warn_console,
+            "{report}"
+        );
+        // Root prefix `/repo/` stripped cleanly, exact `[stdout:A-B]` pointers preserved.
+        assert!(
+            report.contains("src/api/client.ts:12:5, src/components/Button.tsx:24:5 [stdout:4-4]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/utils/format.mts:14:1 [stdout:14-14]"),
+            "{report}"
+        );
+        // All three ESLint v9 footer/outcome lines preserved!
+        assert!(
+            report.contains("✖ 11 problems (4 errors, 7 warnings) [stdout:20]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("2 warnings potentially fixable with the `--fix` option. [stdout:21]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("ESLint found too many warnings (maximum: 0). [stdout:22]"),
+            "{report}"
         );
     }
 }
