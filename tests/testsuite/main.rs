@@ -47,5 +47,6 @@ mod stacktrace;
 mod wave26_29_parity;
 mod wave2_wiring;
 mod wave30_32_parity;
+mod wave33_parity;
 mod worktree_stats;
 mod wrap_clients;
