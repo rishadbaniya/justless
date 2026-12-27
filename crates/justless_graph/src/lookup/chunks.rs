@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use justless_syntax::idl_graph::{self, IdlLanguage};
 use justless_syntax::polyglot::{Grammar, Parsers};
 use justless_syntax::rust_syntax;
 
@@ -167,7 +168,10 @@ pub fn classify(file: &str, text: &str, lines: usize) -> Class {
         Class::Data
     } else if matches!(extension.as_str(), "md" | "markdown" | "mdx") {
         Class::Doc
-    } else if extension == "rs" || Grammar::detect(file, text).is_some() {
+    } else if extension == "rs"
+        || Grammar::detect(file, text).is_some()
+        || IdlLanguage::for_file(file).is_some()
+    {
         Class::Code
     } else {
         Class::Text
@@ -288,6 +292,19 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
     } else if let Some(grammar) = Grammar::detect(file, text)
         && let Ok(facts) = parsers.parse(grammar, text)
     {
+        for definition in facts.definitions {
+            definitions.push(Definition {
+                start: definition.start,
+                end: definition.end,
+                declaration: definition.declaration,
+                terms: format!("{} {}", definition.name, definition.path),
+                display: definition.path,
+                kind: definition.kind,
+                test: definition.test,
+            });
+        }
+    } else if let Some(idl_lang) = IdlLanguage::for_file(file) {
+        let facts = idl_graph::parse(idl_lang, text);
         for definition in facts.definitions {
             definitions.push(Definition {
                 start: definition.start,
@@ -939,5 +956,151 @@ max_attempts = 5
             .collect::<String>();
         let chunks = chunk("src/generated.rs", &generated, &mut Parsers::default());
         assert_eq!(summary(&chunks), ["1-2001 data generated.rs"]);
+    }
+
+    #[test]
+    fn idl_schemas_classify_as_code_and_chunk_by_indexed_definitions() {
+        let proto = "\
+syntax = \"proto3\";
+package acme.orders.v1;
+
+// Creates a customer order.
+service OrderService {
+  // Submit a new order.
+  rpc CreateOrder(CreateOrderRequest) returns (Order);
+}
+
+message Order {
+  message LineItem {
+    string sku = 1;
+  }
+  string id = 1;
+  OrderStatus status = 2;
+}
+
+enum OrderStatus {
+  ORDER_STATUS_PENDING = 0;
+}
+";
+        assert_eq!(
+            classify("proto/orders.proto", proto, proto.lines().count()),
+            Class::Code
+        );
+        let proto_chunks = chunk("proto/orders.proto", proto, &mut Parsers::default());
+        assert!(proto_chunks.iter().all(|c| c.class == Class::Code));
+        assert_eq!(
+            summary(&proto_chunks),
+            [
+                "1-2 file orders",
+                "4-8 service OrderService",
+                "6-7 rpc OrderService::CreateOrder",
+                "10-16 message Order",
+                "11-13 message Order::LineItem",
+                "18-20 enum OrderStatus",
+            ]
+        );
+        assert_eq!(field(&proto_chunks[2], DOC), ["// Submit a new order."]);
+
+        let graphql = "\
+scalar DateTime
+interface Node {
+  id: ID!
+}
+enum OrderStatus {
+  PENDING
+  PAID
+}
+type Order implements Node {
+  id: ID!
+  status: OrderStatus!
+}
+input OrderFilter {
+  status: OrderStatus
+}
+union SearchResult = Order
+type Query {
+  orders(filter: OrderFilter): [Order!]!
+}
+type Mutation {
+  createOrder(id: ID!): Order!
+}
+type Subscription {
+  orderUpdated(id: ID!): Order!
+}
+";
+        for path in ["schema/orders.graphql", "schema/orders.gql"] {
+            assert_eq!(
+                classify(path, graphql, graphql.lines().count()),
+                Class::Code
+            );
+            let gql_chunks = chunk(path, graphql, &mut Parsers::default());
+            assert!(gql_chunks.iter().all(|c| c.class == Class::Code));
+            let kinds_names: Vec<(&str, &str)> = gql_chunks
+                .iter()
+                .map(|c| (c.kind.as_str(), c.name.as_str()))
+                .collect();
+            for expected in [
+                ("scalar", "DateTime"),
+                ("interface", "Node"),
+                ("enum", "OrderStatus"),
+                ("type", "Order"),
+                ("input", "OrderFilter"),
+                ("union", "SearchResult"),
+                ("query", "Query::orders"),
+                ("mutation", "Mutation::createOrder"),
+                ("subscription", "Subscription::orderUpdated"),
+            ] {
+                assert!(
+                    kinds_names.contains(&expected),
+                    "{path}: missing {expected:?} in {kinds_names:?}"
+                );
+            }
+        }
+
+        let prisma = "\
+datasource db {
+  provider = \"postgresql\"
+}
+
+/// Customer purchase order.
+model Order {
+  id     Int         @id
+  status OrderStatus
+}
+
+view ActiveOrder {
+  id Int
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+}
+
+type Address {
+  city String
+}
+";
+        assert_eq!(
+            classify("prisma/schema.prisma", prisma, prisma.lines().count()),
+            Class::Code
+        );
+        let prisma_chunks = chunk("prisma/schema.prisma", prisma, &mut Parsers::default());
+        assert!(prisma_chunks.iter().all(|c| c.class == Class::Code));
+        let prisma_kinds: Vec<(&str, &str)> = prisma_chunks
+            .iter()
+            .map(|c| (c.kind.as_str(), c.name.as_str()))
+            .collect();
+        for expected in [
+            ("model", "Order"),
+            ("view", "ActiveOrder"),
+            ("enum", "OrderStatus"),
+            ("type", "Address"),
+        ] {
+            assert!(
+                prisma_kinds.contains(&expected),
+                "missing {expected:?} in {prisma_kinds:?}"
+            );
+        }
     }
 }

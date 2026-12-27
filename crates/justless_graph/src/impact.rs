@@ -696,7 +696,10 @@ struct Removal<'a> {
 /// Whether a definition of this kind is a member, which a value or type can
 /// reach with `.` or `::`.
 fn is_member(kind: &str) -> bool {
-    kind == "method" || kind.starts_with("associated")
+    matches!(
+        kind,
+        "method" | "rpc" | "query" | "mutation" | "subscription"
+    ) || kind.starts_with("associated")
 }
 
 /// How surely a remaining line references a removed symbol.
@@ -5362,5 +5365,265 @@ mod tests {
             ),
             "inline Rust module must remain ResolvedTarget::Symbol"
         );
+    }
+
+    #[test]
+    fn affected_traces_proto_graphql_prisma_and_sql_cross_language_dependents_and_tests() {
+        let (_dir, workspace, index) = write_canonical_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"idl_sql_affected\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "proto/common.proto",
+                "syntax = \"proto3\";\nmessage Money { int64 nanos = 1; }\n",
+            ),
+            (
+                "proto/orders.proto",
+                concat!(
+                    "syntax = \"proto3\";\n",
+                    "import \"proto/common.proto\";\n",
+                    "message CreateOrderRequest { Money total = 1; }\n",
+                    "message ProtoOrder { string id = 1; Money total = 2; }\n",
+                    "service OrderService {\n",
+                    "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub fn submit_order(req: pb::CreateOrderRequest) -> pb::ProtoOrder {\n",
+                    "    pb::OrderServiceClient::CreateOrder(req)\n",
+                    "}\n",
+                    "#[test]\n",
+                    "fn test_submit_order() {\n",
+                    "    let _ = submit_order(todo!());\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "schema/base.graphql",
+                "type BillingCurrency { code: String! }\n",
+            ),
+            (
+                "schema/ops.gql",
+                concat!(
+                    "type BillingInvoice { id: ID!, currency: BillingCurrency! }\n",
+                    "type Query { billingInvoice(id: ID!): BillingInvoice }\n",
+                ),
+            ),
+            (
+                "prisma/customer.prisma",
+                "model AccountHolder { id Int @id }\n",
+            ),
+            (
+                "prisma/orders.prisma",
+                concat!(
+                    "model PurchaseLedger {\n",
+                    "  id       Int           @id\n",
+                    "  holderId Int\n",
+                    "  holder   AccountHolder @relation(fields: [holderId], references: [id])\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "web/package.json",
+                "{\"devDependencies\":{\"vitest\":\"^1.0.0\"}}\n",
+            ),
+            (
+                "web/handlers.ts",
+                concat!(
+                    "import { PrismaClient } from '@prisma/client';\n",
+                    "export function resolveInvoice(resolver: QueryResolver, id: string) {\n",
+                    "  return resolver.billingInvoice(id);\n",
+                    "}\n",
+                    "export function findLedger(prisma: PrismaClient, id: number) {\n",
+                    "  return prisma.purchaseLedger.findUnique({ where: { id } });\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "web/handlers.test.ts",
+                concat!(
+                    "import { resolveInvoice, findLedger } from './handlers';\n",
+                    "it('resolves invoice', () => { resolveInvoice({} as any, '1'); });\n",
+                    "it('finds ledger', () => { findLedger({} as any, 1); });\n",
+                ),
+            ),
+            (
+                "db/schema.sql",
+                concat!(
+                    "CREATE TYPE order_status AS ENUM ('pending', 'paid');\n",
+                    "CREATE TABLE purchase_orders (\n",
+                    "  order_id INTEGER PRIMARY KEY,\n",
+                    "  status order_status NOT NULL\n",
+                    ");\n",
+                ),
+            ),
+            (
+                "db/relations.sql",
+                concat!(
+                    "CREATE TABLE order_items (\n",
+                    "  item_id INTEGER PRIMARY KEY,\n",
+                    "  order_id INTEGER REFERENCES purchase_orders(order_id)\n",
+                    ");\n",
+                    "CREATE MATERIALIZED VIEW active_orders AS\n",
+                    "SELECT o.order_id, i.item_id\n",
+                    "FROM purchase_orders o\n",
+                    "JOIN order_items i ON i.order_id = o.order_id;\n",
+                    "CREATE FUNCTION audit_order_change() RETURNS TRIGGER AS $$\n",
+                    "BEGIN\n",
+                    "  RETURN NEW;\n",
+                    "END;\n",
+                    "$$ LANGUAGE plpgsql;\n",
+                    "CREATE TRIGGER trg_audit_orders\n",
+                    "AFTER INSERT ON purchase_orders\n",
+                    "FOR EACH ROW\n",
+                    "EXECUTE FUNCTION audit_order_change();\n",
+                ),
+            ),
+            (
+                "db/migrations/002_idx.sql",
+                concat!(
+                    "ALTER TABLE IF EXISTS ONLY purchase_orders ADD COLUMN note TEXT;\n",
+                    "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_note ON ONLY purchase_orders (note);\n",
+                ),
+            ),
+            (
+                "backend/repo.py",
+                concat!(
+                    "def query_orders(db):\n",
+                    "    return db.execute('SELECT order_id FROM active_orders')\n",
+                ),
+            ),
+            (
+                "backend/test_orders.py",
+                concat!(
+                    "from backend.repo import query_orders\n",
+                    "def test_query_orders():\n",
+                    "    assert query_orders(None) is not None\n",
+                ),
+            ),
+        ]);
+
+        // 1. `affected proto/common.proto` traces cross-file `.proto` dependents + Rust caller + test,
+        //    and finds the test even when `--depth 1` stops before `src/lib.rs`!
+        let proto_seeds = resolve(&index, "proto/common.proto").unwrap().into_seeds();
+        let proto_walk = walk(&index, &proto_seeds, 3);
+        let proto_reached: Vec<&str> = proto_walk
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|r| match r.dependent {
+                Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                Dependent::Scope(_) => None,
+            })
+            .collect();
+        for expected in [
+            "ProtoOrder",
+            "CreateOrderRequest",
+            "OrderService::CreateOrder",
+            "submit_order",
+            "test_submit_order",
+        ] {
+            assert!(
+                proto_reached.contains(&expected),
+                "affected proto/common.proto missed {expected} in {proto_reached:?}"
+            );
+        }
+        let shallow_walk = walk(&index, &proto_seeds, 1);
+        let (shallow_tests, _, _) = tests(
+            &workspace,
+            &index,
+            &proto_seeds,
+            &BTreeSet::new(),
+            &shallow_walk,
+        );
+        assert!(
+            shallow_tests
+                .iter()
+                .any(|&(id, _, _)| name(&index.definitions[id]) == "test_submit_order"),
+            "related_tests must reach test_submit_order past --depth 1"
+        );
+
+        // 2. `affected schema/base.graphql` and `affected prisma/customer.prisma` trace into TS + Vitest.
+        if Grammar::TypeScript.is_available() {
+            for (target, expected_sym, expected_test) in [
+                (
+                    "schema/base.graphql",
+                    "resolveInvoice",
+                    "\"resolves invoice\"",
+                ),
+                ("prisma/customer.prisma", "findLedger", "\"finds ledger\""),
+            ] {
+                let seeds = resolve(&index, target).unwrap().into_seeds();
+                let w = walk(&index, &seeds, 4);
+                let reached: Vec<&str> = w
+                    .levels
+                    .iter()
+                    .flatten()
+                    .filter_map(|r| match r.dependent {
+                        Dependent::Symbol(id) => Some(name(&index.definitions[id])),
+                        Dependent::Scope(_) => None,
+                    })
+                    .collect();
+                assert!(
+                    reached.contains(&expected_sym),
+                    "affected {target} missed {expected_sym} in {reached:?}"
+                );
+                let (found_tests, found_files, _) =
+                    tests(&workspace, &index, &seeds, &BTreeSet::new(), &w);
+                assert!(
+                    found_tests
+                        .iter()
+                        .any(|&(id, _, _)| name(&index.definitions[id]) == expected_test),
+                    "affected {target} missed test {expected_test}"
+                );
+                let (cmds, _) = commands(&workspace, &index, &found_tests, &found_files);
+                assert!(
+                    cmds.iter()
+                        .any(|c| c.contains("vitest") && c.contains("web/handlers.test.ts")),
+                    "affected {target} missed vitest command: {cmds:?}"
+                );
+            }
+        }
+
+        // 3. `affected db/schema.sql` traces FK child + materialized view + trigger + migration + Python + pytest!
+        if Grammar::Sql.is_available() && Grammar::Python.is_available() {
+            let sql_seeds = resolve(&index, "db/schema.sql").unwrap().into_seeds();
+            let sql_walk = walk(&index, &sql_seeds, 3);
+            let sql_reached: Vec<&str> = sql_walk
+                .levels
+                .iter()
+                .flatten()
+                .filter_map(|r| match r.dependent {
+                    Dependent::Symbol(id) => Some(index.definitions[id].qualified.as_str()),
+                    Dependent::Scope(_) => None,
+                })
+                .collect();
+            for expected in [
+                "db/relations.sql::order_items",
+                "db/relations.sql::active_orders",
+                "db/relations.sql::trg_audit_orders",
+                "db/migrations/002_idx.sql",
+                "backend/repo.py::query_orders",
+                "backend/test_orders.py::test_query_orders",
+            ] {
+                assert!(
+                    sql_reached.contains(&expected),
+                    "affected db/schema.sql missed {expected} in {sql_reached:?}"
+                );
+            }
+            let (sql_tests, sql_files, _) =
+                tests(&workspace, &index, &sql_seeds, &BTreeSet::new(), &sql_walk);
+            let (sql_cmds, _) = commands(&workspace, &index, &sql_tests, &sql_files);
+            assert!(
+                sql_cmds
+                    .iter()
+                    .any(|c| c == "pytest backend/test_orders.py::test_query_orders"),
+                "affected db/schema.sql missed pytest command: {sql_cmds:?}"
+            );
+        }
     }
 }

@@ -486,7 +486,7 @@ const FILE_EXTENSIONS: &[&str] = &[
     "cpp", "cc", "cxx", "c", "h", "hpp", "md", "markdown", "mdx", "toml", "yaml", "yml", "json",
     "sql", "sh", "bash", "zsh", "txt", "ini", "cfg", "conf", "xml", "html", "css", "scss", "vue",
     "svelte", "php", "swift", "scala", "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "ps1",
-    "groovy", "csv", "tsv", "lock",
+    "groovy", "proto", "graphql", "gql", "prisma", "csv", "tsv", "lock",
 ];
 
 fn is_path_hint(token: &str) -> bool {

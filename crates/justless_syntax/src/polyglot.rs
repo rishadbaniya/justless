@@ -55,9 +55,26 @@ const SQL_TAGS: &str = "
 (insert (object_reference) @name) @reference.table
 (from (object_reference) @name) @reference.table
 (alter_table (object_reference) @name) @reference.table
+(alter_view (object_reference) @name) @reference.table
+(alter_materialized_view (object_reference) @name) @reference.table
 (drop_table (object_reference) @name) @reference.table
+(drop_view (object_reference) @name) @reference.table
+(drop_materialized_view (object_reference) @name) @reference.table
+(refresh_materialized_view (object_reference) @name) @reference.table
 (create_index (object_reference) @name) @reference.table
 (create_trigger (keyword_on) . (object_reference) @name) @reference.table
+(create_trigger (keyword_from) . (object_reference) @name) @reference.table
+(create_policy (keyword_on) . (object_reference) @name) @reference.table
+(column_definition (keyword_references) . (object_reference) @name) @reference.table
+(constraint (keyword_references) . (object_reference) @name) @reference.table
+(create_trigger (keyword_execute) . [(keyword_function) (keyword_procedure)] . (object_reference) @name) @reference.call
+(invocation (object_reference) @name) @reference.call
+(column_definition custom_type: (object_reference) @name) @reference.type
+(create_function custom_type: (object_reference) @name) @reference.type
+(function_argument custom_type: (object_reference) @name) @reference.type
+(alter_column type: (object_reference) @name) @reference.type
+(alter_type (keyword_type) . (identifier) @name) @reference.type
+(drop_type (object_reference) @name) @reference.type
 ";
 
 // Jest/Vitest/Mocha/Playwright suites and test blocks, including modifier and
@@ -1350,6 +1367,9 @@ impl Parsers {
             let parent = open.last().copied();
             open.push(id);
             let (name, kind) = match (grammar, *raw_kind) {
+                (Grammar::Sql, "type") if sql_create_type_is_enum(*node) => {
+                    (sql_name(name), "enum")
+                }
                 (Grammar::Sql, kind) => (sql_name(name), kind),
                 (Grammar::Hcl, "block") => (hcl_block_name(*node, name, source), *name),
                 (Grammar::Hcl, kind) => (format!("local.{name}"), kind),
@@ -1509,6 +1529,25 @@ impl Parsers {
         if !sql_routines.is_empty() {
             merge_sql_dollar_routines(&mut facts.definitions, &mut def_spans, &sql_routines);
         }
+        let is_sql = grammar == Grammar::Sql;
+        let sql_has_error = is_sql && tree.root_node().has_error();
+        let sql_tokens = (is_sql
+            && (sql_has_error
+                || source
+                    .as_bytes()
+                    .windows(10)
+                    .any(|w| w.eq_ignore_ascii_case(b"references"))))
+        .then(|| tokenize_sql_body(source));
+        let mut recovered_decl_spans = Vec::new();
+        if sql_has_error && let Some(tokens) = sql_tokens.as_deref() {
+            recover_sql_ddl_definitions(
+                source,
+                tokens,
+                &mut facts.definitions,
+                &mut def_spans,
+                &mut recovered_decl_spans,
+            );
+        }
         // Walk once before reference resolution to gather imports, import
         // ranges, in-file route prefixes, HCL refs, and embedded SQL so
         // namespace qualifiers and bottom-up router prefixes are known upfront.
@@ -1517,7 +1556,6 @@ impl Parsers {
         let mut route_nodes = Vec::new();
         let mut embedded_queries = Vec::new();
         let is_hcl = grammar == Grammar::Hcl;
-        let is_sql = grammar == Grammar::Sql;
         let is_kotlin = grammar == Grammar::Kotlin;
         let has_routes = matches!(
             grammar.family(),
@@ -1575,6 +1613,9 @@ impl Parsers {
         let mut declared = HashSet::with_capacity(definitions.len());
         for tag in &definitions {
             declared.insert((tag.name_node.start_byte(), tag.name_node.end_byte()));
+        }
+        for span in recovered_decl_spans {
+            declared.insert(span);
         }
         let python = grammar == Grammar::Python;
         let csharp = grammar == Grammar::CSharp;
@@ -1645,7 +1686,7 @@ impl Parsers {
                     None => target = nested(tag.name),
                 }
             }
-            let name = if kind == Kind::Data {
+            let name = if is_sql || kind == Kind::Data {
                 sql_name_cow(tag.name)
             } else {
                 Cow::Borrowed(tag.name)
@@ -1670,15 +1711,8 @@ impl Parsers {
         for routine in &sql_routines {
             let from = parent_symbol(&def_spans, routine.full_range.clone());
             let body = &source[routine.body_content_range.clone()];
-            for (table_name, line) in extract_sql_body_table_refs(body, routine.body_start_line) {
-                let key = (
-                    Kind::Data as u8,
-                    line,
-                    from,
-                    Cow::Owned(table_name),
-                    None,
-                    None,
-                );
+            for (kind, target_name, line) in extract_sql_body_refs(body, routine.body_start_line) {
+                let key = (kind as u8, line, from, Cow::Owned(target_name), None, None);
                 if !seen.contains(&key) {
                     let owned = key.3.as_ref().to_owned();
                     seen.insert(key);
@@ -1688,10 +1722,19 @@ impl Parsers {
                         name: owned,
                         from,
                         line,
-                        kind: Kind::Data,
+                        kind,
                     });
                 }
             }
+        }
+        if let Some(tokens) = sql_tokens.as_deref() {
+            extract_sql_supplemental_refs(
+                tokens,
+                sql_has_error,
+                &def_spans,
+                &mut facts.references,
+                &mut seen,
+            );
         }
         for node in hcl_nodes {
             if let Some(name) = hcl_reference(node, source) {
@@ -3271,6 +3314,10 @@ fn js_expr_type(expr: Node<'_>, context: Node<'_>, ctx: JsCtx<'_>, depth: u8) ->
                 .member_fields
                 .get(&(short_owner.to_owned(), prop_name.to_owned()))
                 .and_then(|o| o.clone())
+                .or_else(|| {
+                    (short_owner == "PrismaClient" && !prop_name.starts_with('$'))
+                        .then(|| TsType::Named(format!("PrismaClient.{prop_name}")))
+                })
         }
         "subscript_expression" => {
             if depth == 0 {
@@ -14270,7 +14317,15 @@ enum SqlTokKind {
 struct SqlTok<'a> {
     kind: SqlTokKind,
     text: &'a str,
+    start: usize,
+    end: usize,
     line_offset: usize,
+}
+
+fn sql_create_type_is_enum(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|child| matches!(child.kind(), "keyword_enum" | "enum_elements"))
 }
 
 fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
@@ -14304,23 +14359,29 @@ fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
         }
         if b == b'\'' {
             let start = i;
+            let tok_line = line_offset;
             i = skip_sql_single_quoted(bytes, i, false);
             line_offset += count_newlines(&bytes[start..i]);
             tokens.push(SqlTok {
                 kind: SqlTokKind::Other,
                 text: &body[start..i],
-                line_offset,
+                start,
+                end: i,
+                line_offset: tok_line,
             });
             continue;
         }
         if matches!(b, b'e' | b'E') && bytes.get(i + 1) == Some(&b'\'') {
             let start = i;
+            let tok_line = line_offset;
             i = skip_sql_single_quoted(bytes, i + 1, true);
             line_offset += count_newlines(&bytes[start..i]);
             tokens.push(SqlTok {
                 kind: SqlTokKind::Other,
                 text: &body[start..i],
-                line_offset,
+                start,
+                end: i,
+                line_offset: tok_line,
             });
             continue;
         }
@@ -14329,6 +14390,7 @@ fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
             && let Ok(tag) = std::str::from_utf8(tag_bytes)
         {
             let start = i;
+            let tok_line = line_offset;
             let inner = i + tag.len();
             i = body[inner..]
                 .find(tag)
@@ -14337,7 +14399,9 @@ fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
             tokens.push(SqlTok {
                 kind: SqlTokKind::Other,
                 text: &body[start..i],
-                line_offset,
+                start,
+                end: i,
+                line_offset: tok_line,
             });
             continue;
         }
@@ -14349,6 +14413,8 @@ fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
             tokens.push(SqlTok {
                 kind: SqlTokKind::Quoted,
                 text: &body[start..i],
+                start,
+                end: i,
                 line_offset: tok_line,
             });
             continue;
@@ -14357,6 +14423,8 @@ fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
             tokens.push(SqlTok {
                 kind: SqlTokKind::Word,
                 text: word,
+                start: i,
+                end,
                 line_offset,
             });
             i = end;
@@ -14378,6 +14446,8 @@ fn tokenize_sql_body(body: &str) -> Vec<SqlTok<'_>> {
         tokens.push(SqlTok {
             kind,
             text: &body[i..i + step],
+            start: i,
+            end: i + step,
             line_offset,
         });
         i += step;
@@ -14492,7 +14562,10 @@ fn is_from_clause_ender(word: &str) -> bool {
     )
 }
 
-fn read_tok_object_ref(tokens: &[SqlTok<'_>], start: usize) -> Option<(String, usize, usize)> {
+fn read_tok_object_ref_span(
+    tokens: &[SqlTok<'_>],
+    start: usize,
+) -> Option<(String, usize, std::ops::Range<usize>, usize)> {
     let first = tokens.get(start)?;
     if !matches!(first.kind, SqlTokKind::Word | SqlTokKind::Quoted) {
         return None;
@@ -14501,6 +14574,8 @@ fn read_tok_object_ref(tokens: &[SqlTok<'_>], start: usize) -> Option<(String, u
         return None;
     }
     let line_offset = first.line_offset;
+    let byte_start = first.start;
+    let mut byte_end = first.end;
     let mut name = sql_name(first.text);
     let mut idx = start + 1;
     while tokens.get(idx).is_some_and(|t| t.kind == SqlTokKind::Dot) {
@@ -14512,16 +14587,29 @@ fn read_tok_object_ref(tokens: &[SqlTok<'_>], start: usize) -> Option<(String, u
         }
         name.push('.');
         name.push_str(&sql_name_cow(next.text));
+        byte_end = next.end;
         idx += 2;
     }
-    Some((name, line_offset, idx))
+    Some((name, line_offset, byte_start..byte_end, idx))
 }
 
-/// Extracts table references inside a PostgreSQL dollar-quoted function or
-/// procedure body, skipping comments, string literals, CTEs, `FOR/DO UPDATE`,
-/// `IS DISTINCT FROM`, `EXTRACT(... FROM ...)`, and table-valued functions.
-fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(String, usize)> {
+/// Extracts table (`Kind::Data`) and routine call (`Kind::Call`) references
+/// inside a PostgreSQL dollar-quoted function or procedure body, skipping
+/// comments, string literals, CTEs, `FOR/DO UPDATE`, `IS DISTINCT FROM`,
+/// `EXTRACT(... FROM ...)`, and table-valued functions.
+fn extract_sql_body_refs(body: &str, body_start_line: usize) -> Vec<(Kind, String, usize)> {
     let tokens = tokenize_sql_body(body);
+    extract_sql_query_refs_from_tokens(&tokens, body_start_line, true)
+        .into_iter()
+        .map(|(kind, name, line, _)| (kind, name, line))
+        .collect()
+}
+
+fn extract_sql_query_refs_from_tokens(
+    tokens: &[SqlTok<'_>],
+    base_line: usize,
+    include_body_calls: bool,
+) -> Vec<(Kind, String, usize, std::ops::Range<usize>)> {
     let mut ctes: HashSet<String> = HashSet::new();
     // Pre-scan CTE names (`WITH [RECURSIVE] name [(cols)] AS (`).
     let mut i = 0usize;
@@ -14646,12 +14734,14 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
                     while is_kw(cur, "ONLY") || is_kw(cur, "LATERAL") {
                         cur += 1;
                     }
-                    if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
+                    if let Some((name, line_off, span, after)) =
+                        read_tok_object_ref_span(tokens, cur)
+                    {
                         let is_call = tokens
                             .get(after)
                             .is_some_and(|t| t.kind == SqlTokKind::LParen);
                         if !is_call && !ctes.contains(&name) {
-                            refs.push((name, body_start_line + line_off));
+                            refs.push((Kind::Data, name, base_line + line_off, span));
                         }
                         cur = after;
                         // Skip optional `[AS] alias` and check for comma-join `, table2`.
@@ -14679,16 +14769,26 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
             while is_kw(cur, "ONLY") || is_kw(cur, "LATERAL") {
                 cur += 1;
             }
-            if let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur) {
+            if let Some((name, line_off, span, after)) = read_tok_object_ref_span(tokens, cur) {
                 let is_call = tokens
                     .get(after)
                     .is_some_and(|t| t.kind == SqlTokKind::LParen);
                 if !is_call && !ctes.contains(&name) {
-                    refs.push((name, body_start_line + line_off));
+                    refs.push((Kind::Data, name, base_line + line_off, span));
                 }
                 idx = after;
                 continue;
             }
+        } else if include_body_calls
+            && (word.eq_ignore_ascii_case("PERFORM") || word.eq_ignore_ascii_case("CALL"))
+            && let Some((name, line_off, span, after)) = read_tok_object_ref_span(tokens, idx + 1)
+            && tokens
+                .get(after)
+                .is_some_and(|t| t.kind == SqlTokKind::LParen)
+        {
+            refs.push((Kind::Call, name, base_line + line_off, span));
+            idx = after;
+            continue;
         } else {
             let table_start = if (word.eq_ignore_ascii_case("INSERT")
                 || word.eq_ignore_ascii_case("MERGE"))
@@ -14725,10 +14825,10 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
                 None
             };
             if let Some(cur) = table_start
-                && let Some((name, line_off, after)) = read_tok_object_ref(&tokens, cur)
+                && let Some((name, line_off, span, after)) = read_tok_object_ref_span(tokens, cur)
             {
                 if !ctes.contains(&name) {
-                    refs.push((name, body_start_line + line_off));
+                    refs.push((Kind::Data, name, base_line + line_off, span));
                 }
                 idx = after;
                 continue;
@@ -14738,6 +14838,355 @@ fn extract_sql_body_table_refs(body: &str, body_start_line: usize) -> Vec<(Strin
         idx += 1;
     }
     refs
+}
+
+fn split_sql_statements<'a>(tokens: &'a [SqlTok<'a>]) -> Vec<&'a [SqlTok<'a>]> {
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            SqlTokKind::LParen => paren_depth += 1,
+            SqlTokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+            SqlTokKind::Semi if paren_depth == 0 => {
+                if idx > start {
+                    statements.push(&tokens[start..=idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        statements.push(&tokens[start..]);
+    }
+    statements
+}
+
+fn sql_stmt_kw(stmt: &[SqlTok<'_>], pos: usize, kw: &str) -> bool {
+    stmt.get(pos)
+        .is_some_and(|t| t.kind == SqlTokKind::Word && t.text.eq_ignore_ascii_case(kw))
+}
+
+fn skip_sql_if_not_exists(stmt: &[SqlTok<'_>], mut cur: usize) -> usize {
+    if sql_stmt_kw(stmt, cur, "IF")
+        && sql_stmt_kw(stmt, cur + 1, "NOT")
+        && sql_stmt_kw(stmt, cur + 2, "EXISTS")
+    {
+        cur += 3;
+    }
+    cur
+}
+
+fn skip_sql_if_exists(stmt: &[SqlTok<'_>], mut cur: usize) -> usize {
+    if sql_stmt_kw(stmt, cur, "IF") && sql_stmt_kw(stmt, cur + 1, "EXISTS") {
+        cur += 2;
+    }
+    cur
+}
+
+/// Recovers top-level SQL DDL definitions when `tree-sitter-sequel` hits a
+/// grammar gap (e.g. `REFERENCES parent` without `(col)`, `CONSTRAINT fk
+/// FOREIGN KEY` inside `CREATE TABLE`, `CREATE TRIGGER ... ON ONLY table`,
+/// or `CREATE FUNCTION IF NOT EXISTS`), and repairs truncated spans.
+fn recover_sql_ddl_definitions(
+    source: &str,
+    tokens: &[SqlTok<'_>],
+    definitions: &mut Vec<Definition>,
+    spans: &mut Vec<(usize, usize)>,
+    recovered_decl_spans: &mut Vec<(usize, usize)>,
+) {
+    let mut inserted = false;
+    for stmt in split_sql_statements(tokens) {
+        if !sql_stmt_kw(stmt, 0, "CREATE") {
+            continue;
+        }
+        let mut cur = 1usize;
+        if sql_stmt_kw(stmt, cur, "OR") && sql_stmt_kw(stmt, cur + 1, "REPLACE") {
+            cur += 2;
+        }
+        // Optional `DEFINER = <ident>` (MySQL/MariaDB)
+        if sql_stmt_kw(stmt, cur, "DEFINER")
+            && stmt.get(cur + 1).is_some_and(|t| t.text == "=")
+            && stmt.get(cur + 2).is_some()
+        {
+            cur += 3;
+        }
+        while sql_stmt_kw(stmt, cur, "TEMP")
+            || sql_stmt_kw(stmt, cur, "TEMPORARY")
+            || sql_stmt_kw(stmt, cur, "UNLOGGED")
+            || sql_stmt_kw(stmt, cur, "EXTERNAL")
+            || sql_stmt_kw(stmt, cur, "RECURSIVE")
+            || sql_stmt_kw(stmt, cur, "CONSTRAINT")
+        {
+            cur += 1;
+        }
+        let kind: &'static str = if sql_stmt_kw(stmt, cur, "TABLE") {
+            cur = skip_sql_if_not_exists(stmt, cur + 1);
+            "table"
+        } else if sql_stmt_kw(stmt, cur, "MATERIALIZED") && sql_stmt_kw(stmt, cur + 1, "VIEW") {
+            cur = skip_sql_if_not_exists(stmt, cur + 2);
+            "view"
+        } else if sql_stmt_kw(stmt, cur, "VIEW") {
+            cur = skip_sql_if_not_exists(stmt, cur + 1);
+            "view"
+        } else if sql_stmt_kw(stmt, cur, "FUNCTION") {
+            cur = skip_sql_if_not_exists(stmt, cur + 1);
+            "function"
+        } else if sql_stmt_kw(stmt, cur, "PROCEDURE") {
+            cur = skip_sql_if_not_exists(stmt, cur + 1);
+            "procedure"
+        } else if sql_stmt_kw(stmt, cur, "TRIGGER") {
+            cur = skip_sql_if_not_exists(stmt, cur + 1);
+            "trigger"
+        } else if sql_stmt_kw(stmt, cur, "TYPE") {
+            cur += 1;
+            let mut depth = 0usize;
+            let mut is_enum = false;
+            for idx in cur..stmt.len() {
+                match stmt[idx].kind {
+                    SqlTokKind::LParen => depth += 1,
+                    SqlTokKind::RParen => depth = depth.saturating_sub(1),
+                    SqlTokKind::Word if depth == 0 && stmt[idx].text.eq_ignore_ascii_case("AS") => {
+                        if sql_stmt_kw(stmt, idx + 1, "ENUM") {
+                            is_enum = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if is_enum { "enum" } else { "type" }
+        } else if sql_stmt_kw(stmt, cur, "SCHEMA") {
+            cur = skip_sql_if_not_exists(stmt, cur + 1);
+            if sql_stmt_kw(stmt, cur, "AUTHORIZATION") {
+                cur += 1;
+            }
+            "schema"
+        } else {
+            continue;
+        };
+        let Some((name, decl_line_off, name_range, _)) = read_tok_object_ref_span(stmt, cur) else {
+            continue;
+        };
+        let stmt_start = stmt[0].start;
+        let stmt_end = stmt[stmt.len() - 1].end;
+        let start_line = stmt[0].line_offset + 1;
+        let end_line = line_at_offset(source, stmt_end.saturating_sub(1));
+        let decl_line = decl_line_off + 1;
+
+        if let Some(idx) = spans
+            .iter()
+            .position(|&(s, e)| (s <= name_range.start && name_range.end <= e) || s == stmt_start)
+        {
+            if spans[idx].1 < stmt_end {
+                definitions[idx].bytes.end = stmt_end;
+                definitions[idx].end = definitions[idx].end.max(end_line);
+                spans[idx].1 = stmt_end;
+            }
+            continue;
+        }
+        let header_end = source[stmt_start..stmt_end]
+            .find('\n')
+            .map_or(stmt_end, |rel| stmt_start + rel);
+        recovered_decl_spans.push((name_range.start, name_range.end));
+        definitions.push(Definition {
+            bytes: stmt_start..stmt_end,
+            signature_start: stmt_start,
+            header_end,
+            name: name.clone(),
+            path: name,
+            kind: kind.to_owned(),
+            start: start_line,
+            end: end_line,
+            declaration: decl_line,
+            test: false,
+        });
+        spans.push((stmt_start, stmt_end));
+        inserted = true;
+    }
+    if inserted {
+        let mut order: Vec<usize> = (0..definitions.len()).collect();
+        order.sort_by_key(|&i| (spans[i].0, std::cmp::Reverse(spans[i].1)));
+        let old_defs = std::mem::take(definitions);
+        let old_spans = std::mem::take(spans);
+        let mut slots: Vec<Option<Definition>> = old_defs.into_iter().map(Some).collect();
+        for i in order {
+            definitions.push(slots[i].take().unwrap());
+            spans.push(old_spans[i]);
+        }
+    }
+}
+
+/// Extracts SQL foreign-key `REFERENCES`, and (when `has_error`) recovers
+/// `ALTER TABLE`, `DROP TABLE`, `CREATE INDEX`, `CREATE TRIGGER` (`ON` /
+/// `EXECUTE FUNCTION|PROCEDURE`), `CREATE VIEW` (`FROM`/`JOIN`), and `ALTER
+/// TYPE` references that `tree-sitter-sequel` could not parse cleanly.
+fn extract_sql_supplemental_refs<'a>(
+    tokens: &[SqlTok<'a>],
+    has_error: bool,
+    def_spans: &[(usize, usize)],
+    references: &mut Vec<Reference>,
+    seen: &mut HashSet<ReferenceKey<'a>>,
+) {
+    let mut push_ref = |kind: Kind, name: String, line: usize, span: std::ops::Range<usize>| {
+        let from = parent_symbol(def_spans, span);
+        let key = (kind as u8, line, from, Cow::Owned(name), None, None);
+        if !seen.contains(&key) {
+            let owned = key.3.as_ref().to_owned();
+            seen.insert(key);
+            references.push(Reference {
+                qualifier: None,
+                target: None,
+                name: owned,
+                from,
+                line,
+                kind,
+            });
+        }
+    };
+
+    for stmt in split_sql_statements(tokens) {
+        if stmt.is_empty() || sql_stmt_kw(stmt, 0, "GRANT") || sql_stmt_kw(stmt, 0, "REVOKE") {
+            continue;
+        }
+        // Foreign keys (`REFERENCES [schema.]<table>`) inside CREATE TABLE / ALTER TABLE,
+        // including PostgreSQL shorthand without `(col)` and `CONSTRAINT fk FOREIGN KEY`.
+        for idx in 0..stmt.len() {
+            if sql_stmt_kw(stmt, idx, "REFERENCES")
+                && !sql_stmt_kw(stmt, idx + 1, "ON")
+                && let Some((name, line_off, span, _)) = read_tok_object_ref_span(stmt, idx + 1)
+            {
+                push_ref(Kind::Data, name, line_off + 1, span);
+            }
+        }
+        if !has_error {
+            continue;
+        }
+        if (sql_stmt_kw(stmt, 0, "ALTER") || sql_stmt_kw(stmt, 0, "DROP"))
+            && sql_stmt_kw(stmt, 1, "TABLE")
+        {
+            let mut cur = skip_sql_if_exists(stmt, 2);
+            if sql_stmt_kw(stmt, cur, "ONLY") {
+                cur += 1;
+            }
+            if let Some((name, line_off, span, _)) = read_tok_object_ref_span(stmt, cur) {
+                push_ref(Kind::Data, name, line_off + 1, span);
+            }
+            continue;
+        }
+        if sql_stmt_kw(stmt, 0, "ALTER") && sql_stmt_kw(stmt, 1, "TYPE") {
+            let cur = skip_sql_if_exists(stmt, 2);
+            if let Some((name, line_off, span, _)) = read_tok_object_ref_span(stmt, cur) {
+                push_ref(Kind::Reference, name, line_off + 1, span);
+            }
+            continue;
+        }
+        if !sql_stmt_kw(stmt, 0, "CREATE") {
+            continue;
+        }
+        let mut cur = 1usize;
+        if sql_stmt_kw(stmt, cur, "OR") && sql_stmt_kw(stmt, cur + 1, "REPLACE") {
+            cur += 2;
+        }
+        if sql_stmt_kw(stmt, cur, "DEFINER")
+            && stmt.get(cur + 1).is_some_and(|t| t.text == "=")
+            && stmt.get(cur + 2).is_some()
+        {
+            cur += 3;
+        }
+        while sql_stmt_kw(stmt, cur, "UNIQUE")
+            || sql_stmt_kw(stmt, cur, "TEMP")
+            || sql_stmt_kw(stmt, cur, "TEMPORARY")
+            || sql_stmt_kw(stmt, cur, "UNLOGGED")
+            || sql_stmt_kw(stmt, cur, "EXTERNAL")
+            || sql_stmt_kw(stmt, cur, "RECURSIVE")
+            || sql_stmt_kw(stmt, cur, "CONSTRAINT")
+        {
+            cur += 1;
+        }
+        if sql_stmt_kw(stmt, cur, "INDEX") {
+            let mut depth = 0usize;
+            for idx in (cur + 1)..stmt.len() {
+                match stmt[idx].kind {
+                    SqlTokKind::LParen => depth += 1,
+                    SqlTokKind::RParen => depth = depth.saturating_sub(1),
+                    SqlTokKind::Word if depth == 0 && stmt[idx].text.eq_ignore_ascii_case("ON") => {
+                        let mut target = idx + 1;
+                        if sql_stmt_kw(stmt, target, "ONLY") {
+                            target += 1;
+                        }
+                        if let Some((name, line_off, span, _)) =
+                            read_tok_object_ref_span(stmt, target)
+                        {
+                            push_ref(Kind::Data, name, line_off + 1, span);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        } else if sql_stmt_kw(stmt, cur, "TRIGGER") {
+            let mut depth = 0usize;
+            let mut idx = cur + 1;
+            while idx < stmt.len() {
+                match stmt[idx].kind {
+                    SqlTokKind::LParen => depth += 1,
+                    SqlTokKind::RParen => depth = depth.saturating_sub(1),
+                    SqlTokKind::Word if depth == 0 => {
+                        if stmt[idx].text.eq_ignore_ascii_case("ON") {
+                            let mut target = idx + 1;
+                            if sql_stmt_kw(stmt, target, "ONLY") {
+                                target += 1;
+                            }
+                            if let Some((name, line_off, span, after)) =
+                                read_tok_object_ref_span(stmt, target)
+                            {
+                                push_ref(Kind::Data, name, line_off + 1, span);
+                                idx = after;
+                                continue;
+                            }
+                        } else if stmt[idx].text.eq_ignore_ascii_case("EXECUTE")
+                            && (sql_stmt_kw(stmt, idx + 1, "FUNCTION")
+                                || sql_stmt_kw(stmt, idx + 1, "PROCEDURE"))
+                            && let Some((name, line_off, span, after)) =
+                                read_tok_object_ref_span(stmt, idx + 2)
+                        {
+                            push_ref(Kind::Call, name, line_off + 1, span);
+                            idx = after;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+        } else if (sql_stmt_kw(stmt, cur, "VIEW")
+            || (sql_stmt_kw(stmt, cur, "MATERIALIZED") && sql_stmt_kw(stmt, cur + 1, "VIEW")))
+            && let Some(as_idx) = {
+                let mut depth = 0usize;
+                let mut found = None;
+                for (i, tok) in stmt.iter().enumerate().skip(cur + 1) {
+                    match tok.kind {
+                        SqlTokKind::LParen => depth += 1,
+                        SqlTokKind::RParen => depth = depth.saturating_sub(1),
+                        SqlTokKind::Word if depth == 0 && tok.text.eq_ignore_ascii_case("AS") => {
+                            found = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            }
+        {
+            for (kind, name, line, span) in
+                extract_sql_query_refs_from_tokens(&stmt[as_idx + 1..], 1, false)
+            {
+                push_ref(kind, name, line, span);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15748,7 +16197,8 @@ mod tests {
             "CREATE SCHEMA IF NOT EXISTS app;\n",
             "CREATE SCHEMA billing AUTHORIZATION admin_role;\n",
             "CREATE SCHEMA AUTHORIZATION solo_role;\n\n",
-            "CREATE TYPE app.order_status AS ENUM ('pending', 'paid');\n\n",
+            "CREATE TYPE app.order_status AS ENUM ('pending', 'paid');\n",
+            "CREATE TYPE app.address AS (street TEXT, city TEXT);\n\n",
             "CREATE TABLE app.orders (\n",
             "  id INT PRIMARY KEY,\n",
             "  status app.order_status\n",
@@ -15787,7 +16237,8 @@ mod tests {
                 ("schema", "app"),
                 ("schema", "billing"),
                 ("schema", "solo_role"),
-                ("type", "app.order_status"),
+                ("enum", "app.order_status"),
+                ("type", "app.address"),
                 ("table", "app.orders"),
                 ("view", "app.open_orders"),
                 ("view", "app.daily_totals"),
@@ -16239,6 +16690,127 @@ mod tests {
             .collect();
         assert!(tables.contains(&"app.orders"), "{tables:?}");
         assert!(tables.contains(&"app.audit_log"), "{tables:?}");
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn sql_foreign_keys_views_triggers_migrations_enums_and_error_recovery() {
+        let mut parsers = Parsers::default();
+        let sql = concat!(
+            "CREATE TYPE app.order_status AS ENUM ('pending', 'paid');\n",
+            "CREATE TABLE app.customers (\n",
+            "  id INT PRIMARY KEY\n",
+            ");\n",
+            "CREATE TABLE app.purchase_orders (\n",
+            "  order_id INT PRIMARY KEY,\n",
+            "  status app.order_status NOT NULL,\n",
+            "  customer_id INT REFERENCES app.customers(id)\n",
+            ");\n",
+            "CREATE TABLE app.order_items (\n",
+            "  item_id INT PRIMARY KEY,\n",
+            "  order_id INT REFERENCES app.purchase_orders ON DELETE CASCADE\n",
+            ");\n",
+            "CREATE TABLE app.shipments (\n",
+            "  shipment_id INT PRIMARY KEY,\n",
+            "  order_id INT,\n",
+            "  CONSTRAINT fk_ship_order FOREIGN KEY (order_id) REFERENCES app.purchase_orders(order_id)\n",
+            ");\n",
+            "CREATE OR REPLACE TEMP VIEW IF NOT EXISTS app.active_orders AS\n",
+            "SELECT o.order_id, c.id FROM app.purchase_orders o JOIN app.customers c ON c.id = o.customer_id;\n",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS app.order_rollup AS\n",
+            "SELECT o.order_id, i.item_id FROM app.purchase_orders o LEFT JOIN app.order_items i ON i.order_id = o.order_id;\n",
+            "CREATE OR REPLACE FUNCTION app.notify_audit() RETURNS VOID AS $$\n",
+            "BEGIN\n",
+            "  PERFORM 1;\n",
+            "END;\n",
+            "$$ LANGUAGE plpgsql;\n",
+            "CREATE OR REPLACE FUNCTION app.audit_order_change() RETURNS TRIGGER AS $$\n",
+            "BEGIN\n",
+            "  INSERT INTO app.audit_log(order_id) VALUES (NEW.order_id);\n",
+            "  PERFORM app.notify_audit();\n",
+            "  RETURN NEW;\n",
+            "END;\n",
+            "$$ LANGUAGE plpgsql;\n",
+            "CREATE OR REPLACE TRIGGER trg_orders_audit\n",
+            "AFTER INSERT ON app.purchase_orders\n",
+            "FOR EACH ROW\n",
+            "EXECUTE FUNCTION app.audit_order_change();\n",
+            "CREATE TRIGGER trg_orders_only\n",
+            "BEFORE UPDATE ON ONLY app.purchase_orders\n",
+            "FOR EACH ROW\n",
+            "EXECUTE PROCEDURE app.audit_order_change();\n",
+            "ALTER TABLE IF EXISTS ONLY app.purchase_orders ADD COLUMN note TEXT;\n",
+            "ALTER TABLE app.order_items ADD FOREIGN KEY (order_id) REFERENCES app.customers(id);\n",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_customer ON ONLY app.purchase_orders (customer_id);\n",
+            "GRANT REFERENCES ON TABLE app.purchase_orders TO readonly_role;\n",
+        );
+        let facts = parsers.parse(Grammar::Sql, sql).unwrap();
+        let def_idx = |kind: &str, name: &str| {
+            facts
+                .definitions
+                .iter()
+                .position(|d| d.kind == kind && d.name == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing SQL definition ({kind}, {name}) in {:?}",
+                        facts
+                            .definitions
+                            .iter()
+                            .map(|d| (&d.kind, &d.name))
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+        let _enum_id = def_idx("enum", "app.order_status");
+        let _cust_id = def_idx("table", "app.customers");
+        let po_id = def_idx("table", "app.purchase_orders");
+        let items_id = def_idx("table", "app.order_items");
+        let ship_id = def_idx("table", "app.shipments");
+        let active_v = def_idx("view", "app.active_orders");
+        let rollup_v = def_idx("view", "app.order_rollup");
+        let audit_fn = def_idx("function", "app.audit_order_change");
+        let trg_audit = def_idx("trigger", "trg_orders_audit");
+        let trg_only = def_idx("trigger", "trg_orders_only");
+
+        let has_ref = |from: Option<usize>, kind: Kind, name: &str| {
+            facts
+                .references
+                .iter()
+                .any(|r| r.from == from && r.kind == kind && r.name == name)
+        };
+        // Inline FK + custom enum type inside CREATE TABLE purchase_orders.
+        assert!(has_ref(Some(po_id), Kind::Data, "app.customers"));
+        assert!(has_ref(Some(po_id), Kind::Reference, "app.order_status"));
+        // Shorthand PostgreSQL FK without `(col)` and named table-level FK constraint.
+        assert!(has_ref(Some(items_id), Kind::Data, "app.purchase_orders"));
+        assert!(has_ref(Some(ship_id), Kind::Data, "app.purchase_orders"));
+        // Views emit references to both FROM and JOIN tables.
+        assert!(has_ref(Some(active_v), Kind::Data, "app.purchase_orders"));
+        assert!(has_ref(Some(active_v), Kind::Data, "app.customers"));
+        assert!(has_ref(Some(rollup_v), Kind::Data, "app.purchase_orders"));
+        assert!(has_ref(Some(rollup_v), Kind::Data, "app.order_items"));
+        // Dollar-quoted routine body emits both table write and PERFORM call.
+        assert!(has_ref(Some(audit_fn), Kind::Data, "app.audit_log"));
+        assert!(has_ref(Some(audit_fn), Kind::Call, "app.notify_audit"));
+        // Triggers emit table ref (ON / ON ONLY) and function/procedure call (EXECUTE).
+        assert!(has_ref(Some(trg_audit), Kind::Data, "app.purchase_orders"));
+        assert!(has_ref(
+            Some(trg_audit),
+            Kind::Call,
+            "app.audit_order_change"
+        ));
+        assert!(has_ref(Some(trg_only), Kind::Data, "app.purchase_orders"));
+        assert!(has_ref(
+            Some(trg_only),
+            Kind::Call,
+            "app.audit_order_change"
+        ));
+        // Top-level migrations: ALTER TABLE, ALTER TABLE ADD FOREIGN KEY, CREATE UNIQUE INDEX.
+        assert!(has_ref(None, Kind::Data, "app.purchase_orders"));
+        assert!(has_ref(None, Kind::Data, "app.order_items"));
+        assert!(has_ref(None, Kind::Data, "app.customers"));
+        // `GRANT REFERENCES ON TABLE ...` must never create a bogus `table` reference.
+        assert!(!facts.references.iter().any(|r| r.name == "table"));
     }
 
     #[test]

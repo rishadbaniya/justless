@@ -19,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 24;
+const FACTS_VERSION: u32 = 25;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -1129,7 +1129,12 @@ impl Index {
         let mut units = BTreeMap::new();
         let mut routes_by_method = BTreeMap::<(Option<HttpMethod>, String), Vec<usize>>::new();
         let mut routes_by_path = BTreeMap::<String, Vec<usize>>::new();
+        let mut tables_exact = BTreeMap::<&str, Vec<usize>>::new();
         let mut tables = BTreeMap::<&str, Vec<usize>>::new();
+        let mut sql_callables_exact = BTreeMap::<&str, Vec<usize>>::new();
+        let mut sql_callables = BTreeMap::<&str, Vec<usize>>::new();
+        let mut sql_types_exact = BTreeMap::<&str, Vec<usize>>::new();
+        let mut sql_types = BTreeMap::<&str, Vec<usize>>::new();
         let mut families = BTreeMap::<(Grammar, &str), Vec<usize>>::new();
         let mut hcl_by_dir = BTreeMap::<(Cow<'_, str>, &str), Vec<usize>>::new();
         let mut go_by_dir = BTreeMap::<(String, &str), Vec<usize>>::new();
@@ -1263,10 +1268,38 @@ impl Index {
                     );
                 }
                 if matches!(tag.kind.as_str(), "table" | "view") {
+                    tables_exact.entry(&tag.name).or_default().push(id);
                     tables.entry(&tag.name).or_default().push(id);
+                    if facts.grammar == Grammar::Sql {
+                        sql_types_exact.entry(&tag.name).or_default().push(id);
+                        sql_types.entry(&tag.name).or_default().push(id);
+                    }
                     if let Some((_, short)) = tag.name.rsplit_once('.') {
                         tables.entry(short).or_default().push(id);
+                        if facts.grammar == Grammar::Sql {
+                            sql_types.entry(short).or_default().push(id);
+                        }
                         // Queries may name a schema-qualified table by its short name.
+                        self.by_name.entry(short.to_owned()).or_default().push(id);
+                    }
+                } else if facts.grammar == Grammar::Sql {
+                    if matches!(tag.kind.as_str(), "function" | "procedure") {
+                        sql_callables_exact.entry(&tag.name).or_default().push(id);
+                        sql_callables.entry(&tag.name).or_default().push(id);
+                        if let Some((_, short)) = tag.name.rsplit_once('.') {
+                            sql_callables.entry(short).or_default().push(id);
+                            self.by_name.entry(short.to_owned()).or_default().push(id);
+                        }
+                    } else if matches!(tag.kind.as_str(), "enum" | "type") {
+                        sql_types_exact.entry(&tag.name).or_default().push(id);
+                        sql_types.entry(&tag.name).or_default().push(id);
+                        if let Some((_, short)) = tag.name.rsplit_once('.') {
+                            sql_types.entry(short).or_default().push(id);
+                            self.by_name.entry(short.to_owned()).or_default().push(id);
+                        }
+                    } else if tag.kind == "trigger"
+                        && let Some((_, short)) = tag.name.rsplit_once('.')
+                    {
                         self.by_name.entry(short.to_owned()).or_default().push(id);
                     }
                 }
@@ -1447,9 +1480,43 @@ impl Index {
                         };
                         matched.map(|id| (id, true))
                     }
-                    Kind::Data => only(tables.get(name))
-                        .map(|id| (id, true))
-                        .or_else(|| idl_symbols.resolve_prisma_table(name)),
+                    Kind::Data => {
+                        let resolved = if family == Grammar::Sql {
+                            only(tables_exact.get(name))
+                                .map(|id| (id, false))
+                                .or_else(|| only(tables.get(name)).map(|id| (id, true)))
+                                .or_else(|| {
+                                    name.rsplit_once('.')
+                                        .and_then(|(_, short)| only(tables.get(short)))
+                                        .map(|id| (id, true))
+                                })
+                        } else {
+                            only(tables_exact.get(name))
+                                .or_else(|| only(tables.get(name)))
+                                .or_else(|| {
+                                    name.rsplit_once('.')
+                                        .and_then(|(_, short)| only(tables.get(short)))
+                                })
+                                .map(|id| (id, true))
+                        };
+                        resolved.or_else(|| idl_symbols.resolve_prisma_table(name))
+                    }
+                    Kind::Call if family == Grammar::Sql => only(sql_callables_exact.get(name))
+                        .map(|id| (id, false))
+                        .or_else(|| only(sql_callables.get(name)).map(|id| (id, true)))
+                        .or_else(|| {
+                            name.rsplit_once('.')
+                                .and_then(|(_, short)| only(sql_callables.get(short)))
+                                .map(|id| (id, true))
+                        }),
+                    Kind::Reference if family == Grammar::Sql => only(sql_types_exact.get(name))
+                        .map(|id| (id, false))
+                        .or_else(|| only(sql_types.get(name)).map(|id| (id, true)))
+                        .or_else(|| {
+                            name.rsplit_once('.')
+                                .and_then(|(_, short)| only(sql_types.get(short)))
+                                .map(|id| (id, true))
+                        }),
                     _ if family == Grammar::Hcl => locals
                         .get(name)
                         .copied()
@@ -1557,8 +1624,11 @@ impl Index {
                                     {
                                         // 2. Known external namespace (`fmt.Println`, `fs.readFile`),
                                         //    or generated IDL namespace (`pb.CreateOrderRequest`,
+                                        //    `pb.OrderServiceClient.CreateOrder`,
                                         //    `orders_pb2.OrderService`) when uniquely matched.
-                                        idl_symbols.resolve_type(name)
+                                        idl_symbols
+                                            .resolve_member(qualifier, name)
+                                            .or_else(|| idl_symbols.resolve_type(name))
                                     } else if let Some((ns_targets, type_name)) =
                                         split_namespace_prefix(qualifier, &ns_files)
                                     {
@@ -1681,7 +1751,9 @@ impl Index {
                         }
                     }
                 };
-                if let Some((to, inferred)) = resolution {
+                if let Some((to, inferred)) = resolution
+                    && (family != Grammar::Sql || to != from)
+                {
                     attach(from, to, reference.kind, reference.line, inferred);
                 }
             }
@@ -1800,7 +1872,12 @@ impl Index {
                     {
                         symbols
                             .prisma_tables
-                            .entry(tag.name.as_str())
+                            .entry(tag.name.to_ascii_lowercase())
+                            .or_default()
+                            .push(id);
+                        symbols
+                            .prisma_tables_compact
+                            .entry(compact_ident_ascii(&tag.name))
                             .or_default()
                             .push(id);
                     }
@@ -1809,6 +1886,11 @@ impl Index {
                     symbols
                         .member_by_owner
                         .entry((owner_short, member))
+                        .or_default()
+                        .push(id);
+                    symbols
+                        .member_by_owner_ci
+                        .entry((owner_short, compact_ident_ascii(member)))
                         .or_default()
                         .push(id);
                 }
@@ -2638,13 +2720,13 @@ impl Index {
                 continue;
             }
             expanded += 1;
+            let node_def = &self.definitions[node];
             let allow_type_ref = hops == 0 && type_seeds.contains(&node);
+            let in_schema = is_schema_file(&node_def.location.file) && node_def.kind != "file";
             for edge in self.incoming(node) {
-                let edge_ok = if is_call(edge.kind) {
-                    true
-                } else {
-                    allow_type_ref && edge.kind == Kind::Reference
-                };
+                let edge_ok = is_call(edge.kind)
+                    || (in_schema && matches!(edge.kind, Kind::Data | Kind::Reference))
+                    || (allow_type_ref && edge.kind == Kind::Reference);
                 if !edge_ok {
                     continue;
                 }
@@ -2655,12 +2737,15 @@ impl Index {
                 if !keep(&from_def.location.file) {
                     continue;
                 }
-                if allow_type_ref
-                    && !is_call(edge.kind)
-                    && !from_def.test
-                    && !is_callable_kind(&from_def.kind)
-                {
-                    continue;
+                if !is_call(edge.kind) {
+                    let from_schema =
+                        is_schema_file(&from_def.location.file) && from_def.kind != "file";
+                    if !(from_def.test
+                        || is_callable_kind(&from_def.kind)
+                        || (in_schema && from_schema))
+                    {
+                        continue;
+                    }
                 }
                 push(
                     &mut best,
@@ -2735,11 +2820,52 @@ fn is_callable_kind(kind: &str) -> bool {
     )
 }
 
+/// Whether `file` is an IDL schema (`.proto`, `.graphql`, `.gql`, `.prisma`)
+/// or SQL schema file (`.sql`), whose definitions propagate test reachability
+/// across intra-schema references and data relations into downstream callers.
+fn is_schema_file(file: &str) -> bool {
+    IdlLanguage::for_file(file).is_some() || Grammar::for_file(file) == Some(Grammar::Sql)
+}
+
+fn compact_ident_ascii(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte != b'_' {
+            out.push(byte.to_ascii_lowercase() as char);
+        }
+    }
+    out
+}
+
+fn is_prisma_delegate_method(method: &str) -> bool {
+    matches!(
+        method,
+        "findUnique"
+            | "findUniqueOrThrow"
+            | "findFirst"
+            | "findFirstOrThrow"
+            | "findMany"
+            | "create"
+            | "createMany"
+            | "createManyAndReturn"
+            | "update"
+            | "updateMany"
+            | "upsert"
+            | "delete"
+            | "deleteMany"
+            | "count"
+            | "aggregate"
+            | "groupBy"
+    )
+}
+
 #[derive(Default)]
 struct IdlSymbols<'a> {
     top_by_name: BTreeMap<&'a str, Vec<usize>>,
     member_by_owner: BTreeMap<(&'a str, &'a str), Vec<usize>>,
-    prisma_tables: BTreeMap<&'a str, Vec<usize>>,
+    member_by_owner_ci: BTreeMap<(&'a str, String), Vec<usize>>,
+    prisma_tables: BTreeMap<String, Vec<usize>>,
+    prisma_tables_compact: BTreeMap<String, Vec<usize>>,
 }
 
 impl<'a> IdlSymbols<'a> {
@@ -2758,14 +2884,40 @@ impl<'a> IdlSymbols<'a> {
     }
 
     fn resolve_member(&self, owner: &str, member: &str) -> Option<(usize, bool)> {
+        if let Some(delegate) = owner.strip_prefix("PrismaClient.")
+            && is_prisma_delegate_method(member)
+        {
+            return self.resolve_prisma_table(delegate);
+        }
         let seg = owner.rsplit(['.', ':']).next().unwrap_or(owner);
+        const SUFFIXES: &[&str] = &[
+            "BlockingStub",
+            "FutureStub",
+            "Resolvers",
+            "Resolver",
+            "Client",
+            "Server",
+            "Stub",
+        ];
         if let Some(id) = only(self.member_by_owner.get(&(seg, member))) {
             return Some((id, true));
         }
-        for suffix in ["BlockingStub", "FutureStub", "Client", "Server", "Stub"] {
+        for suffix in SUFFIXES {
             if let Some(base) = seg.strip_suffix(suffix)
                 && !base.is_empty()
                 && let Some(id) = only(self.member_by_owner.get(&(base, member)))
+            {
+                return Some((id, true));
+            }
+        }
+        let compact = compact_ident_ascii(member);
+        if let Some(id) = only(self.member_by_owner_ci.get(&(seg, compact.clone()))) {
+            return Some((id, true));
+        }
+        for suffix in SUFFIXES {
+            if let Some(base) = seg.strip_suffix(suffix)
+                && !base.is_empty()
+                && let Some(id) = only(self.member_by_owner_ci.get(&(base, compact.clone())))
             {
                 return Some((id, true));
             }
@@ -2774,7 +2926,10 @@ impl<'a> IdlSymbols<'a> {
     }
 
     fn resolve_prisma_table(&self, name: &str) -> Option<(usize, bool)> {
-        only(self.prisma_tables.get(name)).map(|id| (id, true))
+        let lower = name.to_ascii_lowercase();
+        only(self.prisma_tables.get(&lower))
+            .or_else(|| only(self.prisma_tables_compact.get(&compact_ident_ascii(name))))
+            .map(|id| (id, true))
     }
 }
 
@@ -12561,5 +12716,311 @@ mod related_tests_and_module_tests {
             err.to_string().contains("invalid idl reference owner"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn sql_schema_relations_fks_views_triggers_migrations_and_related_tests() {
+        if !Grammar::Sql.is_available() || !Grammar::Python.is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "db/01_base.sql",
+            concat!(
+                "CREATE TYPE order_status AS ENUM ('pending', 'paid');\n",
+                "CREATE TABLE customers (\n",
+                "  id INT PRIMARY KEY\n",
+                ");\n",
+                "CREATE TABLE purchase_orders (\n",
+                "  order_id INT PRIMARY KEY,\n",
+                "  status order_status NOT NULL,\n",
+                "  customer_id INT REFERENCES customers(id)\n",
+                ");\n",
+                "CREATE TABLE audit_log (\n",
+                "  id INT PRIMARY KEY,\n",
+                "  order_id INT\n",
+                ");\n",
+            ),
+        );
+        write(
+            "db/02_relations.sql",
+            concat!(
+                "CREATE TABLE order_items (\n",
+                "  item_id INT PRIMARY KEY,\n",
+                "  order_id INT REFERENCES purchase_orders(order_id)\n",
+                ");\n",
+                "CREATE MATERIALIZED VIEW active_orders AS\n",
+                "SELECT o.order_id, i.item_id\n",
+                "FROM purchase_orders o\n",
+                "JOIN order_items i ON i.order_id = o.order_id;\n",
+                "CREATE FUNCTION audit_order_change() RETURNS TRIGGER AS $$\n",
+                "BEGIN\n",
+                "  INSERT INTO audit_log(order_id) VALUES (NEW.order_id);\n",
+                "  RETURN NEW;\n",
+                "END;\n",
+                "$$ LANGUAGE plpgsql;\n",
+                "CREATE TRIGGER trg_audit_orders\n",
+                "AFTER INSERT ON purchase_orders\n",
+                "FOR EACH ROW\n",
+                "EXECUTE FUNCTION audit_order_change();\n",
+            ),
+        );
+        write(
+            "db/03_migration.sql",
+            concat!(
+                "ALTER TABLE IF EXISTS ONLY purchase_orders ADD COLUMN note TEXT;\n",
+                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_note ON ONLY purchase_orders (note);\n",
+            ),
+        );
+        write(
+            "backend/repo.py",
+            concat!(
+                "def query_active_orders(db):\n",
+                "    return db.execute('SELECT order_id FROM active_orders')\n",
+            ),
+        );
+        write(
+            "backend/test_repo.py",
+            concat!(
+                "from backend.repo import query_active_orders\n",
+                "def test_query_active_orders():\n",
+                "    assert query_active_orders(None) is not None\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        let warm = Index::open(&ws).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let status_id = index.select("order_status").unwrap();
+            let cust_id = index.select("customers").unwrap();
+            let po_id = index.select("purchase_orders").unwrap();
+            let items_id = index.select("order_items").unwrap();
+            let view_id = index.select("active_orders").unwrap();
+            let fn_id = index.select("audit_order_change").unwrap();
+            let trg_id = index.select("trg_audit_orders").unwrap();
+            let audit_id = index.select("audit_log").unwrap();
+            let mig_id = index.select("db/03_migration.sql").unwrap();
+
+            assert_eq!(index.definitions[status_id].kind, "enum", "{label}");
+            assert_eq!(index.definitions[view_id].kind, "view", "{label}");
+            assert_eq!(index.definitions[trg_id].kind, "trigger", "{label}");
+            assert_eq!(index.definitions[fn_id].kind, "function", "{label}");
+
+            assert!(
+                index
+                    .outgoing(po_id)
+                    .any(|e| e.to == status_id && e.kind == Kind::Reference && !e.inferred),
+                "{label}: purchase_orders -> order_status enum"
+            );
+            assert!(
+                index
+                    .outgoing(po_id)
+                    .any(|e| e.to == cust_id && e.kind == Kind::Data && !e.inferred),
+                "{label}: purchase_orders -> customers FK"
+            );
+            assert!(
+                index
+                    .outgoing(items_id)
+                    .any(|e| e.to == po_id && e.kind == Kind::Data && !e.inferred),
+                "{label}: order_items -> purchase_orders FK"
+            );
+            assert!(
+                index
+                    .outgoing(view_id)
+                    .any(|e| e.to == po_id && e.kind == Kind::Data && !e.inferred),
+                "{label}: active_orders view -> purchase_orders"
+            );
+            assert!(
+                index
+                    .outgoing(view_id)
+                    .any(|e| e.to == items_id && e.kind == Kind::Data && !e.inferred),
+                "{label}: active_orders view -> order_items"
+            );
+            assert!(
+                index
+                    .outgoing(trg_id)
+                    .any(|e| e.to == po_id && e.kind == Kind::Data && !e.inferred),
+                "{label}: trg_audit_orders -> purchase_orders"
+            );
+            assert!(
+                index
+                    .outgoing(trg_id)
+                    .any(|e| e.to == fn_id && e.kind == Kind::Call && !e.inferred),
+                "{label}: trg_audit_orders -> audit_order_change()"
+            );
+            assert!(
+                index
+                    .outgoing(fn_id)
+                    .any(|e| e.to == audit_id && e.kind == Kind::Data && !e.inferred),
+                "{label}: audit_order_change -> audit_log"
+            );
+            let mig_lines: Vec<usize> = index
+                .outgoing(mig_id)
+                .filter(|e| e.to == po_id && e.kind == Kind::Data && !e.inferred)
+                .map(|e| e.location.start)
+                .collect();
+            assert_eq!(mig_lines, vec![1, 2], "{label}: ALTER TABLE + CREATE INDEX");
+
+            // Test reachability walks through SQL enum -> base table -> view -> Python repo -> pytest!
+            for seed in [po_id, status_id, cust_id] {
+                let tests: Vec<&str> = index
+                    .related_tests(seed, 8)
+                    .into_iter()
+                    .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                    .collect();
+                assert!(
+                    tests
+                        .iter()
+                        .any(|t| t.ends_with("test_query_active_orders")),
+                    "{label}: related_tests({}) missed test_query_active_orders: {tests:?}",
+                    index.definitions[seed].qualified
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idl_cross_language_go_ts_resolvers_prisma_and_transitive_related_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"idl_xlink\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "proto/common.proto",
+            "syntax = \"proto3\";\nmessage Money { int64 nanos = 1; }\n",
+        );
+        write(
+            "proto/orders.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import \"proto/common.proto\";\n",
+                "message CreateOrderRequest { Money total = 1; }\n",
+                "message Order { string id = 1; Money total = 2; }\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(CreateOrderRequest) returns (Order);\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub fn submit_order(req: pb::CreateOrderRequest) -> pb::Order {\n",
+                "    pb::OrderServiceClient::create_order(req)\n",
+                "}\n",
+                "#[test]\n",
+                "fn test_submit_order() {\n",
+                "    let _ = submit_order(todo!());\n",
+                "}\n",
+            ),
+        );
+        write(
+            "schema/orders.graphql",
+            concat!(
+                "type Invoice { id: ID! }\n",
+                "type Query { invoice(id: ID!): Invoice }\n",
+            ),
+        );
+        write(
+            "prisma/schema.prisma",
+            concat!("model PurchaseOrder {\n", "  id Int @id\n", "}\n",),
+        );
+        write(
+            "go/client.go",
+            concat!(
+                "package client\n",
+                "import pb \"acme/gen/orders\"\n",
+                "func SubmitGoOrder(client pb.OrderServiceClient, req *pb.CreateOrderRequest) {\n",
+                "    client.CreateOrder(req)\n",
+                "}\n",
+            ),
+        );
+        write(
+            "web/client.ts",
+            concat!(
+                "import { PrismaClient } from '@prisma/client';\n",
+                "export function sendTsOrder(client: OrderServiceClient, req: CreateOrderRequest) {\n",
+                "  return client.createOrder(req);\n",
+                "}\n",
+                "export function loadInvoice(resolver: QueryResolver, id: string) {\n",
+                "  return resolver.invoice(id);\n",
+                "}\n",
+                "export function findPurchaseOrder(prisma: PrismaClient, id: number) {\n",
+                "  return prisma.purchaseOrder.findUnique({ where: { id } });\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let money_id = index.select("Money").unwrap();
+        let rpc_id = index.select("OrderService::CreateOrder").unwrap();
+        let gql_query_id = index.select("Query::invoice").unwrap();
+        let prisma_model_id = index.select("PurchaseOrder").unwrap();
+        let rust_fn = index.select("submit_order").unwrap();
+
+        // Rust snake_case tonic-style `create_order` resolves to `OrderService::CreateOrder`.
+        assert!(
+            index
+                .outgoing(rust_fn)
+                .any(|e| e.to == rpc_id && e.inferred),
+            "Rust snake_case create_order should link to OrderService::CreateOrder"
+        );
+        // Multi-hop transitive related_tests from imported `common.proto::Money` reaches Rust test!
+        let money_tests: Vec<&str> = index
+            .related_tests(money_id, 8)
+            .into_iter()
+            .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+            .collect();
+        assert!(
+            money_tests.iter().any(|t| t.ends_with("test_submit_order")),
+            "related_tests(Money) missed test_submit_order: {money_tests:?}"
+        );
+
+        if Grammar::Go.is_available() {
+            let go_fn = index.select("SubmitGoOrder").unwrap();
+            assert!(
+                index.outgoing(go_fn).any(|e| e.to == rpc_id && e.inferred),
+                "Go pb.OrderServiceClient.CreateOrder should link to OrderService::CreateOrder"
+            );
+        }
+        if Grammar::TypeScript.is_available() {
+            let ts_proto = index.select("sendTsOrder").unwrap();
+            assert!(
+                index
+                    .outgoing(ts_proto)
+                    .any(|e| e.to == rpc_id && e.inferred),
+                "TS camelCase client.createOrder should link to OrderService::CreateOrder"
+            );
+            let ts_gql = index.select("loadInvoice").unwrap();
+            assert!(
+                index
+                    .outgoing(ts_gql)
+                    .any(|e| e.to == gql_query_id && e.inferred),
+                "TS QueryResolver.invoice should link to Query::invoice"
+            );
+            let ts_prisma = index.select("findPurchaseOrder").unwrap();
+            assert!(
+                index
+                    .outgoing(ts_prisma)
+                    .any(|e| e.to == prisma_model_id && e.inferred),
+                "TS prisma.purchaseOrder.findUnique should link to Prisma model PurchaseOrder"
+            );
+        }
     }
 }

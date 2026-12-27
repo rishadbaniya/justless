@@ -261,7 +261,8 @@ const SOURCE_FILE_EXTENSIONS: &[&str] = &[
     "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "kts", "cs", "rb",
     "php", "swift", "scala", "sql", "md", "markdown", "mdx", "toml", "yaml", "yml", "txt", "ini",
     "cfg", "conf", "c", "h", "cpp", "cc", "hpp", "sh", "bash", "zsh", "html", "css", "scss", "vue",
-    "svelte", "astro", "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "lock",
+    "svelte", "astro", "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "proto", "graphql", "gql",
+    "prisma", "lock",
 ];
 
 const OS_ROOT_PREFIXES: &[&str] = &[
@@ -3142,5 +3143,217 @@ export class OrderService {
             !paths.is_empty(),
             "expected graph paths between BillingGateway and IdempotencyStore/replay_idempotent_charge"
         );
+    }
+
+    #[test]
+    fn idl_schemas_rank_as_code_and_trace_cross_language_in_lookup_graph() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"idl_lookup\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "proto/common.proto",
+            "syntax = \"proto3\";\n// Monetary amount in nanos.\nmessage Money {\n  int64 nanos = 1;\n}\n",
+        );
+        write(
+            "proto/orders.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import \"proto/common.proto\";\n",
+                "message CreateOrderRequest {\n",
+                "  Money total = 1;\n",
+                "}\n",
+                "message ProtoOrder {\n",
+                "  string id = 1;\n",
+                "  Money total = 2;\n",
+                "}\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(CreateOrderRequest) returns (ProtoOrder);\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub fn submit_proto_order(req: pb::CreateOrderRequest) -> pb::ProtoOrder {\n",
+                "    pb::OrderServiceClient::CreateOrder(req)\n",
+                "}\n",
+            ),
+        );
+        write(
+            "schema/billing.graphql",
+            concat!(
+                "type Currency {\n",
+                "  code: String!\n",
+                "}\n",
+                "type BillingInvoice {\n",
+                "  id: ID!\n",
+                "  currency: Currency!\n",
+                "}\n",
+                "type Query {\n",
+                "  billingInvoice(id: ID!): BillingInvoice\n",
+                "}\n",
+            ),
+        );
+        write(
+            "prisma/schema.prisma",
+            concat!(
+                "model AccountHolder {\n",
+                "  id Int @id\n",
+                "}\n",
+                "model PurchaseLedger {\n",
+                "  id       Int           @id\n",
+                "  holderId Int\n",
+                "  holder   AccountHolder @relation(fields: [holderId], references: [id])\n",
+                "}\n",
+            ),
+        );
+        write(
+            "web/clients.ts",
+            concat!(
+                "import { PrismaClient } from '@prisma/client';\n",
+                "export function submitTsOrder(client: OrderServiceClient, req: CreateOrderRequest) {\n",
+                "  return client.createOrder(req);\n",
+                "}\n",
+                "export function resolveBillingInvoice(resolver: QueryResolver, id: string) {\n",
+                "  return resolver.billingInvoice(id);\n",
+                "}\n",
+                "export function loadPurchaseLedger(prisma: PrismaClient, id: number) {\n",
+                "  return prisma.purchaseLedger.findUnique({ where: { id } });\n",
+                "}\n",
+            ),
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+
+        // 1. All three IDL formats rank as `Source::Code` with indexed symbol kinds (not `text`).
+        for (query, expected_file, expected_kind, expected_name) in [
+            (
+                "OrderService CreateOrder",
+                "proto/orders.proto",
+                "rpc",
+                "OrderService::CreateOrder",
+            ),
+            (
+                "billingInvoice BillingInvoice",
+                "schema/billing.graphql",
+                "query",
+                "Query::billingInvoice",
+            ),
+            (
+                "PurchaseLedger AccountHolder",
+                "prisma/schema.prisma",
+                "model",
+                "PurchaseLedger",
+            ),
+        ] {
+            let ranking = rank(
+                &workspace,
+                query,
+                &Options {
+                    limit: 8,
+                    logs: false,
+                },
+            )
+            .unwrap();
+            let hit = ranking
+                .hits
+                .iter()
+                .find(|h| h.location.file == expected_file && h.name == expected_name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "query {query:?} missing ({expected_file}, {expected_name}) in {:?}",
+                        ranking
+                            .hits
+                            .iter()
+                            .map(|h| (&h.source, &h.location.file, &h.kind, &h.name))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(hit.source, Source::Code, "{query}");
+            assert_eq!(hit.kind, expected_kind, "{query}");
+        }
+
+        // 2. `lookup --graph` traces Rust client -> .proto rpc -> .proto message cleanly.
+        let index = Index::open(&workspace).unwrap();
+        let trace_query = |q: &str| {
+            let ranked = rank_with_routes_and_seeds(
+                &workspace,
+                q,
+                &Options {
+                    limit: 8,
+                    logs: false,
+                },
+                true,
+            )
+            .unwrap();
+            let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+            trace_for_lookup(&index, q, &merged, &ranked.route_handlers, true)
+        };
+
+        let rust_proto = trace_query("how does submit_proto_order connect to Money?");
+        assert!(!rust_proto.is_empty(), "expected Rust -> Protobuf path");
+        assert!(rust_proto[0].directed, "{rust_proto:?}");
+        assert!(rust_proto[0].cross_language, "{rust_proto:?}");
+        assert!(
+            rust_proto[0]
+                .steps
+                .iter()
+                .all(|s| s.from.kind != "file" && s.to.kind != "file"),
+            "IDL trace must not route through generic [file] nodes: {rust_proto:?}"
+        );
+        assert_eq!(rust_proto[0].end.name, "Money");
+        assert_eq!(rust_proto[0].end.language, Some("Protobuf"));
+
+        if justless_syntax::polyglot::Grammar::TypeScript.is_available() {
+            // TS client -> .proto rpc -> .proto message
+            let ts_proto = trace_query("how does submitTsOrder connect to ProtoOrder?");
+            assert!(
+                !ts_proto.is_empty(),
+                "expected TS -> Protobuf rpc -> message"
+            );
+            assert!(ts_proto[0].directed, "{ts_proto:?}");
+            assert!(ts_proto[0].cross_language, "{ts_proto:?}");
+            assert_eq!(ts_proto[0].start.name, "submitTsOrder");
+            assert_eq!(ts_proto[0].steps[0].to.name, "OrderService::CreateOrder");
+            assert_eq!(ts_proto[0].steps[0].to.kind, "rpc");
+            assert_eq!(ts_proto[0].end.name, "ProtoOrder");
+            assert_eq!(ts_proto[0].end.kind, "message");
+
+            // TS resolver -> .graphql Query -> type
+            let ts_gql = trace_query("how does resolveBillingInvoice connect to Currency?");
+            assert!(!ts_gql.is_empty(), "expected TS -> GraphQL Query -> type");
+            assert!(ts_gql[0].directed, "{ts_gql:?}");
+            assert!(ts_gql[0].cross_language, "{ts_gql:?}");
+            assert_eq!(ts_gql[0].start.name, "resolveBillingInvoice");
+            assert_eq!(ts_gql[0].steps[0].to.name, "Query::billingInvoice");
+            assert_eq!(ts_gql[0].steps[0].to.kind, "query");
+            assert_eq!(ts_gql[0].steps[1].to.name, "BillingInvoice");
+            assert_eq!(ts_gql[0].end.name, "Currency");
+            assert_eq!(ts_gql[0].end.language, Some("GraphQL"));
+
+            // TS repo -> .prisma model -> related model
+            let ts_prisma = trace_query("how does loadPurchaseLedger connect to AccountHolder?");
+            assert!(!ts_prisma.is_empty(), "expected TS -> Prisma model path");
+            assert!(ts_prisma[0].directed, "{ts_prisma:?}");
+            assert!(ts_prisma[0].cross_language, "{ts_prisma:?}");
+            assert_eq!(ts_prisma[0].start.name, "loadPurchaseLedger");
+            assert_eq!(ts_prisma[0].steps[0].to.name, "PurchaseLedger");
+            assert_eq!(ts_prisma[0].steps[0].to.kind, "model");
+            assert_eq!(ts_prisma[0].end.name, "AccountHolder");
+            assert_eq!(ts_prisma[0].end.language, Some("Prisma"));
+        }
     }
 }
