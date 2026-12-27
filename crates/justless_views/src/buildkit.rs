@@ -61,7 +61,7 @@ static COMPOSE_SERVICE_BUILT: LazyLock<Regex> = LazyLock::new(|| {
 /// Classic Docker / Podman step header:
 /// `Step 1/8 : FROM node:20-alpine` or `[1/2] STEP 1/5: FROM rust:1.83`.
 static CLASSIC_STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\[\d+/\d+\]\s+)?(?i:step)\s+(\d+)/(\d+)\s*:\s*(.+?)\s*$")
+    Regex::new(r"^(?:\[(\d+/\d+)\]\s+)?(?i:step)\s+(\d+)/(\d+)\s*:\s*(.+?)\s*$")
         .expect("classic docker step")
 });
 
@@ -574,6 +574,7 @@ struct Step<'a> {
     id: u32,
     classic_label: Option<String>,
     header: String,
+    platform: Option<String>,
     service: Option<String>,
     kind: StepKind,
     status: StepStatus,
@@ -645,6 +646,7 @@ struct ParsedBuild<'a> {
     images: Vec<ExportedImage>,
     warnings: Vec<BuildWarning>,
     services: Vec<String>,
+    platforms: Vec<String>,
     wall_duration_secs: Option<f64>,
     fatal_lines: Vec<FatalLine>,
     unmatched_dockerfile: Option<DockerfileSnippet>,
@@ -924,6 +926,7 @@ fn parse_buildkit<'a>(
                         id,
                         classic_label: None,
                         header: String::new(),
+                        platform: None,
                         service: None,
                         kind: StepKind::StageStep,
                         status: StepStatus::Running,
@@ -950,7 +953,12 @@ fn parse_buildkit<'a>(
                     } else {
                         parse_duration_secs(dur_str)
                     };
-                    if !matches!(steps[idx].status, StepStatus::Error { .. }) {
+                    // Newer BuildKit/Buildx emits `#N DONE 0.0s` right after `#N CACHED`;
+                    // keep `Cached` intact alongside `Error`.
+                    if !matches!(
+                        steps[idx].status,
+                        StepStatus::Error { .. } | StepStatus::Cached
+                    ) {
                         steps[idx].status = StepStatus::Done(dur);
                     }
                 } else if let Some(err_msg) = rest.strip_prefix("ERROR:") {
@@ -975,6 +983,7 @@ fn parse_buildkit<'a>(
                 } else if steps[idx].header.is_empty() && !is_bk_metadata_subline(rest) {
                     let header = rest.trim().to_owned();
                     let (kind, confirmed_svc) = classify_bk_header(&header);
+                    let (platform, _) = extract_platform_and_canonical_header(&header);
                     if let Some(svc) = confirmed_svc {
                         is_compose = true;
                         if confirmed_service_set.insert(svc.clone()) {
@@ -982,6 +991,7 @@ fn parse_buildkit<'a>(
                         }
                         steps[idx].service = Some(svc);
                     }
+                    steps[idx].platform = platform;
                     steps[idx].kind = kind;
                     steps[idx].header = header;
                 } else {
@@ -1116,7 +1126,11 @@ fn parse_buildkit<'a>(
             let step = &mut steps[idx];
             if step.header.is_empty() && !block.header.is_empty() {
                 let (kind, svc) = classify_bk_header(&block.header);
+                let (platform, _) = extract_platform_and_canonical_header(&block.header);
                 step.kind = kind;
+                if step.platform.is_none() {
+                    step.platform = platform;
+                }
                 if step.service.is_none() {
                     step.service = svc;
                 }
@@ -1163,10 +1177,12 @@ fn parse_buildkit<'a>(
                 .lines
                 .last()
                 .map_or((StreamKind::Stderr, 1), |l| (l.stream, l.line_no));
+            let (platform, _) = extract_platform_and_canonical_header(&block.header);
             steps.push(Step {
                 id: 0,
                 classic_label: None,
                 header: block.header,
+                platform,
                 service: None,
                 kind: StepKind::Run,
                 status: StepStatus::Error {
@@ -1217,8 +1233,20 @@ fn parse_buildkit<'a>(
         images.extend(standalone_images);
     }
 
+    let mut platforms: Vec<String> = Vec::new();
+    let mut platform_seen: HashSet<String> = HashSet::new();
+    for step in &steps {
+        if let Some(p) = &step.platform
+            && platform_seen.insert(p.clone())
+        {
+            platforms.push(p.clone());
+        }
+    }
+
     let tool_label = if is_compose || confirmed_services.len() > 1 {
         "docker compose build"
+    } else if platforms.len() > 1 {
+        "docker buildx build"
     } else {
         "docker build"
     };
@@ -1230,6 +1258,7 @@ fn parse_buildkit<'a>(
         images,
         warnings,
         services: confirmed_services,
+        platforms,
         wall_duration_secs,
         fatal_lines,
         unmatched_dockerfile,
@@ -1493,6 +1522,38 @@ fn is_platform_token(tok: &str) -> bool {
         || tok.starts_with("freebsd/")
 }
 
+/// Extract the platform token (if any) from a BuildKit bracket header such as
+/// `[linux/amd64 builder 4/6] RUN cargo build` and return `(platform, canonical_header)`
+/// with the platform token stripped so identical cross-platform steps can be deduplicated.
+fn extract_platform_and_canonical_header(header: &str) -> (Option<String>, String) {
+    let Some(after_open) = header.strip_prefix('[') else {
+        return (None, header.to_owned());
+    };
+    let Some((inside, after_close)) = after_open.split_once(']') else {
+        return (None, header.to_owned());
+    };
+    let mut platform = None;
+    let mut kept = Vec::new();
+    for tok in inside.split_whitespace() {
+        if platform.is_none() && is_platform_token(tok) {
+            platform = Some(tok.to_owned());
+        } else {
+            kept.push(tok);
+        }
+    }
+    match platform {
+        Some(plat) => {
+            let canon = if kept.is_empty() {
+                after_close.trim_start().to_owned()
+            } else {
+                format!("[{}]{after_close}", kept.join(" "))
+            };
+            (Some(plat), canon)
+        }
+        None => (None, header.to_owned()),
+    }
+}
+
 fn first_bracket_token(header: &str) -> Option<&str> {
     let inside = header.strip_prefix('[')?.split_once(']')?.0;
     let tok = inside.split_whitespace().next()?;
@@ -1508,7 +1569,10 @@ fn observe_bk_export_line(
     line_no: usize,
     images_by_step: &mut BTreeMap<u32, ExportedImage>,
 ) {
-    if let Some(after) = rest.strip_prefix("writing image ") {
+    if let Some(after) = rest
+        .strip_prefix("writing image ")
+        .or_else(|| rest.strip_prefix("exporting manifest list "))
+    {
         let digest = after.split_whitespace().next().unwrap_or("").trim();
         if !digest.is_empty() {
             let entry = images_by_step
@@ -1520,6 +1584,22 @@ fn observe_bk_export_line(
                     range: MultiRange::default(),
                 });
             entry.digest = Some(digest.to_owned());
+            entry.range.record(stream, line_no);
+        }
+    } else if let Some(after) = rest.strip_prefix("exporting manifest ") {
+        let digest = after.split_whitespace().next().unwrap_or("").trim();
+        if digest.starts_with("sha256:") {
+            let entry = images_by_step
+                .entry(step_id)
+                .or_insert_with(|| ExportedImage {
+                    service: service.map(str::to_owned),
+                    names: Vec::new(),
+                    digest: None,
+                    range: MultiRange::default(),
+                });
+            if entry.digest.is_none() {
+                entry.digest = Some(digest.to_owned());
+            }
             entry.range.record(stream, line_no);
         }
     } else if let Some(after) = rest
@@ -1732,7 +1812,7 @@ fn parse_classic<'a>(
             }
 
             if let Some(caps) = CLASSIC_STEP.captures(trimmed) {
-                let instruction = caps[3].trim();
+                let instruction = caps[4].trim();
                 if starts_with_dockerfile_instruction(instruction) {
                     saw_any_step = true;
                     if trimmed.starts_with("STEP ") || trimmed.starts_with('[') {
@@ -1744,9 +1824,12 @@ fn parse_classic<'a>(
                     {
                         prev.status = StepStatus::Done(None);
                     }
-                    let num: u32 = caps[1].parse().unwrap_or(0);
-                    let total = &caps[2];
-                    let label = format!("Step {num}/{total}");
+                    let num: u32 = caps[2].parse().unwrap_or(0);
+                    let total = &caps[3];
+                    let label = match caps.get(1) {
+                        Some(stage) => format!("[{}] Step {num}/{total}", stage.as_str()),
+                        None => format!("Step {num}/{total}"),
+                    };
                     let kind = if instruction
                         .split_whitespace()
                         .next()
@@ -1762,6 +1845,7 @@ fn parse_classic<'a>(
                         id: num,
                         classic_label: Some(label),
                         header: instruction.to_owned(),
+                        platform: None,
                         service: None,
                         kind,
                         status: StepStatus::Running,
@@ -1932,6 +2016,7 @@ fn parse_classic<'a>(
         images,
         warnings,
         services: Vec::new(),
+        platforms: Vec::new(),
         wall_duration_secs: None,
         fatal_lines,
         unmatched_dockerfile: None,
@@ -1951,7 +2036,7 @@ fn count_classic_signals(lines: &[(StreamKind, usize, Cow<'_, str>)]) -> Classic
     for (_, _, line) in lines {
         let trimmed = line.trim();
         if let Some(caps) = CLASSIC_STEP.captures(trimmed)
-            && starts_with_dockerfile_instruction(caps[3].trim())
+            && starts_with_dockerfile_instruction(caps[4].trim())
         {
             counts.step_headers += 1;
         } else if trimmed == "---> Using cache"
@@ -2013,28 +2098,25 @@ fn render_clean(parsed: &ParsedBuild<'_>, budget: usize) -> Option<String> {
     let collapsed_line = build_clean_collapsed_line(&parsed.steps);
     let collapsed_reserve = collapsed_line.as_ref().map_or(0, String::len);
 
-    // 4. Non-trivial RUN / output-producing step summaries.
-    let notable: Vec<&Step<'_>> = parsed
-        .steps
-        .iter()
-        .filter(|s| is_notable_clean_step(s))
-        .collect();
+    // 4. Non-trivial RUN / output-producing step summaries (deduplicating identical
+    //    multi-platform steps such as `linux/amd64` + `linux/arm64`).
+    let notable_groups = group_clean_multiplatform_steps(&parsed.steps);
 
-    if !notable.is_empty() {
+    if !notable_groups.is_empty() {
         let steps_budget = budget.saturating_sub(collapsed_reserve);
         let heading = "Steps:\n";
         if out.len() + heading.len() <= steps_budget {
             let mut section = String::from(heading);
             let mut shown = 0usize;
-            for (idx, step) in notable.iter().enumerate() {
-                let remaining = notable.len() - idx - 1;
+            for (idx, group) in notable_groups.iter().enumerate() {
+                let remaining = notable_groups.len() - idx - 1;
                 let overflow_reserve = if remaining > 0 { 36 } else { 0 };
-                let line = format_clean_step_line(step);
+                let line = format_clean_step_group(group);
                 if out.len() + section.len() + line.len() + overflow_reserve <= steps_budget {
                     section.push_str(&line);
                     shown += 1;
                 } else {
-                    let hidden = notable.len() - shown;
+                    let hidden = notable_groups.len() - shown;
                     let note = format!("  … +{hidden} more step(s)\n");
                     if out.len() + section.len() + note.len() <= steps_budget {
                         section.push_str(&note);
@@ -2104,10 +2186,12 @@ fn render_failed(
         .filter(|l| out.len() + l.len() + 260 <= budget)
         .map_or(0, String::len);
 
-    // 1. Failing step(s) FIRST — budget-protected above everything else.
+    // 1. Failing step(s) FIRST — budget-protected above everything else,
+    //    deduplicating multi-platform steps that failed with the exact same error.
+    let fail_groups = group_failed_multiplatform_steps(&failing);
     let fail_total_budget = budget.saturating_sub(prior_reserve);
-    let fail_count = failing.len().max(1);
-    for (idx, step) in failing.iter().enumerate() {
+    let fail_count = fail_groups.len().max(1);
+    for (idx, group) in fail_groups.iter().enumerate() {
         let remaining_steps = fail_count - idx;
         let remaining_budget = fail_total_budget.saturating_sub(out.len());
         if remaining_budget == 0 {
@@ -2118,7 +2202,7 @@ fn render_failed(
         } else {
             remaining_budget / remaining_steps
         };
-        let block = format_failing_step(step, step_budget);
+        let block = format_failing_step_group(group, step_budget);
         if out.len() + block.len() <= budget {
             out.push_str(&block);
         }
@@ -2180,6 +2264,18 @@ fn build_header_prefix(parsed: &ParsedBuild<'_>) -> String {
         let _ = write!(prefix, " ({n} {noun}: {}", shown.join(", "));
         if n > 5 {
             let _ = write!(prefix, ", +{} more", n - 5);
+        }
+        prefix.push(')');
+    } else if parsed.platforms.len() > 1 {
+        let shown: Vec<&str> = parsed
+            .platforms
+            .iter()
+            .take(4)
+            .map(String::as_str)
+            .collect();
+        let _ = write!(prefix, " ({}", shown.join(", "));
+        if parsed.platforms.len() > 4 {
+            let _ = write!(prefix, ", +{} more", parsed.platforms.len() - 4);
         }
         prefix.push(')');
     }
@@ -2281,6 +2377,202 @@ fn is_notable_clean_step(step: &Step<'_>) -> bool {
         return false;
     }
     step.kind == StepKind::Run || !step.output.is_empty()
+}
+
+fn group_clean_multiplatform_steps<'a>(steps: &'a [Step<'a>]) -> Vec<Vec<&'a Step<'a>>> {
+    let mut groups: Vec<Vec<&'a Step<'a>>> = Vec::new();
+    let mut key_to_group: BTreeMap<(Option<&'a str>, String), usize> = BTreeMap::new();
+    for step in steps {
+        if !is_notable_clean_step(step) {
+            continue;
+        }
+        if step.platform.is_some() {
+            let (_, canon) = extract_platform_and_canonical_header(&step.header);
+            let key = (step.service.as_deref(), canon);
+            if let Some(&gidx) = key_to_group.get(&key) {
+                groups[gidx].push(step);
+                continue;
+            }
+            key_to_group.insert(key, groups.len());
+        }
+        groups.push(vec![step]);
+    }
+    groups
+}
+
+fn format_clean_step_group(group: &[&Step<'_>]) -> String {
+    if group.len() == 1 {
+        return format_clean_step_line(group[0]);
+    }
+    let ids: Vec<String> = group.iter().map(|s| s.display_id()).collect();
+    let (_, canon) = extract_platform_and_canonical_header(&group[0].header);
+    let mut platforms: Vec<&str> = Vec::new();
+    let mut range = MultiRange::default();
+    let mut max_dur: Option<f64> = None;
+    let mut total_lines = 0usize;
+    for s in group {
+        if let Some(p) = s.platform.as_deref()
+            && !platforms.contains(&p)
+        {
+            platforms.push(p);
+        }
+        range.merge(&s.range);
+        if let Some(d) = s.duration_secs() {
+            max_dur = Some(max_dur.map_or(d, |cur| cur.max(d)));
+        }
+        total_lines += s.output.len();
+    }
+    let mut line = format!(
+        "  {} {} ({})",
+        ids.join(","),
+        truncate_utf8_cow(&canon, MAX_STEP_HEADER_BYTES),
+        platforms.join(", ")
+    );
+    if let Some(d) = max_dur {
+        let _ = write!(line, " · max {}", format_duration_secs(d));
+    }
+    if total_lines > 0 {
+        let noun = if total_lines == 1 { "line" } else { "lines" };
+        let _ = write!(line, " ({total_lines} {noun})");
+    }
+    if !range.is_empty() {
+        let _ = write!(line, " {}", range.fmt_bracketed());
+    }
+    line.push('\n');
+    line
+}
+
+fn failing_error_signature(step: &Step<'_>) -> (String, Vec<String>) {
+    let err_msg = match &step.status {
+        StepStatus::Error { message, .. } => message.trim().to_owned(),
+        _ => String::new(),
+    };
+    let mut sig_lines: Vec<String> = step
+        .output
+        .iter()
+        .filter(|l| STEP_ERROR_ANCHOR.is_match(&l.text))
+        .take(6)
+        .map(|l| l.text.trim().to_owned())
+        .collect();
+    if sig_lines.is_empty() {
+        sig_lines = step
+            .output
+            .iter()
+            .rev()
+            .filter(|l| !l.text.trim().is_empty())
+            .take(4)
+            .map(|l| l.text.trim().to_owned())
+            .collect();
+    }
+    (err_msg, sig_lines)
+}
+
+#[derive(PartialEq, Eq)]
+struct FailedStepKey<'a> {
+    service: Option<&'a str>,
+    canonical_header: String,
+    error_message: String,
+    anchor_lines: Vec<String>,
+}
+
+fn group_failed_multiplatform_steps<'a>(failing: &[&'a Step<'a>]) -> Vec<Vec<&'a Step<'a>>> {
+    let mut groups: Vec<Vec<&'a Step<'a>>> = Vec::new();
+    let mut keys: Vec<Option<FailedStepKey<'a>>> = Vec::new();
+    for &step in failing {
+        if step.platform.is_some() {
+            let (_, canonical_header) = extract_platform_and_canonical_header(&step.header);
+            let (error_message, anchor_lines) = failing_error_signature(step);
+            let key = FailedStepKey {
+                service: step.service.as_deref(),
+                canonical_header,
+                error_message,
+                anchor_lines,
+            };
+            if let Some(pos) = keys.iter().position(|k| k.as_ref() == Some(&key)) {
+                groups[pos].push(step);
+                continue;
+            }
+            keys.push(Some(key));
+            groups.push(vec![step]);
+        } else {
+            keys.push(None);
+            groups.push(vec![step]);
+        }
+    }
+    groups
+}
+
+fn format_failing_step_group(group: &[&Step<'_>], budget: usize) -> String {
+    if group.len() == 1 {
+        return format_failing_step(group[0], budget);
+    }
+    let primary = group[0];
+    let ids: Vec<String> = group.iter().map(|s| s.display_id()).collect();
+    let (_, canon) = extract_platform_and_canonical_header(&primary.header);
+    let mut platforms: Vec<&str> = Vec::new();
+    let mut merged_range = MultiRange::default();
+    for s in group {
+        if let Some(p) = s.platform.as_deref()
+            && !platforms.contains(&p)
+        {
+            platforms.push(p);
+        }
+        merged_range.merge(&s.range);
+    }
+    let mut out = String::new();
+    let ptr = if merged_range.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", merged_range.fmt_bracketed())
+    };
+    let plat_suffix = format!(" ({})", platforms.join(", "));
+    let head_prefix = format!("Failed: {} ", ids.join(","));
+    let head_max = budget
+        .saturating_sub(head_prefix.len() + plat_suffix.len() + ptr.len() + 1)
+        .min(MAX_STEP_HEADER_BYTES);
+    let head = format!(
+        "{head_prefix}{}{plat_suffix}{ptr}\n",
+        truncate_utf8_cow(&canon, head_max)
+    );
+    if head.len() > budget {
+        return String::new();
+    }
+    out.push_str(&head);
+
+    if let Some(snippet) = group.iter().find_map(|s| s.dockerfile.as_ref()) {
+        let line = format_dockerfile_snippet(snippet);
+        if out.len() + line.len() <= budget {
+            out.push_str(&line);
+        }
+    }
+    if let StepStatus::Error {
+        message,
+        stream,
+        line_no,
+    } = &primary.status
+    {
+        let err_ptr = StreamRangeTag::single(stream.name(), *line_no);
+        let err_prefix = "  ERROR: ";
+        let err_avail = budget
+            .saturating_sub(out.len() + err_prefix.len() + err_ptr.display_len() + 2)
+            .min(MAX_ERROR_LINE_BYTES);
+        if err_avail >= 16 {
+            let err_line = format!(
+                "{err_prefix}{} {err_ptr}\n",
+                truncate_utf8_cow(message, err_avail)
+            );
+            if out.len() + err_line.len() <= budget {
+                out.push_str(&err_line);
+            }
+        }
+    }
+    if !primary.output.is_empty() {
+        let remaining = budget.saturating_sub(out.len());
+        if remaining >= 32 {
+            out.push_str(&select_failing_output(&primary.output, remaining));
+        }
+    }
+    out
 }
 
 fn format_clean_step_line(step: &Step<'_>) -> String {
@@ -2565,6 +2857,20 @@ fn select_failing_output(lines: &[StepOutputLine<'_>], budget: usize) -> String 
         return String::new();
     }
 
+    // Error-stage full log pinning: when the failing step is compact (<=24 lines),
+    // has no multi-line package/compiler progress flood, and fits completely in budget,
+    // keep every line verbatim with its exact archive span pointer.
+    let noise_lines = lines
+        .iter()
+        .filter(|l| is_build_progress_noise(l.text.trim()))
+        .count();
+    if n <= 24
+        && noise_lines < 4
+        && let Some(full) = render_selected_lines(lines, &vec![true; n], budget)
+    {
+        return full;
+    }
+
     // Identify error anchor indices and their workspace relevance.
     let mut anchors: Vec<(usize, bool)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -2700,6 +3006,13 @@ fn is_build_progress_noise(trimmed: &str) -> bool {
         "Fresh ",
         "Collecting ",
         "Get:",
+        "npm http fetch ",
+        "Unpacking ",
+        "Preparing to unpack ",
+        "Setting up ",
+        "Selecting previously unselected ",
+        "fetch http",
+        "Installing ",
     ]
     .iter()
     .any(|p| trimmed.starts_with(p))
@@ -3730,5 +4043,252 @@ mod tests {
             "{plain_out}"
         );
         assert_eq!(plain_out.matches("error[E0308]").count(), 1, "{plain_out}");
+    }
+
+    #[test]
+    fn multiplatform_buildx_deduplicates_clean_steps_preserves_cached_done_and_manifest_list() {
+        let mut stderr = String::new();
+        stderr.push_str("#0 building with \"multiarch\" instance using docker-container driver\n");
+        stderr.push_str("#1 [internal] load build definition from Dockerfile\n");
+        stderr.push_str("#1 DONE 0.0s\n");
+        stderr.push_str("#2 [internal] load metadata for docker.io/library/rust:1.91-slim\n");
+        stderr.push_str("#2 DONE 0.5s\n");
+        // Newer Buildx prints `#N DONE 0.0s` right after `#N CACHED` — must stay counted as cached!
+        stderr.push_str("#3 [linux/amd64 builder 1/4] FROM docker.io/library/rust:1.91-slim\n");
+        stderr.push_str("#3 CACHED\n");
+        stderr.push_str("#3 DONE 0.0s\n");
+        stderr.push_str("#4 [linux/arm64 builder 1/4] FROM docker.io/library/rust:1.91-slim\n");
+        stderr.push_str("#4 CACHED\n");
+        stderr.push_str("#4 DONE 0.0s\n");
+        stderr.push_str("#5 [linux/amd64 builder 2/4] WORKDIR /app\n");
+        stderr.push_str("#5 CACHED\n");
+        stderr.push_str("#6 [linux/arm64 builder 2/4] WORKDIR /app\n");
+        stderr.push_str("#6 CACHED\n");
+        stderr.push_str("#7 [linux/amd64 builder 3/4] COPY . .\n");
+        stderr.push_str("#7 DONE 0.2s\n");
+        stderr.push_str("#8 [linux/arm64 builder 3/4] COPY . .\n");
+        stderr.push_str("#8 DONE 0.2s\n");
+        stderr.push_str("#9 [linux/amd64 builder 4/4] RUN cargo build --release\n");
+        stderr.push_str("#10 [linux/arm64 builder 4/4] RUN cargo build --release\n");
+        for i in 0..80 {
+            let _ = writeln!(
+                stderr,
+                "#9 {:.3}    Compiling dep-{i:03} v1.0.0",
+                0.2 + i as f64 * 0.05
+            );
+            let _ = writeln!(
+                stderr,
+                "#10 {:.3}    Compiling dep-{i:03} v1.0.0",
+                0.2 + i as f64 * 0.07
+            );
+        }
+        stderr.push_str("#9 DONE 18.4s\n");
+        stderr.push_str("#10 DONE 24.1s\n");
+        stderr.push_str("#11 exporting to image\n");
+        stderr.push_str("#11 exporting layers 2.1s done\n");
+        stderr.push_str("#11 exporting manifest sha256:1111111111111111111111111111111111111111111111111111111111111111 done\n");
+        stderr.push_str("#11 exporting manifest sha256:2222222222222222222222222222222222222222222222222222222222222222 done\n");
+        stderr.push_str("#11 exporting manifest list sha256:9999999999999999999999999999999999999999999999999999999999999999 done\n");
+        stderr.push_str("#11 naming to docker.io/library/myapp:latest done\n");
+        stderr.push_str("#11 DONE 3.2s\n");
+
+        let report = format_for_command(
+            &[
+                "docker",
+                "buildx",
+                "build",
+                "--platform",
+                "linux/amd64,linux/arm64",
+                ".",
+            ],
+            "",
+            &stderr,
+            Some(0),
+            4096,
+        )
+        .expect("compacts multiplatform buildx");
+        eprintln!(
+            "metric: buildkit multiplatform clean: {} -> {} bytes ({:.1}% cut)",
+            stderr.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / stderr.len() as f64)
+        );
+        assert!(report.len() * 10 < stderr.len(), "{report}");
+        assert_all_pointers_valid(&report, "", &stderr);
+        // Header lists both platforms and accurately counts all 4 CACHED steps (despite `#3/#4 DONE 0.0s`).
+        assert!(
+            report.contains("docker buildx build (linux/amd64, linux/arm64): 11 steps (4 cached, 5 ran, 2 internal)"),
+            "{report}"
+        );
+        // Manifest list digest (preferred over per-arch manifest) preserved.
+        assert!(
+            report.contains("Image: docker.io/library/myapp:latest (sha256:9999999999999999999999999999999999999999999999999999999999999999)"),
+            "{report}"
+        );
+        // Identical multi-platform RUN steps deduplicated into 1 line with both IDs & platforms.
+        assert!(
+            report.contains("#9,#10 [builder 4/4] RUN cargo build --release (linux/amd64, linux/arm64) · max 24.1s (160 lines)"),
+            "{report}"
+        );
+        assert_eq!(
+            report.matches("RUN cargo build --release").count(),
+            1,
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn multiplatform_failing_build_dedups_identical_errors_and_keeps_divergent_errors() {
+        // 1. Identical failure on both `linux/amd64` and `linux/arm64` collapses into 1 pinned block.
+        let mut same = String::new();
+        same.push_str("#1 [internal] load build definition from Dockerfile\n#1 DONE 0.0s\n");
+        same.push_str("#2 [linux/amd64 builder 1/2] FROM rust:1.91-slim\n#2 CACHED\n");
+        same.push_str("#3 [linux/arm64 builder 1/2] FROM rust:1.91-slim\n#3 CACHED\n");
+        same.push_str("#4 [linux/amd64 builder 2/2] RUN cargo build --release\n");
+        same.push_str("#5 [linux/arm64 builder 2/2] RUN cargo build --release\n");
+        for i in 0..40 {
+            let _ = writeln!(
+                same,
+                "#4 {:.3}    Compiling dep-{i:02} v1.0.0",
+                0.1 + i as f64 * 0.04
+            );
+            let _ = writeln!(
+                same,
+                "#5 {:.3}    Compiling dep-{i:02} v1.0.0",
+                0.1 + i as f64 * 0.05
+            );
+        }
+        same.push_str("#4 2.100 error[E0308]: mismatched types\n#4 2.100   --> src/lib.rs:10:5\n");
+        same.push_str("#4 ERROR: process \"/bin/sh -c cargo build --release\" did not complete successfully: exit code: 101\n");
+        same.push_str("#5 2.400 error[E0308]: mismatched types\n#5 2.400   --> src/lib.rs:10:5\n");
+        same.push_str("#5 ERROR: process \"/bin/sh -c cargo build --release\" did not complete successfully: exit code: 101\n");
+
+        let report =
+            format("", &same, Some(1), 4096).expect("compacts identical multiplatform failure");
+        eprintln!(
+            "metric: buildkit multiplatform failed dedup: {} -> {} bytes ({:.1}% cut)",
+            same.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / same.len() as f64)
+        );
+        assert_all_pointers_valid(&report, "", &same);
+        assert!(
+            report.contains(
+                "Failed: #4,#5 [builder 2/2] RUN cargo build --release (linux/amd64, linux/arm64)"
+            ),
+            "{report}"
+        );
+        assert_eq!(
+            report.matches("error[E0308]: mismatched types").count(),
+            1,
+            "{report}"
+        );
+
+        // 2. Divergent architecture-specific errors keep BOTH platforms separate.
+        let mut diff = String::new();
+        diff.push_str("#1 [internal] load build definition from Dockerfile\n#1 DONE 0.0s\n");
+        diff.push_str("#2 [linux/amd64 builder 1/2] FROM rust:1.91-slim\n#2 CACHED\n");
+        diff.push_str("#3 [linux/arm64 builder 1/2] FROM rust:1.91-slim\n#3 CACHED\n");
+        diff.push_str("#4 [linux/amd64 builder 2/2] RUN cargo build --release\n");
+        diff.push_str("#5 [linux/arm64 builder 2/2] RUN cargo build --release\n");
+        for i in 0..30 {
+            let _ = writeln!(
+                diff,
+                "#4 {:.3}    Compiling dep-{i:02} v1.0.0",
+                0.1 + i as f64 * 0.04
+            );
+            let _ = writeln!(
+                diff,
+                "#5 {:.3}    Compiling dep-{i:02} v1.0.0",
+                0.1 + i as f64 * 0.05
+            );
+        }
+        diff.push_str("#4 2.100 error[E0425]: cannot find value `avx2_step` in this scope\n");
+        diff.push_str("#4 ERROR: process \"/bin/sh -c cargo build --release\" did not complete successfully: exit code: 101\n");
+        diff.push_str("#5 2.400 error[E0425]: cannot find value `neon_step` in this scope\n");
+        diff.push_str("#5 ERROR: process \"/bin/sh -c cargo build --release\" did not complete successfully: exit code: 101\n");
+
+        let diff_report =
+            format("", &diff, Some(1), 4096).expect("compacts divergent multiplatform failure");
+        assert_all_pointers_valid(&diff_report, "", &diff);
+        assert!(
+            diff_report.contains("Failed: #4 [linux/amd64 builder 2/2]"),
+            "{diff_report}"
+        );
+        assert!(
+            diff_report.contains("Failed: #5 [linux/arm64 builder 2/2]"),
+            "{diff_report}"
+        );
+        assert!(diff_report.contains("avx2_step"), "{diff_report}");
+        assert!(diff_report.contains("neon_step"), "{diff_report}");
+    }
+
+    #[test]
+    fn compact_failing_stage_pins_full_log_and_multistage_podman_preserves_stage_index() {
+        // Short failing step without noisy package/compiler chatter pins every line verbatim.
+        let mut stderr = String::new();
+        stderr.push_str("#1 [internal] load build definition from Dockerfile\n#1 DONE 0.0s\n");
+        for step in 2..=11 {
+            let _ = writeln!(
+                stderr,
+                "#{step} [stage {}/10] COPY file-{step} /app/",
+                step - 1
+            );
+            let _ = writeln!(stderr, "#{step} CACHED");
+        }
+        stderr.push_str("#12 [stage 10/10] RUN ./scripts/verify-schema.sh\n");
+        stderr.push_str("#12 0.100 Checking schema v4 compatibility...\n");
+        stderr.push_str("#12 0.120 Loading migrations/004_orders.sql\n");
+        stderr.push_str("#12 0.150 Comparing column types against snapshot\n");
+        stderr.push_str("#12 0.210 ERROR: column `orders.total_cents` changed from INT to TEXT\n");
+        stderr.push_str("#12 0.211 Hint: add an explicit cast migration\n");
+        stderr.push_str("#12 ERROR: process \"/bin/sh -c ./scripts/verify-schema.sh\" did not complete successfully: exit code: 1\n");
+
+        let report = format("", &stderr, Some(1), 4096).expect("compacts failing stage");
+        assert_all_pointers_valid(&report, "", &stderr);
+        assert!(
+            report.contains("Checking schema v4 compatibility..."),
+            "{report}"
+        );
+        assert!(
+            report.contains("Loading migrations/004_orders.sql"),
+            "{report}"
+        );
+        assert!(
+            report.contains("column `orders.total_cents` changed from INT to TEXT"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Hint: add an explicit cast migration"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("lines omitted"),
+            "short clean error stage should be pinned in full:\n{report}"
+        );
+
+        // Multi-stage Podman preserves `[1/2]` / `[2/2]` stage labels.
+        let mut podman = String::new();
+        podman.push_str("[1/2] STEP 1/3: FROM rust:1.91-slim AS builder\n");
+        podman.push_str("[1/2] STEP 2/3: COPY . .\n--> 111111111111\n");
+        podman.push_str("[1/2] STEP 3/3: RUN cargo build --release\n");
+        for i in 0..35 {
+            let _ = writeln!(podman, "   Compiling dep-{i:02} v1.0.0");
+        }
+        podman.push_str("--> 222222222222\n");
+        podman
+            .push_str("[2/2] STEP 1/2: FROM debian:bookworm-slim\n--> Using cache 333333333333\n");
+        podman.push_str(
+            "[2/2] STEP 2/2: COPY --from=builder /app/bin /usr/local/bin/app\n--> 444444444444\n",
+        );
+        podman.push_str("COMMIT localhost/app:v2\n");
+        podman.push_str("Successfully tagged localhost/app:v2\n");
+
+        let pod_report = format(&podman, "", Some(0), 4096).expect("compacts multistage podman");
+        assert_all_pointers_valid(&pod_report, &podman, "");
+        assert!(
+            pod_report.contains("[1/2] Step 3/3 RUN cargo build --release"),
+            "{pod_report}"
+        );
     }
 }

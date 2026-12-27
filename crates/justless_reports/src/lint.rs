@@ -76,6 +76,11 @@ pub enum Tool {
     Semgrep,
     HelmLint,
     CargoDeny,
+    Oxlint,
+    Trivy,
+    Checkov,
+    Detekt,
+    Gitleaks,
 }
 
 impl Tool {
@@ -98,6 +103,11 @@ impl Tool {
         Self::Semgrep,
         Self::HelmLint,
         Self::CargoDeny,
+        Self::Oxlint,
+        Self::Trivy,
+        Self::Checkov,
+        Self::Detekt,
+        Self::Gitleaks,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -120,6 +130,11 @@ impl Tool {
             "semgrep" => Some(Self::Semgrep),
             "helm-lint" | "helm lint" => Some(Self::HelmLint),
             "cargo-deny" | "cargo deny" | "cargo deny check" => Some(Self::CargoDeny),
+            "oxlint" => Some(Self::Oxlint),
+            "trivy" | "trivy fs" | "trivy config" | "trivy repo" => Some(Self::Trivy),
+            "checkov" => Some(Self::Checkov),
+            "detekt" => Some(Self::Detekt),
+            "gitleaks" | "gitleaks detect" | "gitleaks protect" => Some(Self::Gitleaks),
             _ => None,
         }
     }
@@ -144,13 +159,18 @@ impl Tool {
             Self::Semgrep => "semgrep",
             Self::HelmLint => "helm-lint",
             Self::CargoDeny => "cargo-deny",
+            Self::Oxlint => "oxlint",
+            Self::Trivy => "trivy",
+            Self::Checkov => "checkov",
+            Self::Detekt => "detekt",
+            Self::Gitleaks => "gitleaks",
         }
     }
 }
 
-/// Match display-oriented Wave-6 ecosystem linters routed via `known::ROUTED`
-/// (shared with `justless_analytics::filters_cli` so `filters show` stays in
-/// lockstep with `justless_state::capture`).
+/// Match display-oriented ecosystem linters and security scanners routed via
+/// `known::ROUTED` (shared with `justless_analytics::filters_cli` so `filters show`
+/// stays in lockstep with `justless_state::capture`).
 pub fn known_tool_for_words(words: &[&str]) -> Option<Tool> {
     let owned = justless_shell::wrappers::effective(words);
     let refs: Vec<&str> = match &owned {
@@ -160,27 +180,41 @@ pub fn known_tool_for_words(words: &[&str]) -> Option<Tool> {
     let tool = justless_shell::filters::unwrap_tool(&refs);
     let (&program, args) = tool.split_first()?;
     let base = justless_core::view_util::program_name(program);
-    if justless_core::view_util::has_non_human_lint_flag(args, false) {
-        return None;
-    }
     match (base, args) {
-        ("phpstan", ["analyse" | "analyze", ..]) => Some(Tool::Phpstan),
-        ("clang-tidy", _) => Some(Tool::ClangTidy),
-        ("cppcheck", _) => Some(Tool::Cppcheck),
-        ("yamllint", _) => Some(Tool::Yamllint),
-        ("markdownlint" | "markdownlint-cli2", _) => Some(Tool::Markdownlint),
-        ("sqlfluff", ["lint", ..]) => Some(Tool::Sqlfluff),
-        ("ktlint", _) => Some(Tool::Ktlint),
-        ("stylelint", _) => Some(Tool::Stylelint),
-        ("deno", ["lint" | "check", ..]) => Some(Tool::Deno),
-        ("ansible-lint", _) => Some(Tool::AnsibleLint),
-        ("actionlint", _) => Some(Tool::Actionlint),
-        ("mix", ["credo", ..]) => Some(Tool::Credo),
-        ("dart" | "flutter", ["analyze", tail @ ..]) => {
-            (!justless_core::view_util::has_non_human_lint_flag(tail, true))
-                .then_some(Tool::DartAnalyze)
+        ("trivy", _) => justless_shell::known::is_trivy_display_args(args).then_some(Tool::Trivy),
+        ("checkov", _) => {
+            justless_shell::known::is_checkov_display_args(args).then_some(Tool::Checkov)
         }
-        _ => None,
+        ("detekt", _) => {
+            justless_shell::known::is_detekt_display_args(args).then_some(Tool::Detekt)
+        }
+        ("gitleaks", _) => {
+            justless_shell::known::is_gitleaks_display_args(args).then_some(Tool::Gitleaks)
+        }
+        _ => {
+            if justless_core::view_util::has_non_human_lint_flag(args, false) {
+                return None;
+            }
+            match (base, args) {
+                ("phpstan", ["analyse" | "analyze", ..]) => Some(Tool::Phpstan),
+                ("clang-tidy", _) => Some(Tool::ClangTidy),
+                ("cppcheck", _) => Some(Tool::Cppcheck),
+                ("yamllint", _) => Some(Tool::Yamllint),
+                ("markdownlint" | "markdownlint-cli2", _) => Some(Tool::Markdownlint),
+                ("sqlfluff", ["lint", ..]) => Some(Tool::Sqlfluff),
+                ("ktlint", _) => Some(Tool::Ktlint),
+                ("stylelint", _) => Some(Tool::Stylelint),
+                ("deno", ["lint" | "check", ..]) => Some(Tool::Deno),
+                ("ansible-lint", _) => Some(Tool::AnsibleLint),
+                ("actionlint", _) => Some(Tool::Actionlint),
+                ("mix", ["credo", ..]) => Some(Tool::Credo),
+                ("dart" | "flutter", ["analyze", tail @ ..]) => {
+                    (!justless_core::view_util::has_non_human_lint_flag(tail, true))
+                        .then_some(Tool::DartAnalyze)
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -198,8 +232,96 @@ static DENO_CHECK_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(TS\d+)\s+\[(ERROR|WARNING)\]:\s+(.+)$").unwrap());
 static CODE_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Z]{1,4}[0-9]{2,5}) (?:\[\*\] )?(.+)$").unwrap());
-static OXLINT_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*([×✖!⚠])\s+([a-z0-9_-]+\([a-z0-9_/-]+\)):\s+(.+)$").unwrap());
+static OXLINT_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*([×✖!⚠x])\x{fe0f}?\s+([A-Za-z0-9_@/-]+\([A-Za-z0-9_./-]+\)|(?:@[a-z0-9_-]+/)?[a-z][a-z0-9_]*(?:-[a-z0-9_]+|/[a-z0-9_-]+)+):\s+(.+)$",
+    )
+    .unwrap()
+});
+static OXLINT_ZERO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Found 0 warnings? and 0 errors?\.?\s*$").unwrap());
+static OXLINT_FINISHED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^Finished in \S+ on \d+ files?(?: with \d+ rules?)?(?: using \d+ threads?)?\.?\s*$",
+    )
+    .unwrap()
+});
+static TRIVY_LOG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\S+\s+(?:INFO|WARN)\s+").unwrap());
+static TRIVY_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(\S.*?)\s+\((npm|cargo|pip|pipenv|poetry|uv|gomod|gobinary|yarn|pnpm|bun|bundler|composer|jar|pom|gradle|nuget|pub|mix|swift|dockerfile|terraform|cloudformation|kubernetes|helm|azure-arm|ansible|secrets|alpine|debian|ubuntu|redhat|centos|amazon|oracle|suse|photon|wolfi|chainguard|distroless|os-pkgs|python-pkg|node-pkg|rust-binary|conan|conda|cocoapods|hex|hackage)\)\s*$",
+    )
+    .unwrap()
+});
+static TRIVY_UNDERLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^={3,}\s*$").unwrap());
+static TRIVY_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(Total|Failures):\s+(\d+)\s+\(UNKNOWN:\s*\d+,\s*LOW:\s*\d+").unwrap()
+});
+static TRIVY_TESTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Tests:\s+(\d+)\s+\(SUCCESSES:\s*\d+,\s*FAILURES:\s*(\d+)\)").unwrap()
+});
+static TRIVY_MISCONFIG_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^([A-Z][A-Z0-9_-]*\d[A-Z0-9_-]*)\s+\((CRITICAL|HIGH|MEDIUM|LOW|UNKNOWN)\):\s+(.+)$",
+    )
+    .unwrap()
+});
+static TRIVY_SEV_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(CRITICAL|HIGH|MEDIUM|LOW|UNKNOWN):\s+(.+?)\s+\(([A-Za-z0-9_.-]+)\)\s*$").unwrap()
+});
+static TRIVY_BLOCK_LOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+([^\s:][^:\r\n]*):(\d+)(?:-(\d+))?\s*$").unwrap());
+static TRIVY_BLOCK_SNIPPET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:\d+|\.\.\.)\s+[┌│└\[\s]").unwrap());
+static CHECKOV_CHECK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^Check:\s+([A-Z][A-Z0-9_]+):\s+"?(.+?)"?\s*$"#).unwrap());
+static CHECKOV_RESULTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Passed checks:\s*(\d+),\s*Failed checks:\s*(\d+),\s*Skipped checks:\s*(\d+)")
+        .unwrap()
+});
+static CHECKOV_FRAMEWORK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]* scan results:\s*$").unwrap());
+static CHECKOV_RESOURCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+(FAILED|PASSED|SKIPPED) for resource:\s+(.+?)\s*$").unwrap());
+static CHECKOV_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+File:\s+(.+?):(\d+)(?:-(\d+))?\s*$").unwrap());
+static CHECKOV_SEVERITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+Severity:\s+(CRITICAL|HIGH|MEDIUM|LOW|INFO)\s*$").unwrap());
+static DETEKT_RULESET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-z][a-z0-9_-]*)\s+-\s+\d+(?:min|h|d|s)\s+debt\s*$").unwrap());
+static DETEKT_FINDING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s+([A-Z][A-Za-z0-9_]+)\s+-\s+(.+?)\s+at\s+([^\s:](?:[^:]|:[^\s\d])*?\.(?:kt|kts|java)):(\d+)(?::(\d+))?(?:\s+-\s+(.+))?\s*$",
+    )
+    .unwrap()
+});
+static DETEKT_OVERALL_DEBT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Overall debt:\s+(\S+)\s*$").unwrap());
+static DETEKT_RULESET_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*\s+-\s+\d+\s+findings?\s*$").unwrap());
+static DETEKT_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:Build|Analysis) failed with \d+ (?:weighted )?issues?\.?\s*$").unwrap()
+});
+static DETEKT_CLEAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^detekt finished in \d+\s*ms\.?\s*$").unwrap());
+static GITLEAKS_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(Finding|Secret|RuleID|Entropy|File|Line|StartLine|EndLine|Commit|Author|Email|Date|Message|Link|Fingerprint):\s*(.*)$",
+    )
+    .unwrap()
+});
+static GITLEAKS_BANNER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:○|│╲|│ ○|○ ░|░\s+gitleaks)\s*$").unwrap());
+static GITLEAKS_LOG_INFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:\d{1,2}:\d{2}(?:AM|PM)\s+)?INF\s+(?:\d+\s+commits?\s+scanned\.?|scanned\s+~.*|scan completed in\s+\S+|no leaks found)\s*$",
+    )
+    .unwrap()
+});
+static GITLEAKS_LOG_LEAKS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\d{1,2}:\d{2}(?:AM|PM)\s+)?WRN\s+leaks found:\s*(\d+)\s*$").unwrap()
+});
 static BIOME_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\S.*?):(\d+):(\d+)\s+((?:lint|format|organizeImports|assist|parse)[/\w-]+)\s+━+")
         .unwrap()
@@ -207,7 +329,7 @@ static BIOME_HEADER: LazyLock<Regex> = LazyLock::new(|| {
 static BIOME_MSG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+([×✖!⚠ℹ])\s+(.+)$").unwrap());
 static ARROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\s*(?:(?:-->|╭▸|┌─)\s*(.+?):(\d+)(?::(\d+))?\s*|╭─\[(.+?):(\d+)(?::(\d+))?\]\s*)$",
+        r"^\s*(?:(?:-->|╭▸|┌─)\s*(.+?):(\d+)(?::(\d+))?\s*|(?:╭─|,-)\[(.+?):(\d+)(?::(\d+))?\]\s*)$",
     )
     .unwrap()
 });
@@ -742,7 +864,39 @@ fn build_status(line: &str) -> Option<(StatusKind, bool, bool)> {
     if SEMGREP_STATUS.is_match(line) {
         return Some((StatusKind::Lint, false, true));
     }
+    if line.starts_with("Found 0 ") && OXLINT_ZERO.is_match(line) {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if line.starts_with("Finished in ") && OXLINT_FINISHED.is_match(line) {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if first.is_ascii_digit() && TRIVY_LOG.is_match(line) {
+        return Some((StatusKind::Lint, false, true));
+    }
+    if line.starts_with("detekt finished in ") && DETEKT_CLEAN.is_match(line) {
+        return Some((StatusKind::Lint, true, false));
+    }
+    if is_checkov_banner_line(line) {
+        return Some((StatusKind::Lint, false, true));
+    }
+    if GITLEAKS_BANNER.is_match(line) {
+        return Some((StatusKind::Lint, false, true));
+    }
+    if GITLEAKS_LOG_INFO.is_match(line) {
+        let finished = line.trim_end().ends_with("no leaks found");
+        return Some((StatusKind::Lint, finished, !finished));
+    }
     None
+}
+
+fn is_checkov_banner_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("By Prisma Cloud | version:")
+        || trimmed.starts_with("___| |__")
+        || trimmed.starts_with("/ __| '_ \\")
+        || trimmed.starts_with("| (__| | | |")
+        || trimmed.starts_with("\\___|_| |_|")
+        || trimmed == "_               _"
 }
 
 fn is_build_outcome(text: &str) -> bool {
@@ -766,11 +920,18 @@ static QUOTED: LazyLock<Regex> =
 #[derive(Clone)]
 struct Finding {
     severity: Severity,
+    /// Secondary priority rank within the same [`Severity`] (0 = highest; e.g.
+    /// Trivy CRITICAL=0 ahead of HIGH=1, MEDIUM=2 ahead of LOW=3).
+    priority: u8,
     rule: Option<String>,
     message: String,
     file: String,
     line: usize,
+    end_line: Option<usize>,
     column: Option<usize>,
+    /// Optional resource/package descriptor (e.g. Checkov resource name or
+    /// Trivy `pkg installed->fixed`) rendered alongside locations.
+    resource: Option<String>,
     stream: Stream,
     first: usize,
     last: usize,
@@ -781,11 +942,14 @@ impl Finding {
     fn new(severity: Severity, rule: Option<String>, message: &str, stream: Stream) -> Self {
         Self {
             severity,
+            priority: 0,
             rule,
             message: short(message.trim(), 300),
             file: String::new(),
             line: 0,
+            end_line: None,
             column: None,
+            resource: None,
             stream,
             first: 0,
             last: 0,
@@ -910,6 +1074,59 @@ struct SemgrepRule {
     expect_new_snippet: bool,
 }
 
+/// Column index map for a Trivy vulnerability table.
+struct TrivyColMap {
+    library: usize,
+    vuln_id: usize,
+    severity: usize,
+    installed: Option<usize>,
+    fixed: Option<usize>,
+    title: Option<usize>,
+}
+
+/// Buffered multi-line row inside a Trivy vulnerability table.
+struct TrivyRowBuf {
+    library: String,
+    vuln_id: String,
+    severity: String,
+    installed: String,
+    fixed: String,
+    title: String,
+    first: usize,
+    last: usize,
+}
+
+/// Active Trivy vulnerability ASCII/Unicode table.
+struct TrivyTable {
+    stream: Stream,
+    file: String,
+    cols: Option<TrivyColMap>,
+    row: Option<TrivyRowBuf>,
+}
+
+/// Active Trivy misconfiguration or secret block (`DS002 (HIGH): ...`).
+struct TrivyBlock {
+    finding: Finding,
+    is_secret: bool,
+}
+
+/// Active Checkov check block (`Check: CKV_AWS_18: "..."`).
+struct CheckovBlock {
+    finding: Finding,
+    passed_or_skipped: bool,
+}
+
+/// Active Gitleaks finding block — structurally omits `Finding:` and `Secret:`
+/// values so raw secrets can never be stored or echoed in grouped output.
+struct GitleaksBlock {
+    stream: Stream,
+    first: usize,
+    last: usize,
+    rule: Option<String>,
+    file: Option<String>,
+    line: usize,
+}
+
 pub struct Lint {
     root: String,
     tool: Option<Tool>,
@@ -934,6 +1151,21 @@ pub struct Lint {
     semgrep_rule: Option<SemgrepRule>,
     /// Active Helm chart header from `==> Linting <path>`.
     helm_chart: Option<String>,
+    /// Trivy scanner state.
+    trivy_seen: bool,
+    trivy_pending_target: Option<(String, String, Stream)>,
+    trivy_target: Option<(String, String)>,
+    trivy_table: Option<TrivyTable>,
+    trivy_block: Option<TrivyBlock>,
+    /// Checkov scanner state.
+    checkov_seen: bool,
+    checkov_block: Option<CheckovBlock>,
+    /// Detekt analyzer state.
+    detekt_seen: bool,
+    detekt_ruleset: Option<String>,
+    /// Gitleaks scanner state.
+    gitleaks_seen: bool,
+    gitleaks_block: Option<GitleaksBlock>,
     /// The last one-line finding, which indented detail lines extend.
     open: Option<usize>,
     /// Follow-up `note:` lines and their snippets extend only the preceding finding's
@@ -1003,6 +1235,17 @@ impl Lint {
             semgrep_file: None,
             semgrep_rule: None,
             helm_chart: None,
+            trivy_seen: false,
+            trivy_pending_target: None,
+            trivy_target: None,
+            trivy_table: None,
+            trivy_block: None,
+            checkov_seen: false,
+            checkov_block: None,
+            detekt_seen: false,
+            detekt_ruleset: None,
+            gitleaks_seen: false,
+            gitleaks_block: None,
             open: None,
             note_open: None,
             last_located: None,
@@ -1106,6 +1349,10 @@ impl Lint {
             || self.tflint_block.is_some()
             || self.bandit_block.is_some()
             || self.semgrep_rule.is_some()
+            || self.trivy_table.is_some()
+            || self.trivy_block.is_some()
+            || self.checkov_block.is_some()
+            || self.gitleaks_block.is_some()
             || self.ansible_pending.is_some()
             || !self.findings.is_empty()
             || !self.outcomes.is_empty()
@@ -1145,6 +1392,158 @@ impl Lint {
 
     /// Record a line and return whether it belonged to a recognized shape.
     fn classify(&mut self, line: &str, n: usize, stream: Stream) -> Classify {
+        // Pending Trivy `<target> (<type>)` line promoted when followed by `====`.
+        if let Some((target_file, target_kind, p_stream)) = self.trivy_pending_target.take()
+            && p_stream == stream
+            && TRIVY_UNDERLINE.is_match(line)
+        {
+            self.trivy_seen = true;
+            self.trivy_target = Some((target_file, target_kind));
+            self.file_header = None;
+            self.last_located = None;
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        // Active Trivy vulnerability ASCII/Unicode table.
+        if self
+            .trivy_table
+            .as_ref()
+            .is_some_and(|t| t.stream == stream)
+        {
+            if let Some(res) = self.observe_trivy_table_line(line, n) {
+                return res;
+            }
+            self.close_trivy_table();
+        }
+        // Active Trivy misconfiguration / secret block (`DS002 (HIGH): ...`).
+        if let Some(tb) = self
+            .trivy_block
+            .as_mut()
+            .filter(|b| b.finding.stream == stream)
+        {
+            let trimmed_b = line.trim();
+            let ends = TRIVY_MISCONFIG_HEAD.is_match(line)
+                || TRIVY_SEV_HEAD.is_match(line)
+                || TRIVY_TOTAL.is_match(trimmed_b)
+                || TRIVY_TESTS.is_match(trimmed_b)
+                || TRIVY_TARGET.is_match(line)
+                || TRIVY_LOG.is_match(line);
+            if !ends {
+                if trimmed_b.is_empty() {
+                    return Classify::Matched;
+                }
+                if is_trivy_block_rule(trimmed_b) {
+                    tb.finding.last = n;
+                    return Classify::Matched;
+                }
+                if tb.finding.file.is_empty()
+                    && line.starts_with(char::is_whitespace)
+                    && let Some(c) = TRIVY_BLOCK_LOC.captures(line)
+                {
+                    let (file, row, _) = position(&self.root, &c[1], &c[2], None);
+                    tb.finding.file = file;
+                    tb.finding.line = row;
+                    tb.finding.end_line = c.get(3).and_then(|m| m.as_str().parse().ok());
+                    tb.finding.last = n;
+                    return Classify::Matched;
+                }
+                if TRIVY_BLOCK_SNIPPET.is_match(line)
+                    || trimmed_b.starts_with("See https://")
+                    || trimmed_b.starts_with("See http://")
+                    || tb.is_secret
+                    || !tb.finding.file.is_empty()
+                {
+                    // Never copy snippet or secret lines into excerpt; preserve only log line range.
+                    tb.finding.last = n;
+                    return Classify::Matched;
+                }
+                // Description prose before the divider/location line.
+                tb.finding.last = n;
+                return Classify::Matched;
+            }
+            self.close_trivy_block();
+        }
+        // Active Checkov check block (`Check: CKV_AWS_18: "..."`).
+        if let Some(cb) = self
+            .checkov_block
+            .as_mut()
+            .filter(|b| b.finding.stream == stream)
+        {
+            let trimmed_c = line.trim();
+            let ends = CHECKOV_CHECK.is_match(line)
+                || CHECKOV_RESULTS.is_match(trimmed_c)
+                || CHECKOV_FRAMEWORK.is_match(trimmed_c)
+                || (!trimmed_c.is_empty() && !line.starts_with([' ', '\t']));
+            if !ends {
+                if trimmed_c.is_empty() {
+                    return Classify::Matched;
+                }
+                if let Some(c) = CHECKOV_RESOURCE.captures(line) {
+                    if &c[1] == "FAILED" {
+                        cb.finding.resource = Some(c[2].trim().to_owned());
+                    } else {
+                        cb.passed_or_skipped = true;
+                    }
+                    cb.finding.last = n;
+                    return Classify::Matched;
+                }
+                if let Some(c) = CHECKOV_FILE.captures(line) {
+                    let raw_path = c[1].trim();
+                    let cleaned_path = if raw_path.starts_with(&self.root) {
+                        raw_path
+                    } else {
+                        raw_path.strip_prefix('/').unwrap_or(raw_path)
+                    };
+                    let (file, row, _) = position(&self.root, cleaned_path, &c[2], None);
+                    cb.finding.file = file;
+                    cb.finding.line = row;
+                    cb.finding.end_line = c.get(3).and_then(|m| m.as_str().parse().ok());
+                    cb.finding.last = n;
+                    return Classify::Matched;
+                }
+                if let Some(c) = CHECKOV_SEVERITY.captures(line) {
+                    let (sev, prio) = security_severity(&c[1]);
+                    cb.finding.severity = sev;
+                    cb.finding.priority = prio;
+                    cb.finding.last = n;
+                    return Classify::Matched;
+                }
+                // Guide, Calling File, Evaluating, or indented snippet lines extend span only.
+                cb.finding.last = n;
+                return Classify::Matched;
+            }
+            self.close_checkov();
+        }
+        // Active Gitleaks finding block — discards raw `Finding:`/`Secret:` payloads.
+        if let Some(gl) = self.gitleaks_block.as_mut().filter(|b| b.stream == stream) {
+            if let Some(c) = GITLEAKS_FIELD.captures(line) {
+                let key = &c[1];
+                let val = c[2].trim();
+                if key == "Finding" && (gl.rule.is_some() || gl.file.is_some()) {
+                    self.close_gitleaks();
+                    self.gitleaks_block = Some(GitleaksBlock {
+                        stream,
+                        first: n,
+                        last: n,
+                        rule: None,
+                        file: None,
+                        line: 0,
+                    });
+                    return Classify::Matched;
+                }
+                gl.last = n;
+                match key {
+                    "RuleID" if !val.is_empty() => gl.rule = Some(val.to_owned()),
+                    "File" if !val.is_empty() => gl.file = Some(val.to_owned()),
+                    "Line" | "StartLine" => gl.line = val.parse().unwrap_or(0),
+                    _ => {} // Deliberately discard Finding/Secret/Commit/Message/etc.
+                }
+                return Classify::Matched;
+            }
+            self.close_gitleaks();
+            if line.trim().is_empty() {
+                return Classify::Matched;
+            }
+        }
         // Two-line Ansible-lint block: a pending `rule[sub]: message` header promotes to
         // a finding only when the immediately following line on the same stream is `path:line`.
         if let Some(pending) = self.ansible_pending.take()
@@ -1477,6 +1876,7 @@ impl Lint {
                 && !PHPSTAN_HEADER.is_match(line)
                 && !PHPSTAN_BORDER.is_match(line)
                 && !DART_ANALYZE_START.is_match(line)
+                && !DETEKT_FINDING.is_match(line)
                 && !is_build_outcome(trimmed)
                 && !TOTAL.is_match(trimmed)
                 && build_status(line).is_none()
@@ -1530,6 +1930,231 @@ impl Lint {
         }
         self.close();
         let trimmed = line.trim();
+        // Gitleaks findings & zerolog summary lines (never echoes raw secrets).
+        if GITLEAKS_BANNER.is_match(line) {
+            if line.contains("gitleaks") {
+                self.gitleaks_seen = true;
+            }
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        if GITLEAKS_LOG_INFO.is_match(trimmed) {
+            self.gitleaks_seen = true;
+            let finished = trimmed.ends_with("no leaks found");
+            return Classify::Status((StatusKind::Lint, finished, !finished));
+        }
+        if GITLEAKS_LOG_LEAKS.is_match(trimmed) {
+            self.gitleaks_seen = true;
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        if let Some(c) = GITLEAKS_FIELD.captures(line) {
+            let key = &c[1];
+            let padded_gitleaks = line.starts_with("Finding:  ")
+                || line.starts_with("Secret:  ")
+                || line.starts_with("RuleID:  ");
+            if padded_gitleaks
+                || ((self.gitleaks_seen || self.tool == Some(Tool::Gitleaks))
+                    && matches!(key, "Finding" | "Secret" | "RuleID"))
+            {
+                self.gitleaks_seen = true;
+                self.last_located = None;
+                self.file_header = None;
+                let mut block = GitleaksBlock {
+                    stream,
+                    first: n,
+                    last: n,
+                    rule: None,
+                    file: None,
+                    line: 0,
+                };
+                if key == "RuleID" && !c[2].trim().is_empty() {
+                    block.rule = Some(c[2].trim().to_owned());
+                }
+                self.gitleaks_block = Some(block);
+                return Classify::Matched;
+            }
+        }
+        // Checkov framework headers, check count summary, and check blocks.
+        if CHECKOV_FRAMEWORK.is_match(trimmed) {
+            self.checkov_seen = true;
+            self.file_header = None;
+            self.last_located = None;
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        if let Some(c) = CHECKOV_RESULTS.captures(trimmed) {
+            self.checkov_seen = true;
+            let failed: usize = c[2].parse().unwrap_or(1);
+            if failed == 0 && self.findings.is_empty() {
+                return Classify::Status((StatusKind::Lint, true, false));
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        if line.starts_with("Check:")
+            && let Some(c) = CHECKOV_CHECK.captures(line)
+        {
+            self.checkov_seen = true;
+            self.last_located = None;
+            self.file_header = None;
+            let msg = c[2].trim().trim_end_matches('"');
+            let mut finding = Finding::new(Severity::Error, Some(c[1].to_owned()), msg, stream);
+            finding.first = n;
+            finding.last = n;
+            finding.excerpt = vec![short(&format!("{}: {msg}", &c[1]), 240)];
+            self.checkov_block = Some(CheckovBlock {
+                finding,
+                passed_or_skipped: false,
+            });
+            return Classify::Matched;
+        }
+        // Trivy log lines, target headers, tables, totals, and misconfig/secret blocks.
+        if TRIVY_LOG.is_match(line) {
+            self.trivy_seen = true;
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        if (self.trivy_seen || self.trivy_target.is_some() || self.tool == Some(Tool::Trivy))
+            && is_trivy_table_top_border(trimmed)
+        {
+            let file = self
+                .trivy_target
+                .as_ref()
+                .map_or_else(String::new, |(f, _)| f.clone());
+            self.trivy_table = Some(TrivyTable {
+                stream,
+                file,
+                cols: None,
+                row: None,
+            });
+            self.last_located = None;
+            return Classify::Matched;
+        }
+        if let Some(c) = TRIVY_TOTAL.captures(trimmed) {
+            self.trivy_seen = true;
+            let count: usize = c[2].parse().unwrap_or(1);
+            if count == 0 {
+                return if self.findings.is_empty() {
+                    Classify::Status((StatusKind::Lint, true, false))
+                } else {
+                    Classify::Matched
+                };
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        if let Some(c) = TRIVY_TESTS.captures(trimmed) {
+            self.trivy_seen = true;
+            let failed: usize = c[2].parse().unwrap_or(1);
+            if failed == 0 {
+                return if self.findings.is_empty() {
+                    Classify::Status((StatusKind::Lint, true, false))
+                } else {
+                    Classify::Matched
+                };
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        if (self.trivy_seen || self.trivy_target.is_some() || self.tool == Some(Tool::Trivy))
+            && let Some(c) = TRIVY_MISCONFIG_HEAD.captures(line)
+        {
+            self.trivy_seen = true;
+            self.last_located = None;
+            let (sev, prio) = security_severity(&c[2]);
+            let msg = format!("[{}] {}", &c[2], c[3].trim());
+            let mut finding = Finding::new(sev, Some(c[1].to_owned()), &msg, stream);
+            finding.priority = prio;
+            finding.first = n;
+            finding.last = n;
+            finding.excerpt = vec![short(&msg, 240)];
+            let is_secret = self
+                .trivy_target
+                .as_ref()
+                .is_some_and(|(_, k)| k == "secrets");
+            self.trivy_block = Some(TrivyBlock { finding, is_secret });
+            return Classify::Matched;
+        }
+        if (self.trivy_seen || self.trivy_target.is_some() || self.tool == Some(Tool::Trivy))
+            && let Some(c) = TRIVY_SEV_HEAD.captures(line)
+        {
+            self.trivy_seen = true;
+            self.last_located = None;
+            let (sev, prio) = security_severity(&c[1]);
+            let msg = format!("[{}] {}", &c[1], c[2].trim());
+            let mut finding = Finding::new(sev, Some(c[3].to_owned()), &msg, stream);
+            finding.priority = prio;
+            finding.first = n;
+            finding.last = n;
+            finding.excerpt = vec![short(&msg, 240)];
+            let is_secret = self
+                .trivy_target
+                .as_ref()
+                .is_some_and(|(_, k)| k == "secrets");
+            self.trivy_block = Some(TrivyBlock { finding, is_secret });
+            return Classify::Matched;
+        }
+        if !line.starts_with(char::is_whitespace)
+            && line.ends_with(')')
+            && let Some(c) = TRIVY_TARGET.captures(line)
+        {
+            self.trivy_pending_target = Some((c[1].trim().to_owned(), c[2].to_owned(), stream));
+            return Classify::Status((StatusKind::Lint, false, true));
+        }
+        // Detekt ruleset headers, indented console findings, and summary lines.
+        if !line.starts_with(char::is_whitespace)
+            && line.ends_with(" debt")
+            && let Some(c) = DETEKT_RULESET.captures(line)
+        {
+            self.detekt_seen = true;
+            self.detekt_ruleset = Some(c[1].to_owned());
+            self.file_header = None;
+            self.last_located = None;
+            return Classify::Matched;
+        }
+        if line.starts_with(char::is_whitespace)
+            && line.contains(" at ")
+            && let Some(c) = DETEKT_FINDING.captures(line)
+        {
+            self.detekt_seen = true;
+            let raw_rule = &c[1];
+            let (rule, sev) = match self.detekt_ruleset.as_deref() {
+                Some(rs) => {
+                    let sev = if matches!(rs, "potential-bugs" | "exceptions" | "coroutines") {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    };
+                    (format!("{rs}/{raw_rule}"), sev)
+                }
+                None => (raw_rule.to_owned(), Severity::Warning),
+            };
+            let detail = c[2]
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(c[2].trim());
+            let finding = Finding::new(sev, Some(rule), detail, stream)
+                .at(&self.root, &c[3], &c[4], c.get(5))
+                .lines(n, trimmed);
+            self.push(finding, false);
+            return Classify::Matched;
+        }
+        if (self.detekt_seen || self.tool == Some(Tool::Detekt))
+            && let Some(c) = DETEKT_OVERALL_DEBT.captures(trimmed)
+        {
+            if self.findings.is_empty() && &c[1] == "0min" {
+                return Classify::Status((StatusKind::Lint, true, false));
+            }
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
+        if self.detekt_seen && DETEKT_RULESET_COUNT.is_match(trimmed) {
+            return Classify::Matched;
+        }
+        if DETEKT_FAILED.is_match(trimmed) {
+            self.detekt_seen = true;
+            self.outcome(trimmed, &[], stream, n);
+            return Classify::Matched;
+        }
         // Helm lint chart header, findings, and chart summary (must precede generic
         // Maven `[INFO]` / `[ERROR]` handling in `build_status` and `is_build_outcome`).
         if line.starts_with("==> Linting ")
@@ -1996,12 +2621,12 @@ impl Lint {
             self.block = Some(Finding::new(Severity::Warning, rule, &c[2], stream).lines(n, line));
             return Classify::Matched;
         }
-        if trimmed.starts_with(['×', '✖', '!', '⚠'])
+        if trimmed.starts_with(['×', '✖', '!', '⚠', 'x'])
             && let Some(c) = OXLINT_HEADER.captures(line)
         {
             self.last_located = None;
             let severity = match &c[1] {
-                "×" | "✖" => Severity::Error,
+                "×" | "✖" | "x" => Severity::Error,
                 _ => Severity::Warning,
             };
             self.block = Some(
@@ -2431,11 +3056,205 @@ impl Lint {
         }
     }
 
+    fn observe_trivy_table_line(&mut self, line: &str, n: usize) -> Option<Classify> {
+        let trimmed = line.trim();
+        if is_trivy_table_bottom_border(trimmed) {
+            self.close_trivy_table();
+            return Some(Classify::Matched);
+        }
+        if is_trivy_table_mid_border(trimmed) {
+            if let Some(tbl) = self.trivy_table.as_mut()
+                && let Some(row) = tbl.row.take()
+            {
+                let file = tbl.file.clone();
+                let stream = tbl.stream;
+                self.push_trivy_row(row, &file, stream);
+            }
+            return Some(Classify::Matched);
+        }
+        let cells = split_trivy_table_row(trimmed)?;
+        let tbl = self.trivy_table.as_mut()?;
+        if tbl.cols.is_none() {
+            let mut library = None;
+            let mut vuln_id = None;
+            let mut severity = None;
+            let mut installed = None;
+            let mut fixed = None;
+            let mut title = None;
+            for (idx, cell) in cells.iter().enumerate() {
+                let lower = cell.trim().to_ascii_lowercase();
+                if lower == "library" || lower == "package" {
+                    library = Some(idx);
+                } else if lower.starts_with("vulnerability") || lower == "id" {
+                    vuln_id = Some(idx);
+                } else if lower == "severity" {
+                    severity = Some(idx);
+                } else if lower.starts_with("installed") {
+                    installed = Some(idx);
+                } else if lower.starts_with("fixed") {
+                    fixed = Some(idx);
+                } else if lower == "title" {
+                    title = Some(idx);
+                }
+            }
+            if let (Some(library), Some(vuln_id), Some(severity)) = (library, vuln_id, severity) {
+                tbl.cols = Some(TrivyColMap {
+                    library,
+                    vuln_id,
+                    severity,
+                    installed,
+                    fixed,
+                    title,
+                });
+                return Some(Classify::Matched);
+            }
+            return None;
+        }
+        let cols = tbl.cols.as_ref()?;
+        let get = |idx: usize| cells.get(idx).copied().unwrap_or("").trim();
+        let get_opt = |opt: Option<usize>| opt.map_or("", get);
+        let id = get(cols.vuln_id);
+        let lib = get(cols.library);
+        let sev = get(cols.severity);
+        let inst = get_opt(cols.installed);
+        let fix = get_opt(cols.fixed);
+        let raw_title = get_opt(cols.title);
+        let title_part = if raw_title.starts_with("https://") || raw_title.starts_with("http://") {
+            ""
+        } else {
+            raw_title
+        };
+
+        if !id.is_empty() {
+            let prev = tbl.row.replace(TrivyRowBuf {
+                library: lib.to_owned(),
+                vuln_id: id.to_owned(),
+                severity: sev.to_owned(),
+                installed: inst.to_owned(),
+                fixed: fix.to_owned(),
+                title: title_part.to_owned(),
+                first: n,
+                last: n,
+            });
+            if let Some(prev_row) = prev {
+                let file = tbl.file.clone();
+                let stream = tbl.stream;
+                self.push_trivy_row(prev_row, &file, stream);
+            }
+        } else if let Some(row) = tbl.row.as_mut() {
+            row.last = n;
+            append_wrapped(&mut row.library, lib, false);
+            append_wrapped(&mut row.installed, inst, false);
+            append_wrapped(&mut row.fixed, fix, true);
+            append_wrapped(&mut row.title, title_part, true);
+        }
+        Some(Classify::Matched)
+    }
+
+    fn push_trivy_row(&mut self, row: TrivyRowBuf, target_file: &str, stream: Stream) {
+        if row.vuln_id.is_empty() {
+            return;
+        }
+        let sev_upper = row.severity.to_ascii_uppercase();
+        let (sev, prio) = security_severity(&sev_upper);
+        let sev_tag = if sev_upper.is_empty() {
+            "UNKNOWN"
+        } else {
+            sev_upper.as_str()
+        };
+        let pkg_ver = match (
+            row.library.is_empty(),
+            row.installed.is_empty(),
+            row.fixed.is_empty(),
+        ) {
+            (false, false, false) => {
+                format!("{} {}->{}", row.library, row.installed, row.fixed)
+            }
+            (false, false, true) => format!("{} {} (no fix)", row.library, row.installed),
+            (false, true, _) => row.library.clone(),
+            _ => String::new(),
+        };
+        let msg = match (pkg_ver.is_empty(), row.title.is_empty()) {
+            (false, false) => format!("[{sev_tag}] {pkg_ver}: {}", row.title),
+            (false, true) => format!("[{sev_tag}] {pkg_ver}"),
+            (true, false) => format!("[{sev_tag}] {}", row.title),
+            (true, true) => format!("[{sev_tag}] {}", row.vuln_id),
+        };
+        let file = if target_file.is_empty() {
+            row.library.clone()
+        } else {
+            position(&self.root, target_file, "0", None).0
+        };
+        let mut finding = Finding::new(sev, Some(row.vuln_id), &msg, stream);
+        finding.priority = prio;
+        finding.file = file;
+        finding.resource = (!pkg_ver.is_empty()).then_some(pkg_ver);
+        finding.first = row.first;
+        finding.last = row.last;
+        finding.excerpt = vec![short(&msg, 240)];
+        self.findings.push(finding);
+    }
+
+    fn close_trivy_table(&mut self) {
+        let Some(mut tbl) = self.trivy_table.take() else {
+            return;
+        };
+        if let Some(row) = tbl.row.take() {
+            self.push_trivy_row(row, &tbl.file, tbl.stream);
+        }
+    }
+
+    fn close_trivy_block(&mut self) {
+        let Some(mut tb) = self.trivy_block.take() else {
+            return;
+        };
+        if tb.finding.file.is_empty()
+            && let Some((target_file, _)) = &self.trivy_target
+        {
+            tb.finding.file = position(&self.root, target_file, "0", None).0;
+        }
+        if !tb.finding.file.is_empty() {
+            self.findings.push(tb.finding);
+        }
+    }
+
+    fn close_checkov(&mut self) {
+        let Some(cb) = self.checkov_block.take() else {
+            return;
+        };
+        if !cb.passed_or_skipped && (!cb.finding.file.is_empty() || cb.finding.resource.is_some()) {
+            self.findings.push(cb.finding);
+        }
+    }
+
+    fn close_gitleaks(&mut self) {
+        let Some(gl) = self.gitleaks_block.take() else {
+            return;
+        };
+        if let (Some(rule), Some(file)) = (gl.rule, gl.file) {
+            let mut finding = Finding::new(
+                Severity::Error,
+                Some(rule),
+                "secret leak detected",
+                gl.stream,
+            )
+            .at(&self.root, &file, &gl.line.to_string(), None);
+            finding.first = gl.first;
+            finding.last = gl.last;
+            // Deliberately keep excerpt empty so no raw secret line is ever echoed.
+            self.findings.push(finding);
+        }
+    }
+
     fn close_all(&mut self) {
         self.close();
         self.close_tflint();
         self.close_bandit();
         self.close_semgrep();
+        self.close_trivy_table();
+        self.close_trivy_block();
+        self.close_checkov();
+        self.close_gitleaks();
         self.flush_bandit_severity();
     }
 
@@ -2515,8 +3334,12 @@ impl Lint {
             .collect::<BTreeSet<_>>()
             .len();
         let mut ordered: Vec<_> = groups.into_iter().collect();
+        let group_priority = |fs: &[Finding]| fs.iter().map(|f| f.priority).min().unwrap_or(0);
         ordered.sort_by(|((a, ak), af), ((b, bk), bf)| {
-            a.cmp(b).then(bf.len().cmp(&af.len())).then(ak.cmp(bk))
+            a.cmp(b)
+                .then(group_priority(af).cmp(&group_priority(bf)))
+                .then(bf.len().cmp(&af.len()))
+                .then(ak.cmp(bk))
         });
 
         let mut summary = Summary {
@@ -3093,11 +3916,80 @@ fn normalize(message: &str) -> String {
     }
 }
 
+fn security_severity(level: &str) -> (Severity, u8) {
+    match level.to_ascii_uppercase().as_str() {
+        "CRITICAL" => (Severity::Error, 0),
+        "HIGH" => (Severity::Error, 1),
+        "MEDIUM" => (Severity::Warning, 2),
+        "LOW" => (Severity::Warning, 3),
+        _ => (Severity::Warning, 4),
+    }
+}
+
+fn is_trivy_table_top_border(trimmed: &str) -> bool {
+    (trimmed.starts_with('┌') && trimmed.ends_with('┐') && trimmed.contains('┬'))
+        || (trimmed.starts_with('+')
+            && trimmed.ends_with('+')
+            && trimmed.len() >= 10
+            && trimmed.bytes().all(|b| b == b'+' || b == b'-')
+            && trimmed.bytes().filter(|&b| b == b'+').count() >= 4)
+}
+
+fn is_trivy_table_mid_border(trimmed: &str) -> bool {
+    (trimmed.starts_with('├') && trimmed.ends_with('┤') && trimmed.contains('┼'))
+        || (trimmed.starts_with('+')
+            && trimmed.ends_with('+')
+            && trimmed.len() >= 10
+            && trimmed.bytes().all(|b| matches!(b, b'+' | b'-' | b'='))
+            && trimmed.bytes().filter(|&b| b == b'+').count() >= 4)
+}
+
+fn is_trivy_table_bottom_border(trimmed: &str) -> bool {
+    trimmed.starts_with('└') && trimmed.ends_with('┘') && trimmed.contains('┴')
+}
+
+fn is_trivy_block_rule(trimmed: &str) -> bool {
+    trimmed.len() >= 6 && trimmed.chars().all(|c| matches!(c, '═' | '─' | '=' | '-'))
+}
+
+fn split_trivy_table_row(trimmed: &str) -> Option<Vec<&str>> {
+    if let Some(inner) = trimmed.strip_prefix('│').and_then(|s| s.strip_suffix('│')) {
+        let cells: Vec<&str> = inner.split('│').collect();
+        return (cells.len() >= 3).then_some(cells);
+    }
+    if let Some(inner) = trimmed.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+        let cells: Vec<&str> = inner.split('|').collect();
+        return (cells.len() >= 3).then_some(cells);
+    }
+    None
+}
+
+fn append_wrapped(dst: &mut String, part: &str, with_space: bool) {
+    if part.is_empty() {
+        return;
+    }
+    if !dst.is_empty() && with_space {
+        dst.push(' ');
+    }
+    dst.push_str(part);
+}
+
 fn locations(findings: &[Finding]) -> String {
     // Order by file and numeric position and drop repeats so same-file runs collapse.
     let mut places: Vec<&Finding> = findings.iter().collect();
-    places.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
-    places.dedup_by(|a, b| (&a.file, a.line, a.column) == (&b.file, b.line, b.column));
+    places.sort_by(|a, b| {
+        (&a.file, a.line, a.end_line, a.column, &a.resource).cmp(&(
+            &b.file,
+            b.line,
+            b.end_line,
+            b.column,
+            &b.resource,
+        ))
+    });
+    places.dedup_by(|a, b| {
+        (&a.file, a.line, a.end_line, a.column, &a.resource)
+            == (&b.file, b.line, b.end_line, b.column, &b.resource)
+    });
     let distinct = places.len();
     let mut out = String::with_capacity(96);
     let mut previous_file = None;
@@ -3105,25 +3997,46 @@ fn locations(findings: &[Finding]) -> String {
         if !out.is_empty() {
             out.push_str(", ");
         }
+        if let Some(res) = &finding.resource {
+            let loc = match (finding.file.is_empty(), finding.line, finding.end_line) {
+                (true, _, _) => String::new(),
+                (false, 0, _) => finding.file.clone(),
+                (false, line, Some(end)) if end > line => format!("{}:{line}-{end}", finding.file),
+                (false, line, _) => format!("{}:{line}", finding.file),
+            };
+            if loc.is_empty() {
+                out.push_str(res);
+            } else {
+                let _ = write!(out, "{res} ({loc})");
+            }
+            previous_file = None;
+            continue;
+        }
         if previous_file == Some(finding.file.as_str()) {
-            match finding.column {
-                Some(column) => {
+            match (finding.column, finding.end_line) {
+                (Some(column), _) => {
                     let _ = write!(out, "{}:{column}", finding.line);
                 }
-                None if finding.line > 0 => {
+                (None, Some(end)) if finding.line > 0 && end > finding.line => {
+                    let _ = write!(out, "{}-{end}", finding.line);
+                }
+                (None, _) if finding.line > 0 => {
                     let _ = write!(out, "{}", finding.line);
                 }
-                None => {}
+                (None, _) => {}
             }
         } else {
-            match finding.column {
-                Some(column) => {
+            match (finding.column, finding.end_line) {
+                (Some(column), _) => {
                     let _ = write!(out, "{}:{}:{column}", finding.file, finding.line);
                 }
-                None if finding.line > 0 => {
+                (None, Some(end)) if finding.line > 0 && end > finding.line => {
+                    let _ = write!(out, "{}:{}-{end}", finding.file, finding.line);
+                }
+                (None, _) if finding.line > 0 => {
                     let _ = write!(out, "{}:{}", finding.file, finding.line);
                 }
-                None => {
+                (None, _) => {
                     out.push_str(&finding.file);
                 }
             }
@@ -3548,7 +4461,7 @@ cmd/server/main.go:8:2: undefined: secretKey
 
     #[test]
     fn tool_dispatch_names_round_trip() {
-        assert_eq!(Tool::ALL.len(), 18);
+        assert_eq!(Tool::ALL.len(), 23);
         let expected = [
             ("phpstan", Tool::Phpstan),
             ("clang-tidy", Tool::ClangTidy),
@@ -3568,6 +4481,11 @@ cmd/server/main.go:8:2: undefined: secretKey
             ("semgrep", Tool::Semgrep),
             ("helm-lint", Tool::HelmLint),
             ("cargo-deny", Tool::CargoDeny),
+            ("oxlint", Tool::Oxlint),
+            ("trivy", Tool::Trivy),
+            ("checkov", Tool::Checkov),
+            ("detekt", Tool::Detekt),
+            ("gitleaks", Tool::Gitleaks),
         ];
         for (name, tool) in expected {
             assert_eq!(Tool::from_name(name), Some(tool), "{name}");
@@ -3583,7 +4501,74 @@ cmd/server/main.go:8:2: undefined: secretKey
         assert_eq!(Tool::from_name("helm lint"), Some(Tool::HelmLint));
         assert_eq!(Tool::from_name("cargo deny"), Some(Tool::CargoDeny));
         assert_eq!(Tool::from_name("cargo deny check"), Some(Tool::CargoDeny));
+        assert_eq!(Tool::from_name("trivy fs"), Some(Tool::Trivy));
+        assert_eq!(Tool::from_name("trivy config"), Some(Tool::Trivy));
+        assert_eq!(Tool::from_name("trivy repo"), Some(Tool::Trivy));
+        assert_eq!(Tool::from_name("gitleaks detect"), Some(Tool::Gitleaks));
+        assert_eq!(Tool::from_name("gitleaks protect"), Some(Tool::Gitleaks));
         assert_eq!(Tool::from_name("unknown-tool"), None);
+
+        // Positive & negative `known_tool_for_words` gating for Wave-27 scanners/linters.
+        assert_eq!(
+            known_tool_for_words(&["trivy", "fs", "."]),
+            Some(Tool::Trivy)
+        );
+        assert_eq!(
+            known_tool_for_words(&["trivy", "config", "./infra"]),
+            Some(Tool::Trivy)
+        );
+        assert_eq!(
+            known_tool_for_words(&["trivy", "repo", "https://github.com/org/repo"]),
+            Some(Tool::Trivy)
+        );
+        assert_eq!(
+            known_tool_for_words(&["trivy", "fs", "-f", "json", "."]),
+            None
+        );
+        assert_eq!(
+            known_tool_for_words(&["trivy", "fs", "--format=sarif", "."]),
+            None
+        );
+        assert_eq!(
+            known_tool_for_words(&["checkov", "-d", "."]),
+            Some(Tool::Checkov)
+        );
+        assert_eq!(
+            known_tool_for_words(&["checkov", "-f", "main.tf"]),
+            Some(Tool::Checkov)
+        );
+        assert_eq!(
+            known_tool_for_words(&["checkov", "-d", ".", "-o", "json"]),
+            None
+        );
+        assert_eq!(
+            known_tool_for_words(&["checkov", "-d", ".", "--output=sarif"]),
+            None
+        );
+        assert_eq!(
+            known_tool_for_words(&["detekt", "--input", "src/"]),
+            Some(Tool::Detekt)
+        );
+        assert_eq!(
+            known_tool_for_words(&["detekt", "--report", "sarif:out.sarif"]),
+            None
+        );
+        assert_eq!(
+            known_tool_for_words(&["gitleaks", "detect", "-v"]),
+            Some(Tool::Gitleaks)
+        );
+        assert_eq!(
+            known_tool_for_words(&["gitleaks", "protect", "--staged"]),
+            Some(Tool::Gitleaks)
+        );
+        assert_eq!(
+            known_tool_for_words(&["gitleaks", "detect", "-f", "json"]),
+            None
+        );
+        assert_eq!(
+            known_tool_for_words(&["gitleaks", "detect", "--report-format=sarif"]),
+            None
+        );
 
         let mut lint = Lint::for_tool(Path::new("/repo"), Tool::Phpstan);
         lint.observe(
@@ -5748,6 +6733,662 @@ advisories FAILED, bans ok, licenses FAILED, sources ok
         assert!(
             feed("", "advisories FAILED, bans ok, licenses ok, sources ok\n")
                 .finish("cargo deny", 4096, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn oxlint_modern_graphical_ascii_and_clean_runs() {
+        let out = "\
+  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.
+   ╭─[src/api.ts:14:20]
+ 13 │ export function parse(
+ 14 │   payload: any,
+    ·            ───
+ 15 │ ): void {}
+    ╰────
+  help: Use `unknown` instead.
+
+  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.
+   ╭─[src/client.ts:28:12]
+ 27 │ export function send(
+ 28 │   body: any,
+    ·         ───
+ 29 │ ): void {}
+    ╰────
+
+  ⚠ eslint(no-unused-vars): Variable 'unused' is declared but never used.
+   ╭─[src/app.ts:9:7]
+  8 │ const ok = 1;
+  9 │ const unused = 2;
+    ·       ──────
+ 10 │ export default ok;
+    ╰────
+
+  ⚠ eslint(no-unused-vars): Variable 'tmp' is declared but never used.
+   ╭─[src/util.ts:4:7]
+  3 │ export function f() {
+  4 │   const tmp = 1;
+    ·         ───
+  5 │ }
+    ╰────
+
+  x react-hooks(exhaustive-deps): React Hook useEffect has a missing dependency.
+   ,-[src/App.tsx:22:6]
+ 22 |   }, []);
+    `----
+
+Found 2 warnings and 3 errors.
+Finished in 11ms on 84 files with 92 rules using 8 threads.
+";
+        let (report, _) = feed(out, "").finish("oxlint", 4096, None).unwrap();
+        eprintln!(
+            "metric: oxlint: {} -> {} bytes ({:.1}% cut)",
+            out.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / out.len() as f64)
+        );
+        assert!(
+            report.len() < out.len(),
+            "expected byte reduction: {} >= {}",
+            report.len(),
+            out.len()
+        );
+        assert!(
+            report
+                .contains("oxlint: 5 finding(s), 3 error(s), 2 warning(s) · 3 rule(s) · 5 file(s)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("error typescript-eslint(no-explicit-any) ×2"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/api.ts:14:20, src/client.ts:28:12 [stdout:1-8]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("error react-hooks(exhaustive-deps) ×1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/App.tsx:22:6 [stdout:34-37]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("warning eslint(no-unused-vars) ×2"),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/app.ts:9:7, src/util.ts:4:7 [stdout:18-24]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Found 2 warnings and 3 errors. [stdout:39]"),
+            "{report}"
+        );
+        // `Finished in ...` must not be swallowed into the last finding's excerpt.
+        assert!(!report.contains("Finished in 11ms"), "{report}");
+
+        // Clean `oxlint` run collapses into a one-line summary.
+        let clean_out = "\
+Found 0 warnings and 0 errors.
+Finished in 8ms on 120 files with 95 rules using 8 threads.
+";
+        let clean = feed(clean_out, "").clean("oxlint").unwrap();
+        assert!(
+            clean.contains("oxlint: 0 findings") && clean.contains("Finished in 8ms on 120 files"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn trivy_fs_table_and_config_blocks_pin_critical_high_and_strip_borders() {
+        let vuln_out = "\
+2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled
+2026-12-27T09:00:00Z\tINFO\t[secret] Secret scanning is enabled
+2026-12-27T09:00:01Z\tINFO\tNumber of language-specific files\tnum=2
+
+web/package-lock.json (npm)
+===========================
+Total: 5 (UNKNOWN: 0, LOW: 1, MEDIUM: 1, HIGH: 2, CRITICAL: 1)
+
+┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐
+│     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ lodash           │ CVE-2021-23337 │ HIGH     │ fixed  │ 4.17.15           │ 4.17.21       │ lodash: command injection via template       │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2021-23337   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ express          │ CVE-2024-29041 │ MEDIUM   │ fixed  │ 4.18.2            │ 4.19.2        │ express: open redirect vulnerability         │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2024-29041   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ minimist         │ CVE-2021-44906 │ LOW      │ fixed  │ 1.2.5             │ 1.2.6         │ minimist: prototype pollution                │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2021-44906   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ axios            │ CVE-2023-45857 │ CRITICAL │ fixed  │ 0.27.2            │ 1.6.0,        │ axios: CSRF vulnerability exposing           │
+│                  │                │          │        │                   │ 0.28.0        │ XSRF-TOKEN header                            │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2023-45857   │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ semver           │ CVE-2022-25883 │ HIGH     │ fixed  │ 7.3.5             │ 7.5.2         │ nodejs-semver: regular expression denial     │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2022-25883   │
+└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘
+
+api/package-lock.json (npm)
+===========================
+Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+
++--------+----------------+----------+-------------------+---------------+----------------------------------------+
+| Library| Vulnerability  | Severity | Installed Version | Fixed Version | Title                                  |
++--------+----------------+----------+-------------------+---------------+----------------------------------------+
+| lodash | CVE-2021-23337 | HIGH     | 4.17.15           | 4.17.21       | lodash: command injection via template |
++--------+----------------+----------+-------------------+---------------+----------------------------------------+
+";
+        let (report, _) = feed(vuln_out, "").finish("trivy fs", 4096, None).unwrap();
+        eprintln!(
+            "metric: trivy fs: {} -> {} bytes ({:.1}% cut)",
+            vuln_out.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / vuln_out.len() as f64)
+        );
+        assert!(
+            report.len() * 3 < vuln_out.len(),
+            "expected >65% byte cut: raw={} compact={}\n{report}",
+            vuln_out.len(),
+            report.len()
+        );
+        // Box borders and AVD URLs are stripped completely.
+        assert!(!report.contains('┌') && !report.contains('│'), "{report}");
+        assert!(!report.contains("https://avd.aquasec.com"), "{report}");
+        assert!(
+            report.contains(
+                "trivy fs: 6 finding(s), 4 error(s), 2 warning(s) · 5 rule(s) · 2 file(s)"
+            ),
+            "{report}"
+        );
+        // CRITICAL MUST be pinned strictly ahead of HIGH (even though CVE-2021-23337 has ×2!),
+        // and HIGH strictly ahead of MEDIUM and LOW!
+        let crit_pos = report
+            .find("error CVE-2023-45857 ×1  [CRITICAL]")
+            .expect(&report);
+        let high_pos = report
+            .find("error CVE-2021-23337 ×2  [HIGH]")
+            .expect(&report);
+        let med_pos = report
+            .find("warning CVE-2024-29041 ×1  [MEDIUM]")
+            .expect(&report);
+        let low_pos = report
+            .find("warning CVE-2021-44906 ×1  [LOW]")
+            .expect(&report);
+        assert!(
+            crit_pos < high_pos && high_pos < med_pos && med_pos < low_pos,
+            "wrong severity ordering:\n{report}"
+        );
+        // Wrapped version & title merged cleanly; exact row line links preserved.
+        assert!(
+            report.contains(
+                "axios 0.27.2->1.6.0, 0.28.0: axios: CSRF vulnerability exposing XSRF-TOKEN header"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("[stdout:21-23]"), "{report}");
+        assert!(
+            report.contains(
+                "lodash 4.17.15->4.17.21 (api/package-lock.json), lodash 4.17.15->4.17.21 (web/package-lock.json) [stdout:12-13]"
+            ),
+            "{report}"
+        );
+
+        // `trivy config` + secret block (NEVER leaks secret snippet line!).
+        let fake_secret = ["AWS_ACCESS_", "KEY_ID=AKIA", "FAKE1234567890"].concat();
+        let config_out = format!(
+            "\
+2026-12-27T09:00:00Z\tINFO\t[misconfig] Misconfiguration scanning is enabled
+
+Dockerfile (dockerfile)
+=======================
+Tests: 24 (SUCCESSES: 22, FAILURES: 2)
+Failures: 2 (UNKNOWN: 0, LOW: 0, MEDIUM: 1, HIGH: 1, CRITICAL: 0)
+
+DS002 (HIGH): Specify at least 1 USER command in Dockerfile with non-root user as argument
+═════════════════════════════════════════════════════════════════════════════════════════
+Running containers with 'root' user can lead to a container escape situation.
+
+See https://avd.aquasec.com/misconfig/ds002
+─────────────────────────────────────────────────────────────────────────────────────────
+ Dockerfile:1-18
+─────────────────────────────────────────────────────────────────────────────────────────
+   1 ┌ FROM node:20-alpine
+   2 │ WORKDIR /app
+  18 └ CMD [\"node\", \"server.js\"]
+─────────────────────────────────────────────────────────────────────────────────────────
+
+DS026 (MEDIUM): Add HEALTHCHECK instruction in your Dockerfile
+══════════════════════════════════════════════════════════════
+You should add HEALTHCHECK instruction in your docker container images.
+
+See https://avd.aquasec.com/misconfig/ds026
+──────────────────────────────────────────────────────────────
+ Dockerfile:1-18
+──────────────────────────────────────────────────────────────
+
+infra/storage.tf (terraform)
+============================
+Tests: 10 (SUCCESSES: 9, FAILURES: 1)
+Failures: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 1)
+
+AVD-AWS-0086 (CRITICAL): S3 Bucket does not block public access
+═══════════════════════════════════════════════════════════════
+Public access to S3 buckets should be blocked.
+
+See https://avd.aquasec.com/misconfig/avd-aws-0086
+───────────────────────────────────────────────────────────────
+ infra/storage.tf:12-24
+───────────────────────────────────────────────────────────────
+  12 ┌ resource \"aws_s3_bucket\" \"assets\" {{
+  24 └ }}
+───────────────────────────────────────────────────────────────
+
+config.env (secrets)
+====================
+Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+
+HIGH: AWS (aws-access-key-id)
+═════════════════════════════
+AWS Access Key ID
+─────────────────────────────
+ config.env:4
+─────────────────────────────
+   4 [ {fake_secret}
+─────────────────────────────
+"
+        );
+        let (cfg_report, _) = feed(&config_out, "")
+            .finish("trivy config", 4096, None)
+            .unwrap();
+        eprintln!(
+            "metric: trivy config: {} -> {} bytes ({:.1}% cut)",
+            config_out.len(),
+            cfg_report.len(),
+            100.0 * (1.0 - cfg_report.len() as f64 / config_out.len() as f64)
+        );
+        assert!(
+            cfg_report.len() * 3 < config_out.len(),
+            "expected >65% byte cut: raw={} compact={}\n{cfg_report}",
+            config_out.len(),
+            cfg_report.len()
+        );
+        let c_pos = cfg_report
+            .find("error AVD-AWS-0086 ×1  [CRITICAL]")
+            .expect(&cfg_report);
+        let h_pos = cfg_report
+            .find("error DS002 ×1  [HIGH]")
+            .expect(&cfg_report);
+        let m_pos = cfg_report
+            .find("warning DS026 ×1  [MEDIUM]")
+            .expect(&cfg_report);
+        assert!(c_pos < h_pos && h_pos < m_pos, "{cfg_report}");
+        assert!(
+            cfg_report.contains("infra/storage.tf:12-24 [stdout:"),
+            "{cfg_report}"
+        );
+        assert!(
+            cfg_report.contains("Dockerfile:1-18 [stdout:"),
+            "{cfg_report}"
+        );
+        assert!(
+            cfg_report.contains("error aws-access-key-id ×1  [HIGH]"),
+            "{cfg_report}"
+        );
+        assert!(cfg_report.contains("config.env:4 [stdout:"), "{cfg_report}");
+        // Security: secret snippet line MUST NEVER appear in output!
+        assert!(
+            !cfg_report.contains(&fake_secret),
+            "leaked secret:\n{cfg_report}"
+        );
+
+        // Clean `trivy fs` run collapses cleanly.
+        let clean_trivy = "\
+2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled
+2026-12-27T09:00:01Z\tINFO\tNumber of language-specific files\tnum=1
+
+Cargo.lock (cargo)
+==================
+Total: 0 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 0)
+";
+        let clean = feed(clean_trivy, "").clean("trivy fs").unwrap();
+        assert!(
+            clean.contains("trivy fs: 0 findings") && clean.contains("Total: 0"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn checkov_groups_by_ckv_rule_preserves_resources_ranges_and_summary() {
+        let out = "\
+       _               _
+   ___| |__   ___  ___| | _______   __
+  / __| '_ \\ / _ \\/ __| |/ / _ \\ \\ / /
+ | (__| | | |  __/ (__|   < (_) \\ V /
+  \\___|_| |_|\\___|\\___|_|\\_\\___/ \\_/
+
+By Prisma Cloud | version: 3.2.142
+
+terraform scan results:
+
+Passed checks: 42, Failed checks: 4, Skipped checks: 1
+
+Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"
+\tFAILED for resource: aws_s3_bucket.logs
+\tFile: /infra/s3.tf:1-14
+\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging
+
+\t\t1  | resource \"aws_s3_bucket\" \"logs\" {
+\t\t2  |   bucket = \"acme-logs\"
+\t\t14 | }
+
+Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"
+\tFAILED for resource: aws_s3_bucket.assets
+\tFile: /infra/s3.tf:16-28
+\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging
+
+\t\t16 | resource \"aws_s3_bucket\" \"assets\" {
+\t\t28 | }
+
+Check: CKV_AWS_20: \"S3 Bucket has an ACL defined which allows public READ access.\"
+\tFAILED for resource: aws_s3_bucket_acl.public
+\tFile: /infra/s3.tf:30-35
+\tGuide: https://docs.prismacloud.io/aws/s3-1-acl
+
+Check: CKV_AWS_19: \"Ensure all data stored in the S3 bucket is securely encrypted at rest\"
+\tPASSED for resource: aws_s3_bucket.logs
+\tFile: /infra/s3.tf:1-14
+
+Check: CKV_K8S_43: \"Image should use digest\"
+\tFAILED for resource: Deployment.default.api
+\tFile: /k8s/deploy.yaml:1-42
+\tGuide: https://docs.prismacloud.io/k8s/image-digest
+";
+        let (report, _) = feed(out, "").finish("checkov", 4096, None).unwrap();
+        eprintln!(
+            "metric: checkov: {} -> {} bytes ({:.1}% cut)",
+            out.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / out.len() as f64)
+        );
+        assert!(
+            report.len() * 2 < out.len(),
+            "expected >50% byte cut: raw={} compact={}\n{report}",
+            out.len(),
+            report.len()
+        );
+        // PASSED check ignored; only the 3 failed checks counted.
+        assert!(
+            report.contains(
+                "checkov: 4 finding(s), 4 error(s), 0 warning(s) · 3 rule(s) · 2 file(s)"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("error CKV_AWS_18 ×2  Ensure the S3 bucket has access logging enabled"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "aws_s3_bucket.logs (infra/s3.tf:1-14), aws_s3_bucket.assets (infra/s3.tf:16-28) [stdout:13-20]"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("error CKV_AWS_20 ×1"), "{report}");
+        assert!(
+            report.contains("aws_s3_bucket_acl.public (infra/s3.tf:30-35) [stdout:30-33]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("error CKV_K8S_43 ×1  Image should use digest"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Deployment.default.api (k8s/deploy.yaml:1-42) [stdout:39-42]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Passed checks: 42, Failed checks: 4, Skipped checks: 1 [stdout:11]"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("CKV_AWS_19"),
+            "PASSED check must not be reported:\n{report}"
+        );
+
+        // Clean Checkov run collapses into 1 line.
+        let clean_out = "\
+       _               _
+   ___| |__   ___  ___| | _______   __
+  / __| '_ \\ / _ \\/ __| |/ / _ \\ \\ / /
+ | (__| | | |  __/ (__|   < (_) \\ V /
+  \\___|_| |_|\\___|\\___|_|\\_\\___/ \\_/
+
+By Prisma Cloud | version: 3.2.142
+
+terraform scan results:
+
+Passed checks: 42, Failed checks: 0, Skipped checks: 0
+";
+        let clean = feed(clean_out, "").clean("checkov").unwrap();
+        assert!(
+            clean.contains("checkov: 0 findings") && clean.contains("Failed checks: 0"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn detekt_groups_rulesets_and_one_line_diagnostics_with_line_links() {
+        let out = "\
+potential-bugs - 20min debt
+\tUnsafeCast - [cast] at /repo/src/main/kotlin/com/acme/Parser.kt:18:12 - Signature=Parser.kt$Parser$parse
+\tUnsafeCast - [cast] at /repo/src/main/kotlin/com/acme/Codec.kt:44:9 - Signature=Codec.kt$Codec$decode
+complexity - 10min debt
+\tLongMethod - [handleRequest] at /repo/src/main/kotlin/com/acme/ApiHandler.kt:42:5 - Signature=ApiHandler.kt$ApiHandler$handleRequest
+\tLongMethod - [processOrder] at /repo/src/main/kotlin/com/acme/OrderService.kt:88:5 - Signature=OrderService.kt$OrderService$processOrder
+style - 15min debt
+\tMagicNumber - [42] at /repo/src/main/kotlin/com/acme/Pricing.kt:19:21
+\tMagicNumber - [100] at /repo/src/main/kotlin/com/acme/Pricing.kt:27:14
+\tMagicNumber - [250] at /repo/src/main/kotlin/com/acme/Pricing.kt:35:18
+
+Overall debt: 45min
+
+potential-bugs - 2 findings
+complexity - 2 findings
+style - 3 findings
+Analysis failed with 7 weighted issues.
+";
+        let (report, _) = feed(out, "").finish("detekt", 4096, None).unwrap();
+        eprintln!(
+            "metric: detekt: {} -> {} bytes ({:.1}% cut)",
+            out.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / out.len() as f64)
+        );
+        assert!(
+            report.len() < out.len(),
+            "expected byte reduction: raw={} compact={}\n{report}",
+            out.len(),
+            report.len()
+        );
+        assert!(
+            report
+                .contains("detekt: 7 finding(s), 2 error(s), 5 warning(s) · 3 rule(s) · 5 file(s)"),
+            "{report}"
+        );
+        // `potential-bugs` sorts first as errors ahead of `style` and `complexity` warnings.
+        let bug_pos = report
+            .find("error potential-bugs/UnsafeCast ×2")
+            .expect(&report);
+        let style_pos = report.find("warning style/MagicNumber ×3").expect(&report);
+        assert!(bug_pos < style_pos, "{report}");
+        assert!(
+            report.contains(
+                "src/main/kotlin/com/acme/Codec.kt:44:9, src/main/kotlin/com/acme/Parser.kt:18:12 [stdout:2-2]"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("src/main/kotlin/com/acme/Pricing.kt:19:21, 27:14, 35:18 [stdout:8-8]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("warning complexity/LongMethod ×2"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Overall debt: 45min [stdout:12]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Analysis failed with 7 weighted issues. [stdout:17]"),
+            "{report}"
+        );
+        assert!(!report.contains("other line(s)"), "{report}");
+
+        // Clean Detekt run collapses cleanly.
+        let clean = feed("detekt finished in 1420 ms.\n", "")
+            .clean("detekt")
+            .unwrap();
+        assert!(
+            clean.contains("detekt: 0 findings") && clean.contains("detekt finished in 1420 ms."),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn gitleaks_groups_by_rule_links_lines_and_never_prints_raw_secrets() {
+        let secret_aws = ["AKIA", "IOSFODNN7", "FAKEEXAMPLE"].concat();
+        let secret_ghp = ["ghp_", "1234567890abcdef", "1234567890abcdef1234"].concat();
+        let secret_ghp2 = ["ghp_", "fedcba0987654321", "fedcba09876543214321"].concat();
+        let out = format!(
+            "\
+    ○
+    │╲
+    │ ○
+    ○ ░
+    ░    gitleaks
+
+Finding:     AWS_KEY={secret_aws}
+Secret:      {secret_aws}
+RuleID:      aws-access-token
+Entropy:     3.684184
+File:        config/aws.env
+Line:        12
+Fingerprint: a1b2c3d4:config/aws.env:aws-access-token:12
+
+Finding:     TOKEN={secret_ghp}
+Secret:      {secret_ghp}
+RuleID:      github-pat
+Entropy:     4.123456
+File:        scripts/deploy.sh
+Line:        44
+Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef01
+Author:      Alice Dev
+Email:       alice@example.com
+Date:        2026-12-20T10:15:00Z
+Message:     temp token commit
+Fingerprint: 9f8e7d6c5b4a3210:scripts/deploy.sh:github-pat:44
+
+Finding:     BACKUP={secret_ghp2}
+Secret:      {secret_ghp2}
+RuleID:      github-pat
+Entropy:     4.250000
+File:        scripts/release.sh
+StartLine:   19
+Fingerprint: 11223344:scripts/release.sh:github-pat:19
+
+9:22AM INF 42 commits scanned.
+9:22AM INF scan completed in 182ms
+9:22AM WRN leaks found: 3
+"
+        );
+        let (report, _) = feed(&out, "")
+            .finish("gitleaks detect", 4096, None)
+            .unwrap();
+        eprintln!(
+            "metric: gitleaks detect: {} -> {} bytes ({:.1}% cut)",
+            out.len(),
+            report.len(),
+            100.0 * (1.0 - report.len() as f64 / out.len() as f64)
+        );
+        assert!(
+            report.len() * 3 < out.len(),
+            "expected >65% byte cut: raw={} compact={}\n{report}",
+            out.len(),
+            report.len()
+        );
+        assert!(
+            report.contains(
+                "gitleaks detect: 3 finding(s), 3 error(s), 0 warning(s) · 2 rule(s) · 3 file(s)"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("error github-pat ×2  secret leak detected"),
+            "{report}"
+        );
+        assert!(
+            report.contains("scripts/deploy.sh:44, scripts/release.sh:19 [stdout:15-26]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("error aws-access-token ×1  secret leak detected"),
+            "{report}"
+        );
+        assert!(
+            report.contains("config/aws.env:12 [stdout:7-13]"),
+            "{report}"
+        );
+        assert!(
+            report.contains("9:22AM WRN leaks found: 3 [stdout:38]"),
+            "{report}"
+        );
+
+        // CRITICAL SECURITY INVARIANT: ZERO raw secret, Finding, or Commit Message text leaked!
+        for forbidden in [
+            secret_aws.as_str(),
+            secret_ghp.as_str(),
+            secret_ghp2.as_str(),
+            "AWS_KEY=",
+            "TOKEN=",
+            "BACKUP=",
+            "temp token commit",
+        ] {
+            assert!(
+                !report.contains(forbidden),
+                "gitleaks compactor MUST NEVER echo {forbidden:?}:\n{report}"
+            );
+        }
+
+        // Clean gitleaks run collapses cleanly.
+        let clean_out = "\
+    ○
+    │╲
+    │ ○
+    ○ ░
+    ░    gitleaks
+
+9:22AM INF 42 commits scanned.
+9:22AM INF scan completed in 95ms
+9:22AM INF no leaks found
+";
+        let clean = feed(clean_out, "").clean("gitleaks detect").unwrap();
+        assert!(
+            clean.contains("gitleaks detect: 0 findings") && clean.contains("no leaks found"),
+            "{clean}"
+        );
+
+        // Non-verbose gitleaks leak warning (no parsed blocks) fails closed!
+        let non_verbose = "9:22AM INF 42 commits scanned.\n9:22AM WRN leaks found: 2\n";
+        assert_eq!(feed(non_verbose, "").clean("gitleaks detect"), None);
+        assert!(
+            feed(non_verbose, "")
+                .finish("gitleaks detect", 4096, None)
                 .is_none()
         );
     }

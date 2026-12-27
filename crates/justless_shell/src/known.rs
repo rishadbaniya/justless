@@ -36,6 +36,62 @@ const MOCHA_EXCEPT: &[&str] = &[
     "--dry-run",
 ];
 
+/// Options that keep `trivy fs` / `trivy config` / `trivy repo` as written
+/// (machine output files, templates, quiet mode, help/version; non-table
+/// `-f`/`--format` values are also filtered by [`is_trivy_display_args`]).
+const TRIVY_EXCEPT: &[&str] = &[
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "-o",
+    "--output",
+    "-t",
+    "--template",
+    "-q",
+    "--quiet",
+];
+
+/// Options that keep `checkov` as written (help, version, check listing,
+/// file/baseline writes; non-`cli` `-o`/`--output` values are also filtered by
+/// [`is_checkov_display_args`]).
+const CHECKOV_EXCEPT: &[&str] = &[
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "-l",
+    "--list",
+    "--output-file-path",
+    "--create-baseline",
+];
+
+/// Options that keep `detekt` as written (help, version, auto-correct,
+/// baseline/config generation, AST dumps; machine `-r`/`--report` outputs are
+/// also filtered by [`is_detekt_display_args`]).
+const DETEKT_EXCEPT: &[&str] = &[
+    "-h",
+    "--help",
+    "--version",
+    "--auto-correct",
+    "-ac",
+    "--create-baseline",
+    "--generate-config",
+    "--print-ast",
+];
+
+/// Options that keep `gitleaks detect` / `gitleaks protect` as written
+/// (machine report formats/paths and help; `-v`/`--verbose` stays allowed).
+const GITLEAKS_EXCEPT: &[&str] = &[
+    "-h",
+    "--help",
+    "-f",
+    "--report-format",
+    "--format",
+    "-r",
+    "--report-path",
+];
+
 /// The words each routed command starts with, after any package runner, and the
 /// options that keep it as written.
 pub const ROUTED: &[(&[&str], &[&str])] = &[
@@ -296,6 +352,13 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["markdownlint-cli2"], &[]),
     (&["yamllint"], &[]),
     (&["ansible-lint"], &[]),
+    (&["trivy", "fs"], TRIVY_EXCEPT),
+    (&["trivy", "config"], TRIVY_EXCEPT),
+    (&["trivy", "repo"], TRIVY_EXCEPT),
+    (&["checkov"], CHECKOV_EXCEPT),
+    (&["detekt"], DETEKT_EXCEPT),
+    (&["gitleaks", "detect"], GITLEAKS_EXCEPT),
+    (&["gitleaks", "protect"], GITLEAKS_EXCEPT),
     (&["pre-commit", "run"], &[]),
     // Packages on the machine
     (&["brew", "install"], &[]),
@@ -350,6 +413,10 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["kubectl", "top"], &["-w", "--watch", "--no-headers"]),
     (&["kubectl", "rollout", "status"], &["-w", "--watch"]),
     (
+        &["kubectl", "rollout", "history"],
+        &["-o", "--output", "--revision", "-h", "--help"],
+    ),
+    (
         &["kubectl", "get", "events"],
         &["-w", "--watch", "-o", "--output"],
     ),
@@ -389,17 +456,21 @@ pub const ROUTED: &[(&[&str], &[&str])] = &[
     (&["oc", "describe"], &[]),
     (&["oc", "diff"], &[]),
     (&["oc", "status"], &[]),
+    (
+        &["oc", "rollout", "history"],
+        &["-o", "--output", "--revision", "-h", "--help"],
+    ),
     (&["helm", "list"], &[]),
     (&["helm", "status"], &[]),
     (&["helm", "history"], &[]),
     (&["terraform", "plan"], &[]),
     (&["terraform", "state", "list"], &[]),
-    (&["terraform", "validate"], &[]),
+    (&["terraform", "validate"], &["-json", "--json"]),
     (&["terraform", "fmt"], &[]),
     (&["terraform", "init"], &[]),
     (&["tofu", "plan"], &[]),
     (&["tofu", "state", "list"], &[]),
-    (&["tofu", "validate"], &[]),
+    (&["tofu", "validate"], &["-json", "--json"]),
     (&["tofu", "fmt"], &[]),
     (&["tofu", "init"], &[]),
     (&["terragrunt", "plan"], &["-json", "--json"]),
@@ -2135,6 +2206,184 @@ pub fn is_yarn_mocha_args(args: &[&str]) -> bool {
     )
 }
 
+/// Whether `args` (after `trivy`) invoke `trivy fs`, `trivy config`, or
+/// `trivy repo` in default human-readable table mode, rejecting machine formats
+/// (`-f json`, `--format sarif`, `cyclonedx`, `spdx`, `spdx-json`, `template`,
+/// `github`, `cosign-vuln`, etc.), `-o`/`--output`, `-t`/`--template`, quiet
+/// mode, and help/version flags.
+pub fn is_trivy_display_args(args: &[&str]) -> bool {
+    let tail = match args {
+        ["fs" | "config" | "repo", rest @ ..] => rest,
+        _ => return false,
+    };
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if TRIVY_EXCEPT.contains(&flag)
+            || matches!(flag, "--json" | "--sarif")
+            || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
+            || (arg.starts_with("-t") && arg.len() > 2 && !arg.starts_with("--"))
+        {
+            return false;
+        }
+        if matches!(flag, "-f" | "--format") {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    tail.get(i).copied()
+                }
+            };
+            if !val.is_some_and(|v| v.eq_ignore_ascii_case("table")) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(attached) = arg.strip_prefix("-f")
+            && !attached.is_empty()
+            && !arg.starts_with("--")
+        {
+            if !attached.eq_ignore_ascii_case("table") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `args` (after `checkov`) run in CLI display mode, allowing default
+/// output or `-o cli` / `--output=cli` while rejecting machine formats (`json`,
+/// `sarif`, `junitxml`, `csv`, `github_failed_only`, `gitlab_sast`, `cyclonedx`,
+/// `spdx`, etc.), `--output-file-path`, `--create-baseline`, `-l`/`--list`, and
+/// help/version flags.
+pub fn is_checkov_display_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if CHECKOV_EXCEPT.contains(&flag) || matches!(flag, "--json" | "--sarif") {
+            return false;
+        }
+        if matches!(flag, "-o" | "--output") {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    args.get(i).copied()
+                }
+            };
+            if !val.is_some_and(|v| v.eq_ignore_ascii_case("cli")) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(attached) = arg.strip_prefix("-o")
+            && !attached.is_empty()
+            && !arg.starts_with("--")
+        {
+            if !attached.eq_ignore_ascii_case("cli") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_detekt_machine_report(spec: &str) -> bool {
+    let kind = spec.split_once(':').map_or(spec, |(k, _)| k);
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "xml" | "sarif" | "html" | "md" | "json"
+    )
+}
+
+/// Whether `args` (after `detekt`) run a read-only console analysis, rejecting
+/// `--auto-correct`/`-ac`, `--create-baseline`, `--generate-config`,
+/// `--print-ast`, help/version, and machine `-r`/`--report` (`xml`/`sarif`/
+/// `html`/`md`) outputs.
+pub fn is_detekt_display_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if DETEKT_EXCEPT.contains(&flag) || matches!(flag, "--json" | "--xml" | "--sarif") {
+            return false;
+        }
+        if matches!(flag, "-r" | "--report") {
+            let val = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    args.get(i).copied()
+                }
+            };
+            if val.is_none_or(is_detekt_machine_report) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(attached) = arg.strip_prefix("-r")
+            && !attached.is_empty()
+            && !arg.starts_with("--")
+        {
+            if is_detekt_machine_report(attached) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `args` (after `gitleaks`) invoke `gitleaks detect` or
+/// `gitleaks protect` in display mode (keeping `-v`/`--verbose` and `--redact`
+/// allowed while rejecting `-f`/`--report-format` json/csv/sarif/junit,
+/// `-r`/`--report-path`, and help).
+pub fn is_gitleaks_display_args(args: &[&str]) -> bool {
+    let tail = match args {
+        ["detect" | "protect", rest @ ..] => rest,
+        _ => return false,
+    };
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if GITLEAKS_EXCEPT.contains(&flag)
+            || matches!(flag, "--json" | "--sarif")
+            || (arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--"))
+            || (arg.starts_with("-r") && arg.len() > 2 && !arg.starts_with("--"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether the hooks route this command for its preview alone.
 pub fn listed(words: &[&str]) -> bool {
     longest(ROUTED, words).is_some() || container_stats_oneshot(words) || deptree_conditional(words)
@@ -2165,6 +2414,14 @@ pub fn routes(words: &[&str]) -> bool {
             ["zig", "test"] => is_zig_test_args(&tool[1..]),
             ["mocha"] => is_mocha_display_args(&tool[1..]),
             ["yarn", "mocha"] => is_yarn_mocha_args(&tool[1..]),
+            ["trivy", "fs" | "config" | "repo"] => is_trivy_display_args(&tool[1..]),
+            ["checkov"] => is_checkov_display_args(&tool[1..]),
+            ["detekt"] => is_detekt_display_args(&tool[1..]),
+            ["gitleaks", "detect" | "protect"] => is_gitleaks_display_args(&tool[1..]),
+            ["kubectl" | "oc", "rollout", "history"] => !tool[1..]
+                .iter()
+                .take_while(|&&a| a != "--")
+                .any(|a| a.starts_with("-o") && a.len() > 2 && !a.starts_with("--")),
             _ => true,
         }
     })
@@ -3387,5 +3644,124 @@ mod tests {
         ]));
         assert!(!is_zig_test_args(&["build"]));
         assert!(!is_zig_test_args(&["build", "--list-steps"]));
+    }
+
+    #[test]
+    fn wave27_security_lint_and_rollout_history_route_safely_and_gate_machine_formats() {
+        for allowed in [
+            "trivy fs .",
+            "trivy fs --severity HIGH,CRITICAL .",
+            "trivy fs -f table .",
+            "trivy fs --format=table .",
+            "trivy config ./infra",
+            "trivy repo https://github.com/org/repo",
+            "checkov -d .",
+            "checkov -f main.tf",
+            "checkov --directory infra/ --compact --quiet",
+            "checkov -d . -o cli",
+            "checkov -d . --output=cli",
+            "detekt",
+            "detekt --input src/main/kotlin --config detekt.yml",
+            "detekt -i src/ -r txt:build/detekt.txt",
+            "gitleaks detect",
+            "gitleaks detect -v --source . --redact",
+            "gitleaks detect --no-git --verbose",
+            "gitleaks protect --staged -v",
+            "gitleaks protect --staged --redact",
+            "kubectl rollout history deployment/api",
+            "kubectl -n prod rollout history deploy/api",
+            "oc rollout history deployment/api",
+            "oc --context staging -n prod rollout history deploy/api",
+            "terraform validate",
+            "tofu validate",
+        ] {
+            let words: Vec<&str> = allowed.split(' ').collect();
+            assert!(routes(&words), "expected routed: {allowed}");
+            assert!(!approvable(&words), "must never auto-approve: {allowed}");
+            assert!(
+                !legacy_hook(&words) && profile(&words).is_none(),
+                "must stay in known::ROUTED, not legacy_hook/profile: {allowed}"
+            );
+        }
+
+        for rejected in [
+            // Trivy machine formats, output files, templates, quiet, and non-listed subcommands.
+            "trivy fs -f json .",
+            "trivy fs --format json .",
+            "trivy fs --format=sarif .",
+            "trivy fs -f cyclonedx .",
+            "trivy fs --format=spdx .",
+            "trivy fs --format spdx-json .",
+            "trivy fs --format template .",
+            "trivy fs -fjson .",
+            "trivy fs -f",
+            "trivy fs -o report.txt .",
+            "trivy fs --output=report.json .",
+            "trivy fs -oreport.txt .",
+            "trivy fs -t @contrib/junit.tpl .",
+            "trivy fs --template @contrib/junit.tpl .",
+            "trivy fs -q .",
+            "trivy fs --help",
+            "trivy config -f sarif ./infra",
+            "trivy repo --format=json https://github.com/org/repo",
+            "trivy image alpine:3.20",
+            "trivy k8s cluster",
+            // Checkov machine formats, file writes, baseline creation, list, help.
+            "checkov -d . -o json",
+            "checkov -d . --output sarif",
+            "checkov -d . --output=junitxml",
+            "checkov -d . -o csv",
+            "checkov -d . -o github_failed_only",
+            "checkov -d . -o cli -o json",
+            "checkov -d . -ojson",
+            "checkov -d . -o",
+            "checkov -d . --output-file-path out/",
+            "checkov -d . --create-baseline",
+            "checkov -l",
+            "checkov --list",
+            "checkov --help",
+            // Detekt machine reports, mutating auto-correct, baseline/config writes, help.
+            "detekt --report xml:build/detekt.xml",
+            "detekt -r sarif:build/detekt.sarif",
+            "detekt --report=html:build/detekt.html",
+            "detekt --report md:build/detekt.md",
+            "detekt -rxml:build/detekt.xml",
+            "detekt -r",
+            "detekt --auto-correct",
+            "detekt -ac",
+            "detekt --create-baseline",
+            "detekt --generate-config",
+            "detekt --print-ast",
+            "detekt --help",
+            "detekt --version",
+            // Gitleaks machine report formats & report file paths.
+            "gitleaks detect -f json",
+            "gitleaks detect --report-format json",
+            "gitleaks detect --report-format=sarif",
+            "gitleaks detect --report-format csv",
+            "gitleaks detect -fjson",
+            "gitleaks detect -r leaks.json",
+            "gitleaks detect --report-path=leaks.sarif",
+            "gitleaks detect --help",
+            "gitleaks protect -f sarif",
+            "gitleaks protect --report-format=json",
+            "gitleaks version",
+            // Rollout history single-revision template & machine formats.
+            "kubectl rollout history deployment/api --revision=4",
+            "kubectl rollout history deployment/api --revision 4",
+            "kubectl rollout history deployment/api -o json",
+            "kubectl rollout history deployment/api -oyaml",
+            "kubectl rollout history deployment/api --output=yaml",
+            "oc rollout history deployment/api -o json",
+            "oc rollout history deployment/api --revision=2",
+            // Terraform/OpenTofu validate machine JSON mode.
+            "terraform validate -json",
+            "terraform validate --json",
+            "tofu validate -json",
+            "tofu validate --json",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert!(!routes(&words), "must stay unrouted: {rejected}");
+        }
     }
 }

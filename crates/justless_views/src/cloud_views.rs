@@ -53,12 +53,30 @@ static KUBE_API_VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^v\d+(?:(?:alpha|beta)\d+)?$").expect("k8s version pattern"));
 static TABLE_HEADER_COL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\S(?:[^\t ]| [^\t ])*").expect("table header col pattern"));
+static TF_ON_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^on\s+(.+?)\s+line\s+(\d+)(?:,\s+.*)?:\s*$").expect("terraform on line pattern")
+});
+static TF_SNIPPET_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+:\s").expect("terraform snippet line pattern"));
+static ROLLOUT_ROW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+)\s+(.*?)\s*$").expect("rollout history row pattern"));
+static EC2_INSTANCE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^i-[0-9a-f]{8,17}$").expect("ec2 instance id pattern"));
+static EC2_INSTANCE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[a-z][a-z0-9]{1,5}\.(?:nano|micro|small|medium|large|\d*xlarge|metal(?:-\d+xl)?)$",
+    )
+    .expect("ec2 instance type pattern")
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewKind {
     KubeDiff(&'static str),
+    KubeRolloutHistory(&'static str),
     HelmManifest(&'static str),
+    TerraformValidate(&'static str),
     AwsS3Ls,
+    AwsEc2Instances,
     CloudTable(&'static str, CloudTableKind),
 }
 
@@ -73,8 +91,11 @@ impl ViewKind {
     fn tag(self) -> &'static str {
         match self {
             Self::KubeDiff(_) => "kube_diff",
+            Self::KubeRolloutHistory(_) => "kubectl rollout history",
             Self::HelmManifest(_) => "helm_manifest",
+            Self::TerraformValidate(label) => label,
             Self::AwsS3Ls => "aws_s3_ls",
+            Self::AwsEc2Instances => "aws_ec2_instances",
             Self::CloudTable(_, CloudTableKind::GcloudList) => "gcloud_list",
             Self::CloudTable(_, CloudTableKind::AzList) => "az_list",
             Self::CloudTable(_, CloudTableKind::AwsStackEvents) => "aws_stack_events",
@@ -101,8 +122,13 @@ pub fn format(words: &[&str], text: &str, max_bytes: usize) -> Option<String> {
     let lines = split_clean_lines(text, MAX_LINE_BYTES)?;
     let rendered = match kind {
         ViewKind::KubeDiff(label) => format_kube_diff(&lines, label, max_bytes),
+        ViewKind::KubeRolloutHistory(label) => {
+            format_kube_rollout_history(&lines, label, max_bytes)
+        }
         ViewKind::HelmManifest(label) => format_helm_manifest(&lines, label, max_bytes),
+        ViewKind::TerraformValidate(label) => format_terraform_validate(&lines, label, max_bytes),
         ViewKind::AwsS3Ls => format_aws_s3_ls(&lines, max_bytes),
+        ViewKind::AwsEc2Instances => format_aws_ec2_instances(&lines, max_bytes),
         ViewKind::CloudTable(label, table_kind) => {
             format_cloud_table(&lines, label, table_kind, max_bytes)
         }
@@ -155,18 +181,54 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                 ],
                 &["--insecure-skip-tls-verify", "--server-side"],
             );
-            let ["diff", tail @ ..] = rest else {
-                return None;
-            };
-            if has_flag(tail, &["-h", "--help", "-o", "--output"]) {
+            match rest {
+                ["diff", tail @ ..] => {
+                    if has_flag(tail, &["-h", "--help", "-o", "--output"]) {
+                        return None;
+                    }
+                    let label = if prog == "oc" {
+                        "oc diff"
+                    } else {
+                        "kubectl diff"
+                    };
+                    Some(ViewKind::KubeDiff(label))
+                }
+                ["rollout", "history", tail @ ..] => {
+                    if has_flag(tail, &["-h", "--help", "-o", "--output", "--revision"])
+                        || tail
+                            .iter()
+                            .any(|a| a.starts_with("-o") && a.len() > 2 && !a.starts_with("--"))
+                    {
+                        return None;
+                    }
+                    let label = if prog == "oc" {
+                        "oc rollout history"
+                    } else {
+                        "kubectl rollout history"
+                    };
+                    Some(ViewKind::KubeRolloutHistory(label))
+                }
+                _ => None,
+            }
+        }
+        prog @ ("terraform" | "tofu" | "terragrunt") => {
+            if has_flag(args, &["-json", "--json", "-h", "--help", "--version"]) {
                 return None;
             }
-            let label = if prog == "oc" {
-                "oc diff"
-            } else {
-                "kubectl diff"
+            let rest = skip_flags(
+                args,
+                &["-chdir", "--terragrunt-working-dir", "--working-dir"],
+                &[],
+            );
+            let ["validate", ..] = rest else {
+                return None;
             };
-            Some(ViewKind::KubeDiff(label))
+            let label = match prog {
+                "tofu" => "tofu validate",
+                "terragrunt" => "terragrunt validate",
+                _ => "terraform validate",
+            };
+            Some(ViewKind::TerraformValidate(label))
         }
         "helm" => {
             if has_flag(args, &["--debug"]) {
@@ -232,6 +294,7 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             );
             match rest {
                 ["s3", "ls", ..] => Some(ViewKind::AwsS3Ls),
+                ["ec2", "describe-instances", ..] => Some(ViewKind::AwsEc2Instances),
                 ["cloudformation", "describe-stack-events", ..] => Some(ViewKind::CloudTable(
                     "aws cloudformation describe-stack-events",
                     CloudTableKind::AwsStackEvents,
@@ -280,6 +343,8 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                 ["run", "revisions", "list", ..] => "gcloud run revisions list",
                 ["container", "clusters", "list", ..] => "gcloud container clusters list",
                 ["container", "node-pools", "list", ..] => "gcloud container node-pools list",
+                ["sql", "instances", "list", ..] => "gcloud sql instances list",
+                ["redis", "instances", "list", ..] => "gcloud redis instances list",
                 ["functions", "list", ..] => "gcloud functions list",
                 ["builds", "list", ..] => "gcloud builds list",
                 ["projects", "list", ..] => "gcloud projects list",
@@ -305,6 +370,7 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
             let label = match rest {
                 ["vm", "list", ..] => "az vm list",
                 ["aks", "list", ..] => "az aks list",
+                ["aks", "nodepool", "list", ..] => "az aks nodepool list",
                 ["webapp", "list", ..] => "az webapp list",
                 ["functionapp", "list", ..] => "az functionapp list",
                 ["containerapp", "list", ..] => "az containerapp list",
@@ -3607,7 +3673,7 @@ fn write_status_label(dst: &mut String, row: &CloudRow<'_>, status_cols: &[usize
     if count == 0 {
         dst.push_str("OK");
     } else if count == 1 {
-        if first == "✔" || first == "+" {
+        if first == "✔" || first == "✓" || first == "+" {
             dst.push_str("READY");
         } else {
             dst.push_str(first);
@@ -3618,6 +3684,7 @@ fn write_status_label(dst: &mut String, row: &CloudRow<'_>, status_cols: &[usize
 fn is_healthy_cloud_status(val: &str) -> bool {
     const HEALTHY: &[&str] = &[
         "RUNNING",
+        "RUNNABLE",
         "ACTIVE",
         "READY",
         "SUCCEEDED",
@@ -3630,6 +3697,7 @@ fn is_healthy_cloud_status(val: &str) -> bool {
         "ONLINE",
         "TRUE",
         "✔",
+        "✓",
         "+",
     ];
     HEALTHY.iter().any(|h| val.eq_ignore_ascii_case(h))
@@ -4088,6 +4156,612 @@ fn slice_by_char_spans<'a>(line: &'a str, spans: &[(usize, Option<usize>)]) -> V
         }
     }
     cells
+}
+
+// ============================================================================
+// 5. `terraform validate` / `tofu validate` / `terragrunt validate`
+// ============================================================================
+
+struct TfValidateDiag {
+    is_error: bool,
+    summary: String,
+    resource: Option<String>,
+    location: Option<String>,
+    detail: Option<String>,
+    first_line: usize,
+    last_line: usize,
+}
+
+fn strip_tf_box_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('│') {
+        rest.strip_prefix(' ').unwrap_or(rest).trim()
+    } else {
+        trimmed.trim()
+    }
+}
+
+fn format_terraform_validate(
+    lines: &[Cow<'_, str>],
+    label: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    // Fail closed on JSON output (`terraform validate -json`).
+    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty())
+        && (first.starts_with('{') || first.starts_with('['))
+    {
+        return None;
+    }
+
+    let mut diags: Vec<TfValidateDiag> = Vec::new();
+    let mut current: Option<TfValidateDiag> = None;
+    let mut success_line: Option<(usize, &str)> = None;
+    let mut box_start: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw = line.as_ref();
+        let trimmed = raw.trim();
+
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "╷" {
+            if let Some(d) = current.take() {
+                diags.push(d);
+            }
+            box_start = Some(line_no);
+            continue;
+        }
+        if trimmed == "╵" {
+            if let Some(mut d) = current.take() {
+                d.last_line = line_no;
+                diags.push(d);
+            }
+            box_start = None;
+            continue;
+        }
+
+        let body = strip_tf_box_prefix(raw);
+        if body.is_empty() {
+            if let Some(d) = current.as_mut() {
+                d.last_line = line_no;
+            }
+            continue;
+        }
+        if body.starts_with("Success!") {
+            if let Some(d) = current.take() {
+                diags.push(d);
+            }
+            success_line = Some((line_no, body));
+            continue;
+        }
+        if let Some(rest) = body
+            .strip_prefix("Error:")
+            .or_else(|| body.strip_prefix("Warning:"))
+        {
+            if let Some(d) = current.take() {
+                diags.push(d);
+            }
+            let is_error = body.starts_with("Error:");
+            let first = box_start.take().unwrap_or(line_no);
+            current = Some(TfValidateDiag {
+                is_error,
+                summary: rest.trim().to_owned(),
+                resource: None,
+                location: None,
+                detail: None,
+                first_line: first,
+                last_line: line_no,
+            });
+            continue;
+        }
+        if let Some(d) = current.as_mut() {
+            d.last_line = line_no;
+            if let Some(res) = body.strip_prefix("with ") {
+                if d.resource.is_none() {
+                    d.resource = Some(res.trim().trim_end_matches(',').to_owned());
+                }
+            } else if let Some(caps) = TF_ON_LINE.captures(body) {
+                if d.location.is_none() {
+                    d.location = Some(format!("{}:{}", &caps[1], &caps[2]));
+                }
+            } else if TF_SNIPPET_LINE.is_match(body)
+                || (body.starts_with("(and ") && body.ends_with(" elsewhere)"))
+            {
+                // Skip raw source snippet and overflow boilerplate; line pointers link back.
+            } else if d.detail.is_none() {
+                d.detail = Some(clip(body, 200).to_owned());
+            }
+        }
+    }
+    if let Some(d) = current.take() {
+        diags.push(d);
+    }
+
+    if diags.is_empty() {
+        return None;
+    }
+
+    // Group by (severity rank: 0=error, 1=warning; summary).
+    let mut groups: BTreeMap<(u8, String), Vec<&TfValidateDiag>> = BTreeMap::new();
+    let mut err_count = 0usize;
+    let mut warn_count = 0usize;
+    for d in &diags {
+        if d.is_error {
+            err_count += 1;
+        } else {
+            warn_count += 1;
+        }
+        let rank = u8::from(!d.is_error);
+        groups.entry((rank, d.summary.clone())).or_default().push(d);
+    }
+
+    let mut ordered: Vec<_> = groups.into_iter().collect();
+    ordered.sort_by(|((ra, sa), da), ((rb, sb), db)| {
+        ra.cmp(rb).then(db.len().cmp(&da.len())).then(sa.cmp(sb))
+    });
+
+    let mut out = String::with_capacity(max_bytes.min(256 + ordered.len() * 140));
+    let _ = writeln!(
+        out,
+        "{label}: {} diagnostic(s) ({err_count} error(s), {warn_count} warning(s)) · {} rule(s) {}",
+        diags.len(),
+        ordered.len(),
+        range_tag(1, lines.len())
+    );
+    if let Some((ln, msg)) = success_line {
+        let _ = writeln!(out, "{msg} {}", range_tag(ln, ln));
+    }
+
+    let mut shown_groups = 0usize;
+    for ((rank, summary), items) in &ordered {
+        let sev = if *rank == 0 { "error" } else { "warning" };
+        let first = items[0];
+        let mut block = String::with_capacity(160);
+        let _ = write!(block, "{sev} {summary} ×{}", items.len());
+        if let Some(detail) = &first.detail {
+            let _ = write!(block, "  {detail}");
+        }
+        block.push('\n');
+
+        let mut places: Vec<String> = Vec::new();
+        for item in items {
+            let place = match (&item.resource, &item.location) {
+                (Some(r), Some(l)) => format!("{r} ({l})"),
+                (Some(r), None) => r.clone(),
+                (None, Some(l)) => l.clone(),
+                (None, None) => continue,
+            };
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        block.push_str("  ");
+        for (i, p) in places.iter().take(4).enumerate() {
+            if i > 0 {
+                block.push_str(", ");
+            }
+            block.push_str(p);
+        }
+        if places.len() > 4 {
+            let _ = write!(block, " +{} more", places.len() - 4);
+        }
+        if !places.is_empty() {
+            block.push(' ');
+        }
+        let _ = writeln!(block, "{}", range_tag(first.first_line, first.last_line));
+
+        if out.len() + block.len() + 64 > max_bytes {
+            break;
+        }
+        out.push_str(&block);
+        shown_groups += 1;
+    }
+
+    if shown_groups < ordered.len() {
+        let rem = &ordered[shown_groups..];
+        let rem_diags: usize = rem.iter().map(|(_, v)| v.len()).sum();
+        let first = rem
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|d| d.first_line))
+            .min()
+            .unwrap_or(1);
+        let last = rem
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|d| d.last_line))
+            .max()
+            .unwrap_or(first);
+        let note = format!(
+            "+{} more rule(s) ({rem_diags} diagnostics) {}\n",
+            rem.len(),
+            range_tag(first, last)
+        );
+        if out.len() + note.len() <= max_bytes {
+            out.push_str(&note);
+        }
+    }
+
+    (out.len() <= max_bytes).then_some(out)
+}
+
+// ============================================================================
+// 6. `kubectl rollout history` / `oc rollout history`
+// ============================================================================
+
+struct RolloutRev<'a> {
+    rev: u64,
+    cause: &'a str,
+    line_no: usize,
+}
+
+struct RolloutSection<'a> {
+    resource: &'a str,
+    first_line: usize,
+    last_line: usize,
+    revs: Vec<RolloutRev<'a>>,
+}
+
+fn format_kube_rollout_history(
+    lines: &[Cow<'_, str>],
+    label: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    // Reject JSON/YAML or single-revision Pod Template dumps (fail closed).
+    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty())
+        && (first.starts_with('{') || first.starts_with('[') || first == "---")
+    {
+        return None;
+    }
+
+    let mut sections: Vec<RolloutSection<'_>> = Vec::new();
+    let mut warnings: Vec<(usize, &str)> = Vec::new();
+    let mut pending_resource: Option<(usize, &str)> = None;
+    let mut in_table = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw = line.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            in_table = false;
+            continue;
+        }
+        if trimmed.starts_with("Pod Template:") {
+            // Single-revision template output stays verbatim.
+            return None;
+        }
+        if is_warning_or_error(raw) {
+            warnings.push((line_no, trimmed));
+            continue;
+        }
+        if trimmed.starts_with("REVISION") && trimmed.contains("CHANGE-CAUSE") {
+            let (res_line, res_name) = pending_resource.take().unwrap_or((line_no, "workload"));
+            sections.push(RolloutSection {
+                resource: res_name,
+                first_line: res_line,
+                last_line: line_no,
+                revs: Vec::new(),
+            });
+            in_table = true;
+            continue;
+        }
+        if in_table
+            && let Some(caps) = ROLLOUT_ROW.captures(trimmed)
+            && let Ok(rev) = caps[1].parse::<u64>()
+        {
+            if let Some(sec) = sections.last_mut() {
+                sec.last_line = line_no;
+                sec.revs.push(RolloutRev {
+                    rev,
+                    cause: caps.get(2).map_or("", |m| m.as_str()),
+                    line_no,
+                });
+            }
+            continue;
+        }
+        in_table = false;
+        pending_resource = Some((line_no, trimmed));
+    }
+
+    let total_revs: usize = sections.iter().map(|s| s.revs.len()).sum();
+    if sections.is_empty() || total_revs < 6 {
+        return None;
+    }
+
+    const KEEP_RECENT: usize = 5;
+    let mut out = String::with_capacity(max_bytes.min(256 + sections.len() * 256));
+    for (n, warn) in &warnings {
+        let _ = writeln!(out, "{warn} {}", range_tag(*n, *n));
+    }
+
+    for sec in &sections {
+        if sec.revs.is_empty() {
+            continue;
+        }
+        let latest = sec.revs.last().map_or(0, |r| r.rev);
+        let hdr = format!(
+            "{label}: {} ({} revisions, latest=#{latest}) {}\n",
+            sec.resource,
+            sec.revs.len(),
+            range_tag(sec.first_line, sec.last_line)
+        );
+        if out.len() + hdr.len() > max_bytes {
+            break;
+        }
+        out.push_str(&hdr);
+
+        let recent_start = sec.revs.len().saturating_sub(KEEP_RECENT);
+        let mut i = 0usize;
+        while i < sec.revs.len() {
+            // Collapse contiguous runs of older `<none>` revisions (>= 2 rows).
+            if i < recent_start && is_none_cause(sec.revs[i].cause) {
+                let start = i;
+                while i < recent_start && is_none_cause(sec.revs[i].cause) {
+                    i += 1;
+                }
+                let run = &sec.revs[start..i];
+                if run.len() >= 2 {
+                    let line = format!(
+                        "  #{}..#{} ({} revisions, <none>) {}\n",
+                        run[0].rev,
+                        run[run.len() - 1].rev,
+                        run.len(),
+                        range_tag(run[0].line_no, run[run.len() - 1].line_no)
+                    );
+                    if out.len() + line.len() <= max_bytes {
+                        out.push_str(&line);
+                    }
+                    continue;
+                }
+                // Single `<none>` row: emit verbatim.
+                i = start;
+            }
+            let r = &sec.revs[i];
+            let cause = if r.cause.is_empty() {
+                "<none>"
+            } else {
+                clip(r.cause, 200)
+            };
+            let line = format!(
+                "  #{}  {cause} {}\n",
+                r.rev,
+                range_tag(r.line_no, r.line_no)
+            );
+            if out.len() + line.len() + 48 > max_bytes && i + 1 < sec.revs.len() {
+                let rem = &sec.revs[i..];
+                let note = format!(
+                    "  ... +{} more revision(s) {}\n",
+                    rem.len(),
+                    range_tag(rem[0].line_no, rem[rem.len() - 1].line_no)
+                );
+                if out.len() + note.len() <= max_bytes {
+                    out.push_str(&note);
+                }
+                break;
+            }
+            if out.len() + line.len() <= max_bytes {
+                out.push_str(&line);
+            }
+            i += 1;
+        }
+    }
+
+    (out.len() <= max_bytes).then_some(out)
+}
+
+#[inline]
+fn is_none_cause(cause: &str) -> bool {
+    cause.is_empty() || cause == "<none>"
+}
+
+// ============================================================================
+// 7. `aws ec2 describe-instances` (display `--output text` / `--output table`)
+// ============================================================================
+
+struct Ec2Instance<'a> {
+    id: &'a str,
+    name: Option<&'a str>,
+    instance_type: &'a str,
+    state: &'a str,
+    first_line: usize,
+    last_line: usize,
+}
+
+fn format_aws_ec2_instances(lines: &[Cow<'_, str>], max_bytes: usize) -> Option<String> {
+    // Reject JSON/YAML outright so `jsonview` or default preview handles them.
+    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty())
+        && (first.starts_with('{') || first.starts_with('[') || first == "---")
+    {
+        return None;
+    }
+
+    // Try bordered AWS `--output table` via standard cloud table pipeline first.
+    if parse_aws_bordered_table(lines).is_some() {
+        return format_cloud_table(
+            lines,
+            "aws ec2 describe-instances",
+            CloudTableKind::GcloudList,
+            max_bytes,
+        );
+    }
+
+    // Parse `--output text` (`INSTANCES\t...`, `STATE\t<code>\t<state>`, `TAGS\tName\t<name>`).
+    let mut instances: Vec<Ec2Instance<'_>> = Vec::new();
+    let mut warnings: Vec<(usize, &str)> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw = line.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("INSTANCES\t") {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            let id = fields
+                .iter()
+                .copied()
+                .find(|f| EC2_INSTANCE_ID.is_match(f.trim()))
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            let itype = fields
+                .iter()
+                .copied()
+                .find(|f| EC2_INSTANCE_TYPE.is_match(f.trim()))
+                .map(str::trim)
+                .unwrap_or("unknown");
+            instances.push(Ec2Instance {
+                id,
+                name: None,
+                instance_type: itype,
+                state: "",
+                first_line: line_no,
+                last_line: line_no,
+            });
+            continue;
+        }
+        if let Some(cur) = instances.last_mut() {
+            if let Some(rest) = raw.strip_prefix("STATE\t") {
+                if cur.state.is_empty() {
+                    let state = rest
+                        .split('\t')
+                        .nth(1)
+                        .or_else(|| rest.split('\t').next())
+                        .unwrap_or("")
+                        .trim();
+                    if !state.is_empty() {
+                        cur.state = state;
+                        cur.last_line = line_no;
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix("TAGS\t") {
+                let mut parts = rest.splitn(2, '\t');
+                if parts.next().is_some_and(|k| k.trim() == "Name")
+                    && let Some(name) = parts.next().map(str::trim)
+                    && !name.is_empty()
+                {
+                    cur.name = Some(name);
+                    cur.last_line = line_no;
+                }
+                continue;
+            }
+            if raw.starts_with("RESERVATIONS\t") {
+                continue;
+            }
+            if raw.contains('\t') {
+                cur.last_line = line_no;
+                continue;
+            }
+        }
+        if is_warning_or_error(raw) {
+            warnings.push((line_no, trimmed));
+        }
+    }
+
+    if instances.len() < 3 {
+        return None;
+    }
+
+    let mut attention: Vec<&Ec2Instance<'_>> = Vec::new();
+    let mut healthy: Vec<&Ec2Instance<'_>> = Vec::new();
+    for inst in &instances {
+        if inst.state.eq_ignore_ascii_case("running") {
+            healthy.push(inst);
+        } else {
+            attention.push(inst);
+        }
+    }
+
+    let mut out = String::with_capacity(max_bytes.min(256 + attention.len() * 96 + 256));
+    let _ = writeln!(
+        out,
+        "aws ec2 describe-instances: {} instance(s) ({} unhealthy/attention, {} running) {}",
+        instances.len(),
+        attention.len(),
+        healthy.len(),
+        range_tag(1, lines.len())
+    );
+    for (n, warn) in &warnings {
+        let _ = writeln!(out, "{warn} {}", range_tag(*n, *n));
+    }
+
+    let healthy_reserve = if healthy.is_empty() { 48 } else { 200 };
+    if !attention.is_empty() {
+        let _ = writeln!(out, "Attention ({}):", attention.len());
+        let mut shown = 0usize;
+        for inst in &attention {
+            let state = if inst.state.is_empty() {
+                "unknown"
+            } else {
+                inst.state
+            };
+            let label = match inst.name {
+                Some(name) => format!("{} ({name})", inst.id),
+                None => inst.id.to_owned(),
+            };
+            let line = format!(
+                "  {label}  {}  {state} {}\n",
+                inst.instance_type,
+                range_tag(inst.first_line, inst.last_line)
+            );
+            if out.len() + line.len() + healthy_reserve > max_bytes {
+                break;
+            }
+            out.push_str(&line);
+            shown += 1;
+        }
+        if shown < attention.len() {
+            let rem = &attention[shown..];
+            let first = rem.iter().map(|i| i.first_line).min().unwrap_or(1);
+            let last = rem.iter().map(|i| i.last_line).max().unwrap_or(first);
+            let _ = writeln!(
+                out,
+                "  ... +{} more attention instance(s) {}",
+                rem.len(),
+                range_tag(first, last)
+            );
+        }
+    }
+
+    if !healthy.is_empty() {
+        let _ = writeln!(out, "Running ({}):", healthy.len());
+        let mut by_type: BTreeMap<&str, (usize, usize, usize, Vec<&str>)> = BTreeMap::new();
+        for inst in &healthy {
+            let entry = by_type
+                .entry(inst.instance_type)
+                .or_insert_with(|| (0, inst.first_line, inst.last_line, Vec::new()));
+            entry.0 += 1;
+            entry.1 = entry.1.min(inst.first_line);
+            entry.2 = entry.2.max(inst.last_line);
+            let sample = inst.name.unwrap_or(inst.id);
+            if entry.3.len() < 2 && !entry.3.contains(&sample) {
+                entry.3.push(sample);
+            }
+        }
+        for (itype, (count, first, last, samples)) in &by_type {
+            let sample_str = if *count == 1 {
+                format!(" ({})", samples[0])
+            } else {
+                format!(" (e.g. {})", samples.join(", "))
+            };
+            let line = format!(
+                "  running ({itype}) ×{count}{sample_str} {}\n",
+                range_tag(*first, *last)
+            );
+            if out.len() + line.len() > max_bytes {
+                break;
+            }
+            out.push_str(&line);
+        }
+    }
+
+    (out.len() <= max_bytes).then_some(out)
 }
 
 #[cfg(test)]
@@ -5736,5 +6410,301 @@ spec:
         );
         let view = helm_view(&benign).expect("benign flow list compacts");
         assert!(view.contains(HELM_DEPLOY_SUMMARY), "{view}");
+    }
+
+    #[test]
+    fn terraform_and_tofu_validate_group_diagnostics_and_gate_json() {
+        let raw = "\
+╷
+│ Warning: Argument is deprecated
+│
+│   with module.net.aws_s3_bucket.logs,
+│   on modules/net/s3.tf line 14, in resource \"aws_s3_bucket\" \"logs\":
+│   14:   acl = \"private\"
+│
+│ Use the aws_s3_bucket_acl resource instead.
+│
+│ (and 2 more similar warnings elsewhere)
+╵
+╷
+│ Warning: Argument is deprecated
+│
+│   with module.net.aws_s3_bucket.assets,
+│   on modules/net/s3.tf line 28, in resource \"aws_s3_bucket\" \"assets\":
+│   28:   acl = \"private\"
+│
+│ Use the aws_s3_bucket_acl resource instead.
+╵
+╷
+│ Error: Missing required argument
+│
+│   on main.tf line 22, in resource \"aws_instance\" \"web\":
+│   22: resource \"aws_instance\" \"web\" {
+│
+│ The argument \"ami\" is required, but no definition was found.
+╵
+╷
+│ Error: Missing required argument
+│
+│   on modules/worker/main.tf line 8, in resource \"aws_instance\" \"worker\":
+│   8: resource \"aws_instance\" \"worker\" {
+│
+│ The argument \"ami\" is required, but no definition was found.
+╵
+";
+        let view =
+            format(&["terraform", "validate"], raw, 4_096).expect("terraform validate compacted");
+        eprintln!(
+            "metric: terraform validate: {} -> {} bytes ({:.1}% cut)",
+            raw.len(),
+            view.len(),
+            100.0 * (1.0 - view.len() as f64 / raw.len() as f64)
+        );
+        assert!(
+            view.len() * 2 < raw.len(),
+            "expected >50% byte cut: raw={} compact={}\n{view}",
+            raw.len(),
+            view.len()
+        );
+        assert!(
+            view.contains(
+                "terraform validate: 4 diagnostic(s) (2 error(s), 2 warning(s)) · 2 rule(s)"
+            ),
+            "{view}"
+        );
+        // Errors pin ahead of warnings.
+        let err_pos = view
+            .find("error Missing required argument ×2")
+            .expect(&view);
+        let warn_pos = view.find("warning Argument is deprecated ×2").expect(&view);
+        assert!(err_pos < warn_pos, "{view}");
+        assert!(
+            view.contains("main.tf:22, modules/worker/main.tf:8 [stdout:21-28]"),
+            "{view}"
+        );
+        assert!(
+            view.contains(
+                "module.net.aws_s3_bucket.logs (modules/net/s3.tf:14), module.net.aws_s3_bucket.assets (modules/net/s3.tf:28) [stdout:1-11]"
+            ),
+            "{view}"
+        );
+
+        // `tofu -chdir=infra validate` works too.
+        let tofu_view = format(&["tofu", "-chdir=infra", "validate"], raw, 4_096)
+            .expect("tofu validate compacted");
+        assert!(tofu_view.starts_with("tofu validate:"), "{tofu_view}");
+
+        // Machine JSON flags & JSON stdout strictly fail closed.
+        assert!(kind_tag(&["terraform", "validate", "-json"]).is_none());
+        assert!(kind_tag(&["tofu", "validate", "--json"]).is_none());
+        assert!(
+            format(
+                &["terraform", "validate"],
+                "{\"valid\":false,\"diagnostics\":[]}\n",
+                4_096
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn kubectl_rollout_history_collapses_none_runs_and_gates_revision_and_machine_output() {
+        let mut raw = String::from("deployment.apps/api\nREVISION  CHANGE-CAUSE\n");
+        for rev in 1..=35 {
+            let _ = writeln!(raw, "{rev:<10}<none>");
+        }
+        raw.push_str(
+            "36        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.0 --record=true\n",
+        );
+        for rev in 37..=45 {
+            let _ = writeln!(raw, "{rev:<10}<none>");
+        }
+        raw.push_str("46        <none>\n");
+        raw.push_str("47        <none>\n");
+        raw.push_str(
+            "48        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.1 --record=true\n",
+        );
+        raw.push_str("49        <none>\n");
+        raw.push_str(
+            "50        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.2 --record=true\n",
+        );
+
+        let view = format(
+            &[
+                "kubectl",
+                "-n",
+                "prod",
+                "rollout",
+                "history",
+                "deployment/api",
+            ],
+            &raw,
+            4_096,
+        )
+        .expect("kubectl rollout history compacted");
+        eprintln!(
+            "metric: kubectl rollout history: {} -> {} bytes ({:.1}% cut)",
+            raw.len(),
+            view.len(),
+            100.0 * (1.0 - view.len() as f64 / raw.len() as f64)
+        );
+        assert!(
+            view.len() * 2 < raw.len(),
+            "expected >50% byte cut: raw={} compact={}\n{view}",
+            raw.len(),
+            view.len()
+        );
+        assert!(
+            view.contains("kubectl rollout history: deployment.apps/api (50 revisions, latest=#50) [stdout:1-52]"),
+            "{view}"
+        );
+        assert!(
+            view.contains("#1..#35 (35 revisions, <none>) [stdout:3-37]"),
+            "{view}"
+        );
+        assert!(view.contains("#36  kubectl set image deployment/api api=ghcr.io/acme/api:1.4.0 --record=true [stdout:38]"), "{view}");
+        assert!(
+            view.contains("#37..#45 (9 revisions, <none>) [stdout:39-47]"),
+            "{view}"
+        );
+        // Latest 5 revisions pinned verbatim.
+        assert!(view.contains("#46  <none> [stdout:48]"), "{view}");
+        assert!(view.contains("#50  kubectl set image deployment/api api=ghcr.io/acme/api:1.4.2 --record=true [stdout:52]"), "{view}");
+
+        // Machine output and `--revision` single-template inspection fail closed.
+        assert!(
+            kind_tag(&[
+                "kubectl",
+                "rollout",
+                "history",
+                "deploy/api",
+                "--revision=4"
+            ])
+            .is_none()
+        );
+        assert!(kind_tag(&["kubectl", "rollout", "history", "deploy/api", "-o", "json"]).is_none());
+        assert!(kind_tag(&["oc", "rollout", "history", "deploy/api", "-oyaml"]).is_none());
+    }
+
+    #[test]
+    fn aws_ec2_gcloud_sql_and_az_nodepool_views_pin_unhealthy_and_fail_closed_on_json() {
+        // 1. `aws ec2 describe-instances --output text`
+        let mut ec2_text = String::new();
+        for i in 1..=20 {
+            let _ = writeln!(ec2_text, "RESERVATIONS\t123456789012\tr-{i:08x}");
+            let _ = writeln!(
+                ec2_text,
+                "INSTANCES\t0\tx86_64\ti-{i:016x}\tm6i.large\t10.0.1.{i}"
+            );
+            ec2_text.push_str("STATE\t16\trunning\n");
+            let _ = writeln!(ec2_text, "TAGS\tName\tapi-node-{i:02}");
+        }
+        ec2_text.push_str("RESERVATIONS\t123456789012\tr-deadbeef\n");
+        ec2_text.push_str("INSTANCES\t0\tx86_64\ti-00000000deadbeef\tc7g.xlarge\t10.0.2.9\n");
+        ec2_text.push_str("STATE\t80\tstopped\n");
+        ec2_text.push_str("TAGS\tName\tbatch-worker-01\n");
+
+        let ec2_view = format(
+            &["aws", "ec2", "describe-instances", "--output", "text"],
+            &ec2_text,
+            4_096,
+        )
+        .expect("aws ec2 text compacted");
+        eprintln!(
+            "metric: aws ec2 describe-instances: {} -> {} bytes ({:.1}% cut)",
+            ec2_text.len(),
+            ec2_view.len(),
+            100.0 * (1.0 - ec2_view.len() as f64 / ec2_text.len() as f64)
+        );
+        assert!(
+            ec2_view.len() * 5 < ec2_text.len(),
+            "expected >80% byte cut: raw={} compact={}\n{ec2_view}",
+            ec2_text.len(),
+            ec2_view.len()
+        );
+        assert!(
+            ec2_view.contains(
+                "aws ec2 describe-instances: 21 instance(s) (1 unhealthy/attention, 20 running)"
+            ),
+            "{ec2_view}"
+        );
+        assert!(
+            ec2_view.contains(
+                "i-00000000deadbeef (batch-worker-01)  c7g.xlarge  stopped [stdout:82-84]"
+            ),
+            "{ec2_view}"
+        );
+        assert!(
+            ec2_view
+                .contains("running (m6i.large) ×20 (e.g. api-node-01, api-node-02) [stdout:2-80]"),
+            "{ec2_view}"
+        );
+        // JSON payload for `aws ec2 describe-instances` MUST fail closed so `jsonview` handles it!
+        assert!(
+            format(
+                &["aws", "ec2", "describe-instances"],
+                "{\"Reservations\":[]}\n",
+                4_096
+            )
+            .is_none()
+        );
+        assert!(kind_tag(&["aws", "ec2", "describe-instances", "--output", "json"]).is_none());
+        // `aws sts` MUST stay strictly rejected!
+        assert!(kind_tag(&["aws", "sts", "get-caller-identity"]).is_none());
+
+        // 2. `gcloud sql instances list` (`RUNNABLE` healthy vs `SUSPENDED` pinned)
+        let mut sql = String::from(
+            "NAME            DATABASE_VERSION  LOCATION       TIER              PRIMARY_ADDRESS  STATUS\n",
+        );
+        for i in 1..=12 {
+            let _ = writeln!(
+                sql,
+                "pg-prod-{i:02}      POSTGRES_16       us-central1-a  db-custom-4-16384 10.10.0.{i:<3}      RUNNABLE"
+            );
+        }
+        sql.push_str(
+            "pg-staging-01   POSTGRES_16       us-central1-b  db-custom-2-8192  10.10.1.9        SUSPENDED\n",
+        );
+        let sql_view = format(&["gcloud", "sql", "instances", "list"], &sql, 4_096)
+            .expect("gcloud sql instances compacted");
+        eprintln!(
+            "metric: gcloud sql instances list: {} -> {} bytes ({:.1}% cut)",
+            sql.len(),
+            sql_view.len(),
+            100.0 * (1.0 - sql_view.len() as f64 / sql.len() as f64)
+        );
+        assert!(sql_view.contains("pg-staging-01"), "{sql_view}");
+        assert!(sql_view.contains("SUSPENDED"), "{sql_view}");
+        assert!(
+            sql_view.contains("RUNNABLE (us-central1-a) ×12"),
+            "{sql_view}"
+        );
+
+        // 3. `az aks nodepool list -o table`
+        let mut np = String::from(
+            "Name        OsType    Count    ProvisioningState    PowerState\n----------  --------  -------  -------------------  ------------\n",
+        );
+        for i in 1..=10 {
+            let _ = writeln!(
+                np,
+                "pool{i:02}      Linux     3        Succeeded            Running"
+            );
+        }
+        np.push_str("gpupool     Linux     0        Failed               Stopped\n");
+        let np_view = format(
+            &["az", "aks", "nodepool", "list", "-o", "table"],
+            &np,
+            4_096,
+        )
+        .expect("az aks nodepool compacted");
+        eprintln!(
+            "metric: az aks nodepool list: {} -> {} bytes ({:.1}% cut)",
+            np.len(),
+            np_view.len(),
+            100.0 * (1.0 - np_view.len() as f64 / np.len() as f64)
+        );
+        assert!(np_view.contains("gpupool"), "{np_view}");
+        assert!(np_view.contains("Failed"), "{np_view}");
+        assert!(np_view.contains("Succeeded / Running ×10"), "{np_view}");
     }
 }
