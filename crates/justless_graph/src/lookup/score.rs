@@ -200,7 +200,11 @@ impl<'a> BoostQuery<'a> {
             .identifiers
             .iter()
             .map(|ident| {
-                if ident.contains("::") || ident.contains('.') {
+                if ident.contains("::")
+                    || ident.contains('.')
+                    || ident.contains(':')
+                    || ident.contains('/')
+                {
                     IdentHint::Qualified {
                         raw: ident.as_str(),
                         normalized: normalize_qualified(ident),
@@ -264,6 +268,12 @@ impl<'a> BoostQuery<'a> {
                     IdentHint::Qualified { raw, normalized } => {
                         if name == *raw {
                             boost = boost.max(1.45);
+                        } else if let Some(rest) = raw.strip_prefix("//")
+                            && let Some((pkg, target)) = rest.split_once(':')
+                            && name == target
+                            && file.rsplit_once('/').map_or("", |(dir, _)| dir) == pkg
+                        {
+                            boost = boost.max(1.45);
                         } else {
                             if !norm_name_ready {
                                 normalize_qualified_into(name, &mut scratch.norm_name);
@@ -271,6 +281,15 @@ impl<'a> BoostQuery<'a> {
                             }
                             if scratch.norm_name == *normalized {
                                 boost = boost.max(1.35);
+                            } else if scratch.norm_name.len() > normalized.len() + 2
+                                && scratch.norm_name.ends_with(normalized.as_str())
+                                && scratch.norm_name.as_bytes()[scratch.norm_name.len()
+                                    - normalized.len()
+                                    - 2
+                                    ..scratch.norm_name.len() - normalized.len()]
+                                    == *b"::"
+                            {
+                                boost = boost.max(1.30);
                             }
                         }
                     }

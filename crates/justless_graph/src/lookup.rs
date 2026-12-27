@@ -29,6 +29,7 @@ use crate::map;
 use chunks::Class;
 use justless_core::workspace::{Invocation, Location, Workspace};
 use justless_state::capture::{self, Stream};
+use justless_syntax::idl_graph::IdlLanguage;
 use justless_syntax::rust_syntax::{HttpMethod, Kind, normalize_route_template};
 use score::{Part, Picked, Scores};
 use tokens::Question;
@@ -262,11 +263,12 @@ const ROUTE_NOISE: &[&str] = &[
 ];
 
 const SOURCE_FILE_EXTENSIONS: &[&str] = &[
-    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "kts", "cs", "rb",
-    "php", "swift", "scala", "sql", "md", "markdown", "mdx", "toml", "yaml", "yml", "txt", "ini",
-    "cfg", "conf", "c", "h", "cpp", "cc", "hpp", "sh", "bash", "zsh", "html", "css", "scss", "vue",
-    "svelte", "astro", "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "proto", "graphql", "gql",
-    "prisma", "lock",
+    "rs", "py", "pyi", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "go", "java", "kt",
+    "kts", "cs", "rb", "php", "swift", "scala", "sql", "md", "markdown", "mdx", "toml", "yaml",
+    "yml", "jsonc", "json5", "txt", "ini", "cfg", "conf", "c", "h", "hh", "cpp", "cc", "cxx",
+    "hpp", "hxx", "sh", "bash", "zsh", "html", "css", "scss", "vue", "svelte", "astro", "zig",
+    "lua", "ex", "exs", "dart", "hcl", "tf", "tofu", "tfvars", "nix", "ps1", "psm1", "groovy",
+    "gradle", "jl", "bzl", "bazel", "cmake", "mk", "proto", "graphql", "gql", "prisma", "lock",
 ];
 
 const OS_ROOT_PREFIXES: &[&str] = &[
@@ -1581,6 +1583,198 @@ fn trace_for_lookup(
             impls.dedup();
             for impl_id in impls.into_iter().take(3) {
                 push_anchor(impl_id, 0.88);
+            }
+        }
+    }
+
+    // 3. AsyncAPI 2.x/3.x anchoring for explicit `--graph` queries: connect
+    //    AsyncAPI channels (including 3.x `address` aliases), operations,
+    //    messages, and schemas to their cross-language code consumers and
+    //    producers without mega-hub detours.
+    if explicit_graph {
+        let is_asyncapi_def = |id: usize| {
+            let def = &index.definitions[id];
+            def.kind != "file"
+                && index.idl_language(&def.location.file) == Some(IdlLanguage::AsyncApi)
+        };
+        let mut asyncapi_seeds = BTreeMap::<usize, f64>::new();
+        let mut push_seed = |id: usize, score: f64| {
+            if is_asyncapi_def(id) {
+                asyncapi_seeds
+                    .entry(id)
+                    .and_modify(|curr| {
+                        if score > *curr {
+                            *curr = score;
+                        }
+                    })
+                    .or_insert(score);
+            }
+        };
+        for hit in hits.iter().take(6) {
+            let Some(id) = graph::hit_definition(index, hit) else {
+                continue;
+            };
+            if is_asyncapi_def(id) {
+                push_seed(id, hit.score);
+                continue;
+            }
+            let def = &index.definitions[id];
+            if def.kind == "file" || def.test {
+                continue;
+            }
+            for edge in index.outgoing(id) {
+                if is_asyncapi_def(edge.to) {
+                    push_seed(edge.to, hit.score * 0.95);
+                } else if index.definitions[edge.to].kind != "file"
+                    && !index.definitions[edge.to].test
+                    && index.incoming(edge.to).count() <= 16
+                {
+                    for next in index.outgoing(edge.to) {
+                        if is_asyncapi_def(next.to) {
+                            push_seed(next.to, hit.score * 0.92);
+                        }
+                    }
+                }
+            }
+        }
+        for piece in question.split_whitespace() {
+            let clean = piece.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '?' | '!' | '.' | ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'
+                )
+            });
+            if clean.len() >= 2
+                && let Ok(id) = index.select(clean)
+            {
+                push_seed(id, top_score);
+            }
+        }
+
+        let mut ranked_seeds: Vec<(usize, f64)> = asyncapi_seeds.into_iter().collect();
+        ranked_seeds.sort_by(|&(a_id, a_score), &(b_id, b_score)| {
+            b_score
+                .total_cmp(&a_score)
+                .then_with(|| {
+                    index.definitions[a_id]
+                        .location
+                        .cmp(&index.definitions[b_id].location)
+                })
+                .then(a_id.cmp(&b_id))
+        });
+        let top_seed_score = ranked_seeds.first().map_or(0.0, |&(_, s)| s);
+
+        for (seed_id, seed_score) in ranked_seeds
+            .into_iter()
+            .take(3)
+            .filter(|&(_, score)| score >= top_seed_score * 0.65)
+        {
+            let scale = (seed_score / top_score).clamp(0.25, 1.0);
+            push_anchor(seed_id, 0.95 * scale);
+            // Walk up to 3 hops within AsyncAPI (`channel <-> operation <-> message <-> schema`).
+            let mut visited = BTreeSet::from([seed_id]);
+            let mut queue = VecDeque::from([(seed_id, 0usize)]);
+            let mut cluster = vec![(0usize, seed_id)];
+            while let Some((curr, depth)) = queue.pop_front() {
+                if depth >= 3 || cluster.len() >= 12 {
+                    continue;
+                }
+                let mut neighbors: Vec<usize> = index
+                    .outgoing(curr)
+                    .map(|edge| edge.to)
+                    .chain(index.incoming(curr).filter_map(|edge| edge.from))
+                    .filter(|&nb| nb != curr && is_asyncapi_def(nb))
+                    .collect();
+                neighbors.sort_by_key(|&id| (&index.definitions[id].location, id));
+                neighbors.dedup();
+                for nb in neighbors {
+                    if visited.insert(nb) {
+                        cluster.push((depth + 1, nb));
+                        queue.push_back((nb, depth + 1));
+                        if cluster.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let mut asyncapi_neighbors: Vec<(usize, usize)> = cluster
+                .iter()
+                .copied()
+                .filter(|&(_, id)| id != seed_id)
+                .collect();
+            asyncapi_neighbors.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+            for (depth, aid) in asyncapi_neighbors.into_iter().take(4) {
+                let weight = if depth == 1 { 0.91 } else { 0.87 };
+                push_anchor(aid, weight * scale);
+            }
+
+            // Pull in cross-language code producers/consumers linked to this AsyncAPI cluster.
+            let mut code_links = Vec::<(usize, usize)>::new();
+            for &(depth, aid) in &cluster {
+                for edge in index.incoming(aid) {
+                    let Some(caller_id) = edge.from else {
+                        continue;
+                    };
+                    if caller_id == aid || is_asyncapi_def(caller_id) {
+                        continue;
+                    }
+                    let cdef = &index.definitions[caller_id];
+                    if cdef.kind == "file" || cdef.test {
+                        continue;
+                    }
+                    code_links.push((depth, caller_id));
+                }
+            }
+            code_links.sort_by_key(|&(d, id)| (d, &index.definitions[id].location, id));
+            code_links.dedup_by_key(|item| item.1);
+
+            let mut seen_code_files = HashSet::<&str>::new();
+            let mut picked_code = Vec::<usize>::new();
+            for &(_, code_id) in &code_links {
+                let file = index.definitions[code_id].location.file.as_str();
+                if seen_code_files.insert(file) {
+                    picked_code.push(code_id);
+                    if picked_code.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            if picked_code.len() < 4 {
+                for &(_, code_id) in &code_links {
+                    if !picked_code.contains(&code_id) {
+                        picked_code.push(code_id);
+                        if picked_code.len() == 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for code_id in picked_code {
+                push_anchor(code_id, 0.92 * scale);
+                let cdef = &index.definitions[code_id];
+                if matches!(
+                    cdef.kind.as_str(),
+                    "struct" | "class" | "interface" | "type" | "enum" | "constant"
+                ) && index.incoming(code_id).count() <= 16
+                {
+                    let mut fn_callers: Vec<usize> = index
+                        .incoming(code_id)
+                        .filter_map(|edge| edge.from)
+                        .filter(|&caller| {
+                            caller != code_id
+                                && !is_asyncapi_def(caller)
+                                && index.definitions[caller].kind != "file"
+                                && !index.definitions[caller].test
+                        })
+                        .collect();
+                    fn_callers.sort_by_key(|&id| (&index.definitions[id].location, id));
+                    fn_callers.dedup();
+                    for fn_id in fn_callers.into_iter().take(2) {
+                        push_anchor(fn_id, 0.90 * scale);
+                    }
+                }
             }
         }
     }
@@ -4218,5 +4412,552 @@ export class OrderService {
             warm_del_json, cold_del_json,
             "warm/cold parity mismatch after bulk delete compaction"
         );
+    }
+
+    #[test]
+    fn lookup_and_graph_support_asyncapi_2x_3x_addresses_consumers_and_warm_cold_parity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"asyncapi_lookup\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "pub mod workspace;\npub mod consumer;\npub mod callers;\n",
+        );
+        write("src/workspace.rs", "pub struct Workspace;\n");
+        let mut callers = String::from("use crate::workspace::Workspace;\n");
+        for i in 0..70 {
+            callers.push_str(&format!("pub fn hub_caller_{i}(_ws: &Workspace) {{}}\n"));
+        }
+        write("src/callers.rs", &callers);
+
+        // Shared AsyncAPI 2.6 schemas.
+        write(
+            "events/common.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "components:\n",
+                "  schemas:\n",
+                "    Money:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        cents:\n",
+                "          type: integer\n",
+            ),
+        );
+        // AsyncAPI 2.6 YAML spec with billing channel.
+        write(
+            "events/billing.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "info:\n",
+                "  title: Billing Events\n",
+                "  version: 1.0.0\n",
+                "channels:\n",
+                "  billing/{tenant}/invoices:\n",
+                "    publish:\n",
+                "      operationId: publishBillingInvoice\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/InvoiceIssued'\n",
+                "components:\n",
+                "  messages:\n",
+                "    InvoiceIssued:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/InvoicePayload'\n",
+                "  schemas:\n",
+                "    InvoicePayload:\n",
+                "      type: object\n",
+                "      properties:\n",
+                "        total:\n",
+                "          $ref: './common.yaml#/components/schemas/Money'\n",
+            ),
+        );
+        // AsyncAPI 3.0 JSON spec with `address: "orders.created"` alias on channel `orderCreated`.
+        write(
+            "events/asyncapi.json",
+            r##"{
+  "asyncapi": "3.0.0",
+  "info": { "title": "Order Events", "version": "1.0.0" },
+  "channels": {
+    "orderCreated": {
+      "address": "orders.created",
+      "messages": {
+        "orderCreatedMsg": { "$ref": "#/components/messages/OrderCreated" }
+      }
+    }
+  },
+  "operations": {
+    "onOrderCreated": {
+      "action": "receive",
+      "channel": { "$ref": "#/channels/orderCreated" },
+      "messages": [
+        { "$ref": "#/channels/orderCreated/messages/orderCreatedMsg" }
+      ]
+    }
+  },
+  "components": {
+    "messages": {
+      "OrderCreated": {
+        "payload": { "$ref": "#/components/schemas/OrderCreatedPayload" }
+      }
+    },
+    "schemas": {
+      "OrderCreatedPayload": {
+        "type": "object",
+        "properties": {
+          "orderId": { "type": "string" },
+          "total": { "$ref": "./common.yaml#/components/schemas/Money" }
+        }
+      }
+    }
+  }
+}
+"##,
+        );
+        // Rust consumer using the schema struct AND the mega-hub Workspace.
+        write(
+            "src/consumer.rs",
+            concat!(
+                "use crate::workspace::Workspace;\n",
+                "pub struct OrderCreatedPayload {\n",
+                "    pub order_id: String,\n",
+                "}\n",
+                "pub fn consume_order(payload: OrderCreatedPayload, _ws: &Workspace) -> usize {\n",
+                "    payload.order_id.len()\n",
+                "}\n",
+                "pub fn publish_billing_invoice(_ws: &Workspace) -> &'static str {\n",
+                "    \"billing/{tenant}/invoices\"\n",
+                "}\n",
+            ),
+        );
+        // Python consumer matching the AsyncAPI 3.0 operation.
+        write(
+            "worker/consumer.py",
+            "def on_order_created(event):\n    return event\n",
+        );
+        // Ordinary YAML/JSON configs must remain non-IDL (`Source::Text`).
+        write(
+            "package.json",
+            "{\"name\": \"events-demo\", \"dependencies\": {\"asyncapi\": \"3.0.0\"}}\n",
+        );
+        write(
+            "docker-compose.yml",
+            "version: '3.8'\nservices:\n  broker:\n    image: asyncapi/cli\n",
+        );
+        write(
+            "config/broker.json5",
+            "{\n  // billing channel broker config\n  retries: 5,\n}\n",
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+
+        // 1. Natural-language query using AsyncAPI 3.x channel address hits channel & schema as Code.
+        let addr_rank = rank(&workspace, "orders.created event schema", &opts).unwrap();
+        assert!(
+            addr_rank.hits.iter().any(|h| h.source == Source::Code
+                && h.location.file == "events/asyncapi.json"
+                && h.kind == "channel"
+                && h.name == "orderCreated"),
+            "missing AsyncAPI 3.0 channel hit via address alias: {:?}",
+            addr_rank
+                .hits
+                .iter()
+                .map(|h| (&h.source, &h.location.file, &h.kind, &h.name))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            addr_rank.hits.iter().any(|h| h.source == Source::Code
+                && h.location.file == "events/asyncapi.json"
+                && h.kind == "schema"
+                && h.name == "OrderCreatedPayload"),
+            "missing AsyncAPI 3.0 schema hit"
+        );
+
+        // 2. Natural-language AsyncAPI channel query hits the exact 2.6 YAML channel chunk first.
+        let billing_rank = rank(&workspace, "asyncapi channel billing", &opts).unwrap();
+        assert_eq!(billing_rank.hits[0].source, Source::Code);
+        assert_eq!(billing_rank.hits[0].location.file, "events/billing.yaml");
+        assert_eq!(billing_rank.hits[0].kind, "channel");
+        assert_eq!(billing_rank.hits[0].name, "billing/{tenant}/invoices");
+
+        // 3. Ordinary YAML/JSON configs stay `Source::Text`, never `Source::Code`.
+        let cfg_rank = rank(&workspace, "docker-compose.yml broker image", &opts).unwrap();
+        let compose_hit = cfg_rank
+            .hits
+            .iter()
+            .find(|h| h.location.file == "docker-compose.yml")
+            .unwrap();
+        assert_eq!(compose_hit.source, Source::Text);
+        let pkg_rank = rank(&workspace, "package.json events-demo", &opts).unwrap();
+        let pkg_hit = pkg_rank
+            .hits
+            .iter()
+            .find(|h| h.location.file == "package.json")
+            .unwrap();
+        assert_eq!(pkg_hit.source, Source::Text);
+
+        // Ordinary non-relational lookup must never open/build the code-graph index.
+        assert!(!workspace.state.join("index.bin").exists());
+        assert!(!workspace.state.join("index.json").exists());
+
+        // 4. `lookup --graph "orders.created consumer"` traces AsyncAPI -> consumer
+        //    with `"AsyncAPI"` language tag, `cross_language: true`, and zero Workspace detours!
+        let index = Index::open(&workspace).unwrap();
+        let ranked =
+            rank_with_routes_and_seeds(&workspace, "orders.created consumer", &opts, true).unwrap();
+        let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+        let paths = trace_for_lookup(
+            &index,
+            "orders.created consumer",
+            &merged,
+            &ranked.route_handlers,
+            true,
+        );
+        let rendered = graph::render_section(&paths, true, 8192);
+        assert!(
+            !paths.is_empty(),
+            "expected cross-language AsyncAPI graph paths"
+        );
+        assert!(
+            paths.iter().any(|p| p.cross_language
+                && (p.start.language == Some("AsyncAPI")
+                    || p.end.language == Some("AsyncAPI")
+                    || p.steps.iter().any(|s| s.from.language == Some("AsyncAPI")
+                        || s.to.language == Some("AsyncAPI")))),
+            "expected cross-language AsyncAPI path:\n{rendered}\n{paths:?}"
+        );
+        assert!(
+            rendered.contains("AsyncAPI"),
+            "expected AsyncAPI language tag:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("orderCreated")
+                && (rendered.contains("OrderCreated") || rendered.contains("onOrderCreated"))
+                && (rendered.contains("consume_order") || rendered.contains("on_order_created")),
+            "expected AsyncAPI channel -> message/op -> code consumer in graph paths:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Workspace"),
+            "mega-hub Workspace must not appear as intermediate bridge:\n{rendered}"
+        );
+
+        // 4b. AsyncAPI 2.6 YAML `--graph` traces Rust producer -> operation -> channel cleanly.
+        let yaml_ranked =
+            rank_with_routes_and_seeds(&workspace, "asyncapi channel billing", &opts, true)
+                .unwrap();
+        let yaml_merged = merge_graph_seeds(&yaml_ranked.ranking.hits, &yaml_ranked.graph_seeds);
+        let yaml_paths = trace_for_lookup(
+            &index,
+            "asyncapi channel billing",
+            &yaml_merged,
+            &yaml_ranked.route_handlers,
+            true,
+        );
+        let yaml_rendered = graph::render_section(&yaml_paths, true, 8192);
+        assert!(
+            yaml_paths.iter().any(|p| p.directed
+                && p.cross_language
+                && p.start.name.ends_with("publish_billing_invoice")
+                && p.end.language == Some("AsyncAPI")),
+            "expected directed Rust -> AsyncAPI 2.6 YAML path:\n{yaml_rendered}\n{yaml_paths:?}"
+        );
+        assert!(
+            !yaml_rendered.contains("Workspace"),
+            "mega-hub Workspace leaked into AsyncAPI 2.6 YAML path:\n{yaml_rendered}"
+        );
+
+        // 5. Relational query using AsyncAPI 3.x channel address connects channel -> message -> schema -> Rust consumer.
+        let rel_q = "how does orders.created connect to consume_order?";
+        let rel_ranked = rank_with_routes_and_seeds(&workspace, rel_q, &opts, true).unwrap();
+        let rel_merged = merge_graph_seeds(&rel_ranked.ranking.hits, &rel_ranked.graph_seeds);
+        let rel_paths = graph::trace_in(&index, rel_q, &rel_merged);
+        let rel_rendered = graph::render_section(&rel_paths, true, 8192);
+        assert!(
+            !rel_paths.is_empty(),
+            "expected relational path from orders.created address to consume_order"
+        );
+        assert!(rel_paths[0].cross_language, "{rel_paths:?}");
+        assert!(
+            rel_rendered.contains("orderCreated")
+                && rel_rendered.contains("OrderCreated")
+                && rel_rendered.contains("consume_order")
+                && rel_rendered.contains("AsyncAPI"),
+            "expected orders.created -> OrderCreated -> consume_order chain:\n{rel_rendered}"
+        );
+        assert!(
+            !rel_rendered.contains("Workspace"),
+            "mega-hub Workspace leaked into AsyncAPI relational path:\n{rel_rendered}"
+        );
+
+        // 6. Warm/cold lookup store parity after an incremental AsyncAPI spec edit.
+        write(
+            "events/billing.yaml",
+            concat!(
+                "asyncapi: 2.6.0\n",
+                "info:\n",
+                "  title: Billing Settlement Events\n",
+                "  version: 2.0.0\n",
+                "channels:\n",
+                "  billing/{tenant}/settlements:\n",
+                "    publish:\n",
+                "      operationId: publishBillingSettlement\n",
+                "      message:\n",
+                "        $ref: '#/components/messages/InvoiceIssued'\n",
+                "components:\n",
+                "  messages:\n",
+                "    InvoiceIssued:\n",
+                "      payload:\n",
+                "        $ref: '#/components/schemas/InvoicePayload'\n",
+                "  schemas:\n",
+                "    InvoicePayload:\n",
+                "      type: object\n",
+            ),
+        );
+        let warm_rank = rank(&workspace, "asyncapi channel billing settlements", &opts).unwrap();
+        let warm_text = render_text(&warm_rank, 4096);
+        let warm_json =
+            render_json("asyncapi channel billing settlements", &warm_rank, 4096).unwrap();
+        assert_eq!(warm_rank.hits[0].name, "billing/{tenant}/settlements");
+
+        fs::remove_dir_all(workspace.state.join("lookup")).unwrap();
+        let cold_rank = rank(&workspace, "asyncapi channel billing settlements", &opts).unwrap();
+        let cold_text = render_text(&cold_rank, 4096);
+        let cold_json =
+            render_json("asyncapi channel billing settlements", &cold_rank, 4096).unwrap();
+        assert_eq!(warm_text, cold_text, "AsyncAPI warm/cold text mismatch");
+        assert_eq!(warm_json, cold_json, "AsyncAPI warm/cold JSON mismatch");
+    }
+
+    #[test]
+    fn lookup_and_graph_support_zig_elixir_cpp_and_build_files() {
+        // Verify polyglot & build-file paths are never misparsed as HTTP route queries.
+        for path in [
+            "/src/orders.zig",
+            "/lib/my_app/orders.ex",
+            "/test/my_app/orders_test.exs",
+            "/src/orders.c",
+            "/include/orders.h",
+            "/include/order_service.hpp",
+            "/include/order_service.hh",
+            "/include/order_service.hxx",
+            "/src/order_service.cc",
+            "/src/order_service.cpp",
+            "/src/order_service.cxx",
+            "/defs/rules.bzl",
+            "/cmake/OrderHelpers.cmake",
+            "/docs/guide.mdx",
+            "/config/settings.json5",
+        ] {
+            assert!(
+                parse_route_query(path).is_none(),
+                "source/build path {path} must not trigger HTTP route parsing"
+            );
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        };
+
+        // Zig cross-file module + caller
+        write(
+            "src/orders.zig",
+            "pub fn create_zig_order(amount: u32) u32 {\n    return amount + 1;\n}\n",
+        );
+        write(
+            "src/main.zig",
+            concat!(
+                "const orders = @import(\"./orders.zig\");\n",
+                "pub fn run_zig_order() u32 {\n",
+                "    return orders.create_zig_order(42);\n",
+                "}\n",
+            ),
+        );
+        // Elixir cross-file modules + caller
+        write(
+            "lib/my_app/orders.ex",
+            concat!(
+                "defmodule MyApp.Orders do\n",
+                "  def create_elixir_order(attrs) do\n",
+                "    attrs\n",
+                "  end\n",
+                "end\n",
+            ),
+        );
+        write(
+            "lib/my_app/checkout.ex",
+            concat!(
+                "defmodule MyApp.Checkout do\n",
+                "  alias MyApp.Orders\n",
+                "  def checkout_order(attrs) do\n",
+                "    Orders.create_elixir_order(attrs)\n",
+                "  end\n",
+                "end\n",
+            ),
+        );
+        // C++ header + out-of-line method + caller
+        write(
+            "include/order_service.hpp",
+            concat!(
+                "namespace billing {\n",
+                "class OrderService {\n",
+                "public:\n",
+                "    int create(int id);\n",
+                "};\n",
+                "}\n",
+            ),
+        );
+        write(
+            "include/extra_types.hh",
+            "struct ExtraMetric {\n    int count;\n};\n",
+        );
+        write(
+            "src/order_service.cpp",
+            concat!(
+                "#include \"../include/order_service.hpp\"\n",
+                "int billing::OrderService::create(int id) {\n",
+                "    return id + 1;\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/main.cpp",
+            concat!(
+                "#include \"../include/order_service.hpp\"\n",
+                "int run_cpp_order(billing::OrderService& svc) {\n",
+                "    return svc.create(7);\n",
+                "}\n",
+            ),
+        );
+        // Bazel BUILD & .bzl + CMake
+        write(
+            "pkg/BUILD.bazel",
+            concat!(
+                "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\", \"rust_test\")\n\n",
+                "rust_library(\n",
+                "    name = \"pkg_lib\",\n",
+                "    srcs = [\"src/lib.rs\"],\n",
+                ")\n\n",
+                "rust_test(\n",
+                "    name = \"unit_test\",\n",
+                "    deps = [\":pkg_lib\"],\n",
+                ")\n",
+            ),
+        );
+        write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.22)\n",
+                "project(OrderSuite)\n",
+                "add_library(order_engine STATIC src/order_service.cpp)\n",
+            ),
+        );
+
+        let workspace = Workspace {
+            root: root.clone(),
+            cwd: root.clone(),
+            state: root.join(".justless"),
+            origin: root.clone(),
+        };
+        let opts = Options {
+            limit: 8,
+            logs: false,
+        };
+
+        // Bazel label lookup hits the exact target chunk as `Source::Code`.
+        let bazel_rank = rank(&workspace, "//pkg:unit_test", &opts).unwrap();
+        assert_eq!(bazel_rank.hits[0].source, Source::Code);
+        assert_eq!(bazel_rank.hits[0].location.file, "pkg/BUILD.bazel");
+        assert_eq!(bazel_rank.hits[0].name, "unit_test");
+
+        // CMake target lookup hits as `Source::Code`.
+        let cmake_rank = rank(&workspace, "order_engine", &opts).unwrap();
+        assert_eq!(cmake_rank.hits[0].source, Source::Code);
+        assert_eq!(cmake_rank.hits[0].location.file, "CMakeLists.txt");
+
+        let index = Index::open(&workspace).unwrap();
+        let trace_query = |q: &str| {
+            let ranked = rank_with_routes_and_seeds(&workspace, q, &opts, true).unwrap();
+            let merged = merge_graph_seeds(&ranked.ranking.hits, &ranked.graph_seeds);
+            trace_for_lookup(&index, q, &merged, &ranked.route_handlers, true)
+        };
+
+        if justless_syntax::polyglot::Grammar::Zig.is_available() {
+            let zig_rank = rank(&workspace, "create_zig_order", &opts).unwrap();
+            assert_eq!(zig_rank.hits[0].source, Source::Code);
+            assert_eq!(zig_rank.hits[0].location.file, "src/orders.zig");
+            let zig_paths = trace_query("how does run_zig_order connect to create_zig_order?");
+            assert!(!zig_paths.is_empty(), "expected Zig call graph path");
+            assert!(zig_paths[0].directed, "{zig_paths:?}");
+            assert_eq!(zig_paths[0].start.language, Some("Zig"));
+            assert_eq!(zig_paths[0].end.language, Some("Zig"));
+            assert_eq!(zig_paths[0].start.name, "run_zig_order");
+            assert_eq!(zig_paths[0].end.name, "create_zig_order");
+        }
+
+        if justless_syntax::polyglot::Grammar::Elixir.is_available() {
+            let ex_rank = rank(&workspace, "MyApp.Orders", &opts).unwrap();
+            assert_eq!(ex_rank.hits[0].source, Source::Code);
+            assert_eq!(ex_rank.hits[0].location.file, "lib/my_app/orders.ex");
+            let ex_paths = trace_query("how does checkout_order connect to create_elixir_order?");
+            assert!(!ex_paths.is_empty(), "expected Elixir call graph path");
+            assert!(ex_paths[0].directed, "{ex_paths:?}");
+            assert_eq!(ex_paths[0].start.language, Some("Elixir"));
+            assert_eq!(ex_paths[0].end.language, Some("Elixir"));
+            assert_eq!(ex_paths[0].start.name, "MyApp.Checkout::checkout_order");
+            assert_eq!(ex_paths[0].end.name, "MyApp.Orders::create_elixir_order");
+        }
+
+        if justless_syntax::polyglot::Grammar::Cpp.is_available() {
+            let hh_rank = rank(&workspace, "ExtraMetric", &opts).unwrap();
+            assert_eq!(hh_rank.hits[0].source, Source::Code);
+            assert_eq!(hh_rank.hits[0].location.file, "include/extra_types.hh");
+
+            let cpp_rank = rank(&workspace, "OrderService::create", &opts).unwrap();
+            assert_eq!(cpp_rank.hits[0].source, Source::Code);
+            assert!(
+                cpp_rank
+                    .hits
+                    .iter()
+                    .take(2)
+                    .any(|h| h.location.file == "src/order_service.cpp"
+                        && h.name == "billing::OrderService::create"),
+                "expected C++ method definition in top 2: {:?}",
+                cpp_rank
+                    .hits
+                    .iter()
+                    .map(|h| (&h.location.file, &h.name))
+                    .collect::<Vec<_>>()
+            );
+            let cpp_paths = trace_query("how does run_cpp_order connect to OrderService::create?");
+            assert!(!cpp_paths.is_empty(), "expected C++ call graph path");
+            assert!(cpp_paths[0].directed, "{cpp_paths:?}");
+            assert_eq!(cpp_paths[0].start.language, Some("C++"));
+            assert_eq!(cpp_paths[0].end.language, Some("C++"));
+            assert_eq!(cpp_paths[0].start.name, "run_cpp_order");
+            assert!(
+                cpp_paths[0].end.name.ends_with("OrderService::create"),
+                "{cpp_paths:?}"
+            );
+        }
     }
 }

@@ -60,11 +60,20 @@ pub fn words(text: &str, mut visit: impl FnMut(usize, &str)) {
     }
 }
 
-/// Calls `emit` with each adjacent `A::B` qualified identifier pair as a
-/// compact lowercased `a::b` token, together with its `[start, end)` byte
-/// span in `text`.
+/// Calls `emit` with each adjacent qualified identifier pair (`A::B`, `A.B`,
+/// `A/B`, or `A:B`) as a compact lowercased `a::b` token, together with its
+/// `[start, end)` byte span in `text`.
+///
+/// File extensions on `.`-separated pairs (such as `app.toml` or `retry.rs`)
+/// and numeric suffixes on `:`-separated pairs (such as `store.rs:417` or
+/// `localhost:8080`) are skipped so filenames and line/port numbers do not
+/// emit synthetic qualified tokens.
 pub fn qualified(text: &str, mut emit: impl FnMut(usize, usize, &str)) {
-    if !text.contains("::") {
+    if !text
+        .as_bytes()
+        .iter()
+        .any(|&byte| matches!(byte, b':' | b'.' | b'/'))
+    {
         return;
     }
     let mut previous: Option<(usize, usize)> = None;
@@ -73,22 +82,28 @@ pub fn qualified(text: &str, mut emit: impl FnMut(usize, usize, &str)) {
     let mut buffer = String::new();
     words(text, |start, word| {
         let end = start + word.len();
-        if let Some((prev_start, prev_end)) = previous
-            && text.get(prev_end..start) == Some("::")
-        {
-            compact_ident_into(&text[prev_start..prev_end], &mut prev_norm);
-            compact_ident_into(word, &mut norm);
-            if prev_norm.chars().nth(1).is_some()
-                && norm.chars().nth(1).is_some()
-                && !(prev_norm.bytes().all(|byte| byte.is_ascii_digit())
-                    && norm.bytes().all(|byte| byte.is_ascii_digit()))
-                && prev_norm.len() + 2 + norm.len() <= MAX_WHOLE
-            {
-                buffer.clear();
-                buffer.push_str(&prev_norm);
-                buffer.push_str("::");
-                buffer.push_str(&norm);
-                emit(prev_start, end, &buffer);
+        if let Some((prev_start, prev_end)) = previous {
+            let valid_sep = match text.get(prev_end..start) {
+                Some("::") | Some("/") => true,
+                Some(".") => !is_file_extension(word),
+                Some(":") => !word.bytes().all(|byte| byte.is_ascii_digit()),
+                _ => false,
+            };
+            if valid_sep {
+                compact_ident_into(&text[prev_start..prev_end], &mut prev_norm);
+                compact_ident_into(word, &mut norm);
+                if prev_norm.chars().nth(1).is_some()
+                    && norm.chars().nth(1).is_some()
+                    && !(prev_norm.bytes().all(|byte| byte.is_ascii_digit())
+                        && norm.bytes().all(|byte| byte.is_ascii_digit()))
+                    && prev_norm.len() + 2 + norm.len() <= MAX_WHOLE
+                {
+                    buffer.clear();
+                    buffer.push_str(&prev_norm);
+                    buffer.push_str("::");
+                    buffer.push_str(&norm);
+                    emit(prev_start, end, &buffer);
+                }
             }
         }
         previous = Some((start, end));
@@ -131,11 +146,12 @@ pub fn compact_ident(text: &str) -> String {
     out
 }
 
-/// Writes the normalized qualified symbol path (`Foo::bar_baz` or `Foo.barBaz`
-/// -> `foo::barbaz`) into `out`, reusing its allocation.
+/// Writes the normalized qualified symbol path (`Foo::bar_baz`, `Foo.barBaz`,
+/// `user/signedup`, or `//pkg:unit_test` -> `foo::barbaz`, `pkg::unittest`)
+/// into `out`, reusing its allocation.
 pub fn normalize_qualified_into(text: &str, out: &mut String) {
     out.clear();
-    for segment in text.split("::").flat_map(|part| part.split('.')) {
+    for segment in text.split([':', '.', '/']) {
         let before = out.len();
         if !out.is_empty() {
             out.push_str("::");
@@ -478,18 +494,59 @@ pub fn stem(word: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(String::from_utf8(buf).expect("ASCII stem"))
 }
 
-/// Known source/config/doc file extensions used to recognize explicit file hints
-/// in questions (like `retry.rs` or `app.toml`) without mistaking qualified
-/// symbols (like `DownloadQueue.retry`) for paths.
+/// Known source/config/doc/build file extensions used to recognize explicit
+/// file hints in questions (like `retry.rs`, `defs.bzl`, or `app.toml`)
+/// without mistaking qualified symbols (like `DownloadQueue.retry` or
+/// `orders.created`) for paths.
 const FILE_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rb", "java", "kt", "kts", "cs",
-    "cpp", "cc", "cxx", "c", "h", "hpp", "md", "markdown", "mdx", "toml", "yaml", "yml", "json",
-    "sql", "sh", "bash", "zsh", "txt", "ini", "cfg", "conf", "xml", "html", "css", "scss", "vue",
-    "svelte", "php", "swift", "scala", "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "ps1",
-    "groovy", "proto", "graphql", "gql", "prisma", "csv", "tsv", "lock",
+    "rs", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "rb", "java",
+    "kt", "kts", "cs", "cpp", "cc", "cxx", "c", "h", "hh", "hpp", "hxx", "md", "markdown", "mdx",
+    "toml", "yaml", "yml", "json", "jsonc", "json5", "sql", "sh", "bash", "zsh", "txt", "ini",
+    "cfg", "conf", "xml", "html", "css", "scss", "vue", "svelte", "astro", "php", "swift", "scala",
+    "zig", "lua", "ex", "exs", "dart", "hcl", "tf", "tofu", "tfvars", "nix", "ps1", "psm1",
+    "groovy", "gradle", "bzl", "bazel", "cmake", "mk", "proto", "graphql", "gql", "prisma", "csv",
+    "tsv", "lock",
 ];
 
+fn is_file_extension(ext: &str) -> bool {
+    FILE_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+fn is_bazel_label(token: &str) -> bool {
+    let rest = if let Some(rest) = token.strip_prefix("//") {
+        rest
+    } else if let Some(after_at) = token.strip_prefix('@')
+        && let Some((repo, rest)) = after_at.split_once("//")
+        && !repo.is_empty()
+        && repo
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        rest
+    } else {
+        return false;
+    };
+    let Some((pkg, target)) = rest.split_once(':') else {
+        return false;
+    };
+    !target.is_empty()
+        && target
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && pkg
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
+}
+
 fn is_path_hint(token: &str) -> bool {
+    if is_bazel_label(token) {
+        return false;
+    }
+    if token.starts_with('/') && (token.contains('{') || token.contains(':')) {
+        return false;
+    }
     if token.contains('/') && token.chars().any(char::is_alphanumeric) {
         return true;
     }
@@ -498,14 +555,15 @@ fn is_path_hint(token: &str) -> bool {
         && stem.chars().any(char::is_alphanumeric)
         && !ext.is_empty()
     {
-        return FILE_EXTENSIONS
-            .iter()
-            .any(|candidate| ext.eq_ignore_ascii_case(candidate));
+        return is_file_extension(ext);
     }
     false
 }
 
 fn is_identifier_hint(token: &str) -> bool {
+    if is_bazel_label(token) {
+        return true;
+    }
     if token.contains("::") {
         return token.split("::").filter(|part| !part.is_empty()).count() >= 2;
     }
@@ -937,5 +995,80 @@ mod tests {
         let question = Question::parse(&long).unwrap();
         assert_eq!(question.terms.len(), MAX_TERMS);
         assert!(question.truncated);
+    }
+
+    #[test]
+    fn dot_slash_colon_identifiers_and_polyglot_file_extensions() {
+        assert_eq!(all("orders.created"), ["order", "creat", "orders::created"]);
+        assert_eq!(
+            all("MyApp.Orders"),
+            ["myapp", "my", "app", "order", "myapp::orders"]
+        );
+        assert_eq!(
+            all("MyApp.Orders.create"),
+            all("MyApp.Orders::create"),
+            "Elixir dot and :: paths must yield identical tokens"
+        );
+        assert_eq!(
+            all("OrderService::create"),
+            [
+                "orderservice",
+                "order",
+                "servic",
+                "creat",
+                "orderservice::create"
+            ]
+        );
+        assert_eq!(
+            all("GET /api/orders/{id}"),
+            ["get", "api", "order", "id", "api::orders"]
+        );
+        assert_eq!(
+            all("//pkg:unit_test"),
+            ["pkg", "unittest", "unit", "test", "pkg::unittest"]
+        );
+        // File extensions and numeric line/port suffixes do not emit synthetic qualified tokens.
+        assert_eq!(all("app.toml"), ["app", "toml"]);
+        assert_eq!(all("store.rs:417"), ["stor", "rs", "417"]);
+        assert_eq!(all("localhost:8080"), ["localhost", "8080"]);
+
+        let asyncapi_q = Question::parse("orders.created event schema").unwrap();
+        assert_eq!(asyncapi_q.identifiers, ["orders.created"]);
+        assert!(asyncapi_q.path_hints.is_empty());
+        assert!(asyncapi_q.terms.contains(&"orders::created".to_owned()));
+
+        let elixir_q = Question::parse("MyApp.Orders").unwrap();
+        assert_eq!(elixir_q.identifiers, ["MyApp.Orders"]);
+        assert!(elixir_q.path_hints.is_empty());
+        assert!(elixir_q.terms.contains(&"myapp::orders".to_owned()));
+
+        let route_q = Question::parse("GET /api/orders/{id}").unwrap();
+        assert!(route_q.path_hints.is_empty());
+        assert!(route_q.terms.contains(&"api::orders".to_owned()));
+
+        let bazel_q = Question::parse("//pkg:unit_test").unwrap();
+        assert_eq!(bazel_q.identifiers, ["//pkg:unit_test"]);
+        assert!(bazel_q.path_hints.is_empty());
+        assert!(bazel_q.mentions_tests());
+        assert!(bazel_q.terms.contains(&"pkg::unittest".to_owned()));
+        assert_eq!(normalize_qualified("//pkg:unit_test"), "pkg::unittest");
+        assert_eq!(normalize_qualified("user/signedup"), "user::signedup");
+
+        for ext in [
+            "zig", "ex", "exs", "c", "h", "hpp", "hh", "hxx", "cc", "cpp", "cxx", "bzl", "cmake",
+            "mdx", "json5",
+        ] {
+            let filename = format!("sample.{ext}");
+            let q = Question::parse(&filename).unwrap();
+            assert_eq!(
+                q.path_hints,
+                std::slice::from_ref(&filename),
+                "expected {filename} in path_hints"
+            );
+            assert!(
+                q.identifiers.is_empty(),
+                "{filename} must not be treated as an identifier"
+            );
+        }
     }
 }

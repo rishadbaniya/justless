@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use justless_syntax::config_outline;
 use justless_syntax::idl_graph::{self, IdlLanguage};
 use justless_syntax::polyglot::{Grammar, Parsers};
 use justless_syntax::rust_syntax;
@@ -154,6 +155,50 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &[u8]) -> bool {
         && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+fn grammar_for(file: &str, text: &str) -> Option<Grammar> {
+    Grammar::detect(file, text).or_else(|| {
+        (extension(file) == "hh" && Grammar::Cpp.is_available()).then_some(Grammar::Cpp)
+    })
+}
+
+fn is_bazel_build_file(file: &str) -> bool {
+    matches!(
+        file_name(file).to_ascii_lowercase().as_str(),
+        "build" | "build.bazel" | "buck"
+    )
+}
+
+fn is_build_file(file: &str) -> bool {
+    let lower = file_name(file).to_ascii_lowercase();
+    let ext = extension(file);
+    matches!(
+        lower.as_str(),
+        "build"
+            | "build.bazel"
+            | "workspace"
+            | "workspace.bazel"
+            | "module.bazel"
+            | "buck"
+            | "cmakelists.txt"
+    ) || matches!(ext.as_str(), "bzl" | "cmake")
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn line_number(line_starts: &[usize], byte_offset: usize) -> usize {
+    line_starts
+        .partition_point(|&start| start <= byte_offset)
+        .max(1)
+}
+
 /// How a file is chunked and how its results rank.
 pub fn classify(file: &str, text: &str, lines: usize) -> Class {
     let name = file_name(file);
@@ -169,7 +214,11 @@ pub fn classify(file: &str, text: &str, lines: usize) -> Class {
         Class::Data
     } else if matches!(extension.as_str(), "md" | "markdown" | "mdx") {
         Class::Doc
-    } else if extension == "rs" || Grammar::detect(file, text).is_some() || is_idl {
+    } else if extension == "rs"
+        || grammar_for(file, text).is_some()
+        || is_idl
+        || is_build_file(file)
+    {
         Class::Code
     } else {
         Class::Text
@@ -259,9 +308,22 @@ struct Definition {
     declaration: usize,
     /// The simple name followed by the qualified path segments.
     terms: String,
+    /// Optional contextual terms added to the DOC field (such as AsyncAPI
+    /// section kind and enclosing/target channel addresses).
+    doc_terms: Option<String>,
     display: String,
     kind: String,
     test: bool,
+}
+
+fn push_term_token(buf: &mut String, token: &str) {
+    if token.is_empty() {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(' ');
+    }
+    buf.push_str(token);
 }
 
 fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> Vec<Definition> {
@@ -276,6 +338,7 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
                     end: symbol.end,
                     declaration: symbol.declaration,
                     terms: format!("{} {}", symbol.name, display),
+                    doc_terms: None,
                     display,
                     kind: symbol.kind.clone(),
                     test: symbol.test,
@@ -287,7 +350,7 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
         // Nothing parsed above outlives this point (the syntax facts hold plain line
         // numbers and a parse error has been dropped), so clearing it is safe.
         proc_macro2::extra::invalidate_current_thread_spans();
-    } else if let Some(grammar) = Grammar::detect(file, text)
+    } else if let Some(grammar) = grammar_for(file, text)
         && let Ok(facts) = parsers.parse(grammar, text)
     {
         for definition in facts.definitions {
@@ -296,6 +359,7 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
                 end: definition.end,
                 declaration: definition.declaration,
                 terms: format!("{} {}", definition.name, definition.path),
+                doc_terms: None,
                 display: definition.path,
                 kind: definition.kind,
                 test: definition.test,
@@ -303,30 +367,95 @@ fn definitions(file: &str, text: &str, lines: usize, parsers: &mut Parsers) -> V
         }
     } else if let Some(idl_lang) = IdlLanguage::detect(file, text) {
         let facts = idl_graph::parse(idl_lang, text);
-        let mut route_terms: Vec<Option<String>> = vec![None; facts.definitions.len()];
+        let def_count = facts.definitions.len();
+        let mut extra_terms: Vec<String> = vec![String::new(); def_count];
         for route in &facts.routes {
-            if let Some(slot) = route_terms.get_mut(route.handler) {
-                let extra = match route.method {
-                    Some(m) => format!("{} {}", m.as_str(), route.path),
-                    None => route.path.clone(),
-                };
-                *slot = Some(extra);
+            if let Some(slot) = extra_terms.get_mut(route.handler) {
+                if let Some(m) = route.method {
+                    push_term_token(slot, m.as_str());
+                }
+                push_term_token(slot, &route.path);
+            }
+        }
+        let mut channel_addrs: Vec<Vec<&str>> = vec![Vec::new(); def_count];
+        for (def_idx, addr) in &facts.channel_addresses {
+            if let Some(slot) = extra_terms.get_mut(*def_idx) {
+                push_term_token(slot, addr);
+            }
+            if let Some(addrs) = channel_addrs.get_mut(*def_idx)
+                && !addrs.contains(&addr.as_str())
+            {
+                addrs.push(addr.as_str());
+            }
+        }
+        let mut extra_docs: Vec<String> = vec![String::new(); def_count];
+        if idl_lang == IdlLanguage::AsyncApi {
+            for (idx, def) in facts.definitions.iter().enumerate() {
+                extra_docs[idx] = format!("asyncapi {}", def.kind);
+            }
+            for reference in &facts.references {
+                if let (Some(from_idx), Some(to_idx)) = (reference.from, reference.target)
+                    && let (Some(from_def), Some(to_def)) = (
+                        facts.definitions.get(from_idx),
+                        facts.definitions.get(to_idx),
+                    )
+                    && from_def.kind == "operation"
+                    && to_def.kind == "channel"
+                {
+                    let slot = &mut extra_docs[from_idx];
+                    push_term_token(slot, &to_def.name);
+                    for addr in &channel_addrs[to_idx] {
+                        push_term_token(slot, addr);
+                    }
+                }
             }
         }
         for (idx, definition) in facts.definitions.into_iter().enumerate() {
             let mut terms = format!("{} {}", definition.name, definition.path);
-            if let Some(extra) = route_terms.get(idx).and_then(Option::as_deref) {
+            if let Some(extra) = extra_terms.get(idx)
+                && !extra.is_empty()
+            {
                 terms.push(' ');
                 terms.push_str(extra);
             }
+            let doc_terms = extra_docs.get(idx).filter(|doc| !doc.is_empty()).cloned();
             definitions.push(Definition {
                 start: definition.start,
                 end: definition.end,
                 declaration: definition.declaration,
                 terms,
+                doc_terms,
                 display: definition.path,
                 kind: definition.kind,
                 test: definition.test,
+            });
+        }
+    } else if is_build_file(file) {
+        let line_starts = compute_line_starts(text);
+        let sections = config_outline::sections(file, text, &line_starts);
+        let bazel_pkg =
+            is_bazel_build_file(file).then(|| file.rsplit_once('/').map_or("", |(dir, _)| dir));
+        for section in sections {
+            let start = line_number(&line_starts, section.bytes.start);
+            let end_byte = section.bytes.end.saturating_sub(1).max(section.bytes.start);
+            let end = line_number(&line_starts, end_byte);
+            let declaration = line_number(&line_starts, section.signature_start);
+            let mut terms = section.name.clone();
+            if section.kind == "target"
+                && let Some(pkg) = bazel_pkg
+            {
+                let label = format!("//{pkg}:{}", section.name);
+                push_term_token(&mut terms, &label);
+            }
+            definitions.push(Definition {
+                start,
+                end,
+                declaration,
+                terms,
+                doc_terms: None,
+                display: section.name,
+                kind: section.kind.to_owned(),
+                test: section.kind == "test",
             });
         }
     }
@@ -441,6 +570,9 @@ fn code<'a>(
         chunk.declaration = definition.declaration;
         chunk.test = definition.test || test_file;
         chunk.add(NAME, definition.terms.clone());
+        if let Some(doc_terms) = &definition.doc_terms {
+            chunk.add(DOC, doc_terms.clone());
+        }
         let mut used = vec![false; own.len()];
         let position = |number: usize| own.binary_search(&number).ok();
         // Doc: the block above, and comments or decorators between the start and the name
@@ -1214,6 +1346,363 @@ components:
                 Class::Text,
                 "{file} must stay Class::Text"
             );
+        }
+    }
+
+    #[test]
+    fn asyncapi_specs_classify_as_code_and_index_channel_addresses_while_normal_configs_stay_text()
+    {
+        let asyncapi_yaml = "\
+asyncapi: 2.6.0
+info:
+  title: Order Events
+  version: 1.0.0
+channels:
+  # Emitted when an order is created.
+  orders.created:
+    publish:
+      operationId: publishOrderCreated
+      message:
+        $ref: '#/components/messages/OrderCreated'
+  billing/{tenant}/invoices:
+    subscribe:
+      operationId: onBillingInvoice
+      message:
+        $ref: '#/components/messages/InvoiceEvent'
+components:
+  messages:
+    OrderCreated:
+      payload:
+        $ref: '#/components/schemas/OrderCreatedPayload'
+    InvoiceEvent:
+      payload:
+        $ref: '#/components/schemas/InvoicePayload'
+  schemas:
+    OrderCreatedPayload:
+      type: object
+      properties:
+        orderId:
+          type: string
+    InvoicePayload:
+      type: object
+";
+        assert_eq!(
+            classify(
+                "events/orders.yaml",
+                asyncapi_yaml,
+                asyncapi_yaml.lines().count()
+            ),
+            Class::Code
+        );
+        let yaml_chunks = chunk("events/orders.yaml", asyncapi_yaml, &mut Parsers::default());
+        assert!(yaml_chunks.iter().all(|c| c.class == Class::Code));
+        let yaml_kinds: Vec<(&str, &str)> = yaml_chunks
+            .iter()
+            .map(|c| (c.kind.as_str(), c.name.as_str()))
+            .collect();
+        for expected in [
+            ("channel", "orders.created"),
+            ("channel", "billing/{tenant}/invoices"),
+            ("operation", "publishOrderCreated"),
+            ("operation", "onBillingInvoice"),
+            ("message", "OrderCreated"),
+            ("schema", "OrderCreatedPayload"),
+        ] {
+            assert!(
+                yaml_kinds.contains(&expected),
+                "missing {expected:?} in {yaml_kinds:?}"
+            );
+        }
+        let ch_orders = yaml_chunks
+            .iter()
+            .find(|c| c.kind == "channel" && c.name == "orders.created")
+            .unwrap();
+        assert!(
+            field(ch_orders, DOC)
+                .iter()
+                .any(|d| d.contains("asyncapi channel")),
+            "channel DOC should carry asyncapi channel context: {:?}",
+            field(ch_orders, DOC)
+        );
+        let op_pub = yaml_chunks
+            .iter()
+            .find(|c| c.kind == "operation" && c.name == "publishOrderCreated")
+            .unwrap();
+        assert!(
+            field(op_pub, DOC)
+                .iter()
+                .any(|d| d.contains("orders.created")),
+            "operation DOC should carry enclosing channel name: {:?}",
+            field(op_pub, DOC)
+        );
+
+        // AsyncAPI 3.0 JSON (including >400-line specs) classifies as Class::Code
+        // and appends `channel_addresses` into searchable NAME terms.
+        let mut asyncapi_json = String::from(
+            r##"{
+  "asyncapi": "3.0.0",
+  "info": { "title": "Order Events", "version": "1.0.0" },
+  "channels": {
+    "orderCreated": {
+      "address": "orders.created",
+      "messages": {
+        "orderCreatedMsg": { "$ref": "#/components/messages/OrderCreated" }
+      }
+    }
+  },
+  "operations": {
+    "consumeOrderCreated": {
+      "action": "receive",
+      "channel": { "$ref": "#/channels/orderCreated" },
+      "messages": [
+        { "$ref": "#/channels/orderCreated/messages/orderCreatedMsg" }
+      ]
+    }
+  },
+  "components": {
+    "messages": {
+      "OrderCreated": {
+        "payload": { "$ref": "#/components/schemas/OrderCreatedPayload" }
+      }
+    },
+    "schemas": {
+      "OrderCreatedPayload": {
+        "type": "object",
+        "properties": { "id": { "type": "string" } }
+      }"##,
+        );
+        for i in 0..140 {
+            asyncapi_json.push_str(&format!(
+                ",\n      \"ExtraModel{i}\": {{\n        \"type\": \"object\",\n        \"description\": \"m{i}\"\n      }}"
+            ));
+        }
+        asyncapi_json.push_str("\n    }\n  }\n}\n");
+        let line_count = asyncapi_json.lines().count();
+        assert!(line_count > 400);
+        assert_eq!(
+            classify("events/asyncapi.json", &asyncapi_json, line_count),
+            Class::Code
+        );
+        let json_chunks = chunk(
+            "events/asyncapi.json",
+            &asyncapi_json,
+            &mut Parsers::default(),
+        );
+        assert!(json_chunks.iter().all(|c| c.class == Class::Code));
+        let ch_json = json_chunks
+            .iter()
+            .find(|c| c.kind == "channel" && c.name == "orderCreated")
+            .unwrap();
+        assert!(
+            field(ch_json, NAME)
+                .iter()
+                .any(|t| t.contains("orders.created")),
+            "AsyncAPI 3.0 channel NAME terms must include channel address alias: {:?}",
+            field(ch_json, NAME)
+        );
+        let op_json = json_chunks
+            .iter()
+            .find(|c| c.kind == "operation" && c.name == "consumeOrderCreated")
+            .unwrap();
+        assert!(
+            field(op_json, DOC)
+                .iter()
+                .any(|t| t.contains("orders.created")),
+            "AsyncAPI 3.0 operation DOC terms must include target channel address: {:?}",
+            field(op_json, DOC)
+        );
+
+        // Ordinary YAML/JSON/JSON5 files with asyncapi mentions never promote to Class::Code.
+        for (file, text) in [
+            (
+                "package.json",
+                "{\"name\": \"demo\", \"dependencies\": {\"asyncapi\": \"3.0.0\"}}\n",
+            ),
+            (
+                "config/app.json5",
+                "{\n  // asyncapi: 3.0.0\n  broker: 'kafka',\n}\n",
+            ),
+            (
+                "docker-compose.yml",
+                "version: '3.8'\nservices:\n  broker:\n    image: asyncapi/cli\n",
+            ),
+            (
+                "k8s/deploy.yaml",
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: broker\n",
+            ),
+        ] {
+            assert_eq!(
+                classify(file, text, text.lines().count()),
+                Class::Text,
+                "{file} must stay Class::Text"
+            );
+        }
+    }
+
+    #[test]
+    fn polyglot_zig_elixir_cpp_and_build_files_classify_and_chunk_cleanly() {
+        let mut parsers = Parsers::default();
+
+        // Build files (Bazel Starlark & CMake) classify as Class::Code and chunk structurally.
+        let bazel = "\
+load(\"@rules_rust//rust:defs.bzl\", \"rust_library\", \"rust_test\")
+
+rust_library(
+    name = \"pkg_lib\",
+    srcs = [\"src/lib.rs\"],
+)
+
+rust_test(
+    name = \"unit_test\",
+    deps = [\":pkg_lib\"],
+)
+";
+        assert_eq!(
+            classify("pkg/BUILD.bazel", bazel, bazel.lines().count()),
+            Class::Code
+        );
+        let bazel_chunks = chunk("pkg/BUILD.bazel", bazel, &mut parsers);
+        assert!(bazel_chunks.iter().all(|c| c.class == Class::Code));
+        let unit_chunk = bazel_chunks
+            .iter()
+            .find(|c| c.kind == "target" && c.name == "unit_test")
+            .unwrap();
+        assert!(
+            field(unit_chunk, NAME)
+                .iter()
+                .any(|t| t.contains("//pkg:unit_test")),
+            "Bazel target NAME terms should include //pkg:unit_test label: {:?}",
+            field(unit_chunk, NAME)
+        );
+
+        let bzl = "\
+def order_rule(name):
+    native.rust_library(name = name)
+
+def billing_rule(name):
+    native.rust_test(name = name)
+";
+        assert_eq!(
+            classify("defs/rules.bzl", bzl, bzl.lines().count()),
+            Class::Code
+        );
+        let bzl_chunks = chunk("defs/rules.bzl", bzl, &mut parsers);
+        assert!(bzl_chunks.iter().any(|c| c.name == "order_rule"));
+
+        let cmake = "\
+cmake_minimum_required(VERSION 3.22)
+project(OrderEngine)
+add_library(order_core STATIC src/order.cpp)
+add_test(NAME order_unit_test COMMAND order_core_test)
+";
+        for path in ["CMakeLists.txt", "cmake/OrderHelpers.cmake"] {
+            assert_eq!(classify(path, cmake, cmake.lines().count()), Class::Code);
+            let cm_chunks = chunk(path, cmake, &mut parsers);
+            assert!(cm_chunks.iter().all(|c| c.class == Class::Code));
+            assert!(cm_chunks.iter().any(|c| c.name == "order_core"));
+            assert!(
+                cm_chunks
+                    .iter()
+                    .any(|c| c.name == "order_unit_test" && c.test)
+            );
+        }
+
+        // `.mdx` is Doc and `.json5` is Text.
+        assert_eq!(
+            classify("docs/guide.mdx", "# Guide\nHello.\n", 2),
+            Class::Doc
+        );
+        assert_eq!(
+            classify("config/app.json5", "{\n  retries: 3,\n}\n", 3),
+            Class::Text
+        );
+
+        // C/C++ including `.hh` and `.hxx` headers.
+        if Grammar::Cpp.is_available() {
+            let cpp_hdr = "\
+namespace billing {
+class OrderService {
+public:
+    int create_order(int id);
+};
+}
+";
+            for path in [
+                "include/order_service.hpp",
+                "include/order_service.hh",
+                "include/order_service.hxx",
+                "src/order_service.cc",
+                "src/order_service.cpp",
+                "src/order_service.cxx",
+            ] {
+                assert_eq!(
+                    classify(path, cpp_hdr, cpp_hdr.lines().count()),
+                    Class::Code,
+                    "{path}"
+                );
+                let chunks = chunk(path, cpp_hdr, &mut parsers);
+                assert!(
+                    chunks.iter().any(|c| c.name.contains("OrderService")),
+                    "{path}: {:?}",
+                    summary(&chunks)
+                );
+            }
+        }
+        if Grammar::C.is_available() {
+            let c_src = "int create_c_order(int id) { return id; }\n";
+            for path in ["src/orders.c", "include/orders.h"] {
+                assert_eq!(classify(path, c_src, 1), Class::Code, "{path}");
+            }
+        }
+
+        // Zig symbol chunking.
+        if Grammar::Zig.is_available() {
+            let zig = "\
+const OrderService = struct {
+    pub fn create(id: u32) u32 {
+        return id;
+    }
+};
+
+test \"creates zig order\" {
+    _ = OrderService.create(1);
+}
+";
+            assert_eq!(
+                classify("src/orders.zig", zig, zig.lines().count()),
+                Class::Code
+            );
+            let zig_chunks = chunk("src/orders.zig", zig, &mut parsers);
+            assert!(zig_chunks.iter().all(|c| c.class == Class::Code));
+            assert!(zig_chunks.iter().any(|c| c.name == "OrderService"));
+            assert!(zig_chunks.iter().any(|c| c.name == "OrderService::create"));
+            assert!(zig_chunks.iter().any(|c| c.test));
+        }
+
+        // Elixir `.ex` & `.exs` symbol chunking.
+        if Grammar::Elixir.is_available() {
+            let ex = "\
+defmodule MyApp.Orders do
+  def create_order(attrs) do
+    attrs
+  end
+end
+";
+            for path in ["lib/my_app/orders.ex", "test/my_app/orders_test.exs"] {
+                assert_eq!(
+                    classify(path, ex, ex.lines().count()),
+                    Class::Code,
+                    "{path}"
+                );
+                let ex_chunks = chunk(path, ex, &mut parsers);
+                assert!(ex_chunks.iter().all(|c| c.class == Class::Code));
+                assert!(ex_chunks.iter().any(|c| c.name == "MyApp.Orders"));
+                assert!(
+                    ex_chunks
+                        .iter()
+                        .any(|c| c.name == "MyApp.Orders::create_order")
+                );
+            }
         }
     }
 }

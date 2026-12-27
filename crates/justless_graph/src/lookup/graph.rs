@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -131,13 +132,23 @@ impl NodeInfo {
         } else {
             def.kind.clone()
         };
+        let language = if Path::new(&def.location.file)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        {
+            Some("Rust")
+        } else {
+            index
+                .grammar(&def.location.file)
+                .map(|g| g.name())
+                .or_else(|| index.idl_language(&def.location.file).map(|l| l.name()))
+                .or_else(|| map::language(&def.location.file))
+        };
         Self {
             name: map::name(def).to_owned(),
             qualified: def.qualified.clone(),
             kind,
-            language: map::language(&def.location.file)
-                .or_else(|| index.grammar(&def.location.file).map(|g| g.name()))
-                .or_else(|| index.idl_language(&def.location.file).map(|l| l.name())),
+            language,
             file: def.location.file.clone(),
             start: def.location.start,
             end: def.location.end,
@@ -293,7 +304,7 @@ fn kind_rank(kind: Kind) -> u8 {
 }
 
 /// Resolves a ranked code `Hit` to the most specific definition in `index`.
-fn hit_definition(index: &Index, hit: &Hit) -> Option<usize> {
+pub(super) fn hit_definition(index: &Index, hit: &Hit) -> Option<usize> {
     if hit.source != Source::Code {
         return None;
     }
@@ -315,9 +326,17 @@ fn hit_definition(index: &Index, hit: &Hit) -> Option<usize> {
                 tokens::compact_ident_into(tail, &mut scratch);
                 scratch == hit_compact
             });
+        let kind_match = def.kind == hit.kind || (def.test && hit.kind == "test");
         let is_container = matches!(def.kind.as_str(), "file" | "module");
         let span_len = def.location.end.saturating_sub(def.location.start);
-        (!exact_span, !name_match, is_container, span_len, id)
+        (
+            !exact_span,
+            !name_match,
+            !kind_match,
+            is_container,
+            span_len,
+            id,
+        )
     })
 }
 
@@ -912,9 +931,11 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
             let left_words = clause_words(&left_clause);
             let right_words = clause_words(&right_clause);
 
+            let left_direct = direct_symbol_matches(index, &left_clause);
+            let right_direct = direct_symbol_matches(index, &right_clause);
             let mut pool: BTreeSet<usize> = hit_ranks.keys().copied().collect();
-            pool.extend(direct_symbol_matches(index, &left_clause));
-            pool.extend(direct_symbol_matches(index, &right_clause));
+            pool.extend(&left_direct);
+            pool.extend(&right_direct);
             expand_trait_pool(index, &mut pool);
 
             let mut signals = DefSignals::default();
@@ -926,8 +947,14 @@ pub fn trace_in(index: &Index, question: &str, hits: &[Hit]) -> Vec<GraphPath> {
                 let def = &index.definitions[id];
                 let rank = hit_ranks.get(&id).map(|&(r, _)| r);
                 signals.prepare(def);
-                let l_score = signals.score(def, &left_terms, &left_only, &left_words, rank);
-                let r_score = signals.score(def, &right_terms, &right_only, &right_words, rank);
+                let mut l_score = signals.score(def, &left_terms, &left_only, &left_words, rank);
+                let mut r_score = signals.score(def, &right_terms, &right_only, &right_words, rank);
+                if left_direct.contains(&id) {
+                    l_score += 12.0;
+                }
+                if right_direct.contains(&id) {
+                    r_score += 12.0;
+                }
                 if l_score > 0.0 {
                     if l_score >= r_score {
                         left_scored.push((id, l_score));
