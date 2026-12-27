@@ -40,6 +40,8 @@ pub struct Snapshot {
     pub is_notebook: bool,
     /// Tree-sitter grammar used when indexed as a polyglot source file.
     pub grammar: Option<Grammar>,
+    /// Whether this file is a structured JSON/JSONC/YAML/TOML/HCL config file.
+    is_structured_config: bool,
 }
 
 impl Snapshot {
@@ -77,6 +79,7 @@ impl Snapshot {
             is_markdown: false,
             is_notebook: false,
             grammar: None,
+            is_structured_config: false,
         }
     }
 
@@ -157,6 +160,7 @@ impl Snapshot {
         let mut imports = Vec::new();
         let mut tried_sections = false;
         self.is_rust = file.ends_with(".rs");
+        self.is_structured_config = is_structured_config_file(file);
         if self.is_rust {
             // syn parses whole files, so one syntax error leaves no symbols.
             match crate::rust_syntax::parse(&self.text) {
@@ -519,6 +523,9 @@ impl Snapshot {
     ///   (preserving modifiers such as `pub use` and distinct directives like
     ///   `alias`, `#import`, `#include`, or `using`).
     /// - Markdown blocks drop signatures already conveyed by their kind and name.
+    /// - Structured JSON/JSONC/YAML/TOML/HCL entries drop bare opening delimiters
+    ///   (`{`, `[`) on multi-line blocks while keeping scalars, empty `{}`/`[]`,
+    ///   and inline objects/arrays intact.
     /// - Plain Rust types drop `{kind} {name}` when no modifiers or generics follow.
     /// - Polyglot declarations strip only the redundant leading `{kw} {name}`
     ///   (preserving `export`, `export default`, `async`, and all other modifiers).
@@ -539,6 +546,14 @@ impl Snapshot {
                 entry.kind.as_str(),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "frontmatter" | "code" | "table"
             )
+        {
+            return String::new();
+        }
+        if self.is_structured_config
+            && entry.kind != "text"
+            && matches!(signature.as_str(), "{" | "[")
+            && self.line(entry.bytes.start)
+                < self.line(entry.bytes.end.saturating_sub(1).max(entry.bytes.start))
         {
             return String::new();
         }
@@ -2030,6 +2045,18 @@ pub fn prefers_hcl_config_outline(file: &str) -> bool {
         })
 }
 
+fn is_structured_config_file(file: &str) -> bool {
+    Path::new(file)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "json" | "jsonc" | "yaml" | "yml" | "toml" | "hcl" | "tf" | "tofu" | "tfvars"
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2317,5 +2344,243 @@ mod tests {
         assert_eq!(&snap.text[span5], multiline_cfg);
         let span9 = snap.resolve(&format!("{rev}#9"), None, true).unwrap();
         assert_eq!(&snap.text[span9], tests_mod);
+    }
+
+    #[test]
+    fn structured_config_outlines_strip_bare_opening_delimiters_only() {
+        // JSON root array: multi-line `{` and `[` items lose bare opening delimiters,
+        // while scalars, empty `{}`/`[]`, and inline `{ "a": 1 }` stay intact.
+        let json_arr = concat!(
+            "[\n",
+            "  {\n",
+            "    \"name\": \"first\",\n",
+            "    \"value\": 1\n",
+            "  },\n",
+            "  [\n",
+            "    \"a\",\n",
+            "    \"b\"\n",
+            "  ],\n",
+            "  {},\n",
+            "  [],\n",
+            "  { \"a\": 1 },\n",
+            "  \"foo\",\n",
+            "  42,\n",
+            "  true\n",
+            "]\n",
+        );
+        let mut json_snap = Snapshot::from_text("items.json", json_arr.into());
+        json_snap.index("items.json").unwrap();
+        let rev = json_snap.revision.clone();
+        let page = json_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(page.contains("#1 L2-5 item first\n"), "{page}");
+        assert!(page.contains("#2 L6-9 item [1]\n"), "{page}");
+        assert!(page.contains("#3 L10-10 item [2]  {},\n"), "{page}");
+        assert!(page.contains("#4 L11-11 item [3]  [],\n"), "{page}");
+        assert!(
+            page.contains("#5 L12-12 item [4]  { \"a\": 1 },\n"),
+            "{page}"
+        );
+        assert!(page.contains("#6 L13-13 item [5]  \"foo\",\n"), "{page}");
+        assert!(page.contains("#7 L14-14 item [6]  42,\n"), "{page}");
+        assert!(page.contains("#8 L15-15 item [7]  true\n"), "{page}");
+        assert!(!page.contains("  {\n"), "{page}");
+        assert!(!page.contains("  [\n"), "{page}");
+        // Exact byte spans for `expand` remain untouched.
+        let span1 = json_snap.resolve(&format!("{rev}#1"), None, true).unwrap();
+        assert_eq!(
+            &json_snap.text[span1],
+            "  {\n    \"name\": \"first\",\n    \"value\": 1\n  },\n"
+        );
+        // `window` and `skeleton_rows` apply the same slimming.
+        let win = json_snap.window(1, 16).expect("json window").display(true);
+        assert!(win.contains("#1 L2-5 item first\n"), "{win}");
+        assert!(win.contains("#2 L6-9 item [1]\n"), "{win}");
+        assert!(win.contains("#3 L10-10 item [2]  {},\n"), "{win}");
+        let skel: String = json_snap
+            .skeleton_rows("")
+            .into_iter()
+            .map(|r| r.display())
+            .collect();
+        assert!(skel.contains("#1 L2-5 item first\n"), "{skel}");
+        assert!(skel.contains("#2 L6-9 item [1]\n"), "{skel}");
+
+        // JSONC array: bare `{` stripped, commented `{ // note` kept, empty `{}` kept.
+        let jsonc = concat!(
+            "[\n",
+            "  {\n",
+            "    \"name\": \"plain\",\n",
+            "    \"ok\": true\n",
+            "  },\n",
+            "  { // keep comment\n",
+            "    \"name\": \"commented\",\n",
+            "    \"ok\": false\n",
+            "  },\n",
+            "  {}\n",
+            "]\n",
+        );
+        let mut jsonc_snap = Snapshot::from_text("rules.jsonc", jsonc.into());
+        jsonc_snap.index("rules.jsonc").unwrap();
+        let jsonc_page = jsonc_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(jsonc_page.contains("#1 L2-5 item plain\n"), "{jsonc_page}");
+        assert!(
+            jsonc_page.contains("#2 L6-9 item commented  { // keep comment\n"),
+            "{jsonc_page}"
+        );
+        assert!(
+            jsonc_page.contains("#3 L10-10 item [2]  {}\n"),
+            "{jsonc_page}"
+        );
+
+        // YAML multi-doc flow blocks starting with bare `{` / `[` strip the lone
+        // delimiter while regular scalar and empty-collection keys stay intact.
+        let yaml = concat!(
+            "---\n",
+            "{\n",
+            "  \"a\": 1\n",
+            "}\n",
+            "---\n",
+            "[\n",
+            "  1,\n",
+            "  2\n",
+            "]\n",
+            "---\n",
+            "name: demo\n",
+            "empty_map: {}\n",
+            "empty_list: []\n",
+        );
+        let mut yaml_snap = Snapshot::from_text("flow.yaml", yaml.into());
+        yaml_snap.index("flow.yaml").unwrap();
+        let yaml_page = yaml_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            yaml_page.contains("#1 L1-4 document doc-1\n"),
+            "{yaml_page}"
+        );
+        assert!(
+            yaml_page.contains("#2 L5-9 document doc-2\n"),
+            "{yaml_page}"
+        );
+        assert!(
+            yaml_page.contains("#3 L10-13 document demo  name: demo\n"),
+            "{yaml_page}"
+        );
+
+        let yaml_single = "name: demo\nport: 8080\nenabled: true\n";
+        let mut yaml_single_snap = Snapshot::from_text("cfg.yml", yaml_single.into());
+        yaml_single_snap.index("cfg.yml").unwrap();
+        let yaml_single_page = yaml_single_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            yaml_single_page.contains("#1 L1-1 key name  name: demo\n"),
+            "{yaml_single_page}"
+        );
+        assert!(
+            yaml_single_page.contains("#2 L2-2 key port  port: 8080\n"),
+            "{yaml_single_page}"
+        );
+        assert!(
+            yaml_single_page.contains("#3 L3-3 key enabled  enabled: true\n"),
+            "{yaml_single_page}"
+        );
+
+        // Direct `slim_signature` verification across all structured config formats
+        // (JSON, JSONC, YAML, TOML, HCL): multi-line bare `{`/`[` are stripped while
+        // empty `{}`/`[]`, inline objects, scalars, and single-line entries stay intact.
+        for file in [
+            "a.json", "a.jsonc", "a.yaml", "a.yml", "a.toml", "a.hcl", "a.tf", "a.tfvars",
+        ] {
+            let mut snap = Snapshot::from_text(file, "{\n  \"a\": 1\n}\n".into());
+            snap.is_structured_config = is_structured_config_file(file);
+            let multi = Entry {
+                name: "x".into(),
+                kind: "item".into(),
+                bytes: 0..snap.text.len(),
+                signature_start: 0,
+                header_end: 1,
+            };
+            assert_eq!(snap.slim_signature(&multi, "{".into()), "", "{file}");
+            assert_eq!(snap.slim_signature(&multi, "[".into()), "", "{file}");
+            assert_eq!(snap.slim_signature(&multi, "{}".into()), "{}", "{file}");
+            assert_eq!(snap.slim_signature(&multi, "[]".into()), "[]", "{file}");
+            assert_eq!(
+                snap.slim_signature(&multi, "{ \"a\": 1 }".into()),
+                "{ \"a\": 1 }",
+                "{file}"
+            );
+            assert_eq!(
+                snap.slim_signature(&multi, "\"foo\"".into()),
+                "\"foo\"",
+                "{file}"
+            );
+            let single = Entry {
+                name: "x".into(),
+                kind: "item".into(),
+                bytes: 0..1,
+                signature_start: 0,
+                header_end: 1,
+            };
+            assert_eq!(snap.slim_signature(&single, "{".into()), "{", "{file}");
+        }
+
+        // TOML and HCL outlines keep normal signatures and empty values intact.
+        let toml = "[package]\nname = \"demo\"\n\n[dependencies]\nserde = \"1\"\n";
+        let mut toml_snap = Snapshot::from_text("Cargo.toml", toml.into());
+        toml_snap.index("Cargo.toml").unwrap();
+        let toml_page = toml_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(toml_page.contains("#1 L1-3 table package\n"), "{toml_page}");
+        assert!(
+            toml_page.contains("#2 L4-5 table dependencies\n"),
+            "{toml_page}"
+        );
+
+        let tfvars = "tags = {}\nports = []\nenv = \"prod\"\n";
+        let mut hcl_snap = Snapshot::from_text("prod.tfvars", tfvars.into());
+        hcl_snap.index("prod.tfvars").unwrap();
+        let hcl_page = hcl_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(hcl_page.contains("var tags  {}\n"), "{hcl_page}");
+        assert!(hcl_page.contains("var ports  []\n"), "{hcl_page}");
+        assert!(hcl_page.contains("var env  \"prod\"\n"), "{hcl_page}");
+
+        // Non-config source files (Rust, JS, Python) remain completely untouched.
+        let mut rs_snap = Snapshot::from_text(
+            "src/lib.rs",
+            "pub fn alpha(x: usize) -> usize {\n    x\n}\n".into(),
+        );
+        rs_snap.index("src/lib.rs").unwrap();
+        let rs_page = rs_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            rs_page.contains("#1 L1-3 function alpha  pub fn alpha(x: usize) -> usize\n"),
+            "{rs_page}"
+        );
+
+        let mut js_snap = Snapshot::from_text(
+            "app.js",
+            "export function build(x) {\n  return { x };\n}\n".into(),
+        );
+        js_snap.index("app.js").unwrap();
+        let js_page = js_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            js_page.contains("#1 L1-3 function build  export (x)\n"),
+            "{js_page}"
+        );
+
+        let mut py_snap = Snapshot::from_text(
+            "app.py",
+            "def build(x: int) -> dict:\n    return {}\n".into(),
+        );
+        py_snap.index("app.py").unwrap();
+        let py_page = py_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            py_page.contains("#1 L1-2 function build  (x: int) -> dict:\n"),
+            "{py_page}"
+        );
+
+        // Text-page fallback on a malformed JSON file never drops its page label.
+        let mut broken_snap =
+            Snapshot::from_text("broken.json", "{\n  \"unterminated\": [\n".into());
+        broken_snap.index("broken.json").unwrap();
+        let broken_page = broken_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            broken_page.contains("#1 L1-2 text lines-1  {\n"),
+            "{broken_page}"
+        );
     }
 }

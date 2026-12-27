@@ -273,25 +273,48 @@ fn cli() -> Command<'static> {
         .subcommand(
             Command::new("context")
                 .about("Connect a run, changed lines, or a location to source")
-                .arg(Arg::new("run").long("run").value_name("RUN_ID"))
+                .arg(
+                    Arg::new("run")
+                        .long("run")
+                        .value_name("RUN_ID")
+                        .conflicts_with_all(&["changes", "staged", "base", "at", "symbol"]),
+                )
                 .arg(
                     Arg::new("changes")
                         .long("changes")
+                        .conflicts_with_all(&["run", "at", "symbol"])
                         .help("Use current Git changes"),
                 )
                 .arg(
                     Arg::new("staged")
                         .long("staged")
-                        .requires("changes")
-                        .help("Use staged changes"),
+                        .conflicts_with_all(&["run", "base", "at", "symbol"])
+                        .help("Use staged changes (implies --changes)"),
                 )
-                .arg(base_arg().requires("changes").conflicts_with("staged"))
-                .arg(Arg::new("at").long("at").value_name("PATH:LINE[-LINE]"))
-                .arg(Arg::new("symbol").long("symbol").value_name("SYMBOL"))
+                .arg(
+                    base_arg()
+                        .conflicts_with_all(&["run", "staged", "at", "symbol"])
+                        .help(
+                            "Compare with the merge base of REF and HEAD: the branch's commits and the working tree (implies --changes)",
+                        ),
+                )
+                .arg(
+                    Arg::new("at")
+                        .long("at")
+                        .value_name("PATH:LINE[-LINE]")
+                        .conflicts_with_all(&["run", "changes", "staged", "base", "symbol"]),
+                )
+                .arg(
+                    Arg::new("symbol")
+                        .long("symbol")
+                        .value_name("SYMBOL")
+                        .conflicts_with_all(&["run", "changes", "staged", "base", "at"]),
+                )
                 .group(
                     ArgGroup::new("input")
                         .required(true)
-                        .args(&["run", "changes", "at", "symbol"]),
+                        .multiple(true)
+                        .args(&["run", "changes", "staged", "base", "at", "symbol"]),
                 )
                 .arg(seen_session())
                 .arg(seen_fresh())
@@ -1347,5 +1370,62 @@ mod tests {
         let (_, map_sub) = map_parsed.subcommand().unwrap();
         assert_eq!(map_sub.value_of("explain"), Some("--html"));
         assert!(!map_sub.is_present("html"));
+    }
+
+    #[test]
+    fn context_base_and_staged_imply_changes_while_preserving_conflicts() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["justless", "context"];
+            argv.extend_from_slice(args);
+            cli().try_get_matches_from(argv)
+        };
+
+        // `--base REF` and `--staged` satisfy the input group without explicit `--changes`.
+        let base_only = parse(&["--base", "HEAD~1"]).expect("context --base should parse");
+        let (_, sub) = base_only.subcommand().unwrap();
+        assert_eq!(sub.value_of("base"), Some("HEAD~1"));
+        assert!(!sub.is_present("staged"));
+        assert!(!sub.is_present("changes"));
+
+        let staged_only = parse(&["--staged"]).expect("context --staged should parse");
+        let (_, sub) = staged_only.subcommand().unwrap();
+        assert!(sub.is_present("staged"));
+        assert_eq!(sub.value_of("base"), None);
+
+        // Explicit `--changes` combinations remain valid.
+        for valid in [
+            &["--changes"][..],
+            &["--changes", "--base", "HEAD~1"][..],
+            &["--changes", "--staged"][..],
+            &["--run", "run-1234"][..],
+            &["--at", "src/main.rs:10"][..],
+            &["--symbol", "dispatch"][..],
+        ] {
+            parse(valid).unwrap_or_else(|e| panic!("expected {valid:?} to parse: {e}"));
+        }
+
+        // Missing mode and conflicting combinations are still rejected.
+        for invalid in [
+            &[][..],
+            &["--base", "HEAD~1", "--staged"][..],
+            &["--changes", "--base", "HEAD~1", "--staged"][..],
+            &["--base", "HEAD~1", "--run", "run-1234"][..],
+            &["--staged", "--run", "run-1234"][..],
+            &["--base", "HEAD~1", "--at", "src/main.rs:1"][..],
+            &["--staged", "--at", "src/main.rs:1"][..],
+            &["--base", "HEAD~1", "--symbol", "dispatch"][..],
+            &["--staged", "--symbol", "dispatch"][..],
+            &["--run", "run-1234", "--changes"][..],
+            &["--run", "run-1234", "--at", "src/main.rs:1"][..],
+            &["--run", "run-1234", "--symbol", "dispatch"][..],
+            &["--at", "src/main.rs:1", "--changes"][..],
+            &["--at", "src/main.rs:1", "--symbol", "dispatch"][..],
+            &["--symbol", "dispatch", "--changes"][..],
+        ] {
+            assert!(
+                parse(invalid).is_err(),
+                "expected {invalid:?} to be rejected by clap"
+            );
+        }
     }
 }

@@ -13,12 +13,15 @@ use std::process::{Command as Process, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Arg, ArgMatches, Command};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use justless_core::workspace::{PROJECT_MARKERS, Settings, Workspace};
+use justless_core::workspace::{
+    PROJECT_MARKERS, Rule, Settings, Workspace, check_command_rule, check_exclusion,
+    user_filters_path,
+};
 use justless_hooks::agents::{self, AGENTS, Agent};
 use justless_hooks::claude_permissions;
 use justless_hooks::mcp::Client;
@@ -47,6 +50,8 @@ const PROXY_RECENT_DAYS: u64 = 7;
 const PROXY_SCAN_BYTES: u64 = 8 << 20;
 /// Maximum recent monthly proxy ledgers scanned (7 days spans at most 2 months).
 const PROXY_MAX_FILES: usize = 2;
+/// Maximum TOML configuration file size read by `doctor` (matching `filters_cli`).
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 /// Directories in `.justless/` that Justless creates files in.
 const STATE_DIRECTORIES: &[&str] = &[
     "",
@@ -1574,6 +1579,14 @@ impl Doctor<'_> {
     }
 
     fn state_checks(&self, facts: &Facts) -> Vec<Check> {
+        self.state_checks_with_user_filters(facts, user_filters_path().as_deref())
+    }
+
+    fn state_checks_with_user_filters(
+        &self,
+        facts: &Facts,
+        user_filters: Option<&Path>,
+    ) -> Vec<Check> {
         let root = &self.workspace.root;
         let state = &self.workspace.state;
         let directory = self.shell_path(".justless");
@@ -1674,9 +1687,8 @@ impl Doctor<'_> {
                 }
             }
         }
-        let settings = fs::symlink_metadata(root.join(".justless.toml"))
-            .ok()
-            .map(|_| self.workspace.settings());
+        let project_audit = audit_project_settings(&root.join(".justless.toml"));
+        let user_audit = audit_user_filters(user_filters);
         if exists {
             checks.push(match facts.index_bytes {
                 Some(bytes) => {
@@ -1695,8 +1707,12 @@ impl Doctor<'_> {
                 ),
             });
             checks.push(facts.runs_check());
-            let limits = match &settings {
-                Some(Ok(settings)) => retention(settings),
+            let limits = match &project_audit {
+                ProjectSettingsAudit::Loaded {
+                    settings,
+                    settings_error: None,
+                    ..
+                } => retention(settings),
                 _ => retention(&Settings::default()),
             };
             if facts.runs > 0 || facts.observations > 0 {
@@ -1721,24 +1737,150 @@ impl Doctor<'_> {
             };
             checks.push(Check::info(message));
         }
-        match settings {
-            Some(Ok(settings)) => {
-                checks.push(Check::ok(".justless.toml is valid"));
+        match &project_audit {
+            ProjectSettingsAudit::Loaded {
+                settings,
+                settings_error: None,
+                filter_errors,
+            } => {
+                if filter_errors.is_empty() {
+                    checks.push(Check::ok(".justless.toml is valid"));
+                }
                 if settings.lossless_only {
                     checks.push(Check::info(
                         "lossless_only = true (bijective views only; lossy previews & outlines disabled)",
                     ));
                 }
             }
-            Some(Err(error)) => checks.push(
+            ProjectSettingsAudit::Loaded {
+                settings_error: Some(error),
+                ..
+            }
+            | ProjectSettingsAudit::Unreadable {
+                error,
+                likely_filters: false,
+            } => checks.push(
                 Check::fail(format!(
-                    ".justless.toml: {error:#}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed."
+                    ".justless.toml: {error}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed."
                 ))
                 .manual_fix(
                     "Fix .justless.toml; the Configuration section of docs/reference.md lists its keys",
                 ),
             ),
-            None => {}
+            ProjectSettingsAudit::Unreadable {
+                likely_filters: true,
+                ..
+            }
+            | ProjectSettingsAudit::Absent => {}
+        }
+        checks.extend(self.filter_checks(&project_audit, &user_audit));
+        checks
+    }
+
+    fn filter_checks(&self, project: &ProjectSettingsAudit, user: &UserFiltersAudit) -> Vec<Check> {
+        let mut checks = Vec::new();
+        let filters_check = format!("{} filters check", self.justless());
+        let rule_label = |err: &FilterRuleError| {
+            if err.command.is_empty() {
+                format!("rule #{}", err.index + 1)
+            } else {
+                format!("rule #{} (`{}`)", err.index + 1, err.command.join(" "))
+            }
+        };
+        let manual = |path: &str| {
+            format!("Fix the invalid [[filters]] rule in {path}, then run `{filters_check}`")
+        };
+
+        match project {
+            ProjectSettingsAudit::Unreadable {
+                error,
+                likely_filters: true,
+            } => {
+                checks.push(
+                    Check::fail(format!(
+                        "Filters: .justless.toml: {error}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed."
+                    ))
+                    .manual_fix(manual(".justless.toml")),
+                );
+            }
+            ProjectSettingsAudit::Loaded { filter_errors, .. } => {
+                for err in filter_errors {
+                    checks.push(
+                        Check::fail(format!(
+                            "Filters: .justless.toml {}: {}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed.",
+                            rule_label(err),
+                            err.message
+                        ))
+                        .manual_fix(manual(".justless.toml")),
+                    );
+                }
+            }
+            ProjectSettingsAudit::Unreadable {
+                likely_filters: false,
+                ..
+            }
+            | ProjectSettingsAudit::Absent => {}
+        }
+
+        match user {
+            UserFiltersAudit::Unreadable { path, error } => {
+                let shown = path.display().to_string();
+                checks.push(
+                    Check::fail(format!(
+                        "Filters: {shown}: {error}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed."
+                    ))
+                    .manual_fix(manual(&shown)),
+                );
+            }
+            UserFiltersAudit::Loaded {
+                path, rule_errors, ..
+            } => {
+                let shown = path.display().to_string();
+                for err in rule_errors {
+                    checks.push(
+                        Check::fail(format!(
+                            "Filters: {shown} {}: {}. Justless commands stop on this error, and the hooks leave every command as written until it is fixed.",
+                            rule_label(err),
+                            err.message
+                        ))
+                        .manual_fix(manual(&shown)),
+                    );
+                }
+            }
+            UserFiltersAudit::Absent => {}
+        }
+
+        if !checks.is_empty() {
+            return checks;
+        }
+
+        let project_rules = match project {
+            ProjectSettingsAudit::Loaded { settings, .. } => settings.filters.len(),
+            _ => 0,
+        };
+        let (user_rules, user_path) = match user {
+            UserFiltersAudit::Loaded {
+                path, rule_count, ..
+            } => (*rule_count, Some(path.as_path())),
+            _ => (0, None),
+        };
+        let total = project_rules + user_rules;
+        if total > 0 {
+            let sources = match (project_rules > 0, user_rules > 0, user_path) {
+                (true, true, Some(path)) => {
+                    format!(
+                        "{project_rules} in .justless.toml, {user_rules} in {}",
+                        path.display()
+                    )
+                }
+                (true, false, _) => ".justless.toml".to_owned(),
+                (false, true, Some(path)) => path.display().to_string(),
+                _ => unreachable!("total > 0 requires at least one source"),
+            };
+            checks.push(Check::ok(format!(
+                "Filters: {} validated ({sources})",
+                plural(total, "custom rule")
+            )));
         }
         checks
     }
@@ -2042,6 +2184,239 @@ fn parse_mcp_entry(
 /// every run until it is deleted by hand.
 fn retention(settings: &Settings) -> Option<(usize, u64)> {
     Some((settings.max_runs, settings.max_archive_bytes))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GlobalFiltersFile {
+    filters: Vec<Rule>,
+}
+
+struct FilterRuleError {
+    index: usize,
+    command: Vec<String>,
+    message: String,
+}
+
+enum ProjectSettingsAudit {
+    Absent,
+    Loaded {
+        settings: Box<Settings>,
+        settings_error: Option<String>,
+        filter_errors: Vec<FilterRuleError>,
+    },
+    Unreadable {
+        error: String,
+        likely_filters: bool,
+    },
+}
+
+enum UserFiltersAudit {
+    Absent,
+    Loaded {
+        path: PathBuf,
+        rule_count: usize,
+        rule_errors: Vec<FilterRuleError>,
+    },
+    Unreadable {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+fn validate_project_settings(settings: &Settings) -> Result<()> {
+    ensure!(
+        settings.context_budget >= 128,
+        "context_budget must be at least 128"
+    );
+    ensure!(
+        settings.max_output_bytes >= 512,
+        "max_output_bytes must be at least 512"
+    );
+    ensure!(
+        settings.max_file_bytes > 0,
+        "max_file_bytes must be positive"
+    );
+    ensure!(settings.max_runs > 0, "max_runs must be positive");
+    ensure!(settings.max_run_bytes > 0, "max_run_bytes must be positive");
+    ensure!(
+        settings
+            .adaptive_cap_bytes
+            .is_none_or(|cap| cap >= settings.max_output_bytes),
+        "adaptive_cap_bytes must be at least max_output_bytes"
+    );
+    ensure!(
+        settings
+            .adaptive_floor_bytes
+            .is_none_or(|floor| (512..=settings.max_output_bytes).contains(&floor)),
+        "adaptive_floor_bytes must be at least 512 and at most max_output_bytes"
+    );
+    for entry in &settings.exclude_commands {
+        check_exclusion(entry)?;
+    }
+    for entry in &settings.route_commands {
+        check_command_rule("route_commands", entry)?;
+    }
+    Ok(())
+}
+
+fn single_line_error(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.chars().all(|c| matches!(c, '|' | '^' | '~')) {
+            continue;
+        }
+        if !out.is_empty() {
+            if out.ends_with(':') {
+                out.push(' ');
+            } else {
+                out.push_str("; ");
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn single_line_toml_error(error: &toml_edit::de::Error) -> String {
+    let raw = error.to_string();
+    let header = raw.lines().next().unwrap_or_default().trim();
+    let detail = single_line_error(error.message());
+    if detail.is_empty() {
+        header.to_owned()
+    } else if header.is_empty() || header == detail || detail.contains(header) {
+        detail
+    } else {
+        format!("{header}: {detail}")
+    }
+}
+
+fn collect_filter_errors(rules: &[Rule]) -> Vec<FilterRuleError> {
+    rules
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            rule.compile().err().map(|error| FilterRuleError {
+                index,
+                command: rule.command.clone(),
+                message: single_line_error(&format!("{error:#}")),
+            })
+        })
+        .collect()
+}
+
+fn audit_project_settings(path: &Path) -> ProjectSettingsAudit {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return ProjectSettingsAudit::Absent,
+        Err(error) => {
+            return ProjectSettingsAudit::Unreadable {
+                error: format!("read .justless.toml metadata: {error}"),
+                likely_filters: false,
+            };
+        }
+    };
+    if !metadata.is_file() {
+        return ProjectSettingsAudit::Unreadable {
+            error: ".justless.toml must be a regular file".into(),
+            likely_filters: false,
+        };
+    }
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return ProjectSettingsAudit::Unreadable {
+            error: format!(
+                ".justless.toml exceeds {} config limit",
+                human_bytes(MAX_CONFIG_BYTES)
+            ),
+            likely_filters: false,
+        };
+    }
+    let text = match justless_core::text::read_regular_to_string_nofollow(path) {
+        Ok(text) => text,
+        Err(error) => {
+            return ProjectSettingsAudit::Unreadable {
+                error: format!("read .justless.toml: {error}"),
+                likely_filters: false,
+            };
+        }
+    };
+    match toml_edit::de::from_str::<Settings>(&text) {
+        Ok(settings) => {
+            let settings_error = validate_project_settings(&settings)
+                .err()
+                .map(|error| format!("{error:#}"));
+            let filter_errors = collect_filter_errors(&settings.filters);
+            ProjectSettingsAudit::Loaded {
+                settings: Box::new(settings),
+                settings_error,
+                filter_errors,
+            }
+        }
+        Err(error) => {
+            let likely_filters = match text.parse::<toml_edit::DocumentMut>() {
+                Ok(mut doc) => {
+                    doc.remove("filters").is_some()
+                        && toml_edit::de::from_str::<Settings>(&doc.to_string()).is_ok()
+                }
+                Err(_) => text.contains("[[filters]]"),
+            };
+            ProjectSettingsAudit::Unreadable {
+                error: single_line_toml_error(&error),
+                likely_filters,
+            }
+        }
+    }
+}
+
+fn audit_user_filters(path: Option<&Path>) -> UserFiltersAudit {
+    let Some(path) = path else {
+        return UserFiltersAudit::Absent;
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return UserFiltersAudit::Absent,
+        Err(error) => {
+            return UserFiltersAudit::Unreadable {
+                path: path.to_path_buf(),
+                error: format!("read metadata: {error}"),
+            };
+        }
+    };
+    if !metadata.is_file() {
+        return UserFiltersAudit::Unreadable {
+            path: path.to_path_buf(),
+            error: "must be a regular file".into(),
+        };
+    }
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return UserFiltersAudit::Unreadable {
+            path: path.to_path_buf(),
+            error: format!("exceeds {} config limit", human_bytes(MAX_CONFIG_BYTES)),
+        };
+    }
+    let text = match justless_core::text::read_regular_to_string_nofollow(path) {
+        Ok(text) => text,
+        Err(error) => {
+            return UserFiltersAudit::Unreadable {
+                path: path.to_path_buf(),
+                error: format!("{error}"),
+            };
+        }
+    };
+    match toml_edit::de::from_str::<GlobalFiltersFile>(&text) {
+        Ok(parsed) => {
+            let rule_errors = collect_filter_errors(&parsed.filters);
+            UserFiltersAudit::Loaded {
+                path: path.to_path_buf(),
+                rule_count: parsed.filters.len(),
+                rule_errors,
+            }
+        }
+        Err(error) => UserFiltersAudit::Unreadable {
+            path: path.to_path_buf(),
+            error: single_line_toml_error(&error),
+        },
+    }
 }
 
 /// Why Claude Code routes no command in `auto` mode: the command hook leaves every
@@ -4204,5 +4579,253 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_filters_audit_is_silent_when_absent_validates_rules_and_flags_errors_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let user_filters = base.join("config/justless/filters.toml");
+
+        let ws = Workspace::discover_from(&root).unwrap();
+        let doctor = Doctor {
+            workspace: &ws,
+            explicit_root: false,
+            at_root: true,
+        };
+
+        // 1. Absent `.justless.toml` and absent user `filters.toml`: silent and read-only.
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        assert!(
+            !checks.iter().any(|c| c.message.contains("Filters:")),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        assert!(!root.join(".justless").exists());
+
+        // `.justless.toml` without `[[filters]]` stays noise-free.
+        fs::write(root.join(".justless.toml"), "context_budget = 3000\n").unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.status == Status::Ok && c.message == ".justless.toml is valid")
+        );
+        assert!(!checks.iter().any(|c| c.message.contains("Filters:")));
+        assert!(!root.join(".justless").exists());
+
+        // 2. Valid `[[filters]]` in `.justless.toml` only.
+        fs::write(
+            root.join(".justless.toml"),
+            "[[filters]]\ncommand = [\"make\"]\nomit = \"^Entering directory\"\n",
+        )
+        .unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        assert!(
+            checks.iter().any(|c| c.status == Status::Ok
+                && c.message == "Filters: 1 custom rule validated (.justless.toml)"),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        assert!(!root.join(".justless").exists());
+
+        // 3. Valid `[[filters]]` in both `.justless.toml` and user `filters.toml`.
+        fs::create_dir_all(user_filters.parent().unwrap()).unwrap();
+        fs::write(
+            &user_filters,
+            concat!(
+                "[[filters]]\ncommand = [\"gradle\"]\nomit = \"^> Task\"\n\n",
+                "[[filters]]\ncommand = [\"mvn\"]\nomit = '^\\[INFO\\] Downloading'\n",
+            ),
+        )
+        .unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        let expected_both = format!(
+            "Filters: 3 custom rules validated (1 in .justless.toml, 2 in {})",
+            user_filters.display()
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.status == Status::Ok && c.message == expected_both),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // 4. Valid user `filters.toml` only (no `.justless.toml`).
+        fs::remove_file(root.join(".justless.toml")).unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        let expected_user = format!(
+            "Filters: 2 custom rules validated ({})",
+            user_filters.display()
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.status == Status::Ok && c.message == expected_user),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // 5. Invalid regex in `.justless.toml` surfaces a manual `Filters:` failure,
+        //    omits `.justless.toml is valid`, and writes nothing.
+        fs::write(
+            root.join(".justless.toml"),
+            "[[filters]]\ncommand = [\"make\"]\nomit = \"[unclosed\"\n",
+        )
+        .unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), None);
+        assert!(
+            !checks
+                .iter()
+                .any(|c| c.message == ".justless.toml is valid"),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+        let bad_proj = checks
+            .iter()
+            .find(|c| c.status == Status::Fail && c.message.contains("Filters: .justless.toml"))
+            .expect("expected project filter failure");
+        assert!(
+            bad_proj.message.contains("rule #1 (`make`)"),
+            "{}",
+            bad_proj.message
+        );
+        assert!(
+            bad_proj.message.contains("invalid filters.omit regex"),
+            "{}",
+            bad_proj.message
+        );
+        assert!(
+            !bad_proj.message.contains('\n'),
+            "doctor check messages must stay single-line: {:?}",
+            bad_proj.message
+        );
+        assert!(
+            matches!(
+                &bad_proj.fix,
+                Some(Fix::Manual(text))
+                    if text.contains(".justless.toml") && text.contains("justless filters check")
+            ),
+            "{:?}",
+            bad_proj.fix.as_ref().map(|f| doctor.fix_text(f))
+        );
+        assert!(!root.join(".justless").exists());
+
+        // Invalid `[[filters]]` field in `.justless.toml` is isolated as a `Filters:` error.
+        fs::write(
+            root.join(".justless.toml"),
+            "context_budget = 3000\n[[filters]]\ncommand = [\"make\"]\nbogus_key = true\n",
+        )
+        .unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), None);
+        assert!(
+            checks.iter().any(|c| c.status == Status::Fail
+                && c.message.starts_with("Filters: .justless.toml:")
+                && c.message.contains("bogus_key")
+                && matches!(&c.fix, Some(Fix::Manual(m)) if m.contains("justless filters check"))),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // 6. Valid `.justless.toml` + invalid user `filters.toml`: blames `filters.toml`
+        //    accurately without falsely blaming `.justless.toml`, and `doctor --fix`
+        //    leaves the manual fix untouched.
+        fs::write(root.join(".justless.toml"), "context_budget = 3000\n").unwrap();
+        fs::write(
+            &user_filters,
+            "[[filters]]\ncommand = [\"gradle\"]\nomit = \".*\"\n",
+        )
+        .unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.status == Status::Ok && c.message == ".justless.toml is valid")
+        );
+        let bad_user = checks
+            .iter()
+            .find(|c| {
+                c.status == Status::Fail && c.message.contains(&user_filters.display().to_string())
+            })
+            .expect("expected user filter failure");
+        assert!(
+            bad_user.message.contains("must not match empty text"),
+            "{}",
+            bad_user.message
+        );
+        assert!(
+            matches!(
+                &bad_user.fix,
+                Some(Fix::Manual(text))
+                    if text.contains(&user_filters.display().to_string())
+                        && text.contains("justless filters check")
+            ),
+            "{:?}",
+            bad_user.fix.as_ref().map(|f| doctor.fix_text(f))
+        );
+
+        // Build a synthetic report carrying the failed filter check to confirm
+        // `--json` and `--fix` treat it strictly as a manual fix.
+        let mut state_section = Section::new("state", "State (.justless/)");
+        state_section.checks = checks;
+        let report = Report {
+            project: true,
+            place: root.clone(),
+            sections: vec![state_section],
+            agents: Vec::new(),
+            facts: Some(Facts::default()),
+        };
+        let json_report = doctor.json(&report);
+        assert_eq!(json_report["healthy"], json!(false));
+        assert_eq!(json_report["problems"], json!(1));
+        assert!(
+            json_report["fixes"][0]["manual"]
+                .as_str()
+                .is_some_and(|m| m.contains("justless filters check")),
+            "{json_report:#}"
+        );
+        let (applied, skipped) = doctor.repair(&report);
+        assert!(applied.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].manual);
+        assert!(skipped[0].fix.contains("justless filters check"));
+        assert!(!root.join(".justless").exists());
+
+        // Broken TOML in user `filters.toml`.
+        fs::write(&user_filters, "[[filters]]\ncommand = [\"oops\"\n").unwrap();
+        let checks = doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+        assert!(
+            checks.iter().any(|c| c.status == Status::Fail
+                && c.message
+                    .starts_with(&format!("Filters: {}:", user_filters.display()))),
+            "{:?}",
+            checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+        );
+
+        // Symlink and named pipe in user `filters.toml` are rejected without blocking.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&user_filters).unwrap();
+            let fifo_ok = std::process::Command::new("mkfifo")
+                .arg(&user_filters)
+                .status()
+                .unwrap()
+                .success();
+            assert!(fifo_ok);
+            let checks =
+                doctor.state_checks_with_user_filters(&Facts::default(), Some(&user_filters));
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.status == Status::Fail
+                        && c.message.contains("must be a regular file")),
+                "{:?}",
+                checks.iter().map(|c| &c.message).collect::<Vec<_>>()
+            );
+        }
+        assert!(!root.join(".justless").exists());
     }
 }
