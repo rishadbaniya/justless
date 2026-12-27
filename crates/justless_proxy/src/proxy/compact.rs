@@ -2504,6 +2504,11 @@ fn is_outline_supported_path(path: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
+    // Defense-in-depth: never structurally outline dotenv files (`.env`,
+    // `.env.*`, `*.env`) in the proxy live-zone path alongside redaction.
+    if lower_name == ".env" || lower_name.starts_with(".env.") || ext.as_deref() == Some("env") {
+        return false;
+    }
     // HTML/DOM payloads use our dedicated `html::compact_html` compactor instead
     // of raw XML tag line outlines; plain JSON uses lossless `jsonview` first.
     if matches!(ext.as_deref(), Some("html" | "htm" | "json")) {
@@ -2517,7 +2522,14 @@ fn is_outline_supported_path(path: &str) -> bool {
     }
     if matches!(
         lower_name.as_str(),
-        "makefile"
+        "build"
+            | "build.bazel"
+            | "workspace"
+            | "workspace.bazel"
+            | "module.bazel"
+            | "buck"
+            | "cmakelists.txt"
+            | "makefile"
             | "gnumakefile"
             | "justfile"
             | ".justfile"
@@ -2540,9 +2552,13 @@ fn is_outline_supported_path(path: &str) -> bool {
     matches!(
         ext.as_deref(),
         Some(
-            "mk" | "just"
+            "bzl"
+                | "cmake"
+                | "mk"
+                | "just"
                 | "dockerfile"
                 | "containerfile"
+                | "caddyfile"
                 | "caddy"
                 | "haproxy"
                 | "nginx"
@@ -2550,6 +2566,7 @@ fn is_outline_supported_path(path: &str) -> bool {
                 | "yaml"
                 | "yml"
                 | "jsonc"
+                | "json5"
                 | "tf"
                 | "tofu"
                 | "hcl"
@@ -2571,6 +2588,8 @@ fn is_outline_supported_path(path: &str) -> bool {
                 | "fsproj"
                 | "props"
                 | "targets"
+                | "plist"
+                | "svg"
         )
     )
 }
@@ -5661,5 +5680,367 @@ mod tests {
             .map(|i| format!("User {i} quoted [some note] \"GET /api/orders/{i} HTTP/1.1\" 200 times in docs.\n"))
             .collect::<String>();
         assert!(!looks_like_structured_logs(&prose_lines));
+    }
+
+    fn large_bazel_build() -> String {
+        let mut s = String::from(
+            "load(\"@rules_rust//rust:defs.bzl\", \"rust_binary\", \"rust_library\", \"rust_test\")\n\
+             load(\"//tools/bazel:lint.bzl\", \"lint_target\")\n\n\
+             package(default_visibility = [\"//visibility:public\"])\n\n",
+        );
+        for i in 0..55 {
+            s.push_str(&format!(
+                "rust_library(\n\
+                 \x20   name = \"billing_module_{i:02}\",\n\
+                 \x20   srcs = [\n\
+                 \x20       \"src/module_{i:02}.rs\",\n\
+                 \x20       \"src/module_{i:02}_helpers.rs\",\n\
+                 \x20   ],\n\
+                 \x20   deps = [\n\
+                 \x20       \"//crates/core:ledger\",\n\
+                 \x20       \"//crates/proto:billing_proto\",\n\
+                 \x20   ],\n\
+                 )\n\n"
+            ));
+        }
+        s
+    }
+
+    fn large_cmake_lists() -> String {
+        let mut s = String::from(
+            "cmake_minimum_required(VERSION 3.24)\n\
+             project(BillingEngine LANGUAGES CXX)\n\
+             set(CMAKE_CXX_STANDARD 20)\n\n",
+        );
+        for i in 0..55 {
+            s.push_str(&format!(
+                "add_library(billing_stage_{i:02} STATIC\n\
+                 \x20   src/stage_{i:02}.cc\n\
+                 \x20   src/stage_{i:02}_validator.cc\n\
+                 )\n\
+                 target_include_directories(billing_stage_{i:02} PUBLIC include)\n\
+                 target_link_libraries(billing_stage_{i:02} PRIVATE absl::strings fmt::fmt)\n\n"
+            ));
+        }
+        s
+    }
+
+    fn large_mdx_guide() -> String {
+        let mut s = String::from(
+            "---\n\
+             title: Billing Engine Guide\n\
+             sidebar_position: 2\n\
+             ---\n\n\
+             import { Callout } from '@components/Callout';\n\
+             import { Tabs, TabItem } from '@components/Tabs';\n\n\
+             # Billing Architecture Guide\n\n\
+             <Callout type=\"info\">\n\
+             Read this guide before deploying settlement workers.\n\
+             </Callout>\n\n",
+        );
+        for i in 0..55 {
+            s.push_str(&format!(
+                "## Stage {i:02}: Settlement Pipeline\n\n\
+                 Stage {i:02} validates idempotency keys, computes ledger entries, and reconciles\n\
+                 multi-currency rounding adjustments across tenant accounts.\n\n\
+                 <Callout type=\"note\">\n\
+                 Ensure replica lag stays below 250ms before running stage {i:02}.\n\
+                 </Callout>\n\n"
+            ));
+        }
+        s
+    }
+
+    fn large_proto_schema() -> String {
+        let mut s = String::from(
+            "syntax = \"proto3\";\n\
+             package acme.billing.v1;\n\n\
+             service BillingService {\n\
+             \x20 rpc CreateInvoice(CreateInvoiceRequest) returns (CreateInvoiceResponse);\n\
+             \x20 rpc FinalizeInvoice(FinalizeInvoiceRequest) returns (FinalizeInvoiceResponse);\n\
+             }\n\n",
+        );
+        for i in 0..55 {
+            s.push_str(&format!(
+                "message LedgerEntry_{i:02} {{\n\
+                 \x20 string entry_id = 1;\n\
+                 \x20 string account_id = 2;\n\
+                 \x20 int64 amount_cents = 3;\n\
+                 \x20 string currency_code = 4;\n\
+                 \x20 int64 created_at_unix_ms = 5;\n\
+                 \x20 map<string, string> metadata = 6;\n\
+                 }}\n\n"
+            ));
+        }
+        s
+    }
+
+    fn large_json5_config() -> String {
+        let mut s = String::from(
+            "{\n\
+             \x20 // Production billing worker settings\n\
+             \x20 service: {\n\
+             \x20   name: 'billing-worker',\n\
+             \x20   region: 'us-east-1',\n\
+             \x20 },\n",
+        );
+        for i in 0..55 {
+            s.push_str(&format!(
+                "\x20 /* Shard {i:02} pipeline configuration */\n\
+                 \x20 shard_{i:02}: {{\n\
+                 \x20   concurrency: {},\n\
+                 \x20   queueName: 'billing-shard-{i:02}',\n\
+                 \x20   retryBackoffMs: {},\n\
+                 \x20   deadLetterTopic: 'billing-dlq-{i:02}',\n\
+                 \x20   batchLimit: 500,\n\
+                 \x20 }},\n",
+                4 + (i % 8),
+                250 + i * 50,
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    #[test]
+    fn outlines_wave20_build_schema_mdx_and_json5_with_gutters_recall_sticky_and_env_guard() {
+        // 1. Verify full path parity for all safe structured formats & `.env*` security exclusion.
+        for supported in [
+            "BUILD",
+            "services/BUILD.bazel",
+            "WORKSPACE",
+            "WORKSPACE.bazel",
+            "MODULE.bazel",
+            "BUCK",
+            "tools/defs.bzl",
+            "CMakeLists.txt",
+            "cmake/FindBilling.cmake",
+            "docs/guide.mdx",
+            "config/app.json5",
+            "ios/Info.plist",
+            "assets/diagram.svg",
+            "proto/schema.proto",
+            "api/schema.graphql",
+            "api/queries.gql",
+            "prisma/schema.prisma",
+            "infra/main.tf",
+            "infra/main.tofu",
+            "infra/terragrunt.hcl",
+            "infra/prod.tfvars",
+            "flake.nix",
+            "Dockerfile",
+            "Containerfile",
+            "Makefile",
+            "Justfile",
+            "Caddyfile",
+            "deploy/prod.caddyfile",
+            "nginx.conf",
+            "haproxy.cfg",
+            "notebooks/analysis.ipynb",
+            "web/App.vue",
+            "web/Widget.svelte",
+            "web/Page.astro",
+        ] {
+            assert!(
+                is_outline_supported_path(supported),
+                "expected outline support for {supported}"
+            );
+        }
+        for excluded in [
+            ".env",
+            "deploy/.env.local",
+            "deploy/.env.production",
+            "config/prod.env",
+            "config/.env.yaml",
+            "config/.env.toml",
+            "config/.env.json5",
+            "config/.env.sh",
+            "public/index.html",
+            "data/payload.json",
+        ] {
+            assert!(
+                !is_outline_supported_path(excluded),
+                "must NOT outline excluded path {excluded}"
+            );
+        }
+
+        // 2. Live-zone outlining of BUILD.bazel, CMakeLists.txt, guide.mdx, schema.proto, config.json5
+        //    with gutter stripping, line-offset shifting, exact recall, and StickyCache Turn 2 replay.
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        let bazel = add_gutter(&large_bazel_build(), 40, "arrow");
+        let cmake = add_gutter(&large_cmake_lists(), 10, "pipe");
+        let mdx = add_gutter(&large_mdx_guide(), 1, "colon");
+        let proto = add_gutter(&large_proto_schema(), 25, "tab");
+        let json5 = large_json5_config();
+        assert!(
+            bazel.len() > 8_192
+                && cmake.len() > 8_192
+                && mdx.len() > 8_192
+                && proto.len() > 8_192
+                && json5.len() > 8_192
+        );
+
+        let cases = [
+            (
+                "tu_bazel",
+                "services/BUILD.bazel",
+                bazel,
+                "[outline: services/BUILD.bazel · L40-L",
+                "billing_module_00",
+            ),
+            (
+                "tu_cmake",
+                "CMakeLists.txt",
+                cmake,
+                "[outline: CMakeLists.txt · L10-L",
+                "billing_stage_00",
+            ),
+            (
+                "tu_mdx",
+                "docs/guide.mdx",
+                mdx,
+                "[outline: docs/guide.mdx · ",
+                "h1 Billing Architecture Guide",
+            ),
+            (
+                "tu_proto",
+                "proto/schema.proto",
+                proto,
+                "[outline: proto/schema.proto · L25-L",
+                "BillingService",
+            ),
+            (
+                "tu_json5",
+                "config/config.json5",
+                json5,
+                "[outline: config/config.json5 · ",
+                "shard_00",
+            ),
+        ];
+
+        let tool_uses: Vec<Value> = cases
+            .iter()
+            .map(|(id, path, _, _, _)| {
+                json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": path}})
+            })
+            .collect();
+        let tool_results: Vec<Value> = cases
+            .iter()
+            .map(|(id, _, content, _, _)| {
+                json!({"type": "tool_result", "tool_use_id": id, "content": content})
+            })
+            .collect();
+
+        let t1_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": tool_uses},
+                {"role": "user", "content": tool_results}
+            ]
+        });
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("all five Wave 20/IDL/JSON5 formats should outline");
+        assert_eq!(r1.stats.results, 5);
+
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let mut t1_outlines = Vec::new();
+        for (idx, (_, path, orig, expected_prefix, expected_symbol)) in cases.iter().enumerate() {
+            let compacted = out1["messages"][1]["content"][idx]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                compacted.starts_with(expected_prefix),
+                "{path} outline header mismatch:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(expected_symbol),
+                "{path} missing symbol `{expected_symbol}`:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(" --from A --to B · compacted "),
+                "{path} missing range recall hint:\n{compacted}"
+            );
+            // Exact byte-for-byte archive recall (including original line-number gutters!).
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" --from A --to B · compacted "))
+                .unwrap_or_else(|| panic!("{path} missing recall footer:\n{compacted}"))
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{path} archive recall mismatch");
+            t1_outlines.push(compacted);
+        }
+
+        // Commit Turn 1 -> Turn 2 replays all 5 outlines verbatim via StickyCache AND
+        // verifies a `.env` read is NEVER outlined and always redacts secrets!
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+
+        let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
+        let fake_vault = format!("{}{}CAESIJ9kLmNpQrStUvW8xY2z4B6cD0fG3hJ5", "hv", "s.");
+        let mut env_raw = format!("GITHUB_TOKEN={fake_gh}\nVAULT_TOKEN={fake_vault}\n");
+        for i in 0..220 {
+            env_raw.push_str(&format!(
+                "SERVICE_FEATURE_FLAG_{i:03}=enabled_for_cluster_us_east_{i:03}\n"
+            ));
+        }
+        assert!(env_raw.len() > 8_192);
+
+        let mut t2_req = t1_req.clone();
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "tu_env", "name": "Read", "input": {"file_path": "deploy/.env.production"}}]
+        }));
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tu_env", "content": env_raw}]
+        }));
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 should replay all 5 sticky outlines and redact+compact .env");
+        assert_eq!(r2.sticky_replayed, 5);
+        assert_eq!(r2.stats.results, 1);
+
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        for (idx, expected) in t1_outlines.iter().enumerate() {
+            assert_eq!(
+                out2["messages"][1]["content"][idx]["content"]
+                    .as_str()
+                    .unwrap(),
+                expected,
+                "Turn 2 sticky replay mismatch at index {idx}"
+            );
+        }
+        let env_compacted = out2["messages"][3]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !env_compacted.starts_with("[outline:"),
+            ".env must never be outlined in proxy live-zone:\n{env_compacted}"
+        );
+        assert!(
+            !env_compacted.contains(&fake_gh) && !env_compacted.contains(&fake_vault),
+            ".env secrets leaked into compacted output:\n{env_compacted}"
+        );
+        assert!(
+            (env_compacted.contains("[redacted:github-token]")
+                || env_compacted.contains("[redacted:github-token:"))
+                && (env_compacted.contains("[redacted:vault-token]")
+                    || env_compacted.contains("[redacted:vault-token:")),
+            ".env secrets must be redacted before compaction:\n{env_compacted}"
+        );
     }
 }

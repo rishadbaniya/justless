@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::workspace::Workspace;
 
 /// Bump whenever a built-in rule changes, so archives scanned clean are scanned again.
-const RULES_VERSION: &str = "6";
+const RULES_VERSION: &str = "7";
 const READ_SIZE: usize = 64 * 1024;
 /// Lines longer than this are redacted in windows instead of being held whole.
 const WINDOW: usize = 1024 * 1024;
@@ -71,6 +71,8 @@ const TRIGGERS: &[&str] = &[
     "gldt-",
     "glrt-",
     "glptt-",
+    "glimt-",
+    "glcbt-",
     "xox",
     "xapp-",
     "hooks.slack.com",
@@ -109,6 +111,26 @@ const TRIGGERS: &[&str] = &[
     "dp.sa.",
     "pscale_",
     "AGE-SECRET-KEY-1",
+    "hvs.",
+    "hvb.",
+    "hvr.",
+    "shpat_",
+    "shpca_",
+    "shppa_",
+    "shpss_",
+    "rubygems_",
+    "PMAK-",
+    "re_",
+    "phx_",
+    "napi_",
+    "fo1_",
+    "fm2_",
+    "cfut_",
+    "cfat_",
+    "glc_",
+    "glsa_",
+    "ATATT3xFfGF0",
+    "ntn_",
     "://",
     "-----BEGIN",
     // A footer can end key body lines whose header is out of view.
@@ -220,7 +242,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         kind: "gitlab-token",
-        pattern: r"(?-u)\b(?P<s>gl(?:pat|dt|rt|ptt)-[A-Za-z0-9_-]{20,})",
+        pattern: r"(?-u)\b(?P<s>gl(?:pat|dt|rt|ptt|imt|cbt)-[A-Za-z0-9_-]{20,})",
         check: Check::Entropy(3.0),
         tail: r"[A-Za-z0-9_-]",
     },
@@ -398,6 +420,78 @@ const SPECS: &[Spec] = &[
         check: Check::Entropy(3.0),
         tail: r"[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]",
     },
+    Spec {
+        kind: "vault-token",
+        pattern: r"(?-u)\b(?P<s>hv[sbr]\.[A-Za-z0-9_-]{24,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "shopify-token",
+        pattern: r"(?-u)\b(?P<s>shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[0-9a-fA-F]",
+    },
+    Spec {
+        kind: "rubygems-key",
+        pattern: r"(?-u)\b(?P<s>rubygems_[0-9a-f]{48})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[0-9a-f]",
+    },
+    Spec {
+        kind: "postman-key",
+        pattern: r"(?-u)\b(?P<s>PMAK-[0-9a-fA-F]{24}-[0-9a-fA-F]{34})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[0-9a-fA-F-]",
+    },
+    Spec {
+        kind: "resend-key",
+        pattern: r"(?-u)\b(?P<s>re_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,})\b",
+        check: Check::Entropy(3.5),
+        tail: r"[A-Za-z0-9_]",
+    },
+    Spec {
+        kind: "posthog-key",
+        pattern: r"(?-u)\b(?P<s>phx_[A-Za-z0-9]{30,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
+    Spec {
+        kind: "neon-key",
+        pattern: r"(?-u)\b(?P<s>napi_[a-z0-9]{40,})\b",
+        check: Check::Entropy(3.0),
+        tail: r"[a-z0-9]",
+    },
+    Spec {
+        kind: "flyio-token",
+        pattern: r"(?-u)\b(?P<s>fo1_[A-Za-z0-9_-]{32,}|fm2_[A-Za-z0-9+/=_-]{40,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9+/=_-]",
+    },
+    Spec {
+        kind: "cloudflare-token",
+        pattern: r"(?-u)\b(?P<s>cf[ua]t_[A-Za-z0-9_-]{32,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_-]",
+    },
+    Spec {
+        kind: "grafana-token",
+        pattern: r"(?-u)\b(?P<s>glc_[A-Za-z0-9+/=_-]{32,}|glsa_[A-Za-z0-9_]{32,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9+/=_-]",
+    },
+    Spec {
+        kind: "atlassian-token",
+        pattern: r"(?-u)\b(?P<s>ATATT3xFfGF0[A-Za-z0-9_=-]{40,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9_=-]",
+    },
+    Spec {
+        kind: "notion-token",
+        pattern: r"(?-u)\b(?P<s>ntn_[A-Za-z0-9]{40,})",
+        check: Check::Entropy(3.0),
+        tail: r"[A-Za-z0-9]",
+    },
     // An image reference such as `docker://ubuntu:22.04@sha256:…` has a tag, not a
     // password, before its digest.
     Spec {
@@ -529,6 +623,32 @@ fn has_word_prefix(hay: &[u8], needle: &[u8], min_len: usize) -> bool {
     false
 }
 
+/// Whether `hay` holds a Resend API key prefix (`\bre_` + 8 ASCII alnum + `_`
+/// + at least 20 trailing bytes). Sound superset of the `resend-key` rule.
+#[inline]
+fn has_resend_prefix(hay: &[u8]) -> bool {
+    const MIN_LEN: usize = 32; // "re_" (3) + 8 + "_" (1) + 20
+    if hay.len() < MIN_LEN {
+        return false;
+    }
+    let limit = hay.len() - MIN_LEN;
+    let mut i = 0;
+    while i <= limit {
+        let Some(off) = find_bytes(&hay[i..limit + 3], b"re_") else {
+            return false;
+        };
+        let pos = i + off;
+        if (pos == 0 || !is_word_byte(hay[pos - 1]))
+            && hay[pos + 11] == b'_'
+            && hay[pos + 3..pos + 11].iter().all(u8::is_ascii_alphanumeric)
+        {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
 /// Bitmask of rules in [`SPECS`] that could possibly match `tail`. Every check
 /// is a mathematically sound necessary condition (strict superset) of its rule's
 /// regex, so a zero bit guarantees the regex cannot match anywhere in `tail`.
@@ -564,8 +684,15 @@ fn candidate_rules(tail: &[u8]) -> u64 {
     {
         mask |= 1u64 << 4;
     }
-    // 5: GitLab token (`gl(pat|dt|rt|ptt)-` + >=20).
-    if len >= 25 && contains_any_bytes(tail, &[b"glpat-", b"gldt-", b"glrt-", b"glptt-"]) {
+    // 5: GitLab token (`gl(pat|dt|rt|ptt|imt|cbt)-` + >=20).
+    if len >= 25
+        && contains_any_bytes(
+            tail,
+            &[
+                b"glpat-", b"gldt-", b"glrt-", b"glptt-", b"glimt-", b"glcbt-",
+            ],
+        )
+    {
         mask |= 1u64 << 5;
     }
     // 6: Slack token (`xox[abposre]-` + >=10 or `xapp-N-` + >=10).
@@ -693,30 +820,81 @@ fn candidate_rules(tail: &[u8]) -> u64 {
     if len >= 74 && contains_bytes(tail, b"AGE-SECRET-KEY-1") {
         mask |= 1u64 << 34;
     }
-    // 35: URL password (`scheme://user:pass@`: requires `://`, then `:`, >=4 bytes, `@`).
+    // 35: HashiCorp Vault token (`hv[sbr].` + >=24 chars -> >=28 chars).
+    if has_word_prefix(tail, b"hvs.", 28)
+        || has_word_prefix(tail, b"hvb.", 28)
+        || has_word_prefix(tail, b"hvr.", 28)
+    {
+        mask |= 1u64 << 35;
+    }
+    // 36: Shopify token (`shp(at|ca|pa|ss)_` + 32 hex = 38 chars).
+    if len >= 38 && contains_any_bytes(tail, &[b"shpat_", b"shpca_", b"shppa_", b"shpss_"]) {
+        mask |= 1u64 << 36;
+    }
+    // 37: RubyGems API key (`rubygems_` + 48 hex = 57 chars).
+    if len >= 57 && contains_bytes(tail, b"rubygems_") {
+        mask |= 1u64 << 37;
+    }
+    // 38: Postman API key (`PMAK-` + 24 hex + `-` + 34 hex = 64 chars).
+    if len >= 64 && contains_bytes(tail, b"PMAK-") {
+        mask |= 1u64 << 38;
+    }
+    // 39: Resend API key (`re_` + 8 alnum + `_` + >=20 alnum -> >=32 chars).
+    if has_resend_prefix(tail) {
+        mask |= 1u64 << 39;
+    }
+    // 40: PostHog personal API key (`phx_` + >=30 alnum -> >=34 chars; excludes `phc_`).
+    if has_word_prefix(tail, b"phx_", 34) {
+        mask |= 1u64 << 40;
+    }
+    // 41: Neon Postgres API key (`napi_` + >=40 lower alnum -> >=45 chars).
+    if has_word_prefix(tail, b"napi_", 45) {
+        mask |= 1u64 << 41;
+    }
+    // 42: Fly.io token (`fo1_` + >=32 or `fm2_` + >=40).
+    if has_word_prefix(tail, b"fo1_", 36) || has_word_prefix(tail, b"fm2_", 44) {
+        mask |= 1u64 << 42;
+    }
+    // 43: Cloudflare API token (`cfut_`/`cfat_` + >=32 -> >=37 chars).
+    if len >= 37 && contains_any_bytes(tail, &[b"cfut_", b"cfat_"]) {
+        mask |= 1u64 << 43;
+    }
+    // 44: Grafana Cloud / Service Account token (`glc_` + >=32 or `glsa_` + >=32).
+    if has_word_prefix(tail, b"glc_", 36) || has_word_prefix(tail, b"glsa_", 37) {
+        mask |= 1u64 << 44;
+    }
+    // 45: Atlassian Cloud API token (`ATATT3xFfGF0` + >=40 -> >=52 chars).
+    if len >= 52 && contains_bytes(tail, b"ATATT3xFfGF0") {
+        mask |= 1u64 << 45;
+    }
+    // 46: Notion integration token (`ntn_` + >=40 -> >=44 chars).
+    if has_word_prefix(tail, b"ntn_", 44) {
+        mask |= 1u64 << 46;
+    }
+    // 47: URL password (`scheme://user:pass@`: requires `://`, then `:`, >=4 bytes, `@`).
     if let Some(p) = find_bytes(tail, b"://")
         && let Some(at) = tail[p + 3..].iter().rposition(|&b| b == b'@')
         && at >= 5
         && tail[p + 3..p + 3 + at - 4].contains(&b':')
     {
-        mask |= 1u64 << 35;
+        mask |= 1u64 << 47;
     }
-    // 36: Authorization header (case-insensitive `authorization`, then `:`/`=`, scheme, >=8).
+    // 48: Authorization header (case-insensitive `authorization`, then `:`/`=`, scheme, >=8).
     if len >= 28
         && let Some(p) = find_ascii_icase(tail, b"authorization")
         && len - p >= 28
         && tail[p + 13..].iter().any(|&b| b == b':' || b == b'=')
     {
-        mask |= 1u64 << 36;
+        mask |= 1u64 << 48;
     }
-    // 37: Standalone Bearer token (`bearer` + whitespace + >=16 bytes).
+    // 49: Standalone Bearer token (`bearer` + whitespace + >=16 bytes).
     if len >= 23
         && let Some(p) = find_ascii_icase(tail, b"bearer")
         && len - p >= 23
     {
-        mask |= 1u64 << 37;
+        mask |= 1u64 << 49;
     }
-    // 38: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
+    // 50: Generic secret assignment (`keyword` >=5 bytes, `=`/`:`, value >=12 bytes).
     if len >= 18
         && let Some(r) = tail[5..len - 12]
             .iter()
@@ -726,9 +904,9 @@ fn candidate_rules(tail: &[u8]) -> u64 {
             &[b"token", b"secret", b"pass", b"key", b"credential"],
         )
     {
-        mask |= 1u64 << 38;
+        mask |= 1u64 << 50;
     }
-    // 39: CLI secret flag (`--...keyword... <12+ chars>`).
+    // 51: CLI secret flag (`--...keyword... <12+ chars>`).
     if len >= 20
         && let Some(p) = find_bytes(tail, b"--")
         && len - p >= 20
@@ -737,7 +915,7 @@ fn candidate_rules(tail: &[u8]) -> u64 {
             &[b"token", b"secret", b"pass", b"-key"],
         )
     {
-        mask |= 1u64 << 39;
+        mask |= 1u64 << 51;
     }
 
     mask
@@ -2849,6 +3027,35 @@ mod tests {
         let doppler = format!("{}{}", "dp.", "st.") + &base62("doppler", 44);
         let planetscale = format!("{}{}", "pscale_", "tkn_") + &base62("pscale", 36);
         let age_key = format!("{}{}", "AGE-SECRET-", "KEY-1") + &age_bech32("age-secret", 58);
+        let vault = format!("{}{}", "hv", "s.") + &base62("vault-svc", 28);
+        let shopify = format!("{}{}", "shpa", "t_") + &hex_lower("shopify-admin", 32);
+        let rubygems = format!("{}{}", "ruby", "gems_") + &hex_lower("rubygems-key", 48);
+        let postman = format!(
+            "{}{}-{}-{}",
+            "PM",
+            "AK",
+            hex_lower("postman-a", 24),
+            hex_lower("postman-b", 34)
+        );
+        let resend = format!(
+            "{}{}{}_{}",
+            "r",
+            "e_",
+            base62("resend-id", 8),
+            base62("resend-secret", 24)
+        );
+        let posthog = format!("{}{}", "ph", "x_") + &base62("posthog-personal", 43);
+        let neon = format!("{}{}", "na", "pi_") + &base62("neon-pg", 64).to_ascii_lowercase();
+        let flyio = format!("{}{}", "fo", "1_") + &base62("flyio-org", 43);
+        let cloudflare = format!("{}{}", "cfu", "t_") + &base62("cloudflare-user", 40);
+        let grafana = format!("{}{}", "gl", "c_") + &base62("grafana-cloud", 48);
+        let atlassian = format!(
+            "{}{}{}=A1B2C3D4",
+            "ATATT3",
+            "xFfGF0",
+            base62("atlassian-api", 48)
+        );
+        let notion = format!("{}{}", "nt", "n_") + &base62("notion-int", 46);
         let password = base62("url", 10);
         let bearer = base62("bearer", 32);
         let generic = base62("generic", 24);
@@ -2891,6 +3098,18 @@ mod tests {
             ("doppler-token", doppler, "DOPPLER_TOKEN=$"),
             ("planetscale-token", planetscale, "PSCALE_TOKEN=$"),
             ("age-secret-key", age_key, "SOPS_AGE_KEY=$"),
+            ("vault-token", vault, "VAULT_TOKEN=$"),
+            ("shopify-token", shopify, "SHOPIFY_ADMIN_TOKEN=$"),
+            ("rubygems-key", rubygems, "GEM_HOST_API_KEY=$"),
+            ("postman-key", postman, "POSTMAN_API_KEY=$"),
+            ("resend-key", resend, "RESEND_API_KEY=$"),
+            ("posthog-key", posthog, "POSTHOG_PERSONAL_API_KEY=$"),
+            ("neon-key", neon, "NEON_API_KEY=$"),
+            ("flyio-token", flyio, "FLY_API_TOKEN=$"),
+            ("cloudflare-token", cloudflare, "CLOUDFLARE_API_TOKEN=$"),
+            ("grafana-token", grafana, "GRAFANA_CLOUD_TOKEN=$"),
+            ("atlassian-token", atlassian, "ATLASSIAN_API_TOKEN=$"),
+            ("notion-token", notion, "NOTION_TOKEN=$"),
             ("url-password", password, url.as_str()),
             ("authorization", bearer, authorization.as_str()),
             ("secret", generic, "API_KEY=\"$\""),
@@ -3576,7 +3795,7 @@ mod tests {
         assert_eq!(redact(&allowed, line.as_bytes()).1, 0);
         assert_eq!(redact(&redactor(), line.as_bytes()).1, 1);
         assert_ne!(allowed.fingerprint(), redactor().fingerprint());
-        assert!(redactor().fingerprint().starts_with("r6-"));
+        assert!(redactor().fingerprint().starts_with("r7-"));
 
         let error = Redactor::build(&["[".to_owned()], KeySource::Fixed(None))
             .err()
@@ -3615,6 +3834,9 @@ mod tests {
                     || spec.pattern.contains("[rs]k_live_")
                     || spec.pattern.contains("do[por]_v1_")
                     || spec.pattern.contains(r"dp\.(?:st|pt|ct|sa)\.")
+                    || spec.pattern.contains(r"hv[sbr]\.")
+                    || spec.pattern.contains("shp(?:at")
+                    || spec.pattern.contains("cf[ua]t_")
                     || spec.pattern.contains("api[_.-]?key"),
                 "{}",
                 spec.kind
@@ -4165,5 +4387,194 @@ mod tests {
         assert_eq!(count, 1, "{shown}");
         assert!(shown.ends_with("] next\n"), "{shown}");
         assert!(!shown.contains(&s1[8..]), "{shown}");
+    }
+
+    #[test]
+    fn wave22_vendor_variants_and_prefilter_never_misses_a_rule_match() {
+        let redactor = redactor();
+
+        // 1. All multi-prefix variants of new & extended rules redact cleanly.
+        let variants = [
+            (
+                "gitlab-token",
+                format!("{}{}", "glim", "t-") + &base62("gl-imt", 25),
+            ),
+            (
+                "gitlab-token",
+                format!("{}{}ab_{}", "glcb", "t-", base62("gl-cbt", 22)),
+            ),
+            (
+                "vault-token",
+                format!("{}{}", "hv", "b.") + &base62("vault-batch", 36),
+            ),
+            (
+                "vault-token",
+                format!("{}{}", "hv", "r.") + &base62("vault-recovery", 28),
+            ),
+            (
+                "shopify-token",
+                format!("{}{}", "shpc", "a_") + &hex_lower("shop-ca", 32).to_ascii_uppercase(),
+            ),
+            (
+                "shopify-token",
+                format!("{}{}", "shpp", "a_") + &hex_lower("shop-pa", 32),
+            ),
+            (
+                "shopify-token",
+                format!("{}{}", "shps", "s_") + &hex_lower("shop-ss", 32),
+            ),
+            (
+                "flyio-token",
+                format!("{}{}+/=", "fm", "2_") + &base62("fly-macaroon", 44),
+            ),
+            (
+                "cloudflare-token",
+                format!("{}{}", "cfa", "t_") + &base62("cf-account", 40),
+            ),
+            (
+                "grafana-token",
+                format!(
+                    "{}{}{}",
+                    "gl",
+                    "c_",
+                    base64(br#"{"o":"123456","n":"stack-prod-writer-key","k":"9z8y7x6w"}"#)
+                ),
+            ),
+            (
+                "grafana-token",
+                format!("{}{}_{}", "gls", "a_", base62("grafana-sa", 32))
+                    + &hex_lower("grafana-crc", 8),
+            ),
+            (
+                "postman-key",
+                format!(
+                    "{}{}-{}-{}",
+                    "PM",
+                    "AK",
+                    hex_lower("pm-upper-a", 24).to_ascii_uppercase(),
+                    hex_lower("pm-upper-b", 34).to_ascii_uppercase()
+                ),
+            ),
+        ];
+        for (kind, secret) in &variants {
+            let line = format!("value={secret}\n");
+            let (out, count) = redact(&redactor, line.as_bytes());
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(count, 1, "{kind}: {shown}");
+            assert!(shown.contains(&format!("[redacted:{kind}:")), "{shown}");
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+            assert_eq!(redactor.bytes(line.as_bytes()).as_ref(), shown.as_bytes());
+        }
+
+        // 2. Zero-false-positive guards for public keys, code identifiers & short prefixes.
+        let posthog_public = format!("{}{}", "ph", "c_") + &base62("posthog-public-key", 43);
+        let negatives = [
+            format!("NEXT_PUBLIC_POSTHOG_KEY={posthog_public}\n"),
+            "let re_match = re_compile(r\"^pattern$\");\n".to_owned(),
+            "fn before_anything_changes_in_the_workspace() {}\n".to_owned(),
+            "fn share_worktree_index_configuration() {}\n".to_owned(),
+            "fn re_validate_something_with_underscores_here() {}\n".to_owned(),
+            "extern \"C\" { fn napi_create_string_utf8_with_length_helper(); }\n".to_owned(),
+            "let x = napi_define_properties_for_module_exports;\n".to_owned(),
+            "const SHORT = \"hvs.short_token\";\n".to_owned(),
+            "const BAD_HEX = \"shpat_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\";\n".to_owned(),
+            "let fo1_short = \"cfut_short\";\n".to_owned(),
+            "let glc_short = \"glsa_short\";\n".to_owned(),
+            "let ntn_short = \"PMAK-short\";\n".to_owned(),
+            format!("let embedded = \"myphx_{}\";\n", base62("no-boundary", 40)),
+            format!(
+                "let embedded = \"myre_{}_{}\";\n",
+                base62("nb-a", 8),
+                base62("nb-b", 24)
+            ),
+        ];
+        for line in &negatives {
+            let (out, count) = redact(&redactor, line.as_bytes());
+            assert_eq!(
+                count,
+                0,
+                "false positive on {line:?} -> {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(
+                matches!(redactor.bytes(line.as_bytes()), Cow::Borrowed(_)),
+                "{line:?}"
+            );
+        }
+        // Fast-path prefilter returns 0 on common `re_` and `napi_` code identifiers.
+        assert_eq!(
+            candidate_rules(b"fn before_anything_changes_in_the_workspace() {}"),
+            0
+        );
+        assert_eq!(candidate_rules(b"let re_match = re_compile(pattern);"), 0);
+        assert_eq!(
+            candidate_rules(b"extern \"C\" { fn napi_create_string_utf8_with_length(); }"),
+            0
+        );
+
+        // 3. Exhaustive prefilter soundness check across EVERY rule in SPECS (0..SPECS.len()):
+        //    every rule has a witness that hits PREFILTER, its exact bit in candidate_rules
+        //    (both full-line and mid-line slice), and its compiled regex.
+        let pem_single = format!(
+            "{}{}{}",
+            header("RSA "),
+            pem_body("sound-single", 2).join(""),
+            footer("RSA ")
+        );
+        let pem_open = format!("{}{}", header("EC "), pem_body("sound-open", 2).join(""));
+        let pem_b64 = base64(
+            private_key_block("sound-b64", "RSA ", 3)
+                .join("\n")
+                .as_bytes(),
+        );
+        let bearer_only = format!("Bearer {}", base62("sound-bearer", 24));
+        let cli_flag = format!("cli --password {}", base62("sound-cli", 24));
+
+        let mut all_lines: Vec<String> = samples().into_iter().map(|(_, _, line)| line).collect();
+        all_lines.extend(variants.iter().map(|(_, secret)| format!("v={secret}")));
+        all_lines.extend(negatives.iter().cloned());
+        all_lines.extend([pem_single, pem_open, pem_b64, bearer_only, cli_flag]);
+
+        let mut covered = 0u64;
+        for line in &all_lines {
+            let bytes = line.as_bytes();
+            let mask = candidate_rules(bytes);
+            for (idx, spec) in SPECS.iter().enumerate() {
+                if let Some(m) = rule(idx).re.find(bytes) {
+                    covered |= 1u64 << idx;
+                    assert!(
+                        PREFILTER.is_match(bytes),
+                        "PREFILTER missed rule {idx} ({}) on `{line}`",
+                        spec.kind
+                    );
+                    assert_ne!(
+                        mask & (1u64 << idx),
+                        0,
+                        "candidate_rules missed rule {idx} ({}) on `{line}`",
+                        spec.kind
+                    );
+                    // Also check mid-line slice starting directly at the regex match.
+                    let slice = &bytes[m.start()..];
+                    assert_ne!(
+                        candidate_rules(slice) & (1u64 << idx),
+                        0,
+                        "candidate_rules missed mid-line slice for rule {idx} ({}) on `{}`",
+                        spec.kind,
+                        String::from_utf8_lossy(slice)
+                    );
+                }
+            }
+        }
+        let all_bits = if SPECS.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << SPECS.len()) - 1
+        };
+        assert_eq!(
+            covered,
+            all_bits,
+            "uncovered rule bits: {:#066b}",
+            all_bits & !covered
+        );
     }
 }
