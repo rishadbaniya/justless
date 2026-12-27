@@ -439,8 +439,10 @@ const ZIG_TAGS: &str = r#"
 (struct_declaration (variable_declaration . (identifier) @name) @definition.constant)
 (enum_declaration (variable_declaration . (identifier) @name) @definition.constant)
 (union_declaration (variable_declaration . (identifier) @name) @definition.constant)
+(opaque_declaration (variable_declaration . (identifier) @name) @definition.constant)
 (function_declaration name: (identifier) @name) @definition.function
 (test_declaration [(string) (identifier)] @name) @definition.test
+(test_declaration "test" @name . (block)) @definition.test
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (field_expression member: (identifier) @name)) @reference.call
 "#;
@@ -458,7 +460,7 @@ const ELIXIR_TAGS: &str = r#"
     . [
       (identifier) @name
       (call target: (identifier) @name)
-      (binary_operator left: (call target: (identifier) @name) operator: "when")
+      (binary_operator left: [(identifier) @name (call target: (identifier) @name)] operator: "when")
     ])) @definition.function
   (#any-of? @_def "def" "defp" "defdelegate" "defguard" "defguardp" "defn" "defnp"))
 ((call
@@ -467,7 +469,7 @@ const ELIXIR_TAGS: &str = r#"
     . [
       (identifier) @name
       (call target: (identifier) @name)
-      (binary_operator left: (call target: (identifier) @name) operator: "when")
+      (binary_operator left: [(identifier) @name (call target: (identifier) @name)] operator: "when")
     ])) @definition.macro
   (#any-of? @_def "defmacro" "defmacrop"))
 ((unary_operator
@@ -971,10 +973,15 @@ impl Grammar {
             );
         }
         if matches!(self, Self::C | Self::Cpp | Self::ObjectiveC) {
-            tags.push_str("\n(call_expression function: (identifier) @name) @reference.call\n");
+            tags.push_str(
+                "\n(call_expression function: (identifier) @name) @reference.call
+                (call_expression function: (field_expression field: (field_identifier) @name)) @reference.call\n",
+            );
         }
         // `class B : public A, ns::C, Base<T>, ns::Base<A, B>` names its bases,
-        // not the template arguments or namespaces around them.
+        // not the template arguments or namespaces around them. Also capture
+        // nested/template out-of-line method definitions, `using` type aliases,
+        // and qualified/template calls.
         if self == Self::Cpp {
             tags.push_str(
                 "\n(base_class_clause [
@@ -988,7 +995,20 @@ impl Grammar {
                       (template_type name: (type_identifier) @name)
                     ])
                   ])
-                ]) @reference.implementation\n",
+                ]) @reference.implementation
+                (alias_declaration name: (type_identifier) @name) @definition.type
+                (function_declarator declarator: (qualified_identifier scope: (template_type) name: (identifier) @name)) @definition.method
+                (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (identifier) @name))) @definition.method
+                (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (identifier) @name)))) @definition.method
+                (call_expression function: (field_expression field: (template_method name: (field_identifier) @name))) @reference.call
+                (call_expression function: (field_expression field: (qualified_identifier name: (identifier) @name))) @reference.call
+                (call_expression function: (template_function name: (identifier) @name)) @reference.call
+                (call_expression function: (qualified_identifier name: (identifier) @name)) @reference.call
+                (call_expression function: (qualified_identifier name: (qualified_identifier name: (identifier) @name))) @reference.call
+                (call_expression function: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (identifier) @name)))) @reference.call
+                (call_expression function: (qualified_identifier name: (template_function name: (identifier) @name))) @reference.call
+                (call_expression function: (qualified_identifier name: (qualified_identifier name: (template_function name: (identifier) @name)))) @reference.call
+                (call_expression function: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (template_function name: (identifier) @name))))) @reference.call\n",
             );
         }
         #[cfg(any(feature = "lang-core", feature = "lang-apple"))]
@@ -1332,7 +1352,12 @@ impl Parsers {
                 && (grammar != Grammar::PowerShell
                     || tag.kind != "test"
                     || literal(tag.name).is_some())
+                // Zig `const mod = @import(...)` declarations are module imports.
+                && (grammar != Grammar::Zig || !zig_is_import_decl(tag.node, source))
         });
+        if grammar == Grammar::Cpp {
+            cpp_drop_redundant_prototypes(&mut definitions, source);
+        }
         let mut facts = Facts {
             import_ranges: Vec::new(),
             grammar,
@@ -1374,6 +1399,21 @@ impl Parsers {
                 (Grammar::Hcl, "block") => (hcl_block_name(*node, name, source), *name),
                 (Grammar::Hcl, kind) => (format!("local.{name}"), kind),
                 (Grammar::Zig, "constant") => (name.to_string(), zig_container(*node)),
+                (Grammar::Zig, "function")
+                    if parent.is_some_and(|p| {
+                        matches!(
+                            facts.definitions[p].kind.as_str(),
+                            "struct" | "enum" | "union" | "opaque"
+                        )
+                    }) =>
+                {
+                    (name.to_string(), "method")
+                }
+                (Grammar::Cpp, "function")
+                    if parent.is_some_and(|p| facts.definitions[p].kind == "class") =>
+                {
+                    (name.to_string(), "method")
+                }
                 // Dart spells the unnamed constructor `Type.new`.
                 (Grammar::Dart, "constructor") if name_node.prev_named_sibling().is_none() => {
                     ("new".to_owned(), "constructor")
@@ -1419,17 +1459,21 @@ impl Parsers {
             let go_owner = (grammar == Grammar::Go && node.kind() == "method_declaration")
                 .then(|| go_method_receiver(*node, source).map(|(_, ty)| ty))
                 .flatten();
-            let owner = match (parent, extension, go_owner) {
-                (Some(parent), Some((extension, extended)), _)
+            let cpp_owner = (grammar == Grammar::Cpp && node.kind() == "function_declarator")
+                .then(|| cpp_qualified_owner(*node, source))
+                .flatten();
+            let owner = match (parent, extension, go_owner, cpp_owner) {
+                (Some(parent), Some((extension, extended)), _, _)
                     if definitions[parent].node.start_byte() <= extension.start_byte()
                         && extension.end_byte() <= definitions[parent].node.end_byte() =>
                 {
                     Some(format!("{}::{extended}", facts.definitions[parent].path))
                 }
-                (Some(parent), _, _) => Some(facts.definitions[parent].path.clone()),
-                (None, Some((_, extended)), _) => Some(extended),
-                (None, None, Some(go_ty)) => Some(go_ty),
-                (None, None, None) => None,
+                (Some(parent), _, _, _) => Some(facts.definitions[parent].path.clone()),
+                (None, Some((_, extended)), _, _) => Some(extended),
+                (None, None, Some(go_ty), _) => Some(go_ty),
+                (None, None, None, Some(cpp_ty)) => Some(cpp_ty),
+                (None, None, None, None) => None,
             };
             let path = owner.map_or_else(|| name.clone(), |owner| format!("{owner}::{name}"));
             // C# names a type nested in another the way code outside spells
@@ -1492,7 +1536,14 @@ impl Parsers {
             } else {
                 None
             };
-            def_spans.push((node.start_byte(), node.end_byte()));
+            let span_end = if matches!(grammar, Grammar::C | Grammar::Cpp | Grammar::ObjectiveC)
+                && extent.kind() == "function_definition"
+            {
+                extent.end_byte()
+            } else {
+                node.end_byte()
+            };
+            def_spans.push((node.start_byte(), span_end));
             let mut header_end = header_end.unwrap_or_else(|| {
                 body.or_else(|| extent.child_by_field_name("body"))
                     .or_else(|| header_boundary(grammar, extent))
@@ -1552,14 +1603,22 @@ impl Parsers {
         // ranges, in-file route prefixes, HCL refs, and embedded SQL so
         // namespace qualifiers and bottom-up router prefixes are known upfront.
         let mut hcl_nodes = Vec::new();
-        let mut route_prefixes = HashMap::<String, String>::new();
+        let mut elixir_extra_refs = Vec::new();
+        let mut route_prefixes = RoutePrefixes::default();
         let mut route_nodes = Vec::new();
         let mut embedded_queries = Vec::new();
         let is_hcl = grammar == Grammar::Hcl;
+        let is_elixir = grammar == Grammar::Elixir;
         let is_kotlin = grammar == Grammar::Kotlin;
         let has_routes = matches!(
             grammar.family(),
-            Grammar::Python | Grammar::JavaScript | Grammar::Go | Grammar::Java | Grammar::CSharp
+            Grammar::Python
+                | Grammar::JavaScript
+                | Grammar::Go
+                | Grammar::Java
+                | Grammar::CSharp
+                | Grammar::Ruby
+                | Grammar::Php
         );
         walk(tree.root_node(), |node| {
             let kind = node.kind();
@@ -1579,6 +1638,9 @@ impl Parsers {
             }
             if is_hcl && kind == "variable_expr" {
                 hcl_nodes.push(node);
+            }
+            if is_elixir && kind == "call" {
+                elixir_collect_multi_alias_refs(node, source, &mut elixir_extra_refs);
             }
             collect_module_imports(grammar, kind, node, source, &mut facts.imports);
             if has_routes {
@@ -1762,6 +1824,29 @@ impl Parsers {
                 }
             }
         }
+        for (name, line, range) in elixir_extra_refs {
+            let from = parent_symbol(&def_spans, range);
+            let key = (
+                Kind::Reference as u8,
+                line,
+                from,
+                Cow::Owned(name),
+                None,
+                None,
+            );
+            if !seen.contains(&key) {
+                let owned = key.3.as_ref().to_owned();
+                seen.insert(key);
+                facts.references.push(Reference {
+                    qualifier: None,
+                    target: None,
+                    name: owned,
+                    from,
+                    line,
+                    kind: Kind::Reference,
+                });
+            }
+        }
         if has_routes {
             let mut seen_routes: HashSet<(Option<HttpMethod>, String, usize)> = HashSet::new();
             for node in route_nodes {
@@ -1772,8 +1857,8 @@ impl Parsers {
                     &imported_qualifiers,
                     &type_env,
                     &route_prefixes,
-                    &facts.definitions,
-                    &def_spans,
+                    &mut facts.definitions,
+                    &mut def_spans,
                     &mut facts.routes,
                     &mut seen_routes,
                     &mut facts.references,
@@ -2270,6 +2355,8 @@ fn import_like(grammar: Grammar, kind: &str, node: Node<'_>, source: &str) -> bo
                     name.eq_ignore_ascii_case("using") || name.eq_ignore_ascii_case("Import-Module")
                 })
         }
+        (Grammar::Zig, "using_namespace_declaration") => true,
+        (Grammar::Zig, "variable_declaration") => zig_is_import_decl(node, source),
         (Grammar::Julia, "using_statement") | (Grammar::ObjectiveC, "module_import") => true,
         _ => false,
     }
@@ -2612,6 +2699,9 @@ enum FileTypeEnv {
     Dart(DartFileEnv),
     Ruby(RubyFileEnv),
     Php(PhpFileEnv),
+    Cpp(CppFileEnv),
+    Zig(ZigFileEnv),
+    Elixir(ElixirFileEnv),
 }
 
 impl FileTypeEnv {
@@ -2632,6 +2722,9 @@ impl FileTypeEnv {
             Grammar::Dart => Self::Dart(DartFileEnv::build(root, source)),
             Grammar::Ruby => Self::Ruby(RubyFileEnv::build(root, source)),
             Grammar::Php => Self::Php(PhpFileEnv::build(root, source)),
+            Grammar::C | Grammar::Cpp => Self::Cpp(CppFileEnv::build(root, source)),
+            Grammar::Zig => Self::Zig(ZigFileEnv::build(root, source)),
+            Grammar::Elixir => Self::Elixir(ElixirFileEnv::build(root, source)),
             _ => Self::None,
         }
     }
@@ -2736,7 +2829,20 @@ fn polyglot_call_qualifier(
         (Grammar::Dart, FileTypeEnv::Dart(env)) => {
             dart_receiver_type(name_node, DartCtx { source, env })
         }
-        (Grammar::Cpp, _) => cpp_receiver_type(name_node, source),
+        (Grammar::C | Grammar::Cpp, FileTypeEnv::Cpp(env)) => {
+            cpp_receiver_type(name_node, CppCtx { source, env })
+        }
+        (Grammar::Zig, FileTypeEnv::Zig(env)) => zig_receiver_type(
+            name_node,
+            ZigCtx {
+                source,
+                imported_qualifiers,
+                env,
+            },
+        ),
+        (Grammar::Elixir, FileTypeEnv::Elixir(env)) => {
+            elixir_receiver_type(name_node, ElixirCtx { source, env })
+        }
         _ => None,
     }
 }
@@ -11978,49 +12084,2445 @@ fn dart_receiver_type(name_node: Node<'_>, ctx: DartCtx<'_>) -> Option<String> {
     unwrapped.as_named().map(str::to_owned)
 }
 
-fn cpp_receiver_type(name_node: Node<'_>, source: &str) -> Option<String> {
-    let parent = name_node.parent()?;
-    match parent.kind() {
-        "field_expression" if parent.child_by_field_name("field") == Some(name_node) => {
-            let arg = parent.child_by_field_name("argument")?;
-            if arg.kind() == "this" {
-                let mut node = parent;
-                while let Some(anc) = node.parent() {
-                    if matches!(anc.kind(), "class_specifier" | "struct_specifier")
-                        && let Some(name) = anc.child_by_field_name("name")
-                    {
-                        return Some(text(name, source).to_owned());
+// ---------------------------------------------------------------------------
+// C / C++ receiver & out-of-line method resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CppType {
+    /// Concrete value or reference (`OrderService`, `OrderService&`, `const OrderService&`).
+    Value(String),
+    /// Raw pointer (`OrderService*`, `const OrderService*`).
+    Pointer(Box<CppType>),
+    /// Smart pointer (`std::unique_ptr<T>`, `std::shared_ptr<T>`, `observer_ptr<T>`).
+    /// `->` accesses `T`, `.get()` yields `Pointer(T)`, `*x` yields `T`.
+    SmartPtr(Box<CppType>),
+    /// `std::optional<T>`: `->` accesses `T`, `.value()` / `.value_or()` / `*x` yields `T`.
+    Optional(Box<CppType>),
+    /// `std::weak_ptr<T>`: `.lock()` yields `SmartPtr(T)`.
+    WeakPtr(Box<CppType>),
+    /// `std::reference_wrapper<T>`: `.get()` yields `T`.
+    RefWrapper(Box<CppType>),
+    /// Sequence/set container (`vector<T>`, `array<T, N>`, `deque<T>`, `list<T>`, `span<T>`, `set<T>`).
+    Collection(Box<CppType>),
+    /// Associative map (`map<K, V>`, `unordered_map<K, V>`).
+    Map(Box<CppType>),
+}
+
+impl CppType {
+    /// Unwraps the target type name for `.` (`is_arrow == false`) or `->` (`is_arrow == true`).
+    /// Deliberately returns `None` for `.` on pointers/smart pointers/optionals/weak_ptrs so
+    /// wrapper calls like `svc.reset()`, `svc.get()`, `opt.has_value()`, `wp.expired()` never
+    /// falsely link to methods on `T`.
+    fn member_owner(&self, is_arrow: bool) -> Option<&str> {
+        if is_arrow {
+            match self {
+                Self::Pointer(inner) | Self::SmartPtr(inner) | Self::Optional(inner) => {
+                    match inner.as_ref() {
+                        Self::Value(name) => Some(name.as_str()),
+                        _ => None,
                     }
-                    if anc.kind() == "function_definition"
-                        && let Some(decl) = anc.child_by_field_name("declarator")
-                    {
-                        let mut owner = None;
-                        walk(decl, |n| {
-                            if owner.is_none()
-                                && n.kind() == "qualified_identifier"
-                                && let Some(scope) = n.child_by_field_name("scope")
-                            {
-                                let raw = text(scope, source);
-                                owner = Some(raw.rsplit("::").next().unwrap_or(raw).to_owned());
-                            }
-                        });
-                        if owner.is_some() {
-                            return owner;
-                        }
-                    }
-                    node = anc;
+                }
+                _ => None,
+            }
+        } else {
+            match self {
+                Self::Value(name) => Some(name.as_str()),
+                _ => None,
+            }
+        }
+    }
+
+    fn deref_once(&self) -> Option<Self> {
+        match self {
+            Self::Pointer(inner) | Self::SmartPtr(inner) | Self::Optional(inner) => {
+                Some((**inner).clone())
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CppFileEnv {
+    types: HashSet<String>,
+    aliases: HashMap<String, Option<CppType>>,
+    superclass: HashMap<String, Option<String>>,
+    fn_returns: HashMap<String, Option<CppType>>,
+    method_returns: HashMap<(String, String), Option<CppType>>,
+    class_fields: HashMap<(String, String), Option<CppType>>,
+    global_vars: HashMap<String, Option<CppType>>,
+}
+
+#[derive(Clone, Copy)]
+struct CppCtx<'a> {
+    source: &'a str,
+    env: &'a CppFileEnv,
+}
+
+fn cpp_is_builtin_or_std_value(name: &str) -> bool {
+    matches!(
+        name,
+        "void"
+            | "bool"
+            | "char"
+            | "signed"
+            | "unsigned"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "auto"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "nullptr_t"
+            | "string"
+            | "wstring"
+            | "u16string"
+            | "u32string"
+            | "string_view"
+            | "ostream"
+            | "istream"
+            | "iostream"
+            | "stringstream"
+            | "ostringstream"
+            | "istringstream"
+            | "ifstream"
+            | "ofstream"
+            | "fstream"
+            | "function"
+            | "tuple"
+            | "pair"
+            | "variant"
+            | "any"
+            | "mutex"
+            | "recursive_mutex"
+            | "shared_mutex"
+            | "lock_guard"
+            | "unique_lock"
+            | "scoped_lock"
+            | "thread"
+            | "jthread"
+            | "atomic"
+            | "future"
+            | "promise"
+            | "exception"
+            | "runtime_error"
+            | "logic_error"
+            | "invalid_argument"
+            | "out_of_range"
+            | "error_code"
+            | "filesystem"
+            | "path"
+            | "FILE"
+    )
+}
+
+fn cpp_scope_segment<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    match node.kind() {
+        "namespace_identifier" | "type_identifier" | "identifier" | "field_identifier" => {
+            let s = text(node, source);
+            (!s.is_empty()).then_some(s)
+        }
+        "template_type" => node
+            .child_by_field_name("name")
+            .and_then(|n| cpp_scope_segment(n, source)),
+        _ => None,
+    }
+}
+
+/// Collects the scope segments of a C++ `qualified_identifier` before its leaf
+/// name, stripping template arguments (e.g., `ns::Box<T>::push` -> `["ns", "Box"]`).
+fn cpp_collect_qi_scopes<'a>(mut qi: Node<'_>, source: &'a str, out: &mut Vec<&'a str>) {
+    for _ in 0..8 {
+        if qi.kind() != "qualified_identifier" {
+            break;
+        }
+        if let Some(scope) = qi.child_by_field_name("scope")
+            && let Some(seg) = cpp_scope_segment(scope, source)
+        {
+            out.push(seg);
+        }
+        let Some(next) = qi.child_by_field_name("name") else {
+            break;
+        };
+        qi = next;
+    }
+}
+
+/// Extracts the full `::`-joined owner path from an out-of-line C++
+/// `function_declarator` whose declarator is a `qualified_identifier`
+/// (e.g., `void ns::OrderService::create()` -> `Some("ns::OrderService")`).
+fn cpp_qualified_owner(func_decl: Node<'_>, source: &str) -> Option<String> {
+    if func_decl.kind() != "function_declarator" {
+        return None;
+    }
+    let inner = func_decl.child_by_field_name("declarator")?;
+    if inner.kind() != "qualified_identifier" {
+        return None;
+    }
+    let mut scopes = Vec::new();
+    cpp_collect_qi_scopes(inner, source, &mut scopes);
+    (!scopes.is_empty()).then(|| scopes.join("::"))
+}
+
+/// Extracts the innermost class/struct owner from a C++ `function_definition`
+/// declarator (e.g., `void ns::OrderService::create()` -> `Some("OrderService")`).
+fn cpp_func_def_owner_class(func_def: Node<'_>, source: &str) -> Option<String> {
+    let mut decl = func_def.child_by_field_name("declarator")?;
+    for _ in 0..8 {
+        match decl.kind() {
+            "pointer_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+                decl = decl.child_by_field_name("declarator")?;
+            }
+            "reference_declarator" => decl = decl.named_child(0)?,
+            "function_declarator" => {
+                let inner = decl.child_by_field_name("declarator")?;
+                if inner.kind() != "qualified_identifier" {
+                    return None;
+                }
+                let mut scopes = Vec::new();
+                cpp_collect_qi_scopes(inner, source, &mut scopes);
+                return scopes.last().map(|s| (*s).to_owned());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extracts the enclosing C++ class/struct name for a node inside a class body
+/// or inside an out-of-line `Class::method` / `ns::Class::method` definition.
+fn enclosing_cpp_class(from: Node<'_>, source: &str) -> Option<String> {
+    let mut node = from;
+    while let Some(anc) = node.parent() {
+        match anc.kind() {
+            "class_specifier" | "struct_specifier" => {
+                let name = anc.child_by_field_name("name")?;
+                return cpp_scope_segment(name, source).map(str::to_owned);
+            }
+            "function_definition" => {
+                if let Some(owner) = cpp_func_def_owner_class(anc, source) {
+                    return Some(owner);
                 }
             }
-            None
+            _ => {}
         }
-        "qualified_identifier" if parent.child_by_field_name("name") == Some(name_node) => {
-            let scope = parent.child_by_field_name("scope")?;
-            let raw = text(scope, source);
-            let last = raw.rsplit("::").next().unwrap_or(raw);
-            is_upper_ident(last).then(|| last.to_owned())
+        node = anc;
+    }
+    None
+}
+
+/// Drops pure in-class C++ method prototype `field_declaration`s when the exact
+/// same file also defines an unambiguous out-of-line `Class::method`
+/// `function_definition` with the same owner and name, keeping `by_path` unique.
+fn cpp_drop_redundant_prototypes(definitions: &mut Vec<RawDef<'_>>, source: &str) {
+    let mut impl_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut proto_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut proto_keys: Vec<Option<(String, String)>> = vec![None; definitions.len()];
+
+    for (idx, tag) in definitions.iter().enumerate() {
+        if tag.node.kind() != "function_declarator" {
+            continue;
+        }
+        let extent = declaration_extent(tag.node, tag.name_node);
+        if extent.kind() == "function_definition" {
+            if let Some(owner) = cpp_qualified_owner(tag.node, source) {
+                *impl_counts.entry((owner, tag.name.to_owned())).or_insert(0) += 1;
+            }
+        } else if extent.kind() == "field_declaration" {
+            let mut owners = Vec::new();
+            let mut cur = extent;
+            while let Some(parent) = cur.parent() {
+                if matches!(parent.kind(), "class_specifier" | "struct_specifier")
+                    && let Some(name) = parent
+                        .child_by_field_name("name")
+                        .and_then(|n| cpp_scope_segment(n, source))
+                {
+                    owners.push(name);
+                }
+                cur = parent;
+            }
+            if !owners.is_empty() {
+                owners.reverse();
+                let key = (owners.join("::"), tag.name.to_owned());
+                *proto_counts.entry(key.clone()).or_insert(0) += 1;
+                proto_keys[idx] = Some(key);
+            }
+        }
+    }
+
+    if impl_counts.is_empty() || proto_counts.is_empty() {
+        return;
+    }
+    let mut keep = Vec::with_capacity(definitions.len());
+    for (idx, tag) in definitions.drain(..).enumerate() {
+        let drop = proto_keys[idx].as_ref().is_some_and(|key| {
+            proto_counts.get(key) == Some(&1) && impl_counts.get(key) == Some(&1)
+        });
+        if !drop {
+            keep.push(tag);
+        }
+    }
+    *definitions = keep;
+}
+
+/// Collects template type parameter names (`T`, `U`, ...) from any enclosing
+/// `template_declaration` so generic parameters are never mistaken for concrete classes.
+fn cpp_enclosing_template_params(from: Node<'_>, source: &str) -> HashSet<String> {
+    let mut params = HashSet::new();
+    let mut cur = Some(from);
+    while let Some(node) = cur {
+        if node.kind() == "template_declaration"
+            && let Some(list) = node.child_by_field_name("parameters")
+        {
+            let mut lcur = list.walk();
+            for item in list.named_children(&mut lcur) {
+                match item.kind() {
+                    "type_parameter_declaration"
+                    | "optional_type_parameter_declaration"
+                    | "variadic_type_parameter_declaration" => {
+                        let mut icur = item.walk();
+                        for ch in item.named_children(&mut icur) {
+                            if ch.kind() == "type_identifier" {
+                                params.insert(text(ch, source).to_owned());
+                                break;
+                            }
+                        }
+                    }
+                    "template_template_parameter_declaration" => {
+                        if let Some(name) = item.child_by_field_name("name") {
+                            params.insert(text(name, source).to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cur = node.parent();
+    }
+    params
+}
+
+/// Extracts `(declarator_name, pointer_depth, is_array, initializer_expr)` from
+/// a C/C++ declarator node. Returns `None` if it is a `function_declarator`.
+fn cpp_parse_declarator<'a>(
+    mut node: Node<'a>,
+    source: &'a str,
+) -> Option<(&'a str, u8, bool, Option<Node<'a>>)> {
+    let mut ptr_depth = 0u8;
+    let mut is_array = false;
+    let mut init_val = None;
+    for _ in 0..12 {
+        match node.kind() {
+            "init_declarator" => {
+                init_val = node.child_by_field_name("value");
+                node = node.child_by_field_name("declarator")?;
+            }
+            "pointer_declarator" => {
+                ptr_depth = ptr_depth.saturating_add(1);
+                node = node.child_by_field_name("declarator")?;
+            }
+            "reference_declarator" => {
+                node = node.named_child(0)?;
+            }
+            "array_declarator" => {
+                is_array = true;
+                node = node.child_by_field_name("declarator")?;
+            }
+            "parenthesized_declarator" | "attributed_declarator" => {
+                node = node
+                    .child_by_field_name("declarator")
+                    .or_else(|| node.named_child(0))?;
+            }
+            "function_declarator" => return None,
+            "identifier" | "field_identifier" => {
+                let name = text(node, source);
+                return (!name.is_empty()).then_some((name, ptr_depth, is_array, init_val));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn cpp_apply_declarator_wrappers(
+    mut ty: CppType,
+    ptr_depth: u8,
+    is_array: bool,
+) -> Option<CppType> {
+    if is_array {
+        ty = CppType::Collection(Box::new(ty));
+    }
+    for _ in 0..ptr_depth.min(4) {
+        ty = CppType::Pointer(Box::new(ty));
+    }
+    Some(ty)
+}
+
+fn cpp_type_from_node(node: Node<'_>, source: &str, depth: u8) -> Option<CppType> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "type_descriptor" => {
+            let base = node.child_by_field_name("type")?;
+            let mut ty = cpp_type_from_node(base, source, depth - 1)?;
+            if let Some(mut decl) = node.child_by_field_name("declarator") {
+                for _ in 0..8 {
+                    match decl.kind() {
+                        "abstract_pointer_declarator" => {
+                            ty = CppType::Pointer(Box::new(ty));
+                            match decl.child_by_field_name("declarator") {
+                                Some(inner) => decl = inner,
+                                None => break,
+                            }
+                        }
+                        "abstract_array_declarator" => {
+                            ty = CppType::Collection(Box::new(ty));
+                            match decl.child_by_field_name("declarator") {
+                                Some(inner) => decl = inner,
+                                None => break,
+                            }
+                        }
+                        "abstract_reference_declarator" | "abstract_parenthesized_declarator" => {
+                            match decl.named_child(0) {
+                                Some(inner) => decl = inner,
+                                None => break,
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            Some(ty)
+        }
+        "trailing_return_type" => cpp_type_from_node(node.named_child(0)?, source, depth - 1),
+        "qualified_identifier" => {
+            let inner = node.child_by_field_name("name")?;
+            cpp_type_from_node(inner, source, depth - 1)
+        }
+        "template_type" => {
+            let name_node = node.child_by_field_name("name")?;
+            let name = cpp_scope_segment(name_node, source)?;
+            let args_node = node.child_by_field_name("arguments");
+            let mut args = Vec::new();
+            if let Some(a) = args_node {
+                let mut cur = a.walk();
+                args.extend(a.named_children(&mut cur));
+            }
+            match name {
+                "unique_ptr" | "shared_ptr" | "intrusive_ptr" | "observer_ptr" | "scoped_ptr"
+                | "not_null" => {
+                    let inner = cpp_type_from_node(*args.first()?, source, depth - 1)?;
+                    Some(CppType::SmartPtr(Box::new(inner)))
+                }
+                "optional" => {
+                    let inner = cpp_type_from_node(*args.first()?, source, depth - 1)?;
+                    Some(CppType::Optional(Box::new(inner)))
+                }
+                "weak_ptr" => {
+                    let inner = cpp_type_from_node(*args.first()?, source, depth - 1)?;
+                    Some(CppType::WeakPtr(Box::new(inner)))
+                }
+                "reference_wrapper" => {
+                    let inner = cpp_type_from_node(*args.first()?, source, depth - 1)?;
+                    Some(CppType::RefWrapper(Box::new(inner)))
+                }
+                "vector" | "deque" | "list" | "forward_list" | "set" | "multiset"
+                | "unordered_set" | "unordered_multiset" | "span" | "array"
+                | "initializer_list" | "valarray" => {
+                    let inner = cpp_type_from_node(*args.first()?, source, depth - 1)?;
+                    Some(CppType::Collection(Box::new(inner)))
+                }
+                "map" | "multimap" | "unordered_map" | "unordered_multimap" => {
+                    let val = cpp_type_from_node(*args.get(1)?, source, depth - 1)?;
+                    Some(CppType::Map(Box::new(val)))
+                }
+                _ => (!cpp_is_builtin_or_std_value(name)).then(|| CppType::Value(name.to_owned())),
+            }
+        }
+        "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
+            let name_node = node.child_by_field_name("name")?;
+            let name = cpp_scope_segment(name_node, source)?;
+            (!cpp_is_builtin_or_std_value(name)).then(|| CppType::Value(name.to_owned()))
+        }
+        "type_identifier" | "identifier" => {
+            let name = text(node, source);
+            (!name.is_empty() && !cpp_is_builtin_or_std_value(name))
+                .then(|| CppType::Value(name.to_owned()))
         }
         _ => None,
     }
+}
+
+/// Extracts the return type of a C/C++ `function_definition` or function
+/// `declaration` / `field_declaration`, handling pointer declarators
+/// (`OrderService* get()`) and trailing return types (`auto get() -> OrderService*`).
+fn cpp_function_return_type(
+    decl_node: Node<'_>,
+    func_declarator: Node<'_>,
+    source: &str,
+) -> Option<CppType> {
+    let mut cur = func_declarator.walk();
+    if let Some(trailing) = func_declarator
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "trailing_return_type")
+    {
+        return cpp_type_from_node(trailing, source, MAX_TYPE_UNWRAP_DEPTH);
+    }
+    let ret_type_node = decl_node.child_by_field_name("type")?;
+    let base = cpp_type_from_node(ret_type_node, source, MAX_TYPE_UNWRAP_DEPTH)?;
+    let mut ptr_depth = 0u8;
+    let mut up = func_declarator.parent();
+    while let Some(p) = up {
+        if p == decl_node {
+            break;
+        }
+        if p.kind() == "pointer_declarator" {
+            ptr_depth = ptr_depth.saturating_add(1);
+        }
+        up = p.parent();
+    }
+    cpp_apply_declarator_wrappers(base, ptr_depth, false)
+}
+
+fn cpp_find_function_declarator(mut node: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..8 {
+        match node.kind() {
+            "function_declarator" => return Some(node),
+            "pointer_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+                node = node.child_by_field_name("declarator")?;
+            }
+            "reference_declarator" => node = node.named_child(0)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+impl CppFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+
+        // Pass 1: types, aliases, single base classes, fields, methods, top-level fns and globals.
+        walk(root, |node| match node.kind() {
+            "class_specifier" | "struct_specifier" => {
+                let Some(owner) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| cpp_scope_segment(n, source))
+                else {
+                    return;
+                };
+                env.types.insert(owner.to_owned());
+                // Collect single unambiguous base class.
+                let mut ccur = node.walk();
+                if let Some(bases) = node
+                    .named_children(&mut ccur)
+                    .find(|c| c.kind() == "base_class_clause")
+                {
+                    let mut bcur = bases.walk();
+                    let mut found = Vec::new();
+                    for item in bases.named_children(&mut bcur) {
+                        if matches!(
+                            item.kind(),
+                            "type_identifier" | "template_type" | "qualified_identifier"
+                        ) && let Some(CppType::Value(bname)) =
+                            cpp_type_from_node(item, source, MAX_TYPE_UNWRAP_DEPTH)
+                        {
+                            found.push(bname);
+                        }
+                    }
+                    if found.len() == 1 {
+                        insert_unique(&mut env.superclass, owner.to_owned(), found.pop().unwrap());
+                    }
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    env.collect_class_body(owner, body, source);
+                }
+            }
+            "alias_declaration" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                    && let Some(ty) = node
+                        .child_by_field_name("type")
+                        .and_then(|t| cpp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                {
+                    env.types.insert(name.to_owned());
+                    insert_unique(&mut env.aliases, name.to_owned(), ty);
+                }
+            }
+            "type_definition" => {
+                let Some(base_ty) = node
+                    .child_by_field_name("type")
+                    .and_then(|t| cpp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                else {
+                    return;
+                };
+                let mut dcur = node.walk();
+                for decl in node.children_by_field_name("declarator", &mut dcur) {
+                    let (mut cur, mut ptr_depth) = (decl, 0u8);
+                    for _ in 0..6 {
+                        match cur.kind() {
+                            "pointer_declarator" => {
+                                ptr_depth = ptr_depth.saturating_add(1);
+                                let Some(next) = cur.child_by_field_name("declarator") else {
+                                    break;
+                                };
+                                cur = next;
+                            }
+                            "type_identifier" | "identifier" => {
+                                let name = text(cur, source);
+                                if !name.is_empty()
+                                    && let Some(full) = cpp_apply_declarator_wrappers(
+                                        base_ty.clone(),
+                                        ptr_depth,
+                                        false,
+                                    )
+                                {
+                                    env.types.insert(name.to_owned());
+                                    if full != CppType::Value(name.to_owned()) {
+                                        insert_unique(&mut env.aliases, name.to_owned(), full);
+                                    }
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            "function_definition" => {
+                let Some(raw_decl) = node.child_by_field_name("declarator") else {
+                    return;
+                };
+                let Some(fdecl) = cpp_find_function_declarator(raw_decl) else {
+                    return;
+                };
+                let Some(ret) = cpp_function_return_type(node, fdecl, source) else {
+                    return;
+                };
+                let Some(inner) = fdecl.child_by_field_name("declarator") else {
+                    return;
+                };
+                if let Some(owner) = cpp_func_def_owner_class(node, source) {
+                    if let Some(mname) = cpp_leaf_decl_name(inner, source) {
+                        insert_unique(&mut env.method_returns, (owner, mname.to_owned()), ret);
+                    }
+                } else if node
+                    .parent()
+                    .is_none_or(|p| p.kind() != "field_declaration_list")
+                    && inner.kind() == "identifier"
+                {
+                    insert_unique(&mut env.fn_returns, text(inner, source).to_owned(), ret);
+                }
+            }
+            "declaration" => {
+                // Top-level or namespace-level function prototypes and global variables.
+                if !node
+                    .parent()
+                    .is_some_and(|p| matches!(p.kind(), "translation_unit" | "declaration_list"))
+                {
+                    return;
+                }
+                let base_ty = node
+                    .child_by_field_name("type")
+                    .and_then(|t| cpp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+                let mut dcur = node.walk();
+                for decl in node.children_by_field_name("declarator", &mut dcur) {
+                    if let Some(fdecl) = cpp_find_function_declarator(decl) {
+                        if let Some(ret) = cpp_function_return_type(node, fdecl, source)
+                            && let Some(inner) = fdecl.child_by_field_name("declarator")
+                            && inner.kind() == "identifier"
+                        {
+                            insert_unique(&mut env.fn_returns, text(inner, source).to_owned(), ret);
+                        }
+                    } else if let Some((vname, ptr_depth, is_array, init_val)) =
+                        cpp_parse_declarator(decl, source)
+                    {
+                        let ty = base_ty
+                            .clone()
+                            .and_then(|b| cpp_apply_declarator_wrappers(b, ptr_depth, is_array))
+                            .or_else(|| init_val.and_then(|v| cpp_simple_value_type(v, source)));
+                        if let Some(ty) = ty {
+                            insert_unique(&mut env.global_vars, vname.to_owned(), ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        env
+    }
+
+    fn collect_class_body(&mut self, owner: &str, body: Node<'_>, source: &str) {
+        let mut cur = body.walk();
+        for item in body.named_children(&mut cur) {
+            match item.kind() {
+                "field_declaration" => {
+                    let base_ty = item
+                        .child_by_field_name("type")
+                        .and_then(|t| cpp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH));
+                    let mut dcur = item.walk();
+                    for decl in item.children_by_field_name("declarator", &mut dcur) {
+                        if let Some(fdecl) = cpp_find_function_declarator(decl) {
+                            if let Some(ret) = cpp_function_return_type(item, fdecl, source)
+                                && let Some(inner) = fdecl.child_by_field_name("declarator")
+                                && let Some(mname) = cpp_leaf_decl_name(inner, source)
+                            {
+                                insert_unique(
+                                    &mut self.method_returns,
+                                    (owner.to_owned(), mname.to_owned()),
+                                    ret,
+                                );
+                            }
+                        } else if let Some((fname, ptr_depth, is_array, _)) =
+                            cpp_parse_declarator(decl, source)
+                            && let Some(ty) = base_ty
+                                .clone()
+                                .and_then(|b| cpp_apply_declarator_wrappers(b, ptr_depth, is_array))
+                        {
+                            insert_unique(
+                                &mut self.class_fields,
+                                (owner.to_owned(), fname.to_owned()),
+                                ty,
+                            );
+                        }
+                    }
+                }
+                "function_definition" => {
+                    if let Some(raw_decl) = item.child_by_field_name("declarator")
+                        && let Some(fdecl) = cpp_find_function_declarator(raw_decl)
+                        && let Some(ret) = cpp_function_return_type(item, fdecl, source)
+                        && let Some(inner) = fdecl.child_by_field_name("declarator")
+                        && let Some(mname) = cpp_leaf_decl_name(inner, source)
+                    {
+                        insert_unique(
+                            &mut self.method_returns,
+                            (owner.to_owned(), mname.to_owned()),
+                            ret,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn peel_aliases(&self, ty: CppType) -> CppType {
+        let mut cur = ty;
+        for _ in 0..4 {
+            match cur {
+                CppType::Value(ref name) => {
+                    if let Some(Some(aliased)) = self.aliases.get(name) {
+                        cur = aliased.clone();
+                    } else {
+                        break;
+                    }
+                }
+                CppType::Pointer(inner) => {
+                    return CppType::Pointer(Box::new(self.peel_aliases(*inner)));
+                }
+                CppType::SmartPtr(inner) => {
+                    return CppType::SmartPtr(Box::new(self.peel_aliases(*inner)));
+                }
+                CppType::Optional(inner) => {
+                    return CppType::Optional(Box::new(self.peel_aliases(*inner)));
+                }
+                CppType::WeakPtr(inner) => {
+                    return CppType::WeakPtr(Box::new(self.peel_aliases(*inner)));
+                }
+                CppType::RefWrapper(inner) => {
+                    return CppType::RefWrapper(Box::new(self.peel_aliases(*inner)));
+                }
+                CppType::Collection(inner) => {
+                    return CppType::Collection(Box::new(self.peel_aliases(*inner)));
+                }
+                CppType::Map(inner) => return CppType::Map(Box::new(self.peel_aliases(*inner))),
+            }
+        }
+        cur
+    }
+
+    fn lookup_field(&self, owner: &str, field: &str) -> Option<CppType> {
+        let mut cur = owner;
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+            if !seen.insert(cur) {
+                return None;
+            }
+            if let Some(entry) = self.class_fields.get(&(cur.to_owned(), field.to_owned())) {
+                return entry.clone().map(|t| self.peel_aliases(t));
+            }
+            cur = self.superclass.get(cur)?.as_deref()?;
+        }
+        None
+    }
+
+    fn lookup_method(&self, owner: &str, method: &str) -> Option<CppType> {
+        let mut cur = owner;
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+            if !seen.insert(cur) {
+                return None;
+            }
+            if let Some(entry) = self
+                .method_returns
+                .get(&(cur.to_owned(), method.to_owned()))
+            {
+                return entry.clone().map(|t| self.peel_aliases(t));
+            }
+            cur = self.superclass.get(cur)?.as_deref()?;
+        }
+        None
+    }
+}
+
+fn cpp_leaf_decl_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    for _ in 0..8 {
+        match node.kind() {
+            "identifier" | "field_identifier" => {
+                let s = text(node, source);
+                return (!s.is_empty()).then_some(s);
+            }
+            "qualified_identifier" => node = node.child_by_field_name("name")?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn cpp_unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        if node.kind() == "parenthesized_expression"
+            && let Some(inner) = node.named_child(0)
+        {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+/// Non-recursive type inference for C++ factory/constructor/cast expressions:
+/// `new OrderService()`, `std::make_unique<OrderService>(...)`,
+/// `std::make_shared<OrderService>(...)`, `std::make_optional<OrderService>(...)`,
+/// `static_cast<OrderService*>(x)`, `(OrderService*)x`, `OrderService{}`, `OrderService()`.
+fn cpp_simple_value_type(value: Node<'_>, source: &str) -> Option<CppType> {
+    let value = cpp_unwrap_parens(value);
+    match value.kind() {
+        "new_expression" => {
+            let ty = cpp_type_from_node(
+                value.child_by_field_name("type")?,
+                source,
+                MAX_TYPE_UNWRAP_DEPTH,
+            )?;
+            Some(CppType::Pointer(Box::new(ty)))
+        }
+        "cast_expression" => cpp_type_from_node(
+            value.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "compound_literal_expression" => cpp_type_from_node(
+            value.child_by_field_name("type")?,
+            source,
+            MAX_TYPE_UNWRAP_DEPTH,
+        ),
+        "call_expression" => cpp_factory_or_cast_call_type(value, source),
+        _ => None,
+    }
+}
+
+/// Extracts a C++ type from `make_unique<T>`, `make_shared<T>`, `make_optional<T>`,
+/// `static_cast<T>`, `dynamic_cast<T>`, `const_cast<T>`, `reinterpret_cast<T>`,
+/// `static_pointer_cast<T>`, `dynamic_pointer_cast<T>`, `std::shared_ptr<T>(...)`,
+/// or `OrderService(...)`.
+fn cpp_factory_or_cast_call_type(call: Node<'_>, source: &str) -> Option<CppType> {
+    let mut func = cpp_unwrap_parens(call.child_by_field_name("function")?);
+    while func.kind() == "qualified_identifier" {
+        func = func.child_by_field_name("name")?;
+    }
+    match func.kind() {
+        "template_function" => {
+            let name = text(func.child_by_field_name("name")?, source);
+            let first_arg = func
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))?;
+            let inner = cpp_type_from_node(first_arg, source, MAX_TYPE_UNWRAP_DEPTH)?;
+            match name {
+                "make_unique"
+                | "make_shared"
+                | "allocate_shared"
+                | "static_pointer_cast"
+                | "dynamic_pointer_cast"
+                | "const_pointer_cast"
+                | "reinterpret_pointer_cast" => Some(CppType::SmartPtr(Box::new(inner))),
+                "make_optional" => Some(CppType::Optional(Box::new(inner))),
+                "static_cast" | "dynamic_cast" | "const_cast" | "reinterpret_cast" => Some(inner),
+                _ => None,
+            }
+        }
+        "template_type" => cpp_type_from_node(func, source, MAX_TYPE_UNWRAP_DEPTH),
+        "identifier" | "type_identifier" => {
+            let name = text(func, source);
+            (is_upper_ident(name) && !cpp_is_builtin_or_std_value(name))
+                .then(|| CppType::Value(name.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn cpp_lookup_decl_in_stmt(
+    stmt: Node<'_>,
+    name: &str,
+    ctx: CppCtx<'_>,
+    depth: u8,
+) -> Option<BindingLookup<CppType>> {
+    if stmt.kind() != "declaration" {
+        return None;
+    }
+    let source = ctx.source;
+    let type_node = stmt.child_by_field_name("type")?;
+    let is_auto = type_node.kind() == "placeholder_type_specifier";
+    let base_ty = (!is_auto)
+        .then(|| cpp_type_from_node(type_node, source, MAX_TYPE_UNWRAP_DEPTH))
+        .flatten();
+    let mut dcur = stmt.walk();
+    for decl in stmt.children_by_field_name("declarator", &mut dcur) {
+        if let Some((vname, ptr_depth, is_array, init_val)) = cpp_parse_declarator(decl, source)
+            && vname == name
+        {
+            // In C++ `if (auto x = expr)` condition_clause declarations, `value` lives on `declaration`.
+            let init_val = init_val.or_else(|| stmt.child_by_field_name("value"));
+            let ty = if let Some(b) = base_ty.clone() {
+                cpp_apply_declarator_wrappers(b, ptr_depth, is_array)
+            } else if is_auto {
+                init_val.and_then(|val| {
+                    let inferred = if depth > 0 {
+                        cpp_expr_type(val, stmt, ctx, depth - 1)
+                    } else {
+                        cpp_simple_value_type(val, source)
+                    }?;
+                    Some(match inferred {
+                        CppType::Pointer(_) | CppType::SmartPtr(_) | CppType::Optional(_)
+                            if ptr_depth > 0 =>
+                        {
+                            inferred
+                        }
+                        other => cpp_apply_declarator_wrappers(other, ptr_depth, is_array)?,
+                    })
+                })
+            } else {
+                None
+            };
+            return Some(match ty {
+                Some(t) => BindingLookup::Typed(ctx.env.peel_aliases(t)),
+                None => BindingLookup::UntypedLocal,
+            });
+        }
+    }
+    None
+}
+
+fn cpp_lookup_param_list(
+    params: Node<'_>,
+    name: &str,
+    ctx: CppCtx<'_>,
+) -> Option<BindingLookup<CppType>> {
+    let source = ctx.source;
+    let mut pcur = params.walk();
+    for param in params.named_children(&mut pcur) {
+        if !matches!(
+            param.kind(),
+            "parameter_declaration" | "optional_parameter_declaration"
+        ) {
+            continue;
+        }
+        let Some(decl) = param.child_by_field_name("declarator") else {
+            continue;
+        };
+        let Some((pname, ptr_depth, is_array, _)) = cpp_parse_declarator(decl, source) else {
+            continue;
+        };
+        if pname != name {
+            continue;
+        }
+        let ty = param
+            .child_by_field_name("type")
+            .and_then(|t| cpp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+            .and_then(|b| cpp_apply_declarator_wrappers(b, ptr_depth, is_array))
+            .map(|t| ctx.env.peel_aliases(t));
+        return Some(match ty {
+            Some(t) => BindingLookup::Typed(t),
+            None => BindingLookup::UntypedLocal,
+        });
+    }
+    None
+}
+
+fn cpp_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: CppCtx<'_>,
+    depth: u8,
+) -> BindingLookup<CppType> {
+    let source = ctx.source;
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        match scope.kind() {
+            "compound_statement" => {
+                let mut cur = scope.walk();
+                let mut matched = None;
+                for stmt in scope.named_children(&mut cur) {
+                    if stmt.start_byte() >= child.start_byte() {
+                        break;
+                    }
+                    if let Some(res) = cpp_lookup_decl_in_stmt(stmt, name, ctx, depth) {
+                        matched = Some(res);
+                    }
+                }
+                if let Some(found) = matched {
+                    return found;
+                }
+            }
+            "if_statement" | "while_statement" | "switch_statement" => {
+                if let Some(cond) = scope.child_by_field_name("condition")
+                    && cond.kind() == "condition_clause"
+                {
+                    if let Some(init) = cond.child_by_field_name("initializer")
+                        && init != child
+                        && let Some(res) = cpp_lookup_decl_in_stmt(init, name, ctx, depth)
+                    {
+                        return res;
+                    }
+                    if cond != child
+                        && let Some(val) = cond.child_by_field_name("value")
+                        && let Some(res) = cpp_lookup_decl_in_stmt(val, name, ctx, depth)
+                    {
+                        return res;
+                    }
+                }
+            }
+            "for_statement" => {
+                if let Some(init) = scope.child_by_field_name("initializer")
+                    && init != child
+                    && let Some(res) = cpp_lookup_decl_in_stmt(init, name, ctx, depth)
+                {
+                    return res;
+                }
+            }
+            "for_range_loop" => {
+                if scope.child_by_field_name("right") != Some(child)
+                    && let Some(decl) = scope.child_by_field_name("declarator")
+                    && let Some((vname, ptr_depth, is_array, _)) =
+                        cpp_parse_declarator(decl, source)
+                    && vname == name
+                {
+                    let type_node = scope.child_by_field_name("type");
+                    let is_auto =
+                        type_node.is_some_and(|t| t.kind() == "placeholder_type_specifier");
+                    let ty = if is_auto {
+                        (depth > 0)
+                            .then(|| {
+                                let rhs = scope.child_by_field_name("right")?;
+                                match cpp_expr_type(rhs, scope, ctx, depth - 1)? {
+                                    CppType::Collection(inner) => Some(*inner),
+                                    _ => None,
+                                }
+                            })
+                            .flatten()
+                    } else {
+                        type_node
+                            .and_then(|t| cpp_type_from_node(t, source, MAX_TYPE_UNWRAP_DEPTH))
+                            .and_then(|b| cpp_apply_declarator_wrappers(b, ptr_depth, is_array))
+                    }
+                    .map(|t| ctx.env.peel_aliases(t));
+                    return match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+                if let Some(init) = scope.child_by_field_name("initializer")
+                    && init != child
+                    && let Some(res) = cpp_lookup_decl_in_stmt(init, name, ctx, depth)
+                {
+                    return res;
+                }
+            }
+            "catch_clause" => {
+                if let Some(params) = scope.child_by_field_name("parameters")
+                    && params != child
+                    && let Some(res) = cpp_lookup_param_list(params, name, ctx)
+                {
+                    return res;
+                }
+            }
+            "function_definition" => {
+                if let Some(raw_decl) = scope.child_by_field_name("declarator")
+                    && raw_decl != child
+                    && let Some(fdecl) = cpp_find_function_declarator(raw_decl)
+                    && let Some(params) = fdecl.child_by_field_name("parameters")
+                    && let Some(res) = cpp_lookup_param_list(params, name, ctx)
+                {
+                    return res;
+                }
+                if let Some(owner) = cpp_func_def_owner_class(scope, source)
+                    && let Some(ty) = ctx.env.lookup_field(&owner, name)
+                {
+                    return BindingLookup::Typed(ty);
+                }
+            }
+            "lambda_expression" => {
+                if let Some(decl) = scope.child_by_field_name("declarator")
+                    && decl != child
+                    && let Some(params) = decl.child_by_field_name("parameters")
+                    && let Some(res) = cpp_lookup_param_list(params, name, ctx)
+                {
+                    return res;
+                }
+            }
+            "class_specifier" | "struct_specifier" => {
+                if let Some(owner) = scope
+                    .child_by_field_name("name")
+                    .and_then(|n| cpp_scope_segment(n, source))
+                    && let Some(ty) = ctx.env.lookup_field(owner, name)
+                {
+                    return BindingLookup::Typed(ty);
+                }
+            }
+            _ => {}
+        }
+        child = scope;
+    }
+    if let Some(Some(ty)) = ctx.env.global_vars.get(name) {
+        return BindingLookup::Typed(ctx.env.peel_aliases(ty.clone()));
+    }
+    BindingLookup::NotBound
+}
+
+fn cpp_expr_type(expr: Node<'_>, context: Node<'_>, ctx: CppCtx<'_>, depth: u8) -> Option<CppType> {
+    let expr = cpp_unwrap_parens(expr);
+    let source = ctx.source;
+    match expr.kind() {
+        "this" => enclosing_cpp_class(context, source)
+            .map(|c| CppType::Pointer(Box::new(CppType::Value(c)))),
+        "new_expression" | "cast_expression" | "compound_literal_expression" => {
+            cpp_simple_value_type(expr, source).map(|t| ctx.env.peel_aliases(t))
+        }
+        "pointer_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let op = expr
+                .child_by_field_name("operator")
+                .map(|o| text(o, source))?;
+            let arg = expr.child_by_field_name("argument")?;
+            let inner = cpp_expr_type(arg, context, ctx, depth - 1)?;
+            match op {
+                "*" => inner.deref_once(),
+                "&" => Some(CppType::Pointer(Box::new(inner))),
+                _ => None,
+            }
+        }
+        "identifier" => {
+            let name = text(expr, source);
+            match cpp_binding_type(context, name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal | BindingLookup::NotBound => None,
+            }
+        }
+        "subscript_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let arg = expr.child_by_field_name("argument")?;
+            match cpp_expr_type(arg, context, ctx, depth - 1)? {
+                CppType::Collection(inner) | CppType::Map(inner) | CppType::Pointer(inner) => {
+                    Some(*inner)
+                }
+                _ => None,
+            }
+        }
+        "field_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let arg = expr.child_by_field_name("argument")?;
+            let field_node = expr.child_by_field_name("field")?;
+            let field_name = cpp_leaf_decl_name(field_node, source)?;
+            let is_arrow = expr
+                .child_by_field_name("operator")
+                .is_some_and(|op| text(op, source) == "->");
+            let arg_ty = cpp_expr_type(arg, context, ctx, depth - 1)?;
+            let owner = arg_ty.member_owner(is_arrow)?;
+            ctx.env.lookup_field(owner, field_name)
+        }
+        "call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let func = cpp_unwrap_parens(expr.child_by_field_name("function")?);
+            // Passthrough `std::move(x)` and `std::forward<T>(x)`.
+            let leaf_fn = match func.kind() {
+                "identifier" => Some(text(func, source)),
+                "template_function" => func.child_by_field_name("name").map(|n| text(n, source)),
+                "qualified_identifier" => {
+                    let mut n = func;
+                    while n.kind() == "qualified_identifier" {
+                        if let Some(next) = n.child_by_field_name("name") {
+                            n = next;
+                        } else {
+                            break;
+                        }
+                    }
+                    match n.kind() {
+                        "identifier" => Some(text(n, source)),
+                        "template_function" => {
+                            n.child_by_field_name("name").map(|id| text(id, source))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if matches!(leaf_fn, Some("move" | "forward"))
+                && let Some(arg0) = expr
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+            {
+                return cpp_expr_type(arg0, context, ctx, depth - 1);
+            }
+            if let Some(factory) = cpp_factory_or_cast_call_type(expr, source) {
+                return Some(ctx.env.peel_aliases(factory));
+            }
+            match func.kind() {
+                "identifier" => {
+                    let fname = text(func, source);
+                    if let Some(owner) = enclosing_cpp_class(context, source)
+                        && let Some(ret) = ctx.env.lookup_method(&owner, fname)
+                    {
+                        return Some(ret);
+                    }
+                    if matches!(
+                        cpp_binding_type(context, fname, ctx, 0),
+                        BindingLookup::NotBound
+                    ) {
+                        return ctx
+                            .env
+                            .fn_returns
+                            .get(fname)
+                            .and_then(|o| o.clone())
+                            .map(|t| ctx.env.peel_aliases(t));
+                    }
+                    None
+                }
+                "qualified_identifier" => {
+                    let mut scopes = Vec::new();
+                    cpp_collect_qi_scopes(func, source, &mut scopes);
+                    let mname = cpp_leaf_decl_name(func, source)?;
+                    if let Some(&scope) = scopes.last()
+                        && let Some(ret) = ctx.env.lookup_method(scope, mname)
+                    {
+                        return Some(ret);
+                    }
+                    ctx.env
+                        .fn_returns
+                        .get(mname)
+                        .and_then(|o| o.clone())
+                        .map(|t| ctx.env.peel_aliases(t))
+                }
+                "field_expression" => {
+                    let arg = func.child_by_field_name("argument")?;
+                    let field_node = func.child_by_field_name("field")?;
+                    let method_name = match field_node.kind() {
+                        "field_identifier" => text(field_node, source),
+                        "template_method" => text(field_node.child_by_field_name("name")?, source),
+                        "qualified_identifier" => cpp_leaf_decl_name(field_node, source)?,
+                        _ => return None,
+                    };
+                    let is_arrow = func
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| text(op, source) == "->");
+                    let recv_ty = cpp_expr_type(arg, context, ctx, depth - 1)?;
+                    if !is_arrow {
+                        match recv_ty {
+                            CppType::SmartPtr(inner) if method_name == "get" => {
+                                return Some(CppType::Pointer(inner));
+                            }
+                            CppType::Optional(inner)
+                                if matches!(method_name, "value" | "value_or") =>
+                            {
+                                return Some(*inner);
+                            }
+                            CppType::WeakPtr(inner) if method_name == "lock" => {
+                                return Some(CppType::SmartPtr(inner));
+                            }
+                            CppType::RefWrapper(inner) if method_name == "get" => {
+                                return Some(*inner);
+                            }
+                            CppType::Collection(inner)
+                                if matches!(method_name, "front" | "back" | "at") =>
+                            {
+                                return Some(*inner);
+                            }
+                            CppType::Map(inner) if method_name == "at" => {
+                                return Some(*inner);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let owner = recv_ty.member_owner(is_arrow)?;
+                    ctx.env.lookup_method(owner, method_name)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cpp_receiver_type(name_node: Node<'_>, ctx: CppCtx<'_>) -> Option<String> {
+    let source = ctx.source;
+    let mut node = name_node;
+    // Unwrap `template_method` (`svc->run<int>()`) or `template_function` (`ns::Class::run<int>()`).
+    if let Some(p) = node.parent()
+        && matches!(p.kind(), "template_method" | "template_function")
+        && p.child_by_field_name("name") == Some(node)
+    {
+        node = p;
+    }
+    let parent = node.parent()?;
+    match parent.kind() {
+        "field_expression" if parent.child_by_field_name("field") == Some(node) => {
+            let arg = parent.child_by_field_name("argument")?;
+            let is_arrow = parent
+                .child_by_field_name("operator")
+                .is_some_and(|op| text(op, source) == "->");
+            let call = parent
+                .parent()
+                .filter(|c| {
+                    c.kind() == "call_expression"
+                        && c.child_by_field_name("function") == Some(parent)
+                })
+                .unwrap_or(parent);
+            let recv_ty = cpp_expr_type(arg, call, ctx, MAX_RECEIVER_DEPTH)?;
+            let owner = recv_ty.member_owner(is_arrow)?;
+            let tpl_params = cpp_enclosing_template_params(call, source);
+            (!tpl_params.contains(owner)).then(|| owner.to_owned())
+        }
+        "qualified_identifier" if parent.child_by_field_name("name") == Some(node) => {
+            let scope = parent.child_by_field_name("scope")?;
+            let last = cpp_scope_segment(scope, source)?;
+            let tpl_params = cpp_enclosing_template_params(parent, source);
+            if tpl_params.contains(last) || cpp_is_builtin_or_std_value(last) {
+                return None;
+            }
+            (is_upper_ident(last) || ctx.env.types.contains(last)).then(|| last.to_owned())
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zig import & receiver resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ZigType {
+    Named(String),
+    Slice(Box<ZigType>),
+}
+
+impl ZigType {
+    fn as_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name.as_str()),
+            Self::Slice(_) => None,
+        }
+    }
+}
+
+/// Extracts `(import_path, is_pub, optional_member_name)` from a Zig
+/// `@import("...")` expression (or `@import("...").Member`).
+fn zig_extract_import_expr<'a>(
+    node: Node<'_>,
+    source: &'a str,
+) -> Option<(&'a str, Option<&'a str>)> {
+    match node.kind() {
+        "builtin_function" => {
+            let mut cur = node.walk();
+            let mut builtin_name = None;
+            let mut args = None;
+            for ch in node.named_children(&mut cur) {
+                if ch.kind() == "builtin_identifier" {
+                    builtin_name = Some(text(ch, source));
+                } else if ch.kind() == "arguments" {
+                    args = Some(ch);
+                }
+            }
+            if builtin_name != Some("@import") {
+                return None;
+            }
+            let arg0 = args?.named_child(0)?;
+            if arg0.kind() != "string" {
+                return None;
+            }
+            let path = literal(text(arg0, source))?;
+            (!path.is_empty()).then_some((path, None))
+        }
+        "field_expression" => {
+            let obj = node.child_by_field_name("object")?;
+            let (path, None) = zig_extract_import_expr(obj, source)? else {
+                return None;
+            };
+            let member = node
+                .child_by_field_name("member")
+                .map(|m| text(m, source))
+                .filter(|m| !m.is_empty())?;
+            Some((path, Some(member)))
+        }
+        _ => None,
+    }
+}
+
+/// Finds the initializer expression (the child after `=`) of a Zig
+/// `variable_declaration`.
+fn zig_var_decl_parts<'a>(
+    node: Node<'a>,
+    source: &'a str,
+) -> Option<(&'a str, Option<Node<'a>>, Option<Node<'a>>, bool)> {
+    if node.kind() != "variable_declaration" {
+        return None;
+    }
+    let mut name = None;
+    let mut is_pub = false;
+    let mut saw_eq = false;
+    let mut init = None;
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if ch.kind() == "pub" {
+            is_pub = true;
+        } else if ch.kind() == "=" {
+            saw_eq = true;
+        } else if ch.is_named() {
+            if !saw_eq && name.is_none() && ch.kind() == "identifier" {
+                name = Some(text(ch, source));
+            } else if saw_eq && init.is_none() {
+                init = Some(ch);
+            }
+        }
+    }
+    let ty = node.child_by_field_name("type");
+    Some((name?, ty, init, is_pub))
+}
+
+/// Whether a Zig `variable_declaration` is a pure `@import(...)` or
+/// `@import(...).Member` module import statement.
+fn zig_is_import_decl(node: Node<'_>, source: &str) -> bool {
+    zig_var_decl_parts(node, source)
+        .and_then(|(_, _, init, _)| init)
+        .and_then(|init| zig_extract_import_expr(init, source))
+        .is_some()
+}
+
+fn zig_is_this_call(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "builtin_function" {
+        return false;
+    }
+    let mut cur = node.walk();
+    node.named_children(&mut cur)
+        .find(|c| c.kind() == "builtin_identifier")
+        .is_some_and(|b| text(b, source) == "@This")
+}
+
+fn zig_is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "void"
+            | "type"
+            | "anyerror"
+            | "anyopaque"
+            | "anytype"
+            | "noreturn"
+            | "isize"
+            | "usize"
+            | "comptime_int"
+            | "comptime_float"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f128"
+            | "c_short"
+            | "c_ushort"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_longlong"
+            | "c_ulonglong"
+            | "c_longdouble"
+    ) || ((name.starts_with('i') || name.starts_with('u'))
+        && name.len() >= 2
+        && name[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn enclosing_zig_container(from: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = from;
+    while let Some(parent) = cur.parent() {
+        if matches!(
+            parent.kind(),
+            "struct_declaration" | "enum_declaration" | "union_declaration" | "opaque_declaration"
+        ) && let Some(decl) = parent.parent()
+            && decl.kind() == "variable_declaration"
+            && let Some((name, _, _, _)) = zig_var_decl_parts(decl, source)
+        {
+            return Some(name.to_owned());
+        }
+        cur = parent;
+    }
+    None
+}
+
+#[derive(Default)]
+struct ZigFileEnv {
+    this_aliases: HashMap<String, HashSet<String>>,
+    file_this_aliases: HashSet<String>,
+    struct_fields: HashMap<(String, String), Option<ZigType>>,
+    method_returns: HashMap<(String, String), Option<ZigType>>,
+    fn_returns: HashMap<String, Option<ZigType>>,
+    top_level_vars: HashMap<String, Option<ZigType>>,
+}
+
+#[derive(Clone, Copy)]
+struct ZigCtx<'a> {
+    source: &'a str,
+    imported_qualifiers: &'a HashSet<String>,
+    env: &'a ZigFileEnv,
+}
+
+impl ZigFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+
+        // Pass 1: collect `const Self = @This();` aliases inside named containers and file-as-struct.
+        walk(root, |node| {
+            if node.kind() == "variable_declaration"
+                && let Some((name, _, Some(init), _)) = zig_var_decl_parts(node, source)
+                && zig_is_this_call(init, source)
+            {
+                if let Some(owner) = enclosing_zig_container(node, source) {
+                    env.this_aliases
+                        .entry(owner)
+                        .or_default()
+                        .insert(name.to_owned());
+                } else {
+                    env.file_this_aliases.insert(name.to_owned());
+                }
+            }
+        });
+
+        // Pass 2: collect struct fields, container method returns, top-level fn returns & vars.
+        walk(root, |node| match node.kind() {
+            "container_field" => {
+                let Some(owner) = enclosing_zig_container(node, source) else {
+                    return;
+                };
+                let Some(fname) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                else {
+                    return;
+                };
+                if let Some(ty) = node.child_by_field_name("type").and_then(|t| {
+                    zig_type_from_node(t, source, Some(&owner), &env, MAX_TYPE_UNWRAP_DEPTH)
+                }) {
+                    insert_unique(&mut env.struct_fields, (owner, fname.to_owned()), ty);
+                }
+            }
+            "function_declaration" => {
+                let Some(fname) = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source))
+                    .filter(|n| !n.is_empty())
+                else {
+                    return;
+                };
+                let owner = enclosing_zig_container(node, source);
+                let Some(ret) = node.child_by_field_name("type").and_then(|t| {
+                    zig_type_from_node(t, source, owner.as_deref(), &env, MAX_TYPE_UNWRAP_DEPTH)
+                }) else {
+                    return;
+                };
+                if let Some(owner) = owner {
+                    insert_unique(&mut env.method_returns, (owner, fname.to_owned()), ret);
+                } else if node.parent().is_some_and(|p| p.kind() == "source_file") {
+                    insert_unique(&mut env.fn_returns, fname.to_owned(), ret);
+                }
+            }
+            "variable_declaration" if node.parent().is_some_and(|p| p.kind() == "source_file") => {
+                if zig_is_import_decl(node, source) {
+                    return;
+                }
+                if let Some((vname, ty_node, init, _)) = zig_var_decl_parts(node, source) {
+                    let ty = ty_node
+                        .and_then(|t| {
+                            zig_type_from_node(t, source, None, &env, MAX_TYPE_UNWRAP_DEPTH)
+                        })
+                        .or_else(|| {
+                            init.and_then(|v| zig_simple_value_type(v, source, None, &env))
+                        });
+                    if let Some(ty) = ty {
+                        insert_unique(&mut env.top_level_vars, vname.to_owned(), ty);
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        env
+    }
+
+    fn is_this_alias(&self, owner: Option<&str>, name: &str) -> bool {
+        owner.is_some_and(|o| {
+            self.this_aliases
+                .get(o)
+                .is_some_and(|aliases| aliases.contains(name))
+        })
+    }
+}
+
+fn zig_type_from_node(
+    node: Node<'_>,
+    source: &str,
+    self_owner: Option<&str>,
+    env: &ZigFileEnv,
+    depth: u8,
+) -> Option<ZigType> {
+    if depth == 0 {
+        return None;
+    }
+    match node.kind() {
+        "pointer_type"
+        | "nullable_type"
+        | "comptime_type_expression"
+        | "parenthesized_expression" => {
+            let mut cur = node.walk();
+            let inner = node
+                .named_children(&mut cur)
+                .filter(|c| !matches!(c.kind(), "byte_alignment" | "address_space" | "comment"))
+                .last()?;
+            zig_type_from_node(inner, source, self_owner, env, depth - 1)
+        }
+        "error_union_type" => {
+            let ok = node.child_by_field_name("ok")?;
+            zig_type_from_node(ok, source, self_owner, env, depth - 1)
+        }
+        "slice_type" | "array_type" => {
+            let mut cur = node.walk();
+            let elem = node
+                .named_children(&mut cur)
+                .filter(|c| !matches!(c.kind(), "byte_alignment" | "address_space" | "comment"))
+                .last()?;
+            let inner = zig_type_from_node(elem, source, self_owner, env, depth - 1)?;
+            Some(ZigType::Slice(Box::new(inner)))
+        }
+        "builtin_function" if zig_is_this_call(node, source) => {
+            self_owner.map(|o| ZigType::Named(o.to_owned()))
+        }
+        "identifier" => {
+            let name = text(node, source);
+            if zig_is_builtin_type_name(name) {
+                return None;
+            }
+            if env.is_this_alias(self_owner, name) {
+                return self_owner.map(|o| ZigType::Named(o.to_owned()));
+            }
+            if self_owner.is_none() && env.file_this_aliases.contains(name) {
+                return None;
+            }
+            (!name.is_empty()).then(|| ZigType::Named(name.to_owned()))
+        }
+        "field_expression" => {
+            let member = text(node.child_by_field_name("member")?, source);
+            if zig_is_builtin_type_name(member) {
+                return None;
+            }
+            if let Some(obj) = node.child_by_field_name("object")
+                && obj.kind() == "identifier"
+            {
+                let obj_name = text(obj, source);
+                return Some(ZigType::Named(format!("{obj_name}.{member}")));
+            }
+            Some(ZigType::Named(member.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn zig_unwrap_transparent(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..16 {
+        match node.kind() {
+            "parenthesized_expression"
+            | "try_expression"
+            | "comptime_expression"
+            | "nosuspend_expression"
+            | "dereference_expression"
+            | "null_coercion_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "catch_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "&") =>
+            {
+                let Some(inner) = node.child_by_field_name("argument") else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn zig_simple_value_type(
+    value: Node<'_>,
+    source: &str,
+    self_owner: Option<&str>,
+    env: &ZigFileEnv,
+) -> Option<ZigType> {
+    let value = zig_unwrap_transparent(value);
+    if value.kind() == "struct_initializer" {
+        let ty_expr = value.named_child(0)?;
+        return zig_type_from_node(ty_expr, source, self_owner, env, MAX_TYPE_UNWRAP_DEPTH);
+    }
+    None
+}
+
+fn zig_payload_has_name(payload: Node<'_>, name: &str, source: &str) -> bool {
+    let mut cur = payload.walk();
+    payload
+        .named_children(&mut cur)
+        .any(|c| c.kind() == "identifier" && text(c, source) == name)
+}
+
+fn zig_binding_type(
+    from: Node<'_>,
+    name: &str,
+    ctx: ZigCtx<'_>,
+    depth: u8,
+) -> BindingLookup<ZigType> {
+    let source = ctx.source;
+    let self_owner = enclosing_zig_container(from, source);
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        match scope.kind() {
+            "block" => {
+                let mut cur = scope.walk();
+                let mut matched = None;
+                for stmt in scope.named_children(&mut cur) {
+                    if stmt.start_byte() >= child.start_byte() {
+                        break;
+                    }
+                    if stmt.kind() == "variable_declaration"
+                        && let Some((vname, ty_node, init, _)) = zig_var_decl_parts(stmt, source)
+                        && vname == name
+                    {
+                        let ty = ty_node
+                            .and_then(|t| {
+                                zig_type_from_node(
+                                    t,
+                                    source,
+                                    self_owner.as_deref(),
+                                    ctx.env,
+                                    MAX_TYPE_UNWRAP_DEPTH,
+                                )
+                            })
+                            .or_else(|| {
+                                let val = init?;
+                                if depth > 0 {
+                                    zig_expr_type(val, stmt, ctx, depth - 1)
+                                } else {
+                                    zig_simple_value_type(
+                                        val,
+                                        source,
+                                        self_owner.as_deref(),
+                                        ctx.env,
+                                    )
+                                }
+                            });
+                        matched = Some(match ty {
+                            Some(t) => BindingLookup::Typed(t),
+                            None => BindingLookup::UntypedLocal,
+                        });
+                    }
+                }
+                if let Some(found) = matched {
+                    return found;
+                }
+            }
+            "if_statement" | "if_expression" | "while_statement" | "while_expression" => {
+                if scope.child_by_field_name("condition") != Some(child) {
+                    let mut cur = scope.walk();
+                    if let Some(payload) = scope
+                        .named_children(&mut cur)
+                        .find(|c| c.kind() == "payload")
+                        && zig_payload_has_name(payload, name, source)
+                    {
+                        let ty = (depth > 0)
+                            .then(|| {
+                                let cond = scope.child_by_field_name("condition")?;
+                                zig_expr_type(cond, scope, ctx, depth - 1)
+                            })
+                            .flatten();
+                        return match ty {
+                            Some(t) => BindingLookup::Typed(t),
+                            None => BindingLookup::UntypedLocal,
+                        };
+                    }
+                }
+            }
+            "for_statement" | "for_expression" => {
+                let mut cur = scope.walk();
+                let mut payload = None;
+                let mut iterable = None;
+                for ch in scope.named_children(&mut cur) {
+                    if ch.kind() == "payload" {
+                        payload = Some(ch);
+                        break;
+                    }
+                    if iterable.is_none() && ch != child {
+                        iterable = Some(ch);
+                    }
+                }
+                if let Some(pl) = payload
+                    && pl.end_byte() <= child.start_byte()
+                    && zig_payload_has_name(pl, name, source)
+                {
+                    let ty = (depth > 0)
+                        .then(|| match zig_expr_type(iterable?, scope, ctx, depth - 1)? {
+                            ZigType::Slice(inner) => Some(*inner),
+                            _ => None,
+                        })
+                        .flatten();
+                    return match ty {
+                        Some(t) => BindingLookup::Typed(t),
+                        None => BindingLookup::UntypedLocal,
+                    };
+                }
+            }
+            "function_declaration" => {
+                let mut cur = scope.walk();
+                if let Some(params) = scope
+                    .named_children(&mut cur)
+                    .find(|c| c.kind() == "parameters")
+                    && params != child
+                {
+                    let mut pcur = params.walk();
+                    for param in params.named_children(&mut pcur) {
+                        if param.kind() == "parameter"
+                            && param
+                                .child_by_field_name("name")
+                                .is_some_and(|n| text(n, source) == name)
+                        {
+                            let ty = param.child_by_field_name("type").and_then(|t| {
+                                zig_type_from_node(
+                                    t,
+                                    source,
+                                    self_owner.as_deref(),
+                                    ctx.env,
+                                    MAX_TYPE_UNWRAP_DEPTH,
+                                )
+                            });
+                            return match ty {
+                                Some(t) => BindingLookup::Typed(t),
+                                None => BindingLookup::UntypedLocal,
+                            };
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        child = scope;
+    }
+    BindingLookup::NotBound
+}
+
+fn zig_expr_type(expr: Node<'_>, context: Node<'_>, ctx: ZigCtx<'_>, depth: u8) -> Option<ZigType> {
+    let expr = zig_unwrap_transparent(expr);
+    let source = ctx.source;
+    let self_owner = enclosing_zig_container(context, source);
+    match expr.kind() {
+        "struct_initializer" => zig_simple_value_type(expr, source, self_owner.as_deref(), ctx.env),
+        "binary_expression"
+            if expr
+                .child_by_field_name("operator")
+                .is_some_and(|op| text(op, source) == "orelse") =>
+        {
+            if depth == 0 {
+                return None;
+            }
+            zig_expr_type(expr.child_by_field_name("left")?, context, ctx, depth - 1)
+        }
+        "identifier" => {
+            let name = text(expr, source);
+            match zig_binding_type(context, name, ctx, depth) {
+                BindingLookup::Typed(ty) => Some(ty),
+                BindingLookup::UntypedLocal => None,
+                BindingLookup::NotBound => {
+                    if ctx.imported_qualifiers.contains(name) {
+                        return Some(ZigType::Named(name.to_owned()));
+                    }
+                    if ctx.env.is_this_alias(self_owner.as_deref(), name) {
+                        return self_owner.map(ZigType::Named);
+                    }
+                    if self_owner.is_none() && ctx.env.file_this_aliases.contains(name) {
+                        return None;
+                    }
+                    if let Some(Some(ty)) = ctx.env.top_level_vars.get(name) {
+                        return Some(ty.clone());
+                    }
+                    (is_upper_ident(name) && !zig_is_builtin_type_name(name))
+                        .then(|| ZigType::Named(name.to_owned()))
+                }
+            }
+        }
+        "index_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            match zig_expr_type(obj, context, ctx, depth - 1)? {
+                ZigType::Slice(inner) => Some(*inner),
+                ZigType::Named(_) => None,
+            }
+        }
+        "field_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let member = text(expr.child_by_field_name("member")?, source);
+            let obj_unwrapped = zig_unwrap_transparent(obj);
+            if obj_unwrapped.kind() == "identifier" {
+                let ns = text(obj_unwrapped, source);
+                if ctx.imported_qualifiers.contains(ns)
+                    && is_upper_ident(member)
+                    && matches!(
+                        zig_binding_type(context, ns, ctx, 0),
+                        BindingLookup::NotBound
+                    )
+                {
+                    return Some(ZigType::Named(format!("{ns}.{member}")));
+                }
+            }
+            let owner_ty = zig_expr_type(obj, context, ctx, depth - 1)?;
+            let owner = owner_ty.as_named()?;
+            let short_owner = owner.rsplit('.').next().unwrap_or(owner);
+            ctx.env
+                .struct_fields
+                .get(&(short_owner.to_owned(), member.to_owned()))
+                .and_then(|o| o.clone())
+        }
+        "call_expression" => {
+            if depth == 0 {
+                return None;
+            }
+            let func = zig_unwrap_transparent(expr.child_by_field_name("function")?);
+            match func.kind() {
+                "identifier" => {
+                    let fname = text(func, source);
+                    if let Some(ref owner) = self_owner
+                        && let Some(Some(ret)) = ctx
+                            .env
+                            .method_returns
+                            .get(&(owner.clone(), fname.to_owned()))
+                    {
+                        return Some(ret.clone());
+                    }
+                    ctx.env.fn_returns.get(fname).and_then(|o| o.clone())
+                }
+                "field_expression" => {
+                    let obj = func.child_by_field_name("object")?;
+                    let method = text(func.child_by_field_name("member")?, source);
+                    let recv_ty = zig_expr_type(obj, context, ctx, depth - 1)?;
+                    let owner = recv_ty.as_named()?;
+                    let short_owner = owner.rsplit('.').next().unwrap_or(owner);
+                    ctx.env
+                        .method_returns
+                        .get(&(short_owner.to_owned(), method.to_owned()))
+                        .and_then(|o| o.clone())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn zig_receiver_type(name_node: Node<'_>, ctx: ZigCtx<'_>) -> Option<String> {
+    let field_expr = name_node
+        .parent()
+        .filter(|p| p.kind() == "field_expression")?;
+    if field_expr.child_by_field_name("member") != Some(name_node) {
+        return None;
+    }
+    let call = field_expr.parent().filter(|c| {
+        c.kind() == "call_expression" && c.child_by_field_name("function") == Some(field_expr)
+    })?;
+    let obj = field_expr.child_by_field_name("object")?;
+    zig_expr_type(obj, call, ctx, MAX_RECEIVER_DEPTH)?
+        .as_named()
+        .map(str::to_owned)
+}
+
+// ---------------------------------------------------------------------------
+// Elixir module, alias, import & receiver resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ElixirFileEnv {
+    /// Local `def`/`defp`/`defdelegate`/`defmacro`/`defmacrop` names per `defmodule` node id.
+    local_defs: HashMap<usize, HashSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct ElixirCtx<'a> {
+    source: &'a str,
+    env: &'a ElixirFileEnv,
+}
+
+fn elixir_clean_alias(raw: &str) -> String {
+    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn elixir_defmodule_name(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let target = node.child_by_field_name("target")?;
+    if target.kind() != "identifier" || text(target, source) != "defmodule" {
+        return None;
+    }
+    let mut cur = node.walk();
+    let args = node
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "arguments")?;
+    let first = args.named_child(0)?;
+    (first.kind() == "alias").then(|| elixir_clean_alias(text(first, source)))
+}
+
+/// Returns `(innermost_defmodule_id, innermost_declared_name, full_dotted_module_name)`.
+fn enclosing_elixir_module(from: Node<'_>, source: &str) -> Option<(usize, String, String)> {
+    let mut parts = Vec::new();
+    let mut inner: Option<(usize, String)> = None;
+    let mut cur = from;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = elixir_defmodule_name(parent, source) {
+            if inner.is_none() {
+                inner = Some((parent.id(), name.clone()));
+            }
+            parts.push(name);
+        }
+        cur = parent;
+    }
+    let (id, short) = inner?;
+    parts.reverse();
+    Some((id, short, parts.join(".")))
+}
+
+enum ElixirDirective {
+    /// `alias MyApp.Orders` / `alias MyApp.Orders, as: Ord` / `alias MyApp.{Orders, Billing}`
+    Aliases(Vec<(String, String)>),
+    /// `import MyApp.Helpers` (optional `only:` function names)
+    Import {
+        module: String,
+        only: Vec<String>,
+        has_only: bool,
+    },
+    /// `use ExUnit.Case` / `require Logger`
+    ModuleRef(String),
+}
+
+fn elixir_resolve_module_prefix(node: Node<'_>, from: Node<'_>, source: &str) -> Option<String> {
+    match node.kind() {
+        "alias" => Some(elixir_clean_alias(text(node, source))),
+        "identifier" if text(node, source) == "__MODULE__" => {
+            enclosing_elixir_module(from, source).map(|(_, _, full)| full)
+        }
+        "dot" => {
+            let left =
+                elixir_resolve_module_prefix(node.child_by_field_name("left")?, from, source)?;
+            let right = node.child_by_field_name("right")?;
+            if right.kind() == "alias" {
+                Some(format!(
+                    "{left}.{}",
+                    elixir_clean_alias(text(right, source))
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn elixir_parse_directive(call: Node<'_>, source: &str) -> Option<ElixirDirective> {
+    if call.kind() != "call" {
+        return None;
+    }
+    let target = call.child_by_field_name("target")?;
+    if target.kind() != "identifier" {
+        return None;
+    }
+    let directive = text(target, source);
+    if !matches!(directive, "alias" | "import" | "require" | "use") {
+        return None;
+    }
+    let mut cur = call.walk();
+    let args = call
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "arguments")?;
+    let arg0 = args.named_child(0)?;
+
+    // Check keyword options (`as: Ord`, `only: [foo: 1, bar: 2]`).
+    let mut as_alias: Option<String> = None;
+    let mut only_fns: Vec<String> = Vec::new();
+    let mut has_only = false;
+    let mut acur = args.walk();
+    for arg in args.named_children(&mut acur).skip(1) {
+        if arg.kind() == "keywords" {
+            let mut kcur = arg.walk();
+            for pair in arg.named_children(&mut kcur) {
+                if pair.kind() != "pair" {
+                    continue;
+                }
+                let Some(key) = pair.child_by_field_name("key") else {
+                    continue;
+                };
+                let key_name = text(key, source).trim().trim_end_matches(':');
+                let Some(val) = pair.child_by_field_name("value") else {
+                    continue;
+                };
+                if key_name == "as" && val.kind() == "alias" {
+                    as_alias = Some(elixir_clean_alias(text(val, source)));
+                } else if key_name == "only" && val.kind() == "list" {
+                    has_only = true;
+                    let mut lcur = val.walk();
+                    for item in val.named_children(&mut lcur) {
+                        if item.kind() == "keywords" {
+                            let mut ikcur = item.walk();
+                            for kw_pair in item.named_children(&mut ikcur) {
+                                if kw_pair.kind() == "pair"
+                                    && let Some(k) = kw_pair.child_by_field_name("key")
+                                {
+                                    let fn_name = text(k, source).trim().trim_end_matches(':');
+                                    if !fn_name.is_empty() {
+                                        only_fns.push(fn_name.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match directive {
+        "alias" => {
+            // Multi-alias: `alias MyApp.{Orders, Billing, Sub.Item}` or `alias __MODULE__.{A, B}`.
+            if arg0.kind() == "dot"
+                && let Some(right) = arg0.child_by_field_name("right")
+                && right.kind() == "tuple"
+            {
+                let prefix =
+                    elixir_resolve_module_prefix(arg0.child_by_field_name("left")?, call, source)?;
+                let mut entries = Vec::new();
+                let mut tcur = right.walk();
+                for item in right.named_children(&mut tcur) {
+                    if item.kind() == "alias" {
+                        let sub = elixir_clean_alias(text(item, source));
+                        let full = format!("{prefix}.{sub}");
+                        let short = sub.rsplit('.').next().unwrap_or(&sub).to_owned();
+                        entries.push((short, full));
+                    }
+                }
+                return (!entries.is_empty()).then_some(ElixirDirective::Aliases(entries));
+            }
+            let full = elixir_resolve_module_prefix(arg0, call, source)?;
+            let short =
+                as_alias.unwrap_or_else(|| full.rsplit('.').next().unwrap_or(&full).to_owned());
+            Some(ElixirDirective::Aliases(vec![(short, full)]))
+        }
+        "import" => {
+            let module = elixir_resolve_module_prefix(arg0, call, source)?;
+            Some(ElixirDirective::Import {
+                module,
+                only: only_fns,
+                has_only,
+            })
+        }
+        "require" => {
+            let module = elixir_resolve_module_prefix(arg0, call, source)?;
+            if let Some(short) = as_alias {
+                return Some(ElixirDirective::Aliases(vec![(short, module)]));
+            }
+            Some(ElixirDirective::ModuleRef(module))
+        }
+        "use" => {
+            let module = elixir_resolve_module_prefix(arg0, call, source)?;
+            Some(ElixirDirective::ModuleRef(module))
+        }
+        _ => None,
+    }
+}
+
+/// Emits `Kind::Reference` targets for Elixir multi-alias directives
+/// (`alias MyApp.{Orders, Billing}`) and `__MODULE__` aliases, which `ELIXIR_TAGS`
+/// does not capture with a simple `(alias)` pattern.
+fn elixir_collect_multi_alias_refs(
+    call: Node<'_>,
+    source: &str,
+    out: &mut Vec<(String, usize, std::ops::Range<usize>)>,
+) {
+    let Some(target) = call.child_by_field_name("target") else {
+        return;
+    };
+    if target.kind() != "identifier" || text(target, source) != "alias" {
+        return;
+    }
+    let mut cur = call.walk();
+    let Some(args) = call
+        .named_children(&mut cur)
+        .find(|c| c.kind() == "arguments")
+    else {
+        return;
+    };
+    let Some(arg0) = args.named_child(0) else {
+        return;
+    };
+    // Plain `alias MyApp.Orders` is already captured by ELIXIR_TAGS; emit for `dot` forms.
+    if arg0.kind() != "dot" {
+        return;
+    }
+    if let Some(ElixirDirective::Aliases(entries)) = elixir_parse_directive(call, source) {
+        let line = call.start_position().row + 1;
+        let range = call.byte_range();
+        for (_, full) in entries {
+            out.push((full, line, range.clone()));
+        }
+    }
+}
+
+impl ElixirFileEnv {
+    fn build(root: Node<'_>, source: &str) -> Self {
+        let mut env = Self::default();
+        walk(root, |node| {
+            if node.kind() != "call" {
+                return;
+            }
+            let Some(target) = node.child_by_field_name("target") else {
+                return;
+            };
+            if target.kind() != "identifier" {
+                return;
+            }
+            let def_kw = text(target, source);
+            if !matches!(
+                def_kw,
+                "def"
+                    | "defp"
+                    | "defdelegate"
+                    | "defguard"
+                    | "defguardp"
+                    | "defn"
+                    | "defnp"
+                    | "defmacro"
+                    | "defmacrop"
+            ) {
+                return;
+            }
+            let Some((mod_id, _, _)) = enclosing_elixir_module(node, source) else {
+                return;
+            };
+            let mut cur = node.walk();
+            let Some(args) = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "arguments")
+            else {
+                return;
+            };
+            let Some(head) = args.named_child(0) else {
+                return;
+            };
+            let head = if head.kind() == "binary_operator"
+                && head
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| text(op, source) == "when")
+            {
+                let Some(left) = head.child_by_field_name("left") else {
+                    return;
+                };
+                left
+            } else {
+                head
+            };
+            let fn_name = match head.kind() {
+                "identifier" => Some(text(head, source)),
+                "call" => head
+                    .child_by_field_name("target")
+                    .filter(|t| t.kind() == "identifier")
+                    .map(|t| text(t, source)),
+                _ => None,
+            };
+            if let Some(name) = fn_name
+                && !name.is_empty()
+            {
+                env.local_defs
+                    .entry(mod_id)
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        });
+        env
+    }
+}
+
+fn elixir_lookup_alias(from: Node<'_>, alias_first: &str, source: &str) -> Option<String> {
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        if matches!(scope.kind(), "do_block" | "body" | "source") {
+            let mut cur = scope.walk();
+            let mut matched = None;
+            for stmt in scope.named_children(&mut cur) {
+                if stmt.start_byte() >= child.start_byte() {
+                    break;
+                }
+                if stmt.kind() == "call"
+                    && let Some(ElixirDirective::Aliases(entries)) =
+                        elixir_parse_directive(stmt, source)
+                {
+                    for (short, full) in entries {
+                        if short == alias_first {
+                            matched = Some(full);
+                        }
+                    }
+                }
+            }
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        child = scope;
+    }
+    None
+}
+
+fn elixir_lookup_import_only(from: Node<'_>, fn_name: &str, source: &str) -> Option<String> {
+    let mut child = from;
+    while let Some(scope) = child.parent() {
+        if matches!(scope.kind(), "do_block" | "body" | "source") {
+            let mut cur = scope.walk();
+            let mut matched = None;
+            for stmt in scope.named_children(&mut cur) {
+                if stmt.start_byte() >= child.start_byte() {
+                    break;
+                }
+                if stmt.kind() == "call"
+                    && let Some(ElixirDirective::Import {
+                        module,
+                        only,
+                        has_only: true,
+                    }) = elixir_parse_directive(stmt, source)
+                    && only.iter().any(|f| f == fn_name)
+                {
+                    matched = Some(module);
+                }
+            }
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        child = scope;
+    }
+    None
+}
+
+fn elixir_receiver_type(name_node: Node<'_>, ctx: ElixirCtx<'_>) -> Option<String> {
+    let source = ctx.source;
+    let parent = name_node.parent()?;
+    // Remote call: `Orders.create(...)`, `MyApp.Orders.create(...)`, `__MODULE__.run(...)`, `x |> Orders.create()`.
+    if parent.kind() == "dot" && parent.child_by_field_name("right") == Some(name_node) {
+        let left = parent.child_by_field_name("left")?;
+        if left.kind() == "alias" {
+            let raw = elixir_clean_alias(text(left, source));
+            let (first, rest) = raw
+                .split_once('.')
+                .map_or((raw.as_str(), None), |(f, r)| (f, Some(r)));
+            if let Some(resolved) = elixir_lookup_alias(parent, first, source) {
+                return Some(match rest {
+                    Some(sub) => format!("{resolved}.{sub}"),
+                    None => resolved,
+                });
+            }
+            return Some(raw);
+        }
+        if left.kind() == "identifier" && text(left, source) == "__MODULE__" {
+            return enclosing_elixir_module(parent, source).map(|(_, short, _)| short);
+        }
+        return None;
+    }
+    // Bare local or `import ..., only: [...]` call inside a module.
+    let fn_name = text(name_node, source);
+    if let Some((mod_id, mod_name, _)) = enclosing_elixir_module(name_node, source)
+        && ctx
+            .env
+            .local_defs
+            .get(&mod_id)
+            .is_some_and(|defs| defs.contains(fn_name))
+    {
+        return Some(mod_name);
+    }
+    elixir_lookup_import_only(name_node, fn_name, source)
 }
 
 /// The kinds of C# type that can be nested, and that can hold one.
@@ -12178,6 +14680,16 @@ fn embedded_sql<'a>(kind: &str, node: Node<'_>, source: &'a str) -> Option<&'a s
 // Multi-framework HTTP route extraction & in-file router prefixes
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct RoutePrefixes {
+    /// Server router/group/controller variable prefixes (`router` -> `"/api/v1"`).
+    server: HashMap<String, String>,
+    /// Named route-registration function prefixes (`orderRoutes` -> `"/api/v1"` for Fastify `register`).
+    fn_server: HashMap<String, String>,
+    /// HTTP client instance base URLs (`api` -> `"/api/v1"` for `axios.create` / `ky.create` / `$fetch.create` / `httpx.Client`).
+    client: HashMap<String, String>,
+}
+
 fn route_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     let raw = text(node, source);
     let stripped = raw.trim_start_matches(['r', 'R', 'u', 'U', 'b', 'B', 'f', 'F', '@']);
@@ -12193,14 +14705,23 @@ fn route_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
 }
 
 fn js_route_url_template(node: Node<'_>, source: &str) -> Option<String> {
-    match node.kind() {
-        "string" | "template_string" => normalize_route_template(route_literal(node, source)?),
+    js_route_url_with_base("", node, source)
+}
+
+fn js_route_url_with_base(base: &str, node: Node<'_>, source: &str) -> Option<String> {
+    let raw = match node.kind() {
+        "string" | "template_string" => route_literal(node, source)?.to_owned(),
         "binary_expression" => {
             let mut parts = String::new();
             collect_js_concat_url(node, source, &mut parts)?;
-            normalize_route_template(&parts)
+            parts
         }
-        _ => None,
+        _ => return None,
+    };
+    if base.is_empty() {
+        normalize_route_template(&raw)
+    } else {
+        join_route_paths(base, &raw)
     }
 }
 
@@ -12229,14 +14750,323 @@ fn collect_js_concat_url(node: Node<'_>, source: &str, out: &mut String) -> Opti
     }
 }
 
+fn py_route_url_with_base(base: &str, node: Node<'_>, source: &str) -> Option<String> {
+    let raw = match node.kind() {
+        "string" => route_literal(node, source)?.to_owned(),
+        "binary_operator" => {
+            let mut parts = String::new();
+            collect_py_concat_url(node, source, &mut parts)?;
+            parts
+        }
+        _ => return None,
+    };
+    if base.is_empty() {
+        normalize_route_template(&raw)
+    } else {
+        join_route_paths(base, &raw)
+    }
+}
+
+fn collect_py_concat_url(node: Node<'_>, source: &str, out: &mut String) -> Option<()> {
+    match node.kind() {
+        "string" => {
+            out.push_str(route_literal(node, source)?);
+            Some(())
+        }
+        "binary_operator" => {
+            let op = node.child_by_field_name("operator")?;
+            if text(op, source) != "+" {
+                return None;
+            }
+            collect_py_concat_url(node.child_by_field_name("left")?, source, out)?;
+            collect_py_concat_url(node.child_by_field_name("right")?, source, out)
+        }
+        _ => {
+            if out.ends_with('/') {
+                out.push_str(":param");
+                Some(())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Converts a Django `re_path(r"^api/orders/(?P<id>[0-9]+)/$", ...)` regex
+/// pattern into a route template string suitable for `join_route_paths`.
+fn normalize_django_re_path(raw: &str) -> String {
+    let s = raw.trim().trim_start_matches('^').trim_end_matches('$');
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            out.push_str(":param");
+        } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn js_object_string_prop<'a>(obj: Node<'_>, keys: &[&str], source: &'a str) -> Option<&'a str> {
+    if obj.kind() != "object" {
+        return None;
+    }
+    let mut cur = obj.walk();
+    for entry in obj.named_children(&mut cur) {
+        if entry.kind() == "pair"
+            && let Some(k) = entry.child_by_field_name("key")
+            && let kstr = text(k, source)
+            && keys.contains(&literal(kstr).unwrap_or(kstr))
+            && let Some(v) = entry.child_by_field_name("value")
+            && let Some(lit) = route_literal(v, source)
+        {
+            return Some(lit);
+        }
+    }
+    None
+}
+
+fn py_kwarg_value<'a>(args: Node<'a>, names: &[&str], source: &str) -> Option<Node<'a>> {
+    let mut cur = args.walk();
+    for arg in args.named_children(&mut cur) {
+        if arg.kind() == "keyword_argument"
+            && let Some(k) = arg.child_by_field_name("name")
+            && names.contains(&text(k, source))
+        {
+            return arg.child_by_field_name("value");
+        }
+    }
+    None
+}
+
+fn py_positional_args<'a>(args: Node<'a>) -> Vec<Node<'a>> {
+    let mut cur = args.walk();
+    args.named_children(&mut cur)
+        .filter(|a| a.kind() != "keyword_argument")
+        .collect()
+}
+
 fn is_route_candidate(grammar: Grammar, kind: &str) -> bool {
     match grammar.family() {
-        Grammar::Python => kind == "decorator",
+        Grammar::Python => matches!(kind, "decorator" | "call"),
         Grammar::JavaScript => matches!(kind, "call_expression" | "method_definition"),
         Grammar::Go => kind == "call_expression",
         Grammar::Java if grammar == Grammar::Java => kind == "method_declaration",
-        Grammar::CSharp => kind == "method_declaration",
+        Grammar::CSharp => matches!(kind, "method_declaration" | "invocation_expression"),
+        Grammar::Php => matches!(
+            kind,
+            "method_declaration" | "scoped_call_expression" | "member_call_expression"
+        ),
+        Grammar::Ruby => kind == "call",
         _ => false,
+    }
+}
+
+fn js_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        expr = js_unwrap_transparent(expr);
+        match expr.kind() {
+            "identifier" => {
+                if let Some(pfx) = prefixes.server.get(text(expr, source)) {
+                    segments.push(pfx.clone());
+                }
+                break;
+            }
+            "new_expression" => {
+                if let Some(ctor) = expr.child_by_field_name("constructor")
+                    && text(ctor, source) == "Elysia"
+                    && let Some(arg0) = expr
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                    && let Some(lit) = js_object_string_prop(arg0, &["prefix"], source)
+                    && let Some(norm) = join_route_paths("", lit)
+                {
+                    segments.push(norm);
+                }
+                break;
+            }
+            "call_expression" => {
+                let Some(func) = expr
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "member_expression")
+                else {
+                    break;
+                };
+                if let Some(prop) = func.child_by_field_name("property")
+                    && matches!(text(prop, source), "basePath" | "prefix")
+                    && let Some(arg0) = expr
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                    && let Some(lit) = route_literal(arg0, source)
+                    && let Some(norm) = join_route_paths("", lit)
+                {
+                    segments.push(norm);
+                }
+                let Some(obj) = func.child_by_field_name("object") else {
+                    break;
+                };
+                expr = obj;
+            }
+            _ => break,
+        }
+    }
+    segments.reverse();
+    let mut out = String::new();
+    for seg in segments {
+        if let Some(joined) = join_route_paths(&out, &seg) {
+            out = joined;
+        }
+    }
+    out
+}
+
+fn js_enclosing_route_prefix(node: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "call_expression" => {
+                if let Some(func) = parent
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "member_expression")
+                    && let Some(prop) = func.child_by_field_name("property")
+                    && let Some(args) = parent.child_by_field_name("arguments")
+                {
+                    let prop_name = text(prop, source);
+                    let mut acur = args.walk();
+                    let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+                    // Elysia `app.group('/api/v1', app => ...)`
+                    if prop_name == "group"
+                        && arg_nodes.len() >= 2
+                        && let Some(lit) = route_literal(arg_nodes[0], source)
+                    {
+                        parts.push(lit.to_owned());
+                        if let Some(obj) = func.child_by_field_name("object") {
+                            let outer = js_chain_prefix(obj, prefixes, source);
+                            if !outer.is_empty() {
+                                parts.push(outer);
+                            }
+                        }
+                    } else if prop_name == "register"
+                        // Fastify `fastify.register(async (f) => { ... }, { prefix: '/api/v1' })`
+                        && arg_nodes.len() >= 2
+                        && let Some(lit) = js_object_string_prop(arg_nodes[1], &["prefix"], source)
+                    {
+                        parts.push(lit.to_owned());
+                    }
+                }
+            }
+            "function_declaration" => {
+                if let Some(name) = parent.child_by_field_name("name").map(|n| text(n, source))
+                    && let Some(pfx) = prefixes.fn_server.get(name)
+                {
+                    parts.push(pfx.clone());
+                }
+            }
+            "variable_declarator" => {
+                if let Some(name) = parent
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+                    .map(|n| text(n, source))
+                    && let Some(pfx) = prefixes.fn_server.get(name)
+                {
+                    parts.push(pfx.clone());
+                }
+            }
+            _ => {}
+        }
+        cur = parent;
+    }
+    parts.reverse();
+    let mut out = String::new();
+    for part in parts {
+        if let Some(joined) = join_route_paths(&out, &part) {
+            out = joined;
+        }
+    }
+    out
+}
+
+fn go_chain_prefix(mut expr: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        match expr.kind() {
+            "identifier" => {
+                if let Some(pfx) = prefixes.server.get(text(expr, source)) {
+                    segments.push(pfx.clone());
+                }
+                break;
+            }
+            "call_expression" => {
+                let Some(sel) = expr
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "selector_expression")
+                else {
+                    break;
+                };
+                if sel
+                    .child_by_field_name("field")
+                    .is_some_and(|f| text(f, source) == "Group")
+                    && let Some(arg0) = expr
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                    && let Some(lit) = route_literal(arg0, source)
+                    && let Some(norm) = join_route_paths("", lit)
+                {
+                    segments.push(norm);
+                }
+                let Some(op) = sel.child_by_field_name("operand") else {
+                    break;
+                };
+                expr = op;
+            }
+            _ => break,
+        }
+    }
+    segments.reverse();
+    let mut out = String::new();
+    for seg in segments {
+        if let Some(joined) = join_route_paths(&out, &seg) {
+            out = joined;
+        }
+    }
+    out
+}
+
+fn go_record_group_prefix(
+    lhs: Node<'_>,
+    rhs: Node<'_>,
+    source: &str,
+    prefixes: &mut RoutePrefixes,
+) {
+    if lhs.kind() != "identifier" || rhs.kind() != "call_expression" {
+        return;
+    }
+    let full = go_chain_prefix(rhs, prefixes, source);
+    if !full.is_empty() {
+        prefixes.server.insert(text(lhs, source).to_owned(), full);
     }
 }
 
@@ -12245,7 +15075,7 @@ fn collect_route_prefix(
     kind: &str,
     node: Node<'_>,
     source: &str,
-    prefixes: &mut HashMap<String, String>,
+    prefixes: &mut RoutePrefixes,
 ) {
     match grammar.family() {
         Grammar::Python if kind == "assignment" => {
@@ -12266,23 +15096,180 @@ fn collect_route_prefix(
             };
             let callee = text(func, source);
             let short = callee.rsplit('.').next().unwrap_or(callee);
-            if !matches!(short, "APIRouter" | "Blueprint") {
-                return;
-            }
             let Some(args) = right.child_by_field_name("arguments") else {
                 return;
             };
-            let mut cur = args.walk();
-            for arg in args.named_children(&mut cur) {
-                if arg.kind() == "keyword_argument"
-                    && let Some(k) = arg.child_by_field_name("name")
-                    && matches!(text(k, source), "prefix" | "url_prefix")
-                    && let Some(v) = arg.child_by_field_name("value")
-                    && let Some(lit) = route_literal(v, source)
+            if matches!(short, "APIRouter" | "Blueprint") {
+                if let Some(val) = py_kwarg_value(args, &["prefix", "url_prefix"], source)
+                    && let Some(lit) = route_literal(val, source)
                     && let Some(norm) = join_route_paths("", lit)
                 {
-                    prefixes.insert(text(left, source).to_owned(), norm);
+                    prefixes.server.insert(text(left, source).to_owned(), norm);
                 }
+            } else if matches!(short, "Client" | "AsyncClient" | "Session")
+                && matches!(
+                    callee,
+                    "httpx.Client"
+                        | "httpx.AsyncClient"
+                        | "Client"
+                        | "AsyncClient"
+                        | "requests.Session"
+                        | "Session"
+                )
+            {
+                let base = py_kwarg_value(args, &["base_url"], source)
+                    .and_then(|v| route_literal(v, source))
+                    .and_then(|lit| join_route_paths("", lit))
+                    .unwrap_or_default();
+                prefixes.client.insert(text(left, source).to_owned(), base);
+            }
+        }
+        Grammar::Python if kind == "with_item" => {
+            let Some(val) = node.child_by_field_name("value") else {
+                return;
+            };
+            if val.kind() != "as_pattern" {
+                return;
+            }
+            let Some(call) = val.named_child(0).filter(|c| c.kind() == "call") else {
+                return;
+            };
+            let Some(alias) = val.child_by_field_name("alias") else {
+                return;
+            };
+            let alias_name = text(alias, source).trim();
+            if alias_name.is_empty()
+                || alias_name.contains(|c: char| !c.is_alphanumeric() && c != '_')
+            {
+                return;
+            }
+            let Some(func) = call.child_by_field_name("function") else {
+                return;
+            };
+            let callee = text(func, source);
+            if matches!(
+                callee,
+                "httpx.Client"
+                    | "httpx.AsyncClient"
+                    | "Client"
+                    | "AsyncClient"
+                    | "requests.Session"
+                    | "Session"
+            ) {
+                let base = call
+                    .child_by_field_name("arguments")
+                    .and_then(|args| py_kwarg_value(args, &["base_url"], source))
+                    .and_then(|v| route_literal(v, source))
+                    .and_then(|lit| join_route_paths("", lit))
+                    .unwrap_or_default();
+                prefixes.client.insert(alias_name.to_owned(), base);
+            }
+        }
+        Grammar::Python if kind == "call" => {
+            let Some(func) = node.child_by_field_name("function") else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let callee = text(func, source);
+            // FastAPI `app.include_router(router, prefix="/api/v1")` &
+            // Flask `app.register_blueprint(bp, url_prefix="/api/v1")`.
+            if let Some((obj, method_name)) = callee.rsplit_once('.')
+                && matches!(method_name, "include_router" | "register_blueprint")
+            {
+                let pos = py_positional_args(args);
+                let router_arg = pos
+                    .first()
+                    .copied()
+                    .or_else(|| py_kwarg_value(args, &["router", "blueprint"], source));
+                let Some(router_id) = router_arg.filter(|r| r.kind() == "identifier") else {
+                    return;
+                };
+                let kw_pfx = py_kwarg_value(args, &["prefix", "url_prefix"], source)
+                    .and_then(|v| route_literal(v, source))
+                    .unwrap_or("");
+                let parent_pfx = prefixes.server.get(obj).map(String::as_str).unwrap_or("");
+                let rname = text(router_id, source);
+                let child_pfx = prefixes.server.get(rname).map(String::as_str).unwrap_or("");
+                let outer = if parent_pfx.is_empty() {
+                    kw_pfx.to_owned()
+                } else if kw_pfx.is_empty() {
+                    parent_pfx.to_owned()
+                } else {
+                    join_route_paths(parent_pfx, kw_pfx).unwrap_or_else(|| kw_pfx.to_owned())
+                };
+                let combined = if outer.is_empty() {
+                    child_pfx.to_owned()
+                } else if child_pfx.is_empty() {
+                    join_route_paths("", &outer).unwrap_or(outer)
+                } else {
+                    join_route_paths(&outer, child_pfx).unwrap_or(outer)
+                };
+                if !combined.is_empty() {
+                    prefixes.server.insert(rname.to_owned(), combined);
+                }
+                return;
+            }
+            // Django `path("api/v1/", include(order_patterns))` same-file prefix.
+            if matches!(callee, "path" | "re_path")
+                || callee.ends_with(".path")
+                || callee.ends_with(".re_path")
+            {
+                let pos = py_positional_args(args);
+                if pos.len() >= 2
+                    && let Some(raw_lit) = route_literal(pos[0], source)
+                    && pos[1].kind() == "call"
+                    && let Some(inc_fn) = pos[1].child_by_field_name("function")
+                    && matches!(text(inc_fn, source).rsplit('.').next(), Some("include"))
+                    && let Some(inc_arg0) = pos[1]
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                    && inc_arg0.kind() == "identifier"
+                    && let Some(norm) = join_route_paths("", raw_lit)
+                {
+                    prefixes
+                        .server
+                        .insert(text(inc_arg0, source).to_owned(), norm);
+                }
+            }
+        }
+        Grammar::JavaScript if kind == "variable_declarator" => {
+            let Some(lhs) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "identifier")
+            else {
+                return;
+            };
+            let Some(val) = node.child_by_field_name("value") else {
+                return;
+            };
+            let val = js_unwrap_transparent(val);
+            let var_name = text(lhs, source);
+            // `const api = axios.create({ baseURL: '/api/v1' })` / `ky.create({ prefixUrl })` / `$fetch.create({ baseURL })`
+            if val.kind() == "call_expression"
+                && let Some(func) = val.child_by_field_name("function")
+                && let callee = text(func, source)
+                && matches!(
+                    callee,
+                    "axios.create" | "ky.create" | "ky.extend" | "$fetch.create" | "ofetch.create"
+                )
+            {
+                let base = val
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .and_then(|obj| {
+                        js_object_string_prop(obj, &["baseURL", "prefixUrl", "baseUrl"], source)
+                    })
+                    .and_then(|lit| join_route_paths("", lit))
+                    .unwrap_or_default();
+                prefixes.client.insert(var_name.to_owned(), base);
+                return;
+            }
+            // `const app = new Elysia({ prefix: '/api/v1' })` / `const api = new Hono().basePath('/api')` / `const v1 = api.basePath('/v1')`
+            let pfx = js_chain_prefix(val, prefixes, source);
+            if !pfx.is_empty() {
+                prefixes.server.insert(var_name.to_owned(), pfx);
             }
         }
         Grammar::JavaScript if kind == "call_expression" => {
@@ -12299,9 +15286,9 @@ fn collect_route_prefix(
             let Some(args) = node.child_by_field_name("arguments") else {
                 return;
             };
-            if prop_name == "use" {
-                let mut cur = args.walk();
-                let arg_nodes: Vec<Node<'_>> = args.named_children(&mut cur).collect();
+            let mut cur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut cur).collect();
+            if matches!(prop_name, "use" | "route") {
                 if arg_nodes.len() >= 2
                     && let Some(lit) = route_literal(arg_nodes[0], source)
                     && let Some(norm) = join_route_paths("", lit)
@@ -12310,28 +15297,31 @@ fn collect_route_prefix(
                     if last.kind() == "identifier" {
                         let parent_pfx = func
                             .child_by_field_name("object")
-                            .filter(|o| o.kind() == "identifier")
-                            .and_then(|o| prefixes.get(text(o, source)))
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        if let Some(full) = join_route_paths(parent_pfx, &norm) {
-                            prefixes.insert(text(last, source).to_owned(), full);
+                            .map(|o| js_chain_prefix(o, prefixes, source))
+                            .unwrap_or_default();
+                        if let Some(full) = join_route_paths(&parent_pfx, &norm) {
+                            prefixes.server.insert(text(last, source).to_owned(), full);
                         }
                     }
                 }
-            } else if prop_name == "basePath"
-                && let Some(arg0) = args.named_child(0)
-                && let Some(lit) = route_literal(arg0, source)
-                && let Some(parent) = node.parent()
-                && parent.kind() == "variable_declarator"
-                && let Some(lhs) = parent.child_by_field_name("name")
-                && lhs.kind() == "identifier"
+            } else if prop_name == "register"
+                && arg_nodes.len() >= 2
+                && arg_nodes[0].kind() == "identifier"
+                && let Some(lit) = js_object_string_prop(arg_nodes[1], &["prefix"], source)
                 && let Some(norm) = join_route_paths("", lit)
             {
-                prefixes.insert(text(lhs, source).to_owned(), norm);
+                let parent_pfx = func
+                    .child_by_field_name("object")
+                    .map(|o| js_chain_prefix(o, prefixes, source))
+                    .unwrap_or_default();
+                if let Some(full) = join_route_paths(&parent_pfx, &norm) {
+                    prefixes
+                        .fn_server
+                        .insert(text(arg_nodes[0], source).to_owned(), full);
+                }
             }
         }
-        Grammar::Go if kind == "short_var_declaration" => {
+        Grammar::Go if matches!(kind, "short_var_declaration" | "assignment_statement") => {
             let (Some(left), Some(right)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
@@ -12341,10 +15331,21 @@ fn collect_route_prefix(
             let (Some(lhs), Some(rhs)) = (left.named_child(0), right.named_child(0)) else {
                 return;
             };
-            if lhs.kind() != "identifier" || rhs.kind() != "call_expression" {
+            go_record_group_prefix(lhs, rhs, source, prefixes);
+        }
+        Grammar::Go if kind == "var_spec" => {
+            let (Some(lhs), Some(rhs)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value")
+                    .and_then(|v| v.named_child(0).or(Some(v))),
+            ) else {
                 return;
-            }
-            let Some(sel) = rhs
+            };
+            go_record_group_prefix(lhs, rhs, source, prefixes);
+        }
+        Grammar::Go if kind == "call_expression" => {
+            // Chi `r.Mount("/api", subRouter)`
+            let Some(sel) = node
                 .child_by_field_name("function")
                 .filter(|f| f.kind() == "selector_expression")
             else {
@@ -12352,27 +15353,65 @@ fn collect_route_prefix(
             };
             if sel
                 .child_by_field_name("field")
-                .is_none_or(|f| text(f, source) != "Group")
+                .is_some_and(|f| text(f, source) == "Mount")
+                && let Some(args) = node.child_by_field_name("arguments")
             {
-                return;
+                let mut cur = args.walk();
+                let arg_nodes: Vec<Node<'_>> = args.named_children(&mut cur).collect();
+                if arg_nodes.len() >= 2
+                    && let Some(lit) = route_literal(arg_nodes[0], source)
+                    && arg_nodes[1].kind() == "identifier"
+                {
+                    let parent_pfx = sel
+                        .child_by_field_name("operand")
+                        .map(|o| go_chain_prefix(o, prefixes, source))
+                        .unwrap_or_default();
+                    if let Some(full) = join_route_paths(&parent_pfx, lit) {
+                        prefixes
+                            .server
+                            .insert(text(arg_nodes[1], source).to_owned(), full);
+                    }
+                }
             }
-            let Some(arg0) = rhs
-                .child_by_field_name("arguments")
-                .and_then(|a| a.named_child(0))
+        }
+        Grammar::CSharp if kind == "variable_declarator" => {
+            // ASP.NET Minimal API `var api = app.MapGroup("/api/v1");`
+            let Some(lhs) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "identifier")
             else {
                 return;
             };
-            let Some(lit) = route_literal(arg0, source) else {
+            let mut cur = node.walk();
+            let Some(inv) = node
+                .named_children(&mut cur)
+                .find(|c| c.kind() == "invocation_expression")
+            else {
                 return;
             };
-            let parent_pfx = sel
-                .child_by_field_name("operand")
-                .filter(|o| o.kind() == "identifier")
-                .and_then(|o| prefixes.get(text(o, source)))
-                .map(String::as_str)
-                .unwrap_or("");
-            if let Some(full) = join_route_paths(parent_pfx, lit) {
-                prefixes.insert(text(lhs, source).to_owned(), full);
+            let Some(ma) = inv
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "member_access_expression")
+            else {
+                return;
+            };
+            if ma
+                .child_by_field_name("name")
+                .is_some_and(|n| text(n, source) == "MapGroup")
+                && let Some(arg0) = inv
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                && let Some(lit) = csharp_arg_literal(arg0, source)
+            {
+                let parent_pfx = ma
+                    .child_by_field_name("expression")
+                    .filter(|e| e.kind() == "identifier")
+                    .and_then(|e| prefixes.server.get(text(e, source)))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if let Some(full) = join_route_paths(parent_pfx, lit) {
+                    prefixes.server.insert(text(lhs, source).to_owned(), full);
+                }
             }
         }
         _ => {}
@@ -12479,6 +15518,7 @@ fn js_handler_id(
     ctx: JsCtx<'_>,
     definitions: &[Definition],
     def_spans: &[(usize, usize)],
+    strict_ident: bool,
 ) -> Option<usize> {
     let source = ctx.source;
     match handler_node.kind() {
@@ -12486,8 +15526,13 @@ fn js_handler_id(
             parent_symbol(def_spans, handler_node.byte_range())
                 .or_else(|| parent_symbol(def_spans, call_node.byte_range()))
         }
-        "identifier" => find_local_handler_def(definitions, text(handler_node, source))
-            .or_else(|| parent_symbol(def_spans, call_node.byte_range())),
+        "identifier" => {
+            find_local_handler_def(definitions, text(handler_node, source)).or_else(|| {
+                (!strict_ident)
+                    .then(|| parent_symbol(def_spans, call_node.byte_range()))
+                    .flatten()
+            })
+        }
         "member_expression" => {
             let prop = text(handler_node.child_by_field_name("property")?, source);
             let obj = handler_node.child_by_field_name("object")?;
@@ -12497,15 +15542,18 @@ fn js_handler_id(
             {
                 return Some(id);
             }
-            parent_symbol(def_spans, call_node.byte_range())
+            (!strict_ident)
+                .then(|| parent_symbol(def_spans, call_node.byte_range()))
+                .flatten()
         }
         // Reject object literals / arrays / strings / numbers (client payloads, not handlers).
         _ => None,
     }
 }
 
-fn go_enclosing_route_prefix(node: Node<'_>, source: &str) -> String {
-    let mut parts = Vec::new();
+fn go_enclosing_route_prefix(node: Node<'_>, prefixes: &RoutePrefixes, source: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut outermost_operand: Option<Node<'_>> = None;
     let mut cur = node;
     while let Some(parent) = cur.parent() {
         if parent.kind() == "call_expression"
@@ -12520,14 +15568,21 @@ fn go_enclosing_route_prefix(node: Node<'_>, source: &str) -> String {
                 .and_then(|a| a.named_child(0))
             && let Some(lit) = route_literal(arg0, source)
         {
-            parts.push(lit);
+            parts.push(lit.to_owned());
+            outermost_operand = sel.child_by_field_name("operand");
         }
         cur = parent;
+    }
+    if let Some(op) = outermost_operand {
+        let outer = go_chain_prefix(op, prefixes, source);
+        if !outer.is_empty() {
+            parts.push(outer);
+        }
     }
     parts.reverse();
     let mut out = String::new();
     for part in parts {
-        if let Some(joined) = join_route_paths(&out, part) {
+        if let Some(joined) = join_route_paths(&out, &part) {
             out = joined;
         }
     }
@@ -12558,6 +15613,21 @@ fn go_handler_id(
             parent_symbol(def_spans, call_node.byte_range())
         }
         "func_literal" => parent_symbol(def_spans, call_node.byte_range()),
+        // Unwrap single-arg handler adapters like `http.HandlerFunc(getOrder)`.
+        "call_expression" => {
+            let inner = handler_node
+                .child_by_field_name("arguments")
+                .and_then(|a| {
+                    let first = a.named_child(0)?;
+                    (a.named_child_count() == 1).then_some(first)
+                })?;
+            match inner.kind() {
+                "identifier" | "selector_expression" | "func_literal" => {
+                    go_handler_id(inner, call_node, ctx, definitions, def_spans)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -12675,13 +15745,27 @@ fn java_spring_class_prefix(method_node: Node<'_>, source: &str) -> String {
             && text(name, source)
                 .rsplit('.')
                 .next()
-                .is_some_and(|n| n == "RequestMapping")
+                .is_some_and(|n| matches!(n, "RequestMapping" | "Path"))
             && let (Some(p), _) = java_annotation_route_args(ann, source)
         {
             return p.to_owned();
         }
     }
     String::new()
+}
+
+fn csharp_arg_literal<'a>(arg: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if arg.kind() == "argument" {
+        let mut cur = arg.walk();
+        for ch in arg.named_children(&mut cur) {
+            if let Some(lit) = route_literal(ch, source) {
+                return Some(lit);
+            }
+        }
+        None
+    } else {
+        route_literal(arg, source)
+    }
 }
 
 fn csharp_attr_first_string<'a>(attr: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -12750,6 +15834,289 @@ fn csharp_aspnet_class_prefix(method_node: Node<'_>, source: &str) -> String {
     String::new()
 }
 
+fn php_route_attr_info<'a>(
+    attr: Node<'_>,
+    source: &'a str,
+) -> Option<(Option<&'a str>, Vec<HttpMethod>)> {
+    let mut cur = attr.walk();
+    let mut name_str = None;
+    let mut params = None;
+    for ch in attr.named_children(&mut cur) {
+        match ch.kind() {
+            "name" | "qualified_name" => name_str = Some(text(ch, source)),
+            "arguments" => params = Some(ch),
+            _ => {}
+        }
+    }
+    let short = name_str?.rsplit('\\').next().unwrap_or(name_str?);
+    if short != "Route" {
+        return None;
+    }
+    let mut path = None;
+    let mut methods = Vec::new();
+    if let Some(args) = params {
+        let mut acur = args.walk();
+        for arg in args.named_children(&mut acur) {
+            if arg.kind() != "argument" {
+                continue;
+            }
+            let key = arg.child_by_field_name("name").map(|n| text(n, source));
+            let mut icur = arg.walk();
+            let val = arg
+                .named_children(&mut icur)
+                .find(|c| Some(*c) != arg.child_by_field_name("name"));
+            let Some(val) = val else { continue };
+            match key {
+                None | Some("path") => {
+                    if path.is_none()
+                        && let Some(lit) = route_literal(val, source)
+                    {
+                        path = Some(lit);
+                    }
+                }
+                Some("methods") => {
+                    if let Some(lit) = route_literal(val, source)
+                        && let Some(m) = HttpMethod::parse(lit)
+                    {
+                        methods.push(m);
+                    } else {
+                        walk(val, |n| {
+                            if let Some(lit) = route_literal(n, source)
+                                && let Some(m) = HttpMethod::parse(lit)
+                            {
+                                methods.push(m);
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((path, methods))
+}
+
+fn php_class_route_prefix(method_node: Node<'_>, source: &str) -> String {
+    let mut cur = method_node;
+    let class_node = loop {
+        let Some(p) = cur.parent() else {
+            return String::new();
+        };
+        if p.kind() == "class_declaration" {
+            break p;
+        }
+        cur = p;
+    };
+    let Some(attrs) = class_node.child_by_field_name("attributes") else {
+        return String::new();
+    };
+    let mut found = String::new();
+    walk(attrs, |n| {
+        if found.is_empty()
+            && n.kind() == "attribute"
+            && let Some((Some(p), _)) = php_route_attr_info(n, source)
+        {
+            found = p.to_owned();
+        }
+    });
+    found
+}
+
+fn php_enclosing_laravel_prefix(node: Node<'_>, source: &str) -> String {
+    let mut parts = Vec::new();
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        if parent.kind() == "member_call_expression"
+            && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| text(n, source) == "group")
+            && let Some(obj) = parent.child_by_field_name("object")
+            && matches!(
+                obj.kind(),
+                "scoped_call_expression" | "member_call_expression"
+            )
+            && obj
+                .child_by_field_name("name")
+                .is_some_and(|n| text(n, source) == "prefix")
+            && let Some(arg0) = obj
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+        {
+            let mut icur = arg0.walk();
+            if let Some(lit) = arg0
+                .named_children(&mut icur)
+                .find_map(|c| route_literal(c, source))
+                .or_else(|| route_literal(arg0, source))
+            {
+                parts.push(lit);
+            }
+        }
+        cur = parent;
+    }
+    parts.reverse();
+    let mut out = String::new();
+    for p in parts {
+        if let Some(joined) = join_route_paths(&out, p) {
+            out = joined;
+        }
+    }
+    out
+}
+
+fn py_extract_methods_kwarg(args: Node<'_>, source: &str) -> Vec<HttpMethod> {
+    let mut methods = Vec::new();
+    if let Some(val) = py_kwarg_value(args, &["methods"], source) {
+        let mut vcur = val.walk();
+        for item in val.named_children(&mut vcur) {
+            if let Some(lit) = route_literal(item, source)
+                && let Some(m) = HttpMethod::parse(lit)
+            {
+                methods.push(m);
+            }
+        }
+    }
+    methods
+}
+
+fn py_enclosing_assignment<'a>(node: Node<'a>, source: &'a str) -> Option<(Node<'a>, &'a str)> {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        if parent.kind() == "assignment"
+            && let Some(left) = parent.child_by_field_name("left")
+            && left.kind() == "identifier"
+        {
+            let name = text(left, source);
+            if !name.is_empty() {
+                return Some((parent, name));
+            }
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn py_django_or_starlette_handler<'a>(
+    view_node: Node<'_>,
+    call_node: Node<'_>,
+    source: &'a str,
+    definitions: &mut Vec<Definition>,
+    def_spans: &mut Vec<(usize, usize)>,
+    references: &mut Vec<Reference>,
+    seen_refs: &mut HashSet<ReferenceKey<'a>>,
+) -> Option<usize> {
+    // Reject literal data arguments or `include(...)` calls.
+    if matches!(
+        view_node.kind(),
+        "string" | "integer" | "float" | "true" | "false" | "none" | "list" | "dictionary"
+    ) {
+        return None;
+    }
+    if view_node.kind() == "call"
+        && view_node
+            .child_by_field_name("function")
+            .is_some_and(|f| matches!(text(f, source).rsplit('.').next(), Some("include")))
+    {
+        return None;
+    }
+    let resolved = match view_node.kind() {
+        "identifier" => find_local_handler_def(definitions, text(view_node, source)),
+        "attribute" => {
+            let attr = text(view_node.child_by_field_name("attribute")?, source);
+            let obj = view_node.child_by_field_name("object")?;
+            if obj.kind() == "identifier" {
+                find_member_handler_def(definitions, text(obj, source), attr)
+                    .or_else(|| find_local_handler_def(definitions, attr))
+            } else {
+                find_local_handler_def(definitions, attr)
+            }
+        }
+        "call" => {
+            // `OrderView.as_view()` -> link to `OrderView` class in same file if present.
+            let func = view_node.child_by_field_name("function")?;
+            if func.kind() == "attribute"
+                && func
+                    .child_by_field_name("attribute")
+                    .is_some_and(|a| text(a, source) == "as_view")
+                && let Some(obj) = func.child_by_field_name("object")
+                && obj.kind() == "identifier"
+            {
+                find_local_handler_def(definitions, text(obj, source))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(id) = resolved {
+        return Some(id);
+    }
+    let handler_id = parent_symbol(def_spans, call_node.byte_range()).or_else(|| {
+        // Fallback when `urlpatterns` sits inside a non-top-level block.
+        let (assign, var_name) = py_enclosing_assignment(call_node, source)?;
+        let span = (assign.start_byte(), assign.end_byte());
+        Some(
+            def_spans
+                .iter()
+                .position(|&s| s == span)
+                .unwrap_or_else(|| {
+                    let id = definitions.len();
+                    let left = assign.child_by_field_name("left").unwrap_or(assign);
+                    definitions.push(Definition {
+                        bytes: assign.byte_range(),
+                        signature_start: assign.start_byte(),
+                        header_end: left.end_byte(),
+                        name: var_name.to_owned(),
+                        path: var_name.to_owned(),
+                        kind: "variable".to_owned(),
+                        start: assign.start_position().row + 1,
+                        end: last_line(assign),
+                        declaration: left.start_position().row + 1,
+                        test: false,
+                    });
+                    def_spans.push(span);
+                    id
+                }),
+        )
+    })?;
+    // Link the enclosing URL table/function -> external view handler (e.g. `views.order_detail`).
+    let (ref_name, ref_qual) = match view_node.kind() {
+        "attribute" => {
+            let attr = view_node
+                .child_by_field_name("attribute")
+                .map(|a| text(a, source));
+            let obj = view_node
+                .child_by_field_name("object")
+                .and_then(|o| py_dotted_ident_chain(o, source));
+            (attr, obj)
+        }
+        "identifier" => (Some(text(view_node, source)), None),
+        _ => (None, None),
+    };
+    if let Some(rname) = ref_name {
+        let line = view_node.start_position().row + 1;
+        let key = (
+            Kind::Reference as u8,
+            line,
+            Some(handler_id),
+            Cow::Borrowed(rname),
+            ref_qual.clone(),
+            None,
+        );
+        if !seen_refs.contains(&key) {
+            seen_refs.insert(key);
+            references.push(Reference {
+                qualifier: ref_qual,
+                target: None,
+                name: rname.to_owned(),
+                from: Some(handler_id),
+                line,
+                kind: Kind::Reference,
+            });
+        }
+    }
+    Some(handler_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_routes<'a>(
     grammar: Grammar,
@@ -12757,9 +16124,9 @@ fn extract_routes<'a>(
     source: &'a str,
     imported_qualifiers: &HashSet<String>,
     type_env: &FileTypeEnv,
-    prefixes: &HashMap<String, String>,
-    definitions: &[Definition],
-    def_spans: &[(usize, usize)],
+    prefixes: &RoutePrefixes,
+    definitions: &mut Vec<Definition>,
+    def_spans: &mut Vec<(usize, usize)>,
     routes: &mut Vec<Route>,
     seen_routes: &mut HashSet<(Option<HttpMethod>, String, usize)>,
     references: &mut Vec<Reference>,
@@ -12785,13 +16152,15 @@ fn extract_routes<'a>(
             let Some(args) = call.child_by_field_name("arguments") else {
                 return;
             };
-            let Some(arg0) = args.named_child(0) else {
+            let pos = py_positional_args(args);
+            let route_arg = pos
+                .first()
+                .copied()
+                .or_else(|| py_kwarg_value(args, &["path", "rule"], source));
+            let Some(raw_route) = route_arg.and_then(|a| route_literal(a, source)) else {
                 return;
             };
-            let Some(raw_route) = route_literal(arg0, source) else {
-                return;
-            };
-            let prefix = prefixes.get(obj).map(String::as_str).unwrap_or("");
+            let prefix = prefixes.server.get(obj).map(String::as_str).unwrap_or("");
             let Some(normalized) = join_route_paths(prefix, raw_route) else {
                 return;
             };
@@ -12807,25 +16176,7 @@ fn extract_routes<'a>(
             if let Some(m) = direct_method {
                 push_server_route(Some(m), normalized, handler_id, routes, seen_routes);
             } else {
-                let mut methods = Vec::new();
-                let mut acur = args.walk();
-                for arg in args.named_children(&mut acur) {
-                    if arg.kind() == "keyword_argument"
-                        && arg
-                            .child_by_field_name("name")
-                            .is_some_and(|n| text(n, source) == "methods")
-                        && let Some(val) = arg.child_by_field_name("value")
-                    {
-                        let mut vcur = val.walk();
-                        for item in val.named_children(&mut vcur) {
-                            if let Some(lit) = route_literal(item, source)
-                                && let Some(m) = HttpMethod::parse(lit)
-                            {
-                                methods.push(m);
-                            }
-                        }
-                    }
-                }
+                let methods = py_extract_methods_kwarg(args, source);
                 if methods.is_empty() {
                     push_server_route(None, normalized, handler_id, routes, seen_routes);
                 } else {
@@ -12841,6 +16192,222 @@ fn extract_routes<'a>(
                 }
             }
         }
+        Grammar::Python if node.kind() == "call" => {
+            // Skip calls that are the direct child of a decorator (already handled above).
+            if node.parent().is_some_and(|p| p.kind() == "decorator") {
+                return;
+            }
+            let Some(func) = node.child_by_field_name("function") else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let callee = text(func, source);
+            let pos = py_positional_args(args);
+
+            // 1. Python HTTP clients: `httpx.get/post/request`, `requests.get/post/request`,
+            //    and same-file `httpx.Client` / `httpx.AsyncClient` / `requests.Session` instances.
+            if let Some((obj, method_name)) = callee.rsplit_once('.') {
+                let is_stdlib_client = matches!(obj, "httpx" | "requests");
+                let client_base = prefixes.client.get(obj).map(String::as_str);
+                let typed_client = (!is_stdlib_client && client_base.is_none())
+                    .then(|| {
+                        let FileTypeEnv::Python(py_env) = type_env else {
+                            return None;
+                        };
+                        let obj_node = func.child_by_field_name("object")?;
+                        let py_ctx = PyCtx {
+                            source,
+                            imported_qualifiers,
+                            env: py_env,
+                        };
+                        let ty = py_expr_type(obj_node, node, py_ctx, MAX_RECEIVER_DEPTH)?;
+                        let named = ty.as_named()?;
+                        let short = named.rsplit('.').next().unwrap_or(named);
+                        matches!(short, "Client" | "AsyncClient" | "Session").then_some("")
+                    })
+                    .flatten();
+                if is_stdlib_client || client_base.is_some() || typed_client.is_some() {
+                    let base = client_base.unwrap_or("");
+                    if method_name == "request" {
+                        let method_node = pos
+                            .first()
+                            .copied()
+                            .or_else(|| py_kwarg_value(args, &["method"], source));
+                        let url_node = pos
+                            .get(1)
+                            .copied()
+                            .or_else(|| py_kwarg_value(args, &["url"], source));
+                        if let Some(un) = url_node
+                            && let Some(path) = py_route_url_with_base(base, un, source)
+                        {
+                            let method = method_node
+                                .and_then(|m| route_literal(m, source))
+                                .and_then(HttpMethod::parse);
+                            push_client_route(
+                                method,
+                                path,
+                                parent_symbol(def_spans, node.byte_range()),
+                                un.start_position().row + 1,
+                                references,
+                                seen_refs,
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(m) = HttpMethod::parse(method_name) {
+                        let url_node = pos
+                            .first()
+                            .copied()
+                            .or_else(|| py_kwarg_value(args, &["url"], source));
+                        if let Some(un) = url_node
+                            && let Some(path) = py_route_url_with_base(base, un, source)
+                        {
+                            push_client_route(
+                                Some(m),
+                                path,
+                                parent_symbol(def_spans, node.byte_range()),
+                                un.start_position().row + 1,
+                                references,
+                                seen_refs,
+                            );
+                        }
+                        return;
+                    }
+                }
+                // FastAPI `app.add_api_route("/path", handler, methods=[...])` &
+                // Flask `app.add_url_rule("/path", view_func=handler, methods=[...])`.
+                if matches!(method_name, "add_api_route" | "add_url_rule")
+                    && let Some(raw_route) = pos
+                        .first()
+                        .copied()
+                        .or_else(|| py_kwarg_value(args, &["path", "rule"], source))
+                        .and_then(|a| route_literal(a, source))
+                {
+                    let view_node = py_kwarg_value(args, &["endpoint", "view_func"], source)
+                        .or_else(|| pos.get(1).copied());
+                    let prefix = prefixes.server.get(obj).map(String::as_str).unwrap_or("");
+                    if let (Some(vn), Some(normalized)) =
+                        (view_node, join_route_paths(prefix, raw_route))
+                        && let Some(handler_id) = py_django_or_starlette_handler(
+                            vn,
+                            node,
+                            source,
+                            definitions,
+                            def_spans,
+                            references,
+                            seen_refs,
+                        )
+                    {
+                        let methods = py_extract_methods_kwarg(args, source);
+                        if methods.is_empty() {
+                            push_server_route(None, normalized, handler_id, routes, seen_routes);
+                        } else {
+                            for m in methods {
+                                push_server_route(
+                                    Some(m),
+                                    normalized.clone(),
+                                    handler_id,
+                                    routes,
+                                    seen_routes,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // 2. Django `path("api/orders/<int:id>/", views.order_detail)` & `re_path(...)`
+            let is_django_path =
+                matches!(callee, "path" | "urls.path") || callee.ends_with(".urls.path");
+            let is_django_re_path =
+                matches!(callee, "re_path" | "urls.re_path") || callee.ends_with(".urls.re_path");
+            if is_django_path || is_django_re_path {
+                let route_arg = pos
+                    .first()
+                    .copied()
+                    .or_else(|| py_kwarg_value(args, &["route"], source));
+                let view_arg = pos
+                    .get(1)
+                    .copied()
+                    .or_else(|| py_kwarg_value(args, &["view"], source));
+                let (Some(rarg), Some(varg)) = (route_arg, view_arg) else {
+                    return;
+                };
+                let Some(raw_route) = route_literal(rarg, source) else {
+                    return;
+                };
+                let cleaned = if is_django_re_path {
+                    normalize_django_re_path(raw_route)
+                } else {
+                    raw_route.to_owned()
+                };
+                let prefix = py_enclosing_assignment(node, source)
+                    .and_then(|(_, var)| prefixes.server.get(var))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let Some(normalized) = join_route_paths(prefix, &cleaned) else {
+                    return;
+                };
+                if let Some(handler_id) = py_django_or_starlette_handler(
+                    varg,
+                    node,
+                    source,
+                    definitions,
+                    def_spans,
+                    references,
+                    seen_refs,
+                ) {
+                    push_server_route(None, normalized, handler_id, routes, seen_routes);
+                }
+                return;
+            }
+
+            // 3. Starlette `Route("/api/orders/{id}", endpoint=get_order, methods=["GET"])`
+            if callee == "Route" || callee.ends_with(".Route") {
+                let route_arg = pos
+                    .first()
+                    .copied()
+                    .or_else(|| py_kwarg_value(args, &["path"], source));
+                let view_arg =
+                    py_kwarg_value(args, &["endpoint"], source).or_else(|| pos.get(1).copied());
+                let (Some(rarg), Some(varg)) = (route_arg, view_arg) else {
+                    return;
+                };
+                let Some(raw_route) = route_literal(rarg, source) else {
+                    return;
+                };
+                let Some(normalized) = join_route_paths("", raw_route) else {
+                    return;
+                };
+                if let Some(handler_id) = py_django_or_starlette_handler(
+                    varg,
+                    node,
+                    source,
+                    definitions,
+                    def_spans,
+                    references,
+                    seen_refs,
+                ) {
+                    let methods = py_extract_methods_kwarg(args, source);
+                    if methods.is_empty() {
+                        push_server_route(None, normalized, handler_id, routes, seen_routes);
+                    } else {
+                        for m in methods {
+                            push_server_route(
+                                Some(m),
+                                normalized.clone(),
+                                handler_id,
+                                routes,
+                                seen_routes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Grammar::JavaScript if node.kind() == "call_expression" => {
             let Some(func) = node.child_by_field_name("function") else {
                 return;
@@ -12851,7 +16418,20 @@ fn extract_routes<'a>(
             let mut acur = args.walk();
             let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
             let callee = text(func, source);
-            if callee == "fetch" {
+
+            // 1. Direct fetch-like clients: `fetch`, `window.fetch`, `globalThis.fetch`,
+            //    `$fetch`, `$fetch.raw`, `$fetch.native`, `ofetch`, `ky(url, opts)`.
+            if matches!(
+                callee,
+                "fetch"
+                    | "window.fetch"
+                    | "globalThis.fetch"
+                    | "$fetch"
+                    | "$fetch.raw"
+                    | "$fetch.native"
+                    | "ofetch"
+                    | "ky"
+            ) {
                 let Some(&arg0) = arg_nodes.first() else {
                     return;
                 };
@@ -12869,66 +16449,278 @@ fn extract_routes<'a>(
                 );
                 return;
             }
-            if let Some(rest) = callee.strip_prefix("axios.") {
-                if rest == "request" {
-                    if let Some(&arg0) = arg_nodes.first()
-                        && arg0.kind() == "object"
-                    {
-                        let mut url_node = None;
-                        let mut method = None;
-                        let mut ocur = arg0.walk();
-                        for entry in arg0.named_children(&mut ocur) {
-                            if entry.kind() == "pair"
-                                && let Some(k) = entry.child_by_field_name("key")
-                                && let Some(v) = entry.child_by_field_name("value")
-                            {
-                                let kstr = text(k, source);
-                                let kclean = literal(kstr).unwrap_or(kstr);
-                                if kclean == "url" {
-                                    url_node = Some(v);
-                                } else if kclean == "method" {
-                                    method = route_literal(v, source).and_then(HttpMethod::parse);
-                                }
+            // Direct `axios(url, opts)` or `axios({ url, method })`
+            if callee == "axios" {
+                let Some(&arg0) = arg_nodes.first() else {
+                    return;
+                };
+                if arg0.kind() == "object" {
+                    let mut url_node = None;
+                    let mut method = None;
+                    let mut ocur = arg0.walk();
+                    for entry in arg0.named_children(&mut ocur) {
+                        if entry.kind() == "pair"
+                            && let Some(k) = entry.child_by_field_name("key")
+                            && let Some(v) = entry.child_by_field_name("value")
+                        {
+                            let kstr = text(k, source);
+                            let kclean = literal(kstr).unwrap_or(kstr);
+                            if kclean == "url" {
+                                url_node = Some(v);
+                            } else if kclean == "method" {
+                                method = route_literal(v, source).and_then(HttpMethod::parse);
                             }
                         }
-                        if let Some(un) = url_node
-                            && let Some(path) = js_route_url_template(un, source)
+                    }
+                    if let Some(un) = url_node
+                        && let Some(path) = js_route_url_template(un, source)
+                    {
+                        push_client_route(
+                            method.or(Some(HttpMethod::Get)),
+                            path,
+                            parent_symbol(def_spans, node.byte_range()),
+                            un.start_position().row + 1,
+                            references,
+                            seen_refs,
+                        );
+                    }
+                } else if let Some(path) = js_route_url_template(arg0, source) {
+                    let method = js_fetch_method(node, source);
+                    push_client_route(
+                        method,
+                        path,
+                        parent_symbol(def_spans, node.byte_range()),
+                        arg0.start_position().row + 1,
+                        references,
+                        seen_refs,
+                    );
+                }
+                return;
+            }
+            // Client instance direct call: `const api = $fetch.create({ baseURL: '/api' }); api('/orders', { method: 'POST' })`
+            if func.kind() == "identifier"
+                && let Some(base) = prefixes.client.get(callee)
+            {
+                let Some(&arg0) = arg_nodes.first() else {
+                    return;
+                };
+                if let Some(path) = js_route_url_with_base(base, arg0, source) {
+                    let method = js_fetch_method(node, source);
+                    push_client_route(
+                        method,
+                        path,
+                        parent_symbol(def_spans, node.byte_range()),
+                        arg0.start_position().row + 1,
+                        references,
+                        seen_refs,
+                    );
+                }
+                return;
+            }
+            // Member client calls: `axios.*`, `ky.*`, and `axios.create` / `ky.create` / `$fetch.create` instances.
+            if func.kind() == "member_expression"
+                && let Some(obj) = func.child_by_field_name("object")
+                && obj.kind() == "identifier"
+                && let Some(prop) = func.child_by_field_name("property")
+            {
+                let obj_name = text(obj, source);
+                let prop_name = text(prop, source);
+                let client_base = if matches!(obj_name, "axios" | "ky") {
+                    Some("")
+                } else {
+                    prefixes.client.get(obj_name).map(String::as_str)
+                };
+                if let Some(base) = client_base {
+                    if prop_name == "request" {
+                        if let Some(&arg0) = arg_nodes.first()
+                            && arg0.kind() == "object"
                         {
-                            push_client_route(
-                                method,
-                                path,
-                                parent_symbol(def_spans, node.byte_range()),
-                                un.start_position().row + 1,
-                                references,
-                                seen_refs,
+                            let mut url_node = None;
+                            let mut method = None;
+                            let mut ocur = arg0.walk();
+                            for entry in arg0.named_children(&mut ocur) {
+                                if entry.kind() == "pair"
+                                    && let Some(k) = entry.child_by_field_name("key")
+                                    && let Some(v) = entry.child_by_field_name("value")
+                                {
+                                    let kstr = text(k, source);
+                                    let kclean = literal(kstr).unwrap_or(kstr);
+                                    if kclean == "url" {
+                                        url_node = Some(v);
+                                    } else if kclean == "method" {
+                                        method =
+                                            route_literal(v, source).and_then(HttpMethod::parse);
+                                    }
+                                }
+                            }
+                            if let Some(un) = url_node
+                                && let Some(path) = js_route_url_with_base(base, un, source)
+                            {
+                                push_client_route(
+                                    method,
+                                    path,
+                                    parent_symbol(def_spans, node.byte_range()),
+                                    un.start_position().row + 1,
+                                    references,
+                                    seen_refs,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(method) = HttpMethod::parse(prop_name)
+                        && let Some(&arg0) = arg_nodes.first()
+                        && let Some(path) = js_route_url_with_base(base, arg0, source)
+                    {
+                        push_client_route(
+                            Some(method),
+                            path,
+                            parent_symbol(def_spans, node.byte_range()),
+                            arg0.start_position().row + 1,
+                            references,
+                            seen_refs,
+                        );
+                    }
+                    return;
+                }
+            }
+
+            // 2. Express / Fastify / Hono / Elysia server routes:
+            if func.kind() == "member_expression"
+                && let Some(prop) = func.child_by_field_name("property")
+            {
+                let prop_name = text(prop, source);
+                let FileTypeEnv::JsTs(js_env) = type_env else {
+                    return;
+                };
+                let js_ctx = JsCtx {
+                    source,
+                    imported_qualifiers,
+                    env: js_env,
+                };
+                let chain_pfx = func
+                    .child_by_field_name("object")
+                    .map(|o| js_chain_prefix(o, prefixes, source))
+                    .unwrap_or_default();
+                let block_pfx = js_enclosing_route_prefix(node, prefixes, source);
+                let prefix = if block_pfx.is_empty() {
+                    chain_pfx
+                } else if chain_pfx.is_empty() {
+                    block_pfx
+                } else {
+                    join_route_paths(&block_pfx, &chain_pfx).unwrap_or(chain_pfx)
+                };
+
+                // Fastify `fastify.route({ method: 'GET' | ['GET', 'POST'], url: '/api/...', handler })`
+                if prop_name == "route" && arg_nodes.len() == 1 && arg_nodes[0].kind() == "object" {
+                    let obj = arg_nodes[0];
+                    let mut url_lit = None;
+                    let mut methods = Vec::new();
+                    let mut handler_node = None;
+                    let mut ocur = obj.walk();
+                    for entry in obj.named_children(&mut ocur) {
+                        if entry.kind() == "pair"
+                            && let Some(k) = entry.child_by_field_name("key")
+                            && let Some(v) = entry.child_by_field_name("value")
+                        {
+                            let kstr = text(k, source);
+                            let kclean = literal(kstr).unwrap_or(kstr);
+                            match kclean {
+                                "url" | "path" => url_lit = route_literal(v, source),
+                                "handler" => handler_node = Some(v),
+                                "method" => {
+                                    if let Some(m) =
+                                        route_literal(v, source).and_then(HttpMethod::parse)
+                                    {
+                                        methods.push(m);
+                                    } else if v.kind() == "array" {
+                                        let mut vcur = v.walk();
+                                        for item in v.named_children(&mut vcur) {
+                                            if let Some(m) = route_literal(item, source)
+                                                .and_then(HttpMethod::parse)
+                                            {
+                                                methods.push(m);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if entry.kind() == "shorthand_property_identifier"
+                            && text(entry, source) == "handler"
+                        {
+                            handler_node = Some(entry);
+                        }
+                    }
+                    if let (Some(raw_route), Some(hnode)) = (url_lit, handler_node)
+                        && (raw_route.starts_with('/') || !prefix.is_empty())
+                        && let Some(handler_id) =
+                            js_handler_id(hnode, node, js_ctx, definitions, def_spans, false)
+                        && let Some(normalized) = join_route_paths(&prefix, raw_route)
+                    {
+                        if methods.is_empty() {
+                            push_server_route(None, normalized, handler_id, routes, seen_routes);
+                        } else {
+                            for m in methods {
+                                push_server_route(
+                                    Some(m),
+                                    normalized.clone(),
+                                    handler_id,
+                                    routes,
+                                    seen_routes,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Hono `app.on('GET', '/api/orders/:id', handler)` or `app.on(['GET', 'POST'], '/api/orders', handler)`
+                if prop_name == "on" && arg_nodes.len() >= 3 {
+                    let mut methods = Vec::new();
+                    if let Some(m) = route_literal(arg_nodes[0], source).and_then(HttpMethod::parse)
+                    {
+                        methods.push(m);
+                    } else if arg_nodes[0].kind() == "array" {
+                        let mut mcur = arg_nodes[0].walk();
+                        for item in arg_nodes[0].named_children(&mut mcur) {
+                            if let Some(m) = route_literal(item, source).and_then(HttpMethod::parse)
+                            {
+                                methods.push(m);
+                            }
+                        }
+                    }
+                    if !methods.is_empty()
+                        && let Some(raw_route) = route_literal(arg_nodes[1], source)
+                        && (raw_route.starts_with('/') || !prefix.is_empty())
+                        && let Some(handler_id) = js_handler_id(
+                            *arg_nodes.last().unwrap(),
+                            node,
+                            js_ctx,
+                            definitions,
+                            def_spans,
+                            false,
+                        )
+                        && let Some(normalized) = join_route_paths(&prefix, raw_route)
+                    {
+                        for m in methods {
+                            push_server_route(
+                                Some(m),
+                                normalized.clone(),
+                                handler_id,
+                                routes,
+                                seen_routes,
                             );
                         }
                     }
                     return;
                 }
-                let Some(&arg0) = arg_nodes.first() else {
+
+                // Standard `app.get('/api/...', handler)` / Fastify `fastify.get('/api/...', opts, handler)`
+                // / Elysia `app.post('/api/...', handler, { body: ... })`.
+                if arg_nodes.len() < 2 {
                     return;
-                };
-                let Some(path) = js_route_url_template(arg0, source) else {
-                    return;
-                };
-                let method = HttpMethod::parse(rest);
-                push_client_route(
-                    method,
-                    path,
-                    parent_symbol(def_spans, node.byte_range()),
-                    arg0.start_position().row + 1,
-                    references,
-                    seen_refs,
-                );
-                return;
-            }
-            // Express / Fastify / Hono server routes: `app.get('/api/...', handler)`
-            if func.kind() == "member_expression"
-                && arg_nodes.len() >= 2
-                && let Some(prop) = func.child_by_field_name("property")
-            {
-                let prop_name = text(prop, source);
+                }
                 let method_opt = if prop_name == "all" {
                     Some(None)
                 } else {
@@ -12940,30 +16732,30 @@ fn extract_routes<'a>(
                 let Some(raw_route) = route_literal(arg_nodes[0], source) else {
                     return;
                 };
-                if !raw_route.starts_with('/') {
+                if !raw_route.starts_with('/') && prefix.is_empty() {
                     return;
                 }
                 let last_arg = *arg_nodes.last().unwrap();
-                let FileTypeEnv::JsTs(js_env) = type_env else {
+                let handler_id = js_handler_id(
+                    last_arg,
+                    node,
+                    js_ctx,
+                    definitions,
+                    def_spans,
+                    false,
+                )
+                .or_else(|| {
+                    // Elysia 3rd-arg schema/hook object: `app.post('/orders', createOrder, { body })`.
+                    (last_arg.kind() == "object" && arg_nodes.len() >= 3)
+                        .then(|| {
+                            js_handler_id(arg_nodes[1], node, js_ctx, definitions, def_spans, true)
+                        })
+                        .flatten()
+                });
+                let Some(handler_id) = handler_id else {
                     return;
                 };
-                let js_ctx = JsCtx {
-                    source,
-                    imported_qualifiers,
-                    env: js_env,
-                };
-                let Some(handler_id) =
-                    js_handler_id(last_arg, node, js_ctx, definitions, def_spans)
-                else {
-                    return;
-                };
-                let prefix = func
-                    .child_by_field_name("object")
-                    .filter(|o| o.kind() == "identifier")
-                    .and_then(|o| prefixes.get(text(o, source)))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if let Some(normalized) = join_route_paths(prefix, raw_route) {
+                if let Some(normalized) = join_route_paths(&prefix, raw_route) {
                     push_server_route(method, normalized, handler_id, routes, seen_routes);
                 }
             }
@@ -13022,46 +16814,129 @@ fn extract_routes<'a>(
             };
             let mut acur = args.walk();
             let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+
+            // Go `net/http` client calls: `http.Get`, `http.Post`, `http.Head`,
+            // `http.NewRequest`, `http.NewRequestWithContext`.
+            if sel
+                .child_by_field_name("operand")
+                .is_some_and(|o| o.kind() == "identifier" && text(o, source) == "http")
+            {
+                if matches!(method_name, "Get" | "Post" | "Head")
+                    && let Some(&arg0) = arg_nodes.first()
+                    && let Some(raw) = route_literal(arg0, source)
+                    && let Some(path) = normalize_route_template(raw)
+                {
+                    push_client_route(
+                        HttpMethod::parse(method_name),
+                        path,
+                        parent_symbol(def_spans, node.byte_range()),
+                        arg0.start_position().row + 1,
+                        references,
+                        seen_refs,
+                    );
+                    return;
+                }
+                if method_name == "NewRequest" && arg_nodes.len() >= 2 {
+                    if let Some(raw) = route_literal(arg_nodes[1], source)
+                        && let Some(path) = normalize_route_template(raw)
+                    {
+                        let method =
+                            route_literal(arg_nodes[0], source).and_then(HttpMethod::parse);
+                        push_client_route(
+                            method,
+                            path,
+                            parent_symbol(def_spans, node.byte_range()),
+                            arg_nodes[1].start_position().row + 1,
+                            references,
+                            seen_refs,
+                        );
+                    }
+                    return;
+                }
+                if method_name == "NewRequestWithContext" && arg_nodes.len() >= 3 {
+                    if let Some(raw) = route_literal(arg_nodes[2], source)
+                        && let Some(path) = normalize_route_template(raw)
+                    {
+                        let method =
+                            route_literal(arg_nodes[1], source).and_then(HttpMethod::parse);
+                        push_client_route(
+                            method,
+                            path,
+                            parent_symbol(def_spans, node.byte_range()),
+                            arg_nodes[2].start_position().row + 1,
+                            references,
+                            seen_refs,
+                        );
+                    }
+                    return;
+                }
+            }
+
             if arg_nodes.len() < 2 {
                 return;
             }
-            let Some(raw_pattern) = route_literal(arg_nodes[0], source) else {
-                return;
-            };
             let last_arg = *arg_nodes.last().unwrap();
-            let (method, raw_path) = if matches!(method_name, "HandleFunc" | "Handle") {
-                // Go 1.22+ `net/http` supports `"GET /api/orders/{id}"` patterns.
-                if let Some((verb, rest)) = raw_pattern.trim().split_once(' ')
+            // 3-arg explicit-method registrations: Gin `r.Handle("GET", "/path", h)`,
+            // Echo/Fiber `e.Add("GET", "/path", h)`, Chi `r.Method("GET", "/path", h)` / `r.MethodFunc`.
+            let (method, raw_path) =
+                if matches!(method_name, "Handle" | "Add" | "Method" | "MethodFunc")
+                    && arg_nodes.len() >= 3
+                    && let Some(verb) = route_literal(arg_nodes[0], source)
                     && let Some(m) = HttpMethod::parse(verb)
+                    && let Some(path_lit) = route_literal(arg_nodes[1], source)
                 {
-                    (Some(m), rest.trim())
+                    (Some(m), path_lit)
                 } else {
-                    (None, raw_pattern)
-                }
-            } else if method_name == "Any" {
-                (None, raw_pattern)
-            } else if matches!(
-                method_name,
-                "GET"
-                    | "POST"
-                    | "PUT"
-                    | "PATCH"
-                    | "DELETE"
-                    | "HEAD"
-                    | "OPTIONS"
-                    | "Get"
-                    | "Post"
-                    | "Put"
-                    | "Patch"
-                    | "Delete"
-                    | "Head"
-                    | "Options"
-            ) {
-                (HttpMethod::parse(method_name), raw_pattern)
+                    let Some(raw_pattern) = route_literal(arg_nodes[0], source) else {
+                        return;
+                    };
+                    if matches!(method_name, "HandleFunc" | "Handle") {
+                        // Go 1.22+ `net/http` supports `"GET /api/orders/{id}"` patterns.
+                        if let Some((verb, rest)) =
+                            raw_pattern.trim().split_once(char::is_whitespace)
+                            && let Some(m) = HttpMethod::parse(verb)
+                        {
+                            (Some(m), rest.trim())
+                        } else {
+                            (None, raw_pattern)
+                        }
+                    } else if matches!(method_name, "Any" | "All") {
+                        (None, raw_pattern)
+                    } else if matches!(
+                        method_name,
+                        "GET"
+                            | "POST"
+                            | "PUT"
+                            | "PATCH"
+                            | "DELETE"
+                            | "HEAD"
+                            | "OPTIONS"
+                            | "Get"
+                            | "Post"
+                            | "Put"
+                            | "Patch"
+                            | "Delete"
+                            | "Head"
+                            | "Options"
+                    ) {
+                        (HttpMethod::parse(method_name), raw_pattern)
+                    } else {
+                        return;
+                    }
+                };
+            let var_prefix = sel
+                .child_by_field_name("operand")
+                .map(|o| go_chain_prefix(o, prefixes, source))
+                .unwrap_or_default();
+            let block_prefix = go_enclosing_route_prefix(node, prefixes, source);
+            let combined_prefix = if block_prefix.is_empty() {
+                var_prefix
+            } else if var_prefix.is_empty() {
+                block_prefix
             } else {
-                return;
+                join_route_paths(&block_prefix, &var_prefix).unwrap_or(var_prefix)
             };
-            if !raw_path.starts_with('/') {
+            if !raw_path.starts_with('/') && combined_prefix.is_empty() {
                 return;
             }
             let FileTypeEnv::Go(go_env) = type_env else {
@@ -13075,20 +16950,6 @@ fn extract_routes<'a>(
             let Some(handler_id) = go_handler_id(last_arg, node, go_ctx, definitions, def_spans)
             else {
                 return;
-            };
-            let var_prefix = sel
-                .child_by_field_name("operand")
-                .filter(|o| o.kind() == "identifier")
-                .and_then(|o| prefixes.get(text(o, source)))
-                .map(String::as_str)
-                .unwrap_or("");
-            let block_prefix = go_enclosing_route_prefix(node, source);
-            let combined_prefix = if var_prefix.is_empty() {
-                block_prefix
-            } else if block_prefix.is_empty() {
-                var_prefix.to_owned()
-            } else {
-                join_route_paths(var_prefix, &block_prefix).unwrap_or(block_prefix)
             };
             if let Some(normalized) = join_route_paths(&combined_prefix, raw_path) {
                 push_server_route(method, normalized, handler_id, routes, seen_routes);
@@ -13106,6 +16967,8 @@ fn extract_routes<'a>(
                 return;
             };
             let class_prefix = java_spring_class_prefix(node, source);
+            let mut jaxrs_methods = Vec::new();
+            let mut jaxrs_sub: Option<&str> = None;
             let mut acur = mods.walk();
             for ann in mods.named_children(&mut acur) {
                 if !matches!(ann.kind(), "annotation" | "marker_annotation") {
@@ -13116,6 +16979,20 @@ fn extract_routes<'a>(
                 };
                 let raw_name = text(name_node, source);
                 let short = raw_name.rsplit('.').next().unwrap_or(raw_name);
+                // JAX-RS `@Path` + `@GET`/`@POST`/etc.
+                if short == "Path" && ann.kind() == "annotation" {
+                    let (p, _) = java_annotation_route_args(ann, source);
+                    jaxrs_sub = p;
+                    continue;
+                }
+                if matches!(
+                    short,
+                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                ) && let Some(m) = HttpMethod::parse(short)
+                {
+                    jaxrs_methods.push(m);
+                    continue;
+                }
                 let direct_method = match short {
                     "GetMapping" => Some(HttpMethod::Get),
                     "PostMapping" => Some(HttpMethod::Post),
@@ -13147,6 +17024,13 @@ fn extract_routes<'a>(
                             seen_routes,
                         );
                     }
+                }
+            }
+            if !jaxrs_methods.is_empty()
+                && let Some(normalized) = join_route_paths(&class_prefix, jaxrs_sub.unwrap_or(""))
+            {
+                for m in jaxrs_methods {
+                    push_server_route(Some(m), normalized.clone(), handler_id, routes, seen_routes);
                 }
             }
         }
@@ -13200,6 +17084,190 @@ fn extract_routes<'a>(
                 if let Some(path) = normalized {
                     push_server_route(Some(m), path, handler_id, routes, seen_routes);
                 }
+            }
+        }
+        Grammar::CSharp if node.kind() == "invocation_expression" => {
+            // ASP.NET Minimal API: `app.MapGet("/api/orders/{id}", GetOrder)` / `api.MapPost(...)`.
+            let Some(ma) = node
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "member_access_expression")
+            else {
+                return;
+            };
+            let Some(mname) = ma.child_by_field_name("name").map(|n| text(n, source)) else {
+                return;
+            };
+            let Some(verb) = mname.strip_prefix("Map") else {
+                return;
+            };
+            let Some(method) = HttpMethod::parse(verb) else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let mut acur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+            if arg_nodes.len() < 2 {
+                return;
+            }
+            let Some(raw_route) = csharp_arg_literal(arg_nodes[0], source) else {
+                return;
+            };
+            let prefix = ma
+                .child_by_field_name("expression")
+                .filter(|e| e.kind() == "identifier")
+                .and_then(|e| prefixes.server.get(text(e, source)))
+                .map(String::as_str)
+                .unwrap_or("");
+            if !raw_route.starts_with('/') && prefix.is_empty() {
+                return;
+            }
+            let handler_expr = arg_nodes[1].named_child(0).unwrap_or(arg_nodes[1]);
+            let handler_id = match handler_expr.kind() {
+                "identifier" => find_local_handler_def(definitions, text(handler_expr, source))
+                    .or_else(|| parent_symbol(def_spans, node.byte_range())),
+                _ => parent_symbol(def_spans, node.byte_range()),
+            };
+            if let (Some(hid), Some(normalized)) = (handler_id, join_route_paths(prefix, raw_route))
+            {
+                push_server_route(Some(method), normalized, hid, routes, seen_routes);
+            }
+        }
+        Grammar::Php if node.kind() == "method_declaration" => {
+            // Symfony PHP 8 `#[Route('/api/orders/{id}', methods: ['GET'])]`
+            let Some(attrs) = node.child_by_field_name("attributes") else {
+                return;
+            };
+            let Some(handler_id) = parent_symbol(def_spans, node.byte_range()) else {
+                return;
+            };
+            let class_prefix = php_class_route_prefix(node, source);
+            walk(attrs, |n| {
+                if n.kind() != "attribute" {
+                    return;
+                }
+                let Some((sub, methods)) = php_route_attr_info(n, source) else {
+                    return;
+                };
+                let Some(normalized) = join_route_paths(&class_prefix, sub.unwrap_or("")) else {
+                    return;
+                };
+                if methods.is_empty() {
+                    push_server_route(None, normalized, handler_id, routes, seen_routes);
+                } else {
+                    for m in methods {
+                        push_server_route(
+                            Some(m),
+                            normalized.clone(),
+                            handler_id,
+                            routes,
+                            seen_routes,
+                        );
+                    }
+                }
+            });
+        }
+        Grammar::Php if node.kind() == "scoped_call_expression" => {
+            // Laravel `Route::get('/api/orders/{id}', [OrderController::class, 'show'])`
+            let Some(scope) = node.child_by_field_name("scope") else {
+                return;
+            };
+            if scope.kind() != "name" || text(scope, source) != "Route" {
+                return;
+            }
+            let Some(mname) = node.child_by_field_name("name").map(|n| text(n, source)) else {
+                return;
+            };
+            let method_opt = if mname == "any" {
+                Some(None)
+            } else {
+                HttpMethod::parse(mname).map(Some)
+            };
+            let Some(method) = method_opt else {
+                return;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            let mut acur = args.walk();
+            let arg_nodes: Vec<Node<'_>> = args.named_children(&mut acur).collect();
+            if arg_nodes.len() < 2 {
+                return;
+            }
+            let mut a0cur = arg_nodes[0].walk();
+            let Some(raw_route) = arg_nodes[0]
+                .named_children(&mut a0cur)
+                .find_map(|c| route_literal(c, source))
+                .or_else(|| route_literal(arg_nodes[0], source))
+            else {
+                return;
+            };
+            let prefix = php_enclosing_laravel_prefix(node, source);
+            let Some(normalized) = join_route_paths(&prefix, raw_route) else {
+                return;
+            };
+            let mut handler_id = None;
+            // Check `[OrderController::class, 'show']` array handler in same file.
+            let mut a1cur = arg_nodes[1].walk();
+            let handler_val = arg_nodes[1]
+                .named_children(&mut a1cur)
+                .next()
+                .unwrap_or(arg_nodes[1]);
+            if handler_val.kind() == "array_creation_expression" {
+                let mut cls = None;
+                let mut meth = None;
+                walk(handler_val, |ch| {
+                    if ch.kind() == "class_constant_access_expression"
+                        && let Some(first) = ch.named_child(0)
+                    {
+                        let raw_cls = text(first, source);
+                        cls = Some(raw_cls.rsplit('\\').next().unwrap_or(raw_cls));
+                    } else if let Some(lit) = route_literal(ch, source) {
+                        meth = Some(lit);
+                    }
+                });
+                if let (Some(c), Some(m)) = (cls, meth) {
+                    handler_id = find_member_handler_def(definitions, c, m);
+                }
+            }
+            let Some(hid) = handler_id.or_else(|| parent_symbol(def_spans, node.byte_range()))
+            else {
+                return;
+            };
+            push_server_route(method, normalized, hid, routes, seen_routes);
+        }
+        Grammar::Ruby if node.kind() == "call" => {
+            // Sinatra / Grape `get '/api/orders/:id' do ... end` inside a class/module/method.
+            if node.child_by_field_name("receiver").is_some() {
+                return;
+            }
+            let Some(mname) = node.child_by_field_name("method").map(|m| text(m, source)) else {
+                return;
+            };
+            let Some(method) = HttpMethod::parse(mname) else {
+                return;
+            };
+            if node.child_by_field_name("block").is_none() {
+                return;
+            }
+            let Some(arg0) = node
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+            else {
+                return;
+            };
+            let Some(raw_route) = route_literal(arg0, source) else {
+                return;
+            };
+            if !raw_route.starts_with('/') {
+                return;
+            }
+            let Some(handler_id) = parent_symbol(def_spans, node.byte_range()) else {
+                return;
+            };
+            if let Some(normalized) = normalize_route_template(raw_route) {
+                push_server_route(Some(method), normalized, handler_id, routes, seen_routes);
             }
         }
         _ => {}
@@ -13731,9 +17799,121 @@ fn collect_module_imports(
                 line,
                 bindings: BTreeMap::new(),
                 reexport: false,
-                wildcard: false,
+                wildcard: true,
                 namespace: None,
             });
+        }
+    } else if grammar == Grammar::Zig {
+        if kind == "variable_declaration"
+            && let Some((vname, _, Some(init), is_pub)) = zig_var_decl_parts(node, source)
+            && let Some((path, member)) = zig_extract_import_expr(init, source)
+        {
+            let mut bindings = BTreeMap::new();
+            let namespace = if let Some(member_name) = member {
+                bindings.insert(vname.to_owned(), member_name.to_owned());
+                None
+            } else {
+                Some(vname.to_owned())
+            };
+            out.push(Import {
+                path: path.to_owned(),
+                line,
+                bindings,
+                reexport: is_pub,
+                wildcard: false,
+                namespace,
+            });
+        } else if kind == "using_namespace_declaration" {
+            let mut cur = node.walk();
+            let mut is_pub = false;
+            let mut expr = None;
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "pub" {
+                    is_pub = true;
+                } else if ch.is_named() {
+                    expr = Some(ch);
+                }
+            }
+            if let Some(expr) = expr
+                && let Some((path, None)) = zig_extract_import_expr(expr, source)
+            {
+                out.push(Import {
+                    path: path.to_owned(),
+                    line,
+                    bindings: BTreeMap::new(),
+                    reexport: is_pub,
+                    wildcard: true,
+                    namespace: None,
+                });
+            }
+        } else if kind == "builtin_function"
+            && let Some((path, None)) = zig_extract_import_expr(node, source)
+        {
+            let handled_by_parent = node.parent().is_some_and(|p| {
+                matches!(
+                    p.kind(),
+                    "variable_declaration" | "using_namespace_declaration"
+                ) || (p.kind() == "field_expression"
+                    && p.parent()
+                        .is_some_and(|gp| gp.kind() == "variable_declaration"))
+            });
+            if !handled_by_parent {
+                out.push(Import {
+                    path: path.to_owned(),
+                    line,
+                    bindings: BTreeMap::new(),
+                    reexport: false,
+                    wildcard: false,
+                    namespace: None,
+                });
+            }
+        }
+    } else if grammar == Grammar::Elixir && kind == "call" {
+        if let Some(directive) = elixir_parse_directive(node, source) {
+            match directive {
+                ElixirDirective::Aliases(entries) => {
+                    for (short, full) in entries {
+                        let mut bindings = BTreeMap::new();
+                        bindings.insert(short, full.clone());
+                        out.push(Import {
+                            path: full,
+                            line,
+                            bindings,
+                            reexport: false,
+                            wildcard: false,
+                            namespace: None,
+                        });
+                    }
+                }
+                ElixirDirective::Import {
+                    module,
+                    only,
+                    has_only,
+                } => {
+                    let mut bindings = BTreeMap::new();
+                    for f in only {
+                        bindings.insert(f.clone(), f);
+                    }
+                    out.push(Import {
+                        path: module,
+                        line,
+                        bindings,
+                        reexport: false,
+                        wildcard: !has_only,
+                        namespace: None,
+                    });
+                }
+                ElixirDirective::ModuleRef(module) => {
+                    out.push(Import {
+                        path: module,
+                        line,
+                        bindings: BTreeMap::new(),
+                        reexport: false,
+                        wildcard: false,
+                        namespace: None,
+                    });
+                }
+            }
         }
     } else if grammar == Grammar::Julia
         && kind == "call_expression"
@@ -19098,6 +23278,1062 @@ mod tests {
             let _ = parsers.parse(
                 Grammar::Php,
                 "<?php class A extends B { function f($x) { $a = $a; $a?->m(); parent::m(); (new )->m(); } } class B extends A {}\n",
+            );
+        }
+        let _ = &mut parsers;
+    }
+
+    #[cfg(feature = "lang-core")]
+    #[test]
+    fn cpp_and_c_receivers_smart_ptrs_this_qualified_calls_and_includes() {
+        let mut parsers = Parsers::default();
+        let cpp = concat!(
+            "#include <memory>\n",                                                 // 1
+            "#include <optional>\n",                                               // 2
+            "#include <vector>\n",                                                 // 3
+            "#include \"local/header.hpp\"\n",                                     // 4
+            "#include \"../common/types.h\"\n",                                    // 5
+            "class Client { public: void send() {} };\n",                          // 6
+            "class OrderRepo { public: Client* client; void save() {} };\n",       // 7
+            "class Order { public: void total() {} };\n",                          // 8
+            "class BaseService { public: void base_run() {} };\n",                 // 9
+            "namespace billing {\n",                                               // 10
+            "class OrderService : public BaseService {\n",                         // 11
+            "public:\n",                                                           // 12
+            "  std::unique_ptr<OrderRepo> repo;\n",                                // 13
+            "  OrderRepo* get_repo() { return repo.get(); }\n",                    // 14
+            "  void validate() {}\n",                                              // 15
+            "  void create();\n",                                                  // 16
+            "  static void boot() {}\n",                                           // 17
+            "  template <typename U> void run() {}\n",                             // 18
+            "};\n",                                                                // 19
+            "void helper() {}\n",                                                  // 20
+            "}\n",                                                                 // 21
+            "void billing::OrderService::create() {\n",                            // 22
+            "  this->validate();\n",                                               // 23
+            "  this->base_run();\n",                                               // 24
+            "  repo->save();\n",                                                   // 25
+            "  this->repo->client->send();\n",                                     // 26
+            "}\n",                                                                 // 27
+            "class LocalSvc {\n",                                                  // 28
+            "public:\n",                                                           // 29
+            "  void step() {}\n",                                                  // 30
+            "  void run();\n",                                                     // 31
+            "};\n",                                                                // 32
+            "void LocalSvc::run() {\n",                                            // 33
+            "  this->step();\n",                                                   // 34
+            "}\n",                                                                 // 35
+            "template <typename T> class Box { public: void push(); };\n",         // 36
+            "template <typename T> void Box<T>::push() {}\n",                      // 37
+            "using OrderPtr = std::unique_ptr<billing::OrderService>;\n",          // 38
+            "billing::OrderService& get_service();\n",                             // 39
+            "template <typename T> void generic_fn(T& item) { item.create(); }\n", // 40
+            "void demo(\n",                                                        // 41
+            "  billing::OrderService* param_ptr,\n",                               // 42
+            "  const billing::OrderService& param_ref,\n",                         // 43
+            "  std::weak_ptr<billing::OrderService> wp,\n",                        // 44
+            "  std::optional<billing::OrderService> opt,\n",                       // 45
+            "  std::vector<Order> orders,\n",                                      // 46
+            "  std::vector<std::unique_ptr<billing::OrderService>> svcs,\n",       // 47
+            "  void* raw_void\n",                                                  // 48
+            ") {\n",                                                               // 49
+            "  billing::OrderService svc;\n",                                      // 50
+            "  svc.create();\n",                                                   // 51
+            "  billing::OrderService* p = &svc;\n",                                // 52
+            "  p->create();\n",                                                    // 53
+            "  (*p).create();\n",                                                  // 54
+            "  billing::OrderService& r = svc;\n",                                 // 55
+            "  r.create();\n",                                                     // 56
+            "  (&r)->create();\n",                                                 // 57
+            "  param_ptr->create();\n",                                            // 58
+            "  param_ref.create();\n",                                             // 59
+            "  std::unique_ptr<billing::OrderService> up;\n",                      // 60
+            "  up->create();\n",                                                   // 61
+            "  up.get()->create();\n",                                             // 62
+            "  (*up).create();\n",                                                 // 63
+            "  std::shared_ptr<billing::OrderService> sp;\n",                      // 64
+            "  sp->create();\n",                                                   // 65
+            "  auto mk_u = std::make_unique<billing::OrderService>();\n",          // 66
+            "  mk_u->create();\n",                                                 // 67
+            "  auto mk_u2 = make_unique<billing::OrderService>();\n",              // 68
+            "  mk_u2->create();\n",                                                // 69
+            "  auto mk_s = std::make_shared<billing::OrderService>();\n",          // 70
+            "  mk_s->create();\n",                                                 // 71
+            "  auto mk_s2 = make_shared<billing::OrderService>();\n",              // 72
+            "  mk_s2->create();\n",                                                // 73
+            "  auto* raw_new = new billing::OrderService();\n",                    // 74
+            "  raw_new->create();\n",                                              // 75
+            "  auto moved = std::move(mk_u);\n",                                   // 76
+            "  moved->create();\n",                                                // 77
+            "  auto cast_p = static_cast<billing::OrderService*>(raw_void);\n",    // 78
+            "  cast_p->create();\n",                                               // 79
+            "  OrderPtr aliased;\n",                                               // 80
+            "  aliased->create();\n",                                              // 81
+            "  wp.lock()->create();\n",                                            // 82
+            "  if (auto locked = wp.lock()) { locked->create(); }\n",              // 83
+            "  opt->create();\n",                                                  // 84
+            "  opt.value().create();\n",                                           // 85
+            "  (*opt).create();\n",                                                // 86
+            "  get_service().get_repo()->client->send();\n",                       // 87
+            "  up->run<int>();\n",                                                 // 88
+            "  for (const auto& o : orders) { o.total(); }\n",                     // 89
+            "  orders[0].total();\n",                                              // 90
+            "  orders.front().total();\n",                                         // 91
+            "  for (auto& s : svcs) { s->create(); }\n",                           // 92
+            "  billing::OrderService::boot();\n",                                  // 93
+            "  OrderService::boot();\n",                                           // 94
+            "  billing::helper();\n",                                              // 95
+            "  up.reset();\n",                                                     // 96
+            "  opt.has_value();\n",                                                // 97
+            "  wp.expired();\n",                                                   // 98
+            "  auto unknown = make_mystery();\n",                                  // 99
+            "  unknown->create();\n",                                              // 100
+            "  std::string s;\n",                                                  // 101
+            "  s.size();\n",                                                       // 102
+            "}\n",                                                                 // 103
+        );
+        let facts = parsers.parse(Grammar::Cpp, cpp).unwrap();
+
+        // Only quoted relative includes become imports, marked wildcard.
+        let imports: Vec<(&str, bool)> = facts
+            .imports
+            .iter()
+            .map(|i| (i.path.as_str(), i.wildcard))
+            .collect();
+        assert_eq!(
+            imports,
+            vec![("local/header.hpp", true), ("../common/types.h", true)]
+        );
+
+        let defs: Vec<(&str, &str, &str)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.kind.as_str(), d.name.as_str(), d.path.as_str()))
+            .collect();
+        for expected in [
+            ("class", "OrderService", "OrderService"),
+            ("method", "create", "billing::OrderService::create"),
+            ("method", "run", "LocalSvc::run"),
+            ("method", "push", "Box::push"),
+            ("type", "OrderPtr", "OrderPtr"),
+        ] {
+            assert!(
+                defs.contains(&expected),
+                "cpp missing def {expected:?} in {defs:?}"
+            );
+        }
+        // Same-file prototype `LocalSvc::run` is deduplicated in favor of the out-of-line definition.
+        assert_eq!(
+            defs.iter()
+                .filter(|&&(_, _, p)| p == "LocalSvc::run")
+                .count(),
+            1,
+            "duplicate LocalSvc::run in {defs:?}"
+        );
+
+        let calls: Vec<(usize, &str, Option<&str>, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| {
+                (
+                    r.line,
+                    r.name.as_str(),
+                    r.qualifier.as_deref(),
+                    owner_of(&facts, r),
+                )
+            })
+            .collect();
+        for expected in [
+            (
+                23,
+                "validate",
+                Some("OrderService"),
+                Some("billing::OrderService::create"),
+            ),
+            (
+                24,
+                "base_run",
+                Some("OrderService"),
+                Some("billing::OrderService::create"),
+            ),
+            (
+                25,
+                "save",
+                Some("OrderRepo"),
+                Some("billing::OrderService::create"),
+            ),
+            (
+                26,
+                "send",
+                Some("Client"),
+                Some("billing::OrderService::create"),
+            ),
+            (34, "step", Some("LocalSvc"), Some("LocalSvc::run")),
+            (51, "create", Some("OrderService"), Some("demo")),
+            (53, "create", Some("OrderService"), Some("demo")),
+            (54, "create", Some("OrderService"), Some("demo")),
+            (56, "create", Some("OrderService"), Some("demo")),
+            (57, "create", Some("OrderService"), Some("demo")),
+            (58, "create", Some("OrderService"), Some("demo")),
+            (59, "create", Some("OrderService"), Some("demo")),
+            (61, "create", Some("OrderService"), Some("demo")),
+            (62, "create", Some("OrderService"), Some("demo")),
+            (63, "create", Some("OrderService"), Some("demo")),
+            (65, "create", Some("OrderService"), Some("demo")),
+            (67, "create", Some("OrderService"), Some("demo")),
+            (69, "create", Some("OrderService"), Some("demo")),
+            (71, "create", Some("OrderService"), Some("demo")),
+            (73, "create", Some("OrderService"), Some("demo")),
+            (75, "create", Some("OrderService"), Some("demo")),
+            (77, "create", Some("OrderService"), Some("demo")),
+            (79, "create", Some("OrderService"), Some("demo")),
+            (81, "create", Some("OrderService"), Some("demo")),
+            (82, "create", Some("OrderService"), Some("demo")),
+            (83, "create", Some("OrderService"), Some("demo")),
+            (84, "create", Some("OrderService"), Some("demo")),
+            (85, "create", Some("OrderService"), Some("demo")),
+            (86, "create", Some("OrderService"), Some("demo")),
+            (87, "get_repo", Some("OrderService"), Some("demo")),
+            (87, "send", Some("Client"), Some("demo")),
+            (88, "run", Some("OrderService"), Some("demo")),
+            (89, "total", Some("Order"), Some("demo")),
+            (90, "total", Some("Order"), Some("demo")),
+            (91, "total", Some("Order"), Some("demo")),
+            (92, "create", Some("OrderService"), Some("demo")),
+            (93, "boot", Some("OrderService"), Some("demo")),
+            (94, "boot", Some("OrderService"), Some("demo")),
+            (95, "helper", None, Some("demo")),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "cpp missing call {expected:?} in {calls:?}"
+            );
+        }
+        // Soundness: wrapper methods, template parameters, unknown locals, and std::string never get false qualifiers.
+        for soundness_line in [40, 95, 96, 97, 98, 100, 102] {
+            assert!(
+                !calls
+                    .iter()
+                    .any(|&(line, _, q, _)| line == soundness_line && q.is_some()),
+                "unexpected cpp qualifier on soundness line {soundness_line} in {calls:?}"
+            );
+        }
+
+        // Plain C: `#include "local/order.h"` and `struct OrderService* svc; svc->create();`
+        let c_src = concat!(
+            "#include <stdio.h>\n",
+            "#include \"local/order.h\"\n",
+            "struct OrderService { void (*create)(void); };\n",
+            "void run(struct OrderService* svc) {\n",
+            "  svc->create();\n",
+            "}\n",
+        );
+        let c_facts = parsers.parse(Grammar::C, c_src).unwrap();
+        assert_eq!(c_facts.imports.len(), 1);
+        assert_eq!(c_facts.imports[0].path, "local/order.h");
+        assert!(c_facts.imports[0].wildcard);
+        let c_calls: Vec<(usize, &str, Option<&str>, Option<&str>)> = c_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| {
+                (
+                    r.line,
+                    r.name.as_str(),
+                    r.qualifier.as_deref(),
+                    owner_of(&c_facts, r),
+                )
+            })
+            .collect();
+        assert!(
+            c_calls.contains(&(5, "create", Some("OrderService"), Some("run"))),
+            "c missing struct pointer call in {c_calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-systems")]
+    #[test]
+    fn zig_tests_imports_struct_methods_and_receivers() {
+        let mut parsers = Parsers::default();
+        let zig = concat!(
+            "const std = @import(\"std\");\n",                             // 1
+            "const mod = @import(\"./foo.zig\");\n",                       // 2
+            "const Helper = @import(\"./helper.zig\").Helper;\n",          // 3
+            "pub usingnamespace @import(\"./extra.zig\");\n",              // 4
+            "const OrderRepo = struct {\n",                                // 5
+            "    pub fn save(self: *OrderRepo) void { _ = self; }\n",      // 6
+            "};\n",                                                        // 7
+            "const Order = struct {\n",                                    // 8
+            "    pub fn total(self: *const Order) void { _ = self; }\n",   // 9
+            "};\n",                                                        // 10
+            "const OrderService = struct {\n",                             // 11
+            "    const Self = @This();\n",                                 // 12
+            "    repo: *OrderRepo,\n",                                     // 13
+            "    pub fn init(repo: *OrderRepo) Self {\n",                  // 14
+            "        return .{ .repo = repo };\n",                         // 15
+            "    }\n",                                                     // 16
+            "    pub fn create(self: *Self) void {\n",                     // 17
+            "        self.validate();\n",                                  // 18
+            "        self.repo.save();\n",                                 // 19
+            "        _ = Self.init(self.repo);\n",                         // 20
+            "    }\n",                                                     // 21
+            "    pub fn validate(self: *const Self) void { _ = self; }\n", // 22
+            "};\n",                                                        // 23
+            "fn openService() !OrderService {\n",                          // 24
+            "    return OrderService{ .repo = undefined };\n",             // 25
+            "}\n",                                                         // 26
+            "fn generic(x: anytype) void {\n",                             // 27
+            "    x.create();\n",                                           // 28
+            "}\n",                                                         // 29
+            "pub fn run(opt: ?OrderService, orders: []const Order) !void {\n", // 30
+            "    var repo = OrderRepo{};\n",                               // 31
+            "    const svc = OrderService.init(&repo);\n",                 // 32
+            "    svc.create();\n",                                         // 33
+            "    const opened = try openService();\n",                     // 34
+            "    opened.create();\n",                                      // 35
+            "    if (opt) |s| {\n",                                        // 36
+            "        s.create();\n",                                       // 37
+            "    }\n",                                                     // 38
+            "    for (orders) |o| {\n",                                    // 39
+            "        o.total();\n",                                        // 40
+            "    }\n",                                                     // 41
+            "    const unknown = makeUnknown();\n",                        // 42
+            "    unknown.create();\n",                                     // 43
+            "    mod.func();\n",                                           // 44
+            "}\n",                                                         // 45
+            "test \"creates order\" {\n",                                  // 46
+            "    var repo = OrderRepo{};\n",                               // 47
+            "    const svc = OrderService.init(&repo);\n",                 // 48
+            "    svc.create();\n",                                         // 49
+            "    mod.func();\n",                                           // 50
+            "}\n",                                                         // 51
+            "test {\n",                                                    // 52
+            "    mod.func();\n",                                           // 53
+            "}\n",                                                         // 54
+        );
+        let facts = parsers.parse(Grammar::Zig, zig).unwrap();
+
+        let imports: Vec<_> = facts
+            .imports
+            .iter()
+            .map(|i| {
+                (
+                    i.path.as_str(),
+                    i.namespace.as_deref(),
+                    i.wildcard,
+                    i.reexport,
+                    i.bindings
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![
+                ("std", Some("std"), false, false, vec![]),
+                ("./foo.zig", Some("mod"), false, false, vec![]),
+                (
+                    "./helper.zig",
+                    None,
+                    false,
+                    false,
+                    vec![("Helper", "Helper")]
+                ),
+                ("./extra.zig", None, true, true, vec![]),
+            ]
+        );
+        assert_eq!(facts.import_ranges.len(), 4);
+
+        let defs: Vec<(&str, &str, &str, bool)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.kind.as_str(), d.name.as_str(), d.path.as_str(), d.test))
+            .collect();
+        for expected in [
+            ("struct", "OrderService", "OrderService", false),
+            ("method", "init", "OrderService::init", false),
+            ("method", "create", "OrderService::create", false),
+            ("method", "validate", "OrderService::validate", false),
+            ("function", "run", "run", false),
+            ("test", "\"creates order\"", "\"creates order\"", true),
+            ("test", "\"test\"", "\"test\"", true),
+        ] {
+            assert!(
+                defs.contains(&expected),
+                "zig missing def {expected:?} in {defs:?}"
+            );
+        }
+        // Pure `@import` declarations are imports, not bogus constants.
+        assert!(
+            !defs
+                .iter()
+                .any(|&(_, name, _, _)| matches!(name, "std" | "mod" | "Helper")),
+            "unexpected zig import in defs: {defs:?}"
+        );
+
+        let calls: Vec<(usize, &str, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.line, r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+        for expected in [
+            (18, "validate", Some("OrderService")),
+            (19, "save", Some("OrderRepo")),
+            (20, "init", Some("OrderService")),
+            (32, "init", Some("OrderService")),
+            (33, "create", Some("OrderService")),
+            (35, "create", Some("OrderService")),
+            (37, "create", Some("OrderService")),
+            (40, "total", Some("Order")),
+            (44, "func", Some("mod")),
+            (48, "init", Some("OrderService")),
+            (49, "create", Some("OrderService")),
+            (50, "func", Some("mod")),
+            (53, "func", Some("mod")),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "zig missing call {expected:?} in {calls:?}"
+            );
+        }
+        for soundness_line in [28, 43] {
+            assert!(
+                !calls
+                    .iter()
+                    .any(|&(line, _, q)| line == soundness_line && q.is_some()),
+                "unexpected zig qualifier on soundness line {soundness_line} in {calls:?}"
+            );
+        }
+
+        // File-as-struct `const Self = @This();` keeps top-level `self.helper()` unqualified.
+        let file_struct = concat!(
+            "const Self = @This();\n",
+            "pub fn run(self: *Self) void { self.helper(); }\n",
+            "pub fn helper(self: *Self) void { _ = self; }\n",
+        );
+        let fs_facts = parsers.parse(Grammar::Zig, file_struct).unwrap();
+        let fs_calls: Vec<(&str, Option<&str>)> = fs_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| (r.name.as_str(), r.qualifier.as_deref()))
+            .collect();
+        assert!(
+            fs_calls.contains(&("helper", None)),
+            "file-as-struct should keep self.helper unqualified: {fs_calls:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-systems")]
+    #[test]
+    fn elixir_modules_aliases_imports_tests_and_calls() {
+        let mut parsers = Parsers::default();
+        let ex = concat!(
+            "defmodule MyApp.Checkout do\n",                     // 1
+            "  alias MyApp.Orders\n",                            // 2
+            "  alias MyApp.Billing, as: Bill\n",                 // 3
+            "  alias MyApp.{Shipping, Audit}\n",                 // 4
+            "  alias __MODULE__.Validator\n",                    // 5
+            "  import MyApp.Helpers, only: [format_total: 1]\n", // 6
+            "  import MyApp.Utils\n",                            // 7
+            "  require Logger\n",                                // 8
+            "\n",                                                // 9
+            "  def run(attrs) do\n",                             // 10
+            "    Orders.create(attrs)\n",                        // 11
+            "    attrs |> Orders.create()\n",                    // 12
+            "    Bill.charge(attrs)\n",                          // 13
+            "    Shipping.dispatch(attrs)\n",                    // 14
+            "    Orders.Item.build(attrs)\n",                    // 15
+            "    Validator.check(attrs)\n",                      // 16
+            "    MyApp.Orders.list()\n",                         // 17
+            "    __MODULE__.local_helper(attrs)\n",              // 18
+            "    local_helper(attrs)\n",                         // 19
+            "    format_total(10)\n",                            // 20
+            "    attrs.total\n",                                 // 21
+            "  end\n",                                           // 22
+            "\n",                                                // 23
+            "  defp local_helper(attrs), do: attrs\n",           // 24
+            "  def ready when true, do: :ok\n",                  // 25
+            "end\n",                                             // 26
+            "\n",                                                // 27
+            "defmodule MyApp.CheckoutTest do\n",                 // 28
+            "  use ExUnit.Case\n",                               // 29
+            "  alias MyApp.Orders\n",                            // 30
+            "\n",                                                // 31
+            "  test \"creates an order\" do\n",                  // 32
+            "    Orders.create(%{})\n",                          // 33
+            "  end\n",                                           // 34
+            "\n",                                                // 35
+            "  test \"with context\", %{user: u} do\n",          // 36
+            "    Orders.create(u)\n",                            // 37
+            "  end\n",                                           // 38
+            "end\n",                                             // 39
+        );
+        let facts = parsers.parse(Grammar::Elixir, ex).unwrap();
+
+        let defs: Vec<(&str, &str, &str, bool)> = facts
+            .definitions
+            .iter()
+            .map(|d| (d.kind.as_str(), d.name.as_str(), d.path.as_str(), d.test))
+            .collect();
+        for expected in [
+            ("module", "MyApp.Checkout", "MyApp.Checkout", false),
+            ("function", "run", "MyApp.Checkout::run", false),
+            (
+                "function",
+                "local_helper",
+                "MyApp.Checkout::local_helper",
+                false,
+            ),
+            ("function", "ready", "MyApp.Checkout::ready", false),
+            ("module", "MyApp.CheckoutTest", "MyApp.CheckoutTest", false),
+            (
+                "test",
+                "\"creates an order\"",
+                "MyApp.CheckoutTest::\"creates an order\"",
+                true,
+            ),
+            (
+                "test",
+                "\"with context\"",
+                "MyApp.CheckoutTest::\"with context\"",
+                true,
+            ),
+        ] {
+            assert!(
+                defs.contains(&expected),
+                "elixir missing def {expected:?} in {defs:?}"
+            );
+        }
+
+        // All Elixir imports keep `namespace: None` so index.rs resolves via module definitions.
+        assert!(facts.imports.iter().all(|i| i.namespace.is_none()));
+        let import_paths: Vec<&str> = facts.imports.iter().map(|i| i.path.as_str()).collect();
+        for expected in [
+            "MyApp.Orders",
+            "MyApp.Billing",
+            "MyApp.Shipping",
+            "MyApp.Audit",
+            "MyApp.Checkout.Validator",
+            "MyApp.Helpers",
+            "MyApp.Utils",
+            "Logger",
+            "ExUnit.Case",
+        ] {
+            assert!(
+                import_paths.contains(&expected),
+                "elixir missing import {expected} in {import_paths:?}"
+            );
+        }
+
+        // Multi-alias emits module references for both Shipping and Audit.
+        let mod_refs: Vec<&str> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Reference)
+            .map(|r| r.name.as_str())
+            .collect();
+        for expected in [
+            "MyApp.Orders",
+            "MyApp.Shipping",
+            "MyApp.Audit",
+            "ExUnit.Case",
+        ] {
+            assert!(
+                mod_refs.contains(&expected),
+                "elixir missing module ref {expected} in {mod_refs:?}"
+            );
+        }
+
+        let calls: Vec<(usize, &str, Option<&str>, Option<&str>)> = facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Call)
+            .map(|r| {
+                (
+                    r.line,
+                    r.name.as_str(),
+                    r.qualifier.as_deref(),
+                    owner_of(&facts, r),
+                )
+            })
+            .collect();
+        for expected in [
+            (
+                11,
+                "create",
+                Some("MyApp.Orders"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                12,
+                "create",
+                Some("MyApp.Orders"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                13,
+                "charge",
+                Some("MyApp.Billing"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                14,
+                "dispatch",
+                Some("MyApp.Shipping"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                15,
+                "build",
+                Some("MyApp.Orders.Item"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                16,
+                "check",
+                Some("MyApp.Checkout.Validator"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                17,
+                "list",
+                Some("MyApp.Orders"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                18,
+                "local_helper",
+                Some("MyApp.Checkout"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                19,
+                "local_helper",
+                Some("MyApp.Checkout"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                20,
+                "format_total",
+                Some("MyApp.Helpers"),
+                Some("MyApp.Checkout::run"),
+            ),
+            (
+                33,
+                "create",
+                Some("MyApp.Orders"),
+                Some("MyApp.CheckoutTest::\"creates an order\""),
+            ),
+            (
+                37,
+                "create",
+                Some("MyApp.Orders"),
+                Some("MyApp.CheckoutTest::\"with context\""),
+            ),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "elixir missing call {expected:?} in {calls:?}"
+            );
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|&(line, _, q, _)| line == 21 && q.is_some()),
+            "map field access attrs.total should stay unqualified: {calls:?}"
+        );
+    }
+
+    #[cfg(all(
+        feature = "lang-core",
+        feature = "lang-jvm",
+        feature = "lang-dotnet",
+        feature = "lang-web"
+    ))]
+    #[test]
+    fn modern_http_routes_across_ts_python_go_java_csharp_php_and_ruby() {
+        let mut parsers = Parsers::default();
+
+        // 1. TS/JS: Hono, Fastify, Elysia, axios, ky, $fetch
+        let ts = concat!(
+            "function getOrder() {}\n",
+            "function createOrder() {}\n",
+            "function patchOrder() {}\n",
+            "function deleteOrder() {}\n",
+            "function ping() {}\n",
+            "function adminStats() {}\n",
+            "const honoApi = new Hono().basePath('/api/v1');\n",
+            "honoApi.get('/orders/:id', getOrder);\n",
+            "honoApi.on('PATCH', '/orders/:id', patchOrder);\n",
+            "const adminApp = new Hono();\n",
+            "adminApp.get('/stats', adminStats);\n",
+            "honoApi.route('/admin', adminApp);\n",
+            "fastify.get('/api/health', ping);\n",
+            "fastify.route({ method: ['GET', 'HEAD'], url: '/api/ping', handler: ping });\n",
+            "function orderPlugin(f: any) {\n",
+            "  f.get('/orders/:id', getOrder);\n",
+            "}\n",
+            "fastify.register(orderPlugin, { prefix: '/api/v2' });\n",
+            "new Elysia({ prefix: '/api/v3' })\n",
+            "  .get('/orders/:id', getOrder)\n",
+            "  .post('/orders', createOrder, { body: schema });\n",
+            "elysiaApp.group('/api/v4', (g: any) => g.delete('/orders/:id', deleteOrder));\n",
+            "const apiAxios = axios.create({ baseURL: '/api/v1' });\n",
+            "const apiKy = ky.create({ prefixUrl: '/api/v2' });\n",
+            "const apiFetch = $fetch.create({ baseURL: '/api/v3' });\n",
+            "async function clients(id: string) {\n",
+            "  await axios.get('/api/orders');\n",
+            "  await axios.post('/api/orders', {});\n",
+            "  await axios.put(`/api/orders/${id}`, {});\n",
+            "  await axios.patch(`/api/orders/${id}`, {});\n",
+            "  await apiAxios.delete('/orders/' + id);\n",
+            "  await ky.get('/api/items');\n",
+            "  await apiKy.post('items', { json: {} });\n",
+            "  await $fetch('/api/orders');\n",
+            "  await $fetch(`/api/orders/${id}`, { method: 'DELETE' });\n",
+            "  await apiFetch('/orders', { method: 'POST' });\n",
+            "}\n",
+        );
+        let ts_facts = parsers.parse(Grammar::TypeScript, ts).unwrap();
+        let ts_routes: Vec<_> = ts_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    ts_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            (Some(HttpMethod::Get), "/api/v1/orders/:param", "getOrder"),
+            (
+                Some(HttpMethod::Patch),
+                "/api/v1/orders/:param",
+                "patchOrder",
+            ),
+            (Some(HttpMethod::Get), "/api/v1/admin/stats", "adminStats"),
+            (Some(HttpMethod::Get), "/api/health", "ping"),
+            (Some(HttpMethod::Get), "/api/ping", "ping"),
+            (Some(HttpMethod::Head), "/api/ping", "ping"),
+            (Some(HttpMethod::Get), "/api/v2/orders/:param", "getOrder"),
+            (Some(HttpMethod::Get), "/api/v3/orders/:param", "getOrder"),
+            (Some(HttpMethod::Post), "/api/v3/orders", "createOrder"),
+            (
+                Some(HttpMethod::Delete),
+                "/api/v4/orders/:param",
+                "deleteOrder",
+            ),
+        ] {
+            assert!(
+                ts_routes.contains(&expected),
+                "ts missing route {expected:?} in {ts_routes:?}"
+            );
+        }
+        let ts_clients: Vec<_> = ts_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Route)
+            .map(|r| (r.qualifier.as_deref(), r.name.as_str()))
+            .collect();
+        for expected in [
+            (Some("GET"), "/api/orders"),
+            (Some("POST"), "/api/orders"),
+            (Some("PUT"), "/api/orders/:param"),
+            (Some("PATCH"), "/api/orders/:param"),
+            (Some("DELETE"), "/api/v1/orders/:param"),
+            (Some("GET"), "/api/items"),
+            (Some("POST"), "/api/v2/items"),
+            (Some("DELETE"), "/api/orders/:param"),
+            (Some("POST"), "/api/v3/orders"),
+        ] {
+            assert!(
+                ts_clients.contains(&expected),
+                "ts missing client route {expected:?} in {ts_clients:?}"
+            );
+        }
+
+        // 2. Python: FastAPI APIRouter + include_router, Flask Blueprint + register_blueprint,
+        //    Django path/re_path, httpx & requests clients
+        let py = concat!(
+            "router = APIRouter(prefix=\"/orders\")\n",
+            "@router.get(\"/{id}\")\n",
+            "def get_order(id: int): pass\n",
+            "@router.post(path=\"/\")\n",
+            "def create_order(): pass\n",
+            "app.include_router(router, prefix=\"/api/v1\")\n",
+            "bp = Blueprint(\"items\", __name__, url_prefix=\"/items\")\n",
+            "@bp.route(\"/<int:id>\", methods=[\"DELETE\"])\n",
+            "def delete_item(id: int): pass\n",
+            "app.register_blueprint(bp, url_prefix=\"/api/v2\")\n",
+            "async def fetch_all(oid: str):\n",
+            "    httpx.get(f\"/api/v1/orders/{oid}\")\n",
+            "    httpx.post(\"/api/v1/orders\")\n",
+            "    requests.get(\"/api/v2/items\")\n",
+            "    requests.request(\"PATCH\", \"/api/v2/items/\" + oid)\n",
+            "    with httpx.AsyncClient(base_url=\"/api/v1\") as client:\n",
+            "        await client.delete(\"/orders/1\")\n",
+        );
+        let py_facts = parsers.parse(Grammar::Python, py).unwrap();
+        let py_routes: Vec<_> = py_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    py_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            py_routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/v1/orders/:param", "get_order"),
+                (Some(HttpMethod::Post), "/api/v1/orders", "create_order"),
+                (
+                    Some(HttpMethod::Delete),
+                    "/api/v2/items/:param",
+                    "delete_item"
+                ),
+            ]
+        );
+        let py_clients: Vec<_> = py_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Route)
+            .map(|r| (r.qualifier.as_deref(), r.name.as_str()))
+            .collect();
+        for expected in [
+            (Some("GET"), "/api/v1/orders/:param"),
+            (Some("POST"), "/api/v1/orders"),
+            (Some("GET"), "/api/v2/items"),
+            (Some("PATCH"), "/api/v2/items/:param"),
+            (Some("DELETE"), "/api/v1/orders/1"),
+        ] {
+            assert!(
+                py_clients.contains(&expected),
+                "py missing client route {expected:?} in {py_clients:?}"
+            );
+        }
+
+        // Standalone Django urls.py
+        let django = concat!(
+            "from django.urls import path, re_path, include\n",
+            "from . import views\n",
+            "sub_patterns = [\n",
+            "    path(\"orders/<int:id>/\", views.order_detail),\n",
+            "]\n",
+            "urlpatterns = [\n",
+            "    path(\"api/v1/\", include(sub_patterns)),\n",
+            "    re_path(r\"^api/items/(?P<pk>[0-9]+)/$\", views.item_detail),\n",
+            "]\n",
+        );
+        let dj_facts = parsers.parse(Grammar::Python, django).unwrap();
+        let dj_routes: Vec<_> = dj_facts
+            .routes
+            .iter()
+            .map(|r| (r.method, r.path.as_str()))
+            .collect();
+        assert_eq!(
+            dj_routes,
+            vec![(None, "/api/v1/orders/:param"), (None, "/api/items/:param")]
+        );
+        assert!(
+            dj_facts.references.iter().any(|r| r.kind == Kind::Reference
+                && r.name == "order_detail"
+                && r.qualifier.as_deref() == Some("views")),
+            "django urls.py should reference views.order_detail: {:?}",
+            dj_facts.references
+        );
+
+        // 3. Go: Go 1.22+ `GET /api/orders/{id}`, Gin/Echo/Fiber/Chi groups & nested Route
+        let go = concat!(
+            "package api\n",
+            "func getOrder() {}\n",
+            "func createOrder() {}\n",
+            "func updateOrder() {}\n",
+            "func deleteOrder() {}\n",
+            "func health() {}\n",
+            "func register(mux *http.ServeMux, r *gin.Engine, e *echo.Echo, app *fiber.App) {\n",
+            "\tmux.HandleFunc(\"GET /api/orders/{id}\", getOrder)\n",
+            "\tmux.Handle(\"POST /api/orders\", http.HandlerFunc(createOrder))\n",
+            "\tapi := r.Group(\"/api\")\n",
+            "\tv1 := api.Group(\"/v1\")\n",
+            "\tv1.GET(\"/orders/:id\", getOrder)\n",
+            "\tv1.POST(\"\", createOrder)\n",
+            "\te.POST(\"/api/echo\", createOrder)\n",
+            "\tapp.All(\"/api/fiber\", health)\n",
+            "\tr.Group(\"/api/chained\").DELETE(\"/orders/:id\", deleteOrder)\n",
+            "\tr.Route(\"/api/chi\", func(sub chi.Router) {\n",
+            "\t\tsub.Get(\"/orders/{id}\", getOrder)\n",
+            "\t\tsub.Method(\"PUT\", \"/orders/{id}\", updateOrder)\n",
+            "\t})\n",
+            "\thttp.Get(\"/api/health\")\n",
+            "\thttp.NewRequest(\"POST\", \"/api/orders\", nil)\n",
+            "}\n",
+        );
+        let go_facts = parsers.parse(Grammar::Go, go).unwrap();
+        let go_routes: Vec<_> = go_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    go_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            (Some(HttpMethod::Get), "/api/orders/:param", "getOrder"),
+            (Some(HttpMethod::Post), "/api/orders", "createOrder"),
+            (Some(HttpMethod::Get), "/api/v1/orders/:param", "getOrder"),
+            (Some(HttpMethod::Post), "/api/v1", "createOrder"),
+            (Some(HttpMethod::Post), "/api/echo", "createOrder"),
+            (None, "/api/fiber", "health"),
+            (
+                Some(HttpMethod::Delete),
+                "/api/chained/orders/:param",
+                "deleteOrder",
+            ),
+            (Some(HttpMethod::Get), "/api/chi/orders/:param", "getOrder"),
+            (
+                Some(HttpMethod::Put),
+                "/api/chi/orders/:param",
+                "updateOrder",
+            ),
+        ] {
+            assert!(
+                go_routes.contains(&expected),
+                "go missing route {expected:?} in {go_routes:?}"
+            );
+        }
+        let go_clients: Vec<_> = go_facts
+            .references
+            .iter()
+            .filter(|r| r.kind == Kind::Route)
+            .map(|r| (r.qualifier.as_deref(), r.name.as_str()))
+            .collect();
+        assert!(
+            go_clients.contains(&(Some("GET"), "/api/health")),
+            "{go_clients:?}"
+        );
+        assert!(
+            go_clients.contains(&(Some("POST"), "/api/orders")),
+            "{go_clients:?}"
+        );
+
+        // 4. Java JAX-RS, C# Minimal API, PHP Symfony & Laravel, Ruby Sinatra
+        let java = concat!(
+            "@Path(\"/api/orders\")\n",
+            "class OrdersResource {\n",
+            "  @GET @Path(\"/{id}\") void show() {}\n",
+            "}\n",
+        );
+        let java_facts = parsers.parse(Grammar::Java, java).unwrap();
+        assert_eq!(
+            java_facts
+                .routes
+                .iter()
+                .map(|r| (r.method, r.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(HttpMethod::Get), "/api/orders/:param")]
+        );
+
+        let cs = concat!(
+            "class Program {\n",
+            "  static void GetOrder() {}\n",
+            "  static void Main() {\n",
+            "    var api = app.MapGroup(\"/api/v1\");\n",
+            "    api.MapGet(\"/orders/{id}\", GetOrder);\n",
+            "  }\n",
+            "}\n",
+        );
+        let cs_facts = parsers.parse(Grammar::CSharp, cs).unwrap();
+        assert_eq!(
+            cs_facts
+                .routes
+                .iter()
+                .map(|r| (r.method, r.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(HttpMethod::Get), "/api/v1/orders/:param")]
+        );
+
+        let php = concat!(
+            "<?php\n",
+            "#[Route('/api/orders')]\n",
+            "class OrderController {\n",
+            "  #[Route('/{id}', methods: ['GET'])]\n",
+            "  public function show() {}\n",
+            "}\n",
+            "Route::prefix('/api/v2')->group(function () {\n",
+            "  Route::post('/orders/{id}', [OrderController::class, 'show']);\n",
+            "});\n",
+        );
+        let php_facts = parsers.parse(Grammar::Php, php).unwrap();
+        let php_routes: Vec<_> = php_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    php_facts.definitions[r.handler].name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            php_routes,
+            vec![
+                (Some(HttpMethod::Get), "/api/orders/:param", "show"),
+                (Some(HttpMethod::Post), "/api/v2/orders/:param", "show"),
+            ]
+        );
+
+        let rb = concat!(
+            "class OrdersApp < Sinatra::Base\n",
+            "  get '/api/orders/:id' do\n",
+            "    'ok'\n",
+            "  end\n",
+            "end\n",
+        );
+        let rb_facts = parsers.parse(Grammar::Ruby, rb).unwrap();
+        assert_eq!(
+            rb_facts
+                .routes
+                .iter()
+                .map(|r| (r.method, r.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(HttpMethod::Get), "/api/orders/:param")]
+        );
+    }
+
+    #[test]
+    fn cpp_zig_elixir_malformed_and_cyclic_inputs_do_not_panic() {
+        let mut parsers = Parsers::default();
+        #[cfg(feature = "lang-core")]
+        {
+            let _ = parsers.parse(
+                Grammar::Cpp,
+                "using A = B; using B = A; class X : public Y {}; class Y : public X {}; void f() { auto x = x; x->m(); (*x).m(); static_cast<>(x)->m(); }\n",
+            );
+        }
+        #[cfg(feature = "lang-systems")]
+        {
+            let _ = parsers.parse(
+                Grammar::Zig,
+                "const S = struct { const Self = @This(); fn f(self: *Self) void { const x = x; x.m(); self.; } }; test { @import(); }\n",
+            );
+            let _ = parsers.parse(
+                Grammar::Elixir,
+                "defmodule A do alias __MODULE__.{}; alias ; import , only: []; def f() do A..b(); end end\n",
             );
         }
         let _ = &mut parsers;
