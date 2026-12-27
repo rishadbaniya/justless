@@ -129,10 +129,20 @@ static STRUCTURED_LOG_LINE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\[?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\]?\s+",
         r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+",
         r"|\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL|NOTICE)\]?(?::|\s)\s*\S",
+        r"|\[\s*(?i:trace|debug|info|warn(?:ing)?|error|fatal|critical|notice)\s*\]\s+\S",
         r"|(?:ts|time|timestamp|level|lvl|severity)=\S+",
         r")",
     ))
     .expect("structured log line pattern")
+});
+/// Standalone Common/Combined Log Format HTTP access log line (Nginx, Apache,
+/// Gunicorn, Caddy) such as
+/// `10.0.0.42 - - [25/Nov/2026:10:00:01 +0000] "GET /api/orders HTTP/1.1" 200 1234`.
+static CLF_ACCESS_LOG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^\S+\s+\S+\s+\S+\s+\[\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?\]\s+"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+"#,
+    )
+    .expect("CLF access log pattern")
 });
 /// Compose-style service prefix (`api-1  | ...`) followed by a structured log
 /// payload (timestamp, level, JSON object, or HTTP request/status).
@@ -440,23 +450,29 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
     let is_structured_view = text.starts_with("[JSON ")
         || text.starts_with("[table: ")
         || text.starts_with("[CSV ")
+        || text.starts_with("[CSV; ")
         || text.starts_with("[TSV ");
     let was_clipped = text.contains("[output clipped. Full log retained.]");
     let cmd_refs: Vec<&str> = plan.source_words().iter().map(String::as_str).collect();
     let is_log_cmd = is_log_command(&cmd_refs);
+    let lint_kind = lint_target(&cmd_refs);
     let lossless_only = ws.settings().is_ok_and(|s| s.lossless_only)
         || run_ws.settings().is_ok_and(|s| s.lossless_only);
     let mut replaced = false;
     let mut used_logview =
         is_log_cmd && shown.report && shown.run.summary.kind.is_empty() && !is_structured_view;
+    let mut used_lint = shown.run.summary.kind == "lint"
+        || (lint_kind.is_some()
+            && shown.report
+            && shown.run.summary.kind.is_empty()
+            && !is_structured_view);
     let will_try_replace = !lossless_only
         && archive_complete
         && !shown.report
         && !is_structured_view
         && !clipped_columns;
     let will_try_floor = !lossless_only && plan.strict() && !shown.report;
-    let will_scan_errors =
-        !(shown.footer.is_empty() || shown.run.summary.kind == "lint" || used_logview);
+    let will_scan_errors = !(shown.footer.is_empty() || used_lint || used_logview);
     // Redact the full output once lazily only when post-run formatters, floor
     // compaction, or unshown error scans actually inspect it.
     let redacted_bytes = if will_try_replace || will_try_floor || will_scan_errors {
@@ -470,32 +486,45 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
         Cow::Borrowed("")
     };
     if will_try_replace {
-        let mut replacement: Option<(String, bool, Option<justless_reports::summary::Summary>)> =
-            None;
+        #[derive(Clone, Copy)]
+        enum ReplacementKind {
+            Other,
+            Logview,
+            Lint,
+        }
+        let mut replacement: Option<(
+            String,
+            ReplacementKind,
+            Option<justless_reports::summary::Summary>,
+        )> = None;
         // 1. Extended DevOps inventories (`kubectl get events|svc|ing|pvc|cj`,
-        //    `helm list|ls`, `docker|podman images`) when capture did not match
-        //    them directly (e.g. flags before subcommands, aliases, or pipes).
+        //    `helm list|ls`, `docker|podman images|network ls|volume ls`) when
+        //    capture did not match them directly (e.g. flags before subcommands,
+        //    aliases, or pipes).
         if let Some(kind) = extra_inventory_kind(&cmd_refs)
             && let Some(view) = format_extra_inventory(kind, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 2. High-frequency CLI raw-dump compactors (`kubectl`/`oc describe`,
-        //    `gh`/`glab` views, security audits, `outdated`/`pip list|freeze`,
-        //    and `terraform`/`tofu state list`).
+        // 2. High-frequency CLI raw-dump compactors (`kubectl`/`oc describe|top`,
+        //    `docker`/`podman stats --no-stream`, `gh`/`glab` views & lists,
+        //    security audits including `pip-audit`/`bundle-audit`, `outdated`/
+        //    `pip list|freeze`, and `terraform`/`tofu state list`).
         if replacement.is_none()
             && let Some(view) = justless_views::cli_views::format(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 2a. Cloud & Kubernetes diff/manifest/listing compactors (`kubectl`/`oc diff`,
-        //     `helm template`/`get manifest`, `aws s3 ls`, `gcloud`/`az`/`aws` display lists).
+        // 2a. Cloud & Kubernetes diff/rollout/validate/manifest/listing compactors
+        //     (`kubectl`/`oc diff|rollout history`, `terraform`/`tofu validate`,
+        //     `helm template`/`get manifest`, `aws s3 ls`/`ec2 describe-instances`,
+        //     `gcloud`/`az`/`aws` display lists).
         if replacement.is_none()
             && let Some(view) =
                 justless_views::cloud_views::format(&cmd_refs, &redacted_text, budget)
@@ -503,9 +532,9 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 2b. BuildKit / Docker / Compose / Podman build logs.
+        // 2b. BuildKit / Docker / Buildx / Compose / Podman build logs.
         if replacement.is_none()
             && justless_views::buildkit::is_build_command(&cmd_refs)
             && let Some(view) = justless_views::buildkit::format_for_command(
@@ -519,26 +548,31 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 2c. Dependency trees and graphs (`cargo tree`, `npm ls`, `pnpm list`,
-        //     `yarn list`, `pipdeptree`, `go mod graph`, `mvn`, `gradle`,
-        //     `dart pub deps`, `flutter pub deps`).
+        // 2c. Dependency trees and graphs across all 15 ecosystems (`cargo tree`,
+        //     `npm ls`, `pnpm list`, `yarn list`, `pipdeptree`, `uv tree`,
+        //     `poetry show --tree`, `composer show --tree`, `mix deps.tree`,
+        //     `swift package show-dependencies`, `dotnet list package`,
+        //     `go mod graph`, `mvn`, `gradle`, `dart`/`flutter pub deps`).
         if replacement.is_none()
             && let Some(view) = format_deptree(&cmd_refs, &redacted_text, budget)
             && view.len() <= budget
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 2c2. Dart & Flutter analyzer grouped lint reports (handles leading
-        //      flags such as `flutter --no-color analyze` or `loose()` fallback).
+        // 2c2. Unified linter & security-scanner grouped reports (`trivy`,
+        //      `gitleaks`, `checkov`, `detekt`, `oxlint`, `tflint`, `bandit`,
+        //      `semgrep`, `helm lint`, `cargo deny check`, `dart`/`flutter analyze`,
+        //      and all Wave-6 & Profile::Lint tools).
         if replacement.is_none()
-            && is_dart_analyze(&cmd_refs)
-            && let Some((view, summary)) = format_dart_analyze(
+            && let Some(target) = lint_kind
+            && let Some((view, summary)) = format_lint(
                 &run_ws.root,
                 &cmd_refs,
+                target,
                 &redacted_text,
                 shown.run.status,
                 budget,
@@ -547,11 +581,12 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, summary));
+            replacement = Some((view, ReplacementKind::Lint, summary));
         }
-        // 2d. Structured polyglot test runner reports (`pytest`, `unittest`,
-        //     `go test`, `dotnet`, `mvn`, `gradle`, `swift`, `ctest`, `mix`,
-        //     `deno`, `dart test`, `flutter test`).
+        // 2d. Structured polyglot test runner reports across all 15 runners
+        //     (`bazel test`, `rails`/`rake`/`ruby -Itest` Minitest, `zig test`,
+        //     `mocha`, `pytest`, `unittest`, `go test`, `dotnet`, `mvn`, `gradle`,
+        //     `swift`, `ctest`, `mix`, `deno`, `dart test`, `flutter test`).
         if replacement.is_none()
             && let Some(runner) = polyglot_test_runner(&cmd_refs)
             && let Some(poly) = justless_reports::polyglot_tests::format(
@@ -572,7 +607,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
                 .iter()
                 .map(justless_reports::polyglot_tests::FailureItem::to_summary_item)
                 .collect();
-            replacement = Some((poly.text, false, Some(summary)));
+            replacement = Some((poly.text, ReplacementKind::Other, Some(summary)));
         }
         // 2e. Universal lossless / bounded tables (`psql`, `mysql`, `duckdb`,
         //     `sqlite3`, `aws --output table`, Markdown tables).
@@ -584,7 +619,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
         // 2f. Universal bijective / bounded CSV & TSV views (`psql --csv`,
         //     `duckdb -csv`, `sqlite3 -csv`, CSV/TSV command outputs).
@@ -596,9 +631,9 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             && view.len() < output.len()
             && (was_clipped || view.len() + 64 < text.len())
         {
-            replacement = Some((view, false, None));
+            replacement = Some((view, ReplacementKind::Other, None));
         }
-        // 3. Structured or container/JSON/systemd log streams via `logview`.
+        // 3. Structured or container/JSON/systemd/logfmt/tracing/CLF log streams via `logview`.
         if replacement.is_none()
             && (is_log_cmd
                 || (!plan.strict()
@@ -610,11 +645,12 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             && (was_clipped || folded.len() + 64 < text.len())
             && (is_log_cmd || folded.len() * 4 <= output.len() * 3)
         {
-            replacement = Some((folded, true, None));
+            replacement = Some((folded, ReplacementKind::Logview, None));
         }
-        // 3. Traceback-heavy outputs: collapse external runtime frames while
-        //    keeping 100% of workspace frames & errors verbatim with `[stdout:A-B]`
-        //    links, avoiding blind head/tail clipping whenever the result fits.
+        // 4. Traceback-heavy outputs across 12 runtimes: collapse external runtime
+        //    frames while keeping 100% of workspace frames & errors verbatim with
+        //    `[stdout:A-B]` links, avoiding blind head/tail clipping whenever the
+        //    result fits.
         if replacement.is_none()
             && let Some(collapsed) = justless_views::stacktrace::collapse(
                 &redacted_text,
@@ -636,10 +672,10 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
                 && candidate.len() < output.len()
                 && (was_clipped || candidate.len() < text.len())
             {
-                replacement = Some((candidate, false, None));
+                replacement = Some((candidate, ReplacementKind::Other, None));
             }
         }
-        if let Some((mut body, logview, new_summary)) = replacement {
+        if let Some((mut body, kind, new_summary)) = replacement {
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
@@ -655,9 +691,14 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
             shown.run.preview_bytes = text.len();
             shown.footer = rebuild_footer(&shown.run, text.len());
             shown.run.footer_bytes = shown.footer.len();
+            shown.run.replaced = Some("stdout".to_owned());
             shown.report = true;
             replaced = true;
-            used_logview = logview;
+            match kind {
+                ReplacementKind::Logview => used_logview = true,
+                ReplacementKind::Lint => used_lint = true,
+                ReplacementKind::Other => {}
+            }
         }
     }
     if unknown_persisted && !shown.report && !is_structured_view {
@@ -689,7 +730,7 @@ pub fn claude_bash(ws: &Workspace, input: &Value) -> Option<Value> {
     // they left out follow them, and so do the failure lines a test report could not
     // attribute.
     let summary = &shown.run.summary;
-    let errors = if shown.footer.is_empty() || summary.kind == "lint" || used_logview {
+    let errors = if shown.footer.is_empty() || summary.kind == "lint" || used_lint || used_logview {
         String::new()
     } else {
         let failures = (status != 0 && summary.items.is_empty())
@@ -1280,16 +1321,20 @@ pub fn read_list(command: &str) -> Option<crate::batch::Batch<'_>> {
 fn plan(command: &str) -> Option<Plan> {
     let segments = parse(command)?;
     let mut cd = PathBuf::new();
-    type KindKey = (
-        Option<justless_shell::filters::Profile>,
-        String,
-        Option<&'static str>,
-        Option<&'static str>,
-        Option<&'static str>,
-        Option<&'static str>,
-        bool,
-    );
-    let mut found: Option<(Plan, KindKey)> = None;
+    #[derive(PartialEq, Eq)]
+    struct PlanKind {
+        profile: Option<justless_shell::filters::Profile>,
+        family: String,
+        extra_inv: Option<&'static str>,
+        cli_view: Option<&'static str>,
+        cloud_view: Option<&'static str>,
+        lint: Option<&'static str>,
+        poly_test: Option<&'static str>,
+        deptree: bool,
+        buildkit: bool,
+        log_cmd: bool,
+    }
+    let mut found: Option<(Plan, PlanKind)> = None;
     let (mut after, mut moved) = (false, false);
     for segment in &segments {
         if segment.iter().any(|stage| {
@@ -1342,30 +1387,43 @@ fn plan(command: &str) -> Option<Plan> {
             .collect::<Option<Vec<_>>>()?;
         let words = strip(&first.words)?;
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        if rejected_by_display_gate(&refs) {
+            return None;
+        }
         let extra_inv = extra_inventory_kind(&refs).map(ExtraInventory::tag);
         let cli_view = justless_views::cli_views::kind_tag(&refs);
         let cloud_view = justless_views::cloud_views::kind_tag(&refs);
-        let dart_flutter = dart_flutter_kind(&refs);
+        let lint = lint_target(&refs).map(LintTarget::tag);
+        let poly_test =
+            polyglot_test_runner(&refs).map(justless_reports::polyglot_tests::Runner::label);
+        let deptree = is_deptree_command(&refs);
+        let buildkit = justless_views::buildkit::is_build_command(&refs);
         let log_cmd = is_log_command(&refs);
         if !crate::agents::supported_words(&refs)
             && extra_inv.is_none()
             && cli_view.is_none()
             && cloud_view.is_none()
-            && dart_flutter.is_none()
+            && lint.is_none()
+            && poly_test.is_none()
+            && !deptree
+            && !buildkit
             && !log_cmd
         {
             return None;
         }
         let args: Vec<OsString> = words.iter().map(OsString::from).collect();
-        let kind: KindKey = (
-            justless_shell::filters::profile(&refs),
-            justless_reports::summary::family(&args),
+        let kind = PlanKind {
+            profile: justless_shell::filters::profile(&refs),
+            family: justless_reports::summary::family(&args),
             extra_inv,
             cli_view,
             cloud_view,
-            dart_flutter,
+            lint,
+            poly_test,
+            deptree,
+            buildkit,
             log_cmd,
-        );
+        };
         // A search whose pattern matches every line, such as `grep -rn "" file`, is
         // how an agent reads code, and a report grouped by file would show only a few
         // lines. A search with context lines qualifies only for its block report,
@@ -1374,7 +1432,7 @@ fn plan(command: &str) -> Option<Plan> {
         // into one directory count.
         let tool = justless_shell::filters::unwrap_tool(&refs);
         if justless_reports::search::matches_every_line(tool)
-            || kind.0 == Some(justless_shell::filters::Profile::Listing)
+            || kind.profile == Some(justless_shell::filters::Profile::Listing)
                 && filters.iter().any(|filter| {
                     strip(&filter.words)
                         .and_then(|words| words.first())
@@ -1406,6 +1464,7 @@ fn plan(command: &str) -> Option<Plan> {
                         label.push_str(basename(program));
                     }
                 }
+                let profile = kind.profile;
                 let plan = Plan {
                     words: words.to_vec(),
                     command_words: Vec::new(),
@@ -1414,7 +1473,7 @@ fn plan(command: &str) -> Option<Plan> {
                     cd: cd.clone(),
                     filters: kept,
                     later: Vec::new(),
-                    profile: kind.0,
+                    profile,
                 };
                 found = Some((plan, kind));
             }
@@ -1509,10 +1568,18 @@ fn loose(commands: &Commands, alone: bool) -> Option<Plan> {
     if !alone {
         label.push_str("; …");
     }
-    // A program some report is made for, such as a linter printing a machine
-    // format, is recorded as `sh`, which selects none.
+    // A program some report is made for, such as a linter, test runner, or
+    // scanner printing a machine format, is recorded as `sh`, which selects none.
+    let prog_slice = [program.as_str()];
     let reported = justless_shell::filters::Selection::for_run(&[OsString::from(&program)], &[])
-        .map_or(true, |selection| selection.profile.is_some());
+        .map_or(true, |selection| selection.profile.is_some())
+        || justless_reports::lint::known_tool_for_words(&prog_slice).is_some()
+        || justless_reports::polyglot_tests::runner_for_words(&prog_slice).is_some()
+        || justless_views::cli_views::kind_tag(&prog_slice).is_some()
+        || justless_views::cloud_views::kind_tag(&prog_slice).is_some()
+        || justless_views::deptree::is_supported(&prog_slice)
+        || extra_inventory_kind(&prog_slice).is_some()
+        || justless_views::buildkit::is_build_command(&prog_slice);
     let recorded = if reported { "sh" } else { program.as_str() };
     Some(Plan {
         words: vec![recorded.to_owned()],
@@ -1826,8 +1893,40 @@ fn normalized_dart_flutter(words: &[&str]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Display-oriented linter or security scanner eligible for grouped post-run
+/// lint compaction, delegating directly to `lint::known_tool_for_words` and
+/// `filters::profile == Some(Profile::Lint)` while also unwrapping safe leading
+/// `dart`/`flutter` display flags before `analyze`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LintTarget {
+    Tool(justless_reports::lint::Tool),
+    ProfileLint,
+}
+
+impl LintTarget {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Tool(tool) => tool.name(),
+            Self::ProfileLint => "profile-lint",
+        }
+    }
+}
+
+fn lint_target(words: &[&str]) -> Option<LintTarget> {
+    if let Some(tool) = justless_reports::lint::known_tool_for_words(words) {
+        return Some(LintTarget::Tool(tool));
+    }
+    if is_dart_analyze(words) {
+        return Some(LintTarget::Tool(justless_reports::lint::Tool::DartAnalyze));
+    }
+    if justless_shell::filters::profile(words) == Some(justless_shell::filters::Profile::Lint) {
+        return Some(LintTarget::ProfileLint);
+    }
+    None
+}
+
 /// Whether `words` runs display-oriented `dart analyze` or `flutter analyze`
-/// (matching `capture::known_lint_tool`, plus safe leading display flags).
+/// with optional safe leading display flags (such as `flutter --no-color analyze`).
 fn is_dart_analyze(words: &[&str]) -> bool {
     let Some(norm) = normalized_dart_flutter(words) else {
         return false;
@@ -1852,6 +1951,52 @@ fn polyglot_test_runner(words: &[&str]) -> Option<justless_reports::polyglot_tes
         .flatten()
 }
 
+fn is_deptree_command(words: &[&str]) -> bool {
+    if let Some(norm) = normalized_dart_flutter(words) {
+        let refs: Vec<&str> = norm.iter().map(String::as_str).collect();
+        return justless_views::deptree::is_supported(&refs);
+    }
+    justless_views::deptree::is_supported(words)
+}
+
+/// Whether `words` invokes a command matched by prefix alone in
+/// `filters::legacy_hook` with a machine-format, listing, or non-executing flag
+/// that the structured gate (`polyglot_tests::runner_for_words` or
+/// `deptree::is_supported`) explicitly rejects (such as `pytest --json-report`,
+/// `dotnet test --logger:trx`, `swift test --xunit-output`, `go test -list`, or
+/// `cargo tree --prefix=none`).
+fn rejected_by_display_gate(words: &[&str]) -> bool {
+    let tool = justless_shell::filters::unwrap_tool(words);
+    let is_polyglot_head = matches!(
+        tool,
+        ["pytest" | "py.test", ..]
+            | ["python" | "python3" | "py", "-m", "pytest", ..]
+            | ["go" | "dotnet" | "swift", "test", ..]
+    );
+    if is_polyglot_head && polyglot_test_runner(words).is_none() {
+        return true;
+    }
+    if matches!(
+        tool,
+        ["cargo", rest @ ..] if matches!(justless_shell::filters::cargo_args(rest), ["tree", ..])
+    ) && !is_deptree_command(words)
+    {
+        return true;
+    }
+    let is_container_build_head = matches!(
+        tool,
+        ["docker" | "podman", "build", ..]
+            | ["docker" | "podman", "image", "build", ..]
+            | ["docker" | "podman", "buildx", "build" | "bake", ..]
+            | ["docker" | "podman", "compose", "build", ..]
+            | ["docker-compose" | "podman-compose", "build", ..]
+    );
+    if is_container_build_head && !justless_views::buildkit::is_build_command(words) {
+        return true;
+    }
+    false
+}
+
 fn format_deptree(words: &[&str], text: &str, budget: usize) -> Option<String> {
     if let Some(norm) = normalized_dart_flutter(words) {
         let refs: Vec<&str> = norm.iter().map(String::as_str).collect();
@@ -1861,7 +2006,8 @@ fn format_deptree(words: &[&str], text: &str, budget: usize) -> Option<String> {
 }
 
 /// Recognize display-oriented `dart`/`flutter` `analyze`, `test`, and `pub deps`
-/// commands so `plan` routes them cleanly with full words, `cd`, and pipes.
+/// commands for unit assertions.
+#[cfg(test)]
 fn dart_flutter_kind(words: &[&str]) -> Option<&'static str> {
     if is_dart_analyze(words) {
         return Some("dart-analyze");
@@ -1874,17 +2020,35 @@ fn dart_flutter_kind(words: &[&str]) -> Option<&'static str> {
     justless_views::deptree::is_supported(&refs).then_some("pub-deps")
 }
 
-fn format_dart_analyze(
+fn format_lint(
     root: &Path,
     words: &[&str],
+    target: LintTarget,
     text: &str,
     status: i32,
     budget: usize,
 ) -> Option<(String, Option<justless_reports::summary::Summary>)> {
-    let norm = normalized_dart_flutter(words)?;
-    let label = format!("{} analyze", norm[0]);
-    let mut lint =
-        justless_reports::lint::Lint::for_tool(root, justless_reports::lint::Tool::DartAnalyze);
+    let label = if let Some(norm) = normalized_dart_flutter(words)
+        && norm.get(1).map(String::as_str) == Some("analyze")
+    {
+        format!("{} analyze", norm[0])
+    } else {
+        justless_shell::filters::tool_label_words(words)
+    };
+    let mut lint = match target {
+        LintTarget::Tool(tool) => justless_reports::lint::Lint::for_tool(root, tool),
+        LintTarget::ProfileLint => {
+            let hint = justless_reports::lint::Tool::from_name(&label).or_else(|| {
+                label
+                    .split_once(' ')
+                    .and_then(|(prog, _)| justless_reports::lint::Tool::from_name(prog))
+            });
+            match hint {
+                Some(tool) => justless_reports::lint::Lint::for_tool(root, tool),
+                None => justless_reports::lint::Lint::new(root),
+            }
+        }
+    };
     for (index, raw) in text.lines().enumerate() {
         let cleaned = strip_ansi_cow(raw);
         lint.observe(&cleaned, index + 1, justless_state::capture::Stream::Stdout);
@@ -2010,9 +2174,51 @@ fn is_structured_log_line(trimmed: &str) -> bool {
     ) && STRUCTURED_LOG_LINE.is_match(trimmed)
 }
 
+#[inline]
+fn is_clf_access_log_line(trimmed: &str) -> bool {
+    trimmed.contains(" [") && trimmed.contains("] \"") && CLF_ACCESS_LOG.is_match(trimmed)
+}
+
+/// Recognize `logfmt` lines even when the first field is a service/component
+/// key rather than `ts=`/`level=` (e.g. `component=api level=info msg="ok"`).
+fn is_logfmt_line(trimmed: &str) -> bool {
+    if !trimmed.contains('=') || trimmed.starts_with('{') {
+        return false;
+    }
+    let (mut has_meta, mut has_payload, mut kv_count) = (false, false, 0usize);
+    for tok in trimmed.split_ascii_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        if k.is_empty()
+            || v.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            continue;
+        }
+        kv_count += 1;
+        if matches!(
+            k,
+            "ts" | "time" | "timestamp" | "level" | "lvl" | "severity"
+        ) {
+            has_meta = true;
+        } else if matches!(
+            k,
+            "msg" | "message" | "err" | "error" | "status" | "method" | "path"
+        ) {
+            has_payload = true;
+        }
+    }
+    kv_count >= 2 && has_meta && has_payload
+}
+
 /// Whether `text` is predominantly structured multi-line log output (timestamps,
-/// syslog/klog headers, container/compose prefixes, log-level prefixes, or
-/// structured JSON log records), suitable for `justless_views::logview::format`.
+/// syslog/klog headers, container/compose prefixes, log-level prefixes,
+/// `logfmt`, Rust `tracing`/Python `uvicorn`/`structlog`, CLF/Combined HTTP
+/// access logs, or structured JSON log records), suitable for
+/// `justless_views::logview::format`.
 fn looks_like_structured_logs(text: &str) -> bool {
     let mut non_empty = 0usize;
     let mut structured = 0usize;
@@ -2048,11 +2254,15 @@ fn looks_like_structured_logs(text: &str) -> bool {
         non_empty += 1;
         let matched = is_json_log(trimmed)
             || is_structured_log_line(trimmed)
+            || is_clf_access_log_line(trimmed)
+            || is_logfmt_line(trimmed)
             || (trimmed.contains('|')
                 && COMPOSE_LOG_LINE.captures(trimmed).is_some_and(|caps| {
                     let body = caps.get(1).map_or("", |m| m.as_str()).trim();
                     is_json_log(body)
                         || is_structured_log_line(body)
+                        || is_clf_access_log_line(body)
+                        || is_logfmt_line(body)
                         || body.contains("HTTP/")
                         || ["GET ", "POST ", "PUT ", "DELETE ", "PATCH "]
                             .iter()
@@ -4122,6 +4332,1095 @@ data:
             post_bash(&ws, "cat data.csv", &large_csv),
             None,
             "file reader `cat data.csv` must not be replaced by csvview"
+        );
+    }
+
+    fn post_bash_status(
+        ws: &Workspace,
+        command: &str,
+        stdout: &str,
+        status: i32,
+    ) -> Option<String> {
+        let input = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "session_id": "unit-postroute-parity",
+            "cwd": ws.root,
+            "tool_input": { "command": command },
+            "tool_response": {
+                "stdout": stdout,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "exitCode": status,
+            }
+        });
+        claude_bash(ws, &input)?["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn post_run_security_and_wave_linters_compact_without_leaking_secrets() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. `trivy fs .` table vulnerabilities with CRITICAL pinned ahead of HIGH/MEDIUM/LOW.
+        let mut trivy_fs = String::from(
+            "\
+2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled
+2026-12-27T09:00:01Z\tINFO\tNumber of language-specific files\tnum=2
+
+web/package-lock.json (npm)
+===========================
+Total: 14 (UNKNOWN: 0, LOW: 4, MEDIUM: 4, HIGH: 5, CRITICAL: 1)
+
+┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐
+│     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ axios            │ CVE-2023-45857 │ CRITICAL │ fixed  │ 0.27.2            │ 1.6.0         │ axios: CSRF vulnerability exposing XSRF      │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2023-45857   │
+",
+        );
+        for i in 0..13 {
+            let sev = match i % 3 {
+                0 => "HIGH    ",
+                1 => "MEDIUM  ",
+                _ => "LOW     ",
+            };
+            trivy_fs.push_str(&format!(
+                "\
+├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤
+│ pkg-lib-{i:02}       │ CVE-2024-{:05} │ {sev} │ fixed  │ 1.0.{i:<13} │ 1.1.0         │ pkg-lib-{i:02}: vulnerability detail text    │
+│                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/cve-2024-{:05}   │
+",
+                10000 + i,
+                10000 + i
+            ));
+        }
+        trivy_fs.push_str(
+            "└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘\n",
+        );
+        assert!(trivy_fs.len() > 4_096, "len={}", trivy_fs.len());
+        let shown = post_bash_status(&ws, "trivy fs .", &trivy_fs, 1)
+            .expect("trivy fs should compact via postroute");
+        assert!(shown.contains("trivy fs: 14 finding(s)"), "{shown}");
+        assert!(shown.contains("CVE-2023-45857"), "{shown}");
+        assert!(shown.contains("[CRITICAL]"), "{shown}");
+        assert!(!shown.contains("https://avd.aquasec.com"), "{shown}");
+        assert!(shown.contains("· exit 1]"), "{shown}");
+        assert!(shown.len() * 3 < trivy_fs.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &trivy_fs);
+
+        // 2. `trivy config .` with misconfigs + secrets section MUST NEVER echo raw secret snippet.
+        let custom_trivy_secret = ["TRIVY_RAW_", "UNMATCHED_SECRET_", "9988776655"].concat();
+        let mut trivy_cfg = String::from(
+            "\
+2026-12-27T09:00:00Z\tINFO\t[misconfig] Misconfiguration scanning is enabled
+2026-12-27T09:00:00Z\tINFO\t[secret] Secret scanning is enabled
+
+infra/storage.tf (terraform)
+============================
+Tests: 20 (SUCCESSES: 10, FAILURES: 10)
+Failures: 10 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 10, CRITICAL: 0)
+",
+        );
+        for i in 1..=10 {
+            trivy_cfg.push_str(&format!(
+                "\n\
+AVD-AWS-0086 (HIGH): S3 Bucket does not block public access
+═══════════════════════════════════════════════════════════
+Public access to S3 buckets should be blocked to prevent unauthorized reads.
+
+See https://avd.aquasec.com/misconfig/avd-aws-0086
+───────────────────────────────────────────────────────────
+ infra/storage_{i:02}.tf:12-24
+───────────────────────────────────────────────────────────
+  12 ┌ resource \"aws_s3_bucket\" \"assets_{i:02}\" {{
+  13 │   bucket = \"acme-assets-{i:02}\"
+  24 └ }}
+───────────────────────────────────────────────────────────
+"
+            ));
+        }
+        trivy_cfg.push_str(&format!(
+            "\n\
+config.env (secrets)
+====================
+Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+
+HIGH: Custom Key (custom-secret-rule)
+═════════════════════════════════════
+Hardcoded custom credential
+─────────────────────────────────────
+ config.env:4
+─────────────────────────────────────
+   4 [ {custom_trivy_secret}
+─────────────────────────────────────
+"
+        ));
+        assert!(trivy_cfg.len() > 4_096);
+        let shown = post_bash_status(&ws, "trivy config .", &trivy_cfg, 1)
+            .expect("trivy config should compact");
+        assert!(shown.contains("AVD-AWS-0086"), "{shown}");
+        assert!(shown.contains("custom-secret-rule"), "{shown}");
+        assert!(shown.contains("config.env:4 [stdout:"), "{shown}");
+        assert!(
+            !shown.contains(&custom_trivy_secret),
+            "trivy config leaked raw secret snippet:\n{shown}"
+        );
+        assert_archive_exact_and_accounted(&ws, &shown, &trivy_cfg);
+
+        // 3. `gitleaks detect -v` (direct AND tailed without banner!) MUST NEVER echo raw secrets,
+        //    even for arbitrary custom secrets unknown to `justless_core::redact`.
+        let custom_leak = ["CUSTOM_RAW_", "LEAK_PAYLOAD_", "ALPHA987654"].concat();
+        let vendor_leak = ["ghp_", "1234567890abcdef", "1234567890abcdef1234"].concat();
+        let mut gitleaks = String::from(
+            "\
+    ○
+    │╲
+    │ ○
+    ○ ░
+    ░    gitleaks
+
+",
+        );
+        for i in 1..=16 {
+            let (sec, rule) = if i % 2 == 0 {
+                (&vendor_leak, "github-pat")
+            } else {
+                (&custom_leak, "generic-api-key")
+            };
+            gitleaks.push_str(&format!(
+                "\
+Finding:     API_SECRET_{i:02}={sec}
+Secret:      {sec}
+RuleID:      {rule}
+Entropy:     4.512345
+File:        config/service_{i:02}.env
+Line:        {line}
+Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef{i:02}
+Author:      Alice Dev
+Email:       alice@example.com
+Date:        2026-12-20T10:15:{i:02}Z
+Message:     commit message with extra padding for realistic output size #{i:02}
+Fingerprint: a1b2c3d4{i:02}:config/service_{i:02}.env:{rule}:{line}
+
+",
+                line = 10 + i
+            ));
+        }
+        gitleaks.push_str(
+            "\
+9:22AM INF 42 commits scanned.
+9:22AM INF scan completed in 182ms
+9:22AM WRN leaks found: 16
+",
+        );
+        assert!(gitleaks.len() > 4_096, "len={}", gitleaks.len());
+        for cmd in [
+            "gitleaks detect -v",
+            "gitleaks detect -v | tail -n 300",
+            "gitleaks protect --staged -v",
+        ] {
+            let shown = post_bash_status(&ws, cmd, &gitleaks, 1)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(shown.contains("16 finding(s)"), "{cmd}: {shown}");
+            assert!(shown.contains("generic-api-key"), "{cmd}: {shown}");
+            assert!(shown.contains("github-pat"), "{cmd}: {shown}");
+            assert!(shown.contains("· exit 1]"), "{cmd}: {shown}");
+            assert!(
+                !shown.contains(&custom_leak) && !shown.contains(&vendor_leak),
+                "{cmd} leaked raw secret:\n{shown}"
+            );
+            assert!(
+                !shown.contains("Finding:") && !shown.contains("Secret:"),
+                "{cmd} echoed raw gitleaks secret field:\n{shown}"
+            );
+            assert!(shown.len() * 3 < gitleaks.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &gitleaks);
+        }
+
+        // 4. `checkov` (default AND `--output cli | head -n 500`).
+        let mut checkov = String::from(
+            "\
+terraform scan results:
+
+Passed checks: 42, Failed checks: 14, Skipped checks: 0
+",
+        );
+        for i in 1..=14 {
+            checkov.push_str(&format!(
+                "\n\
+Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"
+\tFAILED for resource: aws_s3_bucket.logs_{i:02}
+\tFile: /infra/s3_{i:02}.tf:1-14
+\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging
+
+\t\t1  | resource \"aws_s3_bucket\" \"logs_{i:02}\" {{
+\t\t2  |   bucket = \"acme-logs-{i:02}\"
+\t\t14 | }}
+"
+            ));
+        }
+        assert!(checkov.len() > 4_096);
+        for cmd in ["checkov -d .", "checkov --output cli -d . | head -n 500"] {
+            assert!(plan(cmd).is_some(), "plan should accept {cmd}");
+            let shown = post_bash_status(&ws, cmd, &checkov, 1)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(shown.contains("checkov: 14 finding(s)"), "{cmd}: {shown}");
+            assert!(shown.contains("CKV_AWS_18 ×14"), "{cmd}: {shown}");
+            assert!(shown.len() * 4 < checkov.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &checkov);
+        }
+
+        // 5. `detekt` grouped rulesets.
+        let mut detekt = String::from("potential-bugs - 40min debt\n");
+        for i in 1..=45 {
+            detekt.push_str(&format!(
+                "\tUnsafeCast - [cast] at /repo/src/main/kotlin/com/acme/Parser{i:02}.kt:{}:12 - Signature=Parser{i:02}.kt$Parser{i:02}$parse\n",
+                10 + i
+            ));
+        }
+        detekt.push_str(
+            "\nOverall debt: 40min\npotential-bugs - 45 findings\nAnalysis failed with 45 weighted issues.\n",
+        );
+        assert!(detekt.len() > 4_096);
+        let shown = post_bash_status(&ws, "detekt -i src/", &detekt, 2)
+            .expect("detekt should compact via postroute");
+        assert!(shown.contains("detekt: 45 finding(s)"), "{shown}");
+        assert!(shown.contains("potential-bugs/UnsafeCast ×45"), "{shown}");
+        assert!(shown.contains("· exit 2]"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &detekt);
+
+        // 6. `oxlint` graphical diagnostics.
+        let mut oxlint = String::new();
+        for i in 1..=25 {
+            oxlint.push_str(&format!(
+                "\
+  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.
+   ╭─[src/mod_{i:02}.ts:14:20]
+ 13 │ export function parse_{i:02}(
+ 14 │   payload: any,
+    ·            ───
+ 15 │ ): void {{}}
+    ╰────
+  help: Use `unknown` instead.
+
+"
+            ));
+        }
+        oxlint.push_str(
+            "Found 0 warnings and 25 errors.\nFinished in 12ms on 84 files with 92 rules using 8 threads.\n",
+        );
+        assert!(oxlint.len() > 4_096);
+        let shown = post_bash_status(&ws, "oxlint src/", &oxlint, 1)
+            .expect("oxlint should compact via postroute");
+        assert!(shown.contains("oxlint: 25 finding(s)"), "{shown}");
+        assert!(
+            shown.contains("typescript-eslint(no-explicit-any) ×25"),
+            "{shown}"
+        );
+        assert!(shown.len() * 4 < oxlint.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &oxlint);
+
+        // 7. `helm lint | tail -n 120` (tailed so `==> Linting` header is gone;
+        //    format_lint resolves `Tool::HelmLint` and compacts cleanly!).
+        let mut helm_lint = String::new();
+        for i in 1..=80 {
+            helm_lint.push_str(&format!(
+                "[WARNING] templates/deploy-{i:02}.yaml: object name does not conform to Kubernetes naming requirements (entry {i:02})\n"
+            ));
+        }
+        helm_lint.push_str(
+            "[ERROR] templates/service.yaml: parse error at (app/templates/service.yaml:14): unclosed action\n\
+             Error: 1 chart(s) linted, 1 chart(s) failed\n",
+        );
+        assert!(helm_lint.len() > 4_096);
+        let shown = post_bash_status(&ws, "helm lint charts/app | tail -n 120", &helm_lint, 1)
+            .expect("tailed helm lint should compact via Tool::HelmLint");
+        assert!(shown.contains("helm lint: 81 finding(s)"), "{shown}");
+        assert!(shown.contains("templates/service.yaml"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &helm_lint);
+
+        // 8. Verify `lint_target` covers Wave-6 & security linters uniformly.
+        for (cmd, expected_tag) in [
+            (&["trivy", "fs", "."][..], "trivy"),
+            (&["trivy", "config", "."][..], "trivy"),
+            (&["trivy", "repo", "https://example.com/r"][..], "trivy"),
+            (&["gitleaks", "detect", "-v"][..], "gitleaks"),
+            (&["gitleaks", "protect", "--staged"][..], "gitleaks"),
+            (&["checkov", "--output", "cli", "-d", "."][..], "checkov"),
+            (&["detekt", "-i", "src/"][..], "detekt"),
+            (&["oxlint", "src/"][..], "profile-lint"),
+            (&["tflint", "-f", "compact"][..], "profile-lint"),
+            (&["bandit", "-r", "src/"][..], "profile-lint"),
+            (&["semgrep", "scan", "--config", "auto"][..], "profile-lint"),
+            (&["helm", "lint", "charts/app"][..], "profile-lint"),
+            (&["cargo", "deny", "check"][..], "profile-lint"),
+            (&["flutter", "--no-color", "analyze"][..], "dart-analyze"),
+            (&["phpstan", "analyse", "src"][..], "phpstan"),
+            (&["sqlfluff", "lint", "sql/"][..], "sqlfluff"),
+            (&["mix", "credo"][..], "credo"),
+            (&["actionlint"][..], "actionlint"),
+        ] {
+            assert_eq!(
+                lint_target(cmd).map(LintTarget::tag),
+                Some(expected_tag),
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_run_polyglot_test_runners_compact_bazel_rails_zig_mocha_and_all_15_planned() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. `bazel test //...` (and `bazelisk test //... | head -n 500`).
+        let mut bazel = String::from(
+            "\
+INFO: Analyzed 120 targets (42 packages loaded, 1840 targets configured).
+INFO: Found 120 test targets...
+FAIL: //services/orders:checkout_test (see /private/var/tmp/_bazel/testlogs/orders/checkout_test/test.log)
+INFO: From Testing //services/orders:checkout_test:
+==================== Test output for //services/orders:checkout_test:
+[  FAILED  ] OrderTest.AppliesVat (3 ms)
+services/orders/checkout_test.cc:42: Failure
+Expected: 120
+Actual: 100
+================================================================================
+",
+        );
+        for i in 1..=90 {
+            bazel.push_str(&format!(
+                "//services/billing:tax_test_{i:02}                                          PASSED in 0.4s\n"
+            ));
+        }
+        bazel.push_str(
+            "\
+//services/orders:checkout_test                                          FAILED in 1.4s
+  /private/var/tmp/_bazel/testlogs/orders/checkout_test/test.log
+Executed 91 out of 91 tests: 90 tests pass and 1 fails locally.
+",
+        );
+        assert!(bazel.len() > 4_096);
+        for cmd in ["bazel test //...", "bazelisk test //... | head -n 500"] {
+            assert!(plan(cmd).is_some(), "plan should accept {cmd}");
+            let shown = post_bash_status(&ws, cmd, &bazel, 3)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                shown.contains("1 reported failing test(s)"),
+                "{cmd}: {shown}"
+            );
+            assert!(
+                shown.contains("//services/orders:checkout_test"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("· exit 3]"), "{cmd}: {shown}");
+            assert!(shown.len() * 4 < bazel.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &bazel);
+        }
+
+        // 2. `rails test`, `rails test:models`, and `ruby -Itest test/models/order_test.rb`.
+        let mut minitest = String::from(
+            "\
+Running 120 tests in a single process (parallelization threshold is 50)
+Run options: --seed 42109
+
+# Running:
+
+",
+        );
+        for i in 1..=118 {
+            minitest.push_str(&format!("OrderTest#test_ok_scenario_{i:03} = 0.01 s = .\n"));
+        }
+        minitest.push_str(
+            "\n\
+Finished in 4.123456s, 29.1011 runs/s, 82.4551 assertions/s.
+
+  1) Failure:
+OrderTest#test_applies_vat_eu [test/models/order_test.rb:14]:
+Expected: 120
+  Actual: 100
+
+  2) Error:
+CheckoutTest#test_empty_cart [test/services/checkout_test.rb:28]:
+NoMethodError: undefined method `total' for nil
+    app/services/checkout.rb:42:in `charge'
+
+120 runs, 240 assertions, 1 failures, 1 errors, 0 skips
+",
+        );
+        assert!(minitest.len() > 4_096);
+        for cmd in [
+            "rails test",
+            "rails test:models",
+            "ruby -Itest test/models/order_test.rb | head -n 500",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept {cmd}");
+            let shown = post_bash_status(&ws, cmd, &minitest, 1)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                shown.contains("2 reported failing test(s)"),
+                "{cmd}: {shown}"
+            );
+            assert!(
+                shown.contains("OrderTest#test_applies_vat_eu"),
+                "{cmd}: {shown}"
+            );
+            assert!(
+                shown.contains("CheckoutTest#test_empty_cart"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.len() * 4 < minitest.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &minitest);
+        }
+
+        // 3. `zig test` and `zig build test`.
+        let mut zig = String::new();
+        for i in 1..=120 {
+            zig.push_str(&format!("{i}/121 test.ok_case_{i:03}_validation...OK\n"));
+        }
+        zig.push_str(
+            "\
+121/121 test.calculate_vat_eu...FAIL (TestExpectedEqual)
+/workspace/src/tax.zig:42:5: 0x104a2b3c in calculateVat (test)
+    return error.TestExpectedEqual;
+120 passed; 0 skipped; 1 failed.
+",
+        );
+        assert!(zig.len() > 4_096);
+        for cmd in ["zig test src/main.zig", "zig build test"] {
+            let shown = post_bash_status(&ws, cmd, &zig, 1)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                shown.contains("1 reported failing test(s)"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("TestExpectedEqual"), "{cmd}: {shown}");
+            assert!(
+                shown.contains("/workspace/src/tax.zig:42:5"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.len() * 4 < zig.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &zig);
+        }
+
+        // 4. `mocha` and `yarn mocha --reporter spec`.
+        let mut mocha = String::from("\n  OrderService\n");
+        for i in 1..=100 {
+            mocha.push_str(&format!(
+                "    ✓ computes valid order pricing scenario #{i:03} (2ms)\n"
+            ));
+        }
+        mocha.push_str(
+            "\
+    1) applies VAT to EU orders
+
+  100 passing (182ms)
+  1 failing
+
+  1) OrderService
+       applies VAT to EU orders:
+     AssertionError: expected 100 to equal 120
+      + expected - actual
+      -100
+      +120
+      at Context.<anonymous> (test/orders.test.js:42:14)
+      at processImmediate (node:internal/timers:478:21)
+",
+        );
+        assert!(mocha.len() > 4_096);
+        for cmd in ["mocha", "yarn mocha --reporter spec"] {
+            let shown = post_bash_status(&ws, cmd, &mocha, 1)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                shown.contains("1 reported failing test(s)"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.contains("AssertionError"), "{cmd}: {shown}");
+            assert!(
+                shown.contains("test/orders.test.js:42:14"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.len() * 4 < mocha.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &mocha);
+        }
+
+        // 5. All 15 polyglot test runners are recognized by `plan()` and `polyglot_test_runner()`.
+        for cmd in [
+            "pytest -v",
+            "python3 -m unittest discover",
+            "go test ./...",
+            "dotnet test",
+            "mvn test",
+            "./gradlew :app:test",
+            "swift test",
+            "ctest --output-on-failure",
+            "mix test",
+            "deno test",
+            "flutter --no-color test",
+            "bazel test //...",
+            "rails test:models",
+            "zig test src/main.zig",
+            "mocha --reporter spec",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept {cmd}");
+            let words: Vec<&str> = cmd.split_whitespace().collect();
+            assert!(
+                polyglot_test_runner(&words).is_some(),
+                "polyglot_test_runner should accept {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_run_cloud_buildkit_cli_deptree_and_logview_wave_parity() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. `terraform validate` / `tofu validate`.
+        let mut tf_val = String::new();
+        for i in 1..=20 {
+            tf_val.push_str(&format!(
+                "\
+╷
+│ Error: Missing required argument
+│
+│   with aws_s3_bucket.logs_{i:02},
+│   on infra/s3_{i:02}.tf line 12, in resource \"aws_s3_bucket\" \"logs_{i:02}\":
+│   12: resource \"aws_s3_bucket\" \"logs_{i:02}\" {{
+│
+│ The argument \"bucket\" is required, but no definition was found.
+╵
+"
+            ));
+        }
+        assert!(tf_val.len() > 4_096);
+        for cmd in ["terraform validate", "tofu validate"] {
+            let shown = post_bash_status(&ws, cmd, &tf_val, 1)
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(
+                shown.contains(&format!(
+                    "{cmd}: 20 diagnostic(s) (20 error(s), 0 warning(s))"
+                )),
+                "{cmd}: {shown}"
+            );
+            assert!(
+                shown.contains("error Missing required argument ×20"),
+                "{cmd}: {shown}"
+            );
+            assert!(shown.len() * 6 < tf_val.len(), "{cmd}: {shown}");
+            assert_archive_exact_and_accounted(&ws, &shown, &tf_val);
+        }
+
+        // 2. `kubectl rollout history deploy/api`.
+        let mut rollout = String::from("deployment.apps/api\nREVISION  CHANGE-CAUSE\n");
+        for rev in 1..=280 {
+            rollout.push_str(&format!("{rev:<10}<none>\n"));
+        }
+        rollout.push_str(
+            "281       kubectl set image deployment/api api=ghcr.io/acme/api:2.1.0 --record=true\n\
+             282       <none>\n\
+             283       kubectl set image deployment/api api=ghcr.io/acme/api:2.1.1 --record=true\n",
+        );
+        assert!(rollout.len() > 4_096, "len={}", rollout.len());
+        let shown = post_bash(&ws, "kubectl -n prod rollout history deploy/api", &rollout)
+            .expect("kubectl rollout history should compact");
+        assert!(
+            shown.contains(
+                "kubectl rollout history: deployment.apps/api (283 revisions, latest=#283)"
+            ),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("#1..#278 (278 revisions, <none>)"),
+            "{shown}"
+        );
+        assert!(shown.contains("#283  kubectl set image"), "{shown}");
+        assert!(shown.len() * 5 < rollout.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &rollout);
+
+        // 3. `aws ec2 describe-instances --output text`, `gcloud sql instances list`, `az aks nodepool list`.
+        let mut ec2 = String::new();
+        for i in 1..=50 {
+            ec2.push_str(&format!(
+                "RESERVATIONS\t123456789012\tr-{i:08x}\n\
+                 INSTANCES\t0\tx86_64\ti-{i:016x}\tm6i.large\t10.0.1.{i}\n\
+                 STATE\t16\trunning\n\
+                 TAGS\tName\tapi-node-{i:02}\n"
+            ));
+        }
+        ec2.push_str(
+            "RESERVATIONS\t123456789012\tr-deadbeef\n\
+             INSTANCES\t0\tx86_64\ti-00000000deadbeef\tc7g.xlarge\t10.0.2.9\n\
+             STATE\t80\tstopped\n\
+             TAGS\tName\tbatch-worker-01\n",
+        );
+        assert!(ec2.len() > 4_096);
+        let shown = post_bash(&ws, "aws ec2 describe-instances --output text", &ec2)
+            .expect("aws ec2 text should compact");
+        assert!(shown.contains("i-00000000deadbeef"), "{shown}");
+        assert!(shown.contains("running (m6i.large) ×50"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &ec2);
+
+        let mut sql = String::from(
+            "NAME            DATABASE_VERSION  LOCATION       TIER              PRIMARY_ADDRESS  STATUS\n",
+        );
+        for i in 1..=55 {
+            sql.push_str(&format!(
+                "pg-prod-{i:02}      POSTGRES_16       us-central1-a  db-custom-4-16384 10.10.0.{i:<3}      RUNNABLE\n"
+            ));
+        }
+        sql.push_str(
+            "pg-staging-01   POSTGRES_16       us-central1-b  db-custom-2-8192  10.10.1.9        SUSPENDED\n",
+        );
+        assert!(sql.len() > 4_096);
+        let shown =
+            post_bash(&ws, "gcloud sql instances list", &sql).expect("gcloud sql should compact");
+        assert!(shown.contains("pg-staging-01"), "{shown}");
+        assert!(shown.contains("SUSPENDED"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &sql);
+
+        let mut aks = String::from(
+            "Name        OsType    VmSize           Count    MaxPods    ProvisioningState    Mode\n\
+             ----------  --------  ---------------  -------  ---------  -------------------  ------\n",
+        );
+        for i in 1..=55 {
+            aks.push_str(&format!(
+                "pool{i:02}      Linux     Standard_D4s_v5  3        110        Succeeded            User\n"
+            ));
+        }
+        aks.push_str(
+            "gpupool     Linux     Standard_NC6s    0        30         Failed               User\n",
+        );
+        assert!(aks.len() > 4_096);
+        let shown = post_bash(
+            &ws,
+            "az aks nodepool list -g prod-rg --cluster-name prod-aks -o table",
+            &aks,
+        )
+        .expect("az aks nodepool list should compact");
+        assert!(shown.contains("gpupool"), "{shown}");
+        assert!(shown.contains("Failed"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &aks);
+
+        // 4. Multi-platform BuildKit (`docker buildx build --platform linux/amd64,linux/arm64 .`).
+        let mut bk = String::from(
+            "\
+[+] Building 24.5s (11/11) FINISHED
+#1 [internal] load build definition from Dockerfile
+#1 DONE 0.1s
+#2 [linux/amd64 builder 1/3] FROM docker.io/library/rust:1.91-slim
+#2 CACHED
+#3 [linux/arm64 builder 1/3] FROM docker.io/library/rust:1.91-slim
+#3 CACHED
+#4 [linux/amd64 builder 2/3] COPY . .
+#4 DONE 0.2s
+#5 [linux/arm64 builder 2/3] COPY . .
+#5 DONE 0.2s
+#6 [linux/amd64 builder 3/3] RUN cargo build --release
+#7 [linux/arm64 builder 3/3] RUN cargo build --release
+",
+        );
+        for i in 0..70 {
+            bk.push_str(&format!(
+                "#6 {:.3}    Compiling dep-crate-{i:03} v1.0.0\n\
+                 #7 {:.3}    Compiling dep-crate-{i:03} v1.0.0\n",
+                0.2 + i as f64 * 0.05,
+                0.3 + i as f64 * 0.06
+            ));
+        }
+        bk.push_str("#6 DONE 18.4s\n#7 DONE 24.1s\n#8 exporting to image\n#8 DONE 1.2s\n");
+        assert!(bk.len() > 4_096);
+        let bk_cmd = "docker buildx build --platform linux/amd64,linux/arm64 .";
+        assert!(
+            plan(bk_cmd).is_some(),
+            "plan should accept buildkit command"
+        );
+        let shown = post_bash(&ws, bk_cmd, &bk).expect("multi-platform buildkit should compact");
+        assert!(shown.contains("docker buildx build"), "{shown}");
+        assert!(shown.contains("RUN cargo build --release"), "{shown}");
+        assert!(shown.len() * 4 < bk.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &bk);
+
+        // 5. `pip-audit` and `bundle-audit check` (`cli_views`).
+        let mut pip_audit = String::from(
+            "\
+Found 42 known vulnerabilities in 42 packages
+Name           Version  ID                  Fix Versions  Aliases         Description
+-------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------
+cryptography   41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates
+                                                                          using malformed ASN.1 input
+",
+        );
+        for i in 1..=41 {
+            pip_audit.push_str(&format!(
+                "urllib3-{i:02}     1.26.{i:<2}  GHSA-aaaa-bbbb-{i:04} 1.26.19       CVE-2024-{:05}  Proxy-Authorization header leak across cross-origin redirects in urllib3\n\
+                                                                                          when following HTTP redirects across different hostnames or schemes\n",
+                10000 + i
+            ));
+        }
+        assert!(pip_audit.len() > 8_000, "len={}", pip_audit.len());
+        let shown = post_bash_status(&ws, "pip-audit --desc --aliases", &pip_audit, 1)
+            .expect("pip-audit should compact");
+        assert!(
+            shown.contains("cryptography 41.0.3 (PYSEC-2023-254, CVE-2023-49083)"),
+            "{shown}"
+        );
+        assert!(shown.contains("fix: 41.0.6"), "{shown}");
+        assert!(shown.len() * 2 < pip_audit.len(), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &pip_audit);
+
+        let mut bundle_audit = String::new();
+        for i in 0..24 {
+            bundle_audit.push_str(&format!(
+                "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-{:05}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n",
+                10000 + i
+            ));
+        }
+        bundle_audit.push_str(
+            "\
+Name: rack
+Version: 2.2.6
+CVE: CVE-2024-99999
+GHSA: GHSA-2222-3333-4444
+Criticality: Critical
+URL: https://github.com/advisories/GHSA-2222-3333-4444
+Title: Remote code execution in Rack multipart parser
+Solution: upgrade to >= 2.2.9
+
+Vulnerabilities found!
+",
+        );
+        assert!(bundle_audit.len() > 4_096);
+        let shown = post_bash_status(&ws, "bundle-audit check", &bundle_audit, 1)
+            .expect("bundle-audit should compact");
+        assert!(
+            shown.contains("[critical] rack 2.2.6 (CVE-2024-99999, GHSA-2222-3333-4444)"),
+            "{shown}"
+        );
+        assert_archive_exact_and_accounted(&ws, &shown, &bundle_audit);
+
+        // 6. Wave 29-3 `logview` formats on unrouted commands: CLF HTTP access logs,
+        //    non-leading `logfmt`, Rust `tracing`, and Python `uvicorn`.
+        let mut tracing_logs = String::new();
+        for i in 1..=140 {
+            tracing_logs.push_str(&format!(
+                "2026-12-27T10:00:{:02}.123456Z  INFO my_app::orders: processed order order_id={i:04} latency_ms={}\n",
+                i % 60,
+                4 + (i % 9)
+            ));
+        }
+        tracing_logs.push_str(
+            "2026-12-27T10:02:21.000000Z ERROR my_app::billing: stripe webhook verification failed\n",
+        );
+        assert!(tracing_logs.len() > 8_000);
+        let shown = post_bash(&ws, "./target/debug/my-server", &tracing_logs)
+            .expect("Rust tracing logs should compact via logview");
+        assert!(
+            shown.contains("stripe webhook verification failed"),
+            "{shown}"
+        );
+        assert!(shown.contains("[stdout:141]"), "{shown}");
+        assert!(!shown.contains("[output clipped"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &tracing_logs);
+
+        let mut uvicorn_logs = String::new();
+        for i in 1..=140 {
+            uvicorn_logs.push_str(&format!(
+                "INFO:     127.0.0.1:{} - \"GET /api/v1/items/{i:04} HTTP/1.1\" 200 OK\n",
+                50000 + i
+            ));
+        }
+        uvicorn_logs.push_str(
+            "ERROR:    127.0.0.1:59999 - \"POST /api/v1/checkout HTTP/1.1\" 500 Internal Server Error\n",
+        );
+        assert!(uvicorn_logs.len() > 8_000);
+        let shown = post_bash(&ws, "uvicorn app.main:app", &uvicorn_logs)
+            .expect("Python uvicorn logs should compact via logview");
+        assert!(
+            shown.contains("/api/v1/checkout") && shown.contains("500"),
+            "{shown}"
+        );
+        assert!(shown.contains("[stdout:141]"), "{shown}");
+        assert!(!shown.contains("[output clipped"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &uvicorn_logs);
+        let mut clf_logs = String::new();
+        for i in 1..=120 {
+            clf_logs.push_str(&format!(
+                "10.0.0.{} - - [25/Nov/2026:10:00:{:02} +0000] \"GET /api/v1/orders/{i:04} HTTP/1.1\" 200 1234 \"-\" \"curl/8.4.0\"\n",
+                (i % 200) + 1,
+                i % 60
+            ));
+        }
+        clf_logs.push_str(
+            "10.0.0.99 - - [25/Nov/2026:10:02:01 +0000] \"POST /api/v1/charge HTTP/1.1\" 502 84 \"-\" \"curl/8.4.0\"\n",
+        );
+        assert!(clf_logs.len() > 8_000);
+        let shown = post_bash(&ws, "python3 replay_access.py", &clf_logs)
+            .expect("CLF HTTP access logs should compact via logview");
+        assert!(
+            shown.contains("/api/v1/charge") && shown.contains("502"),
+            "{shown}"
+        );
+        assert!(shown.contains("[stdout:121]"), "{shown}");
+        assert!(!shown.contains("[output clipped"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &clf_logs);
+
+        let mut logfmt = String::new();
+        for i in 1..=140 {
+            logfmt.push_str(&format!(
+                "component=api level=info msg=\"handled request\" path=/v1/items/{i:04} status=200 latency={}ms\n",
+                5 + (i % 15)
+            ));
+        }
+        logfmt.push_str(
+            "component=api level=error msg=\"upstream timeout\" path=/v1/charge status=504 latency=3001ms\n",
+        );
+        assert!(logfmt.len() > 8_000);
+        let shown = post_bash(&ws, "python3 worker.py", &logfmt)
+            .expect("non-leading logfmt logs should compact via logview");
+        assert!(shown.contains("upstream timeout"), "{shown}");
+        assert!(shown.contains("[stdout:141]"), "{shown}");
+        assert!(!shown.contains("[output clipped"), "{shown}");
+        assert_archive_exact_and_accounted(&ws, &shown, &logfmt);
+
+        // 7. Extended `deptree` commands accepted in `plan()`.
+        for cmd in [
+            "cargo tree",
+            "poetry show --tree",
+            "composer show --tree",
+            "mix deps.tree --format pretty",
+            "swift package show-dependencies",
+            "dotnet list App.csproj package",
+            "mvn -pl core dependency:tree",
+            "./gradlew :app:dependencies",
+        ] {
+            assert!(plan(cmd).is_some(), "plan should accept deptree `{cmd}`");
+        }
+    }
+
+    #[test]
+    fn post_run_negative_machine_format_gating_and_lossless_only() {
+        let (_dir, ws) = test_workspace("");
+
+        // 1. Machine-format, watch, and single-revision flags stay strictly out of `plan()`
+        //    and out of lint/test/cloud/cli/deptree/buildkit classifiers.
+        for rejected in [
+            "trivy fs -f json .",
+            "trivy fs --format=sarif .",
+            "trivy config -o report.txt .",
+            "gitleaks detect -f json",
+            "gitleaks detect --report-format=sarif",
+            "checkov -o json",
+            "checkov -o sarif -d .",
+            "detekt -r xml:out.xml",
+            "oxlint -f json src/",
+            "go test -json ./...",
+            "pytest --json-report",
+            "mocha -R json",
+            "bazel test --test_output=streamed //...",
+            "rails test --json",
+            "zig test --watch src/main.zig",
+            "terraform validate -json",
+            "tofu validate -json",
+            "kubectl rollout history deploy/api -o json",
+            "kubectl rollout history deploy/api --revision=4",
+            "pip-audit -f json",
+            "bundle-audit check -F json",
+            "docker build --progress=rawjson .",
+            "docker build -q .",
+            "poetry show",
+            "composer show",
+        ] {
+            assert!(
+                plan(rejected).is_none(),
+                "plan() must reject machine/watch/non-display command: {rejected}"
+            );
+            let words: Vec<&str> = rejected.split_whitespace().collect();
+            assert!(
+                lint_target(&words).is_none(),
+                "lint_target must reject: {rejected}"
+            );
+            assert!(
+                polyglot_test_runner(&words).is_none(),
+                "polyglot_test_runner must reject: {rejected}"
+            );
+            assert!(
+                justless_views::cloud_views::kind_tag(&words).is_none(),
+                "cloud_views must reject: {rejected}"
+            );
+            assert!(
+                justless_views::cli_views::kind_tag(&words).is_none(),
+                "cli_views must reject: {rejected}"
+            );
+            assert!(
+                !justless_views::buildkit::is_build_command(&words),
+                "buildkit must reject: {rejected}"
+            );
+            assert!(
+                !is_deptree_command(&words),
+                "deptree must reject: {rejected}"
+            );
+        }
+
+        // 2. Piped machine-format commands recorded via `loose()` collapse to `"sh"`,
+        //    never bare `[program]` (preventing dropped flags from triggering reports).
+        for piped_machine in [
+            "cd infra && checkov -o json | head -n 500",
+            "cd web && mocha -R json | python3 tally.py",
+            "cd py && pip-audit -f json | python3 tally.py",
+            "cd app && detekt -r xml:out.xml | python3 tally.py",
+        ] {
+            assert_eq!(
+                unknown_plan(piped_machine)
+                    .map(|p| p.words.join(" "))
+                    .as_deref(),
+                Some("sh"),
+                "loose() must record {piped_machine} as `sh`"
+            );
+        }
+
+        // 3. End-to-end negative gating: `trivy fs -f json`, `go test -json`,
+        //    `terraform validate -json`, and `checkov -o json | head -n 500` NEVER
+        //    produce a lint, test, or cloud-view report.
+        let mut go_ndjson = String::new();
+        for i in 1..=90 {
+            go_ndjson.push_str(&format!(
+                "{{\"Time\":\"2026-12-27T10:00:{:02}Z\",\"Action\":\"pass\",\"Package\":\"acme/billing\",\"Test\":\"TestCase{i:03}\",\"Elapsed\":0.01}}\n",
+                i % 60
+            ));
+        }
+        assert!(go_ndjson.len() > 4_096);
+        if let Some(shown) = post_bash(&ws, "go test -json ./...", &go_ndjson) {
+            let id = run_id_from(&shown);
+            let rec: Value = serde_json::from_slice(
+                &fs::read(ws.state.join("runs").join(&id).join("record.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                rec["replaced"].is_null(),
+                "go test -json must keep the ordinary preview (not replaced):\n{shown}"
+            );
+            assert!(
+                !shown.contains("go test:") && !shown.contains("reported failing test"),
+                "go test -json must not use polyglot_tests:\n{shown}"
+            );
+            assert!(
+                shown.contains("[output clipped. Full log retained.]"),
+                "go test -json should only get the ordinary clipped preview:\n{shown}"
+            );
+        }
+
+        let mut checkov_text = String::from(
+            "terraform scan results:\n\nPassed checks: 1, Failed checks: 28, Skipped checks: 0\n",
+        );
+        for i in 1..=28 {
+            checkov_text.push_str(&format!(
+                "\nCheck: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\tFAILED for resource: aws_s3_bucket.b{i:02}\n\tFile: /infra/s3_{i:02}.tf:1-14\n\tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging\n\n\t\t1 | resource \"aws_s3_bucket\" \"b{i:02}\" {{}}\n"
+            ));
+        }
+        assert!(checkov_text.len() > 4_096, "len={}", checkov_text.len());
+        if let Some(shown) = post_bash(&ws, "checkov -o json | head -n 500", &checkov_text) {
+            assert!(
+                !shown.contains("checkov: 28 finding(s)"),
+                "checkov -o json | head must never emit a checkov lint report:\n{shown}"
+            );
+        }
+
+        let tf_json = format!(
+            "{{\"valid\":false,\"error_count\":20,\"warning_count\":0,\"diagnostics\":[{}]}}\n",
+            (1..=30)
+                .map(|i| format!(
+                    "{{\"severity\":\"error\",\"summary\":\"Missing argument {i}\",\"detail\":\"bucket required on resource {i}\",\"range\":{{\"filename\":\"infra/s3_{i:02}.tf\",\"start\":{{\"line\":12}}}}}}"
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(tf_json.len() > 4_096, "len={}", tf_json.len());
+        if let Some(shown) = post_bash(&ws, "terraform validate -json", &tf_json) {
+            assert!(
+                !shown.contains("terraform validate:"),
+                "terraform validate -json must not use cloud_views:\n{shown}"
+            );
+        }
+
+        let trivy_json = format!(
+            "{{\"SchemaVersion\":2,\"Results\":[{{\"Target\":\"package-lock.json\",\"Vulnerabilities\":[{}]}}]}}\n",
+            (1..=35)
+                .map(|i| format!(
+                    "{{\"VulnerabilityID\":\"CVE-2024-{:05}\",\"PkgName\":\"pkg-{i:02}\",\"InstalledVersion\":\"1.0.0\",\"FixedVersion\":\"1.0.1\",\"Severity\":\"HIGH\"}}",
+                    10000 + i
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(trivy_json.len() > 4_096, "len={}", trivy_json.len());
+        if let Some(shown) = post_bash(&ws, "trivy fs -f json .", &trivy_json) {
+            assert!(
+                !shown.contains("trivy fs:"),
+                "trivy fs -f json must not emit a lint report:\n{shown}"
+            );
+        }
+
+        // 4. `lossless_only = true` suppresses all lossy compactors (linters, tests,
+        //    cloud views, CLI views, logs) while keeping bijective JSON & NDJSON compaction.
+        fs::write(ws.root.join(".justless.toml"), "lossless_only = true\n").unwrap();
+        assert_eq!(
+            post_bash(&ws, "checkov -d .", &checkov_text),
+            None,
+            "lossless_only must skip lossy checkov lint compaction"
+        );
+        let mut zig_lossy = String::new();
+        for i in 1..=120 {
+            zig_lossy.push_str(&format!("{i}/120 test.ok_case_{i:03}_validation...OK\n"));
+        }
+        zig_lossy.push_str("All 120 tests passed.\n");
+        assert!(zig_lossy.len() > 4_096);
+        assert_eq!(
+            post_bash(&ws, "zig test src/main.zig", &zig_lossy),
+            None,
+            "lossless_only must skip lossy polyglot test compaction"
+        );
+        let mut tf_human = String::new();
+        for i in 1..=35 {
+            tf_human.push_str(&format!(
+                "╷\n│ Error: Missing required argument\n│   with aws_s3_bucket.b{i:02},\n│   on infra/s3_{i:02}.tf line 12:\n│ The argument \"bucket\" is required.\n╵\n"
+            ));
+        }
+        assert!(tf_human.len() > 4_096, "len={}", tf_human.len());
+        assert_eq!(
+            post_bash(&ws, "terraform validate", &tf_human),
+            None,
+            "lossless_only must skip lossy terraform validate compaction"
+        );
+        // Bijective JSON & NDJSON still compact losslessly under `lossless_only = true`
+        // (and are never clipped!).
+        let ndjson_lossless = post_bash(&ws, "go test -json ./...", &go_ndjson)
+            .expect("lossless_only allows bijective NDJSON table compaction");
+        assert!(
+            ndjson_lossless.starts_with("[JSON lines as a table:")
+                && !ndjson_lossless.contains("[output clipped"),
+            "{ndjson_lossless}"
+        );
+        let bijective_json = format!(
+            "[{}]\n",
+            (0..120)
+                .map(|i| format!(
+                    "{{\"id\":{i},\"service\":\"billing\",\"env\":\"prod\",\"status\":\"ok\"}}"
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(bijective_json.len() > 4_096);
+        let lossless_shown = post_bash(
+            &ws,
+            "curl -s https://api.example.com/items",
+            &bijective_json,
+        )
+        .expect("lossless_only must still allow bijective JSON table compaction");
+        assert!(
+            lossless_shown.starts_with("[JSON array as a table:"),
+            "{lossless_shown}"
         );
     }
 }
