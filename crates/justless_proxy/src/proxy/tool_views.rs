@@ -1,17 +1,18 @@
-//! Structured proxy live-zone compactors for search, directory listing,
-//! dependency tree/graph, compiler/linter diagnostic, and test-runner outputs.
+//! Structured proxy live-zone compactors for cloud/Kubernetes/IaC views,
+//! security audits, search, directory listing, dependency tree/graph,
+//! compiler/linter diagnostic, and test-runner outputs.
 //!
-//! All five compactors are **strictly fail-closed**: prose paragraphs, logs,
+//! All compactors are **strictly fail-closed**: prose paragraphs, logs,
 //! timestamps, URLs, YAML/JSON configs, source code without a `file_hint`,
 //! stack traces, and already-compacted `[justless ...]` payloads return `None`
 //! so higher-priority compactors or the failure-preserving head/tail fallback
 //! handle them safely.
 //!
 //! Whenever a `justless_reports` or `justless_views` compactor emits
-//! `[stdout:A-B]` / `[stdout:A]` line references, we rewrite them to
-//! proxy-native `[LA-LB]` / `[LA]` spans matching
-//! `justless recall <id> --from A --to B` (since proxy observations archive a
-//! single text value rather than separate `--stream stdout` logs).
+//! `[stdout:A-B]` / `[stdout:A]` (or `[×N, first stdout:A, last stdout:B]`)
+//! line references, we rewrite them to proxy-native `[LA-LB]` / `[LA]` spans
+//! matching `justless recall <id> --from A --to B` (since proxy observations
+//! archive a single text value rather than separate `--stream stdout` logs).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -317,8 +318,145 @@ static LS_LONG_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// Cloud & security audit content-classification regexes (strictly fail-closed).
+static CLOUD_TF_ON_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^on\s+.+?\s+line\s+\d+(?:,\s+.*)?:\s*$").unwrap());
+static CLOUD_ROLLOUT_ROW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+\s+\S").unwrap());
+static CLOUD_EC2_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bi-[0-9a-f]{8,17}\b").unwrap());
+static CLOUD_EC2_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b[a-z][a-z0-9]{1,5}\.(?:nano|micro|small|medium|large|\d*xlarge|metal(?:-\d+xl)?)\b",
+    )
+    .unwrap()
+});
+static CLOUD_S3_OBJ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+(?:\d+|\d+(?:\.\d+)?\s+(?:Bytes|KiB|MiB|GiB|TiB|PiB))\s+(\S+)\s*$",
+    )
+    .unwrap()
+});
+static CLOUD_S3_PRE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*PRE\s+\S+/\s*$").unwrap());
+static CLOUD_TABLE_COL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\S(?:[^\t ]| [^\t ])*").unwrap());
+static AUDIT_ADVISORY_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:CVE-\d{4}-\d{4,7}|GHSA-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{4}|PYSEC-\d{4}-\d{1,6}|RUSTSEC-\d{4}-\d{4,6}|OSV-\d{4}-\d{1,6})\b",
+    )
+    .unwrap()
+});
+
 // ---------------------------------------------------------------------------
 // Public entry points wired into `compact_payload_depth`
+
+/// Attempts to compact recognized cloud / Kubernetes / IaC display outputs
+/// (`terraform validate` / `tofu validate`, `kubectl rollout history` /
+/// `oc rollout history`, `aws ec2 describe-instances --output text|table`,
+/// `gcloud sql instances list` and other allowlisted `gcloud ... list`,
+/// `az aks nodepool list` and other allowlisted `az ... list -o table`,
+/// `aws cloudformation describe-stack-events`, `aws s3 ls`, and `kubectl diff`
+/// / `helm template` when paired via `cmd_hint`) by delegating directly to
+/// `justless_views::cloud_views` and rewriting `[stdout:A-B]` pointers to
+/// proxy-native `[LA-LB]` spans.
+///
+/// Strictly fail-closed: rejects JSON/XML/YAML machine payloads, explicit
+/// machine-mode flags (`-json`, `--output json|yaml`, `--revision`, `--query`),
+/// secret-bearing cloud subcommands (`aws sts`, `gcloud secrets`, `az keyvault`),
+/// ordinary prose, source code, and generic SQL/CLI tables.
+pub(super) fn compact_cloud_view(
+    text: &str,
+    budget: usize,
+    cmd_hint: Option<&str>,
+) -> Option<String> {
+    if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
+        return None;
+    }
+
+    if let Some(cmd) = cmd_hint {
+        match classify_cloud_cmd_hint(cmd) {
+            CloudCmdHint::Supported(words) => {
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let report = justless_views::cloud_views::format(&refs, text, budget)?;
+                let normalized = normalize_proxy_refs(&report);
+                return (!normalized.is_empty()
+                    && normalized.len() <= budget
+                    && normalized.len() < text.len())
+                .then_some(normalized);
+            }
+            CloudCmdHint::ExplicitMachineMode => return None,
+            CloudCmdHint::Unknown => {}
+        }
+    }
+
+    let first_trimmed = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if first_trimmed == "---" || first_trimmed.starts_with("--- ") {
+        return None;
+    }
+
+    for words in detect_cloud_view_candidates(text) {
+        if let Some(report) = justless_views::cloud_views::format(words, text, budget) {
+            let normalized = normalize_proxy_refs(&report);
+            if !normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len()
+            {
+                return Some(normalized);
+            }
+        }
+    }
+
+    None
+}
+
+/// Attempts to compact recognized security audit outputs (`pip-audit`,
+/// `bundle-audit` / `bundle audit`, `npm audit`, `pnpm audit`, `yarn audit`,
+/// `cargo audit`) by delegating directly to `justless_views::cli_views` and
+/// rewriting `[stdout:A-B]` pointers to proxy-native `[LA-LB]` spans.
+///
+/// Strictly fail-closed: rejects JSON/XML/YAML machine payloads, explicit
+/// machine/mutating flags (`--json`, `-f json`, `-F json`, `--fix`, `fix`,
+/// `--parseable`, `-o`, `update`, `stats`), ordinary prose, source code,
+/// `kubectl describe`, and generic tables.
+pub(super) fn compact_security_audit(
+    text: &str,
+    budget: usize,
+    cmd_hint: Option<&str>,
+) -> Option<String> {
+    if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
+        return None;
+    }
+    let first_trimmed = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if first_trimmed == "---" || first_trimmed.starts_with("--- ") {
+        return None;
+    }
+
+    if let Some(cmd) = cmd_hint {
+        match classify_security_audit_cmd_hint(cmd) {
+            AuditCmdHint::Supported(words) => {
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let report = justless_views::cli_views::format(&refs, text, budget)?;
+                let normalized = normalize_proxy_refs(&report);
+                return (!normalized.is_empty()
+                    && normalized.len() <= budget
+                    && normalized.len() < text.len())
+                .then_some(normalized);
+            }
+            AuditCmdHint::ExplicitMachineMode => return None,
+            AuditCmdHint::Unknown => {}
+        }
+    }
+
+    for words in detect_security_audit_candidates(text) {
+        if let Some(report) = justless_views::cli_views::format(words, text, budget) {
+            let normalized = normalize_proxy_refs(&report);
+            if !normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len()
+            {
+                return Some(normalized);
+            }
+        }
+    }
+
+    None
+}
 
 /// Attempts to compact recognized test-runner outputs (`cargo test`, `cargo nextest`,
 /// `pytest`, `unittest`, `go test`, `jest`, `vitest`, `bun test`, `node --test`,
@@ -605,10 +743,11 @@ fn eligible_input(text: &str, budget: usize) -> bool {
         .is_some_and(|last| last.starts_with("[justless recall ") && last.ends_with(']'))
 }
 
-/// Rewrites `[stdout:A-B]` / `[stdout:A]` (and `[stderr:...]`) into proxy-native
-/// `[LA-LB]` / `[LA]` spans matching `justless recall <id> --from A --to B`, and
-/// removes redundant leading `stdout: ` / `stderr: ` stream labels on summary notes.
-fn normalize_proxy_refs(report: &str) -> String {
+/// Rewrites `[stdout:A-B]` / `[stdout:A]` (and `[stderr:...]`), as well as
+/// `logview`'s `[×N, first stdout:A, last stdout:B]` repeat tags, into
+/// proxy-native `[LA-LB]` / `[LA]` spans matching `justless recall <id> --from A --to B`,
+/// and removes redundant leading `stdout: ` / `stderr: ` stream labels on summary notes.
+pub(super) fn normalize_proxy_refs(report: &str) -> String {
     let mut out = String::with_capacity(report.len());
     for raw_line in report.split_inclusive('\n') {
         let line = raw_line
@@ -625,22 +764,30 @@ fn rewrite_stream_tags(line: &str, out: &mut String) {
     let mut cursor = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'['
-            && let Some(tag_prefix) = line[i..]
+        if bytes[i] == b'[' {
+            if let Some(tag_prefix) = line[i..]
                 .strip_prefix("[stdout:")
                 .or_else(|| line[i..].strip_prefix("[stderr:"))
-        {
-            let rest_start = i + 8; // len("[stdout:") == len("[stderr:") == 8
-            if let Some(close_rel) = tag_prefix.find(']') {
-                let inner = &tag_prefix[..close_rel];
-                if let Some((a, b)) = parse_line_range(inner) {
-                    out.push_str(&line[cursor..i]);
-                    if a == b {
-                        let _ = write!(out, "[L{a}]");
-                    } else {
-                        let _ = write!(out, "[L{a}-L{b}]");
+            {
+                let rest_start = i + 8; // len("[stdout:") == len("[stderr:") == 8
+                if let Some(close_rel) = tag_prefix.find(']') {
+                    let inner = &tag_prefix[..close_rel];
+                    if let Some((a, b)) = parse_line_range(inner) {
+                        out.push_str(&line[cursor..i]);
+                        out.push('[');
+                        write_l_ref(out, a, b);
+                        out.push(']');
+                        i = rest_start + close_rel + 1;
+                        cursor = i;
+                        continue;
                     }
-                    i = rest_start + close_rel + 1;
+                }
+            } else if line[i..].starts_with("[×") {
+                let mut rewritten = String::new();
+                if let Some(consumed) = try_rewrite_repeat_tag(&line[i..], &mut rewritten) {
+                    out.push_str(&line[cursor..i]);
+                    out.push_str(&rewritten);
+                    i += consumed;
                     cursor = i;
                     continue;
                 }
@@ -649,6 +796,53 @@ fn rewrite_stream_tags(line: &str, out: &mut String) {
         i += 1;
     }
     out.push_str(&line[cursor..]);
+}
+
+fn write_l_ref(out: &mut String, a: usize, b: usize) {
+    if a == b {
+        let _ = write!(out, "L{a}");
+    } else {
+        let _ = write!(out, "L{a}-L{b}");
+    }
+}
+
+fn parse_bare_stream_ref(s: &str) -> Option<(usize, usize, usize)> {
+    let after_stream = s
+        .strip_prefix("stdout:")
+        .or_else(|| s.strip_prefix("stderr:"))?;
+    let range_len = after_stream
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'-')
+        .count();
+    if range_len == 0 {
+        return None;
+    }
+    let (a, b) = parse_line_range(&after_stream[..range_len])?;
+    Some((a, b, 7 + range_len)) // len("stdout:") == len("stderr:") == 7
+}
+
+fn try_rewrite_repeat_tag(s: &str, out: &mut String) -> Option<usize> {
+    let rest = s.strip_prefix("[×")?;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 8 {
+        return None;
+    }
+    let count = &rest[..digits_len];
+    let after_first_label = rest[digits_len..].strip_prefix(", first ")?;
+    let (a1, b1, first_len) = parse_bare_stream_ref(after_first_label)?;
+    let after_last_label = after_first_label[first_len..].strip_prefix(", last ")?;
+    let (a2, b2, last_len) = parse_bare_stream_ref(after_last_label)?;
+    let tail = &after_last_label[last_len..];
+    if !tail.starts_with(']') {
+        return None;
+    }
+    let consumed = s.len() - tail.len() + 1;
+    let _ = write!(out, "[×{count}, first ");
+    write_l_ref(out, a1, b1);
+    out.push_str(", last ");
+    write_l_ref(out, a2, b2);
+    out.push(']');
+    Some(consumed)
 }
 
 fn parse_line_range(inner: &str) -> Option<(usize, usize)> {
@@ -4025,6 +4219,762 @@ fn detect_deptree_candidates(text: &str) -> Vec<(&'static str, &'static [&'stati
 }
 
 // ---------------------------------------------------------------------------
+// 6. Cloud / Kubernetes / IaC views (`justless_views::cloud_views`)
+
+enum CloudCmdHint {
+    Supported(Vec<String>),
+    ExplicitMachineMode,
+    Unknown,
+}
+
+fn skip_leading_cmd_wrappers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let w = words[idx];
+        if (w.contains('=') && !w.starts_with('-') && !w.starts_with('='))
+            || matches!(
+                w,
+                "env" | "command" | "nice" | "nohup" | "time" | "uvx" | "npx"
+            )
+        {
+            idx += 1;
+            continue;
+        }
+        if matches!(w, "bundle" | "bundler") && words.get(idx + 1) == Some(&"exec") {
+            idx += 2;
+            continue;
+        }
+        break;
+    }
+    &words[idx..]
+}
+
+fn normalized_prog_name(raw: &str) -> String {
+    let prog = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    prog.strip_suffix(".exe")
+        .or_else(|| prog.strip_suffix(".cmd"))
+        .or_else(|| prog.strip_suffix(".bat"))
+        .unwrap_or(&prog)
+        .to_owned()
+}
+
+fn classify_cloud_cmd_hint(cmd: &str) -> CloudCmdHint {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return CloudCmdHint::Unknown;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::cloud_views::kind_tag(&refs).is_some() {
+        return CloudCmdHint::Supported(words);
+    }
+    if is_rejected_cloud_command(&refs) {
+        return CloudCmdHint::ExplicitMachineMode;
+    }
+    CloudCmdHint::Unknown
+}
+
+fn is_rejected_cloud_command(words: &[&str]) -> bool {
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    match normalized_prog_name(prog_raw).as_str() {
+        "terraform" | "tofu" | "terragrunt" => rest.contains(&"validate"),
+        "kubectl" | "oc" => {
+            rest.contains(&"diff") || rest.windows(2).any(|w| w == ["rollout", "history"])
+        }
+        "helm" => rest.contains(&"template") || rest.windows(2).any(|w| w == ["get", "manifest"]),
+        "aws" => {
+            rest.windows(2).any(|w| {
+                matches!(
+                    w,
+                    ["ec2", "describe-instances"]
+                        | ["s3", "ls"]
+                        | ["cloudformation", "describe-stack-events"]
+                )
+            }) || rest
+                .iter()
+                .any(|&a| matches!(a, "sts" | "secretsmanager" | "ssm" | "kms"))
+        }
+        "gcloud" | "az" => rest.contains(&"list"),
+        _ => false,
+    }
+}
+
+fn is_cloud_warning_line(trimmed: &str) -> bool {
+    trimmed.starts_with("Warning:")
+        || trimmed.starts_with("WARNING:")
+        || trimmed.starts_with("warning:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("error:")
+}
+
+fn is_aws_ascii_border_line(trimmed: &str) -> bool {
+    trimmed.len() >= 5
+        && (trimmed.starts_with('+') || trimmed.starts_with('-'))
+        && trimmed.bytes().all(|b| matches!(b, b'+' | b'-' | b'='))
+}
+
+fn is_az_underline_row(trimmed: &str) -> bool {
+    trimmed.len() >= 5
+        && trimmed.contains("--")
+        && trimmed.bytes().all(|b| b == b'-' || b == b' ')
+        && trimmed.split_whitespace().count() >= 3
+}
+
+fn split_allcaps_table_header(line: &str) -> Option<Vec<&str>> {
+    let mut cols = Vec::new();
+    for m in CLOUD_TABLE_COL_RE.find_iter(line) {
+        let c = m.as_str();
+        let valid = c.bytes().any(|b| b.is_ascii_uppercase())
+            && c.bytes().all(|b| {
+                b.is_ascii_uppercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'_' | b'-' | b' ' | b'/' | b'(' | b')')
+            });
+        if !valid {
+            return None;
+        }
+        cols.push(c);
+    }
+    (cols.len() >= 3).then_some(cols)
+}
+
+fn is_cfn_status(tok: &str) -> bool {
+    let t = tok.trim();
+    !t.is_empty()
+        && t.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        && (t.ends_with("_COMPLETE")
+            || t.ends_with("_IN_PROGRESS")
+            || t.ends_with("_FAILED")
+            || t.ends_with("_SKIPPED"))
+}
+
+fn is_aws_upper_record_line(line: &str) -> bool {
+    let Some((tag, _)) = line.split_once('\t') else {
+        return false;
+    };
+    !tag.is_empty()
+        && tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn detect_cloud_view_candidates(text: &str) -> Vec<&'static [&'static str]> {
+    let clean_lines: Vec<Cow<'_, str>> = text
+        .lines()
+        .map(|l| strip_ansi_cow(l.trim_end_matches('\r')))
+        .collect();
+    let mut non_empty = 0usize;
+
+    // 1. Terraform / OpenTofu validate box diagnostics
+    let mut tf_open_boxes = 0usize;
+    let mut tf_close_boxes = 0usize;
+    let mut tf_box_lines = 0usize;
+    let mut tf_diag_headers = 0usize;
+    let mut tf_on_lines = 0usize;
+    let mut tf_plan_or_apply = false;
+
+    // 2. `kubectl rollout history`
+    let mut rollout_headers = 0usize;
+    let mut rollout_rows = 0usize;
+    let mut rollout_pod_template = false;
+    let mut rollout_workload_lines = 0usize;
+    let mut in_rollout_table = false;
+
+    // 3. `aws ec2 describe-instances --output text` & `aws cloudformation describe-stack-events`
+    let mut ec2_instance_rows = 0usize;
+    let mut ec2_state_rows = 0usize;
+    let mut aws_upper_rows = 0usize;
+    let mut cfn_event_rows = 0usize;
+
+    // 4. Bordered AWS `--output table`
+    let mut aws_borders = 0usize;
+    let mut aws_pipe_rows = 0usize;
+    let mut aws_banner_ec2 = false;
+    let mut aws_banner_cfn = false;
+    let mut aws_hdr_ec2 = false;
+    let mut aws_hdr_cfn = false;
+    let mut aws_ec2_cell_rows = 0usize;
+    let mut saw_aws_table_header = false;
+
+    // 5. `aws s3 ls`
+    let mut s3_pre_rows = 0usize;
+    let mut s3_obj_rows = 0usize;
+    let mut s3_path_or_ext_rows = 0usize;
+
+    for raw in &clean_lines {
+        let line = raw.as_ref();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_rollout_table = false;
+            continue;
+        }
+        non_empty += 1;
+
+        // Terraform box signals
+        if trimmed == "╷" {
+            tf_open_boxes += 1;
+        } else if trimmed == "╵" {
+            tf_close_boxes += 1;
+        } else if let Some(after_bar) = trimmed.strip_prefix('│') {
+            tf_box_lines += 1;
+            let body = after_bar.strip_prefix(' ').unwrap_or(after_bar).trim();
+            if body.starts_with("Error:") || body.starts_with("Warning:") {
+                tf_diag_headers += 1;
+            } else if CLOUD_TF_ON_LINE_RE.is_match(body) {
+                tf_on_lines += 1;
+            }
+        }
+        if trimmed.starts_with("Plan: ")
+            || trimmed.starts_with("Apply complete!")
+            || trimmed == "Terraform will perform the following actions:"
+            || trimmed == "OpenTofu will perform the following actions:"
+        {
+            tf_plan_or_apply = true;
+        }
+
+        // Rollout history signals
+        if trimmed.starts_with("Pod Template:") {
+            rollout_pod_template = true;
+        }
+        if let Some(after_rev) = trimmed.strip_prefix("REVISION")
+            && after_rev.starts_with("  ")
+            && after_rev.trim() == "CHANGE-CAUSE"
+        {
+            rollout_headers += 1;
+            in_rollout_table = true;
+        } else if in_rollout_table && CLOUD_ROLLOUT_ROW_RE.is_match(trimmed) {
+            rollout_rows += 1;
+        } else {
+            in_rollout_table = false;
+            if trimmed.contains('/') && !trimmed.contains(' ') {
+                rollout_workload_lines += 1;
+            }
+        }
+
+        // AWS text outputs
+        if is_aws_upper_record_line(line) {
+            aws_upper_rows += 1;
+            if let Some(rest) = line.strip_prefix("INSTANCES\t")
+                && CLOUD_EC2_ID_RE.is_match(rest)
+            {
+                ec2_instance_rows += 1;
+            } else if line.starts_with("STATE\t") {
+                ec2_state_rows += 1;
+            } else if let Some(rest) = line.strip_prefix("STACKEVENTS\t")
+                && rest.split('\t').any(is_cfn_status)
+            {
+                cfn_event_rows += 1;
+            }
+        }
+
+        // AWS bordered `--output table`
+        if is_aws_ascii_border_line(trimmed) {
+            aws_borders += 1;
+        } else if trimmed.len() >= 2 && trimmed.starts_with('|') && trimmed.ends_with('|') {
+            let cells: Vec<&str> = trimmed[1..trimmed.len() - 1]
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cells.len() == 1 {
+                if cells[0] == "DescribeInstances" {
+                    aws_banner_ec2 = true;
+                } else if cells[0] == "DescribeStackEvents" {
+                    aws_banner_cfn = true;
+                }
+            } else if cells.len() >= 2 {
+                if !saw_aws_table_header {
+                    saw_aws_table_header = true;
+                    let has_col = |name: &str| cells.iter().any(|c| c.eq_ignore_ascii_case(name));
+                    if has_col("InstanceId")
+                        && (has_col("InstanceType") || has_col("State") || has_col("StateName"))
+                    {
+                        aws_hdr_ec2 = true;
+                    }
+                    if has_col("LogicalResourceId") && has_col("ResourceStatus") {
+                        aws_hdr_cfn = true;
+                    }
+                } else {
+                    aws_pipe_rows += 1;
+                    if CLOUD_EC2_ID_RE.is_match(trimmed) && CLOUD_EC2_TYPE_RE.is_match(trimmed) {
+                        aws_ec2_cell_rows += 1;
+                    }
+                }
+            }
+        }
+
+        // `aws s3 ls`
+        if CLOUD_S3_PRE_RE.is_match(line) {
+            s3_pre_rows += 1;
+        } else if let Some(caps) = CLOUD_S3_OBJ_RE.captures(line) {
+            let key = &caps[1];
+            let upper = key.to_ascii_uppercase();
+            let is_log_level = matches!(
+                upper.as_str(),
+                "TRACE" | "DEBUG" | "INFO" | "WARN" | "WARNING" | "ERROR" | "FATAL"
+            );
+            if !is_log_level {
+                s3_obj_rows += 1;
+                if key.contains('/') || key.contains('.') {
+                    s3_path_or_ext_rows += 1;
+                }
+            }
+        }
+    }
+
+    if non_empty < 4 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<&'static [&'static str]> = Vec::new();
+
+    if !tf_plan_or_apply
+        && tf_open_boxes >= 1
+        && tf_close_boxes >= 1
+        && tf_box_lines >= 4
+        && tf_diag_headers >= 1
+        && tf_on_lines >= 1
+    {
+        out.push(&["terraform", "validate"]);
+    }
+
+    if rollout_headers >= 1
+        && rollout_rows >= 6
+        && !rollout_pod_template
+        && (rollout_headers + rollout_rows + rollout_workload_lines).saturating_mul(100)
+            >= non_empty.saturating_mul(80)
+    {
+        out.push(&["kubectl", "rollout", "history"]);
+    }
+
+    if (ec2_instance_rows >= 3
+        && ec2_state_rows >= 3
+        && aws_upper_rows.saturating_mul(100) >= non_empty.saturating_mul(75))
+        || (aws_borders >= 2
+            && aws_pipe_rows >= 3
+            && (aws_banner_ec2 || aws_hdr_ec2 || aws_ec2_cell_rows >= 3))
+    {
+        out.push(&["aws", "ec2", "describe-instances"]);
+    }
+
+    if (cfn_event_rows >= 4 && cfn_event_rows.saturating_mul(100) >= non_empty.saturating_mul(75))
+        || (aws_borders >= 2 && aws_pipe_rows >= 3 && (aws_banner_cfn || aws_hdr_cfn))
+    {
+        out.push(&["aws", "cloudformation", "describe-stack-events"]);
+    }
+
+    // 6. `az ... list -o table` (header + dashed underline + Azure-specific column names)
+    if let Some(az_cmd) = detect_az_table_command(&clean_lines) {
+        out.push(az_cmd);
+    }
+
+    // 7. `gcloud ... list` (ALL-CAPS header + Cloud-specific column names)
+    if let Some(gcloud_cmd) = detect_gcloud_table_command(&clean_lines) {
+        out.push(gcloud_cmd);
+    }
+
+    let s3_total = s3_pre_rows + s3_obj_rows;
+    if s3_total >= 12
+        && s3_obj_rows >= 1
+        && s3_total.saturating_mul(100) >= non_empty.saturating_mul(90)
+        && (s3_pre_rows >= 1 || s3_path_or_ext_rows.saturating_mul(2) >= s3_obj_rows)
+    {
+        out.push(&["aws", "s3", "ls"]);
+    }
+
+    out
+}
+
+fn detect_az_table_command(clean_lines: &[Cow<'_, str>]) -> Option<&'static [&'static str]> {
+    let mut header_idx = None;
+    for (idx, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_cloud_warning_line(trimmed) {
+            continue;
+        }
+        if let Some(next) = clean_lines.get(idx + 1)
+            && is_az_underline_row(next.trim())
+        {
+            header_idx = Some(idx);
+            break;
+        }
+        return None;
+    }
+    let h_idx = header_idx?;
+    let data_rows = clean_lines[h_idx + 2..]
+        .iter()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !is_cloud_warning_line(t)
+        })
+        .count();
+    if data_rows < 4 {
+        return None;
+    }
+    let cols: Vec<&str> = CLOUD_TABLE_COL_RE
+        .find_iter(clean_lines[h_idx].as_ref())
+        .map(|m| m.as_str())
+        .collect();
+    if cols.len() < 3 {
+        return None;
+    }
+    let has = |name: &str| cols.iter().any(|c| c.eq_ignore_ascii_case(name));
+    if !has("Name") {
+        return None;
+    }
+    if has("ProvisioningState")
+        && (has("OsType") || has("PowerState") || has("VmSize") || has("OrchestratorVersion"))
+    {
+        return Some(&["az", "aks", "nodepool", "list", "-o", "table"]);
+    }
+    if has("ResourceGroup") {
+        if has("KubernetesVersion") {
+            return Some(&["az", "aks", "list", "-o", "table"]);
+        }
+        if has("DefaultHostName") {
+            return Some(&["az", "webapp", "list", "-o", "table"]);
+        }
+        if has("PowerState") || has("HardwareProfile") {
+            return Some(&["az", "vm", "list", "-o", "table"]);
+        }
+        if has("Location") && has("ProvisioningState") {
+            return Some(&["az", "resource", "list", "-o", "table"]);
+        }
+    }
+    None
+}
+
+fn detect_gcloud_table_command(clean_lines: &[Cow<'_, str>]) -> Option<&'static [&'static str]> {
+    let mut header_idx = None;
+    for (idx, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_cloud_warning_line(trimmed) {
+            continue;
+        }
+        if clean_lines
+            .get(idx + 1)
+            .is_some_and(|next| is_az_underline_row(next.trim()))
+        {
+            return None;
+        }
+        header_idx = Some(idx);
+        break;
+    }
+    let h_idx = header_idx?;
+    let cols = split_allcaps_table_header(clean_lines[h_idx].as_ref())?;
+    let data_rows = clean_lines[h_idx + 1..]
+        .iter()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("Listed ") && !is_cloud_warning_line(t)
+        })
+        .count();
+    if data_rows < 4 {
+        return None;
+    }
+    let has = |name: &str| cols.contains(&name);
+    if has("NAME") && has("DATABASE_VERSION") && has("STATUS") && (has("TIER") || has("LOCATION")) {
+        return Some(&["gcloud", "sql", "instances", "list"]);
+    }
+    if has("NAME") && has("ZONE") && has("MACHINE_TYPE") && has("STATUS") {
+        return Some(&["gcloud", "compute", "instances", "list"]);
+    }
+    if has("NAME") && has("LOCATION") && has("MASTER_VERSION") && has("STATUS") {
+        return Some(&["gcloud", "container", "clusters", "list"]);
+    }
+    if has("SERVICE") && has("REGION") && has("URL") {
+        return Some(&["gcloud", "run", "services", "list"]);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 7. Security audit views (`justless_views::cli_views`)
+
+enum AuditCmdHint {
+    Supported(Vec<String>),
+    ExplicitMachineMode,
+    Unknown,
+}
+
+fn rewrite_python_pip_audit(words: &[String]) -> Option<Vec<String>> {
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let tail = skip_leading_cmd_wrappers(&refs);
+    let (&prog_raw, rest) = tail.split_first()?;
+    if !matches!(
+        normalized_prog_name(prog_raw).as_str(),
+        "python" | "python3"
+    ) {
+        return None;
+    }
+    let ["-m", "pip_audit", args @ ..] = rest else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push("pip-audit".to_owned());
+    out.extend(args.iter().map(|s| (*s).to_owned()));
+    Some(out)
+}
+
+fn classify_security_audit_cmd_hint(cmd: &str) -> AuditCmdHint {
+    let Some(raw_words) = extract_final_simple_command(cmd, 0) else {
+        return AuditCmdHint::Unknown;
+    };
+    let words = rewrite_python_pip_audit(&raw_words).unwrap_or(raw_words);
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::cli_views::kind_tag(&refs) == Some("security_audit") {
+        return AuditCmdHint::Supported(words);
+    }
+    if is_rejected_security_audit_command(&refs) {
+        return AuditCmdHint::ExplicitMachineMode;
+    }
+    AuditCmdHint::Unknown
+}
+
+fn is_rejected_security_audit_command(words: &[&str]) -> bool {
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    match normalized_prog_name(prog_raw).as_str() {
+        "pip-audit" | "bundle-audit" | "bundler-audit" => true,
+        "bundle" | "bundler" => rest.contains(&"audit"),
+        "npm" | "pnpm" | "yarn" | "cargo" => rest.contains(&"audit"),
+        _ => false,
+    }
+}
+
+fn is_audit_severity_word(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "critical" | "high" | "moderate" | "medium" | "low" | "info"
+    )
+}
+
+fn parse_audit_box_row(trimmed: &str) -> Option<(&str, &str)> {
+    let sep = if trimmed.starts_with('│') && trimmed.ends_with('│') {
+        '│'
+    } else if trimmed.starts_with('|') && trimmed.ends_with('|') {
+        '|'
+    } else {
+        return None;
+    };
+    let inner = trimmed.strip_prefix(sep)?.strip_suffix(sep)?;
+    let (left, right) = inner.split_once(sep)?;
+    Some((left.trim(), right.trim()))
+}
+
+fn detect_security_audit_candidates(text: &str) -> Vec<&'static [&'static str]> {
+    let clean_lines: Vec<Cow<'_, str>> = text
+        .lines()
+        .map(|l| strip_ansi_cow(l.trim_end_matches('\r')))
+        .collect();
+
+    // 1. `pip-audit` table (`Name  Version  ID  [Fix Versions ...]`)
+    let mut pip_found_banner = false;
+    let mut pip_header_with_dash = false;
+    let mut pip_advisory_rows = 0usize;
+
+    // 2. `bundle-audit` blocks (`Name:` / `Version:` / `CVE:`|`GHSA:`|`Advisory:`|`Criticality:`|`Solution:`)
+    let mut ba_blocks = 0usize;
+    let mut ba_cur_name = false;
+    let mut ba_cur_version = false;
+    let mut ba_cur_meta = false;
+    let mut ba_has_footer = false;
+    let mut ba_has_title_or_url = false;
+
+    // 3. `cargo audit` blocks (`Crate:` / `Version:` / `ID: RUSTSEC-...`)
+    let mut cargo_crates = 0usize;
+    let mut cargo_versions = 0usize;
+    let mut cargo_titles = 0usize;
+    let mut cargo_rustsec = 0usize;
+    let mut cargo_meta = 0usize;
+
+    // 4. `npm audit` v7+ text report
+    let mut npm_v7_banner = false;
+    let mut npm_v7_blocks = 0usize;
+    let mut npm_v7_signals = 0usize;
+
+    // 5. Box-table audit (`pnpm audit` / `yarn audit` / `npm audit` v6)
+    let mut box_borders = 0usize;
+    let mut box_sev_rows = 0usize;
+    let mut box_pkg_rows = 0usize;
+    let mut box_patched_in = 0usize;
+    let mut box_patched_versions = 0usize;
+    let mut box_more_info = 0usize;
+
+    let flush_ba = |blocks: &mut usize, name: &mut bool, ver: &mut bool, meta: &mut bool| {
+        if *name && *ver && *meta {
+            *blocks += 1;
+        }
+        *name = false;
+        *ver = false;
+        *meta = false;
+    };
+
+    for (idx, cow) in clean_lines.iter().enumerate() {
+        let raw = cow.as_ref();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // `pip-audit`
+        if trimmed.starts_with("Found ") && trimmed.contains("vulnerabilit") {
+            pip_found_banner = true;
+        }
+        if let Some(next) = clean_lines.get(idx + 1)
+            && is_az_underline_row(next.trim())
+        {
+            let cols: Vec<&str> = CLOUD_TABLE_COL_RE
+                .find_iter(raw)
+                .map(|m| m.as_str())
+                .collect();
+            let has = |name: &str| cols.iter().any(|c| c.eq_ignore_ascii_case(name));
+            if has("Name") && has("Version") && has("ID") {
+                pip_header_with_dash = true;
+            }
+        }
+        if pip_header_with_dash && AUDIT_ADVISORY_ID_RE.is_match(trimmed) {
+            pip_advisory_rows += 1;
+        }
+
+        // `bundle-audit`
+        if trimmed == "Vulnerabilities found!" || trimmed.starts_with("Insecure Source URI found:")
+        {
+            flush_ba(
+                &mut ba_blocks,
+                &mut ba_cur_name,
+                &mut ba_cur_version,
+                &mut ba_cur_meta,
+            );
+            ba_has_footer = true;
+        } else if trimmed.starts_with("Name:") {
+            flush_ba(
+                &mut ba_blocks,
+                &mut ba_cur_name,
+                &mut ba_cur_version,
+                &mut ba_cur_meta,
+            );
+            ba_cur_name = true;
+        } else if ba_cur_name {
+            if trimmed.starts_with("Version:") {
+                ba_cur_version = true;
+            } else if trimmed.starts_with("Advisory:")
+                || trimmed.starts_with("CVE:")
+                || trimmed.starts_with("GHSA:")
+                || trimmed.starts_with("OSVDB:")
+                || trimmed.starts_with("Criticality:")
+                || trimmed.starts_with("Solution:")
+            {
+                ba_cur_meta = true;
+            } else if trimmed.starts_with("Title:") || trimmed.starts_with("URL:") {
+                ba_has_title_or_url = true;
+            }
+        }
+
+        // `cargo audit`
+        if trimmed.starts_with("Crate:") {
+            cargo_crates += 1;
+        } else if trimmed.starts_with("Version:") {
+            cargo_versions += 1;
+        } else if trimmed.starts_with("Title:") {
+            cargo_titles += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("ID:") {
+            if rest.trim().starts_with("RUSTSEC-") {
+                cargo_rustsec += 1;
+            }
+            cargo_meta += 1;
+        } else if trimmed.starts_with("Warning:") || trimmed == "Dependency tree:" {
+            cargo_meta += 1;
+        }
+
+        // `npm audit` v7+
+        if trimmed == "# npm audit report" {
+            npm_v7_banner = true;
+        }
+        if !raw.starts_with([' ', '\t'])
+            && let Some(next) = clean_lines.get(idx + 1)
+            && let Some(sev) = next.trim().strip_prefix("Severity:")
+            && is_audit_severity_word(sev)
+            && trimmed.split_whitespace().count() >= 2
+        {
+            npm_v7_blocks += 1;
+        }
+        if trimmed.starts_with("fix available")
+            || trimmed.starts_with("No fix available")
+            || trimmed.starts_with("Depends on vulnerable versions of ")
+            || ((trimmed.contains("vulnerabilities") || trimmed.contains("vulnerability"))
+                && trimmed.starts_with(|c: char| c.is_ascii_digit()))
+            || AUDIT_ADVISORY_ID_RE.is_match(trimmed)
+        {
+            npm_v7_signals += 1;
+        }
+
+        // Box-table security audits (`pnpm audit` / `yarn audit` / `npm audit` v6)
+        if trimmed.starts_with(['┌', '├', '└'])
+            || (trimmed.starts_with('+') && trimmed.ends_with('+') && trimmed.contains("---"))
+        {
+            box_borders += 1;
+        } else if let Some((left, right)) = parse_audit_box_row(trimmed)
+            && !right.is_empty()
+        {
+            if is_audit_severity_word(left) {
+                box_sev_rows += 1;
+            } else if left == "Package" {
+                box_pkg_rows += 1;
+            } else if left == "Patched in" {
+                box_patched_in += 1;
+            } else if left == "Patched versions" {
+                box_patched_versions += 1;
+            } else if left == "More info" {
+                box_more_info += 1;
+            }
+        }
+    }
+    flush_ba(
+        &mut ba_blocks,
+        &mut ba_cur_name,
+        &mut ba_cur_version,
+        &mut ba_cur_meta,
+    );
+
+    let mut out: Vec<&'static [&'static str]> = Vec::new();
+    if pip_header_with_dash && (pip_found_banner || pip_advisory_rows >= 1) {
+        out.push(&["pip-audit"]);
+    }
+    if ba_blocks >= 2 || (ba_blocks >= 1 && (ba_has_footer || ba_has_title_or_url)) {
+        out.push(&["bundle-audit"]);
+    }
+    if (cargo_crates >= 1 && cargo_rustsec >= 1)
+        || (cargo_crates >= 2 && cargo_versions >= 2 && cargo_titles >= 2 && cargo_meta >= 2)
+    {
+        out.push(&["cargo", "audit"]);
+    }
+    if (npm_v7_banner && npm_v7_blocks >= 1) || (npm_v7_blocks >= 2 && npm_v7_signals >= 1) {
+        out.push(&["npm", "audit"]);
+    }
+    if box_borders >= 2
+        && box_sev_rows >= 1
+        && box_pkg_rows >= 1
+        && (box_patched_in + box_patched_versions + box_more_info) >= 1
+    {
+        if box_patched_versions > box_patched_in {
+            out.push(&["npm", "audit"]);
+        } else {
+            out.push(&["pnpm", "audit"]);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 
 #[cfg(test)]
@@ -5772,290 +6722,359 @@ Line:        10
     }
 
     #[test]
-    fn compact_live_zone_dispatches_paired_bash_security_linters_with_recall_and_secret_stripping()
-    {
-        use super::super::compact::compact_live_zone;
-        use super::super::plan::{Body, Options};
-        use justless_core::workspace::Workspace;
-        use serde_json::{Value, json};
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let ws = Workspace {
-            state: root.join(".justless"),
-            cwd: root.clone(),
-            origin: root.clone(),
-            root,
-        };
-        let options = Options {
-            compact_live: true,
-            ..Options::default()
-        };
-
-        // Payloads exceed default `compact_live_min_bytes` (8 KiB) for paired Bash calls.
-        let mut oxlint_raw = String::new();
-        for i in 0..40 {
-            oxlint_raw.push_str(&format!(
-                "  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.\n\
-                 \x20  ╭─[src/api_{i:02}.ts:{}:20]\n\
-                 {} │ export function parse_{i:02}(payload: any): void {{}}\n\
-                 \x20   ·                                        ───\n\
-                 \x20   ╰────\n\
-                 \x20 help: Use `unknown` instead.\n\n",
-                10 + i,
-                10 + i
-            ));
-        }
-        oxlint_raw.push_str(
-            "Found 0 warnings and 40 errors.\n\
-             Finished in 18ms on 120 files with 95 rules using 8 threads.\n",
-        );
-
-        let mut trivy_raw = String::from(
-            "2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled\n\n\
-             web/package-lock.json (npm)\n\
-             ===========================\n\
-             Total: 24 (UNKNOWN: 0, LOW: 0, MEDIUM: 12, HIGH: 11, CRITICAL: 1)\n\n\
-             ┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐\n\
-             │     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │\n",
-        );
-        for i in 0..24 {
-            let (cve, sev) = if i == 0 {
-                ("CVE-2023-45857", "CRITICAL")
-            } else if i < 12 {
-                ("CVE-2021-23337", "HIGH")
-            } else {
-                ("CVE-2024-29041", "MEDIUM")
-            };
-            trivy_raw.push_str(&format!(
-                "├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤\n\
-                 │ pkg_{i:02}           │ {cve:<14} │ {sev:<8} │ fixed  │ 1.{i:02}.0            │ 1.{i:02}.1        │ dependency security issue description        │\n\
-                 │                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/{cve}   │\n"
-            ));
-        }
-        trivy_raw.push_str(
-            "└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘\n",
-        );
-
-        let trivy_cfg_secret = ["TRIVY_LIVE_SECRET_", "CUSTOM_TOKEN_", "ZZ998877"].concat();
-        let mut trivy_cfg_raw = String::from(
-            "2026-12-27T09:00:00Z\tINFO\t[misconfig] Misconfiguration scanning is enabled\n\n\
-             infra/storage.tf (terraform)\n\
-             ============================\n\
-             Tests: 30 (SUCCESSES: 14, FAILURES: 16)\n\
-             Failures: 16 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 16)\n\n",
-        );
-        for i in 0..16 {
-            trivy_cfg_raw.push_str(&format!(
-                "AVD-AWS-0086 (CRITICAL): S3 Bucket does not block public access\n\
-                 ═══════════════════════════════════════════════════════════════\n\
-                 Public access to S3 buckets should be blocked in production accounts.\n\n\
-                 See https://avd.aquasec.com/misconfig/avd-aws-0086\n\
-                 ───────────────────────────────────────────────────────────────\n\
-                 \x20infra/storage_{i:02}.tf:12-24\n\
-                 ───────────────────────────────────────────────────────────────\n\
-                 \x20 12 ┌ resource \"aws_s3_bucket\" \"assets_{i:02}\" {{\n\
-                 \x20 24 └ }}\n\
-                 ───────────────────────────────────────────────────────────────\n\n"
-            ));
-        }
-        trivy_cfg_raw.push_str(&format!(
-            "config.env (secrets)\n\
-             ====================\n\
-             Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)\n\n\
-             HIGH: AWS (aws-access-key-id)\n\
-             ═════════════════════════════\n\
-             AWS Access Key ID\n\
-             ─────────────────────────────\n\
-             \x20config.env:4\n\
-             ─────────────────────────────\n\
-             \x20  4 [ {trivy_cfg_secret}\n\
-             ─────────────────────────────\n"
-        ));
-
-        let mut checkov_raw = String::from(
-            "By Prisma Cloud | version: 3.2.142\n\n\
-             terraform scan results:\n\n\
-             Passed checks: 80, Failed checks: 32, Skipped checks: 0\n\n",
-        );
-        for i in 0..32 {
-            checkov_raw.push_str(&format!(
-                "Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\
-                 \tFAILED for resource: aws_s3_bucket.bucket_{i:02}\n\
-                 \tFile: /infra/s3_{i:02}.tf:1-14\n\
-                 \tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging\n\n\
-                 \t\t1  | resource \"aws_s3_bucket\" \"bucket_{i:02}\" {{\n\
-                 \t\t2  |   bucket = \"acme-bucket-{i:02}\"\n\
-                 \t\t14 | }}\n\n"
-            ));
-        }
-
-        let mut detekt_raw = String::from("potential-bugs - 40min debt\n");
-        for i in 0..35 {
-            detekt_raw.push_str(&format!(
-                "\tUnsafeCast - [cast_{i:02}] at /repo/src/main/kotlin/com/acme/Parser_{i:02}.kt:{}:12 - Signature=Parser_{i:02}.kt$Parser$parse\n",
-                10 + i
-            ));
-        }
-        detekt_raw.push_str("style - 60min debt\n");
-        for i in 0..60 {
-            detekt_raw.push_str(&format!(
-                "\tMagicNumber - [{}] at /repo/src/main/kotlin/com/acme/Pricing_{:02}.kt:{}:14 - Signature=Pricing_{:02}.kt$Pricing$compute\n",
-                42 + i,
-                i % 6,
-                20 + i,
-                i % 6
-            ));
-        }
-        detekt_raw.push_str(
-            "\nOverall debt: 100min\n\npotential-bugs - 35 findings\nstyle - 60 findings\n\
-             Analysis failed with 95 weighted issues.\n",
-        );
-
-        let raw_custom_secret = ["SECRET_PAIR_", "UNREDACTED_", "LIVE_99999"].concat();
-        let mut gitleaks_raw =
-            String::from("    ○\n    │╲\n    │ ○\n    ○ ░\n    ░    gitleaks\n\n");
-        for i in 0..24 {
-            gitleaks_raw.push_str(&format!(
-                "Finding:     TOKEN_{i:02}={raw_custom_secret}_{i:02}\n\
-                 Secret:      {raw_custom_secret}_{i:02}\n\
-                 RuleID:      github-pat\n\
-                 Entropy:     4.250000\n\
-                 File:        scripts/deploy_{i:02}.sh\n\
-                 Line:        {}\n\
-                 Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef{i:02}\n\
-                 Author:      Alice Dev\n\
-                 Email:       alice@example.com\n\
-                 Date:        2026-12-20T10:15:00Z\n\
-                 Message:     temp token commit {i:02}\n\
-                 Fingerprint: 9f8e7d6c5b4a3210:scripts/deploy_{i:02}.sh:github-pat:{}\n\n",
-                10 + i,
-                10 + i
-            ));
-        }
-        gitleaks_raw.push_str(
-            "9:22AM INF 42 commits scanned.\n\
-             9:22AM INF scan completed in 182ms\n\
-             9:22AM WRN leaks found: 24\n",
-        );
-
+    fn normalize_proxy_refs_rewrites_bracketed_and_logview_repeat_tags() {
+        let input = "\
+stdout: summary line [stdout:4-18]
+stderr: err line [stderr:42]
+  [api] ERROR db timeout [stdout:12] [×5, first stdout:12, last stdout:99]
+  [worker] ERROR panic [stderr:10-14] [×2, first stderr:10-14, last stderr:50-54]
+  prose mentioning stdout:12 or [stdout:not-a-number] stays untouched
+";
+        let out = normalize_proxy_refs(input);
+        assert!(out.contains("summary line [L4-L18]\n"), "{out}");
+        assert!(out.contains("err line [L42]\n"), "{out}");
         assert!(
-            oxlint_raw.len() > 8_192
-                && trivy_raw.len() > 8_192
-                && trivy_cfg_raw.len() > 8_192
-                && checkov_raw.len() > 8_192
-                && detekt_raw.len() > 8_192
-                && gitleaks_raw.len() > 8_192,
-            "lens: oxlint={}, trivy={}, trivy_cfg={}, checkov={}, detekt={}, gitleaks={}",
-            oxlint_raw.len(),
-            trivy_raw.len(),
-            trivy_cfg_raw.len(),
-            checkov_raw.len(),
-            detekt_raw.len(),
-            gitleaks_raw.len()
+            out.contains("[api] ERROR db timeout [L12] [×5, first L12, last L99]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[worker] ERROR panic [L10-L14] [×2, first L10-L14, last L50-L54]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("prose mentioning stdout:12 or [stdout:not-a-number] stays untouched"),
+            "{out}"
+        );
+        assert!(!out.contains("[stdout:4"), "{out}");
+        assert!(!out.contains("[stderr:"), "{out}");
+        assert!(!out.contains("first stdout:"), "{out}");
+    }
+
+    #[test]
+    fn cloud_views_dispatch_by_cmd_hint_and_content_and_fail_closed_on_machine_or_prose() {
+        // 1. `terraform validate` / `tofu validate`
+        let mut tf_raw = String::new();
+        for i in 0..8 {
+            tf_raw.push_str(&format!(
+                "╷\n│ Warning: Argument is deprecated\n│\n│   with module.net.aws_s3_bucket.b_{i:02},\n│   on modules/net/s3.tf line {}, in resource \"aws_s3_bucket\" \"b_{i:02}\":\n│   {}:   acl = \"private\"\n│\n│ Use the aws_s3_bucket_acl resource instead.\n╵\n",
+                10 + i * 5,
+                10 + i * 5
+            ));
+        }
+        tf_raw.push_str(
+            "╷\n│ Error: Missing required argument\n│\n│   on main.tf line 22, in resource \"aws_instance\" \"web\":\n│   22: resource \"aws_instance\" \"web\" {\n│\n│ The argument \"ami\" is required, but no definition was found.\n╵\n",
+        );
+        let tf_hint = compact_cloud_view(&tf_raw, 4096, Some("tofu -chdir=infra validate"))
+            .expect("tofu validate cmd_hint");
+        assert!(tf_hint.starts_with("tofu validate:"), "{tf_hint}");
+        assert!(
+            tf_hint.contains("error Missing required argument ×1"),
+            "{tf_hint}"
+        );
+        assert!(tf_hint.contains("[L"), "{tf_hint}");
+        assert!(!tf_hint.contains("[stdout:"), "{tf_hint}");
+
+        let tf_content =
+            compact_cloud_view(&tf_raw, 4096, None).expect("terraform validate content");
+        assert!(
+            tf_content.starts_with("terraform validate:"),
+            "{tf_content}"
+        );
+        assert!(!tf_content.contains("[stdout:"), "{tf_content}");
+        assert!(compact_cloud_view(&tf_raw, 4096, Some("terraform validate -json")).is_none());
+        assert!(
+            compact_cloud_view(
+                "{\"valid\":false,\"diagnostics\":[]}\n",
+                4096,
+                Some("terraform validate")
+            )
+            .is_none()
         );
 
-        let req = json!({
-            "model": "claude-opus-5-5",
-            "messages": [
-                {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "tu_oxlint", "name": "Bash", "input": {"command": "oxlint src/"}},
-                    {"type": "tool_use", "id": "tu_trivy", "name": "Bash", "input": {"command": "trivy fs ."}},
-                    {"type": "tool_use", "id": "tu_trivy_cfg", "name": "Bash", "input": {"command": "trivy config ."}},
-                    {"type": "tool_use", "id": "tu_checkov", "name": "Bash", "input": {"command": "checkov -d ."}},
-                    {"type": "tool_use", "id": "tu_detekt", "name": "Bash", "input": {"command": "detekt --input src/"}},
-                    {"type": "tool_use", "id": "tu_gitleaks", "name": "Bash", "input": {"command": "gitleaks detect -v"}}
-                ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "tu_oxlint", "content": oxlint_raw},
-                    {"type": "tool_result", "tool_use_id": "tu_trivy", "content": trivy_raw},
-                    {"type": "tool_result", "tool_use_id": "tu_trivy_cfg", "content": trivy_cfg_raw},
-                    {"type": "tool_result", "tool_use_id": "tu_checkov", "content": checkov_raw},
-                    {"type": "tool_result", "tool_use_id": "tu_detekt", "content": detekt_raw},
-                    {"type": "tool_result", "tool_use_id": "tu_gitleaks", "content": gitleaks_raw}
-                ]}
-            ]
-        });
+        // 2. `kubectl rollout history` / `oc rollout history`
+        let mut rollout_raw = String::from("deployment.apps/api\nREVISION  CHANGE-CAUSE\n");
+        for rev in 1..=35 {
+            rollout_raw.push_str(&format!("{rev:<10}<none>\n"));
+        }
+        rollout_raw.push_str(
+            "36        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.0 --record=true\n",
+        );
+        for rev in 37..=45 {
+            rollout_raw.push_str(&format!("{rev:<10}<none>\n"));
+        }
+        rollout_raw.push_str(
+            "46        kubectl set image deployment/api api=ghcr.io/acme/api:1.4.1 --record=true\n",
+        );
 
-        let res = compact_live_zone(
-            &ws,
-            &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
-            &options,
-            None,
+        let oc_out = compact_cloud_view(
+            &rollout_raw,
+            4096,
+            Some("oc -n prod rollout history deployment/api"),
         )
-        .expect("all 6 paired Bash security/lint outputs should compact live");
-        assert_eq!(res.stats.results, 6);
+        .expect("oc rollout history cmd_hint");
+        assert!(oc_out.starts_with("oc rollout history:"), "{oc_out}");
+        assert!(
+            oc_out.contains("#1..#35 (35 revisions, <none>) [L3-L37]"),
+            "{oc_out}"
+        );
+        assert!(!oc_out.contains("[stdout:"), "{oc_out}");
 
-        let out: Value = serde_json::from_slice(&res.body).unwrap();
-        let blocks = out["messages"][1]["content"].as_array().unwrap();
-        let oxlint_out = blocks[0]["content"].as_str().unwrap();
-        let trivy_out = blocks[1]["content"].as_str().unwrap();
-        let trivy_cfg_out = blocks[2]["content"].as_str().unwrap();
-        let checkov_out = blocks[3]["content"].as_str().unwrap();
-        let detekt_out = blocks[4]["content"].as_str().unwrap();
-        let gitleaks_out = blocks[5]["content"].as_str().unwrap();
-
+        let rollout_content =
+            compact_cloud_view(&rollout_raw, 4096, None).expect("rollout history content");
         assert!(
-            oxlint_out.contains("error typescript-eslint(no-explicit-any) ×40"),
-            "{oxlint_out}"
+            rollout_content.starts_with("kubectl rollout history:"),
+            "{rollout_content}"
+        );
+        assert!(!rollout_content.contains("[stdout:"), "{rollout_content}");
+        assert!(
+            compact_cloud_view(
+                &rollout_raw,
+                4096,
+                Some("kubectl rollout history deploy/api --revision=4")
+            )
+            .is_none()
         );
         assert!(
-            trivy_out.contains("error CVE-2023-45857 ×1  [CRITICAL]"),
-            "{trivy_out}"
-        );
-        assert!(
-            trivy_cfg_out.contains("error AVD-AWS-0086 ×16  [CRITICAL]"),
-            "{trivy_cfg_out}"
-        );
-        assert!(
-            trivy_cfg_out.contains("error aws-access-key-id ×1  [HIGH]"),
-            "{trivy_cfg_out}"
-        );
-        assert!(
-            !trivy_cfg_out.contains(&trivy_cfg_secret),
-            "trivy config live compaction leaked secret data:\n{trivy_cfg_out}"
-        );
-        assert!(
-            checkov_out.contains("error CKV_AWS_18 ×32"),
-            "{checkov_out}"
-        );
-        assert!(
-            detekt_out.contains("error potential-bugs/UnsafeCast ×35"),
-            "{detekt_out}"
-        );
-        assert!(
-            gitleaks_out.contains("error github-pat ×24  secret leak detected"),
-            "{gitleaks_out}"
-        );
-        assert!(
-            !gitleaks_out.contains(&raw_custom_secret)
-                && !gitleaks_out.contains("temp token commit"),
-            "gitleaks live compaction leaked secret data:\n{gitleaks_out}"
+            compact_cloud_view(
+                &rollout_raw,
+                4096,
+                Some("kubectl rollout history deploy/api -o yaml")
+            )
+            .is_none()
         );
 
-        // Every compacted block uses proxy-native `[LA-LB]` pointers (never `[stdout:`)
-        // and archived the 100% verbatim original payload for exact recall.
-        for (label, compacted, orig) in [
-            ("oxlint", oxlint_out, &oxlint_raw),
-            ("trivy", trivy_out, &trivy_raw),
-            ("trivy_cfg", trivy_cfg_out, &trivy_cfg_raw),
-            ("checkov", checkov_out, &checkov_raw),
-            ("detekt", detekt_out, &detekt_raw),
-            ("gitleaks", gitleaks_out, &gitleaks_raw),
-        ] {
-            assert!(compacted.contains("[L"), "{label}: {compacted}");
-            assert!(!compacted.contains("[stdout:"), "{label}: {compacted}");
-            let id = compacted
-                .lines()
-                .last()
-                .unwrap()
-                .strip_prefix("[justless recall ")
-                .and_then(|s| s.split_once(" · compacted "))
-                .expect("recall footer")
-                .0;
-            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
-            let recovered: String = serde_json::from_slice(&archived).unwrap();
-            assert_eq!(&recovered, orig, "{label} verbatim recall mismatch");
+        // 3. `aws ec2 describe-instances` (`--output text` & `--output table`)
+        let mut ec2_text = String::new();
+        for i in 1..=20 {
+            ec2_text.push_str(&format!(
+                "RESERVATIONS\t123456789012\tr-{i:08x}\nINSTANCES\t0\tx86_64\ti-{i:016x}\tm6i.large\t10.0.1.{i}\nSTATE\t16\trunning\nTAGS\tName\tapi-node-{i:02}\n"
+            ));
         }
+        ec2_text.push_str(
+            "RESERVATIONS\t123456789012\tr-deadbeef\nINSTANCES\t0\tx86_64\ti-00000000deadbeef\tc7g.xlarge\t10.0.2.9\nSTATE\t80\tstopped\nTAGS\tName\tbatch-worker-01\n",
+        );
+        let ec2_out = compact_cloud_view(&ec2_text, 4096, None).expect("aws ec2 text content");
+        assert!(
+            ec2_out.contains("i-00000000deadbeef (batch-worker-01)"),
+            "{ec2_out}"
+        );
+        assert!(ec2_out.contains("running (m6i.large) ×20"), "{ec2_out}");
+        assert!(!ec2_out.contains("[stdout:"), "{ec2_out}");
+        assert!(
+            compact_cloud_view(
+                &ec2_text,
+                4096,
+                Some("aws ec2 describe-instances --output json")
+            )
+            .is_none()
+        );
+        assert!(compact_cloud_view(&ec2_text, 4096, Some("aws sts get-caller-identity")).is_none());
+
+        let mut cfn_table = String::from(
+            "-------------------------------------------------------------------------------------------\n\
+             |                                   DescribeStackEvents                                   |\n\
+             +---------------------------+----------------------+-----------------------+--------------+\n\
+             | LogicalResourceId         | ResourceStatus       | ResourceType          | Reason       |\n\
+             +---------------------------+----------------------+-----------------------+--------------+\n",
+        );
+        for i in 1..=18 {
+            cfn_table.push_str(&format!(
+                "| WorkerRole{i:02}              | CREATE_COMPLETE      | AWS::IAM::Role        |              |\n"
+            ));
+        }
+        cfn_table.push_str(
+            "| BillingDbCluster          | CREATE_FAILED        | AWS::RDS::DBCluster   | Quota limit  |\n\
+             +---------------------------+----------------------+-----------------------+--------------+\n",
+        );
+        let cfn_tbl_out =
+            compact_cloud_view(&cfn_table, 4096, None).expect("aws cfn table content");
+        assert!(cfn_tbl_out.contains("BillingDbCluster"), "{cfn_tbl_out}");
+        assert!(cfn_tbl_out.contains("CREATE_FAILED"), "{cfn_tbl_out}");
+        assert!(!cfn_tbl_out.contains("[stdout:"), "{cfn_tbl_out}");
+
+        // 4. `gcloud sql instances list`
+        let mut gcloud_sql = String::from(
+            "NAME            DATABASE_VERSION  LOCATION       TIER              PRIMARY_ADDRESS  STATUS\n",
+        );
+        for i in 1..=14 {
+            gcloud_sql.push_str(&format!(
+                "pg-prod-{i:02}      POSTGRES_16       us-central1-a  db-custom-4-16384 10.10.0.{i:<3}      RUNNABLE\n"
+            ));
+        }
+        gcloud_sql.push_str(
+            "pg-staging-01   POSTGRES_16       us-central1-b  db-custom-2-8192  10.10.1.9        SUSPENDED\n",
+        );
+        let sql_out = compact_cloud_view(&gcloud_sql, 4096, None).expect("gcloud sql content");
+        assert!(sql_out.contains("pg-staging-01"), "{sql_out}");
+        assert!(
+            sql_out.contains("RUNNABLE (us-central1-a) ×14"),
+            "{sql_out}"
+        );
+        assert!(!sql_out.contains("[stdout:"), "{sql_out}");
+        assert!(
+            compact_cloud_view(
+                &gcloud_sql,
+                4096,
+                Some("gcloud sql instances list --format=json")
+            )
+            .is_none()
+        );
+        assert!(compact_cloud_view(&gcloud_sql, 4096, Some("gcloud secrets list")).is_none());
+
+        // 5. `az aks nodepool list -o table`
+        let mut az_np = String::from(
+            "Name        OsType    Count    ProvisioningState    PowerState\n\
+             ----------  --------  -------  -------------------  ------------\n",
+        );
+        for i in 1..=14 {
+            az_np.push_str(&format!(
+                "pool{i:02}      Linux     3        Succeeded            Running\n"
+            ));
+        }
+        az_np.push_str("gpupool     Linux     0        Failed               Stopped\n");
+        let az_out = compact_cloud_view(&az_np, 4096, None).expect("az aks nodepool content");
+        assert!(az_out.contains("gpupool"), "{az_out}");
+        assert!(az_out.contains("Succeeded / Running ×14"), "{az_out}");
+        assert!(!az_out.contains("[stdout:"), "{az_out}");
+        assert!(compact_cloud_view(&az_np, 4096, Some("az aks nodepool list -o json")).is_none());
+        assert!(
+            compact_cloud_view(&az_np, 4096, Some("az keyvault secret list -o table")).is_none()
+        );
+
+        // 6. Fail-closed checks: prose, YAML, JSON, generic psql table, terraform plan
+        let prose = "This deployment guide explains how to validate Terraform modules and review rollout history.\n".repeat(40);
+        assert!(compact_cloud_view(&prose, 4096, None).is_none());
+        let yaml =
+            "---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n".repeat(20);
+        assert!(compact_cloud_view(&yaml, 4096, None).is_none());
+        let mut psql = String::from(
+            "+----+----------+--------+\n| id | customer | status |\n+----+----------+--------+\n",
+        );
+        for i in 1..=15 {
+            psql.push_str(&format!("| {i:<2} | acme_{i:02}  | active |\n"));
+        }
+        psql.push_str("+----+----------+--------+\n");
+        assert!(compact_cloud_view(&psql, 4096, None).is_none());
+        let tf_plan = format!("{tf_raw}\nPlan: 3 to add, 1 to change, 0 to destroy.\n");
+        assert!(compact_cloud_view(&tf_plan, 4096, None).is_none());
+    }
+
+    #[test]
+    fn security_audit_views_dispatch_by_cmd_hint_and_content_and_fail_closed() {
+        // 1. `pip-audit` (both cmd_hint including `python3 -m pip_audit` and content-only)
+        let mut pip_raw = String::from(
+            "Found 10 known vulnerabilities in 8 packages\n\
+             Name           Version  ID                  Fix Versions  Aliases         Description\n\
+             -------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------\n\
+             cryptography   41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates\n\
+             \x20                                                                         using malformed ASN.1 input\n",
+        );
+        for i in 0..9 {
+            pip_raw.push_str(&format!(
+                "urllib3        1.26.{i}   GHSA-aaaa-bbbb-000{i} 1.26.19       CVE-2024-0000{i}  Proxy-Authorization header leak across cross-origin redirects in urllib3\n"
+            ));
+        }
+        let pip_py = compact_security_audit(&pip_raw, 4096, Some("python3 -m pip_audit --desc"))
+            .expect("python3 -m pip_audit");
+        assert!(
+            pip_py.contains("cryptography 41.0.3 (PYSEC-2023-254, CVE-2023-49083)"),
+            "{pip_py}"
+        );
+        assert!(pip_py.contains("[L4-L5]"), "{pip_py}");
+        assert!(!pip_py.contains("[stdout:"), "{pip_py}");
+        let pip_content = compact_security_audit(&pip_raw, 4096, None).expect("pip-audit content");
+        assert!(pip_content.starts_with("pip-audit:"), "{pip_content}");
+        assert!(!pip_content.contains("[stdout:"), "{pip_content}");
+        assert!(compact_security_audit(&pip_raw, 4096, Some("pip-audit -f json")).is_none());
+        assert!(compact_security_audit(&pip_raw, 4096, Some("pip-audit --fix")).is_none());
+
+        // 2. `bundle-audit` / `bundle audit`
+        let mut ba_raw = String::new();
+        for i in 0..10 {
+            ba_raw.push_str(&format!(
+                "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-100{i}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n"
+            ));
+        }
+        ba_raw.push_str(
+            "Name: rack\nVersion: 2.2.6\nCVE: CVE-2024-99999\nGHSA: GHSA-2222-3333-4444\nCriticality: Critical\nURL: https://github.com/advisories/GHSA-2222-3333-4444\nTitle: Remote code execution in Rack multipart parser\nSolution: upgrade to >= 2.2.9\n\nVulnerabilities found!\n",
+        );
+        let ba_hint = compact_security_audit(&ba_raw, 4096, Some("bundle audit check"))
+            .expect("bundle audit check");
+        assert!(
+            ba_hint.contains("[critical] rack 2.2.6 (CVE-2024-99999, GHSA-2222-3333-4444)"),
+            "{ba_hint}"
+        );
+        assert!(!ba_hint.contains("[stdout:"), "{ba_hint}");
+        let ba_content = compact_security_audit(&ba_raw, 4096, None).expect("bundle-audit content");
+        assert!(ba_content.starts_with("bundle-audit:"), "{ba_content}");
+        assert!(!ba_content.contains("[stdout:"), "{ba_content}");
+        assert!(
+            compact_security_audit(&ba_raw, 4096, Some("bundle-audit check -F json")).is_none()
+        );
+        assert!(
+            compact_security_audit(&ba_raw, 4096, Some("bundle exec bundle-audit update"))
+                .is_none()
+        );
+
+        // 3. `npm audit` (v7+), `pnpm audit` (box), `cargo audit`
+        let mut npm_raw = String::from("# npm audit report\n\n");
+        for i in 0..8 {
+            npm_raw.push_str(&format!(
+                "pkg-vuln-{i:02}  <=1.{i}.0\nSeverity: high\nPrototype Pollution in pkg-vuln-{i:02} - https://github.com/advisories/GHSA-1111-2222-000{i}\nfix available via `npm audit fix`\nnode_modules/pkg-vuln-{i:02}\n\n"
+            ));
+        }
+        npm_raw.push_str("8 high severity vulnerabilities\n");
+        let npm_out = compact_security_audit(&npm_raw, 4096, None).expect("npm audit content");
+        assert!(npm_out.starts_with("npm audit:"), "{npm_out}");
+        assert!(!npm_out.contains("[stdout:"), "{npm_out}");
+        assert!(compact_security_audit(&npm_raw, 4096, Some("npm audit --json")).is_none());
+
+        let mut pnpm_raw = String::new();
+        for i in 0..8 {
+            pnpm_raw.push_str(&format!(
+                "┌───────────────┬──────────────────────────────────────────────────────┐\n\
+                 │ high          │ Prototype Pollution in dep-{i:02}                        │\n\
+                 ├───────────────┼──────────────────────────────────────────────────────┤\n\
+                 │ Package       │ dep-{i:02}                                             │\n\
+                 ├───────────────┼──────────────────────────────────────────────────────┤\n\
+                 │ Patched in    │ >=2.{i}.1                                              │\n\
+                 ├───────────────┼──────────────────────────────────────────────────────┤\n\
+                 │ More info     │ https://github.com/advisories/GHSA-3333-4444-000{i}    │\n\
+                 └───────────────┴──────────────────────────────────────────────────────┘\n"
+            ));
+        }
+        let pnpm_out = compact_security_audit(&pnpm_raw, 4096, None).expect("pnpm audit box");
+        assert!(pnpm_out.starts_with("pnpm audit:"), "{pnpm_out}");
+        assert!(!pnpm_out.contains("[stdout:"), "{pnpm_out}");
+        assert!(
+            compact_security_audit(&pnpm_raw, 4096, Some("pnpm -F web audit --json")).is_none()
+        );
+
+        let mut cargo_raw = String::new();
+        for i in 0..8 {
+            cargo_raw.push_str(&format!(
+                "Crate:     dep-{i:02}\nVersion:   0.1.{i}\nWarning:   unmaintained\nTitle:     Unmaintained crate {i:02}\nID:        RUSTSEC-2024-{i:04}\nDependency tree:\ndep-{i:02} 0.1.{i}\n└── app 1.0.0\n\n"
+            ));
+        }
+        cargo_raw.push_str(
+            "Crate:     tls-core\nVersion:   2.0.0\nTitle:     Certificate validation bypass\nID:        RUSTSEC-2026-0001\nSeverity:  9.1\nSolution:  Upgrade to >=2.0.1\nDependency tree:\ntls-core 2.0.0\n└── app 1.0.0\n\nerror: 1 vulnerability found!\n",
+        );
+        let cargo_out =
+            compact_security_audit(&cargo_raw, 4096, None).expect("cargo audit content");
+        assert!(cargo_out.starts_with("cargo audit:"), "{cargo_out}");
+        assert!(
+            cargo_out.contains("tls-core 2.0.0 (RUSTSEC-2026-0001)"),
+            "{cargo_out}"
+        );
+        assert!(!cargo_out.contains("[stdout:"), "{cargo_out}");
+        assert!(compact_security_audit(&cargo_raw, 4096, Some("cargo audit --json")).is_none());
+
+        // 4. Fail-closed checks: JSON, YAML, `kubectl describe`, `pip show`, prose
+        assert!(compact_security_audit("{\"advisories\":{}}\n", 4096, Some("npm audit")).is_none());
+        let kube_desc =
+            "Name: api-pod-0\nNamespace: prod\nStatus: Running\nIP: 10.0.0.1\n".repeat(15);
+        assert!(compact_security_audit(&kube_desc, 4096, None).is_none());
+        let pip_show = "Name: requests\nVersion: 2.31.0\nSummary: Python HTTP for Humans.\nHome-page: https://requests.readthedocs.io\n---\n".repeat(12);
+        assert!(compact_security_audit(&pip_show, 4096, None).is_none());
     }
 }

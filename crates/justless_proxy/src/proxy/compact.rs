@@ -76,7 +76,7 @@ const MAX_ENVELOPE_DEPTH: usize = 3;
 
 static LOG_ISO_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?(?:\s+|$)",
+        r"^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|\s?[+-]\d{2}:?\d{2})?(?:\s+(?:UTC|GMT))?\]?(?:\s+|$)",
     )
     .expect("iso log timestamp pattern")
 });
@@ -94,7 +94,7 @@ static LOG_KLOG: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LOG_LEVEL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:\[(?i:trace|trc|debug|dbg|info|inf|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|severe)\]|(?:TRACE|TRC|DEBUG|DBG|INFO|INF|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|SEVERE)(?:\s*[:|\-]\s*|\s+))",
+        r"^(?:\[\d+\]\s+)?(?:\[\s*(?i:trace|trc|debug|dbg|info|inf|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|severe)(?:\s+[A-Za-z_][A-Za-z0-9_:-]*)?\s*\]|(?:TRACE|TRC|DEBUG|DBG|INFO|INF|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|SEVERE)(?:\s*[:|\-]\s*|\s+))",
     )
     .expect("log level prefix pattern")
 });
@@ -3103,9 +3103,9 @@ fn compact_source_outline(
     outline_snapshot(path, text, budget, workspace_root, false)
 }
 
-/// Outlines an OpenAPI 3.x / Swagger 2.0 `.json` spec when lossless `jsonview`
-/// exceeds budget (or when line-number gutters prevented raw JSON parsing),
-/// leaving plain `.json` payloads untouched.
+/// Outlines an OpenAPI 3.x / Swagger 2.0 / AsyncAPI 2.x–3.x `.json` spec when
+/// lossless `jsonview` exceeds budget (or when line-number gutters prevented
+/// raw JSON parsing), leaving plain `.json` payloads untouched.
 fn compact_openapi_json_outline(
     path: &str,
     text: &str,
@@ -3119,7 +3119,11 @@ fn compact_openapi_json_outline(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if !is_json || (!text.contains("\"openapi\"") && !text.contains("\"swagger\"")) {
+    if !is_json
+        || (!text.contains("\"openapi\"")
+            && !text.contains("\"swagger\"")
+            && !text.contains("\"asyncapi\""))
+    {
         return None;
     }
     outline_snapshot(path, text, budget, workspace_root, true)
@@ -3130,7 +3134,7 @@ fn outline_snapshot(
     text: &str,
     budget: usize,
     workspace_root: &Path,
-    require_openapi: bool,
+    require_api_spec: bool,
 ) -> Option<String> {
     if text.is_empty() || text.len() > MAX_STRUCTURED_BYTES || budget < 160 || text.contains('\0') {
         return None;
@@ -3147,11 +3151,13 @@ fn outline_snapshot(
     {
         return None;
     }
-    if require_openapi
-        && !snap
-            .entries
-            .iter()
-            .any(|e| matches!(e.kind.as_str(), "operation" | "path" | "webhook"))
+    if require_api_spec
+        && !snap.entries.iter().any(|e| {
+            matches!(
+                e.kind.as_str(),
+                "operation" | "path" | "webhook" | "channel"
+            )
+        })
     {
         return None;
     }
@@ -3239,24 +3245,32 @@ impl CompactedPayload {
     }
 }
 
+fn finalize_proxy_view(raw_view: String, raw_len: usize, budget: usize) -> Option<String> {
+    let normalized = tool_views::normalize_proxy_refs(&raw_view);
+    (!normalized.is_empty() && normalized.len() <= budget && normalized.len() < raw_len)
+        .then_some(normalized)
+}
+
 /// Runs Justless's content-aware compaction pipeline on `text` within `budget`:
 /// 0. Tree-sitter/`syn`/Markdown/config structural outline (when paired call names a supported path)
-/// 1. NDJSON structured logs → `logview::format` (error-first folding)
+/// 1. NDJSON structured logs (Zap/Pino/Bunyan/Serilog CLEF/OTel OTLP) → `logview::format` with `[LA-LB]`
 /// 2. JSON objects/arrays/JSONL → `jsonview::views` (lossless table/compact), with
 ///    JSON tool-output envelope unwrapping before `bound_json_view`
 /// 3. Deterministic HTML / browser DOM snapshot compaction → `html::compact_html`
-/// 4. Unified diffs (`diff --git` / `--- ` + `+++ ` + `@@ `) → per-file + hunk index with `[LA-LB]`
-/// 5. BuildKit / Docker / Podman build logs → `buildkit::format`
-/// 6. ASCII/Markdown/CLI tables → `tableview::format`
-/// 7. RFC 4180 CSV/TSV → `csvview::format`
-/// 8. Test-runner outputs (`cargo test`/`nextest`, `pytest`, `go test`, `jest`/`vitest`, etc.) → failure-first summary
-/// 9. Compiler / linter diagnostics (`rustc`/`clippy`, `tsc`, `eslint`, `ruff`, `mypy`, etc.) → rule-grouped report
-/// 10. Search / grep / ripgrep outputs → file-grouped matches with `[LA-LB]`
-/// 11. Dependency trees/graphs (`cargo tree`, `npm ls`, `poetry show --tree`, `dotnet list package`, `flutter pub deps`, etc.) → `deptree` with `[LA-LB]`
-/// 12. File / directory listings (`find`/`fd`/`Glob`, `ls -l`, `tree`) → directory-grouped listing
-/// 13. Structured text logs → `logview::format`
-/// 14. Multi-language stack traces → `stacktrace::collapse` (failure-preserving bounded if over budget)
-/// 15. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
+/// 4. Cloud/K8s/IaC display views (`cloud_views`) & security audit views (`cli_views`:
+///    `pip-audit`, `bundle-audit`, `npm`/`pnpm`/`yarn`/`cargo audit`) with `[LA-LB]`
+/// 5. Unified diffs (`diff --git` / `--- ` + `+++ ` + `@@ `) → per-file + hunk index with `[LA-LB]`
+/// 6. BuildKit / Docker / Podman build logs → `buildkit::format` with `[LA-LB]`
+/// 7. ASCII/Markdown/CLI tables → `tableview::format` with `[LA-LB]`
+/// 8. RFC 4180 CSV/TSV → `csvview::format` with `[LA-LB]`
+/// 9. Test-runner outputs (`cargo test`/`nextest`, `pytest`, `go test`, `jest`/`vitest`, etc.) → failure-first summary
+/// 10. Compiler / linter diagnostics (`rustc`/`clippy`, `tsc`, `eslint`, `ruff`, `mypy`, etc.) → rule-grouped report
+/// 11. Search / grep / ripgrep outputs → file-grouped matches with `[LA-LB]`
+/// 12. Dependency trees/graphs (`cargo tree`, `npm ls`, `poetry show --tree`, `dotnet list package`, `flutter pub deps`, etc.) → `deptree` with `[LA-LB]`
+/// 13. File / directory listings (`find`/`fd`/`Glob`, `ls -l`, `tree`) → directory-grouped listing
+/// 14. Structured text logs (Rust `tracing`/`env_logger`, Python `uvicorn`/`gunicorn`/`structlog`, klog, syslog, logfmt, CLF) → `logview::format` with `[LA-LB]`
+/// 15. Multi-runtime stack traces across 12 runtimes & 3-level chains → `stacktrace::collapse` (failure-preserving bounded if over budget)
+/// 16. Compaction floor (`justless_views::floor`) + failure-preserving diagnostic head/tail preview
 fn compact_payload(
     text: &str,
     budget: usize,
@@ -3295,9 +3309,9 @@ fn compact_payload_depth(
         if text.len() <= MAX_STRUCTURED_BYTES
             && looks_like_json_logs(text)
             && let Some(folded) = justless_views::logview::format(text, "", budget)
-            && folded.len() <= budget
+            && let Some(normalized) = finalize_proxy_view(folded, text.len(), budget)
         {
-            return Some(CompactedPayload::plain(folded));
+            return Some(CompactedPayload::plain(normalized));
         }
         if text.len() <= justless_views::jsonview::LIMIT {
             let views = justless_views::jsonview::views(text, true);
@@ -3363,7 +3377,28 @@ fn compact_payload_depth(
         return Some(CompactedPayload::plain(compacted_html));
     }
 
-    // 3. Unified diffs (`diff --git` or `--- ` + `+++ ` + `@@ `).
+    let allow_tool_views = !file_hint
+        .is_some_and(|p| is_outline_supported_path(p) || is_secret_path(p))
+        && text.len() <= MAX_STRUCTURED_BYTES;
+
+    // 3. Cloud/K8s/IaC views (`cloud_views`) and security audits (`cli_views`)
+    //    run before generic diff/table/CSV/lint compactors so cloud tables,
+    //    Terraform validate boxes, rollout histories, and audit reports keep
+    //    domain-specific failure/severity pinning and `[LA-LB]` pointers.
+    if allow_tool_views {
+        if let Some(cloud) = tool_views::compact_cloud_view(text, budget, cmd_hint)
+            && cloud.len() <= budget
+        {
+            return Some(CompactedPayload::plain(cloud));
+        }
+        if let Some(audit) = tool_views::compact_security_audit(text, budget, cmd_hint)
+            && audit.len() <= budget
+        {
+            return Some(CompactedPayload::plain(audit));
+        }
+    }
+
+    // 4. Unified diffs (`diff --git` or `--- ` + `+++ ` + `@@ `).
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(summary) = diff::compact_unified_diff(text, budget, depth == 0)
         && summary.len() <= budget
@@ -3371,50 +3406,48 @@ fn compact_payload_depth(
         return Some(CompactedPayload::plain(summary));
     }
 
-    // 4. BuildKit / classic Docker / Podman image build logs.
+    // 5. BuildKit / classic Docker / Podman image build logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(build) = justless_views::buildkit::format(text, "", None, budget)
-        && build.len() <= budget
+        && let Some(normalized) = finalize_proxy_view(build, text.len(), budget)
     {
-        return Some(CompactedPayload::plain(build));
+        return Some(CompactedPayload::plain(normalized));
     }
 
-    // 5. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
+    // 6. CLI / ASCII / Markdown tables (`psql`, `mysql`, `aws --output table`, etc.).
     if text.len() <= justless_views::tableview::LIMIT {
         if let Some(table) = justless_views::tableview::format(text, budget)
-            && table.len() <= budget
+            && let Some(normalized) = finalize_proxy_view(table, text.len(), budget)
         {
-            return Some(CompactedPayload::plain(table));
+            return Some(CompactedPayload::plain(normalized));
         }
         if text.contains('\x1b') {
             let stripped = justless_core::text::ANSI.replace_all(text, "");
             if let Some(table) = justless_views::tableview::format(&stripped, budget)
-                && table.len() <= budget
+                && let Some(normalized) = finalize_proxy_view(table, text.len(), budget)
             {
-                return Some(CompactedPayload::plain(table));
+                return Some(CompactedPayload::plain(normalized));
             }
         }
     }
 
-    // 6. RFC 4180 CSV / TSV tables (run before structured logs so timestamped CSV
+    // 7. RFC 4180 CSV / TSV tables (run before structured logs so timestamped CSV
     //    keeps its column schema and sample rows).
     if text.len() <= justless_views::csvview::LIMIT
         && let Some(csv) = justless_views::csvview::format(text, budget)
-        && csv.len() <= budget
+        && let Some(normalized) = finalize_proxy_view(csv, text.len(), budget)
     {
-        return Some(CompactedPayload::plain(csv));
+        return Some(CompactedPayload::plain(normalized));
     }
 
-    // 7–11. Structured test-runner, compiler/linter, search/grep, dependency
+    // 8–12. Structured test-runner, compiler/linter, search/grep, dependency
     //       tree/graph (`deptree`), and directory listing compactors (strictly
     //       fail-closed; skipped for known source/config file reads whose
     //       outline did not apply, and placed before `logview` / `stacktrace`
     //       so embedded failure tracebacks stay grouped in test/lint reports).
     //       `compact_deptree` runs before `compact_listing` so dependency trees
     //       are deduplicated by package/version rather than treated as `tree`.
-    if !file_hint.is_some_and(|p| is_outline_supported_path(p) || is_secret_path(p))
-        && text.len() <= MAX_STRUCTURED_BYTES
-    {
+    if allow_tool_views {
         if let Some(tests) = tool_views::compact_tests(text, budget)
             && tests.len() <= budget
         {
@@ -3442,16 +3475,16 @@ fn compact_payload_depth(
         }
     }
 
-    // 11. Structured container / timestamped / level-prefixed logs.
+    // 13. Structured container / timestamped / level-prefixed logs.
     if text.len() <= MAX_STRUCTURED_BYTES
         && looks_like_structured_logs(text)
         && let Some(folded) = justless_views::logview::format(text, "", budget)
-        && folded.len() <= budget
+        && let Some(normalized) = finalize_proxy_view(folded, text.len(), budget)
     {
-        return Some(CompactedPayload::plain(folded));
+        return Some(CompactedPayload::plain(normalized));
     }
 
-    // 8. Multi-language stack traces / tracebacks (Python, Node, Rust, Go, Java).
+    // 14. Multi-runtime stack traces / tracebacks (12 runtimes + 3-level chains).
     if text.len() <= MAX_STRUCTURED_BYTES
         && let Some(collapsed) =
             justless_views::stacktrace::collapse(text, Some(workspace_root), None)
@@ -3521,6 +3554,13 @@ fn diagnostic_line_marks(text: &str, lines: &[&str]) -> Vec<bool> {
             || trimmed.starts_with("Expected:")
             || trimmed.starts_with("Received:")
             || trimmed.starts_with("Actual:")
+            || trimmed.starts_with("Caused by:")
+            || trimmed.starts_with("---> ")
+            || trimmed.starts_with("The above exception was the direct cause")
+            || trimmed.starts_with("During handling of the above exception")
+            || trimmed.starts_with("Fatal error:")
+            || (trimmed.starts_with("Thread ") && trimmed.contains("Crashed"))
+            || trimmed.contains("==ERROR: ")
             || ((trimmed.starts_with("= note:") || trimmed.starts_with("= help:"))
                 && idx > 0
                 && marks[idx - 1]);
@@ -3909,19 +3949,61 @@ fn is_json_log_line(line: &str) -> bool {
             return false;
         }
     };
-    let has_level = ["level", "lvl", "severity", "levelname", "log.level"]
-        .iter()
-        .any(|k| has_json_key(candidate, k));
+    let has_level = [
+        "level",
+        "@l",
+        "Level",
+        "lvl",
+        "severity",
+        "SeverityText",
+        "severityText",
+        "severity_text",
+        "SeverityNumber",
+        "severityNumber",
+        "severity_number",
+        "levelname",
+        "log.level",
+    ]
+    .iter()
+    .any(|k| has_json_key(candidate, k));
     if has_level {
         return true;
     }
-    let has_ts = ["ts", "timestamp", "time", "@timestamp", "datetime"]
+    let has_ts = [
+        "ts",
+        "timestamp",
+        "time",
+        "@timestamp",
+        "@t",
+        "Timestamp",
+        "ObservedTimestamp",
+        "timeUnixNano",
+        "observedTimeUnixNano",
+        "datetime",
+    ]
+    .iter()
+    .any(|k| has_json_key(candidate, k));
+    let has_msg = [
+        "msg",
+        "message",
+        "@m",
+        "@mt",
+        "RenderedMessage",
+        "MessageTemplate",
+        "event",
+        "error",
+        "err",
+    ]
+    .iter()
+    .any(|k| has_json_key(candidate, k));
+    if has_ts && has_msg {
+        return true;
+    }
+    let has_otel_ts = ["timeUnixNano", "observedTimeUnixNano", "ObservedTimestamp"]
         .iter()
         .any(|k| has_json_key(candidate, k));
-    let has_msg = ["msg", "message", "event", "error", "err"]
-        .iter()
-        .any(|k| has_json_key(candidate, k));
-    has_ts && has_msg
+    let has_body = ["body", "Body"].iter().any(|k| has_json_key(candidate, k));
+    has_otel_ts && has_body
 }
 
 fn looks_like_json_logs(text: &str) -> bool {
@@ -5319,7 +5401,7 @@ mod tests {
         for (kind, payload, must_contain) in [
             ("diff", &diff_text, "[diff: 6 files, +198/-90, 18 hunks"),
             ("csv", &csv_text, "billing-api"),
-            ("buildkit", &bk_text, "[stdout:"),
+            ("buildkit", &bk_text, "[L"),
             (
                 "middle-error",
                 &compiler_text,
@@ -5341,6 +5423,10 @@ mod tests {
                 .as_str()
                 .unwrap();
             assert!(compacted.len() <= 4096, "{kind} exceeded budget");
+            assert!(
+                !compacted.contains("[stdout:"),
+                "{kind} leaked [stdout: tag:\n{compacted}"
+            );
             assert!(
                 compacted.contains(must_contain),
                 "{kind} missing {must_contain:?}:\n{compacted}"
@@ -6207,7 +6293,8 @@ mod tests {
             compacted.contains("×139 <ip> GET /api/orders/<id>?<q> 200"),
             "{compacted}"
         );
-        assert!(compacted.contains("[stdout:77]"), "{compacted}");
+        assert!(compacted.contains("[L77]"), "{compacted}");
+        assert!(!compacted.contains("[stdout:"), "{compacted}");
         assert!(
             res.stats.saved_bytes * 100 >= res.stats.bytes_before * 75,
             "expected >= 75% savings on access logs: before={} after={}",
@@ -7534,6 +7621,982 @@ mod tests {
                 &recovered, orig,
                 "{path} recall must reproduce exact unredacted original"
             );
+        }
+    }
+
+    #[test]
+    fn compact_live_zone_dispatches_paired_bash_security_linters_with_recall_and_secret_stripping()
+    {
+        let (_dir, ws) = workspace();
+        let options = live_options();
+
+        // Payloads exceed default `compact_live_min_bytes` (8 KiB) for paired Bash calls.
+        let mut oxlint_raw = String::new();
+        for i in 0..40 {
+            oxlint_raw.push_str(&format!(
+                "  × typescript-eslint(no-explicit-any): Unexpected `any`. Specify a different type.\n\
+                 \x20  ╭─[src/api_{i:02}.ts:{}:20]\n\
+                 {} │ export function parse_{i:02}(payload: any): void {{}}\n\
+                 \x20   ·                                        ───\n\
+                 \x20   ╰────\n\
+                 \x20 help: Use `unknown` instead.\n\n",
+                10 + i,
+                10 + i
+            ));
+        }
+        oxlint_raw.push_str(
+            "Found 0 warnings and 40 errors.\n\
+             Finished in 18ms on 120 files with 95 rules using 8 threads.\n",
+        );
+
+        let mut trivy_raw = String::from(
+            "2026-12-27T09:00:00Z\tINFO\t[vuln] Vulnerability scanning is enabled\n\n\
+             web/package-lock.json (npm)\n\
+             ===========================\n\
+             Total: 24 (UNKNOWN: 0, LOW: 0, MEDIUM: 12, HIGH: 11, CRITICAL: 1)\n\n\
+             ┌──────────────────┬────────────────┬──────────┬────────┬───────────────────┬───────────────┬──────────────────────────────────────────────┐\n\
+             │     Library      │ Vulnerability  │ Severity │ Status │ Installed Version │ Fixed Version │                    Title                     │\n",
+        );
+        for i in 0..24 {
+            let (cve, sev) = if i == 0 {
+                ("CVE-2023-45857", "CRITICAL")
+            } else if i < 12 {
+                ("CVE-2021-23337", "HIGH")
+            } else {
+                ("CVE-2024-29041", "MEDIUM")
+            };
+            trivy_raw.push_str(&format!(
+                "├──────────────────┼────────────────┼──────────┼────────┼───────────────────┼───────────────┼──────────────────────────────────────────────┤\n\
+                 │ pkg_{i:02}           │ {cve:<14} │ {sev:<8} │ fixed  │ 1.{i:02}.0            │ 1.{i:02}.1        │ dependency security issue description        │\n\
+                 │                  │                │          │        │                   │               │ https://avd.aquasec.com/nvd/{cve}   │\n"
+            ));
+        }
+        trivy_raw.push_str(
+            "└──────────────────┴────────────────┴──────────┴────────┴───────────────────┴───────────────┴──────────────────────────────────────────────┘\n",
+        );
+
+        let trivy_cfg_secret = ["TRIVY_LIVE_SECRET_", "CUSTOM_TOKEN_", "ZZ998877"].concat();
+        let mut trivy_cfg_raw = String::from(
+            "2026-12-27T09:00:00Z\tINFO\t[misconfig] Misconfiguration scanning is enabled\n\n\
+             infra/storage.tf (terraform)\n\
+             ============================\n\
+             Tests: 30 (SUCCESSES: 14, FAILURES: 16)\n\
+             Failures: 16 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 16)\n\n",
+        );
+        for i in 0..16 {
+            trivy_cfg_raw.push_str(&format!(
+                "AVD-AWS-0086 (CRITICAL): S3 Bucket does not block public access\n\
+                 ═══════════════════════════════════════════════════════════════\n\
+                 Public access to S3 buckets should be blocked in production accounts.\n\n\
+                 See https://avd.aquasec.com/misconfig/avd-aws-0086\n\
+                 ───────────────────────────────────────────────────────────────\n\
+                 \x20infra/storage_{i:02}.tf:12-24\n\
+                 ───────────────────────────────────────────────────────────────\n\
+                 \x20 12 ┌ resource \"aws_s3_bucket\" \"assets_{i:02}\" {{\n\
+                 \x20 24 └ }}\n\
+                 ───────────────────────────────────────────────────────────────\n\n"
+            ));
+        }
+        trivy_cfg_raw.push_str(&format!(
+            "config.env (secrets)\n\
+             ====================\n\
+             Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)\n\n\
+             HIGH: AWS (aws-access-key-id)\n\
+             ═════════════════════════════\n\
+             AWS Access Key ID\n\
+             ─────────────────────────────\n\
+             \x20config.env:4\n\
+             ─────────────────────────────\n\
+             \x20  4 [ {trivy_cfg_secret}\n\
+             ─────────────────────────────\n"
+        ));
+
+        let mut checkov_raw = String::from(
+            "By Prisma Cloud | version: 3.2.142\n\n\
+             terraform scan results:\n\n\
+             Passed checks: 80, Failed checks: 32, Skipped checks: 0\n\n",
+        );
+        for i in 0..32 {
+            checkov_raw.push_str(&format!(
+                "Check: CKV_AWS_18: \"Ensure the S3 bucket has access logging enabled\"\n\
+                 \tFAILED for resource: aws_s3_bucket.bucket_{i:02}\n\
+                 \tFile: /infra/s3_{i:02}.tf:1-14\n\
+                 \tGuide: https://docs.prismacloud.io/aws/s3-13-enable-logging\n\n\
+                 \t\t1  | resource \"aws_s3_bucket\" \"bucket_{i:02}\" {{\n\
+                 \t\t2  |   bucket = \"acme-bucket-{i:02}\"\n\
+                 \t\t14 | }}\n\n"
+            ));
+        }
+
+        let mut detekt_raw = String::from("potential-bugs - 40min debt\n");
+        for i in 0..35 {
+            detekt_raw.push_str(&format!(
+                "\tUnsafeCast - [cast_{i:02}] at /repo/src/main/kotlin/com/acme/Parser_{i:02}.kt:{}:12 - Signature=Parser_{i:02}.kt$Parser$parse\n",
+                10 + i
+            ));
+        }
+        detekt_raw.push_str("style - 60min debt\n");
+        for i in 0..60 {
+            detekt_raw.push_str(&format!(
+                "\tMagicNumber - [{}] at /repo/src/main/kotlin/com/acme/Pricing_{:02}.kt:{}:14 - Signature=Pricing_{:02}.kt$Pricing$compute\n",
+                42 + i,
+                i % 6,
+                20 + i,
+                i % 6
+            ));
+        }
+        detekt_raw.push_str(
+            "\nOverall debt: 100min\n\npotential-bugs - 35 findings\nstyle - 60 findings\n\
+             Analysis failed with 95 weighted issues.\n",
+        );
+
+        let raw_custom_secret = ["SECRET_PAIR_", "UNREDACTED_", "LIVE_99999"].concat();
+        let mut gitleaks_raw =
+            String::from("    ○\n    │╲\n    │ ○\n    ○ ░\n    ░    gitleaks\n\n");
+        for i in 0..24 {
+            gitleaks_raw.push_str(&format!(
+                "Finding:     TOKEN_{i:02}={raw_custom_secret}_{i:02}\n\
+                 Secret:      {raw_custom_secret}_{i:02}\n\
+                 RuleID:      github-pat\n\
+                 Entropy:     4.250000\n\
+                 File:        scripts/deploy_{i:02}.sh\n\
+                 Line:        {}\n\
+                 Commit:      9f8e7d6c5b4a3210fedcba9876543210abcdef{i:02}\n\
+                 Author:      Alice Dev\n\
+                 Email:       alice@example.com\n\
+                 Date:        2026-12-20T10:15:00Z\n\
+                 Message:     temp token commit {i:02}\n\
+                 Fingerprint: 9f8e7d6c5b4a3210:scripts/deploy_{i:02}.sh:github-pat:{}\n\n",
+                10 + i,
+                10 + i
+            ));
+        }
+        gitleaks_raw.push_str(
+            "9:22AM INF 42 commits scanned.\n\
+             9:22AM INF scan completed in 182ms\n\
+             9:22AM WRN leaks found: 24\n",
+        );
+
+        assert!(
+            oxlint_raw.len() > 8_192
+                && trivy_raw.len() > 8_192
+                && trivy_cfg_raw.len() > 8_192
+                && checkov_raw.len() > 8_192
+                && detekt_raw.len() > 8_192
+                && gitleaks_raw.len() > 8_192,
+            "lens: oxlint={}, trivy={}, trivy_cfg={}, checkov={}, detekt={}, gitleaks={}",
+            oxlint_raw.len(),
+            trivy_raw.len(),
+            trivy_cfg_raw.len(),
+            checkov_raw.len(),
+            detekt_raw.len(),
+            gitleaks_raw.len()
+        );
+
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_oxlint", "name": "Bash", "input": {"command": "oxlint src/"}},
+                    {"type": "tool_use", "id": "tu_trivy", "name": "Bash", "input": {"command": "trivy fs ."}},
+                    {"type": "tool_use", "id": "tu_trivy_cfg", "name": "Bash", "input": {"command": "trivy config ."}},
+                    {"type": "tool_use", "id": "tu_checkov", "name": "Bash", "input": {"command": "checkov -d ."}},
+                    {"type": "tool_use", "id": "tu_detekt", "name": "Bash", "input": {"command": "detekt --input src/"}},
+                    {"type": "tool_use", "id": "tu_gitleaks", "name": "Bash", "input": {"command": "gitleaks detect -v"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_oxlint", "content": oxlint_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_trivy", "content": trivy_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_trivy_cfg", "content": trivy_cfg_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_checkov", "content": checkov_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_detekt", "content": detekt_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_gitleaks", "content": gitleaks_raw}
+                ]}
+            ]
+        });
+
+        let res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
+            &options,
+            None,
+        )
+        .expect("all 6 paired Bash security/lint outputs should compact live");
+        assert_eq!(res.stats.results, 6);
+
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let blocks = out["messages"][1]["content"].as_array().unwrap();
+        let oxlint_out = blocks[0]["content"].as_str().unwrap();
+        let trivy_out = blocks[1]["content"].as_str().unwrap();
+        let trivy_cfg_out = blocks[2]["content"].as_str().unwrap();
+        let checkov_out = blocks[3]["content"].as_str().unwrap();
+        let detekt_out = blocks[4]["content"].as_str().unwrap();
+        let gitleaks_out = blocks[5]["content"].as_str().unwrap();
+
+        assert!(
+            oxlint_out.contains("error typescript-eslint(no-explicit-any) ×40"),
+            "{oxlint_out}"
+        );
+        assert!(
+            trivy_out.contains("error CVE-2023-45857 ×1  [CRITICAL]"),
+            "{trivy_out}"
+        );
+        assert!(
+            trivy_cfg_out.contains("error AVD-AWS-0086 ×16  [CRITICAL]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(
+            trivy_cfg_out.contains("error aws-access-key-id ×1  [HIGH]"),
+            "{trivy_cfg_out}"
+        );
+        assert!(
+            !trivy_cfg_out.contains(&trivy_cfg_secret),
+            "trivy config live compaction leaked secret data:\n{trivy_cfg_out}"
+        );
+        assert!(
+            checkov_out.contains("error CKV_AWS_18 ×32"),
+            "{checkov_out}"
+        );
+        assert!(
+            detekt_out.contains("error potential-bugs/UnsafeCast ×35"),
+            "{detekt_out}"
+        );
+        assert!(
+            gitleaks_out.contains("error github-pat ×24  secret leak detected"),
+            "{gitleaks_out}"
+        );
+        assert!(
+            !gitleaks_out.contains(&raw_custom_secret)
+                && !gitleaks_out.contains("temp token commit"),
+            "gitleaks live compaction leaked secret data:\n{gitleaks_out}"
+        );
+
+        for (label, compacted, orig) in [
+            ("oxlint", oxlint_out, &oxlint_raw),
+            ("trivy", trivy_out, &trivy_raw),
+            ("trivy_cfg", trivy_cfg_out, &trivy_cfg_raw),
+            ("checkov", checkov_out, &checkov_raw),
+            ("detekt", detekt_out, &detekt_raw),
+            ("gitleaks", gitleaks_out, &gitleaks_raw),
+        ] {
+            assert!(compacted.contains("[L"), "{label}: {compacted}");
+            assert!(!compacted.contains("[stdout:"), "{label}: {compacted}");
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{label} verbatim recall mismatch");
+        }
+    }
+
+    #[test]
+    fn wave31_cloud_views_and_security_audits_live_compact_with_sticky_replay_and_exact_recall() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        let mut tf_raw = String::new();
+        for i in 0..38 {
+            tf_raw.push_str(&format!(
+                "╷\n│ Warning: Argument is deprecated\n│\n│   with module.net.aws_s3_bucket.bucket_{i:02},\n│   on modules/net/s3.tf line {}, in resource \"aws_s3_bucket\" \"bucket_{i:02}\":\n│   {}:   acl = \"private\"\n│\n│ Use the aws_s3_bucket_acl resource instead.\n╵\n",
+                10 + i * 5,
+                10 + i * 5
+            ));
+        }
+        tf_raw.push_str(
+            "╷\n│ Error: Missing required argument\n│\n│   on main.tf line 22, in resource \"aws_instance\" \"web\":\n│   22: resource \"aws_instance\" \"web\" {\n│\n│ The argument \"ami\" is required, but no definition was found.\n╵\n",
+        );
+
+        let mut rollout_raw =
+            String::from("deployment.apps/checkout-api\nREVISION  CHANGE-CAUSE\n");
+        for rev in 1..=520 {
+            rollout_raw.push_str(&format!("{rev:<10}<none>\n"));
+        }
+        rollout_raw.push_str("521       kubectl set image deployment/checkout-api api=ghcr.io/acme/api:2.4.0 --record=true\n");
+        for rev in 522..=545 {
+            rollout_raw.push_str(&format!("{rev:<10}<none>\n"));
+        }
+        rollout_raw.push_str("546       kubectl set image deployment/checkout-api api=ghcr.io/acme/api:2.4.1 --record=true\n");
+
+        let mut ec2_raw = String::new();
+        for i in 1..=85 {
+            ec2_raw.push_str(&format!(
+                "RESERVATIONS\t123456789012\tr-{i:08x}\nINSTANCES\t0\tx86_64\ti-{i:016x}\tm6i.large\t10.0.1.{}\nSTATE\t16\trunning\nTAGS\tName\tapi-node-{i:03}\n",
+                (i % 250) + 1
+            ));
+        }
+        ec2_raw.push_str(
+            "RESERVATIONS\t123456789012\tr-deadbeef\nINSTANCES\t0\tx86_64\ti-00000000deadbeef\tc7g.xlarge\t10.0.2.9\nSTATE\t80\tstopped\nTAGS\tName\tbatch-worker-01\n",
+        );
+
+        let mut gcloud_raw = String::from(
+            "NAME              DATABASE_VERSION  LOCATION       TIER              PRIMARY_ADDRESS  STATUS\n",
+        );
+        for i in 1..=105 {
+            gcloud_raw.push_str(&format!(
+                "pg-prod-{i:03}       POSTGRES_16       us-central1-a  db-custom-4-16384 10.10.0.{:<3}      RUNNABLE\n",
+                (i % 250) + 1
+            ));
+        }
+        gcloud_raw.push_str(
+            "pg-staging-01     POSTGRES_16       us-central1-b  db-custom-2-8192  10.10.1.9        SUSPENDED\n",
+        );
+
+        let mut az_raw = String::from(
+            "Name            OsType    Count    ProvisioningState    PowerState\n\
+             --------------  --------  -------  -------------------  ------------\n",
+        );
+        for i in 1..=130 {
+            az_raw.push_str(&format!(
+                "pool-prod-{i:03}   Linux     3        Succeeded            Running\n"
+            ));
+        }
+        az_raw.push_str("gpupool-01      Linux     0        Failed               Stopped\n");
+
+        let mut pip_raw = String::from(
+            "Found 65 known vulnerabilities in 65 packages\n\
+             Name             Version  ID                  Fix Versions  Aliases         Description\n\
+             ---------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------\n\
+             cryptography     41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates\n",
+        );
+        for i in 0..64 {
+            pip_raw.push_str(&format!(
+                "urllib3-{i:02}       1.26.{:<2}  GHSA-aaaa-bbbb-{i:04} 1.26.19       CVE-2024-{i:05}   Proxy-Authorization header leak across cross-origin redirects in urllib3\n",
+                i % 20
+            ));
+        }
+
+        let mut ba_raw = String::new();
+        for i in 0..45 {
+            ba_raw.push_str(&format!(
+                "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-10{i:02}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n"
+            ));
+        }
+        ba_raw.push_str(
+            "Name: rack\nVersion: 2.2.6\nCVE: CVE-2024-99999\nGHSA: GHSA-2222-3333-4444\nCriticality: Critical\nURL: https://github.com/advisories/GHSA-2222-3333-4444\nTitle: Remote code execution in Rack multipart parser\nSolution: upgrade to >= 2.2.9\n\nVulnerabilities found!\n",
+        );
+
+        for (label, raw) in [
+            ("tf", &tf_raw),
+            ("rollout", &rollout_raw),
+            ("ec2", &ec2_raw),
+            ("gcloud", &gcloud_raw),
+            ("az", &az_raw),
+            ("pip", &pip_raw),
+            ("ba", &ba_raw),
+        ] {
+            assert!(raw.len() > 8_192, "{label} too small ({})", raw.len());
+        }
+
+        // Mix cmd_hint paired calls AND hintless content-only calls to verify both paths!
+        let t1 = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_tf", "name": "Bash", "input": {"command": "tofu -chdir=infra validate"}},
+                    {"type": "tool_use", "id": "tu_roll", "name": "Bash", "input": {"command": "kubectl -n prod rollout history deployment/checkout-api"}},
+                    {"type": "tool_use", "id": "tu_ec2", "name": "Bash", "input": {}},
+                    {"type": "tool_use", "id": "tu_gcloud", "name": "Bash", "input": {"command": "gcloud sql instances list"}},
+                    {"type": "tool_use", "id": "tu_az", "name": "Bash", "input": {}},
+                    {"type": "tool_use", "id": "tu_pip", "name": "Bash", "input": {"command": "pip-audit --desc --aliases"}},
+                    {"type": "tool_use", "id": "tu_ba", "name": "Bash", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_tf", "content": tf_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_roll", "content": rollout_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_ec2", "content": ec2_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_gcloud", "content": gcloud_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_az", "content": az_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_pip", "content": pip_raw},
+                    {"type": "tool_result", "tool_use_id": "tu_ba", "content": ba_raw}
+                ]}
+            ]
+        });
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("all 7 cloud/audit outputs must compact live");
+        assert_eq!(r1.stats.results, 7);
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let blocks = out1["messages"][1]["content"].as_array().unwrap();
+
+        let checks = [
+            (
+                0,
+                "tofu validate",
+                &tf_raw,
+                "tofu validate:",
+                "error Missing required argument ×1",
+            ),
+            (
+                1,
+                "rollout",
+                &rollout_raw,
+                "kubectl rollout history:",
+                "#521  kubectl set image",
+            ),
+            (
+                2,
+                "ec2",
+                &ec2_raw,
+                "aws ec2 describe-instances:",
+                "i-00000000deadbeef (batch-worker-01)",
+            ),
+            (
+                3,
+                "gcloud sql",
+                &gcloud_raw,
+                "gcloud sql instances list:",
+                "pg-staging-01",
+            ),
+            (
+                4,
+                "az nodepool",
+                &az_raw,
+                "az aks nodepool list:",
+                "gpupool-01",
+            ),
+            (
+                5,
+                "pip-audit",
+                &pip_raw,
+                "pip-audit:",
+                "cryptography 41.0.3 (PYSEC-2023-254, CVE-2023-49083)",
+            ),
+            (
+                6,
+                "bundle-audit",
+                &ba_raw,
+                "bundle-audit:",
+                "[critical] rack 2.2.6 (CVE-2024-99999, GHSA-2222-3333-4444)",
+            ),
+        ];
+        let mut t1_wire = Vec::new();
+        for (idx, label, orig, prefix, needle) in checks {
+            let compacted = blocks[idx]["content"].as_str().unwrap().to_owned();
+            assert!(
+                compacted.starts_with(prefix),
+                "{label} header mismatch:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(needle),
+                "{label} missing {needle:?}:\n{compacted}"
+            );
+            assert!(
+                compacted.contains("[L"),
+                "{label} missing [L pointer:\n{compacted}"
+            );
+            assert!(
+                !compacted.contains("[stdout:"),
+                "{label} leaked [stdout:\n{compacted}"
+            );
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{label} verbatim recall mismatch");
+            t1_wire.push(compacted);
+        }
+
+        // Turn 2: StickyCache replays all 7 byte-for-byte identically!
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+        let mut t2 = t1.clone();
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "assistant", "content": "Reviewing findings."}));
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Proceed."}));
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 must replay all 7 sticky entries");
+        assert_eq!(r2.sticky_replayed, 7);
+        assert_eq!(r2.stats.results, 0);
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        for (idx, expected) in t1_wire.iter().enumerate() {
+            assert_eq!(
+                out2["messages"][1]["content"][idx]["content"]
+                    .as_str()
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn wave29_logview_and_stacktrace_parity_in_compact_live_with_proxy_refs_and_exact_recall() {
+        let (_dir, ws) = workspace();
+
+        // 1. Rust `tracing-subscriber` + `env_logger` (with repeated error -> `[×N, first LA, last LB]`)
+        let mut rust_logs = String::new();
+        for i in 1..=95 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            rust_logs.push_str(&format!(
+                "2026-12-27T10:{mm:02}:{ss:02}.{i:06}Z  INFO request{{req_id=req-{i:04}}}: orders_svc::http: handled GET /api/orders/{} status=200 latency_ms={:.1}\n",
+                1000 + i,
+                1.2 + (i % 9) as f64 * 0.3
+            ));
+            if i <= 30 {
+                rust_logs.push_str(&format!(
+                    "[2026-12-27T10:{mm:02}:{ss:02}Z INFO  orders_svc::worker] synced batch id={i} elapsed={}ms\n",
+                    5 + i
+                ));
+            }
+        }
+        rust_logs.push_str(
+            "[2026-12-27T10:02:01Z ERROR orders_svc::db] connection pool exhausted pool=primary\n",
+        );
+        rust_logs.push_str(
+            "[2026-12-27T10:02:02Z ERROR orders_svc::db] connection pool exhausted pool=primary\n",
+        );
+
+        // 2. Python `uvicorn` + `gunicorn` + `structlog` (including timestamp-less `[info     ]`)
+        let mut py_logs = String::new();
+        for i in 1..=80 {
+            let mm = (i / 60) % 60;
+            let ss = i % 60;
+            py_logs.push_str(&format!(
+                "INFO:     127.0.0.1:{} - \"GET /health HTTP/1.1\" 200 OK\n",
+                50000 + i
+            ));
+            if i <= 35 {
+                py_logs.push_str(&format!(
+                    "[2026-12-27 10:{mm:02}:{ss:02} +0000] [{}] [INFO] Worker heartbeat ok\n",
+                    12000 + (i % 4)
+                ));
+                py_logs.push_str(&format!(
+                    "[info     ] order_synced                   order_id={} latency_ms={i}.4\n",
+                    8000 + i
+                ));
+            }
+        }
+        py_logs.push_str(
+            "INFO:     10.0.0.9:51125 - \"POST /api/orders HTTP/1.1\" 500 Internal Server Error\n\
+             [2026-12-27 10:01:15 +0000] [12001] [CRITICAL] WORKER TIMEOUT (pid:12001)\n\
+             [error    ] payment_failed                 order_id=9999 err='card declined'\n",
+        );
+
+        // 3. Serilog CLEF NDJSON (`@t`, `@l`, `@m`, `@x`)
+        let mut clef_logs = String::new();
+        for i in 1..=85 {
+            clef_logs.push_str(&format!(
+                r#"{{"@t":"2026-12-27T10:01:{:02}.0000000Z","@mt":"Processed invoice {{Id}}","@m":"Processed invoice {i}","@l":"Information","SourceContext":"Billing.Worker","Id":{i}}}"#,
+                i % 60
+            ));
+            clef_logs.push('\n');
+        }
+        clef_logs.push_str(
+            r#"{"@t":"2026-12-27T10:01:40.0000000Z","@m":"Failed to settle invoice 99","@l":"Error","@x":"System.TimeoutException: Gateway timeout\n   at Billing.Gateway.Settle()","SourceContext":"Billing.Worker"}"#,
+        );
+        clef_logs.push('\n');
+
+        // 4. OpenTelemetry OTLP NDJSON (`timeUnixNano`, `severityNumber`, `body.stringValue`)
+        let mut otel_logs = String::new();
+        for i in 1..=65 {
+            let ns = 1_766_829_600_000_000_000u64 + (i as u64) * 1_000_000_000;
+            otel_logs.push_str(&format!(
+                r#"{{"timeUnixNano":"{ns}","severityNumber":9,"body":{{"stringValue":"synced span batch {i}"}},"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"otel-ingest"}}}}]}}}}"#
+            ));
+            otel_logs.push('\n');
+        }
+        otel_logs.push_str(
+            r#"{"timeUnixNano":"1766829699000000000","severityText":"ERROR2","severityNumber":18,"body":{"stringValue":"exporter dropped batch"},"resource":{"service.name":"otel-ingest"},"attributes":{"http.response.status_code":503}}"#,
+        );
+        otel_logs.push('\n');
+
+        // 5. Swift/Apple crash backtrace (>8 KiB with 90 Apple framework frames)
+        let mut swift_trace = String::from(
+            "Fatal error: Unexpectedly found nil while unwrapping an Optional value\n\
+             Thread 0 Crashed:\n\
+             0   libswiftCore.dylib              0x0000000190011223 _assertionFailure(_:_:file:line:flags:) + 264\n\
+             1   MyApp                           0x0000000104a2b3c4 OrderService.create(_:) + 124 (OrderService.swift:42)\n",
+        );
+        for i in 2..92 {
+            swift_trace.push_str(&format!(
+                "{i:<4}SwiftUI                         0x00000001a234{:04x} ViewGraph.updateOutputsStep{i:02}() + {}\n",
+                i * 16,
+                40 + i
+            ));
+        }
+        swift_trace.push_str("92  MyApp                           0x0000000104a10004 main + 32\n");
+
+        // 6. C/C++ ASan backtrace (>8 KiB with 89 libc/libstdc++ frames + workspace frames)
+        let ws_root_str = ws.root.display().to_string();
+        let mut asan_trace = format!(
+            "==12345==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000010\n\
+             \x20   #0 0x55a123456789 in OrderService::create() {ws_root_str}/src/orders.cpp:42:5\n"
+        );
+        for i in 1..90 {
+            asan_trace.push_str(&format!(
+                "    #{i} 0x7f8a1234{:04x} in std::__invoke_impl<void, handler_{i:02}> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x{:x})\n",
+                i * 16,
+                0x10000 + i * 32
+            ));
+        }
+        asan_trace.push_str(&format!(
+            "    #90 0x55a123450001 in main {ws_root_str}/src/main.cpp:18:3\n"
+        ));
+
+        // 7. Dart/Flutter terse frames (>8 KiB)
+        let mut dart_trace = String::from(
+            "Expected: <200>\n  Actual: <500>\n\
+             package:app/orders.dart 42:5                                      OrderRepo.fetch\n",
+        );
+        for i in 0..95 {
+            dart_trace.push_str(&format!(
+                "package:flutter/src/widgets/framework.dart {}:12                Element.rebuildStep{i:02}\n",
+                5000 + i
+            ));
+        }
+        dart_trace.push_str(
+            "test/orders_test.dart 18:7                                        main.<fn>\n",
+        );
+
+        // 8. 3-level Java/Kotlin chained exception (>8 KiB)
+        let mut java_chain = String::from(
+            "org.springframework.web.util.NestedServletException: Request processing failed\n\
+             \tat org.springframework.web.servlet.FrameworkServlet.processRequest(FrameworkServlet.java:1014) ~[spring-webmvc-6.1.4.jar:6.1.4]\n",
+        );
+        for i in 0..30 {
+            java_chain.push_str(&format!(
+                "\tat org.apache.catalina.core.ApplicationFilterChain.internalDoFilterStep{i:02}(ApplicationFilterChain.java:{}) ~[tomcat-embed-core-10.1.19.jar:10.1.19]\n",
+                200 + i
+            ));
+        }
+        java_chain.push_str(
+            "\tat com.acme.orders.OrderController.create(OrderController.kt:42) [classes/:na]\n\
+             Caused by: java.lang.IllegalStateException: Order persistence failed\n\
+             \tat org.springframework.jdbc.core.JdbcTemplate.update(JdbcTemplate.java:960) ~[spring-jdbc-6.1.4.jar:6.1.4]\n",
+        );
+        for i in 0..30 {
+            java_chain.push_str(&format!(
+                "\tat org.springframework.transaction.interceptor.TransactionInterceptor.invokeStep{i:02}(TransactionInterceptor.java:{}) ~[spring-tx-6.1.4.jar:6.1.4]\n",
+                100 + i
+            ));
+        }
+        java_chain.push_str(
+            "\tat com.acme.orders.OrderRepo.save(OrderRepo.kt:71) [classes/:na]\n\
+             \t... 18 more\n\
+             Caused by: org.postgresql.util.PSQLException: ERROR: duplicate key value violates unique constraint \"orders_pkey\"\n\
+             \tat org.postgresql.core.v3.QueryExecutorImpl.receiveErrorResponse(QueryExecutorImpl.java:2725) ~[postgresql-42.7.3.jar:42.7.3]\n",
+        );
+        for i in 0..25 {
+            java_chain.push_str(&format!(
+                "\tat org.postgresql.core.v3.QueryExecutorImpl.executeStep{i:02}(QueryExecutorImpl.java:{}) ~[postgresql-42.7.3.jar:42.7.3]\n",
+                350 + i
+            ));
+        }
+        java_chain.push_str("\t... 25 more\n");
+
+        assert!(looks_like_structured_logs(&rust_logs));
+        assert!(looks_like_structured_logs(&py_logs));
+        assert!(looks_like_json_logs(&clef_logs));
+        assert!(looks_like_json_logs(&otel_logs));
+
+        let cases = [
+            (
+                "tu_rust",
+                "rust_tracing",
+                &rust_logs,
+                "[orders_svc::db] ERROR connection pool exhausted",
+                "first L",
+            ),
+            (
+                "tu_py",
+                "py_uvicorn",
+                &py_logs,
+                "WORKER TIMEOUT",
+                "payment_failed",
+            ),
+            (
+                "tu_clef",
+                "serilog_clef",
+                &clef_logs,
+                "[Billing.Worker] ERROR Failed to settle invoice 99",
+                "×85",
+            ),
+            (
+                "tu_otel",
+                "otel_otlp",
+                &otel_logs,
+                "[otel-ingest] ERROR exporter dropped batch",
+                "×65",
+            ),
+            (
+                "tu_swift",
+                "swift_crash",
+                &swift_trace,
+                "OrderService.create(_:)",
+                "runtime/dependency frames (SwiftUI)",
+            ),
+            (
+                "tu_asan",
+                "cpp_asan",
+                &asan_trace,
+                "/src/orders.cpp:42:5",
+                "runtime/dependency frames (libstdc++)",
+            ),
+            (
+                "tu_dart",
+                "dart_terse",
+                &dart_trace,
+                "package:app/orders.dart 42:5",
+                "runtime/dependency frames (package:flutter)",
+            ),
+            (
+                "tu_java",
+                "java_3chain",
+                &java_chain,
+                "PSQLException: ERROR: duplicate key",
+                "OrderRepo.save(OrderRepo.kt:71)",
+            ),
+        ];
+
+        for (_, label, raw, _, _) in &cases {
+            assert!(raw.len() > 8_192, "{label} too small ({})", raw.len());
+        }
+
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": cases.iter().map(|(id, _, _, _, _)| {
+                    json!({"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "run_service"}})
+                }).collect::<Vec<_>>()},
+                {"role": "user", "content": cases.iter().map(|(id, _, raw, _, _)| {
+                    json!({"type": "tool_result", "tool_use_id": id, "content": raw})
+                }).collect::<Vec<_>>()}
+            ]
+        });
+
+        let res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("all 8 Wave 29 logview & stacktrace payloads must compact live");
+        assert_eq!(res.stats.results, 8);
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let blocks = out["messages"][1]["content"].as_array().unwrap();
+
+        for (idx, (_, label, orig, m1, m2)) in cases.iter().enumerate() {
+            let compacted = blocks[idx]["content"].as_str().unwrap();
+            assert!(
+                compacted.contains(m1),
+                "{label} missing {m1:?}:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(m2),
+                "{label} missing {m2:?}:\n{compacted}"
+            );
+            assert!(
+                !compacted.contains("[stdout:")
+                    && !compacted.contains("[stderr:")
+                    && !compacted.contains("first stdout:")
+                    && !compacted.contains("last stdout:"),
+                "{label} leaked stream pointer:\n{compacted}"
+            );
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, *orig, "{label} verbatim recall mismatch");
+        }
+    }
+
+    #[test]
+    fn compose_terraform_and_secret_safe_tfvars_plus_tableview_csvview_proxy_refs() {
+        let (_dir, ws) = workspace();
+
+        // 1. `docker-compose.prod.yml` and `infra/main.tf` outline cleanly
+        let mut compose = String::from("services:\n");
+        for i in 0..64 {
+            compose.push_str(&format!(
+                "  worker_{i:02}:\n    image: ghcr.io/acme/worker:1.{i}.0\n    restart: unless-stopped\n    ports:\n      - \"{}:8080\"\n    environment:\n      LOG_LEVEL: info\n      SHARD_ID: \"{i:02}\"\n",
+                9000 + i
+            ));
+        }
+        let mut tf_main = String::new();
+        for i in 0..56 {
+            tf_main.push_str(&format!(
+                "resource \"aws_s3_bucket\" \"ledger_shard_{i:02}\" {{\n  bucket = \"acme-ledger-shard-{i:02}\"\n  force_destroy = false\n  tags = {{\n    Service = \"billing\"\n    Shard   = \"{i:02}\"\n  }}\n}}\n\n"
+            ));
+        }
+
+        // 2. `infra/prod.tfvars` containing a GitHub PAT + plaintext `db_password` stays secret-safe!
+        let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
+        let fake_pw = "PlaintextSuperSecretDbPass98765!";
+        let mut tfvars = format!(
+            "region = \"us-east-1\"\n\
+             db_password = \"{fake_pw}\"\n\
+             github_token = \"{fake_gh}\"\n"
+        );
+        for i in 0..190 {
+            tfvars.push_str(&format!(
+                "feature_flag_{i:03} = \"enabled_region_us_east_{i:03}_shard\"\n"
+            ));
+        }
+
+        // 3. Oversized AWS EC2 `--output table` / psql ASCII table (>8 KiB) triggers `tableview` with `[L` pointers (ZERO `[stdout:`)
+        let mut psql_table = String::from(
+            "-------------------------------------------------------------------------\n\
+             |                           DescribeInstances                           |\n\
+             +---------------------+-------------+------------+----------------------+\n\
+             |     InstanceId      | InstanceType|   State    |         Name         |\n\
+             +---------------------+-------------+------------+----------------------+\n",
+        );
+        for i in 1..=165 {
+            let st = if i == 80 { "stopped" } else { "running" };
+            psql_table.push_str(&format!(
+                "| i-{i:016x}  | m6i.large   | {st:<10} | api-node-{i:03}         |\n"
+            ));
+        }
+        psql_table.push_str(
+            "+---------------------+-------------+------------+----------------------+\n",
+        );
+
+        // 4. Oversized CSV (>8 KiB) with middle anomaly triggers `csvview` with `[L` pointers (ZERO `[stdout:`)
+        let mut csv_data = String::from("id,service,region,status,latency_ms,owner\n");
+        for i in 1..=185 {
+            let st = if i == 90 { "ERROR" } else { "ok" };
+            csv_data.push_str(&format!(
+                "{i},billing-service-{i:03},us-east-1,{st},{},platform-team-{:02}\n",
+                12 + (i % 40),
+                i % 8
+            ));
+        }
+
+        assert!(
+            compose.len() > 8_192
+                && tf_main.len() > 8_192
+                && tfvars.len() > 8_192
+                && psql_table.len() > 8_192
+                && csv_data.len() > 8_192
+        );
+
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_compose", "name": "Read", "input": {"file_path": "docker-compose.prod.yml"}},
+                    {"type": "tool_use", "id": "tu_tf", "name": "Read", "input": {"file_path": "infra/main.tf"}},
+                    {"type": "tool_use", "id": "tu_tfvars", "name": "Read", "input": {"file_path": "infra/prod.tfvars"}},
+                    {"type": "tool_use", "id": "tu_psql", "name": "Bash", "input": {"command": "psql -c 'select * from health'"}},
+                    {"type": "tool_use", "id": "tu_csv", "name": "Bash", "input": {"command": "cat metrics.csv"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_compose", "content": compose},
+                    {"type": "tool_result", "tool_use_id": "tu_tf", "content": tf_main},
+                    {"type": "tool_result", "tool_use_id": "tu_tfvars", "content": tfvars},
+                    {"type": "tool_result", "tool_use_id": "tu_psql", "content": psql_table},
+                    {"type": "tool_result", "tool_use_id": "tu_csv", "content": csv_data}
+                ]}
+            ]
+        });
+
+        let res = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&req).unwrap()).unwrap(),
+            &live_options(),
+            None,
+        )
+        .expect("compose, tf, tfvars, psql table, and csv must all compact live");
+        assert_eq!(res.stats.results, 5);
+        let out: Value = serde_json::from_slice(&res.body).unwrap();
+        let blocks = out["messages"][1]["content"].as_array().unwrap();
+
+        let compose_out = blocks[0]["content"].as_str().unwrap();
+        assert!(
+            compose_out.starts_with("[outline: docker-compose.prod.yml"),
+            "{compose_out}"
+        );
+        assert!(compose_out.contains("worker_00"), "{compose_out}");
+
+        let tf_out = blocks[1]["content"].as_str().unwrap();
+        assert!(tf_out.starts_with("[outline: infra/main.tf"), "{tf_out}");
+        assert!(tf_out.contains("aws_s3_bucket.ledger_shard_00"), "{tf_out}");
+
+        let tfvars_out = blocks[2]["content"].as_str().unwrap();
+        assert!(
+            !tfvars_out.contains(&fake_gh) && !tfvars_out.contains(fake_pw),
+            "prod.tfvars leaked secret value:\n{tfvars_out}"
+        );
+        assert!(
+            tfvars_out.contains("var db_password") && tfvars_out.contains("var github_token"),
+            "prod.tfvars should retain variable names without secret values:\n{tfvars_out}"
+        );
+
+        let psql_out = blocks[3]["content"].as_str().unwrap();
+        assert!(
+            psql_out.contains("[L"),
+            "tableview missing [L pointer:\n{psql_out}"
+        );
+        assert!(
+            !psql_out.contains("[stdout:"),
+            "tableview leaked [stdout:\n{psql_out}"
+        );
+
+        let csv_out = blocks[4]["content"].as_str().unwrap();
+        assert!(
+            csv_out.contains("[L"),
+            "csvview missing [L pointer:\n{csv_out}"
+        );
+        assert!(
+            !csv_out.contains("[stdout:"),
+            "csvview leaked [stdout:\n{csv_out}"
+        );
+
+        // Exact unredacted recall for all 5 (including `prod.tfvars` original secrets!)
+        for (idx, (label, orig)) in [
+            ("compose", &compose),
+            ("tf", &tf_main),
+            ("tfvars", &tfvars),
+            ("psql", &psql_table),
+            ("csv", &csv_data),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let compacted = blocks[idx]["content"].as_str().unwrap();
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|s| {
+                    s.split_once(" --from A --to B · compacted ")
+                        .or_else(|| s.split_once(" · compacted "))
+                })
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, *orig, "{label} exact recall mismatch");
         }
     }
 }

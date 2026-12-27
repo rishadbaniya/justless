@@ -6059,3 +6059,508 @@ fn http_proxy_resilience_chunked_compaction_multi_provider_sse_errors_hop_header
         sproxy.stop();
     }
 }
+
+#[test]
+fn live_zone_wave31_cloud_audits_and_wave29_logs_stacktraces_anthropic_and_gemini_sticky_recall() {
+    let reply = |req: &Message| {
+        if req.target().contains("generateContent") {
+            Reply::Json(
+                200,
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}),
+            )
+        } else {
+            ok_json()
+        }
+    };
+    let (dir, mock, proxy) = session(reply, "--compact-live");
+    let root = dir.path();
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-wave31"),
+    ];
+    let gemini_headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "gem-wave31"),
+    ];
+
+    // --- Cloud & Security Audit fixtures (> 8 KiB each) ---
+    let mut tf_validate_raw = String::new();
+    for i in 0..38 {
+        tf_validate_raw.push_str(&format!(
+            "╷\n│ Warning: Argument is deprecated\n│\n│   with module.net.aws_s3_bucket.b_{i:02},\n│   on modules/net/s3.tf line {}, in resource \"aws_s3_bucket\" \"b_{i:02}\":\n│   {}:   acl = \"private\"\n│\n│ Use the aws_s3_bucket_acl resource instead.\n╵\n",
+            10 + i * 5,
+            10 + i * 5
+        ));
+    }
+    tf_validate_raw.push_str(
+        "╷\n│ Error: Missing required argument\n│\n│   on main.tf line 22, in resource \"aws_instance\" \"web\":\n│   22: resource \"aws_instance\" \"web\" {\n│\n│ The argument \"ami\" is required, but no definition was found.\n╵\n",
+    );
+
+    let mut rollout_raw = String::from("deployment.apps/checkout-api\nREVISION  CHANGE-CAUSE\n");
+    for rev in 1..=520 {
+        rollout_raw.push_str(&format!("{rev:<10}<none>\n"));
+    }
+    rollout_raw.push_str(
+        "521       kubectl set image deployment/checkout-api api=ghcr.io/acme/api:2.4.0 --record=true\n",
+    );
+    for rev in 522..=545 {
+        rollout_raw.push_str(&format!("{rev:<10}<none>\n"));
+    }
+    rollout_raw.push_str(
+        "546       kubectl set image deployment/checkout-api api=ghcr.io/acme/api:2.4.1 --record=true\n",
+    );
+
+    let mut ec2_text_raw = String::new();
+    for i in 1..=85 {
+        ec2_text_raw.push_str(&format!(
+            "RESERVATIONS\t123456789012\tr-{i:08x}\nINSTANCES\t0\tx86_64\ti-{i:016x}\tm6i.large\t10.0.1.{}\nSTATE\t16\trunning\nTAGS\tName\tapi-node-{i:03}\n",
+            (i % 250) + 1
+        ));
+    }
+    ec2_text_raw.push_str(
+        "RESERVATIONS\t123456789012\tr-deadbeef\nINSTANCES\t0\tx86_64\ti-00000000deadbeef\tc7g.xlarge\t10.0.2.9\nSTATE\t80\tstopped\nTAGS\tName\tbatch-worker-01\n",
+    );
+
+    let mut gcloud_sql_raw = String::from(
+        "NAME              DATABASE_VERSION  LOCATION       TIER              PRIMARY_ADDRESS  STATUS\n",
+    );
+    for i in 1..=105 {
+        gcloud_sql_raw.push_str(&format!(
+            "pg-prod-{i:03}       POSTGRES_16       us-central1-a  db-custom-4-16384 10.10.0.{:<3}      RUNNABLE\n",
+            (i % 250) + 1
+        ));
+    }
+    gcloud_sql_raw.push_str(
+        "pg-staging-01     POSTGRES_16       us-central1-b  db-custom-2-8192  10.10.1.9        SUSPENDED\n",
+    );
+
+    let mut az_np_raw = String::from(
+        "Name            OsType    Count    ProvisioningState    PowerState\n\
+         --------------  --------  -------  -------------------  ------------\n",
+    );
+    for i in 1..=130 {
+        az_np_raw.push_str(&format!(
+            "pool-prod-{i:03}   Linux     3        Succeeded            Running\n"
+        ));
+    }
+    az_np_raw.push_str("gpupool-01      Linux     0        Failed               Stopped\n");
+
+    let mut pip_audit_raw = String::from(
+        "Found 65 known vulnerabilities in 65 packages\n\
+         Name             Version  ID                  Fix Versions  Aliases         Description\n\
+         ---------------- -------- ------------------- ------------- --------------- --------------------------------------------------------------------\n\
+         cryptography     41.0.3   PYSEC-2023-254      41.0.6        CVE-2023-49083  NULL-dereference when loading PKCS7 certificates\n",
+    );
+    for i in 0..64 {
+        pip_audit_raw.push_str(&format!(
+            "urllib3-{i:02}       1.26.{:<2}  GHSA-aaaa-bbbb-{i:04} 1.26.19       CVE-2024-{i:05}   Proxy-Authorization header leak across cross-origin redirects in urllib3\n",
+            i % 20
+        ));
+    }
+
+    let mut bundle_audit_raw = String::new();
+    for i in 0..45 {
+        bundle_audit_raw.push_str(&format!(
+            "Name: lowgem-{i:02}\nVersion: 1.0.{i}\nAdvisory: CVE-2024-10{i:02}\nCriticality: Low\nURL: https://example.test/adv/{i}\nTitle: Minor low-impact disclosure in lowgem-{i:02}\nSolution: upgrade to >= 1.0.99\n\n"
+        ));
+    }
+    bundle_audit_raw.push_str(
+        "Name: rack\nVersion: 2.2.6\nCVE: CVE-2024-99999\nGHSA: GHSA-2222-3333-4444\nCriticality: Critical\nURL: https://github.com/advisories/GHSA-2222-3333-4444\nTitle: Remote code execution in Rack multipart parser\nSolution: upgrade to >= 2.2.9\n\nVulnerabilities found!\n",
+    );
+
+    // --- Wave 29 Log & Stacktrace fixtures (> 8 KiB each) ---
+    let mut tracing_logs = String::new();
+    for i in 1..=95 {
+        let mm = (i / 60) % 60;
+        let ss = i % 60;
+        tracing_logs.push_str(&format!(
+            "2026-12-27T10:{mm:02}:{ss:02}.{i:06}Z  INFO request{{req_id=req-{i:04}}}: orders_svc::http: handled GET /api/orders/{} status=200 latency_ms={:.1}\n",
+            1000 + i,
+            1.2 + (i % 9) as f64 * 0.3
+        ));
+    }
+    tracing_logs.push_str(
+        "[2026-12-27T10:02:01Z ERROR orders_svc::db] connection pool exhausted pool=primary\n\
+         [2026-12-27T10:02:02Z ERROR orders_svc::db] connection pool exhausted pool=primary\n",
+    );
+
+    let mut uvicorn_logs = String::new();
+    for i in 1..=105 {
+        uvicorn_logs.push_str(&format!(
+            "INFO:     127.0.0.1:{} - \"GET /health HTTP/1.1\" 200 OK\n",
+            50000 + i
+        ));
+        if i <= 35 {
+            uvicorn_logs.push_str(&format!(
+                "[info     ] order_synced                   order_id={} latency_ms={i}.4\n",
+                8000 + i
+            ));
+        }
+    }
+    uvicorn_logs.push_str(
+        "INFO:     10.0.0.9:51125 - \"POST /api/orders HTTP/1.1\" 500 Internal Server Error\n\
+         [error    ] payment_failed                 order_id=9999 err='card declined'\n",
+    );
+
+    let mut otel_logs = String::new();
+    for i in 1..=65 {
+        let ns = 1_766_829_600_000_000_000u64 + (i as u64) * 1_000_000_000;
+        otel_logs.push_str(&format!(
+            r#"{{"timeUnixNano":"{ns}","severityNumber":9,"body":{{"stringValue":"synced span batch {i}"}},"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"otel-ingest"}}}}]}}}}"#
+        ));
+        otel_logs.push('\n');
+    }
+    otel_logs.push_str(
+        r#"{"timeUnixNano":"1766829699000000000","severityText":"ERROR2","severityNumber":18,"body":{"stringValue":"exporter dropped batch"},"resource":{"service.name":"otel-ingest"},"attributes":{"http.response.status_code":503}}"#,
+    );
+    otel_logs.push('\n');
+
+    let mut swift_trace = String::from(
+        "Fatal error: Unexpectedly found nil while unwrapping an Optional value\n\
+         Thread 0 Crashed:\n\
+         0   libswiftCore.dylib              0x0000000190011223 _assertionFailure(_:_:file:line:flags:) + 264\n\
+         1   MyApp                           0x0000000104a2b3c4 OrderService.create(_:) + 124 (OrderService.swift:42)\n",
+    );
+    for i in 2..92 {
+        swift_trace.push_str(&format!(
+            "{i:<4}SwiftUI                         0x00000001a234{:04x} ViewGraph.updateOutputsStep{i:02}() + {}\n",
+            i * 16,
+            40 + i
+        ));
+    }
+    swift_trace.push_str("92  MyApp                           0x0000000104a10004 main + 32\n");
+
+    let ws_root_str = root.canonicalize().unwrap().display().to_string();
+    let mut asan_trace = format!(
+        "==12345==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000010\n\
+         \x20   #0 0x55a123456789 in OrderService::create() {ws_root_str}/src/orders.cpp:42:5\n"
+    );
+    for i in 1..90 {
+        asan_trace.push_str(&format!(
+            "    #{i} 0x7f8a1234{:04x} in std::__invoke_impl<void, handler_{i:02}> (/usr/lib/x86_64-linux-gnu/libstdc++.so.6+0x{:x})\n",
+            i * 16,
+            0x10000 + i * 32
+        ));
+    }
+    asan_trace.push_str(&format!(
+        "    #90 0x55a123450001 in main {ws_root_str}/src/main.cpp:18:3\n"
+    ));
+
+    // -----------------------------------------------------------------------
+    // 1. Anthropic `/v1/messages`: Turn 1 live compaction + Turn 2 StickyCache replay
+    let anth_cases = [
+        (
+            "tu_tf",
+            "terraform validate",
+            &tf_validate_raw,
+            "terraform validate:",
+            "error Missing required argument ×1",
+        ),
+        (
+            "tu_roll",
+            "kubectl -n prod rollout history deployment/checkout-api",
+            &rollout_raw,
+            "kubectl rollout history:",
+            "#521  kubectl set image",
+        ),
+        (
+            "tu_ec2",
+            "aws ec2 describe-instances --output text",
+            &ec2_text_raw,
+            "aws ec2 describe-instances:",
+            "i-00000000deadbeef (batch-worker-01)",
+        ),
+        (
+            "tu_pip",
+            "pip-audit --desc --aliases",
+            &pip_audit_raw,
+            "pip-audit:",
+            "cryptography 41.0.3 (PYSEC-2023-254, CVE-2023-49083)",
+        ),
+        (
+            "tu_ba",
+            "bundle audit check",
+            &bundle_audit_raw,
+            "bundle-audit:",
+            "[critical] rack 2.2.6 (CVE-2024-99999, GHSA-2222-3333-4444)",
+        ),
+        (
+            "tu_rust_log",
+            "docker logs orders-svc",
+            &tracing_logs,
+            "Errors & warnings:",
+            "first L",
+        ),
+        (
+            "tu_uv_log",
+            "docker logs py-api",
+            &uvicorn_logs,
+            "Errors & warnings:",
+            "payment_failed",
+        ),
+        (
+            "tu_otel",
+            "docker logs otel-ingest",
+            &otel_logs,
+            "[otel-ingest] ERROR exporter dropped batch",
+            "×65",
+        ),
+        (
+            "tu_swift",
+            "swift test",
+            &swift_trace,
+            "OrderService.create(_:)",
+            "runtime/dependency frames (SwiftUI)",
+        ),
+        (
+            "tu_asan",
+            "./build/orders_test",
+            &asan_trace,
+            "/src/orders.cpp:42:5",
+            "runtime/dependency frames (libstdc++)",
+        ),
+    ];
+
+    let anth_t1 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "assistant", "content": anth_cases.iter().map(|(id, cmd, _, _, _)| {
+                json!({"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}})
+            }).collect::<Vec<_>>()},
+            {"role": "user", "content": anth_cases.iter().map(|(id, _, raw, _, _)| {
+                json!({"type": "tool_result", "tool_use_id": id, "content": raw})
+            }).collect::<Vec<_>>()}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_anth_t1 = mock.seen().pop().unwrap().json();
+    let mut anth_t1_wire = Vec::new();
+    let mut recall_pairs: Vec<(&str, String, &[u8])> = Vec::new();
+    for (idx, (_, label, orig, m1, m2)) in anth_cases.iter().enumerate() {
+        let out = sent_anth_t1["messages"][1]["content"][idx]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        contains(&out, m1);
+        contains(&out, m2);
+        assert!(
+            !out.contains("[stdout:")
+                && !out.contains("[stderr:")
+                && !out.contains("first stdout:")
+                && !out.contains("last stdout:"),
+            "Anthropic {label} leaked stream ref:\n{out}"
+        );
+        let id = extract_recall_id(&out);
+        recall_pairs.push((label, id, orig.as_bytes()));
+        anth_t1_wire.push(out);
+    }
+
+    // Anthropic Turn 2: StickyCache replays all 10 Turn 1 results verbatim!
+    let mut anth_t2 = anth_t1.clone();
+    anth_t2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "Diagnosed all issues."}));
+    anth_t2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Apply the fixes."}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_anth_t2 = mock.seen().pop().unwrap().json();
+    for (idx, expected) in anth_t1_wire.iter().enumerate() {
+        assert_eq!(
+            sent_anth_t2["messages"][1]["content"][idx]["content"]
+                .as_str()
+                .unwrap(),
+            expected,
+            "Anthropic Turn 2 StickyCache replay mismatch at index {idx}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Google Gemini `:generateContent`: Turn 1 live compaction + Turn 2 StickyCache replay
+    let gem_cases = [
+        (
+            "gem_tf",
+            "tofu -chdir=infra validate",
+            &tf_validate_raw,
+            "tofu validate:",
+            "error Missing required argument ×1",
+        ),
+        (
+            "gem_gcloud",
+            "gcloud sql instances list",
+            &gcloud_sql_raw,
+            "gcloud sql instances list:",
+            "pg-staging-01",
+        ),
+        (
+            "gem_az",
+            "az aks nodepool list -o table",
+            &az_np_raw,
+            "az aks nodepool list:",
+            "gpupool-01",
+        ),
+        (
+            "gem_pip",
+            "pip-audit --desc",
+            &pip_audit_raw,
+            "pip-audit:",
+            "cryptography 41.0.3",
+        ),
+        (
+            "gem_otel",
+            "docker logs otel-ingest",
+            &otel_logs,
+            "[otel-ingest] ERROR exporter dropped batch",
+            "×65",
+        ),
+        (
+            "gem_swift",
+            "swift test",
+            &swift_trace,
+            "OrderService.create(_:)",
+            "runtime/dependency frames (SwiftUI)",
+        ),
+        (
+            "gem_asan",
+            "./build/orders_test",
+            &asan_trace,
+            "/src/orders.cpp:42:5",
+            "runtime/dependency frames (libstdc++)",
+        ),
+    ];
+
+    let gem_t1 = json!({
+        "contents": [
+            {"role": "model", "parts": gem_cases.iter().map(|(id, cmd, _, _, _)| {
+                json!({"functionCall": {"id": id, "name": "run_shell", "args": {"command": cmd}}})
+            }).collect::<Vec<_>>()},
+            {"role": "user", "parts": gem_cases.iter().map(|(id, _, raw, _, _)| {
+                json!({"functionResponse": {"id": id, "name": "run_shell", "response": {"output": raw}}})
+            }).collect::<Vec<_>>()}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gemini_headers,
+                &serde_json::to_vec(&gem_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_gem_t1 = mock.seen().pop().unwrap().json();
+    let mut gem_t1_wire = Vec::new();
+    for (idx, (_, label, orig, m1, m2)) in gem_cases.iter().enumerate() {
+        let out =
+            sent_gem_t1["contents"][1]["parts"][idx]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        contains(&out, m1);
+        contains(&out, m2);
+        assert!(
+            !out.contains("[stdout:")
+                && !out.contains("[stderr:")
+                && !out.contains("first stdout:")
+                && !out.contains("last stdout:"),
+            "Gemini {label} leaked stream ref:\n{out}"
+        );
+        let id = extract_recall_id(&out);
+        recall_pairs.push((label, id, orig.as_bytes()));
+        gem_t1_wire.push(out);
+    }
+
+    // Gemini Turn 2: StickyCache replays all 7 Turn 1 results verbatim!
+    let mut gem_t2 = gem_t1.clone();
+    gem_t2["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "model", "parts": [{"text": "Analyzed all outputs."}]}));
+    gem_t2["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "parts": [{"text": "Proceed."}]}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gemini_headers,
+                &serde_json::to_vec(&gem_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_gem_t2 = mock.seen().pop().unwrap().json();
+    for (idx, expected) in gem_t1_wire.iter().enumerate() {
+        assert_eq!(
+            sent_gem_t2["contents"][1]["parts"][idx]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap(),
+            expected,
+            "Gemini Turn 2 StickyCache replay mismatch at index {idx}"
+        );
+    }
+
+    proxy.stop();
+
+    // 3. Exact byte-for-byte `justless recall` across EVERY Anthropic + Gemini output!
+    for (label, id, orig) in &recall_pairs {
+        assert_eq!(
+            recall(root, id).stdout,
+            *orig,
+            "exact recall mismatch for {label}"
+        );
+    }
+
+    // 4. Verify `--from A --to B` line-range recall using an emitted `[LA-LB]` pointer from `terraform validate`!
+    let tf_out = &anth_t1_wire[0];
+    let err_loc_line = tf_out
+        .lines()
+        .find(|l| l.contains("main.tf:22") && l.contains("[L"))
+        .expect("terraform validate error location line");
+    let (_, after_open) = err_loc_line.rsplit_once("[L").expect("[L pointer");
+    let span = after_open.split(']').next().unwrap();
+    let (from_s, to_s) = span.split_once("-L").unwrap_or((span, span));
+    let tf_range = justless(
+        root,
+        &["recall", &recall_pairs[0].1, "--from", from_s, "--to", to_s],
+    );
+    assert!(tf_range.status.success(), "{}", text(&tf_range.stderr));
+    contains(&text(&tf_range.stdout), "Missing required argument");
+
+    // 5. Verify ZERO `prefix_drift` across all 4 turns (2 Anthropic + 2 Gemini)!
+    let records = ledger(root);
+    assert_eq!(records.len(), 4);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}
