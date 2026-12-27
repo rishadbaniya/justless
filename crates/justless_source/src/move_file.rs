@@ -1033,7 +1033,51 @@ fn string_spec(node: tree_sitter::Node<'_>, text: &str) -> Option<ScriptSpec> {
 /// Every static specifier of an `import`, `export … from`, `require()` or
 /// `import()` in a script, found with its grammar, and the strings passed to
 /// `jest.mock()`-style calls.
-fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
+/// One dynamic template-literal module specifier (contains `${...}`).
+struct DynamicScriptSpec {
+    start: usize,
+    raw: String,
+    fragments: Vec<String>,
+}
+
+/// Extracts static text fragments from a `template_string` that contains at
+/// least one `template_substitution`, returning `None` for static templates.
+fn dynamic_template_spec(node: tree_sitter::Node<'_>, text: &str) -> Option<DynamicScriptSpec> {
+    if node.kind() != "template_string" {
+        return None;
+    }
+    let range = node.byte_range();
+    if range.len() < 2 {
+        return None;
+    }
+    let inner_start = range.start + 1;
+    let inner_end = range.end - 1;
+    let mut cursor = node.walk();
+    let mut subs: Vec<Range<usize>> = Vec::new();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "template_substitution" {
+            subs.push(child.byte_range());
+        }
+    }
+    if subs.is_empty() {
+        return None;
+    }
+    subs.sort_by_key(|r| r.start);
+    let mut fragments = Vec::with_capacity(subs.len() + 1);
+    let mut pos = inner_start;
+    for sub in subs {
+        fragments.push(text.get(pos..sub.start)?.to_owned());
+        pos = sub.end;
+    }
+    fragments.push(text.get(pos..inner_end)?.to_owned());
+    Some(DynamicScriptSpec {
+        start: inner_start,
+        raw: text.get(range)?.to_owned(),
+        fragments,
+    })
+}
+
+fn script_tree(grammar: Grammar, text: &str) -> Option<(Cow<'_, str>, tree_sitter::Tree)> {
     let (language, parsed): (Grammar, Cow<'_, str>) = match grammar {
         Grammar::Vue | Grammar::Svelte | Grammar::Astro => {
             let (blanked, jsx) =
@@ -1047,7 +1091,12 @@ fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
         }
         other => (other, Cow::Borrowed(text)),
     };
-    let Some(tree) = parse_tree(language, &parsed) else {
+    let tree = parse_tree(language, &parsed)?;
+    Some((parsed, tree))
+}
+
+fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
+    let Some((parsed, tree)) = script_tree(grammar, text) else {
         return Vec::new();
     };
     let mut specs = Vec::new();
@@ -1061,6 +1110,11 @@ fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
                     .and_then(|clause| clause.child_by_field_name("source"))
             }),
             "export_statement" => node.child_by_field_name("source"),
+            "import_type" => node.child_by_field_name("source").or_else(|| {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .find(|child| matches!(child.kind(), "string" | "template_string"))
+            }),
             "call_expression" => node.child_by_field_name("function").and_then(|function| {
                 let loads = function.kind() == "import"
                     || (function.kind() == "identifier"
@@ -1099,6 +1153,173 @@ fn script_specifiers(grammar: Grammar, text: &str) -> Vec<ScriptSpec> {
     specs
 }
 
+/// Template-literal dynamic specifiers in `import(...)`, `require(...)` and
+/// `jest.mock(...)`-style calls that contain `${...}` substitutions.
+fn dynamic_script_specifiers(grammar: Grammar, text: &str) -> Vec<DynamicScriptSpec> {
+    if !text.contains("${") {
+        return Vec::new();
+    }
+    let Some((parsed, tree)) = script_tree(grammar, text) else {
+        return Vec::new();
+    };
+    let mut specs = Vec::new();
+    walk_tree(&tree, |node| {
+        let source = match node.kind() {
+            "call_expression" => node.child_by_field_name("function").and_then(|function| {
+                let loads = function.kind() == "import"
+                    || (function.kind() == "identifier"
+                        && node_text(function, &parsed) == "require");
+                let mentions = function.kind() == "member_expression"
+                    && function
+                        .child_by_field_name("property")
+                        .is_some_and(|property| {
+                            SCRIPT_MENTIONS.contains(&node_text(property, &parsed))
+                        });
+                (loads || mentions)
+                    .then(|| node.child_by_field_name("arguments")?.named_child(0))
+                    .flatten()
+            }),
+            _ => None,
+        };
+        if let Some(spec) = source.and_then(|source| dynamic_template_spec(source, text)) {
+            specs.push(spec);
+        }
+        true
+    });
+    specs
+}
+
+fn dynamic_suffix_compatible(target: &str, suffix: &str) -> bool {
+    let (suffix, _) = split_script_suffix(suffix);
+    if suffix.is_empty() {
+        return true;
+    }
+    let target_stem = script_extension(target).map_or(target, |(stem, _)| stem);
+    let target_ext = script_extension(target).map(|(_, ext)| ext);
+    let ext_compatible = |written: &str| -> bool {
+        let Some(actual) = target_ext else {
+            return false;
+        };
+        if actual == written {
+            return true;
+        }
+        matches!(
+            (written, actual),
+            ("js", "ts" | "tsx" | "d.ts")
+                | ("jsx", "tsx")
+                | ("mjs", "mts" | "d.mts")
+                | ("cjs", "cts" | "d.cts")
+        )
+    };
+    if let Some(dot_ext) = suffix.strip_prefix('.')
+        && !dot_ext.contains('/')
+    {
+        return ext_compatible(dot_ext);
+    }
+    if target.ends_with(suffix) || target_stem.ends_with(suffix) {
+        return true;
+    }
+    if let Some((suf_stem, suf_ext)) = script_extension(suffix)
+        && ext_compatible(suf_ext)
+        && target_stem.ends_with(suf_stem)
+    {
+        return true;
+    }
+    // Directory barrel match when suffix is a directory segment like `/dir` or `/dir/`.
+    let trimmed = suffix.trim_end_matches('/');
+    if !trimmed.is_empty()
+        && let Some(dir_target) = target_stem.strip_suffix("/index")
+        && dir_target.ends_with(trimmed)
+    {
+        return true;
+    }
+    false
+}
+
+fn dynamic_template_matches_target(
+    file_dir: &str,
+    target: &str,
+    fragments: &[String],
+    config: Option<&crate::source::JsTsConfig>,
+) -> bool {
+    let Some((prefix, rest)) = fragments.split_first() else {
+        return false;
+    };
+    let suffix = rest.last().map(String::as_str).unwrap_or("");
+    if !dynamic_suffix_compatible(target, suffix) {
+        return false;
+    }
+    let target_stem = script_extension(target).map_or(target, |(stem, _)| stem);
+    let middle = if rest.len() > 1 {
+        &rest[..rest.len() - 1]
+    } else {
+        &[]
+    };
+    if !middle.iter().all(|part| {
+        part.is_empty() || target.contains(part.as_str()) || target_stem.contains(part.as_str())
+    }) {
+        return false;
+    }
+    if prefix.starts_with("./") || prefix.starts_with("../") {
+        let (dir_part, name_prefix) = match prefix.rfind('/') {
+            Some(at) => (&prefix[..=at], &prefix[at + 1..]),
+            None => (prefix.as_str(), ""),
+        };
+        let Some(base_dir) = join_relative(file_dir, dir_part) else {
+            return false;
+        };
+        let remainder = if base_dir.is_empty() {
+            target
+        } else if let Some(r) = target
+            .strip_prefix(base_dir.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            r
+        } else {
+            return false;
+        };
+        return name_prefix.is_empty() || remainder.starts_with(name_prefix);
+    }
+    if prefix.is_empty() {
+        let old_name = file_name(target_stem);
+        let suffix_has_ident = !suffix.is_empty()
+            && !suffix.starts_with('.')
+            && ((old_name != "index" && suffix.contains(old_name))
+                || suffix.contains('/') && dynamic_suffix_compatible(target, suffix));
+        let middle_has_ident = old_name != "index"
+            && middle
+                .iter()
+                .any(|part| !part.is_empty() && part.contains(old_name));
+        return suffix_has_ident || middle_has_ident;
+    }
+    if config.is_some_and(|cfg| cfg.alias_prefix_could_match(prefix, target)) {
+        return true;
+    }
+    if let Some(aliased) = prefix
+        .strip_prefix("@/")
+        .or_else(|| prefix.strip_prefix("~/"))
+        .or_else(|| prefix.strip_prefix("#/"))
+    {
+        if aliased.is_empty() {
+            // e.g. `@/${dir}/old` — require a static path/stem fragment beyond just an extension.
+            let old_name = file_name(target_stem);
+            return (!suffix.is_empty()
+                && !suffix.starts_with('.')
+                && ((old_name != "index" && suffix.contains(old_name)) || suffix.contains('/')))
+                || (old_name != "index" && middle.iter().any(|p| p.contains(old_name)));
+        }
+        let clean = aliased.trim_start_matches('/');
+        if target.starts_with(clean)
+            || target.contains(&format!("/{clean}"))
+            || target_stem.starts_with(clean)
+            || target_stem.contains(&format!("/{clean}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a script may name `file` in a relative specifier: by its stem, or by
 /// its directory when it is an `index` file.
 fn may_name(text: &str, file: &str) -> bool {
@@ -1121,12 +1342,13 @@ impl Planner<'_> {
                 continue;
             };
             // A file that spells neither name imports neither file, unless a
-            // tsconfig alias names the file exactly, so with one every file
-            // is read.
+            // tsconfig alias names the file exactly or a template-literal
+            // dynamic import may construct a path to it.
             if file != self.old
                 && config.is_none()
                 && !may_name(&source.text, &self.old)
                 && !may_name(&source.text, &self.new)
+                && !source.text.contains("${")
             {
                 continue;
             }
@@ -1139,7 +1361,7 @@ impl Planner<'_> {
             for spec in script_specifiers(grammar, &source.text) {
                 let line = line_of(&source.text, spec.content.start);
                 if !spec.load {
-                    self.plan_script_mention(&file, &spec, line);
+                    self.plan_script_mention(&file, &spec, line, config.as_ref());
                     continue;
                 }
                 if is_relative_spec(&spec.value) {
@@ -1148,6 +1370,7 @@ impl Planner<'_> {
                     self.plan_script_alias(&source, &spec, line, rewrite, label, config.as_ref());
                 }
             }
+            self.plan_script_dynamic(&source, grammar, config.as_ref());
         }
     }
 
@@ -1248,11 +1471,27 @@ impl Planner<'_> {
     /// A path passed to `jest.mock()`, `require.resolve()` or `new URL()`: listed
     /// when it names the moved file, or when the moved file's own path stops
     /// resolving.
-    fn plan_script_mention(&mut self, file: &str, spec: &ScriptSpec, line: usize) {
+    fn plan_script_mention(
+        &mut self,
+        file: &str,
+        spec: &ScriptSpec,
+        line: usize,
+        config: Option<&crate::source::JsTsConfig>,
+    ) {
+        let (path_part, _) = split_script_suffix(&spec.value);
         if !is_relative_spec(&spec.value) {
+            if file != self.old
+                && crate::source::js_alias_matches(file, path_part, &self.old, config)
+            {
+                self.flag(
+                    file,
+                    line,
+                    &spec.value,
+                    "names the moved file via alias in a mock, resolve or URL call; not rewritten",
+                );
+            }
             return;
         }
-        let path_part = spec.value.split(['?', '#']).next().unwrap_or_default();
         let before = resolve_script(&self.before, parent_dir(file), path_part);
         if before
             .as_ref()
@@ -1273,6 +1512,44 @@ impl Planner<'_> {
                 "names {target} relative to the moved file, which no longer reaches it; not rewritten"
             );
             self.flag(file, line, &spec.value, reason);
+        }
+    }
+
+    /// Lists template-literal dynamic imports (`import(\`...\${x}...\`)`,
+    /// `require(\`...\${x}...\`)`) that may reference the moved file or resolve
+    /// relative to the moved file's changed directory.
+    fn plan_script_dynamic(
+        &mut self,
+        source: &Source,
+        grammar: Grammar,
+        config: Option<&crate::source::JsTsConfig>,
+    ) {
+        let file = source.path.as_str();
+        let file_dir = parent_dir(file);
+        let moved_dir_changed = file == self.old && parent_dir(&self.old) != parent_dir(&self.new);
+        for spec in dynamic_script_specifiers(grammar, &source.text) {
+            let line = line_of(&source.text, spec.start);
+            let starts_relative = spec
+                .fragments
+                .first()
+                .is_some_and(|p| p.starts_with("./") || p.starts_with("../"));
+            if moved_dir_changed && starts_relative {
+                self.flag(
+                    file,
+                    line,
+                    &spec.raw,
+                    "dynamic template-literal import in the moved file resolves relative to its directory; not rewritten",
+                );
+                continue;
+            }
+            if dynamic_template_matches_target(file_dir, &self.old, &spec.fragments, config) {
+                self.flag(
+                    file,
+                    line,
+                    &spec.raw,
+                    "dynamic template-literal import may reference the moved file; not rewritten",
+                );
+            }
         }
     }
 
@@ -1595,6 +1872,13 @@ impl Planner<'_> {
                 }
                 base = parent_dir(&base).to_owned();
             }
+            if module.dots > 1
+                && base.is_empty()
+                && !files.contains("__init__.py")
+                && !files.contains("__init__.pyi")
+            {
+                return None;
+            }
             let parts: Vec<&str> = if module.dotted.is_empty() {
                 Vec::new()
             } else {
@@ -1663,7 +1947,7 @@ impl Planner<'_> {
             }
             let dots = from.len() - common + 1;
             let new_anchor = &from[..common];
-            if dots > original.dots && !new_anchor.starts_with(orig_anchor) {
+            if dots > 1 && !new_anchor.starts_with(orig_anchor) {
                 let anchor = new_anchor.join("/");
                 if !self.after.contains(&format!("{anchor}/__init__.py"))
                     && !self.after.contains(&format!("{anchor}/__init__.pyi"))
@@ -2053,9 +2337,13 @@ impl Planner<'_> {
                     self.edit(source, name.byte_range(), replacement);
                 }
                 None => {
-                    let reason = format!(
-                        "{new_dir} has no importable package name from here; not rewritten"
-                    );
+                    let dest = if new_dir.is_empty() {
+                        "the workspace root"
+                    } else {
+                        new_dir.as_str()
+                    };
+                    let reason =
+                        format!("{dest} has no importable package name from here; not rewritten");
                     self.flag(file, name_line, old_name, reason);
                 }
             }
@@ -2429,17 +2717,27 @@ impl Planner<'_> {
             ));
             return;
         };
-        let (Some(old_path), Some(new_path)) = (
-            crate::source::go_module_import_path(self.ws, &self.old),
-            crate::source::go_module_import_path(self.ws, &self.new),
-        ) else {
-            self.notes.push(
-                "no go.mod module path covers both directories, so Go imports were not rewritten"
-                    .to_owned(),
-            );
-            return;
+        let has_init = {
+            let root = tree.root_node();
+            let mut cursor = root.walk();
+            root.named_children(&mut cursor).any(|decl| {
+                decl.kind() == "function_declaration"
+                    && decl
+                        .child_by_field_name("name")
+                        .is_some_and(|name| node_text(name, &source.text) == "init")
+            })
         };
-        let same_module = self.go_mod_dir(&self.old) == self.go_mod_dir(&self.new);
+        let old = self.old.clone();
+        for (at, line) in source.text.lines().enumerate() {
+            if let Some(patterns) = line.trim_start().strip_prefix("//go:embed") {
+                self.flag(
+                    &old,
+                    at + 1,
+                    patterns.trim(),
+                    "go:embed patterns resolve from the package directory; check them",
+                );
+            }
+        }
         let go_in = |dir: &str| -> Vec<String> {
             self.before
                 .iter()
@@ -2483,6 +2781,52 @@ impl Planner<'_> {
             }
             resident_package.get_or_insert(name);
         }
+        if !clashes.is_empty() {
+            let names: Vec<&str> = clashes.iter().map(String::as_str).collect();
+            let reason = format!(
+                "declares {}, which files in {new_dir} already declare; not merged",
+                names.join(", ")
+            );
+            self.flag(&old, line_of(&source.text, clause.start), "package", reason);
+        }
+        let (Some(old_path), Some(new_path)) = (
+            crate::source::go_module_import_path(self.ws, &self.old),
+            crate::source::go_module_import_path(self.ws, &self.new),
+        ) else {
+            self.notes.push(
+                "no go.mod module path covers both directories, so Go imports were not rewritten"
+                    .to_owned(),
+            );
+            if !siblings.is_empty() {
+                let label = if old_dir.is_empty() {
+                    "the original directory"
+                } else {
+                    old_dir.as_str()
+                };
+                self.plan_go_split(&source, &tree, &package, &siblings, label);
+            }
+            if let Some(ref resident) = resident_package
+                && *resident != package
+            {
+                let line = line_of(&source.text, clause.start);
+                let reason = format!(
+                    "files already in {new_dir} are package {resident}; change the package clause by hand"
+                );
+                self.flag(&old, line, &format!("package {package}"), reason);
+            } else if resident_package.is_none()
+                && package != "main"
+                && !new_dir.is_empty()
+                && package != file_name(&new_dir)
+            {
+                let line = line_of(&source.text, clause.start);
+                let reason = format!(
+                    "moved into directory {new_dir}/ with package {package}; update the package clause and callers by hand"
+                );
+                self.flag(&old, line, &format!("package {package}"), reason);
+            }
+            return;
+        };
+        let same_module = self.go_mod_dir(&self.old) == self.go_mod_dir(&self.new);
         let exports = go_exports(&tree, &source.text);
         let whole = same_module
             && siblings.is_empty()
@@ -2529,17 +2873,6 @@ impl Planner<'_> {
                 });
             }
         }
-        let old = self.old.clone();
-        for (at, line) in source.text.lines().enumerate() {
-            if let Some(patterns) = line.trim_start().strip_prefix("//go:embed") {
-                self.flag(
-                    &old,
-                    at + 1,
-                    patterns.trim(),
-                    "go:embed patterns resolve from the package directory; check them",
-                );
-            }
-        }
         for import in go_imports(&tree, &source.text) {
             if import.value == new_path {
                 let line = line_of(&source.text, import.content.start);
@@ -2550,14 +2883,6 @@ impl Planner<'_> {
                     "the moved file imports its own new package; remove that import by hand",
                 );
             }
-        }
-        if !clashes.is_empty() {
-            let names: Vec<&str> = clashes.iter().map(String::as_str).collect();
-            let reason = format!(
-                "declares {}, which files in {new_dir} already declare; not merged",
-                names.join(", ")
-            );
-            self.flag(&old, line_of(&source.text, clause.start), "package", reason);
         }
         if whole {
             self.plan_go_whole(&importers, &new_path, &new_dir);
@@ -2599,6 +2924,10 @@ impl Planner<'_> {
                 format!(
                     "dot-imports {old_path}; declarations of the moved file now belong to {new_path}"
                 )
+            } else if importer.import.name.as_deref() == Some("_") && has_init {
+                format!(
+                    "blank-imports {old_path} for side effects; the moved file defines init(), which now belongs to {new_path}"
+                )
             } else if !importer.uses.is_empty() {
                 let names: Vec<&str> = importer.uses.iter().map(String::as_str).collect();
                 format!(
@@ -2616,12 +2945,22 @@ impl Planner<'_> {
             ));
             self.plan_go_split(&source, &tree, &package, &siblings, &old_path);
         }
-        if let Some(resident) = resident_package
-            && resident != package
+        if let Some(ref resident) = resident_package
+            && *resident != package
         {
             let line = line_of(&source.text, clause.start);
             let reason = format!(
                 "files already in {new_dir} are package {resident}; change the package clause by hand"
+            );
+            self.flag(&old, line, &format!("package {package}"), reason);
+        } else if resident_package.is_none()
+            && package != "main"
+            && !new_dir.is_empty()
+            && package != file_name(&new_dir)
+        {
+            let line = line_of(&source.text, clause.start);
+            let reason = format!(
+                "moved into directory {new_dir}/ with package {package}; update the package clause and callers by hand"
             );
             self.flag(&old, line, &format!("package {package}"), reason);
         }
@@ -3295,11 +3634,15 @@ impl RustVisitor<'_> {
                 }
             }
             syn::UseTree::Name(name) => {
-                if name.ident == "self" || base.is_none() {
+                if name.ident == "self" {
                     return;
                 }
-                if let Some((next, follows)) =
+                let next = if base.is_none() {
+                    self.first(&clean_ident(&name.ident), leading_colon).0
+                } else {
                     self.use_step(base.as_ref(), &name.ident, leading_colon)
+                };
+                if let Some((next, follows)) = next
                     && next.as_slice() == self.target.module
                     && follows
                     && clean_ident(&name.ident) == self.target.name
@@ -3315,11 +3658,15 @@ impl RustVisitor<'_> {
                 }
             }
             syn::UseTree::Rename(rename) => {
-                if rename.ident == "self" || base.is_none() {
+                if rename.ident == "self" {
                     return;
                 }
-                if let Some((next, follows)) =
+                let next = if base.is_none() {
+                    self.first(&clean_ident(&rename.ident), leading_colon).0
+                } else {
                     self.use_step(base.as_ref(), &rename.ident, leading_colon)
+                };
+                if let Some((next, follows)) = next
                     && next.as_slice() == self.target.module
                     && follows
                     && clean_ident(&rename.ident) == self.target.name
@@ -3518,7 +3865,9 @@ fn scan_tokens(tokens: proc_macro2::TokenStream, name: &str, lib: Option<&str>) 
                 let text = text.strip_prefix("r#").unwrap_or(&text);
                 scan.lib |= Some(text) == lib;
                 let joined = colon(flat.get(at + 1)) && colon(flat.get(at + 2))
-                    || at >= 2 && colon(flat.get(at - 1)) && colon(flat.get(at - 2));
+                    || at >= 2 && colon(flat.get(at - 1)) && colon(flat.get(at - 2))
+                    || at >= 1
+                        && matches!(flat.get(at - 1), Some(TokenTree::Ident(prev)) if prev == "mod");
                 if text == name && joined && scan.path.is_none() {
                     scan.path = Some(ident.clone());
                 }
@@ -3725,8 +4074,14 @@ impl<'ast> syn::visit::Visit<'ast> for RustVisitor<'_> {
             self.target.lib
         };
         let scan = scan_tokens(node.tokens.clone(), self.target.name, lib);
-        if let Some(ident) = scan.path.filter(|_| lib.is_none() || scan.lib) {
-            let start = ident.span().byte_range().start + self.offset;
+        let mention = match (scan.path, scan.literal) {
+            (Some(ident), _) if lib.is_none() || scan.lib => {
+                Some(ident.span().byte_range().start + self.offset)
+            }
+            (_, Some(literal)) => Some(literal.span().byte_range().start + self.offset),
+            _ => None,
+        };
+        if let Some(start) = mention {
             let shown = node.path.segments.last().map_or_else(
                 || "macro".to_owned(),
                 |segment| format!("{}!", segment.ident),
@@ -3990,16 +4345,51 @@ impl Planner<'_> {
         tree
     }
 
-    /// Renames a Rust module within its directory, or rewrites the `#[path]`
-    /// attributes that load it. A move that would change the module tree is
-    /// refused.
+    /// Whether `self.old` <-> `self.new` is a Rust 2018+ module layout toggle
+    /// between `<dir>/<name>/mod.rs` and `<dir>/<name>.rs` (same module name
+    /// and parent module).
+    fn is_rust_mod_rs_toggle(&self) -> bool {
+        let old_is_mod = file_name(&self.old) == "mod.rs"
+            && !parent_dir(&self.old).is_empty()
+            && format!("{}.rs", parent_dir(&self.old)) == self.new;
+        let new_is_mod = file_name(&self.new) == "mod.rs"
+            && !parent_dir(&self.new).is_empty()
+            && self.old.strip_suffix(".rs") == Some(parent_dir(&self.new));
+        old_is_mod || new_is_mod
+    }
+
+    fn rust_is_edition_2015(&self) -> bool {
+        let mut dir = parent_dir(&self.old).to_owned();
+        loop {
+            let manifest = join_dir(&dir, "Cargo.toml");
+            if let Ok(text) =
+                justless_core::text::read_regular_to_string(&self.ws.root.join(&manifest))
+                && let Ok(document) = text.parse::<toml_edit::DocumentMut>()
+                && let Some(package) = document.get("package")
+            {
+                return package
+                    .get("edition")
+                    .and_then(|item| item.as_str())
+                    .is_some_and(|ed| ed == "2015");
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(&dir).to_owned();
+        }
+        false
+    }
+
+    /// Renames a Rust module within its directory, toggles `foo/mod.rs` <->
+    /// `foo.rs`, or rewrites the `#[path]` attributes that load it. A move that
+    /// would change the module tree is refused.
     fn plan_rust(&mut self) -> Result<()> {
+        let mod_rs_toggle = self.is_rust_mod_rs_toggle();
         for path in [&self.old, &self.new] {
+            let forbidden = matches!(file_name(path), "lib.rs" | "main.rs" | "build.rs")
+                || (file_name(path) == "mod.rs" && !mod_rs_toggle);
             ensure!(
-                !matches!(
-                    file_name(path),
-                    "lib.rs" | "main.rs" | "mod.rs" | "build.rs"
-                ),
+                !forbidden,
                 "{path} is a crate root or a mod.rs file; moving it changes the module tree, which justless move does not rewrite. Move it by hand."
             );
         }
@@ -4028,6 +4418,52 @@ impl Planner<'_> {
                     .to_owned(),
             });
         }
+        if !decls.is_empty() && decls.iter().all(|decl| decl.path_attr.is_some()) {
+            let mut seen = BTreeSet::new();
+            for decl in &decls {
+                if let Some((range, _)) = &decl.path_attr
+                    && seen.insert((decl.parent.clone(), range.start, range.end))
+                {
+                    self.plan_rust_path_attr(decl, moves_dir_dependents)?;
+                }
+            }
+            return Ok(());
+        }
+        if mod_rs_toggle {
+            ensure!(
+                !(file_name(&self.old) == "mod.rs"
+                    && !dependents.children.is_empty()
+                    && self.rust_is_edition_2015()),
+                "{} has child modules ({}) and Cargo.toml sets edition 2015, which requires mod.rs; move it by hand",
+                self.old,
+                dependents.children.join(", ")
+            );
+            // Moving between `foo/mod.rs` and `foo.rs` preserves the module path
+            // and child `mod` lookup, but changes the file's directory for
+            // `include*!` and `#[path]` attributes inside the moved file itself.
+            self.flag_rust_moved_dir_literals();
+            if let [decl] = decls.as_slice() {
+                self.notes.push(format!(
+                    "converted Rust module layout for `{}`; parent `mod {};` and crate paths stay unchanged",
+                    decl.module.join("::"),
+                    decl.name
+                ));
+            } else if decls.is_empty() {
+                self.notes.push(format!(
+                    "converted Rust module layout between {} and {}",
+                    self.old, self.new
+                ));
+            } else {
+                let parents: Vec<&str> = decls.iter().map(|decl| decl.parent.as_str()).collect();
+                bail!(
+                    "{} is declared as a module by {} items ({}); justless move converts a Rust module declared once",
+                    self.old,
+                    decls.len(),
+                    parents.join(", ")
+                );
+            }
+            return Ok(());
+        }
         match decls.as_slice() {
             [] => {
                 ensure!(
@@ -4048,9 +4484,6 @@ impl Planner<'_> {
                 }
                 Ok(())
             }
-            [decl] if decl.path_attr.is_some() => {
-                self.plan_rust_path_attr(decl, moves_dir_dependents)
-            }
             [decl] => self.plan_rust_rename(&tree, decl, same_dir, &dependents),
             many => {
                 let parents: Vec<&str> = many.iter().map(|decl| decl.parent.as_str()).collect();
@@ -4061,6 +4494,45 @@ impl Planner<'_> {
                     parents.join(", ")
                 )
             }
+        }
+    }
+
+    /// Flags `include*!` and `#[path]` attributes inside `self.old` when a
+    /// `foo/mod.rs` <-> `foo.rs` conversion changes the file's directory.
+    fn flag_rust_moved_dir_literals(&mut self) {
+        let Some(source) = self.read(&self.old.clone()) else {
+            return;
+        };
+        let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
+            return;
+        };
+        let mut visitor = LiteralPaths {
+            text: &source.text,
+            offset: rust_offset(&source.text, &ast),
+            inline: Vec::new(),
+            found: Vec::new(),
+            dynamic: Vec::new(),
+        };
+        syn::visit::Visit::visit_file(&mut visitor, &ast);
+        let old = self.old.clone();
+        for (at, value, kind, _inline) in visitor.found {
+            let reason = match kind {
+                LiteralPathKind::PathAttr | LiteralPathKind::CfgPathAttr => {
+                    "#[path] inside the moved file resolves from its directory, which changed between mod.rs and <name>.rs; check it by hand"
+                }
+                LiteralPathKind::Include => {
+                    "include! inside the moved file resolves from its directory, which changed between mod.rs and <name>.rs; check it by hand"
+                }
+            };
+            self.flag(&old, line_of(&source.text, at), &value, reason);
+        }
+        for (at, shown, _literals, is_path_attr) in visitor.dynamic {
+            let reason = if is_path_attr {
+                "macro-constructed #[path] inside the moved file resolves from its directory, which changed; check it by hand"
+            } else {
+                "macro-constructed include! inside the moved file resolves from its directory, which changed; check it by hand"
+            };
+            self.flag(&old, line_of(&source.text, at), &shown, reason);
         }
     }
 
@@ -4265,24 +4737,132 @@ impl Planner<'_> {
     }
 }
 
-/// String arguments of `include!`-family macros and `#[path]` values on `mod`
-/// items in one Rust file: each literal's start, its value, whether it is a
-/// `#[path]`, and the inline modules around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralPathKind {
+    PathAttr,
+    CfgPathAttr,
+    Include,
+}
+
+/// Collects unquoted string literals from a Rust token stream (e.g. inside
+/// `concat!(...)` or `#[path = concat!(...)]`).
+fn collect_rust_token_strings(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    use proc_macro2::TokenTree;
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => collect_rust_token_strings(group.stream(), out),
+            TokenTree::Literal(literal) => {
+                if let Ok(parsed) = syn::parse_str::<syn::LitStr>(&literal.to_string()) {
+                    out.push(parsed.value());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// String arguments of `include!`-family macros and `#[path]` / `#[cfg_attr(..., path = ...)]`
+/// values on `mod` items in one Rust file, including macro-constructed forms.
 struct LiteralPaths<'a> {
     text: &'a str,
     offset: usize,
     inline: Vec<String>,
-    found: Vec<(usize, String, bool, Vec<String>)>,
+    found: Vec<(usize, String, LiteralPathKind, Vec<String>)>,
+    /// `(offset, display_specifier, extracted_string_literals, is_path_attr)`
+    dynamic: Vec<(usize, String, Vec<String>, bool)>,
+}
+
+impl LiteralPaths<'_> {
+    fn inspect_mod_attrs(&mut self, attrs: &[syn::Attribute]) {
+        for attribute in attrs {
+            if attribute.path().is_ident("path") {
+                if let syn::Meta::NameValue(meta) = &attribute.meta {
+                    match &meta.value {
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(literal),
+                            ..
+                        }) => {
+                            let span = literal.span().byte_range();
+                            if let Some(raw) = self
+                                .text
+                                .get(span.start + self.offset..span.end + self.offset)
+                                && let (Some(open), Some(close)) = (raw.find('"'), raw.rfind('"'))
+                                && open < close
+                            {
+                                self.found.push((
+                                    span.start + self.offset + open + 1,
+                                    literal.value(),
+                                    LiteralPathKind::PathAttr,
+                                    self.inline.clone(),
+                                ));
+                            }
+                        }
+                        other => {
+                            let mut strings = Vec::new();
+                            let ts = quote_expr_tokens(other, self.text, self.offset);
+                            collect_rust_token_strings(ts, &mut strings);
+                            let start =
+                                syn::spanned::Spanned::span(other).byte_range().start + self.offset;
+                            self.dynamic
+                                .push((start, "#[path = …]".to_owned(), strings, true));
+                        }
+                    }
+                }
+            } else if attribute.path().is_ident("cfg_attr")
+                && let Ok(nested) = attribute.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+            {
+                for meta in nested.iter().skip(1) {
+                    if let syn::Meta::NameValue(nv) = meta
+                        && nv.path.is_ident("path")
+                    {
+                        match &nv.value {
+                            syn::Expr::Lit(syn::ExprLit {
+                                lit: syn::Lit::Str(literal),
+                                ..
+                            }) => {
+                                let start = literal.span().byte_range().start + self.offset;
+                                self.found.push((
+                                    start,
+                                    literal.value(),
+                                    LiteralPathKind::CfgPathAttr,
+                                    self.inline.clone(),
+                                ));
+                            }
+                            other => {
+                                let mut strings = Vec::new();
+                                let ts = quote_expr_tokens(other, self.text, self.offset);
+                                collect_rust_token_strings(ts, &mut strings);
+                                let start = syn::spanned::Spanned::span(other).byte_range().start
+                                    + self.offset;
+                                self.dynamic.push((
+                                    start,
+                                    "#[cfg_attr(..., path = …)]".to_owned(),
+                                    strings,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn quote_expr_tokens(expr: &syn::Expr, text: &str, offset: usize) -> proc_macro2::TokenStream {
+    let range = syn::spanned::Spanned::span(expr).byte_range();
+    text.get(range.start + offset..range.end + offset)
+        .and_then(|slice| slice.parse::<proc_macro2::TokenStream>().ok())
+        .unwrap_or_default()
 }
 
 impl<'ast> syn::visit::Visit<'ast> for LiteralPaths<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         match &node.content {
             None => {
-                if let Some((range, value)) = path_attribute(&node.attrs, self.text, self.offset) {
-                    self.found
-                        .push((range.start, value, true, self.inline.clone()));
-                }
+                self.inspect_mod_attrs(&node.attrs);
             }
             Some((_, items)) => {
                 self.inline.push(clean_ident(&node.ident));
@@ -4295,15 +4875,27 @@ impl<'ast> syn::visit::Visit<'ast> for LiteralPaths<'_> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        let include = node.path.segments.last().is_some_and(|segment| {
-            matches!(
-                segment.ident.to_string().as_str(),
-                "include" | "include_str" | "include_bytes"
-            )
-        });
-        if include && let Ok(literal) = node.parse_body::<syn::LitStr>() {
+        let mac_name = node
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string());
+        let include = mac_name
+            .as_deref()
+            .is_some_and(|name| matches!(name, "include" | "include_str" | "include_bytes"));
+        if !include {
+            return;
+        }
+        if let Ok(literal) = node.parse_body::<syn::LitStr>() {
             let start = literal.span().byte_range().start + self.offset;
-            self.found.push((start, literal.value(), false, Vec::new()));
+            self.found
+                .push((start, literal.value(), LiteralPathKind::Include, Vec::new()));
+        } else {
+            let mut strings = Vec::new();
+            collect_rust_token_strings(node.tokens.clone(), &mut strings);
+            let start = syn::spanned::Spanned::span(&node.path).byte_range().start + self.offset;
+            let shown = format!("{}!(…)", mac_name.as_deref().unwrap_or("include"));
+            self.dynamic.push((start, shown, strings, false));
         }
     }
 }
@@ -4313,6 +4905,7 @@ impl Planner<'_> {
     /// that name the moved file and that the plan does not already rewrite.
     fn plan_literal_paths(&mut self) {
         let name = file_name(&self.old).to_owned();
+        let old_stem = name.strip_suffix(".rs").unwrap_or(&name).to_owned();
         for file in self.files_of(Family::Rust) {
             if file == self.old {
                 continue;
@@ -4320,7 +4913,10 @@ impl Planner<'_> {
             let Some(source) = self.read(&file) else {
                 continue;
             };
-            if !source.text.contains(name.as_str()) {
+            let maybe_dynamic = (source.text.contains("path") || source.text.contains("include"))
+                && !old_stem.is_empty()
+                && source.text.contains(old_stem.as_str());
+            if !source.text.contains(name.as_str()) && !maybe_dynamic {
                 continue;
             }
             let Ok(ast) = justless_syntax::rust_syntax::parse_file(&source.text) else {
@@ -4331,13 +4927,18 @@ impl Planner<'_> {
                 offset: rust_offset(&source.text, &ast),
                 inline: Vec::new(),
                 found: Vec::new(),
+                dynamic: Vec::new(),
             };
             syn::visit::Visit::visit_file(&mut visitor, &ast);
             let dir = parent_dir(&file).to_owned();
             let stem = file.strip_suffix(".rs").unwrap_or(&file).to_owned();
-            for (at, value, path_attr, inline) in visitor.found {
+            for (at, value, kind, inline) in visitor.found {
                 let value = value.replace('\\', "/");
-                let bases = if path_attr && !inline.is_empty() {
+                let is_path_attr = matches!(
+                    kind,
+                    LiteralPathKind::PathAttr | LiteralPathKind::CfgPathAttr
+                );
+                let bases = if is_path_attr && !inline.is_empty() {
                     vec![
                         join_dir(&dir, &inline.join("/")),
                         join_dir(&stem, &inline.join("/")),
@@ -4353,12 +4954,33 @@ impl Planner<'_> {
                     .get(&file)
                     .is_some_and(|planned| planned.edits.iter().any(|edit| edit.bytes.start == at));
                 if names_old && !rewritten {
-                    let reason = if path_attr {
-                        "#[path] names the moved file; not rewritten"
-                    } else {
-                        "include! names the moved file; macros are not rewritten"
+                    let reason = match kind {
+                        LiteralPathKind::PathAttr => "#[path] names the moved file; not rewritten",
+                        LiteralPathKind::CfgPathAttr => {
+                            "conditional #[cfg_attr(..., path = ...)] names the moved file; not rewritten"
+                        }
+                        LiteralPathKind::Include => {
+                            "include! names the moved file; macros are not rewritten"
+                        }
                     };
                     self.flag(&file, line_of(&source.text, at), &value, reason);
+                }
+            }
+            for (at, shown, literals, is_path_attr) in visitor.dynamic {
+                let joined = literals.concat().replace('\\', "/");
+                let mentions_old = literals.iter().any(|lit| {
+                    let norm = lit.replace('\\', "/");
+                    norm == name || norm.ends_with(&format!("/{name}")) || norm == self.old
+                }) || joined.ends_with(&format!("/{name}"))
+                    || joined == name
+                    || joined.ends_with(&self.old);
+                if mentions_old {
+                    let reason = if is_path_attr {
+                        "macro-constructed #[path] may name the moved file; not rewritten"
+                    } else {
+                        "macro-constructed include! path may name the moved file; not rewritten"
+                    };
+                    self.flag(&file, line_of(&source.text, at), &shown, reason);
                 }
             }
         }
@@ -5734,6 +6356,523 @@ mod tests {
             fs::read_to_string(root.join("my-service/server.go"))
                 .unwrap()
                 .starts_with("package backend\n")
+        );
+    }
+
+    #[test]
+    fn rust_move_mod_rs_toggle_path_attrs_and_manual_review_edge_cases() {
+        // 1. Sibling rename (`src/foo.rs` -> `src/bar.rs`): `pub mod`, bare `pub use foo as api`,
+        //    `use crate::foo::{self, ...}`, `use super::foo`, `use self::foo`, PLUS manual review
+        //    for `include_str!`, macro-constructed `include_str!(concat!(...))`, `#[cfg_attr(..., path = ...)]`,
+        //    macro-constructed `#[path = concat!(...)]`, and macro-constructed module paths.
+        let (dir, ws) = workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub mod foo;\n",
+                    "pub mod sibling;\n",
+                    "pub mod other;\n",
+                    "pub use foo as api;\n",
+                    "use self::foo;\n",
+                    "use crate::foo::{self, helper};\n",
+                    "pub fn top() -> u32 { foo::helper() + helper() }\n",
+                ),
+            ),
+            ("src/foo.rs", "pub fn helper() -> u32 { 1 }\n"),
+            (
+                "src/sibling.rs",
+                "use super::foo;\npub fn call() -> u32 { foo::helper() + super::foo::helper() }\n",
+            ),
+            (
+                "src/other.rs",
+                concat!(
+                    "macro_rules! invoke { ($($t:tt)*) => {}; }\n",
+                    "const RAW: &str = include_str!(\"foo.rs\");\n",
+                    "const DYN: &str = include_str!(concat!(\"\", \"foo.rs\"));\n",
+                    "#[cfg_attr(unix, path = \"foo.rs\")]\n",
+                    "mod cond_mod;\n",
+                    "#[path = concat!(\"foo\", \".rs\")]\n",
+                    "mod macro_path_mod;\n",
+                    "pub fn f() {\n",
+                    "    invoke!(crate::foo::helper);\n",
+                    "    invoke!(\"crate::foo::helper\");\n",
+                    "    invoke!(mod foo);\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        let plan = plan_move(&ws, "src/foo.rs", "src/bar.rs", true).unwrap();
+        let reviews: Vec<(&str, &str)> = plan
+            .review
+            .iter()
+            .map(|r| (r.file.as_str(), r.reason.as_str()))
+            .collect();
+        assert!(
+            reviews
+                .iter()
+                .any(|(f, r)| *f == "src/other.rs" && r.contains("include! names")),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews
+                .iter()
+                .any(|(f, r)| *f == "src/other.rs" && r.contains("macro-constructed include!")),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews
+                .iter()
+                .any(|(f, r)| *f == "src/other.rs" && r.contains("cfg_attr")),
+            "{reviews:?}"
+        );
+        assert!(
+            reviews
+                .iter()
+                .any(|(f, r)| *f == "src/other.rs" && r.contains("macro-constructed #[path]")),
+            "{reviews:?}"
+        );
+        assert!(
+            plan.review
+                .iter()
+                .filter(|r| r.file == "src/other.rs" && r.specifier == "invoke!")
+                .count()
+                == 3,
+            "all three macro module mentions (::, string path, mod foo) must be flagged: {:?}",
+            plan.review
+        );
+        apply_move(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+            concat!(
+                "pub mod bar;\n",
+                "pub mod sibling;\n",
+                "pub mod other;\n",
+                "pub use bar as api;\n",
+                "use self::bar;\n",
+                "use crate::bar::{self, helper};\n",
+                "pub fn top() -> u32 { bar::helper() + helper() }\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/sibling.rs")).unwrap(),
+            "use super::bar;\npub fn call() -> u32 { bar::helper() + super::bar::helper() }\n"
+        );
+
+        // 2. `src/foo/mod.rs` <-> `src/foo.rs` bidirectional toggle keeps module path & child mods
+        //    while flagging moved-file `include_str!` and `#[path]` for manual review.
+        let (dir2, ws2) = workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"toggle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod foo;\nuse crate::foo::{self, helper};\nuse self::foo::child;\npub fn top() -> u32 { foo::helper() + helper() + child::val() }\n",
+            ),
+            (
+                "src/foo/mod.rs",
+                concat!(
+                    "pub mod child;\n",
+                    "#[path = \"extra.rs\"]\n",
+                    "mod extra;\n",
+                    "pub const DATA: &str = include_str!(\"data.txt\");\n",
+                    "pub fn helper() -> u32 { 1 }\n",
+                ),
+            ),
+            ("src/foo/child.rs", "pub fn val() -> u32 { 2 }\n"),
+            ("src/foo/extra.rs", "pub fn e() {}\n"),
+            ("src/foo/data.txt", "hello"),
+        ]);
+        let to_file = plan_move(&ws2, "src/foo/mod.rs", "src/foo.rs", true).unwrap();
+        assert_eq!(to_file.total_edits(), 0);
+        assert!(
+            to_file
+                .review
+                .iter()
+                .any(|r| r.file == "src/foo.rs" && r.specifier == "data.txt"),
+            "{:?}",
+            to_file.review
+        );
+        assert!(
+            to_file
+                .review
+                .iter()
+                .any(|r| r.file == "src/foo.rs" && r.specifier == "extra.rs"),
+            "{:?}",
+            to_file.review
+        );
+        apply_move(&ws2, &to_file).unwrap();
+        assert!(dir2.path().join("src/foo.rs").is_file());
+        assert!(!dir2.path().join("src/foo/mod.rs").exists());
+
+        // Reverse toggle `src/foo.rs` -> `src/foo/mod.rs` also succeeds cleanly.
+        let to_mod = plan_move(&ws2, "src/foo.rs", "src/foo/mod.rs", true).unwrap();
+        assert_eq!(to_mod.total_edits(), 0);
+        assert!(
+            to_mod
+                .review
+                .iter()
+                .any(|r| r.file == "src/foo/mod.rs" && r.specifier == "data.txt"),
+            "{:?}",
+            to_mod.review
+        );
+        apply_move(&ws2, &to_mod).unwrap();
+        assert!(dir2.path().join("src/foo/mod.rs").is_file());
+
+        // Moving `mod.rs` to a different module name/dir is still refused.
+        let bad = plan_move(&ws2, "src/foo/mod.rs", "src/other/mod.rs", true)
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("changes the module tree"), "{bad}");
+
+        // Edition 2015 with child modules refuses `foo/mod.rs` -> `foo.rs`.
+        fs::write(
+            dir2.path().join("Cargo.toml"),
+            "[package]\nname = \"toggle\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+        )
+        .unwrap();
+        let ed15 = plan_move(&ws2, "src/foo/mod.rs", "src/foo.rs", true)
+            .unwrap_err()
+            .to_string();
+        assert!(ed15.contains("edition 2015"), "{ed15}");
+
+        // 3. Multiple `#[cfg(...)] #[path = "..."]` declarations all rewrite on cross-dir move.
+        let (dir3, ws3) = workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "#[cfg(unix)]\n",
+                    "#[path = \"foo.rs\"]\n",
+                    "mod engine;\n",
+                    "#[cfg(not(unix))]\n",
+                    "#[path = \"foo.rs\"]\n",
+                    "mod engine;\n",
+                ),
+            ),
+            ("src/foo.rs", "pub fn run() {}\n"),
+        ]);
+        let mp = plan_move(&ws3, "src/foo.rs", "src/sub/bar.rs", true).unwrap();
+        assert_eq!(mp.total_edits(), 2);
+        apply_move(&ws3, &mp).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir3.path().join("src/lib.rs")).unwrap(),
+            concat!(
+                "#[cfg(unix)]\n",
+                "#[path = \"sub/bar.rs\"]\n",
+                "mod engine;\n",
+                "#[cfg(not(unix))]\n",
+                "#[path = \"sub/bar.rs\"]\n",
+                "mod engine;\n",
+            )
+        );
+    }
+
+    #[test]
+    fn typescript_esm_reexports_types_js_ext_barrel_and_template_literal_review() {
+        let (dir, ws) = workspace(&[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions": {"paths": {"@/*": ["./src/*"], "@broken/*": ["./missing/*"]}}}"#,
+            ),
+            (
+                "src/old.tsx",
+                "export interface Props { label: string }\nexport const Button = (p: Props) => p.label;\n",
+            ),
+            (
+                "src/barrel.ts",
+                concat!(
+                    "export { Button } from './old';\n",
+                    "export * from './old.js';\n",
+                    "export * as OldNs from './old.jsx';\n",
+                    "import type { Props } from './old.js';\n",
+                    "export type T = typeof import('./old.js');\n",
+                    "export type U = import('./old').Props;\n",
+                    "export const dyn = (n: string) => [import('./old.js'), require('./old')];\n",
+                    "export const tplSame = (n: string) => import(`./${n}`);\n",
+                    "export const tplMatch = (d: string) => import(`./${d}/old.js`);\n",
+                    "export const tplAlias = (d: string) => import(`@/${d}/old`);\n",
+                    "export const tplUnrelatedDir = (n: string) => import(`./other/${n}`);\n",
+                    "export const tplUnrelatedExt = (n: string) => import(`./${n}.css`);\n",
+                    "export { Button as Unresolvable } from '@broken/old';\n",
+                    "jest.mock('@/old');\n",
+                ),
+            ),
+            ("src/dir/index.ts", "export const item = 1;\n"),
+            (
+                "src/dir_user.ts",
+                concat!(
+                    "import { item as a } from './dir';\n",
+                    "import { item as b } from './dir/';\n",
+                    "import { item as c } from './dir/index';\n",
+                    "import { item as d } from './dir/index.js';\n",
+                    "import { item as e } from './dir/index.ts';\n",
+                ),
+            ),
+        ]);
+
+        // 1. Move `src/old.tsx` -> `src/ui/new.tsx`: verify every ESM/type/CJS/ext form rewrites,
+        //    preserving `.js` and `.jsx` substitution styles, and listing unresolvable aliases &
+        //    matching dynamic template imports (without false positives on `.css` or `./other/`).
+        let plan = plan_move(&ws, "src/old.tsx", "src/ui/new.tsx", true).unwrap();
+        let review_specs: Vec<&str> = plan.review.iter().map(|r| r.specifier.as_str()).collect();
+        assert!(review_specs.contains(&"`./${n}`"), "{review_specs:?}");
+        assert!(
+            review_specs.contains(&"`./${d}/old.js`"),
+            "{review_specs:?}"
+        );
+        assert!(review_specs.contains(&"`@/${d}/old`"), "{review_specs:?}");
+        assert!(review_specs.contains(&"@/old"), "{review_specs:?}");
+        assert!(
+            !review_specs.contains(&"`./other/${n}`"),
+            "unrelated dir template must not be flagged: {review_specs:?}"
+        );
+        assert!(
+            !review_specs.contains(&"`./${n}.css`"),
+            "unrelated ext template must not be flagged: {review_specs:?}"
+        );
+        apply_move(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/barrel.ts")).unwrap(),
+            concat!(
+                "export { Button } from './ui/new';\n",
+                "export * from './ui/new.js';\n",
+                "export * as OldNs from './ui/new.jsx';\n",
+                "import type { Props } from './ui/new.js';\n",
+                "export type T = typeof import('./ui/new.js');\n",
+                "export type U = import('./ui/new').Props;\n",
+                "export const dyn = (n: string) => [import('./ui/new.js'), require('./ui/new')];\n",
+                "export const tplSame = (n: string) => import(`./${n}`);\n",
+                "export const tplMatch = (d: string) => import(`./${d}/old.js`);\n",
+                "export const tplAlias = (d: string) => import(`@/${d}/old`);\n",
+                "export const tplUnrelatedDir = (n: string) => import(`./other/${n}`);\n",
+                "export const tplUnrelatedExt = (n: string) => import(`./${n}.css`);\n",
+                "export { Button as Unresolvable } from '@broken/old';\n",
+                "jest.mock('@/old');\n",
+            )
+        );
+
+        // 2. Barrel `src/dir/index.ts` <-> `src/dir.ts` round-trip.
+        let flatten = plan_move(&ws, "src/dir/index.ts", "src/dir.ts", true).unwrap();
+        apply_move(&ws, &flatten).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/dir_user.ts")).unwrap(),
+            concat!(
+                "import { item as a } from './dir';\n",
+                "import { item as b } from './dir';\n",
+                "import { item as c } from './dir';\n",
+                "import { item as d } from './dir.js';\n",
+                "import { item as e } from './dir.ts';\n",
+            )
+        );
+        let unflatten = plan_move(&ws, "src/dir.ts", "src/dir/index.ts", true).unwrap();
+        apply_move(&ws, &unflatten).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/dir_user.ts")).unwrap(),
+            concat!(
+                "import { item as a } from './dir';\n",
+                "import { item as b } from './dir';\n",
+                "import { item as c } from './dir';\n",
+                "import { item as d } from './dir/index.js';\n",
+                "import { item as e } from './dir/index.ts';\n",
+            )
+        );
+
+        // 3. Unresolvable `@/...` alias (tsconfig points `@/*` to `./dist/*` instead of `./src/*`)
+        //    must be listed under `needs_manual_review` and never dropped or corrupted.
+        fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions": {"paths": {"@/*": ["./dist/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/dist_user.ts"),
+            "import { Button } from '@/ui/new';\nexport const b = Button;\n",
+        )
+        .unwrap();
+        let unres = plan_move(&ws, "src/ui/new.tsx", "src/ui/button.tsx", true).unwrap();
+        assert!(edits_of(&unres, "src/dist_user.ts").is_empty());
+        assert!(
+            unres
+                .review
+                .iter()
+                .any(|r| r.file == "src/dist_user.ts" && r.specifier == "@/ui/new"),
+            "{:?}",
+            unres.review
+        );
+    }
+
+    #[test]
+    fn python_move_init_reexports_and_workspace_root_escape_guards() {
+        let (dir, ws) = workspace(&[
+            (
+                "pkg/__init__.py",
+                concat!(
+                    "from .a import Foo\n",
+                    "from . import a\n",
+                    "from .a import *\n",
+                    "__all__ = [\"Foo\", \"a\"]\n",
+                ),
+            ),
+            ("pkg/a.py", "class Foo:\n    pass\n"),
+            ("pkg/sub/__init__.py", ""),
+            (
+                "pkg/sub/caller.py",
+                "from ..a import Foo\nfrom .. import a as mod_a\n",
+            ),
+            (
+                "app.py",
+                "from pkg.a import Foo\nimport pkg.a as alias\nx = (Foo, alias.Foo)\n",
+            ),
+            // `src/` layout without `src/__init__.py` (non-package source root).
+            ("src/alpha/__init__.py", ""),
+            ("src/alpha/helper.py", "H = 1\n"),
+            ("src/alpha/sub/__init__.py", ""),
+            ("src/alpha/sub/mod.py", "from ..helper import H\nVAL = H\n"),
+            ("src/beta/__init__.py", ""),
+        ]);
+
+        // 1. Move `pkg/a.py` -> `pkg/sub/b.py`: updates `__init__.py` re-exports, `from ..a`,
+        //    `from pkg.a`, and `import pkg.a as alias`.
+        let plan = plan_move(&ws, "pkg/a.py", "pkg/sub/b.py", true).unwrap();
+        assert!(plan.review.is_empty(), "{:?}", plan.review);
+        apply_move(&ws, &plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("pkg/__init__.py")).unwrap(),
+            concat!(
+                "from .sub.b import Foo\n",
+                "from .sub import b as a\n",
+                "from .sub.b import *\n",
+                "__all__ = [\"Foo\", \"a\"]\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("pkg/sub/caller.py")).unwrap(),
+            "from .b import Foo\nfrom . import b as mod_a\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("app.py")).unwrap(),
+            "from pkg.sub.b import Foo\nimport pkg.sub.b as alias\nx = (Foo, alias.Foo)\n"
+        );
+
+        // 2. Guard non-package `src/` root escape: moving `src/alpha/sub/mod.py` (with `..helper`)
+        //    to `src/beta/mod.py` must NOT rewrite to illegal `..alpha.helper` (same dot count!).
+        let src_escape = plan_move(&ws, "src/alpha/sub/mod.py", "src/beta/mod.py", true).unwrap();
+        assert!(
+            edits_of(&src_escape, "src/beta/mod.py").is_empty(),
+            "must not climb through non-package src/: {:?}",
+            edits_of(&src_escape, "src/beta/mod.py")
+        );
+        assert!(
+            src_escape
+                .review
+                .iter()
+                .any(|r| r.file == "src/beta/mod.py" && r.specifier == "..helper"),
+            "{:?}",
+            src_escape.review
+        );
+
+        // 3. Moving `pkg/sub/b.py` to workspace root `top_b.py` guards relative imports cleanly.
+        let root_escape = plan_move(&ws, "pkg/sub/b.py", "top_b.py", true).unwrap();
+        assert!(
+            root_escape
+                .review
+                .iter()
+                .any(|r| r.file == "pkg/__init__.py" && r.reason.contains("the workspace root")),
+            "{:?}",
+            root_escape.review
+        );
+    }
+
+    #[test]
+    fn go_move_same_package_rename_and_cross_package_manual_review() {
+        let (dir, ws) = workspace(&[
+            ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+            (
+                "util/a.go",
+                "package util\n\nfunc init() {}\n\nfunc Helper() int { return shared() }\n",
+            ),
+            (
+                "util/b.go",
+                "package util\n\nfunc shared() int { return 1 }\n",
+            ),
+            ("other/x.go", "package other\n\nfunc X() int { return 2 }\n"),
+            (
+                "cmd/main.go",
+                concat!(
+                    "package main\n\n",
+                    "import \"example.com/app/util\"\n\n",
+                    "func main() { _ = util.Helper() }\n",
+                ),
+            ),
+            (
+                "cmd/side.go",
+                "package main\n\nimport _ \"example.com/app/util\"\n",
+            ),
+        ]);
+
+        // 1. Same-package rename: clean, 0 edits, 0 reviews.
+        let same = plan_move(&ws, "util/a.go", "util/renamed.go", true).unwrap();
+        assert_eq!(same.total_edits(), 0);
+        assert!(same.review.is_empty(), "{:?}", same.review);
+        assert!(same.notes.iter().any(|n| n.contains("same directory")));
+
+        // 2. Cross-package split into empty dir `fresh/a.go`: reports callers, blank init() import,
+        //    sibling ref, and mismatched package clause under `needs_manual_review`.
+        let split = plan_move(&ws, "util/a.go", "fresh/a.go", true).unwrap();
+        assert_eq!(split.total_edits(), 0);
+        assert!(
+            split
+                .review
+                .iter()
+                .any(|r| r.file == "cmd/main.go" && r.reason.contains("uses Helper")),
+            "{:?}",
+            split.review
+        );
+        assert!(
+            split
+                .review
+                .iter()
+                .any(|r| r.file == "cmd/side.go" && r.reason.contains("init()")),
+            "{:?}",
+            split.review
+        );
+        assert!(
+            split
+                .review
+                .iter()
+                .any(|r| r.file == "fresh/a.go" && r.specifier == "package util"),
+            "{:?}",
+            split.review
+        );
+
+        // 3. Moving into a directory with a different resident package flags package mismatch.
+        let into_other = plan_move(&ws, "util/a.go", "other/a.go", true).unwrap();
+        assert_eq!(into_other.total_edits(), 0);
+        assert!(
+            into_other.review.iter().any(|r| r.file == "other/a.go"
+                && r.specifier == "package util"
+                && r.reason.contains("package other")),
+            "{:?}",
+            into_other.review
+        );
+
+        // 4. Without `go.mod`, cross-package move into different resident package STILL reports review.
+        fs::remove_file(dir.path().join("go.mod")).unwrap();
+        let no_mod = plan_move(&ws, "util/a.go", "other/a.go", true).unwrap();
+        assert!(
+            no_mod.review.iter().any(|r| r.file == "other/a.go"
+                && r.specifier == "package util"
+                && r.reason.contains("package other")),
+            "{:?}",
+            no_mod.review
         );
     }
 }

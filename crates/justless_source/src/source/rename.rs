@@ -87,6 +87,406 @@ pub struct RenameReport {
 /// Validates identifier syntax, reserved keywords, symbol uniqueness (never
 /// guesses on ambiguous short names), and scope collisions before reading
 /// candidate files discovered across the entire workspace index.
+/// Synthetic descriptor for a Rust `enum` variant or `struct` named field
+/// resolved via `Enum::Variant` / `Struct::field` when `Index::select` has no
+/// direct entry for the member.
+struct RustMemberTarget {
+    parent_id: usize,
+    owner_name: String,
+    kind: &'static str,
+    old_name: String,
+    qualified: String,
+    def_file: String,
+    def_line: usize,
+    sibling_names: BTreeSet<String>,
+}
+
+fn find_rust_member_in_items(
+    items: &[syn::Item],
+    parent_kind: &str,
+    parent_short: &str,
+    parent_line: usize,
+    member_name: &str,
+    member_line: Option<usize>,
+) -> Option<(usize, BTreeSet<String>)> {
+    for item in items {
+        match item {
+            syn::Item::Enum(en)
+                if parent_kind == "enum"
+                    && RustRenameVisitor::clean_ident(&en.ident) == parent_short
+                    && en.ident.span().start().line == parent_line =>
+            {
+                let mut siblings = BTreeSet::new();
+                let mut found_line = None;
+                for v in &en.variants {
+                    let vname = RustRenameVisitor::clean_ident(&v.ident);
+                    let vline = v.ident.span().start().line;
+                    if vname == member_name && member_line.is_none_or(|l| l == vline) {
+                        found_line = Some(vline);
+                    }
+                    siblings.insert(vname);
+                }
+                if let Some(line) = found_line {
+                    return Some((line, siblings));
+                }
+            }
+            syn::Item::Struct(st)
+                if parent_kind == "struct"
+                    && RustRenameVisitor::clean_ident(&st.ident) == parent_short
+                    && st.ident.span().start().line == parent_line =>
+            {
+                if let syn::Fields::Named(fields) = &st.fields {
+                    let mut siblings = BTreeSet::new();
+                    let mut found_line = None;
+                    for f in &fields.named {
+                        if let Some(ident) = &f.ident {
+                            let fname = RustRenameVisitor::clean_ident(ident);
+                            let fline = ident.span().start().line;
+                            if fname == member_name && member_line.is_none_or(|l| l == fline) {
+                                found_line = Some(fline);
+                            }
+                            siblings.insert(fname);
+                        }
+                    }
+                    if let Some(line) = found_line {
+                        return Some((line, siblings));
+                    }
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content
+                    && let Some(found) = find_rust_member_in_items(
+                        inner,
+                        parent_kind,
+                        parent_short,
+                        parent_line,
+                        member_name,
+                        member_line,
+                    )
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_rust_member_query(
+    workspace: &Workspace,
+    index: &Index,
+    query: &str,
+) -> Option<RustMemberTarget> {
+    let (sym_part, loc_filter) = match query.split_once('@') {
+        Some((s, l)) => (s, Some(l)),
+        None => (query, None),
+    };
+    let (parent_query, member_name) = sym_part.rsplit_once("::")?;
+    if parent_query.is_empty() || member_name.is_empty() {
+        return None;
+    }
+    let (file_filter, line_filter) = match loc_filter {
+        Some(loc) => match loc.rsplit_once(':') {
+            Some((f, l)) if l.parse::<usize>().is_ok() => (Some(f), l.parse::<usize>().ok()),
+            _ => (Some(loc), None),
+        },
+        None => (None, None),
+    };
+    let parent_id = index.select(parent_query).ok()?;
+    let parent_def = &index.definitions[parent_id];
+    if !parent_def.location.file.ends_with(".rs")
+        || !matches!(parent_def.kind.as_str(), "enum" | "struct")
+    {
+        return None;
+    }
+    if let Some(f) = file_filter
+        && parent_def.location.file != f
+    {
+        return None;
+    }
+    let (parent_short, _) = symbol_short_and_scope(&parent_def.qualified);
+    let snap = Snapshot::open(workspace, &parent_def.location.file).ok()?;
+    let ast = justless_syntax::rust_syntax::parse_file(&snap.text).ok()?;
+    let (def_line, sibling_names) = find_rust_member_in_items(
+        &ast.items,
+        &parent_def.kind,
+        parent_short,
+        parent_def.declaration,
+        member_name,
+        line_filter,
+    )?;
+    let kind = if parent_def.kind == "enum" {
+        "variant"
+    } else {
+        "field"
+    };
+    Some(RustMemberTarget {
+        parent_id,
+        owner_name: parent_short.to_owned(),
+        kind,
+        old_name: member_name.to_owned(),
+        qualified: format!("{}::{member_name}", parent_def.qualified),
+        def_file: parent_def.location.file.clone(),
+        def_line,
+        sibling_names,
+    })
+}
+
+fn rust_items_have_competing_field(
+    items: &[syn::Item],
+    owner_name: &str,
+    field_name: &str,
+    in_owner_mod: bool,
+    cur_mod: &mut Vec<String>,
+    owner_scope: Option<&RustTargetScope>,
+) -> bool {
+    for item in items {
+        match item {
+            syn::Item::Struct(st) => {
+                let sname = RustRenameVisitor::clean_ident(&st.ident);
+                let is_target_owner = sname == owner_name
+                    && owner_scope.map_or(in_owner_mod, |scope| cur_mod == &scope.def_mod.path);
+                if !is_target_owner
+                    && let syn::Fields::Named(fields) = &st.fields
+                    && fields.named.iter().any(|f| {
+                        f.ident
+                            .as_ref()
+                            .is_some_and(|id| RustRenameVisitor::clean_ident(id) == field_name)
+                    })
+                {
+                    return true;
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    cur_mod.push(RustRenameVisitor::clean_ident(&m.ident));
+                    let found = rust_items_have_competing_field(
+                        inner,
+                        owner_name,
+                        field_name,
+                        false,
+                        cur_mod,
+                        owner_scope,
+                    );
+                    cur_mod.pop();
+                    if found {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn plan_rust_member_rename(
+    workspace: &Workspace,
+    index: &Index,
+    member: RustMemberTarget,
+    new_name: &str,
+    include_files: Option<&[String]>,
+    root_given: bool,
+) -> Result<RenamePlan> {
+    let old_name = member.old_name.as_str();
+    ensure!(
+        new_name != old_name,
+        "new symbol name `{new_name}` is identical to current name `{old_name}`"
+    );
+    validate_rename_identifier(new_name, true, None)?;
+    ensure!(
+        !member.sibling_names.contains(new_name),
+        "name collision: `{new_name}` already exists on `{}` in {}",
+        member.owner_name,
+        member.def_file
+    );
+
+    let mut candidates = BTreeSet::new();
+    let mut importing_target = BTreeSet::new();
+    candidates.insert(member.def_file.clone());
+    for edge in index.incoming(member.parent_id) {
+        if edge.location.file.ends_with(".rs") {
+            candidates.insert(edge.location.file.clone());
+        }
+        if let Some(from_id) = edge.from
+            && index.definitions[from_id].location.file.ends_with(".rs")
+        {
+            candidates.insert(index.definitions[from_id].location.file.clone());
+        }
+    }
+    let (rust_available_mods, rust_private_use_mods) = discover_rust_reexport_files(
+        workspace,
+        index,
+        member.parent_id,
+        &member.owner_name,
+        &mut candidates,
+        &mut importing_target,
+    );
+    let owner_scope = build_rust_target_scope(
+        index,
+        member.parent_id,
+        &member.owner_name,
+        rust_available_mods,
+        rust_private_use_mods,
+    );
+    let parent_def = &index.definitions[member.parent_id];
+    let crate_name = owner_scope
+        .as_ref()
+        .map(|s| s.crate_name.as_str())
+        .unwrap_or_else(|| parent_def.qualified.split("::").next().unwrap_or(""));
+    let def_crate_prefix = owner_scope
+        .as_ref()
+        .map(|s| s.def_crate_prefix.as_str())
+        .unwrap_or_else(|| rust_crate_root_prefix(&member.def_file));
+    let crate_root_mod = owner_scope
+        .as_ref()
+        .map(|s| s.crate_root_mod.clone())
+        .unwrap_or_else(|| rust_crate_root_mod(&member.def_file, crate_name));
+    for rs_file in index.files.keys() {
+        if !rs_file.ends_with(".rs") || candidates.contains(rs_file) {
+            continue;
+        }
+        if !rust_same_crate_file(rs_file, crate_name, def_crate_prefix, &crate_root_mod) {
+            continue;
+        }
+        if let Ok(snap) = Snapshot::open(workspace, rs_file)
+            && contains_ident_word(&snap.text, old_name)
+        {
+            candidates.insert(rs_file.clone());
+        }
+    }
+
+    if let Some(filters) = include_files {
+        let mut normalized = Vec::with_capacity(filters.len());
+        for raw in filters {
+            normalized.push(normalize_rename_filter(workspace, raw, root_given)?);
+        }
+        let whole_workspace = normalized
+            .iter()
+            .any(|entry| matches!(entry, RenameFilter::WholeWorkspace));
+        if !whole_workspace {
+            candidates.retain(|file| {
+                normalized.iter().any(|entry| match entry {
+                    RenameFilter::WholeWorkspace => true,
+                    RenameFilter::Path(prefix) => {
+                        file == prefix
+                            || file
+                                .strip_prefix(prefix.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    }
+                })
+            });
+        }
+        for entry in &normalized {
+            let RenameFilter::Path(path_str) = entry else {
+                continue;
+            };
+            if workspace
+                .source_path(path_str)
+                .is_ok_and(|path| path.is_file())
+            {
+                ensure!(
+                    path_str.ends_with(".rs"),
+                    "--file `{path_str}` is not in the same language family as `{}` ({})",
+                    member.qualified,
+                    member.def_file
+                );
+                candidates.insert(path_str.clone());
+            }
+        }
+    }
+
+    ensure!(
+        !candidates.is_empty(),
+        "no workspace files matched for renaming `{}`",
+        member.qualified
+    );
+
+    let has_competing_field = member.kind == "field"
+        && index.files.keys().any(|rs_file| {
+            if !rs_file.ends_with(".rs") {
+                return false;
+            }
+            let Ok(snap) = Snapshot::open(workspace, rs_file) else {
+                return false;
+            };
+            if !snap.text.contains("struct") || !contains_ident_word(&snap.text, old_name) {
+                return false;
+            }
+            let Ok(ast) = justless_syntax::rust_syntax::parse_file(&snap.text) else {
+                return false;
+            };
+            let mut cur_mod = rust_file_mod_in_crate(rs_file, crate_name);
+            rust_items_have_competing_field(
+                &ast.items,
+                &member.owner_name,
+                old_name,
+                rs_file == &member.def_file,
+                &mut cur_mod,
+                owner_scope.as_ref(),
+            )
+        });
+
+    let empty_impls = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut saw_definition_file = false;
+    for file in &candidates {
+        let snap = Snapshot::open(workspace, file)
+            .with_context(|| format!("failed to open {file} while planning rename"))?;
+        let raw_spans = find_rust_identifier_spans(
+            index,
+            file,
+            &snap.text,
+            old_name,
+            new_name,
+            member.kind,
+            Some(&member.owner_name),
+            Some(RustAssocKind::Inherent),
+            has_competing_field,
+            None,
+            owner_scope.as_ref(),
+            &empty_impls,
+        )?;
+        if raw_spans.is_empty() {
+            continue;
+        }
+        if file == &member.def_file {
+            saw_definition_file = true;
+        }
+        let replacements = raw_spans
+            .into_iter()
+            .map(|(bytes, custom)| make_rename_span(&snap, bytes, custom))
+            .collect();
+        files.push(FileRename {
+            path: file.clone(),
+            revision: snap.revision,
+            replacements,
+        });
+    }
+
+    ensure!(
+        !files.is_empty(),
+        "no AST identifier occurrences of `{old_name}` found to rename"
+    );
+    if candidates.contains(&member.def_file) {
+        ensure!(
+            saw_definition_file,
+            "could not locate identifier `{old_name}` in definition file {}",
+            member.def_file
+        );
+    }
+    Ok(RenamePlan {
+        qualified: member.qualified,
+        old_name: member.old_name,
+        new_name: new_name.to_owned(),
+        kind: member.kind.to_owned(),
+        definition_file: member.def_file,
+        definition_line: member.def_line,
+        files,
+    })
+}
+
 pub fn plan_symbol_rename(
     workspace: &Workspace,
     index: &Index,
@@ -97,7 +497,22 @@ pub fn plan_symbol_rename(
 ) -> Result<RenamePlan> {
     let query = symbol_query.trim();
     ensure!(!query.is_empty(), "symbol query must not be empty");
-    let target_id = index.select(query)?;
+    let target_id = match index.select(query) {
+        Ok(id) => id,
+        Err(orig_err) => {
+            if let Some(member) = resolve_rust_member_query(workspace, index, query) {
+                return plan_rust_member_rename(
+                    workspace,
+                    index,
+                    member,
+                    new_name,
+                    include_files,
+                    root_given,
+                );
+            }
+            return Err(orig_err);
+        }
+    };
     let def = &index.definitions[target_id];
     ensure!(
         !matches!(def.kind.as_str(), "file" | "route"),
@@ -192,6 +607,7 @@ pub fn plan_symbol_rename(
         new_name,
         &discovery.candidates,
         &discovery.importing_target,
+        &discovery.polyglot_sources,
         discovery.go_package.as_deref(),
     )?;
 
@@ -445,7 +861,7 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
             .collect();
         spans.sort_by_key(|(range, _)| (range.start, range.end));
         let is_rust = file_rename.path.ends_with(".rs");
-        for (idx, (span, _)) in spans.iter().enumerate() {
+        for (idx, (span, custom)) in spans.iter().enumerate() {
             ensure!(
                 span.start < span.end
                     && span.end <= snap.text.len()
@@ -464,7 +880,10 @@ pub fn apply_symbol_rename(workspace: &Workspace, plan: &RenamePlan) -> Result<R
             }
             let current = &snap.text[(*span).clone()];
             let matches_old = current == plan.old_name
-                || (is_rust && current.strip_prefix("r#") == Some(plan.old_name.as_str()));
+                || (is_rust && current.strip_prefix("r#") == Some(plan.old_name.as_str()))
+                || (is_rust
+                    && custom.is_some()
+                    && is_rust_shorthand_field_pat(current, &plan.old_name));
             ensure!(
                 matches_old,
                 "span {:?} in {} holds `{current}` instead of `{}`; rename aborted with 0 files modified",
@@ -687,6 +1106,29 @@ pub fn write_rename_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `text` is a Rust struct-pattern shorthand binding for `old_name`,
+/// optionally preceded by `ref` and/or `mut` (e.g. `bar`, `mut bar`, `ref bar`,
+/// `ref mut bar`, or `r#type`).
+fn is_rust_shorthand_field_pat(text: &str, old_name: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let Some(mut cur) = parts.next() else {
+        return false;
+    };
+    if cur == "ref" {
+        let Some(next) = parts.next() else {
+            return false;
+        };
+        cur = next;
+    }
+    if cur == "mut" {
+        let Some(next) = parts.next() else {
+            return false;
+        };
+        cur = next;
+    }
+    parts.next().is_none() && (cur == old_name || cur.strip_prefix("r#") == Some(old_name))
 }
 
 fn symbol_short_and_scope(qualified: &str) -> (&str, Option<&str>) {
@@ -1429,6 +1871,53 @@ impl JsTsConfig {
         }
         false
     }
+
+    /// Whether the static prefix of a dynamic template-literal import (before
+    /// `${...}`) could expand through a configured `paths` alias or `baseUrl`
+    /// into a path reaching `target`.
+    pub fn alias_prefix_could_match(&self, prefix: &str, target: &str) -> bool {
+        if prefix.is_empty() || prefix.starts_with('.') {
+            return false;
+        }
+        let base = self.base_url.as_deref().unwrap_or("");
+        for (pfx, sfx_opt, targets) in &self.paths {
+            let Some(_) = sfx_opt else { continue };
+            let rest_opt = if let Some(rest) = prefix.strip_prefix(pfx.as_str()) {
+                Some(rest)
+            } else if pfx.starts_with(prefix) {
+                Some("")
+            } else {
+                None
+            };
+            let Some(rest) = rest_opt else { continue };
+            for t in targets {
+                let Some((t_pre, _)) = t.split_once('*') else {
+                    continue;
+                };
+                let Some(norm_pre) = normalize_alias_prefix(base, t_pre) else {
+                    continue;
+                };
+                let expected = format!("{norm_pre}{rest}");
+                if target.starts_with(&expected) {
+                    return true;
+                }
+            }
+        }
+        if let Some(base_dir) = &self.base_url
+            && !prefix.starts_with('@')
+            && (prefix.contains('/') || !base_dir.is_empty())
+        {
+            let expanded = if base_dir.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{base_dir}/{prefix}")
+            };
+            if target.starts_with(&expanded) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1828,13 +2317,10 @@ fn polyglot_file_import_status(
                                                             })
                                                     {
                                                         has_named_old = true;
-                                                        let aliased_other = spec
+                                                        if spec
                                                             .child_by_field_name("alias")
-                                                            .is_some_and(|a| {
-                                                                node_text(a, parse_input)
-                                                                    != old_name
-                                                            });
-                                                        if !aliased_other {
+                                                            .is_none()
+                                                        {
                                                             has_unaliased_old = true;
                                                         }
                                                     }
@@ -1873,11 +2359,7 @@ fn polyglot_file_import_status(
                                             })
                                         {
                                             status.relevant = true;
-                                            let aliased_other =
-                                                spec.child_by_field_name("alias").is_some_and(
-                                                    |a| node_text(a, parse_input) != old_name,
-                                                );
-                                            if !aliased_other {
+                                            if spec.child_by_field_name("alias").is_none() {
                                                 status.reexports = true;
                                             }
                                         }
@@ -1896,13 +2378,9 @@ fn polyglot_file_import_status(
                                         && spec
                                             .child_by_field_name("name")
                                             .is_some_and(|n| node_text(n, parse_input) == old_name)
+                                        && spec.child_by_field_name("alias").is_none()
                                     {
-                                        let aliased_other = spec
-                                            .child_by_field_name("alias")
-                                            .is_some_and(|a| node_text(a, parse_input) != old_name);
-                                        if !aliased_other {
-                                            js_local_reexport = true;
-                                        }
+                                        js_local_reexport = true;
                                     }
                                 }
                             }
@@ -2006,10 +2484,10 @@ fn polyglot_file_import_status(
                             wildcard = true;
                             continue;
                         }
-                        let (imported_name, alias) = py_import_names(child, parse_input);
+                        let (imported_name, _alias) = py_import_names(child, parse_input);
                         if imported_name == old_name {
                             named_old = true;
-                            if alias == old_name {
+                            if child.kind() != "aliased_import" {
                                 unaliased_old = true;
                             }
                         }
@@ -3696,6 +4174,7 @@ fn check_rename_collisions(
     new_name: &str,
     candidate_files: &BTreeSet<String>,
     importing_target: &BTreeSet<String>,
+    polyglot_sources: &BTreeSet<String>,
     go_package: Option<&str>,
 ) -> Result<()> {
     let def = &index.definitions[target_id];
@@ -3755,7 +4234,16 @@ fn check_rename_collisions(
             } else {
                 other_scope == Some(other.location.file.as_str())
             };
-            if file_level {
+            let aliasable_polyglot_consumer = !other.location.file.ends_with(".rs")
+                && !polyglot_sources.contains(&other.location.file)
+                && matches!(
+                    index
+                        .grammar(&other.location.file)
+                        .or_else(|| Grammar::for_file(&other.location.file))
+                        .map(Grammar::family),
+                    Some(Grammar::JavaScript | Grammar::Python)
+                );
+            if file_level && !aliasable_polyglot_consumer {
                 bail!(
                     "name collision: `{new_name}` is already defined at {} and would conflict with renamed import in {}",
                     other.location,
@@ -4023,6 +4511,8 @@ fn collect_rust_trait_impl_items(
     items: &[syn::Item],
     owner: &str,
     old_name: &str,
+    file_crate: &str,
+    file_crate_root_mod: &[String],
     cur_mod: &mut Vec<String>,
     assoc_scope: Option<&RustTargetScope>,
     skip_trait_impls: bool,
@@ -4036,7 +4526,7 @@ fn collect_rust_trait_impl_items(
     let competing_here = skip_trait_impls
         || assoc_scope.is_some_and(|scope| {
             let cur_id = RustModId {
-                crate_name: scope.crate_name.clone(),
+                crate_name: file_crate.to_owned(),
                 path: cur_mod.clone(),
             };
             scope.competing_mods.contains(&cur_id)
@@ -4055,9 +4545,9 @@ fn collect_rust_trait_impl_items(
                     && !u.is_renamed
                     && u.leaf.as_deref() == Some(owner)
                     && resolve_rust_use_mod(
-                        &scope.crate_name,
+                        file_crate,
                         &u.current_mod,
-                        &scope.crate_root_mod,
+                        file_crate_root_mod,
                         &scope.known_crates,
                         &u.prefix,
                     )
@@ -4070,6 +4560,13 @@ fn collect_rust_trait_impl_items(
                 let Some(ty_name) = rust_type_tail_ident(&imp.self_ty) else {
                     continue;
                 };
+                if imp
+                    .generics
+                    .type_params()
+                    .any(|tp| RustRenameVisitor::clean_ident(&tp.ident) == ty_name)
+                {
+                    continue;
+                }
                 if let Some((_, trait_path, _)) = &imp.trait_ {
                     if !competing_here
                         && trait_path
@@ -4086,9 +4583,9 @@ fn collect_rust_trait_impl_items(
                                     .map(|seg| RustRenameVisitor::clean_ident(&seg.ident))
                                     .collect();
                                 resolve_rust_use_mod(
-                                    &scope.crate_name,
+                                    file_crate,
                                     cur_mod,
-                                    &scope.crate_root_mod,
+                                    file_crate_root_mod,
                                     &scope.known_crates,
                                     &prefix,
                                 )
@@ -4126,6 +4623,8 @@ fn collect_rust_trait_impl_items(
                         inner,
                         owner,
                         old_name,
+                        file_crate,
+                        file_crate_root_mod,
                         cur_mod,
                         assoc_scope,
                         child_skip,
@@ -4143,10 +4642,11 @@ fn collect_rust_trait_impl_items(
     found_trait_impl
 }
 
-/// Pre-collects same-crate `(trait_impl_types, trait_impl_files)` for a Rust
-/// trait associated item rename, subtracting every type with an inherent item
-/// of the same name across same-crate `.rs` files so inherent calls like
-/// `s.load()` or `S::load(s)` are never silently redirected to the trait.
+/// Pre-collects workspace `(trait_impl_types, trait_impl_files)` for a Rust
+/// trait associated item rename (including integration tests and downstream
+/// crates implementing the trait), subtracting every type with an inherent item
+/// of the same name so inherent calls like `s.load()` or `S::load(s)` are
+/// never silently redirected to the trait.
 fn collect_workspace_rust_trait_impl_types(
     workspace: &Workspace,
     index: &Index,
@@ -4174,28 +4674,54 @@ fn collect_workspace_rust_trait_impl_types(
         if !file.ends_with(".rs") {
             continue;
         }
-        if file != def_file
-            && !rust_same_crate_file(file, crate_name, def_crate_prefix, &crate_root_mod)
-        {
-            continue;
-        }
+        let same_crate = file == def_file
+            || rust_same_crate_file(file, crate_name, def_crate_prefix, &crate_root_mod);
         let Ok(snap) = Snapshot::open(workspace, file) else {
             continue;
         };
-        if !snap.text.contains("impl")
-            || (!contains_ident_word(&snap.text, owner)
-                && !contains_ident_word(&snap.text, old_name))
-        {
+        if !snap.text.contains("impl") {
+            continue;
+        }
+        if same_crate {
+            if !contains_ident_word(&snap.text, owner) && !contains_ident_word(&snap.text, old_name)
+            {
+                continue;
+            }
+        } else if !contains_ident_word(&snap.text, owner) {
             continue;
         }
         let Ok(ast) = justless_syntax::rust_syntax::parse_file(&snap.text) else {
             continue;
         };
-        let mut cur_mod = rust_file_mod_in_crate(file, crate_name);
+        let (file_crate, file_crate_root_mod, mut cur_mod) = if same_crate {
+            (
+                crate_name.to_owned(),
+                crate_root_mod.clone(),
+                rust_file_mod_in_crate(file, crate_name),
+            )
+        } else if let Some(scope) = assoc_scope {
+            let (fc, _, froot, fmod) = rust_file_crate_info(
+                index,
+                Some(&ast),
+                file,
+                &scope.crate_name,
+                &scope.crate_root_mod,
+                &scope.crate_by_prefix,
+            );
+            (fc, froot, fmod)
+        } else {
+            (
+                crate_name.to_owned(),
+                crate_root_mod.clone(),
+                rust_file_mod_in_crate(file, crate_name),
+            )
+        };
         if collect_rust_trait_impl_items(
             &ast.items,
             owner,
             old_name,
+            &file_crate,
+            &file_crate_root_mod,
             &mut cur_mod,
             assoc_scope,
             false,
@@ -4565,6 +5091,9 @@ struct RustScopeFrame {
     /// glob-imported modules across file boundaries.
     glob_mods: Vec<RustModId>,
     bare_binding: RustBareBinding,
+    /// For `def_kind == "variant"`, whether bare `old_name` is imported in
+    /// this scope from the target enum (`use Enum::Variant` or `use Enum::*`).
+    bare_variant_binding: RustBareBinding,
     has_unknown_glob: bool,
 }
 
@@ -4596,6 +5125,8 @@ struct RustRenameVisitor<'a> {
     item_shadows: Vec<(bool, bool)>,
     in_block: bool,
     in_matching_owner: bool,
+    in_matching_struct_expr: bool,
+    in_matching_struct_pat: bool,
     assoc_owner_matches: bool,
     in_match_pat: bool,
     /// The fields of the owner struct when this file defines it once, by name
@@ -4999,6 +5530,36 @@ impl<'a> RustRenameVisitor<'a> {
                 };
                 self.classify_type(self.owner_fields.get(&key)?)
             }
+            // Unit struct value (`let t = TestUser;`), qualified unit struct
+            // (`let t = m::Foo;`), or local alias (`let r = &t;`).
+            syn::Expr::Path(ep) if ep.qself.is_none() => {
+                if let Some(ident) = ep.path.get_ident() {
+                    if ident == "self" {
+                        return Some(if self.in_matching_owner {
+                            RustLocalType::BoundToOwner
+                        } else {
+                            RustLocalType::Named("<other-self>".to_owned())
+                        });
+                    }
+                    let local = Self::clean_ident(ident);
+                    if let Some((_, ty)) = self.locals[self.locals_floor..]
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| *n == local)
+                    {
+                        return ty.clone();
+                    }
+                }
+                let last = ep.path.segments.last()?;
+                let name = Self::clean_ident(&last.ident);
+                if self.path_matches_owner(&ep.path)
+                    || (self.assoc_kind == Some(RustAssocKind::Trait)
+                        && self.trait_impl_types.contains(&name))
+                {
+                    return Some(RustLocalType::BoundToOwner);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -5025,15 +5586,20 @@ impl<'a> RustRenameVisitor<'a> {
                 };
             }
             syn::Expr::Path(ep) if ep.qself.is_none() => {
-                let Some(ident) = ep.path.get_ident() else {
-                    return ReceiverMatch::Unknown;
-                };
-                let name = Self::clean_ident(ident);
-                self.locals[self.locals_floor..]
-                    .iter()
-                    .rev()
-                    .find(|(local, _)| *local == name)
-                    .and_then(|(_, ty)| ty.clone())
+                if let Some(ident) = ep.path.get_ident() {
+                    let name = Self::clean_ident(ident);
+                    if let Some((_, ty)) = self.locals[self.locals_floor..]
+                        .iter()
+                        .rev()
+                        .find(|(local, _)| *local == name)
+                    {
+                        ty.clone()
+                    } else {
+                        self.classify_expr(expr)
+                    }
+                } else {
+                    self.classify_expr(expr)
+                }
             }
             _ => self.classify_expr(expr),
         };
@@ -5094,6 +5660,134 @@ impl<'a> RustRenameVisitor<'a> {
             let replacement = format!("{slice}: {}", self.new_name);
             self.record_ident_with(ident, Some(replacement));
         }
+    }
+
+    /// Expands struct-literal field shorthand `Foo { bar }` -> `Foo { new_bar: bar }`
+    /// when renaming a struct field so the local variable `bar` stays untouched.
+    fn record_shorthand_field_name(&mut self, ident: &syn::Ident) {
+        let ident_text = ident.to_string();
+        let clean = ident_text.strip_prefix("r#").unwrap_or(&ident_text);
+        if clean != self.old_name {
+            return;
+        }
+        let raw = ident.span().byte_range();
+        let start = raw.start + self.offset;
+        let end = raw.end + self.offset;
+        if let Some(slice) = self.text.get(start..end) {
+            let replacement = format!("{}: {slice}", self.new_name);
+            self.record_ident_with(ident, Some(replacement));
+        }
+    }
+
+    /// Expands struct-pattern shorthand `Foo { bar }` / `Foo { ref mut bar }` ->
+    /// `Foo { new_bar: bar }` / `Foo { new_bar: ref mut bar }` when renaming a
+    /// struct field so the bound local `bar` stays untouched.
+    fn record_shorthand_field_pat_name(&mut self, ident: &syn::Ident, pat: &syn::Pat) {
+        let ident_text = ident.to_string();
+        let clean = ident_text.strip_prefix("r#").unwrap_or(&ident_text);
+        if clean != self.old_name {
+            return;
+        }
+        if self.require_raw && !ident_text.starts_with("r#") {
+            return;
+        }
+        let ident_range = ident.span().byte_range();
+        let pat_start = if let syn::Pat::Ident(pi) = pat {
+            pi.by_ref
+                .as_ref()
+                .map(|r| r.span.byte_range().start)
+                .or_else(|| pi.mutability.as_ref().map(|m| m.span.byte_range().start))
+                .unwrap_or(ident_range.start)
+        } else {
+            ident_range.start
+        };
+        let start = pat_start + self.offset;
+        let end = ident_range.end + self.offset;
+        if let Some(slice) = self.text.get(start..end)
+            && is_rust_shorthand_field_pat(slice, self.old_name)
+        {
+            self.spans
+                .push((start..end, Some(format!("{}: {slice}", self.new_name))));
+        }
+    }
+
+    fn bare_variant_allowed(&mut self, ident: &syn::Ident) -> bool {
+        if Self::clean_ident(ident) != self.old_name {
+            return false;
+        }
+        if self.owner_name.is_none() {
+            return true;
+        }
+        match self
+            .scope_frames
+            .last()
+            .map_or(RustBareBinding::Other, |f| f.bare_variant_binding)
+        {
+            RustBareBinding::Target => true,
+            RustBareBinding::Other | RustBareBinding::Unknown => false,
+            RustBareBinding::Ambiguous => {
+                if self.error.is_none() {
+                    let raw = ident.span().byte_range();
+                    let line = syntax_check::line_column(self.text, raw.start + self.offset).0;
+                    self.error = Some(anyhow::anyhow!(
+                        "ambiguous enum variant `{}` in {}:{line}: qualify with `{}::{}` before renaming",
+                        self.old_name,
+                        self.file,
+                        self.owner_name.unwrap_or("Enum"),
+                        self.old_name,
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    fn use_prefix_matches_owner_enum(&self, leading_colon: bool, prefix: &[String]) -> bool {
+        let Some(owner) = self.owner_name else {
+            return true;
+        };
+        if prefix.last().map(String::as_str) != Some(owner) {
+            return false;
+        }
+        let Some(scope) = self.assoc_scope else {
+            return true;
+        };
+        if prefix.len() == 1 && !leading_colon {
+            return match self
+                .scope_frames
+                .last()
+                .map_or(RustBareBinding::Unknown, |f| f.bare_binding)
+            {
+                RustBareBinding::Target => true,
+                RustBareBinding::Other | RustBareBinding::Ambiguous => false,
+                RustBareBinding::Unknown => !scope.has_competing(),
+            };
+        }
+        let empty = BTreeMap::new();
+        let (bindings, glob_bindings, glob_mods, has_unknown_glob) = self
+            .scope_frames
+            .last()
+            .map_or((&empty, &empty, &[][..], false), |f| {
+                (
+                    &f.mod_bindings,
+                    &f.glob_mod_bindings,
+                    f.glob_mods.as_slice(),
+                    f.has_unknown_glob,
+                )
+            });
+        matches!(
+            self.classify_prefix_with_bindings_in(
+                scope,
+                leading_colon,
+                &prefix[..prefix.len() - 1],
+                bindings,
+                glob_bindings,
+                glob_mods,
+                has_unknown_glob,
+                None,
+            ),
+            RustModMatch::Target
+        )
     }
 
     fn current_mod_id(&self) -> RustModId {
@@ -5908,7 +6602,7 @@ impl<'a> RustRenameVisitor<'a> {
                 (true, false) => RustBareBinding::Target,
                 (false, true) => RustBareBinding::Other,
                 (false, false) => {
-                    if let Some(p) = parent {
+                    if let Some(ref p) = parent {
                         p.bare_binding
                     } else if !self.file_crate.is_empty() && scope.available_mods.contains(&from) {
                         RustBareBinding::Target
@@ -5918,12 +6612,147 @@ impl<'a> RustRenameVisitor<'a> {
                 }
             }
         };
+        let bare_variant_binding = if self.def_kind == "variant"
+            && let Some(owner) = self.owner_name
+        {
+            let mut v_exp_t = false;
+            let mut v_exp_o = false;
+            let mut v_glob_t = false;
+            let mut v_glob_o = false;
+            let classify_enum_prefix = |leading_colon: bool, pfx: &[String]| -> RustModMatch {
+                if pfx.last().map(String::as_str) != Some(owner) {
+                    return RustModMatch::Other;
+                }
+                if pfx.len() == 1 && !leading_colon {
+                    return match bare_binding {
+                        RustBareBinding::Target => RustModMatch::Target,
+                        RustBareBinding::Other => RustModMatch::Other,
+                        RustBareBinding::Ambiguous => RustModMatch::Ambiguous,
+                        RustBareBinding::Unknown => {
+                            if scope.has_competing() {
+                                RustModMatch::Ambiguous
+                            } else {
+                                RustModMatch::Target
+                            }
+                        }
+                    };
+                }
+                self.classify_prefix_with_bindings_in(
+                    scope,
+                    leading_colon,
+                    &pfx[..pfx.len() - 1],
+                    &mod_bindings,
+                    &glob_mod_bindings,
+                    &glob_mods,
+                    false,
+                    cur_bindings,
+                )
+            };
+            for item in items {
+                if let syn::Item::Use(u) = item {
+                    let leading_colon = u.leading_colon.is_some();
+                    let mut prefix = Vec::new();
+                    Self::visit_use_leaves(&u.tree, &mut prefix, &mut |pfx, leaf| match leaf {
+                        syn::UseTree::Name(name)
+                            if Self::clean_ident(&name.ident) == self.old_name =>
+                        {
+                            match classify_enum_prefix(leading_colon, pfx) {
+                                RustModMatch::Target => v_exp_t = true,
+                                RustModMatch::Other => v_exp_o = true,
+                                RustModMatch::Ambiguous => {
+                                    v_exp_t = true;
+                                    v_exp_o = true;
+                                }
+                            }
+                        }
+                        syn::UseTree::Rename(rename)
+                            if Self::clean_ident(&rename.rename) == self.old_name =>
+                        {
+                            let orig = Self::clean_ident(&rename.ident);
+                            if orig == self.old_name {
+                                match classify_enum_prefix(leading_colon, pfx) {
+                                    RustModMatch::Target => v_exp_t = true,
+                                    RustModMatch::Other => v_exp_o = true,
+                                    RustModMatch::Ambiguous => {
+                                        v_exp_t = true;
+                                        v_exp_o = true;
+                                    }
+                                }
+                            } else {
+                                v_exp_o = true;
+                            }
+                        }
+                        syn::UseTree::Glob(_) => {
+                            if pfx.last().map(String::as_str) == Some(owner) {
+                                match classify_enum_prefix(leading_colon, pfx) {
+                                    RustModMatch::Target => v_glob_t = true,
+                                    RustModMatch::Other => v_glob_o = true,
+                                    RustModMatch::Ambiguous => {
+                                        v_glob_t = true;
+                                        v_glob_o = true;
+                                    }
+                                }
+                            } else if let Some(m) = self.resolve_prefix_path_with(
+                                leading_colon,
+                                pfx,
+                                &mod_bindings,
+                                &glob_mod_bindings,
+                                scope,
+                                cur_bindings,
+                            ) && let Some(anc) = self.ancestor_mod_frame(&m)
+                            {
+                                match anc.bare_variant_binding {
+                                    RustBareBinding::Target => v_glob_t = true,
+                                    RustBareBinding::Other => {}
+                                    RustBareBinding::Ambiguous => {
+                                        v_glob_t = true;
+                                        v_glob_o = true;
+                                    }
+                                    RustBareBinding::Unknown => {}
+                                }
+                            } else if pfx
+                                .last()
+                                .is_some_and(|s| s.starts_with(char::is_uppercase))
+                            {
+                                // Glob from another enum could bring a same-named variant.
+                                v_glob_o = true;
+                            }
+                        }
+                        _ => {}
+                    });
+                } else if let Some((ident, item_kind)) = Self::item_name_and_kind(item)
+                    && Self::clean_ident(ident) == self.old_name
+                    && matches!(item_kind, "function" | "constant" | "static" | "struct")
+                {
+                    v_exp_o = true;
+                }
+            }
+            if v_exp_t && v_exp_o {
+                RustBareBinding::Ambiguous
+            } else if v_exp_t {
+                RustBareBinding::Target
+            } else if v_exp_o {
+                RustBareBinding::Other
+            } else {
+                match (v_glob_t, v_glob_o) {
+                    (true, true) => RustBareBinding::Ambiguous,
+                    (true, false) => RustBareBinding::Target,
+                    (false, true) => RustBareBinding::Other,
+                    (false, false) => parent
+                        .as_ref()
+                        .map_or(RustBareBinding::Other, |p| p.bare_variant_binding),
+                }
+            }
+        } else {
+            RustBareBinding::Other
+        };
         self.scope_frames.push(RustScopeFrame {
             mod_path: (!is_block).then_some(from),
             mod_bindings,
             glob_mod_bindings,
             glob_mods,
             bare_binding,
+            bare_variant_binding,
             has_unknown_glob,
         });
     }
@@ -6088,8 +6917,14 @@ impl<'a> RustRenameVisitor<'a> {
             }
         };
         if match_terminal {
-            let allowed = if self.is_associated_item() || self.def_kind == "variant" {
+            let allowed = if self.is_associated_item() {
                 true
+            } else if self.def_kind == "variant" {
+                if bare {
+                    self.bare_variant_allowed(&last.ident)
+                } else {
+                    self.path_prefix_matches_owner(path, n - 1)
+                }
             } else if bare {
                 self.bare_target_allowed(&last.ident)
             } else {
@@ -6143,7 +6978,9 @@ impl<'a> RustRenameVisitor<'a> {
                     && !self.is_associated_item()
                     && (!(self.is_module() || self.def_kind == "enum") || !matched_parent_mod)
                 {
-                    let allowed = if prefix.is_empty() && !leading_colon {
+                    let allowed = if self.def_kind == "variant" {
+                        self.use_prefix_matches_owner_enum(leading_colon, prefix)
+                    } else if prefix.is_empty() && !leading_colon {
                         self.bare_target_allowed(&name.ident)
                     } else {
                         self.qualified_target_allowed(leading_colon, prefix, &name.ident)
@@ -6161,7 +6998,9 @@ impl<'a> RustRenameVisitor<'a> {
                     && !self.is_associated_item()
                     && (!(self.is_module() || self.def_kind == "enum") || !matched_parent_mod)
                 {
-                    let allowed = if prefix.is_empty() && !leading_colon {
+                    let allowed = if self.def_kind == "variant" {
+                        self.use_prefix_matches_owner_enum(leading_colon, prefix)
+                    } else if prefix.is_empty() && !leading_colon {
                         self.bare_target_allowed(&rename.ident)
                     } else {
                         self.qualified_target_allowed(leading_colon, prefix, &rename.ident)
@@ -6286,9 +7125,20 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         if self.def_kind == "struct" && self.in_target_def_mod() {
             self.record_ident(&node.ident);
         }
+        let matches_owner = self.is_field()
+            && self
+                .owner_name
+                .is_none_or(|owner| Self::clean_ident(&node.ident) == owner)
+            && self.assoc_scope.is_none_or(|scope| {
+                !self.in_block
+                    && self.in_scope_crate(scope)
+                    && self.current_mod == scope.def_mod.path
+            });
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
         self.visit_generics(&node.generics);
         self.visit_fields(&node.fields);
+        self.in_matching_owner = prev_owner;
         self.locals_floor = prev_floor;
     }
 
@@ -6297,11 +7147,22 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         if self.def_kind == "enum" && self.in_target_def_mod() {
             self.record_ident(&node.ident);
         }
+        let matches_owner = self.def_kind == "variant"
+            && self
+                .owner_name
+                .is_none_or(|owner| Self::clean_ident(&node.ident) == owner)
+            && self.assoc_scope.is_none_or(|scope| {
+                !self.in_block
+                    && self.in_scope_crate(scope)
+                    && self.current_mod == scope.def_mod.path
+            });
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
+        let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
         self.visit_generics(&node.generics);
         for variant in &node.variants {
             self.visit_variant(variant);
         }
+        self.in_matching_owner = prev_owner;
         self.locals_floor = prev_floor;
     }
 
@@ -6422,22 +7283,26 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let matches_owner = match self.assoc_kind {
-            Some(RustAssocKind::Inherent) => {
-                node.trait_.is_none() && self.type_matches_owner(&node.self_ty)
+        let matches_owner = if self.is_field() || self.def_kind == "variant" {
+            self.type_matches_owner(&node.self_ty)
+        } else {
+            match self.assoc_kind {
+                Some(RustAssocKind::Inherent) => {
+                    node.trait_.is_none() && self.type_matches_owner(&node.self_ty)
+                }
+                Some(RustAssocKind::Trait) => node
+                    .trait_
+                    .as_ref()
+                    .is_some_and(|(_, path, _)| self.path_matches_owner(path)),
+                None => self.owner_name.is_none_or(|owner| {
+                    rust_type_tail_ident(&node.self_ty).as_deref() == Some(owner)
+                        || node
+                            .trait_
+                            .as_ref()
+                            .and_then(|(_, path, _)| path.segments.last())
+                            .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner)
+                }),
             }
-            Some(RustAssocKind::Trait) => node
-                .trait_
-                .as_ref()
-                .is_some_and(|(_, path, _)| self.path_matches_owner(path)),
-            None => self.owner_name.is_none_or(|owner| {
-                rust_type_tail_ident(&node.self_ty).as_deref() == Some(owner)
-                    || node
-                        .trait_
-                        .as_ref()
-                        .and_then(|(_, path, _)| path.segments.last())
-                        .is_some_and(|seg| Self::clean_ident(&seg.ident) == owner)
-            }),
         };
         let prev_floor = std::mem::replace(&mut self.locals_floor, self.locals.len());
         let prev_owner = std::mem::replace(&mut self.in_matching_owner, matches_owner);
@@ -6532,6 +7397,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     fn visit_field(&mut self, node: &'ast syn::Field) {
         self.visit_visibility(&node.vis);
         if self.is_field()
+            && (self.owner_name.is_none() || self.in_matching_owner)
             && let Some(ident) = &node.ident
         {
             self.record_ident(ident);
@@ -6540,7 +7406,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     }
 
     fn visit_variant(&mut self, node: &'ast syn::Variant) {
-        if self.def_kind == "variant" {
+        if self.def_kind == "variant" && (self.owner_name.is_none() || self.in_matching_owner) {
             self.record_ident(&node.ident);
         }
         self.visit_fields(&node.fields);
@@ -6550,8 +7416,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     }
 
     fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        let struct_matches = self.owner_name.is_none() || self.in_matching_struct_expr;
         if node.colon_token.is_some() {
             if self.is_field()
+                && struct_matches
                 && let syn::Member::Named(ident) = &node.member
             {
                 self.record_ident(ident);
@@ -6559,12 +7427,18 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.visit_expr(&node.expr);
         } else if let syn::Member::Named(ident) = &node.member {
             if self.is_field() {
-                self.record_ident(ident);
+                if struct_matches {
+                    self.record_shorthand_field_name(ident);
+                }
             } else if matches!(
                 self.def_kind,
-                "constant" | "static" | "function" | "struct" | "type" | "variant"
+                "constant" | "static" | "function" | "struct" | "type" | "variant" | "local"
             ) && !self.is_value_shadowed()
-                && (self.def_kind == "variant" || self.bare_target_allowed(ident))
+                && if self.def_kind == "variant" {
+                    self.bare_variant_allowed(ident)
+                } else {
+                    self.bare_target_allowed(ident)
+                }
             {
                 self.record_shorthand_field_value(ident);
             }
@@ -6572,8 +7446,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
     }
 
     fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        let struct_matches = self.owner_name.is_none() || self.in_matching_struct_pat;
         if node.colon_token.is_some() {
             if self.is_field()
+                && struct_matches
                 && let syn::Member::Named(ident) = &node.member
             {
                 self.record_ident(ident);
@@ -6581,9 +7457,10 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
             self.visit_pat(&node.pat);
         } else {
             if self.is_field()
+                && struct_matches
                 && let syn::Member::Named(ident) = &node.member
             {
-                self.record_ident(ident);
+                self.record_shorthand_field_pat_name(ident, &node.pat);
             }
             let prev_match = std::mem::replace(&mut self.in_match_pat, false);
             self.visit_pat(&node.pat);
@@ -6595,8 +7472,31 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         self.visit_expr(&node.base);
         if self.is_field()
             && let syn::Member::Named(ident) = &node.member
+            && Self::clean_ident(ident) == self.old_name
         {
-            self.record_ident(ident);
+            match self.classify_receiver(&node.base) {
+                ReceiverMatch::ConfirmedMatch => self.record_ident(ident),
+                ReceiverMatch::ConfirmedOther => {}
+                ReceiverMatch::Unknown => {
+                    if self.has_competing_method {
+                        if self.error.is_none() {
+                            let raw = ident.span().byte_range();
+                            let line =
+                                syntax_check::line_column(self.text, raw.start + self.offset).0;
+                            let owner = self.owner_name.unwrap_or("Struct");
+                            self.error = Some(anyhow::anyhow!(
+                                "ambiguous field access `.{}` in {}:{line}: multiple structs define `{}` and receiver type cannot be statically confirmed; annotate the receiver type before renaming `{owner}.{}`",
+                                self.old_name,
+                                self.file,
+                                self.old_name,
+                                self.old_name,
+                            ));
+                        }
+                    } else {
+                        self.record_ident(ident);
+                    }
+                }
+            }
         }
     }
 
@@ -6829,9 +7729,12 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
 
     fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
         self.visit_rust_path(node.qself.as_ref(), &node.path, RustPathRole::Struct);
+        let matches = self.path_matches_owner(&node.path);
+        let prev = std::mem::replace(&mut self.in_matching_struct_expr, matches);
         for field in &node.fields {
             self.visit_field_value(field);
         }
+        self.in_matching_struct_expr = prev;
         if let Some(rest) = &node.rest {
             self.visit_expr(rest);
         }
@@ -6867,11 +7770,14 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
 
     fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
         self.visit_rust_path(node.qself.as_ref(), &node.path, RustPathRole::Struct);
+        let matches = self.path_matches_owner(&node.path);
+        let prev_struct = std::mem::replace(&mut self.in_matching_struct_pat, matches);
         let prev_ty = self.pending_pat_type.take();
         for field in &node.fields {
             self.visit_field_pat(field);
         }
         self.pending_pat_type = prev_ty;
+        self.in_matching_struct_pat = prev_struct;
     }
 
     fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
@@ -6907,13 +7813,22 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
         if bare_match_pat
             && !self.is_value_shadowed()
             && (self.def_kind == "constant"
+                || self.def_kind == "variant"
                 || (self.def_kind == "struct" && self.old_name.starts_with(char::is_uppercase)))
             && Self::clean_ident(&node.ident) == self.old_name
         {
-            if self.bare_target_allowed(&node.ident) {
+            let allowed = if self.def_kind == "variant" {
+                self.bare_variant_allowed(&node.ident)
+            } else {
+                self.bare_target_allowed(&node.ident)
+            };
+            if allowed {
                 self.record_ident(&node.ident);
+                return;
             }
-            return;
+            if self.def_kind != "variant" {
+                return;
+            }
         }
         let ty = self.pending_pat_type.clone();
         self.bind_local(&node.ident, ty);
@@ -6924,6 +7839,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
         let mut inferred = None;
+        let is_let_else = node.init.as_ref().is_some_and(|i| i.diverge.is_some());
         if let Some(init) = &node.init {
             self.visit_expr(&init.expr);
             inferred = self.classify_expr(&init.expr);
@@ -6931,7 +7847,7 @@ impl<'ast> Visit<'ast> for RustRenameVisitor<'_> {
                 self.visit_expr(diverge);
             }
         }
-        let prev_match = std::mem::replace(&mut self.in_match_pat, false);
+        let prev_match = std::mem::replace(&mut self.in_match_pat, is_let_else);
         match &node.pat {
             syn::Pat::Type(pt) => {
                 self.visit_type(&pt.ty);
@@ -7791,6 +8707,8 @@ fn find_rust_identifier_spans(
         item_shadows: Vec::with_capacity(8),
         in_block: false,
         in_matching_owner: false,
+        in_matching_struct_expr: owner_name.is_none(),
+        in_matching_struct_pat: owner_name.is_none(),
         assoc_owner_matches: false,
         in_match_pat: false,
         // Only when this file holds the workspace's one struct of that name.
@@ -8682,9 +9600,10 @@ fn collect_treesitter_shadow_map(
                             }
                         }
                     }
-                    "assignment" => {
+                    "assignment" | "augmented_assignment" => {
                         if let Some(left) = node.child_by_field_name("left") {
-                            let fn_body = py_enclosing_fn_body(node);
+                            let fn_body_node = py_enclosing_fn_body_node(node);
+                            let fn_body = fn_body_node.map(|b| b.byte_range());
                             // A target in a class body is a class attribute, bound
                             // once its value is computed.
                             let class_scope = fn_body
@@ -8702,8 +9621,10 @@ fn collect_treesitter_shadow_map(
                                 if !tracked.contains(name) {
                                     continue;
                                 }
-                                if let Some(ref body_range) = fn_body {
-                                    add_shadow(&mut shadows, name, body_range.clone());
+                                if let Some(body_node) = fn_body_node {
+                                    if !py_body_declares_global(body_node, text, name) {
+                                        add_shadow(&mut shadows, name, body_node.byte_range());
+                                    }
                                 } else if let Some(ranges) = &class_scope {
                                     for range in ranges {
                                         add_shadow(&mut shadows, name, range.clone());
@@ -8758,7 +9679,7 @@ fn collect_treesitter_shadow_map(
                             }
                         }
                     }
-                    "short_var_declaration" | "range_clause" => {
+                    "short_var_declaration" | "range_clause" | "receive_statement" => {
                         let declares = kind == "short_var_declaration"
                             || (0..node.child_count())
                                 .any(|i| node.child(i as u32).is_some_and(|c| c.kind() == ":="));
@@ -8842,11 +9763,56 @@ fn collect_treesitter_shadow_map(
     (shadows, type_shadows)
 }
 
+fn py_enclosing_fn_body_node(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if anc.kind() == "function_definition" {
+            return anc.child_by_field_name("body");
+        }
+        cur = anc.parent();
+    }
+    None
+}
+
+fn py_body_declares_global(body: tree_sitter::Node<'_>, text: &str, name: &str) -> bool {
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "function_definition" | "class_definition" | "lambda" => {}
+                "global_statement" => {
+                    let mut gc = child.walk();
+                    if child
+                        .named_children(&mut gc)
+                        .any(|id| id.kind() == "identifier" && node_text(id, text) == name)
+                    {
+                        return true;
+                    }
+                }
+                _ => stack.push(child),
+            }
+        }
+    }
+    false
+}
+
 fn go_composite_type_is_non_struct(ty: tree_sitter::Node<'_>) -> bool {
     matches!(
         ty.kind(),
         "map_type" | "slice_type" | "array_type" | "implicit_length_array_type"
     )
+}
+
+fn go_strip_pointer_type(mut ty: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
+    while ty.kind() == "pointer_type" {
+        if let Some(inner) = ty.named_child(0) {
+            ty = inner;
+        } else {
+            break;
+        }
+    }
+    ty
 }
 
 fn is_go_struct_literal_field_key(node: tree_sitter::Node<'_>) -> bool {
@@ -8875,31 +9841,416 @@ fn is_go_struct_literal_field_key(node: tree_sitter::Node<'_>) -> bool {
     if parent.kind() == "composite_literal" {
         return parent
             .child_by_field_name("type")
-            .is_some_and(|ty| !go_composite_type_is_non_struct(ty));
+            .is_some_and(|ty| !go_composite_type_is_non_struct(go_strip_pointer_type(ty)));
     }
-    // Elided struct literal inside a slice/array/map literal, e.g. `[]Box{{Calc: Calc(1)}}`.
+    // Elided composite literal(s) nested inside a slice/array/map literal, e.g.
+    // `[]Box{{Calc: Calc(1)}}`, `map[string][]Box{"a": {{Calc: Calc(1)}}}`,
+    // `map[KeyStruct]map[int]int{{Calc: Calc(1)}: {K: V}}`.
     if parent.kind() == "literal_element" {
-        let mut cur = parent.parent();
+        // Record each nesting hop from inner `literal_value` outward: `true` if
+        // this hop entered through a `keyed_element`'s `key` (for map key types),
+        // `false` if through an element or `keyed_element`'s `value`.
+        let mut hops: Vec<bool> = Vec::new();
+        let mut child = lit_val;
+        let mut cur = Some(parent);
         while let Some(anc) = cur {
-            if anc.kind() == "composite_literal" {
-                if let Some(ty) = anc.child_by_field_name("type") {
-                    let inner = match ty.kind() {
-                        "slice_type" | "array_type" | "implicit_length_array_type" => {
-                            ty.child_by_field_name("element")
+            match anc.kind() {
+                "literal_element" => {
+                    if let Some(gp) = anc.parent() {
+                        if gp.kind() == "keyed_element" {
+                            let via_key =
+                                gp.child_by_field_name("key").or_else(|| gp.named_child(0))
+                                    == Some(anc);
+                            hops.push(via_key);
+                            child = gp;
+                            cur = gp.parent();
+                            continue;
+                        } else {
+                            hops.push(false);
                         }
-                        "map_type" => ty.child_by_field_name("value"),
-                        _ => None,
-                    };
-                    if let Some(elem_ty) = inner {
-                        return !go_composite_type_is_non_struct(elem_ty);
                     }
+                    child = anc;
+                    cur = anc.parent();
                 }
-                return true;
+                "literal_value" => {
+                    child = anc;
+                    cur = anc.parent();
+                }
+                "composite_literal" => {
+                    let Some(mut ty) = anc.child_by_field_name("type") else {
+                        return true;
+                    };
+                    let _ = child;
+                    for &via_key in hops.iter().rev() {
+                        ty = go_strip_pointer_type(ty);
+                        let next = match ty.kind() {
+                            "slice_type" | "array_type" | "implicit_length_array_type" => {
+                                ty.child_by_field_name("element")
+                            }
+                            "map_type" => {
+                                if via_key {
+                                    ty.child_by_field_name("key")
+                                } else {
+                                    ty.child_by_field_name("value")
+                                }
+                            }
+                            _ => None,
+                        };
+                        match next {
+                            Some(inner) => ty = inner,
+                            None => return true,
+                        }
+                    }
+                    return !go_composite_type_is_non_struct(go_strip_pointer_type(ty));
+                }
+                _ => break,
             }
-            cur = anc.parent();
         }
     }
     false
+}
+
+/// Checks whether a JS/TS consumer file (`ctx.file != ctx.def_file`) that
+/// directly imports `ctx.old_name` via an unaliased named `import_specifier`
+/// would collide with or be shadowed by `ctx.new_name`, and therefore should
+/// rewrite `import { old }` -> `import { newName as old }` instead of renaming
+/// local references.
+fn js_named_import_needs_alias(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    old_shadows: &ShadowMap,
+    old_type_shadows: &ShadowMap,
+) -> Result<bool> {
+    if ctx.file == ctx.def_file || !ctx.allow_bare || ctx.allowed_sources.contains(ctx.file) {
+        return Ok(false);
+    }
+    let mut has_unaliased_named = false;
+    let mut has_non_aliasable_direct = false;
+    let mut top_binds_new = false;
+    let new_name = ctx.new_name;
+    walk_nodes(tree, |node| {
+        let kind = node.kind();
+        if kind.contains("comment") {
+            return false;
+        }
+        match kind {
+            "import_statement" => {
+                let from_allowed = node.child_by_field_name("source").is_some_and(|src| {
+                    ctx.spec_matches_allowed(Grammar::JavaScript, node_text(src, text))
+                });
+                for i in 0..node.child_count() {
+                    if let Some(clause) = node.child(i as u32)
+                        && clause.kind() == "import_clause"
+                    {
+                        for j in 0..clause.child_count() {
+                            let Some(cc) = clause.child(j as u32) else {
+                                continue;
+                            };
+                            match cc.kind() {
+                                "identifier" => {
+                                    let id = node_text(cc, text);
+                                    if id == new_name {
+                                        top_binds_new = true;
+                                    }
+                                    if from_allowed && id == ctx.old_name {
+                                        has_non_aliasable_direct = true;
+                                    }
+                                }
+                                "namespace_import" => {
+                                    for k in 0..cc.named_child_count() {
+                                        if let Some(id) = cc.named_child(k as u32)
+                                            && id.kind() == "identifier"
+                                            && node_text(id, text) == new_name
+                                        {
+                                            top_binds_new = true;
+                                        }
+                                    }
+                                }
+                                "named_imports" => {
+                                    for k in 0..cc.named_child_count() {
+                                        if let Some(spec) = cc.named_child(k as u32)
+                                            && spec.kind() == "import_specifier"
+                                        {
+                                            let bound = spec
+                                                .child_by_field_name("alias")
+                                                .or_else(|| spec.child_by_field_name("name"))
+                                                .map(|n| node_text(n, text));
+                                            if bound == Some(new_name) {
+                                                top_binds_new = true;
+                                            }
+                                            if from_allowed
+                                                && spec.child_by_field_name("alias").is_none()
+                                                && spec.child_by_field_name("name").is_some_and(
+                                                    |n| node_text(n, text) == ctx.old_name,
+                                                )
+                                            {
+                                                has_unaliased_named = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            "function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration"
+            | "type_alias_declaration"
+            | "interface_declaration"
+                if js_top_level(node) =>
+            {
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, text) == new_name)
+                {
+                    top_binds_new = true;
+                }
+            }
+            "variable_declarator" => {
+                let is_top = node.parent().and_then(|d| d.parent()).is_some_and(|p| {
+                    p.kind() == "program"
+                        || (p.kind() == "export_statement"
+                            && p.parent().is_some_and(|gp| gp.kind() == "program"))
+                });
+                if is_top && let Some(lhs) = node.child_by_field_name("name") {
+                    let mut names = Vec::new();
+                    collect_js_pattern_idents(lhs, text, &mut names);
+                    if names.contains(&new_name) {
+                        top_binds_new = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
+    let mut local_capture = false;
+    if !top_binds_new && (has_unaliased_named || has_non_aliasable_direct) {
+        let probe_ctx = PolyglotRenameCtx {
+            old_name: new_name,
+            ..*ctx
+        };
+        let empty_ns = BTreeSet::new();
+        let (new_shadows, new_type_shadows) =
+            collect_treesitter_shadow_map(tree, text, Grammar::JavaScript, &probe_ctx, &empty_ns);
+        let new_val_ranges = new_shadows.get(new_name).map(Vec::as_slice).unwrap_or(&[]);
+        let new_ty_ranges = new_type_shadows
+            .get(new_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !new_val_ranges.is_empty() || !new_ty_ranges.is_empty() {
+            let old_val_ranges = old_shadows
+                .get(ctx.old_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let old_ty_ranges = old_type_shadows
+                .get(ctx.old_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            walk_nodes(tree, |node| {
+                if local_capture || node.kind().contains("comment") {
+                    return false;
+                }
+                let kind = node.kind();
+                if !matches!(
+                    kind,
+                    "identifier" | "type_identifier" | "shorthand_property_identifier"
+                ) || node_text(node, text) != ctx.old_name
+                {
+                    return true;
+                }
+                if js_import_export_source(node, text).is_some() {
+                    return true;
+                }
+                let range = node.byte_range();
+                let is_type = kind == "type_identifier";
+                let old_sh = if is_type {
+                    old_ty_ranges
+                } else {
+                    old_val_ranges
+                };
+                if old_sh
+                    .iter()
+                    .any(|r| r.start <= range.start && range.end <= r.end)
+                {
+                    return true;
+                }
+                let new_sh = if is_type {
+                    new_ty_ranges
+                } else {
+                    new_val_ranges
+                };
+                if new_sh
+                    .iter()
+                    .any(|r| r.start <= range.start && range.end <= r.end)
+                {
+                    local_capture = true;
+                }
+                true
+            });
+        }
+    }
+
+    if top_binds_new || local_capture {
+        if has_unaliased_named && !has_non_aliasable_direct {
+            return Ok(true);
+        }
+        if has_non_aliasable_direct {
+            bail!(
+                "name collision: `{new_name}` is already bound in {} and would conflict with renamed import",
+                ctx.file
+            );
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether a Python consumer file (`ctx.file != ctx.def_file`) that
+/// imports `ctx.old_name` via an unaliased `from ... import old` would collide
+/// with or be captured by `ctx.new_name`, and therefore should rewrite to
+/// `from ... import new_name as old`.
+fn py_from_import_needs_alias(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    ctx: &PolyglotRenameCtx<'_>,
+    old_shadows: &ShadowMap,
+) -> Result<bool> {
+    if ctx.file == ctx.def_file || !ctx.allow_bare || ctx.allowed_sources.contains(ctx.file) {
+        return Ok(false);
+    }
+    let mut has_unaliased_from = false;
+    let mut has_wildcard = false;
+    let mut top_binds_new = false;
+    let new_name = ctx.new_name;
+    walk_nodes(tree, |node| {
+        let kind = node.kind();
+        if kind.contains("comment") {
+            return false;
+        }
+        let in_fn_or_cls =
+            py_enclosing_fn_body_node(node).is_some() || py_enclosing_class_body(node).is_some();
+        match kind {
+            "import_from_statement" if !in_fn_or_cls => {
+                let mod_text = node
+                    .child_by_field_name("module_name")
+                    .map_or("", |m| node_text(m, text));
+                let mod_matches = ctx.spec_matches_allowed(Grammar::Python, mod_text);
+                for i in 0..node.named_child_count() {
+                    let Some(child) = node.named_child(i as u32) else {
+                        continue;
+                    };
+                    if node.child_by_field_name("module_name") == Some(child) {
+                        continue;
+                    }
+                    if child.kind() == "wildcard_import" {
+                        if mod_matches {
+                            has_wildcard = true;
+                        }
+                        continue;
+                    }
+                    let (imported, bound) = py_import_names(child, text);
+                    if bound == new_name {
+                        top_binds_new = true;
+                    }
+                    if mod_matches && imported == ctx.old_name && child.kind() != "aliased_import" {
+                        has_unaliased_from = true;
+                    }
+                }
+            }
+            "import_statement" if !in_fn_or_cls => {
+                for i in 0..node.named_child_count() {
+                    if let Some(child) = node.named_child(i as u32) {
+                        let (_, bound) = py_import_names(child, text);
+                        let top = bound.split('.').next().unwrap_or(bound);
+                        if top == new_name {
+                            top_binds_new = true;
+                        }
+                    }
+                }
+            }
+            "function_definition" | "class_definition" if !in_fn_or_cls => {
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, text) == new_name)
+                {
+                    top_binds_new = true;
+                }
+            }
+            "assignment" if !in_fn_or_cls => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    let mut names = Vec::new();
+                    collect_py_pattern_idents(left, text, &mut names);
+                    if names.contains(&new_name) {
+                        top_binds_new = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
+    let mut local_capture = false;
+    if !top_binds_new && (has_unaliased_from || has_wildcard) {
+        let probe_ctx = PolyglotRenameCtx {
+            old_name: new_name,
+            ..*ctx
+        };
+        let empty_ns = BTreeSet::new();
+        let (new_shadows, _) =
+            collect_treesitter_shadow_map(tree, text, Grammar::Python, &probe_ctx, &empty_ns);
+        let new_ranges = new_shadows.get(new_name).map(Vec::as_slice).unwrap_or(&[]);
+        if !new_ranges.is_empty() {
+            let old_ranges = old_shadows
+                .get(ctx.old_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            walk_nodes(tree, |node| {
+                if local_capture || node.kind().contains("comment") {
+                    return false;
+                }
+                if node.kind() != "identifier" || node_text(node, text) != ctx.old_name {
+                    return true;
+                }
+                if python_import_from_source(node, text).is_some() {
+                    return true;
+                }
+                let range = node.byte_range();
+                if old_ranges
+                    .iter()
+                    .any(|r| r.start <= range.start && range.end <= r.end)
+                {
+                    return true;
+                }
+                if new_ranges
+                    .iter()
+                    .any(|r| r.start <= range.start && range.end <= r.end)
+                {
+                    local_capture = true;
+                }
+                true
+            });
+        }
+    }
+
+    if top_binds_new || local_capture {
+        if has_unaliased_from && !has_wildcard {
+            return Ok(true);
+        }
+        if has_wildcard {
+            bail!(
+                "name collision: `{new_name}` is already bound in {} and would conflict with wildcard import",
+                ctx.file
+            );
+        }
+    }
+    Ok(false)
 }
 
 /// Locates every AST-role-verified Tree-sitter identifier leaf equal to
@@ -8953,6 +10304,13 @@ fn find_treesitter_identifier_spans(
     }
     let (shadow_map, type_shadow_map) =
         collect_treesitter_shadow_map(&tree, parse_input, family, ctx, &namespaces);
+    let js_alias_import_as_old = family == Grammar::JavaScript
+        && !is_member_def
+        && js_named_import_needs_alias(&tree, parse_input, ctx, &shadow_map, &type_shadow_map)?;
+    let py_alias_import_as_old = family == Grammar::Python
+        && !is_member_def
+        && py_from_import_needs_alias(&tree, parse_input, ctx, &shadow_map)?;
+    let allow_bare = ctx.allow_bare && !js_alias_import_as_old && !py_alias_import_as_old;
     let shadow_ranges = shadow_map.get(old_name).map(Vec::as_slice).unwrap_or(&[]);
     let type_shadow_ranges = type_shadow_map
         .get(old_name)
@@ -9002,7 +10360,7 @@ fn find_treesitter_identifier_spans(
                         // its local name while updating the unpacked export key.
                         spans.push((range, Some(format!("{new_name}: {old_name}"))));
                     } else if !is_member_def
-                        && ctx.allow_bare
+                        && allow_bare
                         && !is_shadowed
                         && js_is_assignment_destructuring(node)
                     {
@@ -9022,11 +10380,12 @@ fn find_treesitter_identifier_spans(
                             "shorthand property `{{ {old_name} }}` in {file}:{line} also binds a variable; expand explicitly before renaming"
                         );
                     }
-                    if ctx.allow_bare && !is_shadowed {
+                    if allow_bare && !is_shadowed {
                         spans.push((range, Some(format!("{old_name}: {new_name}"))));
                     }
                 } else {
                     let mut include = true;
+                    let mut custom_replacement: Option<String> = None;
                     // The key of `const { load: l } = ns` names the export it unpacks.
                     let ns_key = family == Grammar::JavaScript
                         && !is_member_def
@@ -9073,7 +10432,7 @@ fn find_treesitter_identifier_spans(
                                 .is_some_and(ns_active);
                         } else if (kind == "package_identifier" && !is_module_def)
                             || (!is_selector_field
-                                && (!ctx.allow_bare
+                                && (!allow_bare
                                     || is_shadowed
                                     || is_go_struct_literal_field_key(node)))
                         {
@@ -9132,6 +10491,15 @@ fn find_treesitter_identifier_spans(
                                         == Some(node)));
                         if let Some(src) = import_export_src {
                             include = ctx.spec_matches_allowed(family, src);
+                            if include
+                                && js_alias_import_as_old
+                                && pkind == "import_specifier"
+                                && parent
+                                    .and_then(|p| p.child_by_field_name("alias"))
+                                    .is_none()
+                            {
+                                custom_replacement = Some(format!("{new_name} as {old_name}"));
+                            }
                         } else if is_nested_type_name {
                             include = parent
                                 .and_then(|p| p.child_by_field_name("module"))
@@ -9143,7 +10511,7 @@ fn find_treesitter_identifier_spans(
                             || is_param_binding
                             || (is_shadowed && kind == "identifier")
                             || (is_type_shadowed && kind == "type_identifier")
-                            || (!is_member_def && !is_member_prop && !ns_key && !ctx.allow_bare)
+                            || (!is_member_def && !is_member_prop && !ns_key && !allow_bare)
                         {
                             include = false;
                         } else if is_jsx_tag_name
@@ -9161,8 +10529,10 @@ fn find_treesitter_identifier_spans(
 
                     // 4. Python AST-role filtering (kwargs, parameter names, attribute receivers, aliases).
                     if include && family == Grammar::Python {
-                        let is_kwarg_name = pkind == "keyword_argument"
-                            && parent.and_then(|p| p.child_by_field_name("name")) == Some(node);
+                        let is_kwarg_name = (pkind == "keyword_argument"
+                            && parent.and_then(|p| p.child_by_field_name("name")) == Some(node))
+                            || (pkind == "keyword_pattern"
+                                && parent.and_then(|p| p.named_child(0)) == Some(node));
                         let is_param_name = def_kind != "local"
                             && ((matches!(pkind, "default_parameter" | "typed_default_parameter")
                                 && parent.and_then(|p| p.child_by_field_name("name"))
@@ -9199,13 +10569,21 @@ fn find_treesitter_identifier_spans(
                                 .is_some_and(ns_active);
                         if let Some(src) = python_import_from_source(node, parse_input) {
                             include = ctx.spec_matches_allowed(family, src);
+                            if include
+                                && py_alias_import_as_old
+                                && parent
+                                    .and_then(|p| p.parent())
+                                    .is_some_and(|gp| gp.kind() == "import_from_statement")
+                            {
+                                custom_replacement = Some(format!("{new_name} as {old_name}"));
+                            }
                         } else if is_kwarg_name
                             || is_param_name
                             || is_import_alias
                             || is_import_module_seg
                             || is_unrelated_attr
                             || (is_shadowed && !is_attr_access)
-                            || (!is_member_def && !is_attr_access && !ctx.allow_bare)
+                            || (!is_member_def && !is_attr_access && !allow_bare)
                         {
                             include = false;
                         }
@@ -9225,7 +10603,7 @@ fn find_treesitter_identifier_spans(
                     }
 
                     if include {
-                        spans.push((range, None));
+                        spans.push((range, custom_replacement));
                     }
                 }
             }
@@ -9241,7 +10619,7 @@ fn find_treesitter_identifier_spans(
     }
     // `__all__` lists a module-level definition by name.
     if family == Grammar::Python
-        && ctx.allow_bare
+        && allow_bare
         && !is_member_def
         && symbol_short_and_scope(ctx.def_qualified).1 == Some(ctx.def_file)
     {
@@ -18653,5 +20031,770 @@ mod tests {
             fs::read_to_string(root.join("server/server.go")).unwrap(),
             server_after
         );
+    }
+
+    #[test]
+    fn rename_rust_struct_field_shorthand_pat_modifiers_and_owner_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "pub mod other;\n",
+                "pub struct Config {\n",
+                "    pub bar: i32,\n",
+                "    pub keep: i32,\n",
+                "}\n",
+                "impl Config {\n",
+                "    pub fn get(&self) -> i32 { self.bar }\n",
+                "}\n",
+                "impl std::fmt::Display for Config {\n",
+                "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n",
+                "        write!(f, \"{}\", self.bar)\n",
+                "    }\n",
+                "}\n",
+                "pub fn build(bar: i32, keep: i32) -> Config {\n",
+                "    Config { bar, keep }\n",
+                "}\n",
+                "pub fn destructure(mut cfg: Config) -> i32 {\n",
+                "    let a = cfg.bar;\n",
+                "    let Config { bar, .. } = cfg;\n",
+                "    let Config { mut bar, keep: _ } = Config { bar: a, keep: 0 };\n",
+                "    bar += 1;\n",
+                "    let r = match &cfg {\n",
+                "        Config { ref bar, .. } => *bar,\n",
+                "    };\n",
+                "    let m = match &mut cfg {\n",
+                "        Config { ref mut bar, .. } => *bar,\n",
+                "    };\n",
+                "    a + bar + r + m\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let other_orig = concat!(
+            "pub struct Other { pub bar: i32 }\n",
+            "pub fn use_other(bar: i32) -> i32 {\n",
+            "    let o = Other { bar };\n",
+            "    let Other { bar } = o;\n",
+            "    o.bar + bar\n",
+            "}\n",
+        );
+        fs::write(root.join("src/other.rs"), other_orig).unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+
+        // Collision with existing sibling field `keep` fails closed without writing.
+        let coll = plan_symbol_rename(&ws, &idx, "demo::Config::bar", "keep", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(coll.contains("name collision"), "{coll}");
+
+        // Rename `Config::bar` -> `new_bar`: expands every shorthand literal & pattern cleanly
+        // without corrupting local variables or `Other`'s `bar` field.
+        let plan =
+            plan_symbol_rename(&ws, &idx, "demo::Config::bar", "new_bar", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let lib_after = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        assert!(lib_after.contains("pub new_bar: i32,"), "{lib_after}");
+        assert!(lib_after.contains("self.new_bar"), "{lib_after}");
+        assert!(
+            lib_after.contains("write!(f, \"{}\", self.new_bar)"),
+            "{lib_after}"
+        );
+        assert!(
+            lib_after.contains("Config { new_bar: bar, keep }"),
+            "{lib_after}"
+        );
+        assert!(lib_after.contains("let a = cfg.new_bar;"), "{lib_after}");
+        assert!(
+            lib_after.contains("let Config { new_bar: bar, .. } = cfg;"),
+            "{lib_after}"
+        );
+        assert!(
+            lib_after.contains(
+                "let Config { new_bar: mut bar, keep: _ } = Config { new_bar: a, keep: 0 };"
+            ),
+            "{lib_after}"
+        );
+        assert!(
+            lib_after.contains("Config { new_bar: ref bar, .. } => *bar,"),
+            "{lib_after}"
+        );
+        assert!(
+            lib_after.contains("Config { new_bar: ref mut bar, .. } => *bar,"),
+            "{lib_after}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/other.rs")).unwrap(),
+            other_orig
+        );
+
+        // Ambiguous receiver `.new_bar` when `Other` also defines `new_bar` fails closed.
+        fs::write(
+            root.join("src/other.rs"),
+            "pub struct Other { pub new_bar: i32 }\nfn mystery() -> crate::Config { crate::Config { new_bar: 1, keep: 2 } }\npub fn ambig() -> i32 { mystery().new_bar }\n",
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let ambig = plan_symbol_rename(&ws, &idx, "demo::Config::new_bar", "val", None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(ambig.contains("ambiguous field access"), "{ambig}");
+    }
+
+    #[test]
+    fn rename_rust_enum_variant_across_match_patterns_and_use_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod status;\npub mod other;\npub mod user;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/status.rs"),
+            concat!(
+                "pub enum Status {\n",
+                "    Active,\n",
+                "    Pending(i32),\n",
+                "    Detailed { code: i32 },\n",
+                "    Idle,\n",
+                "}\n",
+                "impl Status {\n",
+                "    pub fn is_active(&self) -> bool {\n",
+                "        matches!(self, Self::Active)\n",
+                "    }\n",
+                "    pub fn detail(code: i32) -> Self {\n",
+                "        Self::Detailed { code }\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let other_orig = concat!(
+            "pub enum OtherEnum { Active, Done }\n",
+            "pub fn check(o: OtherEnum) -> bool {\n",
+            "    use OtherEnum::Active;\n",
+            "    matches!(o, Active | OtherEnum::Active)\n",
+            "}\n",
+        );
+        fs::write(root.join("src/other.rs"), other_orig).unwrap();
+        fs::write(
+            root.join("src/user.rs"),
+            concat!(
+                "use crate::status::Status;\n",
+                "use crate::status::Status::Active;\n",
+                "pub mod aliased {\n",
+                "    use crate::status::Status::{Active as Act, Idle};\n",
+                "    pub fn mk() -> (crate::status::Status, crate::status::Status) { (Act, Idle) }\n",
+                "}\n",
+                "pub mod globbed {\n",
+                "    use crate::status::Status::*;\n",
+                "    pub fn code(s: crate::status::Status) -> i32 {\n",
+                "        if let Active = s { return 1; }\n",
+                "        let Active = s else { return 0; };\n",
+                "        match Active {\n",
+                "            Active => 2,\n",
+                "            Idle => 3,\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+                "pub mod unimported_catchall {\n",
+                "    #[allow(non_snake_case)]\n",
+                "    pub fn catch(n: i32) -> i32 {\n",
+                "        match n {\n",
+                "            Active => Active + 1,\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+                "pub fn inspect(s: Status) -> i32 {\n",
+                "    match s {\n",
+                "        Active => 1,\n",
+                "        Status::Idle => 0,\n",
+                "    }\n",
+                "}\n",
+                "pub fn qual() -> Status { Status::Active }\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+
+        // Collision with sibling variant `Idle` fails closed.
+        let coll = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::status::Status::Active",
+            "Idle",
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(coll.contains("name collision"), "{coll}");
+
+        let plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::status::Status::Active",
+            "Running",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let status_after = fs::read_to_string(root.join("src/status.rs")).unwrap();
+        assert!(status_after.contains("    Running,\n"), "{status_after}");
+        assert!(
+            status_after.contains("matches!(self, Self::Running)"),
+            "{status_after}"
+        );
+        let user_after = fs::read_to_string(root.join("src/user.rs")).unwrap();
+        assert!(
+            user_after.contains("use crate::status::Status::Running;"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("use crate::status::Status::{Running as Act, Idle};"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("if let Running = s { return 1; }"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("let Running = s else { return 0; };"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("match Running {\n            Running => 2,"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("Active => Active + 1,"),
+            "unimported catch-all pattern must stay untouched: {user_after}"
+        );
+        assert!(
+            user_after.contains("match s {\n        Running => 1,"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("pub fn qual() -> Status { Status::Running }"),
+            "{user_after}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/other.rs")).unwrap(),
+            other_orig
+        );
+
+        // Also rename struct variant `Status::Detailed` -> `Verbose` across match & constructor.
+        fs::write(
+            root.join("src/user.rs"),
+            format!(
+                "{user_after}\npub fn read_detail(s: Status) -> i32 {{\n    use crate::status::Status::Detailed;\n    match s {{\n        Detailed {{ code }} => code,\n        Status::Pending(n) => n,\n        _ => 0,\n    }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        let idx = Index::open(&ws).unwrap();
+        let detail_plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::status::Status::Detailed",
+            "Verbose",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &detail_plan).unwrap();
+        let status_v = fs::read_to_string(root.join("src/status.rs")).unwrap();
+        assert!(status_v.contains("Verbose { code: i32 },"), "{status_v}");
+        assert!(status_v.contains("Self::Verbose { code }"), "{status_v}");
+        let user_v = fs::read_to_string(root.join("src/user.rs")).unwrap();
+        assert!(
+            user_v.contains("use crate::status::Status::Verbose;"),
+            "{user_v}"
+        );
+        assert!(user_v.contains("Verbose { code } => code,"), "{user_v}");
+    }
+
+    #[test]
+    fn rename_rust_trait_method_updates_cross_file_and_integration_test_impls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod greeter;\npub mod user;\npub use greeter::Greeter;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/greeter.rs"),
+            concat!(
+                "pub trait Greeter {\n",
+                "    fn greet(&self) -> &'static str;\n",
+                "    fn twice(&self) -> String { format!(\"{}{}\", self.greet(), self.greet()) }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/user.rs"),
+            concat!(
+                "use crate::greeter::Greeter;\n",
+                "pub struct User;\n",
+                "impl Greeter for User {\n",
+                "    fn greet(&self) -> &'static str { \"hi\" }\n",
+                "}\n",
+                "pub struct Bot;\n",
+                "impl Bot {\n",
+                "    pub fn greet(&self) -> &'static str { \"beep\" }\n",
+                "}\n",
+                "pub fn call_all<G: Greeter>(u: &User, b: &Bot, g: &G, d: &dyn Greeter) -> usize {\n",
+                "    u.greet().len() + <User as Greeter>::greet(u).len() + g.greet().len() + d.greet().len() + b.greet().len()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/it.rs"),
+            concat!(
+                "use demo::Greeter;\n",
+                "struct TestUser;\n",
+                "impl Greeter for TestUser {\n",
+                "    fn greet(&self) -> &'static str { \"test\" }\n",
+                "}\n",
+                "#[test]\n",
+                "fn works() {\n",
+                "    let t = TestUser;\n",
+                "    assert_eq!(t.greet(), \"test\");\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(
+            &ws,
+            &idx,
+            "demo::greeter::Greeter::greet",
+            "say_hello",
+            None,
+            true,
+        )
+        .unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let greeter_after = fs::read_to_string(root.join("src/greeter.rs")).unwrap();
+        assert!(
+            greeter_after.contains("fn say_hello(&self) -> &'static str;"),
+            "{greeter_after}"
+        );
+        assert!(
+            greeter_after.contains("format!(\"{}{}\", self.say_hello(), self.say_hello())"),
+            "{greeter_after}"
+        );
+        let user_after = fs::read_to_string(root.join("src/user.rs")).unwrap();
+        assert!(
+            user_after.contains("impl Greeter for User {\n    fn say_hello(&self)"),
+            "{user_after}"
+        );
+        assert!(
+            user_after.contains("impl Bot {\n    pub fn greet(&self)"),
+            "unrelated inherent Bot::greet must stay untouched: {user_after}"
+        );
+        assert!(
+            user_after.contains("u.say_hello().len() + <User as Greeter>::say_hello(u).len() + g.say_hello().len() + d.say_hello().len() + b.greet().len()"),
+            "{user_after}"
+        );
+        let test_after = fs::read_to_string(root.join("tests/it.rs")).unwrap();
+        assert!(
+            test_after.contains("impl Greeter for TestUser {\n    fn say_hello(&self)"),
+            "{test_after}"
+        );
+        assert!(
+            test_after.contains("assert_eq!(t.say_hello(), \"test\");"),
+            "{test_after}"
+        );
+    }
+
+    #[test]
+    fn rename_ts_object_shorthand_and_named_import_aliasing_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/a.ts"),
+            concat!(
+                "export const foo = () => 42;\n",
+                "export function old(x: number): number { return x + foo(); }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/other.ts"),
+            "export function newName(): number { return 100; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/shorthand.ts"),
+            concat!(
+                "import { foo } from './a';\n",
+                "export const obj = { foo };\n",
+                "export const explicit = { foo: foo };\n",
+                "export function shadowed(foo: number) { return { foo }; }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/aliased.ts"),
+            "import { old as local } from './a';\nexport const r = local(1);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/self_aliased.ts"),
+            "import { old as old } from './a';\nexport const r = old(1);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/collide_import.ts"),
+            concat!(
+                "import { old } from './a';\n",
+                "import { newName } from './other';\n",
+                "export const r = old(1) + newName();\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/collide_param.ts"),
+            concat!(
+                "import { old } from './a';\n",
+                "export function run(newName: number): number {\n",
+                "  return old(1) + newName;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/collide_const.ts"),
+            concat!(
+                "import { old } from './a';\n",
+                "const newName = 10;\n",
+                "export const r = old(1) + newName;\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/clean.ts"),
+            concat!(
+                "import { old } from './a';\n",
+                "export function run(): number { return old(1); }\n",
+                "export function unrelated(newName: number): number { return newName; }\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+
+        // 1. Object property shorthand `{ foo }` -> `{ foo: newFoo }` preserves key.
+        let idx = Index::open(&ws).unwrap();
+        let foo_plan =
+            plan_symbol_rename(&ws, &idx, "src/a.ts::foo", "newFoo", None, true).unwrap();
+        apply_symbol_rename(&ws, &foo_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("src/shorthand.ts")).unwrap(),
+            concat!(
+                "import { newFoo } from './a';\n",
+                "export const obj = { foo: newFoo };\n",
+                "export const explicit = { foo: newFoo };\n",
+                "export function shadowed(foo: number) { return { foo }; }\n",
+            )
+        );
+
+        // 2. Named import aliasing (`old as local`, `old as old`, collision -> `newName as old`,
+        //    and clean consumer -> `import { newName }`).
+        let idx = Index::open(&ws).unwrap();
+        let old_plan =
+            plan_symbol_rename(&ws, &idx, "src/a.ts::old", "newName", None, true).unwrap();
+        apply_symbol_rename(&ws, &old_plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("src/aliased.ts")).unwrap(),
+            "import { newName as local } from './a';\nexport const r = local(1);\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/self_aliased.ts")).unwrap(),
+            "import { newName as old } from './a';\nexport const r = old(1);\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/collide_import.ts")).unwrap(),
+            concat!(
+                "import { newName as old } from './a';\n",
+                "import { newName } from './other';\n",
+                "export const r = old(1) + newName();\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/collide_param.ts")).unwrap(),
+            concat!(
+                "import { newName as old } from './a';\n",
+                "export function run(newName: number): number {\n",
+                "  return old(1) + newName;\n",
+                "}\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/collide_const.ts")).unwrap(),
+            concat!(
+                "import { newName as old } from './a';\n",
+                "const newName = 10;\n",
+                "export const r = old(1) + newName;\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/clean.ts")).unwrap(),
+            concat!(
+                "import { newName } from './a';\n",
+                "export function run(): number { return newName(1); }\n",
+                "export function unrelated(newName: number): number { return newName; }\n",
+            )
+        );
+    }
+
+    #[test]
+    fn rename_python_kwargs_global_keyword_pattern_and_import_aliasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(root.join("pkg/other.py"), "bar = 50\n").unwrap();
+        fs::write(
+            root.join("pkg/a.py"),
+            concat!(
+                "class Point:\n",
+                "    def __init__(self, foo):\n",
+                "        self.foo = foo\n",
+                "\n",
+                "def fn(foo=0):\n",
+                "    return foo\n",
+                "\n",
+                "foo = 10\n",
+                "\n",
+                "def call_it():\n",
+                "    return fn(foo=foo)\n",
+                "\n",
+                "def with_default(foo=foo):\n",
+                "    return fn(foo=foo)\n",
+                "\n",
+                "def with_global():\n",
+                "    global foo\n",
+                "    foo += 1\n",
+                "    return fn(foo=foo)\n",
+                "\n",
+                "def shadowed():\n",
+                "    foo = 99\n",
+                "    return fn(foo=foo)\n",
+                "\n",
+                "def match_pat(p):\n",
+                "    match p:\n",
+                "        case Point(foo=val):\n",
+                "            return val + foo\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/collide.py"),
+            concat!(
+                "from pkg.a import foo, fn\n",
+                "from pkg.other import bar\n",
+                "def run():\n",
+                "    return fn(foo=foo) + bar\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/clean.py"),
+            concat!(
+                "from pkg.a import foo, fn\n",
+                "def run():\n",
+                "    return fn(foo=foo)\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(&ws, &idx, "pkg/a.py::foo", "bar", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        let a_after = fs::read_to_string(root.join("pkg/a.py")).unwrap();
+        assert!(a_after.contains("bar = 10\n"), "{a_after}");
+        assert!(
+            a_after.contains("def call_it():\n    return fn(foo=bar)\n"),
+            "{a_after}"
+        );
+        assert!(
+            a_after.contains("def with_default(foo=bar):\n    return fn(foo=foo)\n"),
+            "{a_after}"
+        );
+        assert!(
+            a_after.contains(
+                "def with_global():\n    global bar\n    bar += 1\n    return fn(foo=bar)\n"
+            ),
+            "{a_after}"
+        );
+        assert!(
+            a_after.contains("def shadowed():\n    foo = 99\n    return fn(foo=foo)\n"),
+            "{a_after}"
+        );
+        assert!(
+            a_after.contains("case Point(foo=val):\n            return val + bar\n"),
+            "{a_after}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/collide.py")).unwrap(),
+            concat!(
+                "from pkg.a import bar as foo, fn\n",
+                "from pkg.other import bar\n",
+                "def run():\n",
+                "    return fn(foo=foo) + bar\n",
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/clean.py")).unwrap(),
+            concat!(
+                "from pkg.a import bar, fn\n",
+                "def run():\n",
+                "    return fn(foo=bar)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn rename_go_composite_literal_keys_nested_elided_map_key_and_select_shadow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        fs::write(
+            root.join("main.go"),
+            concat!(
+                "package main\n\n",
+                "type S struct {\n",
+                "\tfoo int\n",
+                "\tFoo int\n",
+                "}\n\n",
+                "type Key struct { foo int }\n\n",
+                "func foo() int { return 7 }\n\n",
+                "func useAll(ch <-chan int) {\n",
+                "\t_ = S{foo: foo(), Foo: foo()}\n",
+                "\t_ = []S{{foo: foo()}}\n",
+                "\t_ = []*S{{foo: foo()}}\n",
+                "\t_ = map[string][]S{\"a\": {{foo: foo()}}}\n",
+                "\t_ = [][]S{{{foo: foo()}}}\n",
+                "\t_ = map[Key]map[int]int{{foo: foo()}: {foo(): foo()}}\n",
+                "\tselect {\n",
+                "\tcase foo := <-ch:\n",
+                "\t\t_ = S{foo: foo}\n",
+                "\t}\n",
+                "\tfunc() {\n",
+                "\t\tfoo := 1\n",
+                "\t\t_ = S{foo: foo}\n",
+                "\t}()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = test_workspace(&root);
+        let idx = Index::open(&ws).unwrap();
+        let plan = plan_symbol_rename(&ws, &idx, "main.go::foo", "bar", None, true).unwrap();
+        apply_symbol_rename(&ws, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("main.go")).unwrap(),
+            concat!(
+                "package main\n\n",
+                "type S struct {\n",
+                "\tfoo int\n",
+                "\tFoo int\n",
+                "}\n\n",
+                "type Key struct { foo int }\n\n",
+                "func bar() int { return 7 }\n\n",
+                "func useAll(ch <-chan int) {\n",
+                "\t_ = S{foo: bar(), Foo: bar()}\n",
+                "\t_ = []S{{foo: bar()}}\n",
+                "\t_ = []*S{{foo: bar()}}\n",
+                "\t_ = map[string][]S{\"a\": {{foo: bar()}}}\n",
+                "\t_ = [][]S{{{foo: bar()}}}\n",
+                "\t_ = map[Key]map[int]int{{foo: bar()}: {bar(): bar()}}\n",
+                "\tselect {\n",
+                "\tcase foo := <-ch:\n",
+                "\t\t_ = S{foo: foo}\n",
+                "\t}\n",
+                "\tfunc() {\n",
+                "\t\tfoo := 1\n",
+                "\t\t_ = S{foo: foo}\n",
+                "\t}()\n",
+                "}\n",
+            )
+        );
+
+        // Also verify renaming a local variable `foo` in `S{Foo: foo, foo: foo}` updates ONLY values.
+        let local_go = "package main\ntype S struct { Foo int; foo int }\nfunc f() S {\n\tfoo := 1\n\treturn S{Foo: foo, foo: foo}\n}\n";
+        let mut parser = None;
+        let mut lang = None;
+        let sources = BTreeSet::from(["local.go".to_owned()]);
+        let ctx = PolyglotRenameCtx {
+            file: "local.go",
+            def_file: "local.go",
+            def_kind: "local",
+            def_qualified: "local.go::foo",
+            old_name: "foo",
+            new_name: "val",
+            allowed_sources: &sources,
+            allow_bare: true,
+            go_import_path: None,
+            go_package: Some("main"),
+            ts_config: None,
+            index: None,
+            go_method: None,
+            js_member: None,
+            py_member: None,
+        };
+        let spans =
+            find_treesitter_identifier_spans(&mut parser, &mut lang, Grammar::Go, local_go, &ctx)
+                .unwrap();
+        // `foo := 1`, `: foo` (for Foo), and `: foo` (for foo) — NEVER the struct field keys `foo:` or `struct { foo int }`.
+        assert_eq!(spans.len(), 3, "{spans:?}");
+        for (r, _) in &spans {
+            assert_eq!(&local_go[r.clone()], "foo");
+            assert_ne!(
+                local_go.as_bytes().get(r.end),
+                Some(&b':'),
+                "must not rename field key"
+            );
+        }
     }
 }
