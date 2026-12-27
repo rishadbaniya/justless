@@ -21,6 +21,7 @@ use crate::cargo_cmd::clip_name;
 use crate::context::{CachedSource, Report, Since, SourceCache, relationship};
 use crate::index::{Definition, Edge, Fingerprint, Index, RustModuleInfo};
 use justless_core::workspace::{Location, Workspace, display_path, shell_path};
+use justless_syntax::idl_graph::IdlLanguage;
 use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::Kind;
 
@@ -672,7 +673,9 @@ pub fn language(file: &str) -> Option<&'static str> {
     {
         return Some("Rust");
     }
-    Grammar::for_file(file).map(Grammar::name)
+    Grammar::for_file(file)
+        .map(Grammar::name)
+        .or_else(|| IdlLanguage::for_file(file).map(IdlLanguage::name))
 }
 
 /// The language the index parsed a file as, which also covers scripts named
@@ -684,7 +687,10 @@ fn indexed_language(index: &Index, file: &str) -> Option<&'static str> {
     {
         return Some("Rust");
     }
-    index.grammar(file).map(Grammar::name)
+    index
+        .grammar(file)
+        .map(Grammar::name)
+        .or_else(|| IdlLanguage::for_file(file).map(IdlLanguage::name))
 }
 
 /// The name an agent passes to `expand FILE NAME` or `query`: the path within
@@ -1568,7 +1574,19 @@ impl Centrality {
                 let file_factor = 1.0 + 0.15 * (files_n as f64).ln_1p();
                 let kind_factor = if matches!(
                     index.definitions[id].kind.as_str(),
-                    "struct" | "class" | "enum" | "trait" | "interface" | "table" | "protocol"
+                    "struct"
+                        | "class"
+                        | "enum"
+                        | "trait"
+                        | "interface"
+                        | "table"
+                        | "protocol"
+                        | "service"
+                        | "message"
+                        | "model"
+                        | "input"
+                        | "union"
+                        | "view"
                 ) {
                     1.25
                 } else {
@@ -5280,7 +5298,7 @@ fn is_excluded_unused_file(file: &str, lang: Option<&str>) -> bool {
     let Some(lang) = lang else {
         return true;
     };
-    if matches!(lang, "SQL" | "HCL") {
+    if matches!(lang, "SQL" | "HCL" | "Protobuf" | "GraphQL" | "Prisma") {
         return true;
     }
     let path = Path::new(file);
@@ -12324,5 +12342,136 @@ def list_orders():
             main_node.get("coverage_gap").is_none(),
             "changed main entrypoint must not be marked as a coverage gap: {main_node}"
         );
+    }
+
+    #[test]
+    fn map_idl_languages_proto_cycles_and_zero_unused_false_positives() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"idl_map_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "fn truly_unused_helper() -> u32 { 1 }\npub fn entry() -> u32 { 2 }\n",
+        );
+        write(
+            "proto/a.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import \"b.proto\";\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(OrderA) returns (OrderB);\n",
+                "}\n",
+                "message OrderA { OrderB peer = 1; }\n",
+                "enum ProtoStatus { PROTO_STATUS_UNSPECIFIED = 0; }\n",
+            ),
+        );
+        write(
+            "proto/b.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import \"a.proto\";\n",
+                "message OrderB { OrderA back = 1; }\n",
+            ),
+        );
+        write(
+            "schema/api.graphql",
+            concat!(
+                "interface Node { id: ID! }\n",
+                "type GqlOrder implements Node { id: ID! }\n",
+                "enum GqlStatus { OPEN CLOSED }\n",
+                "union GqlResult = GqlOrder\n",
+                "type Query { orders: [GqlOrder!]! }\n",
+                "type Mutation { closeOrder(id: ID!): GqlOrder! }\n",
+            ),
+        );
+        write(
+            "prisma/schema.prisma",
+            concat!(
+                "model PrismaOrder { id Int @id status PrismaStatus }\n",
+                "enum PrismaStatus { NEW DONE }\n",
+                "type PrismaAddress { city String }\n",
+                "view ActivePrismaOrder { id Int }\n",
+            ),
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        // 1. Language labels are reported for all three IDL schema languages.
+        assert_eq!(language("proto/a.proto"), Some("Protobuf"));
+        assert_eq!(language("schema/api.graphql"), Some("GraphQL"));
+        assert_eq!(language("schema/api.gql"), Some("GraphQL"));
+        assert_eq!(language("prisma/schema.prisma"), Some("Prisma"));
+        let (_, _, _, summary) = build(&index, 4096);
+        let langs = summary["languages"].as_object().unwrap();
+        assert_eq!(langs.get("Protobuf").and_then(Value::as_u64), Some(2));
+        assert_eq!(langs.get("GraphQL").and_then(Value::as_u64), Some(1));
+        assert_eq!(langs.get("Prisma").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            summary["import_cycle_sccs"].as_u64(),
+            Some(1),
+            "circular .proto import must be surfaced in map summary: {summary:?}"
+        );
+
+        // 2. `map --cycles` detects the circular `.proto` import chain.
+        let (cycle_header, cycle_sections, cycle_summary) = build_cycles(&ws, &index);
+        assert_eq!(cycle_summary["scc_count"].as_u64(), Some(1));
+        assert_eq!(cycle_summary["affected_files"].as_u64(), Some(2));
+        assert!(
+            cycle_header[0].contains("1 cycle"),
+            "unexpected cycle header: {cycle_header:?}"
+        );
+        assert!(
+            cycle_sections[0].lines[0]
+                .contains("proto/a.proto:2 → proto/b.proto:2 → proto/a.proto"),
+            "unexpected cycle line: {:?}",
+            cycle_sections[0].lines
+        );
+
+        // 3. `map --unused` produces ZERO false positives on `.proto`, `.graphql`, `.prisma`,
+        //    while still flagging the real unused private Rust helper.
+        let unused_report = build_unused(&ws, &index);
+        let unused_names: BTreeSet<&str> = unused_report
+            .private
+            .iter()
+            .chain(&unused_report.exported)
+            .map(|item| item.name.as_str())
+            .collect();
+        assert!(
+            unused_names.contains("truly_unused_helper"),
+            "real unused Rust helper should still be reported: {unused_names:?}"
+        );
+        for idl_sym in [
+            "OrderService",
+            "CreateOrder",
+            "OrderA",
+            "OrderB",
+            "ProtoStatus",
+            "Node",
+            "GqlOrder",
+            "GqlStatus",
+            "GqlResult",
+            "Query",
+            "orders",
+            "Mutation",
+            "closeOrder",
+            "PrismaOrder",
+            "PrismaStatus",
+            "PrismaAddress",
+            "ActivePrismaOrder",
+        ] {
+            assert!(
+                !unused_names.contains(idl_sym),
+                "IDL schema symbol {idl_sym} must not be flagged as unused: {unused_names:?}"
+            );
+        }
     }
 }

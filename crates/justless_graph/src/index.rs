@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use justless_core::text::source_digest;
 use justless_core::workspace::{Location, Workspace, display_path, lock_state};
+use justless_syntax::idl_graph::{self, IdlLanguage};
 use justless_syntax::polyglot::{self, Grammar, Parsers};
 use justless_syntax::rust_syntax::{
     self, GenericPassthrough, HttpMethod, Import, Kind, MAX_WRAPPERS, ReceiverChain, ReceiverExpr,
@@ -18,7 +19,7 @@ use justless_syntax::rust_syntax::{
 };
 
 /// Bumped whenever the extracted facts or the way they resolve change.
-const FACTS_VERSION: u32 = 23;
+const FACTS_VERSION: u32 = 24;
 
 /// The cache version. A build with only some grammars keeps caches of its own:
 /// the top bit marks it, and the rest mixes the facts version with the 28-bit
@@ -53,6 +54,8 @@ struct Parsed {
     foreign: Option<polyglot::Facts>,
     #[serde(default)]
     helm: Option<polyglot::HelmFacts>,
+    #[serde(default)]
+    idl: Option<idl_graph::IdlFacts>,
     fingerprint: Fingerprint,
     stamp: Option<FileStamp>,
 }
@@ -60,7 +63,7 @@ struct Parsed {
 impl Parsed {
     /// Whether a non-Rust file was parsed as source, successfully or not.
     fn structured(&self) -> bool {
-        self.foreign.is_some() || self.helm.is_some() || self.error.is_some()
+        self.foreign.is_some() || self.helm.is_some() || self.idl.is_some() || self.error.is_some()
     }
 }
 
@@ -599,7 +602,9 @@ impl Index {
             let digest = source_digest(&bytes);
             // Extensionless scripts and `.m` files need their text to pick a grammar.
             let grammar = Grammar::detect(&file, text);
-            let structured = is_rust(&file) || grammar.is_some() || helm_role.is_some();
+            let idl_lang = IdlLanguage::for_file(&file);
+            let structured =
+                is_rust(&file) || grammar.is_some() || idl_lang.is_some() || helm_role.is_some();
             found.insert(file.clone());
             if let Some(parsed) = cache.files.get_mut(&file)
                 && parsed.digest == digest
@@ -612,11 +617,12 @@ impl Index {
                 }
                 continue;
             }
-            let (syntax, foreign, helm, error) = if is_rust(&file) {
+            let (syntax, foreign, helm, idl, error) = if is_rust(&file) {
                 match rust_syntax::parse(text) {
-                    Ok(syntax) => (syntax, None, None, None),
+                    Ok(syntax) => (syntax, None, None, None, None),
                     Err(error) => (
                         Syntax::default(),
+                        None,
                         None,
                         None,
                         Some(format!("line {}: {error}", error.span().start().line)),
@@ -624,18 +630,27 @@ impl Index {
                 }
             } else if let Some(grammar) = grammar {
                 match parsers.parse(grammar, text) {
-                    Ok(facts) => (Syntax::default(), Some(facts), None, None),
-                    Err(error) => (Syntax::default(), None, None, Some(error.to_string())),
+                    Ok(facts) => (Syntax::default(), Some(facts), None, None, None),
+                    Err(error) => (Syntax::default(), None, None, None, Some(error.to_string())),
                 }
+            } else if let Some(idl_lang) = idl_lang {
+                (
+                    Syntax::default(),
+                    None,
+                    None,
+                    Some(idl_graph::parse(idl_lang, text)),
+                    None,
+                )
             } else if let Some((chart_root, role)) = helm_role {
                 (
                     Syntax::default(),
                     None,
                     Some(polyglot::parse_helm(chart_root, role, text)),
                     None,
+                    None,
                 )
             } else {
-                (Syntax::default(), None, None, None)
+                (Syntax::default(), None, None, None, None)
             };
             cache.files.insert(
                 file,
@@ -645,6 +660,7 @@ impl Index {
                     error,
                     foreign,
                     helm,
+                    idl,
                     fingerprint: Fingerprint::new(text),
                     stamp,
                 },
@@ -717,17 +733,28 @@ impl Index {
                 .files
                 .entry(file.to_owned())
                 .or_insert_with(|| cached.clone());
-            let own = match (&parsed.foreign, &parsed.helm) {
-                (Some(facts), _) => facts.definitions.len(),
-                (None, Some(facts)) => facts.definitions.len(),
-                (None, None) => parsed.syntax.symbols.len(),
+            let own = match (&parsed.foreign, &parsed.helm, &parsed.idl) {
+                (Some(facts), _, _) => facts.definitions.len(),
+                (None, Some(facts), _) => facts.definitions.len(),
+                (None, None, Some(facts)) => facts.definitions.len(),
+                (None, None, None) => parsed.syntax.symbols.len(),
             };
-            match (definition, &mut parsed.foreign, &mut parsed.helm) {
-                (Removed::Rust(symbol), None, None) if is_rust(file) => {
+            match (
+                definition,
+                &mut parsed.foreign,
+                &mut parsed.helm,
+                &mut parsed.idl,
+            ) {
+                (Removed::Rust(symbol), None, None, None) if is_rust(file) => {
                     parsed.syntax.symbols.push(symbol.clone())
                 }
-                (Removed::Foreign(tag), Some(facts), _) => facts.definitions.push(tag.clone()),
-                (Removed::Foreign(tag), None, Some(facts)) => facts.definitions.push(tag.clone()),
+                (Removed::Foreign(tag), Some(facts), _, _) => facts.definitions.push(tag.clone()),
+                (Removed::Foreign(tag), None, Some(facts), _) => {
+                    facts.definitions.push(tag.clone())
+                }
+                (Removed::Foreign(tag), None, None, Some(facts)) => {
+                    facts.definitions.push(tag.clone())
+                }
                 _ => continue,
             }
             overlay
@@ -944,6 +971,8 @@ impl Index {
                 .map(|(name, ids)| (name.as_str(), ids.as_slice()))
                 .collect(),
         };
+        let has_idl = cache.files.keys().any(|file| parsed(file).idl.is_some());
+        let mut unresolved_rust = Vec::<(Option<usize>, &str, &Reference)>::new();
         let mut seen = HashSet::new();
         let mut resolved = Vec::new();
         let mut unit_module = Vec::new();
@@ -975,6 +1004,9 @@ impl Index {
                     &mut ref_module,
                     &mut resolved,
                 );
+                if resolved.is_empty() && has_idl && !reference.inferred_receiver {
+                    unresolved_rust.push((from, unit.file.as_str(), reference));
+                }
                 for &(to, kind, inferred) in &resolved {
                     if seen.insert((from, to, unit.file.as_str(), reference.line, kind as u8)) {
                         index.edges.push(Edge {
@@ -1028,7 +1060,51 @@ impl Index {
                 }
             }
         }
-        index.add_foreign(cache, overlay, configs, &rust_routes, &mut restored);
+        let idl_symbols = index.add_idl(cache, overlay, &mut restored);
+        if !unresolved_rust.is_empty() && !idl_symbols.is_empty() {
+            for (from, file, reference) in unresolved_rust {
+                let target = if reference.path.len() >= 2 {
+                    let owner = reference.path[reference.path.len() - 2].as_str();
+                    let last = reference.path[reference.path.len() - 1].as_str();
+                    idl_symbols
+                        .resolve_member(owner, last)
+                        .or_else(|| idl_symbols.resolve_type(last))
+                } else {
+                    reference
+                        .path
+                        .last()
+                        .and_then(|last| idl_symbols.resolve_type(last))
+                };
+                if let Some((to, inferred)) = target {
+                    let kind = if reference.kind == Kind::Import {
+                        Kind::Reference
+                    } else {
+                        reference.kind
+                    };
+                    if seen.insert((from, to, file, reference.line, kind as u8)) {
+                        index.edges.push(Edge {
+                            from,
+                            to,
+                            kind,
+                            inferred,
+                            location: Location {
+                                file: file.to_owned(),
+                                start: reference.line,
+                                end: reference.line,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        index.add_foreign(
+            cache,
+            overlay,
+            configs,
+            &rust_routes,
+            &idl_symbols,
+            &mut restored,
+        );
         index.add_helm(cache, overlay, &mut restored);
         index.incoming = vec![Vec::new(); index.definitions.len()];
         index.outgoing = vec![Vec::new(); index.definitions.len()];
@@ -1047,6 +1123,7 @@ impl Index {
         overlay: &Overlay,
         configs: &ProjectConfigs,
         rust_routes: &[(Option<HttpMethod>, String, usize)],
+        idl_symbols: &IdlSymbols<'_>,
         restored: &mut Vec<(usize, usize)>,
     ) {
         let mut units = BTreeMap::new();
@@ -1370,7 +1447,9 @@ impl Index {
                         };
                         matched.map(|id| (id, true))
                     }
-                    Kind::Data => only(tables.get(name)).map(|id| (id, true)),
+                    Kind::Data => only(tables.get(name))
+                        .map(|id| (id, true))
+                        .or_else(|| idl_symbols.resolve_prisma_table(name)),
                     _ if family == Grammar::Hcl => locals
                         .get(name)
                         .copied()
@@ -1476,8 +1555,10 @@ impl Index {
                                                 .is_some_and(|rest| rest.starts_with('.'))
                                         })
                                     {
-                                        // 2. Known external namespace (`fmt.Println`, `fs.readFile`).
-                                        None
+                                        // 2. Known external namespace (`fmt.Println`, `fs.readFile`),
+                                        //    or generated IDL namespace (`pb.CreateOrderRequest`,
+                                        //    `orders_pb2.OrderService`) when uniquely matched.
+                                        idl_symbols.resolve_type(name)
                                     } else if let Some((ns_targets, type_name)) =
                                         split_namespace_prefix(qualifier, &ns_files)
                                     {
@@ -1561,28 +1642,40 @@ impl Index {
                                             }
                                             unique(found.into_iter()).map(|id| (id, false))
                                         });
-                                        member.or_else(|| {
-                                            if reference.kind == Kind::Reference {
-                                                resolve(name)
-                                                    .filter(|(id, _)| !signatures.contains(id))
-                                            } else {
-                                                // Never link a qualified method call to a top-level
-                                                // local/alias function as certain; allow only an
-                                                // inferred unique-method fallback (e.g. inheritance).
-                                                only(families.get(&(family, name)))
-                                                    .filter(|id| {
-                                                        !signatures.contains(id)
-                                                            && self.definitions[*id].kind
-                                                                == "method"
-                                                    })
-                                                    .map(|id| (id, true))
-                                            }
-                                        })
+                                        member
+                                            .or_else(|| {
+                                                if reference.kind == Kind::Reference {
+                                                    resolve(name)
+                                                        .filter(|(id, _)| !signatures.contains(id))
+                                                } else {
+                                                    // Never link a qualified method call to a top-level
+                                                    // local/alias function as certain; allow only an
+                                                    // inferred unique-method fallback (e.g. inheritance).
+                                                    only(families.get(&(family, name)))
+                                                        .filter(|id| {
+                                                            !signatures.contains(id)
+                                                                && self.definitions[*id].kind
+                                                                    == "method"
+                                                        })
+                                                        .map(|id| (id, true))
+                                                }
+                                            })
+                                            .or_else(|| {
+                                                idl_symbols.resolve_member(qualifier, name).or_else(
+                                                    || {
+                                                        (reference.kind == Kind::Reference)
+                                                            .then(|| idl_symbols.resolve_type(name))
+                                                            .flatten()
+                                                    },
+                                                )
+                                            })
                                     }
                                 } else {
                                     // Unqualified reference/call: an interface or type alias
                                     // member is named only through its type, never guessed.
-                                    resolve(name).filter(|(id, _)| !signatures.contains(id))
+                                    resolve(name)
+                                        .filter(|(id, _)| !signatures.contains(id))
+                                        .or_else(|| idl_symbols.resolve_type(name))
                                 }
                             }
                         }
@@ -1653,6 +1746,255 @@ impl Index {
                 },
             });
         }
+    }
+
+    fn add_idl<'a>(
+        &mut self,
+        cache: &'a Cache,
+        overlay: &'a Overlay,
+        restored: &mut Vec<(usize, usize)>,
+    ) -> IdlSymbols<'a> {
+        let mut units = BTreeMap::<&'a str, (usize, usize, &'a idl_graph::IdlFacts)>::new();
+        let mut by_lang_files = BTreeMap::<IdlLanguage, Vec<&'a str>>::new();
+        let mut by_lang_top = BTreeMap::<(IdlLanguage, &'a str), Vec<usize>>::new();
+        let mut by_lang_all = BTreeMap::<(IdlLanguage, &'a str), Vec<usize>>::new();
+        let mut by_file_path = HashMap::<(&'a str, &'a str), Vec<usize>>::new();
+        let mut symbols = IdlSymbols::default();
+
+        for file in cache.files.keys() {
+            let Some(facts) = &overlay.parsed(cache, file).idl else {
+                continue;
+            };
+            let module = self.add_file_definition(file, facts.lines);
+            let origin = self.definitions.len();
+            units.insert(file.as_str(), (module, origin, facts));
+            by_lang_files
+                .entry(facts.language)
+                .or_default()
+                .push(file.as_str());
+            for (position, tag) in facts.definitions.iter().enumerate() {
+                if let Some(entry) = overlay.restores(file, position) {
+                    restored.push((entry, self.definitions.len()));
+                }
+                let id = self.add_polyglot_definition(file, tag);
+                by_file_path
+                    .entry((file.as_str(), tag.path.as_str()))
+                    .or_default()
+                    .push(id);
+                by_lang_all
+                    .entry((facts.language, tag.name.as_str()))
+                    .or_default()
+                    .push(id);
+                if tag.name == tag.path {
+                    by_lang_top
+                        .entry((facts.language, tag.name.as_str()))
+                        .or_default()
+                        .push(id);
+                    symbols
+                        .top_by_name
+                        .entry(tag.name.as_str())
+                        .or_default()
+                        .push(id);
+                    if facts.language == IdlLanguage::Prisma
+                        && matches!(tag.kind.as_str(), "model" | "view")
+                    {
+                        symbols
+                            .prisma_tables
+                            .entry(tag.name.as_str())
+                            .or_default()
+                            .push(id);
+                    }
+                } else if let Some((owner, member)) = tag.path.rsplit_once("::") {
+                    let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+                    symbols
+                        .member_by_owner
+                        .entry((owner_short, member))
+                        .or_default()
+                        .push(id);
+                }
+            }
+        }
+
+        if units.is_empty() {
+            return symbols;
+        }
+
+        let proto_files = by_lang_files
+            .get(&IdlLanguage::Protobuf)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        // Precompute direct resolved `.proto` imports so transitive `import public`
+        // chains can be expanded cleanly.
+        let mut proto_direct_imports = HashMap::<&'a str, Vec<(&'a str, usize, bool)>>::new();
+        for (&file, &(_, _, facts)) in &units {
+            if facts.language != IdlLanguage::Protobuf || facts.imports.is_empty() {
+                continue;
+            }
+            let mut resolved = Vec::new();
+            for import in &facts.imports {
+                if let Some(target) = proto_import_target(file, &import.path, &units, proto_files) {
+                    resolved.push((target, import.line, import.reexport));
+                }
+            }
+            if !resolved.is_empty() {
+                proto_direct_imports.insert(file, resolved);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for (&file, &(module, origin, facts)) in &units {
+            let mut attach = |from, to, kind, line, inferred| {
+                Self::push_unique_edge(
+                    &mut self.edges,
+                    &mut seen,
+                    file,
+                    from,
+                    to,
+                    kind,
+                    line,
+                    inferred,
+                );
+            };
+
+            let mut imported_files = Vec::<&'a str>::new();
+            if let Some(direct) = proto_direct_imports.get(file) {
+                let mut visited = HashSet::<&'a str>::from([file]);
+                let mut queue = VecDeque::<(&'a str, u8)>::new();
+                for &(target, line, _) in direct {
+                    let &(target_module, _, _) = &units[target];
+                    attach(module, target_module, Kind::Import, line, false);
+                    if visited.insert(target) {
+                        imported_files.push(target);
+                        queue.push_back((target, FOREIGN_REEXPORT_HOPS));
+                    }
+                }
+                while let Some((curr, hops)) = queue.pop_front() {
+                    if hops == 0 {
+                        continue;
+                    }
+                    if let Some(nexts) = proto_direct_imports.get(curr) {
+                        for &(next_target, _, is_public) in nexts {
+                            if is_public && visited.insert(next_target) {
+                                imported_files.push(next_target);
+                                queue.push_back((next_target, hops - 1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let lookup_in_imported = |path_or_name: &str| -> Option<usize> {
+                let mut matches = Vec::new();
+                for &imp_file in &imported_files {
+                    if let Some(ids) = by_file_path.get(&(imp_file, path_or_name)) {
+                        matches.extend_from_slice(ids);
+                    }
+                }
+                unique(matches.into_iter())
+            };
+
+            for reference in &facts.references {
+                let from = match reference.from {
+                    Some(id) if id < facts.definitions.len() => origin + id,
+                    Some(_) => continue,
+                    None => module,
+                };
+                let name = reference.name.as_str();
+                let resolution = match reference
+                    .target
+                    .filter(|&target| target < facts.definitions.len())
+                {
+                    Some(target) => Some((origin + target, false)),
+                    None => match facts.language {
+                        IdlLanguage::Protobuf => {
+                            let is_wkt = reference.qualifier.as_deref().is_some_and(|q| {
+                                q == "google.protobuf" || q.starts_with("google.protobuf.")
+                            });
+                            if is_wkt {
+                                let mut matches = Vec::new();
+                                for &imp_file in &imported_files {
+                                    let norm = imp_file.replace('\\', "/");
+                                    if (norm.starts_with("google/protobuf/")
+                                        || norm.contains("/google/protobuf/"))
+                                        && let Some(ids) = by_file_path.get(&(imp_file, name))
+                                    {
+                                        matches.extend_from_slice(ids);
+                                    }
+                                }
+                                unique(matches.into_iter()).map(|id| (id, false))
+                            } else {
+                                let owner_path = reference
+                                    .from
+                                    .and_then(|id| facts.definitions.get(id))
+                                    .map(|def| def.path.as_str());
+                                let mut hit: Option<(usize, bool)> = None;
+                                if let Some(qual) = reference.qualifier.as_deref() {
+                                    // Try progressively stripping leading package segments
+                                    // (e.g. `acme.v1.Outer.Inner` -> `Outer::Inner`).
+                                    let mut tail = Some(qual);
+                                    while let Some(q) = tail {
+                                        let nested_path =
+                                            format!("{}::{name}", q.replace('.', "::"));
+                                        if let Some(id) =
+                                            only(by_file_path.get(&(file, nested_path.as_str())))
+                                        {
+                                            hit = Some((id, false));
+                                            break;
+                                        }
+                                        if let Some(id) = lookup_in_imported(&nested_path) {
+                                            hit = Some((id, false));
+                                            break;
+                                        }
+                                        tail = q.split_once('.').map(|(_, rest)| rest);
+                                    }
+                                } else if let Some(mut scope) = owner_path {
+                                    // Check enclosing nested scopes inside the same file first.
+                                    loop {
+                                        let nested_path = format!("{scope}::{name}");
+                                        if let Some(id) =
+                                            only(by_file_path.get(&(file, nested_path.as_str())))
+                                        {
+                                            hit = Some((id, false));
+                                            break;
+                                        }
+                                        match scope.rsplit_once("::") {
+                                            Some((parent, _)) => scope = parent,
+                                            None => break,
+                                        }
+                                    }
+                                }
+                                if hit.is_none() && reference.qualifier.is_none() {
+                                    hit =
+                                        only(by_file_path.get(&(file, name))).map(|id| (id, false));
+                                }
+                                if hit.is_none() {
+                                    hit = lookup_in_imported(name).map(|id| (id, false));
+                                }
+                                if hit.is_none() {
+                                    hit = only(by_lang_top.get(&(IdlLanguage::Protobuf, name)))
+                                        .map(|id| (id, true));
+                                }
+                                hit
+                            }
+                        }
+                        IdlLanguage::GraphQl | IdlLanguage::Prisma => {
+                            only(by_file_path.get(&(file, name)))
+                                .or_else(|| only(by_lang_top.get(&(facts.language, name))))
+                                .or_else(|| only(by_lang_all.get(&(facts.language, name))))
+                                .map(|id| (id, false))
+                        }
+                    },
+                };
+                if let Some((to, inferred)) = resolution
+                    && to != from
+                {
+                    attach(from, to, reference.kind, reference.line, inferred);
+                }
+            }
+        }
+
+        symbols
     }
 
     fn add_helm(&mut self, cache: &Cache, overlay: &Overlay, restored: &mut Vec<(usize, usize)>) {
@@ -1869,7 +2211,8 @@ impl Index {
                     && (!symbols
                         || reason.starts_with("unreadable")
                         || is_rust(file)
-                        || Grammar::for_file(file).is_some())
+                        || Grammar::for_file(file).is_some()
+                        || IdlLanguage::for_file(file).is_some())
             })
             .collect();
         let (file, reason) = skipped.first()?;
@@ -2366,6 +2709,12 @@ fn is_type_like(kind: &str) -> bool {
             | "actor"
             | "object"
             | "mixin"
+            | "service"
+            | "message"
+            | "model"
+            | "input"
+            | "view"
+            | "scalar"
     )
 }
 
@@ -2374,8 +2723,101 @@ fn is_type_like(kind: &str) -> bool {
 fn is_callable_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "function" | "method" | "constructor" | "macro" | "procedure"
+        "function"
+            | "method"
+            | "constructor"
+            | "macro"
+            | "procedure"
+            | "rpc"
+            | "query"
+            | "mutation"
+            | "subscription"
     )
+}
+
+#[derive(Default)]
+struct IdlSymbols<'a> {
+    top_by_name: BTreeMap<&'a str, Vec<usize>>,
+    member_by_owner: BTreeMap<(&'a str, &'a str), Vec<usize>>,
+    prisma_tables: BTreeMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> IdlSymbols<'a> {
+    fn is_empty(&self) -> bool {
+        self.top_by_name.is_empty() && self.member_by_owner.is_empty()
+    }
+
+    fn resolve_type(&self, name: &str) -> Option<(usize, bool)> {
+        if !name.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        if matches!(name, "Query" | "Mutation" | "Subscription") {
+            return None;
+        }
+        only(self.top_by_name.get(name)).map(|id| (id, true))
+    }
+
+    fn resolve_member(&self, owner: &str, member: &str) -> Option<(usize, bool)> {
+        let seg = owner.rsplit(['.', ':']).next().unwrap_or(owner);
+        if let Some(id) = only(self.member_by_owner.get(&(seg, member))) {
+            return Some((id, true));
+        }
+        for suffix in ["BlockingStub", "FutureStub", "Client", "Server", "Stub"] {
+            if let Some(base) = seg.strip_suffix(suffix)
+                && !base.is_empty()
+                && let Some(id) = only(self.member_by_owner.get(&(base, member)))
+            {
+                return Some((id, true));
+            }
+        }
+        None
+    }
+
+    fn resolve_prisma_table(&self, name: &str) -> Option<(usize, bool)> {
+        only(self.prisma_tables.get(name)).map(|id| (id, true))
+    }
+}
+
+fn proto_import_target<'a>(
+    file: &str,
+    source: &str,
+    units: &BTreeMap<&'a str, (usize, usize, &'a idl_graph::IdlFacts)>,
+    proto_files: &[&'a str],
+) -> Option<&'a str> {
+    let norm = source.replace('\\', "/");
+    let norm_spec = norm.trim_start_matches("./");
+    if norm_spec.is_empty() {
+        return None;
+    }
+    let exact = |path: &str| units.get_key_value(path).map(|(&hit, _)| hit);
+    if let Some(hit) = exact(norm_spec) {
+        return Some(hit);
+    }
+    if let Some(parent) = Path::new(file).parent() {
+        if let Some(rel) = normalize(&parent.join(source))
+            && let Some(hit) = exact(&rel)
+        {
+            return Some(hit);
+        }
+        for ancestor in parent.ancestors().skip(1) {
+            if let Some(cand) = normalize(&ancestor.join(norm_spec))
+                && let Some(hit) = exact(&cand)
+            {
+                return Some(hit);
+            }
+        }
+    }
+    let slash_suffix = format!("/{norm_spec}");
+    let mut matches = proto_files.iter().copied().filter(|candidate| {
+        let c = if candidate.contains('\\') {
+            Cow::Owned(candidate.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(*candidate)
+        };
+        c == norm_spec || c.ends_with(&slash_suffix)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 pub fn is_call(kind: Kind) -> bool {
@@ -6052,6 +6494,7 @@ mod binary {
         ProjectConfigs, is_rust,
     };
     use justless_core::workspace::Location;
+    use justless_syntax::idl_graph::{self, IdlLanguage};
     use justless_syntax::polyglot::{self, Grammar};
     use justless_syntax::rust_syntax::{
         Field, GenericPassthrough, HttpMethod, Import, Kind, MAX_WRAPPERS, ModuleFile,
@@ -6091,6 +6534,7 @@ mod binary {
     const ENTRY_STAMP: u8 = 1 << 3;
     const ENTRY_FINGERPRINT: u8 = 1 << 4;
     const ENTRY_HELM: u8 = 1 << 5;
+    const ENTRY_IDL: u8 = 1 << 6;
 
     const SYM_TEST: u8 = 1 << 0;
     const SYM_END_DELTA: u8 = 1 << 3;
@@ -6703,6 +7147,9 @@ mod binary {
         if parsed.helm.is_some() {
             flags |= ENTRY_HELM;
         }
+        if parsed.idl.is_some() {
+            flags |= ENTRY_IDL;
+        }
         out.push(flags);
         write_raw_str(out, &parsed.digest);
         if let Some(error) = &parsed.error {
@@ -6730,6 +7177,9 @@ mod binary {
         }
         if let Some(facts) = &parsed.helm {
             encode_helm(out, interner, facts);
+        }
+        if let Some(facts) = &parsed.idl {
+            encode_idl(out, interner, facts);
         }
     }
 
@@ -6773,12 +7223,18 @@ mod binary {
         } else {
             None
         };
+        let idl = if flags & ENTRY_IDL != 0 {
+            Some(decode_idl(reader, strings)?)
+        } else {
+            None
+        };
         Ok(Parsed {
             digest,
             syntax,
             error,
             foreign,
             helm,
+            idl,
             fingerprint: Fingerprint(words),
             stamp,
         })
@@ -7523,18 +7979,13 @@ mod binary {
         })
     }
 
-    fn encode_foreign<'a>(
+    fn encode_polyglot_imports<'a>(
         out: &mut Vec<u8>,
         interner: &mut Interner<'a>,
-        facts: &'a polyglot::Facts,
+        imports: &'a [polyglot::Import],
     ) {
-        out.push(encode_grammar(facts.grammar));
-        write_varint(out, facts.lines as u64);
-        encode_polyglot_defs(out, interner, &facts.definitions);
-        encode_polyglot_refs(out, interner, &facts.references, true);
-
-        write_varint(out, facts.imports.len() as u64);
-        for import in &facts.imports {
+        write_varint(out, imports.len() as u64);
+        for import in imports {
             write_varint(out, u64::from(interner.intern(&import.path)));
             write_varint(out, import.line as u64);
             let mut imp_flags = 0u8;
@@ -7557,21 +8008,13 @@ mod binary {
                 write_varint(out, u64::from(interner.intern(name)));
             }
         }
-
-        write_varint(out, facts.routes.len() as u64);
-        for route in &facts.routes {
-            out.push(encode_opt_http_method(route.method));
-            write_varint(out, u64::from(interner.intern(&route.path)));
-            write_varint(out, route.handler as u64);
-        }
     }
 
-    fn decode_foreign(reader: &mut Reader<'_>, strings: &[String]) -> Result<polyglot::Facts> {
-        let grammar = decode_grammar(reader.read_u8()?)?;
-        let lines = reader.read_usize()?;
-        let definitions = decode_polyglot_defs(reader, strings)?;
-        let references = decode_polyglot_refs(reader, strings, definitions.len(), true, "foreign")?;
-
+    fn decode_polyglot_imports(
+        reader: &mut Reader<'_>,
+        strings: &[String],
+        label: &str,
+    ) -> Result<Vec<polyglot::Import>> {
         let import_count = reader.read_usize()?;
         let mut imports = Vec::with_capacity(import_count.min(reader.remaining() / 4));
         for _ in 0..import_count {
@@ -7580,7 +8023,7 @@ mod binary {
             let imp_flags = reader.read_u8()?;
             ensure!(
                 imp_flags & !(IMPORT_REEXPORT | IMPORT_WILDCARD | IMPORT_NAMESPACE) == 0,
-                "invalid foreign import flags {imp_flags}"
+                "invalid {label} import flags {imp_flags}"
             );
             let namespace = if imp_flags & IMPORT_NAMESPACE != 0 {
                 Some(reader.read_interned(strings)?)
@@ -7603,6 +8046,34 @@ mod binary {
                 namespace,
             });
         }
+        Ok(imports)
+    }
+
+    fn encode_foreign<'a>(
+        out: &mut Vec<u8>,
+        interner: &mut Interner<'a>,
+        facts: &'a polyglot::Facts,
+    ) {
+        out.push(encode_grammar(facts.grammar));
+        write_varint(out, facts.lines as u64);
+        encode_polyglot_defs(out, interner, &facts.definitions);
+        encode_polyglot_refs(out, interner, &facts.references, true);
+        encode_polyglot_imports(out, interner, &facts.imports);
+
+        write_varint(out, facts.routes.len() as u64);
+        for route in &facts.routes {
+            out.push(encode_opt_http_method(route.method));
+            write_varint(out, u64::from(interner.intern(&route.path)));
+            write_varint(out, route.handler as u64);
+        }
+    }
+
+    fn decode_foreign(reader: &mut Reader<'_>, strings: &[String]) -> Result<polyglot::Facts> {
+        let grammar = decode_grammar(reader.read_u8()?)?;
+        let lines = reader.read_usize()?;
+        let definitions = decode_polyglot_defs(reader, strings)?;
+        let references = decode_polyglot_refs(reader, strings, definitions.len(), true, "foreign")?;
+        let imports = decode_polyglot_imports(reader, strings, "foreign")?;
 
         let route_count = reader.read_usize()?;
         let mut routes = Vec::with_capacity(route_count.min(reader.remaining() / 3));
@@ -7629,6 +8100,50 @@ mod binary {
             references,
             imports,
             routes,
+        })
+    }
+
+    fn encode_idl_language(language: IdlLanguage) -> u8 {
+        match language {
+            IdlLanguage::Protobuf => 0,
+            IdlLanguage::GraphQl => 1,
+            IdlLanguage::Prisma => 2,
+        }
+    }
+
+    fn decode_idl_language(tag: u8) -> Result<IdlLanguage> {
+        Ok(match tag {
+            0 => IdlLanguage::Protobuf,
+            1 => IdlLanguage::GraphQl,
+            2 => IdlLanguage::Prisma,
+            other => bail!("invalid idl language tag {other}"),
+        })
+    }
+
+    fn encode_idl<'a>(
+        out: &mut Vec<u8>,
+        interner: &mut Interner<'a>,
+        facts: &'a idl_graph::IdlFacts,
+    ) {
+        out.push(encode_idl_language(facts.language));
+        write_varint(out, facts.lines as u64);
+        encode_polyglot_defs(out, interner, &facts.definitions);
+        encode_polyglot_refs(out, interner, &facts.references, true);
+        encode_polyglot_imports(out, interner, &facts.imports);
+    }
+
+    fn decode_idl(reader: &mut Reader<'_>, strings: &[String]) -> Result<idl_graph::IdlFacts> {
+        let language = decode_idl_language(reader.read_u8()?)?;
+        let lines = reader.read_usize()?;
+        let definitions = decode_polyglot_defs(reader, strings)?;
+        let references = decode_polyglot_refs(reader, strings, definitions.len(), true, "idl")?;
+        let imports = decode_polyglot_imports(reader, strings, "idl")?;
+        Ok(idl_graph::IdlFacts {
+            language,
+            lines,
+            definitions,
+            references,
+            imports,
         })
     }
 
@@ -8080,6 +8595,7 @@ mod tests {
                 error: None,
                 foreign: None,
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::new("pub fn alpha() { test_alpha(); }"),
                 stamp: Some(FileStamp {
                     device: 42,
@@ -8155,6 +8671,7 @@ mod tests {
                     }],
                 }),
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -9338,6 +9855,7 @@ mod tests {
                     polyglot::HelmRole::Values,
                     "replicaCount: 2\n",
                 )),
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -9362,6 +9880,7 @@ mod tests {
                         kind: Kind::Reference,
                     }],
                 }),
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -9430,6 +9949,7 @@ mod tests {
                     routes: Vec::new(),
                 }),
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -9487,6 +10007,7 @@ mod tests {
                     }],
                 }),
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -10111,6 +10632,7 @@ mod rust_receiver_tests {
                 error: None,
                 foreign: None,
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -10156,6 +10678,7 @@ mod rust_receiver_tests {
                 error: None,
                 foreign: None,
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -11197,6 +11720,7 @@ mod polyglot_graph_and_routes_tests {
                 error: None,
                 foreign: None,
                 helm: None,
+                idl: None,
                 fingerprint: Fingerprint::default(),
                 stamp: None,
             },
@@ -11611,5 +12135,431 @@ mod related_tests_and_module_tests {
         assert!(index.rust_module_info(lib_tests_id, |_| true).is_none());
         let ruby_id = index.select("Billing").unwrap();
         assert!(index.rust_module_info(ruby_id, |_| true).is_none());
+    }
+
+    #[test]
+    fn protobuf_schema_imports_nested_types_binary_cache_and_cross_language_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"orders_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "proto/common/money.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package common;\n",
+                "message Money {\n",
+                "  string currency = 1;\n",
+                "  int64 units = 2;\n",
+                "}\n",
+            ),
+        );
+        write(
+            "proto/common/shared.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "import public \"common/money.proto\";\n",
+                "message Timestamp {\n",
+                "  int64 unrelated_local_sec = 1;\n",
+                "}\n",
+            ),
+        );
+        write(
+            "proto/orders/order.proto",
+            concat!(
+                "syntax = \"proto3\";\n",
+                "package acme.orders.v1;\n",
+                "import \"common/shared.proto\";\n",
+                "service OrderService {\n",
+                "  rpc CreateOrder(CreateOrderRequest) returns (Order);\n",
+                "}\n",
+                "message CreateOrderRequest {\n",
+                "  repeated Order.LineItem items = 1;\n",
+                "  google.protobuf.Timestamp requested_at = 2;\n",
+                "}\n",
+                "message Order {\n",
+                "  message LineItem {\n",
+                "    string sku = 1;\n",
+                "    common.Money price = 2;\n",
+                "  }\n",
+                "  common.Money total = 1;\n",
+                "  map<string, LineItem> by_sku = 2;\n",
+                "  OrderStatus status = 3;\n",
+                "}\n",
+                "enum OrderStatus {\n",
+                "  ORDER_STATUS_UNSPECIFIED = 0;\n",
+                "  ORDER_STATUS_PAID = 1;\n",
+                "}\n",
+            ),
+        );
+        write(
+            "src/lib.rs",
+            concat!(
+                "pub fn submit_order(req: pb::CreateOrderRequest) -> pb::Order {\n",
+                "    pb::OrderServiceClient::CreateOrder(req)\n",
+                "}\n",
+                "#[test]\n",
+                "fn test_submit_order() {\n",
+                "    let _ = submit_order(todo!());\n",
+                "}\n",
+            ),
+        );
+        write(
+            "web/client.ts",
+            concat!(
+                "import { CreateOrderRequest } from './gen/order_pb';\n",
+                "export function sendOrder() {\n",
+                "  return new CreateOrderRequest();\n",
+                "}\n",
+            ),
+        );
+        write(
+            "app/worker.py",
+            concat!(
+                "import orders_pb2\n",
+                "def dispatch_order():\n",
+                "    return orders_pb2.CreateOrderRequest()\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let cold = Index::open(&ws).unwrap();
+        // Second open exercises the pre-assembled binary fast-path cache.
+        let warm = Index::open(&ws).unwrap();
+
+        for (label, index) in [("cold", &cold), ("warm", &warm)] {
+            let rpc_id = index
+                .select("OrderService::CreateOrder")
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let req_id = index.select("CreateOrderRequest").unwrap();
+            let order_id = index.select("Order").unwrap();
+            let line_item_id = index.select("Order::LineItem").unwrap();
+            let status_id = index.select("OrderStatus").unwrap();
+            let money_id = index.select("Money").unwrap();
+            let local_ts_id = index.select("Timestamp").unwrap();
+
+            assert_eq!(index.definitions[rpc_id].kind, "rpc");
+            assert_eq!(index.definitions[order_id].kind, "message");
+            assert_eq!(index.definitions[status_id].kind, "enum");
+
+            // Certain schema-to-schema edges: RPC -> request/response, message -> nested/imported.
+            let has_certain = |from: usize, to: usize| {
+                index
+                    .outgoing(from)
+                    .any(|e| e.to == to && !e.inferred && e.kind == Kind::Reference)
+            };
+            assert!(has_certain(rpc_id, req_id), "{label}: rpc -> req");
+            assert!(has_certain(rpc_id, order_id), "{label}: rpc -> order");
+            assert!(
+                has_certain(req_id, line_item_id),
+                "{label}: req -> Order::LineItem"
+            );
+            assert!(
+                has_certain(order_id, money_id),
+                "{label}: order -> transitive import public Money"
+            );
+            assert!(
+                has_certain(order_id, line_item_id),
+                "{label}: order -> map<string, LineItem>"
+            );
+            assert!(
+                has_certain(order_id, status_id),
+                "{label}: order -> OrderStatus"
+            );
+            assert!(
+                has_certain(line_item_id, money_id),
+                "{label}: Order::LineItem -> Money"
+            );
+
+            // `google.protobuf.Timestamp` must NOT link to an unrelated workspace `Timestamp`
+            // unless that well-known file was actually imported.
+            assert!(
+                !index.outgoing(req_id).any(|e| e.to == local_ts_id),
+                "{label}: WKT google.protobuf.Timestamp falsely linked to unrelated Timestamp"
+            );
+
+            // Multi-hop certain path across `.proto` files: RPC -> Order -> Money.
+            let path = index.path(rpc_id, money_id).expect("rpc -> Money path");
+            assert_eq!(path.len(), 2, "{label}: {path:?}");
+            assert!(
+                path.iter().all(|(e, _)| !e.inferred),
+                "{label}: schema path must be certain"
+            );
+
+            // Cross-language Rust -> Protobuf edges (`inferred: true`) and test reachability.
+            let rust_fn = index.select("submit_order").unwrap();
+            assert!(
+                index
+                    .outgoing(rust_fn)
+                    .any(|e| e.to == req_id && e.inferred),
+                "{label}: Rust -> CreateOrderRequest"
+            );
+            assert!(
+                index
+                    .outgoing(rust_fn)
+                    .any(|e| e.to == order_id && e.inferred),
+                "{label}: Rust -> Order"
+            );
+            assert!(
+                index
+                    .outgoing(rust_fn)
+                    .any(|e| e.to == rpc_id && e.inferred),
+                "{label}: Rust OrderServiceClient::CreateOrder -> OrderService::CreateOrder"
+            );
+            let tests: Vec<&str> = index
+                .related_tests(req_id, 8)
+                .into_iter()
+                .map(|(tid, _, _)| index.definitions[tid].qualified.as_str())
+                .collect();
+            assert!(
+                tests.iter().any(|t| t.ends_with("test_submit_order")),
+                "{label}: related_tests(CreateOrderRequest) missed test_submit_order: {tests:?}"
+            );
+
+            if Grammar::TypeScript.is_available() {
+                let ts_fn = index.select("sendOrder").unwrap();
+                assert!(
+                    index.outgoing(ts_fn).any(|e| e.to == req_id && e.inferred),
+                    "{label}: TS -> CreateOrderRequest"
+                );
+            }
+            if Grammar::Python.is_available() {
+                let py_fn = index.select("dispatch_order").unwrap();
+                assert!(
+                    index.outgoing(py_fn).any(|e| e.to == req_id && e.inferred),
+                    "{label}: Python external_ns orders_pb2.CreateOrderRequest -> CreateOrderRequest"
+                );
+            }
+        }
+
+        // Raw-section decode + re-assembly via `with_removed` preserves IDL facts too.
+        let (rebuilt, _) = warm.with_removed(&[], &[]).expect("rebuilt from raw cache");
+        assert!(rebuilt.select("OrderService::CreateOrder").is_ok());
+        assert!(rebuilt.select("Money").is_ok());
+    }
+
+    #[test]
+    fn graphql_cross_file_schema_links_and_root_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "schema/base.graphql",
+            concat!(
+                "scalar DateTime\n",
+                "interface Node { id: ID! }\n",
+                "enum OrderStatus { PENDING PAID }\n",
+                "type Order implements Node {\n",
+                "  id: ID!\n",
+                "  status: OrderStatus!\n",
+                "  createdAt: DateTime!\n",
+                "}\n",
+                "type Invoice implements Node { id: ID! }\n",
+                "union SearchResult = Order | Invoice\n",
+            ),
+        );
+        write(
+            "schema/ops.gql",
+            concat!(
+                "input OrderFilter { status: OrderStatus }\n",
+                "input CreateOrderInput { note: String }\n",
+                "type Query {\n",
+                "  orders(filter: OrderFilter): [Order!]!\n",
+                "}\n",
+                "type Mutation {\n",
+                "  createOrder(input: CreateOrderInput!): Order!\n",
+                "}\n",
+                "extend type Subscription {\n",
+                "  orderUpdated(id: ID!): Order!\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+
+        let node_id = index.select("Node").unwrap();
+        let order_id = index.select("Order").unwrap();
+        let invoice_id = index.select("Invoice").unwrap();
+        let union_id = index.select("SearchResult").unwrap();
+        let filter_id = index.select("OrderFilter").unwrap();
+        let input_id = index.select("CreateOrderInput").unwrap();
+        let status_id = index.select("OrderStatus").unwrap();
+        let dt_id = index.select("DateTime").unwrap();
+        let q_orders = index.select("Query::orders").unwrap();
+        let m_create = index.select("Mutation::createOrder").unwrap();
+        let s_updated = index.select("Subscription::orderUpdated").unwrap();
+
+        assert_eq!(index.definitions[q_orders].kind, "query");
+        assert_eq!(index.definitions[m_create].kind, "mutation");
+        assert_eq!(index.definitions[s_updated].kind, "subscription");
+
+        let has_certain =
+            |from: usize, to: usize| index.outgoing(from).any(|e| e.to == to && !e.inferred);
+        assert!(has_certain(order_id, node_id));
+        assert!(has_certain(order_id, status_id));
+        assert!(has_certain(order_id, dt_id));
+        assert!(has_certain(union_id, order_id));
+        assert!(has_certain(union_id, invoice_id));
+        assert!(has_certain(filter_id, status_id));
+        assert!(has_certain(q_orders, filter_id));
+        assert!(has_certain(q_orders, order_id));
+        assert!(has_certain(m_create, input_id));
+        assert!(has_certain(m_create, order_id));
+        assert!(has_certain(s_updated, order_id));
+
+        let path = index
+            .path(m_create, node_id)
+            .expect("Mutation::createOrder -> Order -> Node");
+        assert_eq!(path.len(), 2);
+        assert!(path.iter().all(|(e, _)| !e.inferred));
+    }
+
+    #[test]
+    fn prisma_multi_file_models_relations_and_corrupt_idl_cache_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "prisma/schema.prisma",
+            concat!(
+                "datasource db { provider = \"postgresql\" }\n",
+                "generator client { provider = \"prisma-client-js\" }\n",
+                "model Order {\n",
+                "  id         Int         @id @default(autoincrement())\n",
+                "  customerId Int\n",
+                "  customer   Customer    @relation(fields: [customerId], references: [id])\n",
+                "  items      OrderItem[]\n",
+                "  status     OrderStatus\n",
+                "}\n",
+                "model OrderItem {\n",
+                "  id      Int   @id\n",
+                "  orderId Int\n",
+                "  order   Order @relation(fields: [orderId], references: [id])\n",
+                "}\n",
+            ),
+        );
+        write(
+            "prisma/customer.prisma",
+            concat!(
+                "model Customer {\n",
+                "  id      Int      @id\n",
+                "  address Address?\n",
+                "}\n",
+                "type Address {\n",
+                "  city String\n",
+                "}\n",
+                "enum OrderStatus { PENDING PAID }\n",
+                "view ActiveOrder {\n",
+                "  customer Customer\n",
+                "}\n",
+            ),
+        );
+
+        let root = dir.path().canonicalize().unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let order_id = index.select("Order").unwrap();
+        let customer_id = index.select("Customer").unwrap();
+        let item_id = index.select("OrderItem").unwrap();
+        let status_id = index.select("OrderStatus").unwrap();
+        let address_id = index.select("Address").unwrap();
+        let view_id = index.select("ActiveOrder").unwrap();
+
+        assert_eq!(index.definitions[order_id].kind, "model");
+        assert_eq!(index.definitions[status_id].kind, "enum");
+        assert_eq!(index.definitions[address_id].kind, "type");
+        assert_eq!(index.definitions[view_id].kind, "view");
+        assert!(index.select("db").is_err());
+        assert!(index.select("client").is_err());
+
+        assert!(
+            index
+                .outgoing(order_id)
+                .any(|e| e.to == customer_id && !e.inferred)
+        );
+        assert!(
+            index
+                .outgoing(order_id)
+                .any(|e| e.to == item_id && !e.inferred)
+        );
+        assert!(
+            index
+                .outgoing(order_id)
+                .any(|e| e.to == status_id && !e.inferred)
+        );
+        assert!(
+            index
+                .outgoing(view_id)
+                .any(|e| e.to == customer_id && !e.inferred)
+        );
+        let path = index
+            .path(order_id, address_id)
+            .expect("Order -> Customer -> Address");
+        assert_eq!(path.len(), 2);
+
+        // Corrupt IDL reference owner must be guarded during assemble and rejected on binary decode.
+        let mut corrupt = Cache {
+            version: VERSION,
+            files: BTreeMap::new(),
+            skipped_binaries: BTreeMap::new(),
+        };
+        corrupt.files.insert(
+            "bad.prisma".into(),
+            Parsed {
+                digest: "bad".into(),
+                syntax: Syntax::default(),
+                error: None,
+                foreign: None,
+                helm: None,
+                idl: Some(idl_graph::IdlFacts {
+                    language: IdlLanguage::Prisma,
+                    lines: 1,
+                    definitions: Vec::new(),
+                    references: vec![polyglot::Reference {
+                        qualifier: None,
+                        target: None,
+                        name: "Order".into(),
+                        from: Some(999),
+                        line: 1,
+                        kind: Kind::Reference,
+                    }],
+                    imports: Vec::new(),
+                }),
+                fingerprint: Fingerprint::default(),
+                stamp: None,
+            },
+        );
+        let (assembled, _) = Index::assemble(
+            &corrupt,
+            &BTreeMap::new(),
+            &ProjectConfigs::default(),
+            Refresh::default(),
+            &Overlay::default(),
+        );
+        assert!(assembled.edges.is_empty());
+        let encoded = binary::encode(&corrupt, &BTreeMap::new(), &assembled);
+        let sections = binary::split_sections(&encoded).unwrap();
+        let err = binary::decode_raw_cache(sections.raw)
+            .err()
+            .expect("corrupt idl cache must be rejected");
+        assert!(
+            err.to_string().contains("invalid idl reference owner"),
+            "unexpected error: {err:#}"
+        );
     }
 }
