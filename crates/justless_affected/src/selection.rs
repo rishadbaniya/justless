@@ -124,6 +124,10 @@ const GENERIC_NAMES: &[&str] = &[
     "WORKSPACE",
     "WORKSPACE.bazel",
     "MODULE.bazel",
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    "CMakeUserPresets.json",
+    "build.sbt",
 ];
 
 const LOCKFILES: &[&str] = &[
@@ -986,6 +990,27 @@ fn is_rust_trait_dispatch_edge(index: &Index, edge: &Edge) -> bool {
     parent_rust_trait(index, from_id).is_some() && parent_rust_trait(index, edge.to).is_none()
 }
 
+fn is_file_based_route_handler(def: &Definition) -> bool {
+    justless_syntax::polyglot::nextjs_route_path(&def.location.file).is_some()
+        && matches!(
+            short(def),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+        )
+}
+
+/// True when `edge` is an HTTP `Kind::Route` edge resolving directly to a
+/// Next.js App Router (`app/**/route.*`) or SvelteKit (`routes/**/+server.*`)
+/// exported HTTP handler, which tests invoke by URL rather than module import.
+fn is_file_based_route_edge(index: &Index, edge: &Edge) -> bool {
+    if edge.kind != EdgeKind::Route {
+        return false;
+    }
+    let Some(to_def) = index.definitions.get(edge.to) else {
+        return false;
+    };
+    justless_syntax::polyglot::nextjs_route_path(&to_def.location.file).is_some()
+}
+
 /// A language, with JavaScript, its typed dialects and the Vue, Svelte and
 /// Astro components that import it as one.
 fn language_family(index: &Index, file: &str) -> Option<&'static str> {
@@ -1153,7 +1178,7 @@ fn comment_only(line: &str) -> bool {
 
 /// Whether a file is code in a language some runner tests: Rust, Python,
 /// JavaScript, TypeScript and their components, Dart, Ruby, Go, Zig, C#, Java,
-/// Kotlin, PHP, Elixir or Swift. Anything else changes tests only as data.
+/// Kotlin, Scala, PHP, Elixir or Swift. Anything else changes tests only as data.
 fn runner_language(file: &str) -> bool {
     file.ends_with(".rs")
         || file.ends_with(".py")
@@ -1161,8 +1186,67 @@ fn runner_language(file: &str) -> bool {
         || file.ends_with(".rb")
         || file.ends_with(".dart")
         || file.ends_with(".zig")
+        || file.ends_with(".scala")
         || is_js_file(file)
         || Family::of(file).is_some()
+}
+
+fn is_c_cpp_header(file: &str) -> bool {
+    matches!(
+        Path::new(file).extension().and_then(|e| e.to_str()),
+        Some("h" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp" | "inl")
+    )
+}
+
+fn is_c_cpp_file(file: &str) -> bool {
+    matches!(
+        Path::new(file).extension().and_then(|e| e.to_str()),
+        Some("c" | "cc" | "cpp" | "cxx" | "c++")
+    ) || is_c_cpp_header(file)
+}
+
+fn is_cmake_config_file(name: &str) -> bool {
+    matches!(
+        name,
+        "CMakeLists.txt"
+            | "CMakePresets.json"
+            | "CMakeUserPresets.json"
+            | "CTestConfig.cmake"
+            | "CTestCustom.cmake"
+            | "CTestCustom.ctest"
+    ) || name.ends_with(".cmake")
+}
+
+fn is_sbt_config_file(name: &str, file: &str) -> bool {
+    matches!(name, "build.sbt" | ".sbtopts" | ".jvmopts")
+        || name.ends_with(".sbt")
+        || (has_dir_segment(file, "project")
+            && (name == "build.properties" || name.ends_with(".sbt") || name.ends_with(".scala")))
+}
+
+fn is_nextjs_or_sveltekit_config(name: &str) -> bool {
+    name.starts_with("next.config.") || name.starts_with("svelte.config.")
+}
+
+fn is_nextjs_or_sveltekit_hook_rel(rel: &str, index: &Index, runner_root: &str) -> bool {
+    let Some(stem) = crate::runners::js_test_stem(rel) else {
+        return false;
+    };
+    let dir = file_dir(rel);
+    if !matches!(dir, "" | "src") {
+        return false;
+    }
+    if matches!(stem, "middleware" | "hooks.server" | "hooks.client") {
+        return true;
+    }
+    if stem == "hooks" {
+        let has_sveltekit = index.files.keys().any(|f| {
+            under(f, runner_root)
+                && (file_name(f).starts_with("svelte.config.") || has_dir_segment(f, "src/routes"))
+        });
+        return has_sveltekit;
+    }
+    false
 }
 
 /// Whether a Rust line is documentation, whose examples run as doctests.
@@ -1505,11 +1589,13 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
         | "gradle.lockfile"
         | "gradlew"
         | "gradlew.bat" => kind == Kind::Gradle,
-        "junit-platform.properties" => matches!(kind, Kind::Maven | Kind::Gradle),
+        "junit-platform.properties" => matches!(kind, Kind::Maven | Kind::Gradle | Kind::Sbt),
         "composer.json" | "composer.lock" | "phpunit.xml" | "phpunit.xml.dist"
         | "phpunit.dist.xml" => kind == Kind::Phpunit,
         "mix.exs" | "mix.lock" | "test_helper.exs" => kind == Kind::Mix,
         "Package.swift" | "Package.resolved" => kind == Kind::Swift,
+        _ if is_cmake_config_file(name) => kind == Kind::Ctest,
+        _ if is_sbt_config_file(name, file) => kind == Kind::Sbt,
         _ if dotnet_build_file(name)
             || dotnet_test_config(name)
             || name == "packages.lock.json" =>
@@ -1556,6 +1642,11 @@ fn concerns(kind: Kind, name: &str, file: &str) -> bool {
             && name.ends_with(".json"))
             || name.starts_with("babel.config.")
             || name.starts_with(".babelrc")
+            || is_nextjs_or_sveltekit_config(name)
+            || (is_js_file(file)
+                && crate::runners::js_test_stem(file).is_some_and(|stem| {
+                    matches!(stem, "middleware" | "hooks.server" | "hooks.client")
+                }))
             || is_shared_js_config_or_setup(file) =>
         {
             kind.is_js()
@@ -1650,6 +1741,15 @@ fn file_trigger(
         _ => {
             has_dir_segment(file, ".cargo/config")
                 || (runner.kind == Kind::BazelTest && is_bazel_config_or_build(name))
+                || (runner.kind == Kind::Ctest && is_cmake_config_file(name))
+                || (runner.kind.is_js()
+                    && (is_nextjs_or_sveltekit_config(name)
+                        || (runner.contains(file)
+                            && is_nextjs_or_sveltekit_hook_rel(
+                                runner.relative(file),
+                                index,
+                                &runner.root,
+                            ))))
                 || (name.starts_with("build.") && name.ends_with(".yaml"))
                 || name.ends_with(".gemspec")
                 || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
@@ -1799,6 +1899,7 @@ fn polyglot_trigger(
                 || has_dir_segment(file, "buildSrc")
                 || (name.ends_with(".versions.toml") && has_dir_segment(file, "gradle"))
         }
+        Kind::Sbt => is_sbt_config_file(name, file),
         Kind::Dotnet => dotnet_build_file(name),
         Kind::Phpunit => name == "composer.json",
         Kind::Mix => {
@@ -1814,7 +1915,7 @@ fn polyglot_trigger(
         ));
     }
     let config = match runner.kind {
-        Kind::Maven | Kind::Gradle => name == "junit-platform.properties",
+        Kind::Maven | Kind::Gradle | Kind::Sbt => name == "junit-platform.properties",
         Kind::Dotnet => dotnet_test_config(name),
         Kind::Phpunit => matches!(
             name,
@@ -1935,6 +2036,10 @@ struct Analysis {
     /// Changed C#, Java, Kotlin, PHP, Elixir and Swift files and the files
     /// that name them, directly or through others.
     type_reach: BTreeSet<String>,
+    /// Scala/JVM package & type reference graph for `sbt test`.
+    scala_graph: Option<ScalaTypeGraph>,
+    /// Changed Scala/Java files and the files that reach them in `scala_graph`.
+    scala_reach: BTreeSet<String>,
     /// Changed API/IDL/SQL schema files (not ignored by `test.ignore`).
     schema_files: BTreeSet<String>,
     /// Changed schema files with at least one hunk outside concrete indexed
@@ -2039,7 +2144,7 @@ pub fn plan(
             .iter()
             .any(|runner| in_scope_language(runner, &file));
         let run = |test: &str| {
-            (runner_language(test) && Family::of(test).is_none())
+            (runner_language(test) && Family::of(test).is_none() && !test.ends_with(".scala"))
                 || runners.iter().any(|runner| in_scope(runner, test))
         };
         let linked = analysis.seeds.iter().any(|seed| {
@@ -2969,6 +3074,55 @@ fn analyze(
         }
         record_module_hits(&mut analysis.mentioned_files, reach);
         analysis.type_graph = Some(graph);
+    }
+
+    // Scala (`sbt test`): package, wildcard import, package-object / implicit /
+    // given, and Java-interop name reachability across `.scala` and `.java` files.
+    let has_scala_in_index = index.files.keys().any(|f| f.ends_with(".scala"));
+    if has_scala_in_index
+        && analysis
+            .files
+            .iter()
+            .any(|(file, _)| file.ends_with(".scala") || file.ends_with(".java"))
+    {
+        let graph = ScalaTypeGraph::build(workspace, index);
+        for seed in &mut analysis.seeds {
+            let file = &definitions[seed.id].location.file;
+            if !(file.ends_with(".scala") || file.ends_with(".java")) {
+                continue;
+            }
+            if is_sbt_test_file(file) {
+                seed.files
+                    .entry(file.clone())
+                    .or_insert_with(|| Hit::direct("changed test".into()));
+            }
+            record_direct_hits(
+                &mut seed.files,
+                graph.reach_from(std::slice::from_ref(file)).1.into_iter(),
+            );
+        }
+        let changed: Vec<String> = analysis
+            .files
+            .iter()
+            .filter(|(file, _)| {
+                (file.ends_with(".scala") || file.ends_with(".java"))
+                    && !analysis.deleted.contains(file)
+            })
+            .map(|(file, _)| file.clone())
+            .collect();
+        let (reached_all, reached_tests) = graph.reach_from(&changed);
+        analysis.scala_reach.extend(changed.iter().cloned());
+        analysis.scala_reach.extend(reached_all);
+        for file in &changed {
+            if is_sbt_test_file(file) {
+                analysis
+                    .mentioned_files
+                    .entry(file.clone())
+                    .or_insert_with(|| Hit::direct("changed test".into()));
+            }
+        }
+        record_direct_hits(&mut analysis.mentioned_files, reached_tests);
+        analysis.scala_graph = Some(graph);
     }
 
     // An example exercises a change only through a name on the way to it, such
@@ -4793,13 +4947,14 @@ fn collect(
             }
             steps += 1;
             let dispatch = is_rust_trait_dispatch_edge(index, reach.edge);
-            if reach.edge.inferred && !dispatch {
+            let file_route = is_file_based_route_edge(index, reach.edge);
+            if reach.edge.inferred && !dispatch && !file_route {
                 all_certain_or_dispatch = false;
             }
             if links.len() < CHAIN {
                 links.push(format!(
                     "{}{} at {} → {}",
-                    if reach.edge.inferred && !dispatch {
+                    if reach.edge.inferred && !dispatch && !file_route {
                         "possible "
                     } else {
                         ""
@@ -5009,6 +5164,16 @@ fn plan_runner(
     }
     if runner.kind == Kind::BazelTest {
         return plan_bazel_runner(
+            workspace,
+            index,
+            runner,
+            analysis,
+            shared_schemas,
+            no_fallback,
+        );
+    }
+    if runner.kind == Kind::Ctest {
+        return plan_ctest_runner(
             workspace,
             index,
             runner,
@@ -5548,6 +5713,24 @@ fn plan_runner(
         {
             continue;
         }
+        // When a single concrete definition spans the entire file (same line
+        // range as its `"file"` wrapper node), `changed_in` seeds both; let the
+        // concrete definition's rules decide instead of flagging the empty file
+        // wrapper with `no-tests`.
+        if definition.kind == "file"
+            && !matches!(
+                index.grammar(&definition.location.file),
+                Some(Grammar::Vue | Grammar::Svelte | Grammar::Astro)
+            )
+            && analysis.seeds.iter().any(|other| {
+                other.id != seed.id
+                    && other.rules
+                    && definitions[other.id].kind != "file"
+                    && definitions[other.id].location == definition.location
+            })
+        {
+            continue;
+        }
         let tests: Vec<&Hit> = seed
             .tests
             .iter()
@@ -5671,6 +5854,7 @@ fn plan_runner(
                 format!("{label} reaches tests only through inferred links or name matches"),
             ));
         } else if seed.new
+            && !is_file_based_route_handler(definition)
             && ((seed.unused && seed.dependents.is_empty())
                 || (!seed.dependents.is_empty()
                     && seed.dependents.keys().all(|&dependent| {
@@ -6012,6 +6196,21 @@ fn plan_runner(
                 ),
             ));
         }
+        if runner.kind == Kind::Sbt
+            && let Some(graph) = &analysis.scala_graph
+            && let Some((site, line, marker)) = graph.dynamic.iter().find(|(site, _, _)| {
+                runner.contains(site)
+                    && in_scope_language(runner, site)
+                    && analysis.scala_reach.contains(site)
+            })
+        {
+            reasons.push(Reason::new(
+                "dynamic-import",
+                format!(
+                    "{marker} at {site}:{line}: reflection or framework loading cannot be traced statically"
+                ),
+            ));
+        }
     }
 
     let mut plan = match runner.kind {
@@ -6045,7 +6244,7 @@ fn plan_runner(
         Kind::Phpunit | Kind::Mix => {
             file_plan(workspace, index, runner, analysis, false, &extra_files)
         }
-        Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Swift => {
+        Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Sbt | Kind::Swift => {
             match class_plan(workspace, index, runner, analysis) {
                 Ok(plan) => plan,
                 Err(reason) => {
@@ -6054,7 +6253,7 @@ fn plan_runner(
                 }
             }
         }
-        Kind::BazelTest => full_plan(runner, Vec::new()),
+        Kind::BazelTest | Kind::Ctest => full_plan(runner, Vec::new()),
         Kind::Command => full_plan(runner, Vec::new()),
     };
     // Preserve runner-limit/glob-path fallback reasons from `file_plan` if
@@ -6101,9 +6300,11 @@ fn in_scope_language(runner: &Runner, file: &str) -> bool {
         Kind::ZigTest => file.ends_with(".zig"),
         Kind::Dotnet => Family::of(file) == Some(Family::Dotnet),
         Kind::Maven | Kind::Gradle => Family::of(file) == Some(Family::Jvm),
+        Kind::Sbt => file.ends_with(".scala") || file.ends_with(".java"),
         Kind::Phpunit => Family::of(file) == Some(Family::Php),
         Kind::Mix => Family::of(file) == Some(Family::Elixir),
         Kind::Swift => Family::of(file) == Some(Family::Swift),
+        Kind::Ctest => is_c_cpp_file(file),
         Kind::BazelTest | Kind::Command => false,
     }
 }
@@ -8238,11 +8439,15 @@ fn collects(index: &Index, runner: &Runner, file: &str) -> bool {
             Kind::ZigTest => {
                 runner.zig.as_ref().and_then(|z| z.target_file.as_deref()) == Some(file)
             }
-            Kind::Dotnet | Kind::Maven | Kind::Gradle | Kind::Phpunit | Kind::Mix | Kind::Swift => {
-                polyglot_collects(index, runner, file)
-            }
+            Kind::Dotnet
+            | Kind::Maven
+            | Kind::Gradle
+            | Kind::Sbt
+            | Kind::Phpunit
+            | Kind::Mix
+            | Kind::Swift => polyglot_collects(index, runner, file),
             Kind::Cargo | Kind::Nextest | Kind::Command => true,
-            Kind::BazelTest => false,
+            Kind::BazelTest | Kind::Ctest => false,
         }
 }
 
@@ -8662,7 +8867,10 @@ fn class_plan(
     // class whose tests it inherits, whatever its name. Code in the test tree
     // that names a test class and runs no test of its own may be such a
     // class, which a filter by the reached classes would leave out.
-    if matches!(runner.kind, Kind::Gradle | Kind::Dotnet | Kind::Swift) {
+    if matches!(
+        runner.kind,
+        Kind::Gradle | Kind::Dotnet | Kind::Swift | Kind::Sbt
+    ) {
         for file in files.keys() {
             if !index.files.contains_key(file)
                 || !in_scope_language(runner, file)
@@ -8782,6 +8990,25 @@ fn class_filter_name(runner: &Runner, file: &str, text: &str, class: &str) -> Op
             });
             prefixed(package)
         }
+        Kind::Sbt => {
+            let mut parts = Vec::<String>::new();
+            for raw in text.lines() {
+                let line = raw.split("//").next().unwrap_or(raw).trim();
+                let Some(rest) = line.strip_prefix("package ") else {
+                    continue;
+                };
+                let rest = rest.trim();
+                if rest.starts_with("object ") || rest.contains('{') {
+                    return None;
+                }
+                let seg = rest.trim_end_matches(';').trim();
+                if !seg.is_empty() {
+                    parts.push(seg.to_owned());
+                }
+            }
+            let package = (!parts.is_empty()).then(|| parts.join("."));
+            prefixed(package)
+        }
         Kind::Dotnet => {
             let namespaces: Vec<String> = text
                 .lines()
@@ -8826,6 +9053,14 @@ fn class_argv(runner: &Runner, names: &[String]) -> Vec<String> {
                 .iter()
                 .flat_map(|name| ["--tests".to_owned(), name.clone()]);
             argv.splice(at..at, filters);
+        }
+        Kind::Sbt => {
+            let cmd = format!("testOnly {}", names.join(" "));
+            if let Some(at) = crate::runners::sbt_test_task_index(&argv) {
+                argv[at] = cmd;
+            } else {
+                argv.push(cmd);
+            }
         }
         Kind::Dotnet => {
             argv.push("--filter".into());
@@ -11596,6 +11831,1883 @@ fn plan_bazel_runner(
         plan.selected = selected_labels.len();
         plan.tests = selected_tests;
         plan.steps.push(Step::new(StepKind::Filtered, argv));
+    }
+
+    if plan.indexed > 0 && plan.mode == Mode::Subset {
+        let share = plan.selected * 100 / plan.indexed;
+        if share >= TOO_BROAD_PERCENT {
+            reasons.push(Reason::new(
+                "too-broad",
+                format!(
+                    "the subset reaches {share}% of indexed {}",
+                    plural_noun(runner.kind.unit())
+                ),
+            ));
+        }
+    }
+    reasons.sort_by(|a, b| (a.code, &a.message).cmp(&(b.code, &b.message)));
+    reasons.dedup_by(|a, b| a.code == b.code && a.message == b.message);
+    escalate(runner, plan, reasons, no_fallback)
+}
+
+// ---------------------------------------------------------------------------
+// Scala (`sbt test`) Package & Type Reference Graph
+// ---------------------------------------------------------------------------
+
+fn is_sbt_test_file(file: &str) -> bool {
+    (file.ends_with(".scala") || file.ends_with(".java")) && has_dir_segment(file, "src/test/")
+}
+
+const SCALA_DYNAMIC_MARKERS: &[&str] = &[
+    "Class.forName(",
+    "scala.reflect.runtime",
+    "ServiceLoader",
+    "@Component",
+    "@Service",
+    "@Repository",
+    "@Controller",
+    "@RestController",
+    "@SpringBootApplication",
+    "@Singleton",
+    "@Named",
+];
+
+#[derive(Default)]
+struct ScalaFileFacts {
+    pkg: String,
+    wildcard_pkgs: BTreeSet<String>,
+    imported_symbols: BTreeSet<(String, String)>,
+    imported_aliases: HashMap<String, (String, String)>,
+    declared: BTreeSet<String>,
+    has_package_wide_export: bool,
+    tokens: HashSet<String>,
+    qualified: HashSet<(String, String)>,
+}
+
+struct ScalaTypeGraph {
+    reverse: HashMap<String, Vec<String>>,
+    dynamic: Vec<(String, usize, &'static str)>,
+}
+
+impl ScalaTypeGraph {
+    fn build(workspace: &Workspace, index: &Index) -> Self {
+        let mut facts_by_file = BTreeMap::<String, ScalaFileFacts>::new();
+        let mut dynamic = Vec::<(String, usize, &'static str)>::new();
+
+        for file in index.files.keys() {
+            if !(file.ends_with(".scala") || file.ends_with(".java")) {
+                continue;
+            }
+            let Ok(path) = workspace.source_path(file) else {
+                continue;
+            };
+            let Ok(text) = justless_core::text::read_regular_to_string(&path) else {
+                continue;
+            };
+            let mut facts = ScalaFileFacts::default();
+            let mut pkg_parts = Vec::<String>::new();
+            let mut in_block_comment = false;
+
+            for (idx, raw) in text.lines().enumerate() {
+                let line_no = idx + 1;
+                let cleaned = strip_c_like_line_comments(raw, &mut in_block_comment);
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                for &marker in SCALA_DYNAMIC_MARKERS {
+                    if trimmed.contains(marker) {
+                        dynamic.push((file.clone(), line_no, marker));
+                    }
+                }
+                if let Some(rest) = trimmed.strip_prefix("package ") {
+                    let rest = rest.trim();
+                    if let Some(after_obj) = rest.strip_prefix("object ") {
+                        facts.has_package_wide_export = true;
+                        let name: String = after_obj
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| is_ident(*c))
+                            .collect();
+                        if !name.is_empty() {
+                            facts.declared.insert(name);
+                        }
+                    } else {
+                        let seg = rest.split([';', '{']).next().unwrap_or("").trim();
+                        if !seg.is_empty() {
+                            pkg_parts.push(seg.to_owned());
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("import ") {
+                    parse_scala_import(rest.trim_end_matches(';').trim(), &mut facts);
+                    continue;
+                }
+                // Detect top-level Scala `implicit` / `given` / `extension` definitions
+                // that can be resolved without explicit naming by consumers in the same
+                // package or wildcard importers.
+                let words: Vec<&str> = trimmed.split_whitespace().collect();
+                if words
+                    .first()
+                    .is_some_and(|w| matches!(*w, "implicit" | "given" | "extension"))
+                    || (words.len() >= 2
+                        && matches!(words[0], "private" | "protected" | "final" | "sealed")
+                        && matches!(words[1], "implicit" | "given"))
+                {
+                    facts.has_package_wide_export = true;
+                }
+                // Scan declarations in case grammar skipped any (e.g., `case object`, `enum`, `given`).
+                for (i, w) in words.iter().enumerate() {
+                    if matches!(*w, "class" | "object" | "trait" | "enum" | "interface")
+                        && let Some(next) = words.get(i + 1)
+                    {
+                        let ident: String = next.chars().take_while(|c| is_ident(*c)).collect();
+                        if !ident.is_empty() {
+                            facts.declared.insert(ident);
+                        }
+                    }
+                }
+                scan_scala_tokens(trimmed, &mut facts);
+            }
+            facts.pkg = pkg_parts.join(".");
+            // Add indexed definitions declared in this file.
+            for def in &index.definitions {
+                if def.location.file == *file
+                    && !matches!(def.kind.as_str(), "file" | "module" | "import")
+                {
+                    let local = name(def);
+                    let outer = local.split("::").next().unwrap_or(local);
+                    if !outer.is_empty() && outer.chars().all(is_ident) {
+                        facts.declared.insert(outer.to_owned());
+                    }
+                }
+            }
+            facts_by_file.insert(file.clone(), facts);
+        }
+
+        let mut reverse = HashMap::<String, Vec<String>>::new();
+        let files: Vec<(&String, &ScalaFileFacts)> = facts_by_file.iter().collect();
+        for &(src_file, src) in &files {
+            if src.declared.is_empty() && !src.has_package_wide_export {
+                continue;
+            }
+            for &(dst_file, dst) in &files {
+                if src_file == dst_file {
+                    continue;
+                }
+                let same_pkg = !src.pkg.is_empty() && dst.pkg == src.pkg;
+                let wildcard_visible = !src.pkg.is_empty() && dst.wildcard_pkgs.contains(&src.pkg);
+                let mut linked = src.has_package_wide_export && (same_pkg || wildcard_visible);
+                if !linked {
+                    for sym in &src.declared {
+                        let direct_import = dst
+                            .imported_symbols
+                            .contains(&(src.pkg.clone(), sym.clone()));
+                        let qualified_hit = !src.pkg.is_empty()
+                            && dst.qualified.contains(&(src.pkg.clone(), sym.clone()));
+                        if dst.tokens.contains(sym)
+                            && (same_pkg
+                                || wildcard_visible
+                                || direct_import
+                                || qualified_hit
+                                || src.pkg.is_empty())
+                        {
+                            linked = true;
+                            break;
+                        }
+                        if dst.imported_aliases.iter().any(|(alias, (pkg, orig))| {
+                            pkg == &src.pkg && orig == sym && dst.tokens.contains(alias)
+                        }) {
+                            linked = true;
+                            break;
+                        }
+                    }
+                }
+                if linked {
+                    reverse
+                        .entry(src_file.clone())
+                        .or_default()
+                        .push(dst_file.clone());
+                }
+            }
+        }
+        for list in reverse.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        Self { reverse, dynamic }
+    }
+
+    fn reach_from(&self, starts: &[String]) -> (BTreeSet<String>, Vec<(String, String)>) {
+        let mut visited = BTreeSet::<String>::new();
+        let mut queue = VecDeque::<(String, Vec<String>)>::new();
+        for start in starts {
+            if visited.insert(start.clone()) {
+                queue.push_back((start.clone(), vec![start.clone()]));
+            }
+        }
+        let mut test_hits = BTreeMap::<String, String>::new();
+        while let Some((cur, chain)) = queue.pop_front() {
+            if let Some(nexts) = self.reverse.get(&cur) {
+                for next in nexts {
+                    if visited.insert(next.clone()) {
+                        let mut next_chain = chain.clone();
+                        next_chain.push(next.clone());
+                        if is_sbt_test_file(next) {
+                            test_hits.entry(next.clone()).or_insert_with(|| {
+                                format!("Scala/JVM reference chain {}", next_chain.join(" <- "))
+                            });
+                        }
+                        queue.push_back((next.clone(), next_chain));
+                    }
+                }
+            }
+        }
+        (visited, test_hits.into_iter().collect())
+    }
+}
+
+fn strip_c_like_line_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *in_block_comment = false;
+                i += 2;
+                out.push(' ');
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                in_str = None;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            *in_block_comment = true;
+            i += 2;
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = Some(b'"');
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_scala_import(spec: &str, facts: &mut ScalaFileFacts) {
+    let spec = spec.strip_prefix("static ").unwrap_or(spec).trim();
+    if let Some((prefix, group)) = spec.split_once('{') {
+        let pkg = prefix.trim().trim_end_matches('.').to_owned();
+        let inner = group.split('}').next().unwrap_or("");
+        for item in inner.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item == "_" || item == "*" || item == "given" {
+                facts.wildcard_pkgs.insert(pkg.clone());
+                continue;
+            }
+            if let Some((orig, alias)) = item.split_once("=>").or_else(|| item.split_once(" as ")) {
+                let orig = orig.trim();
+                let alias = alias.trim();
+                if alias != "_" && !orig.is_empty() && !alias.is_empty() {
+                    facts
+                        .imported_aliases
+                        .insert(alias.to_owned(), (pkg.clone(), orig.to_owned()));
+                }
+            } else {
+                facts
+                    .imported_symbols
+                    .insert((pkg.clone(), item.to_owned()));
+            }
+        }
+        return;
+    }
+    // Single import: `com.acme.Tax`, `com.acme._`, `com.acme.*`, `com.acme.Tax as T`.
+    let (path_part, alias_part) = spec
+        .split_once(" as ")
+        .map_or((spec, None), |(p, a)| (p.trim(), Some(a.trim())));
+    if let Some((pkg, last)) = path_part.rsplit_once('.') {
+        if last == "_" || last == "*" || last == "given" {
+            facts.wildcard_pkgs.insert(pkg.to_owned());
+        } else if let Some(alias) = alias_part {
+            if alias != "_" && !alias.is_empty() {
+                facts
+                    .imported_aliases
+                    .insert(alias.to_owned(), (pkg.to_owned(), last.to_owned()));
+            }
+        } else {
+            facts
+                .imported_symbols
+                .insert((pkg.to_owned(), last.to_owned()));
+        }
+    }
+}
+
+fn scan_scala_tokens(line: &str, facts: &mut ScalaFileFacts) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+        {
+            i += 1;
+        }
+        let chunk = line[start..i].trim_matches('.');
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some((pkg, sym)) = chunk.rsplit_once('.')
+            && !pkg.is_empty()
+            && !sym.is_empty()
+        {
+            facts.qualified.insert((pkg.to_owned(), sym.to_owned()));
+            facts.tokens.insert(sym.to_owned());
+        }
+        for part in chunk.split('.') {
+            if !part.is_empty() {
+                facts.tokens.insert(part.to_owned());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CMake / CTest (`ctest`) Zero-Dependency Graph & Planner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CmakeCommand {
+    name: String,
+    args: Vec<String>,
+    line: usize,
+}
+
+fn parse_cmake_commands(src: &str) -> Result<Vec<CmakeCommand>, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut commands = Vec::new();
+
+    let skip_bracket = |bytes: &[u8], i: &mut usize, line: &mut usize| -> Option<String> {
+        if bytes.get(*i) != Some(&b'[') {
+            return None;
+        }
+        let mut eq = 0usize;
+        let mut k = *i + 1;
+        while k < bytes.len() && bytes[k] == b'=' {
+            eq += 1;
+            k += 1;
+        }
+        if bytes.get(k) != Some(&b'[') {
+            return None;
+        }
+        k += 1;
+        let content_start = k;
+        while k < bytes.len() {
+            if bytes[k] == b'\n' {
+                *line += 1;
+            }
+            if bytes[k] == b']' {
+                let mut m = k + 1;
+                let mut closed_eq = 0;
+                while m < bytes.len() && bytes[m] == b'=' && closed_eq < eq {
+                    closed_eq += 1;
+                    m += 1;
+                }
+                if closed_eq == eq && bytes.get(m) == Some(&b']') {
+                    let text = String::from_utf8_lossy(&bytes[content_start..k]).into_owned();
+                    *i = m + 1;
+                    return Some(text);
+                }
+            }
+            k += 1;
+        }
+        *i = bytes.len();
+        Some(String::new())
+    };
+
+    while i < len {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'#' => {
+                i += 1;
+                if bytes.get(i) == Some(&b'[') && skip_bracket(bytes, &mut i, &mut line).is_some() {
+                    continue;
+                }
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let cmd_line = line;
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let name = src[start..i].to_ascii_lowercase();
+                while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r') {
+                    i += 1;
+                }
+                if bytes.get(i) != Some(&b'(') {
+                    return Err(format!("expected '(' after `{name}` at line {cmd_line}"));
+                }
+                i += 1;
+                let mut args = Vec::new();
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    match bytes[i] {
+                        b' ' | b'\t' | b'\r' => i += 1,
+                        b'\n' => {
+                            line += 1;
+                            i += 1;
+                        }
+                        b'#' => {
+                            i += 1;
+                            if bytes.get(i) == Some(&b'[')
+                                && skip_bracket(bytes, &mut i, &mut line).is_some()
+                            {
+                                continue;
+                            }
+                            while i < len && bytes[i] != b'\n' {
+                                i += 1;
+                            }
+                        }
+                        b'(' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            let mut val = String::new();
+                            let mut closed = false;
+                            while i < len {
+                                match bytes[i] {
+                                    b'\\' if i + 1 < len => {
+                                        i += 1;
+                                        match bytes[i] {
+                                            b'n' => val.push('\n'),
+                                            b't' => val.push('\t'),
+                                            b'r' => val.push('\r'),
+                                            b'\n' => line += 1,
+                                            other => val.push(other as char),
+                                        }
+                                        i += 1;
+                                    }
+                                    b'"' => {
+                                        i += 1;
+                                        closed = true;
+                                        break;
+                                    }
+                                    b'\n' => {
+                                        line += 1;
+                                        val.push('\n');
+                                        i += 1;
+                                    }
+                                    _ => {
+                                        let ch = src[i..].chars().next().unwrap_or(' ');
+                                        val.push(ch);
+                                        i += ch.len_utf8();
+                                    }
+                                }
+                            }
+                            if !closed {
+                                return Err(format!(
+                                    "unterminated string in `{name}` at line {cmd_line}"
+                                ));
+                            }
+                            args.push(val);
+                        }
+                        b'[' if bytes.get(i + 1).is_some_and(|b| matches!(b, b'[' | b'=')) => {
+                            if let Some(val) = skip_bracket(bytes, &mut i, &mut line) {
+                                args.push(val);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        _ => {
+                            let mut val = String::new();
+                            let mut nested = 0usize;
+                            while i < len {
+                                let b = bytes[i];
+                                if nested == 0
+                                    && matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'#' | b')')
+                                {
+                                    break;
+                                }
+                                if b == b'\\' && i + 1 < len {
+                                    i += 1;
+                                    val.push(bytes[i] as char);
+                                    i += 1;
+                                    continue;
+                                }
+                                if b == b'(' {
+                                    nested += 1;
+                                } else if b == b')' {
+                                    nested = nested.saturating_sub(1);
+                                }
+                                let ch = src[i..].chars().next().unwrap_or(' ');
+                                val.push(ch);
+                                i += ch.len_utf8();
+                            }
+                            if !val.is_empty() {
+                                args.push(val);
+                            }
+                        }
+                    }
+                }
+                if depth != 0 {
+                    return Err(format!("unclosed '(' in `{name}` at line {cmd_line}"));
+                }
+                commands.push(CmakeCommand {
+                    name,
+                    args,
+                    line: cmd_line,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "unexpected character '{}' in CMakeLists.txt at line {line}",
+                    other as char
+                ));
+            }
+        }
+    }
+    Ok(commands)
+}
+
+#[derive(Default)]
+struct CmakeTarget {
+    name: String,
+    is_executable: bool,
+    raw_deps: Vec<String>,
+    deps: BTreeSet<String>,
+    private_includes: Vec<String>,
+    public_includes: Vec<String>,
+}
+
+struct CtestEntry {
+    name: String,
+    command_target: String,
+    cmake_file: String,
+}
+
+#[derive(Clone)]
+struct CmakeDirCtx {
+    cur_dir: String,
+    project_dir: String,
+    vars: BTreeMap<String, Vec<String>>,
+    dir_includes: Vec<String>,
+}
+
+struct CMakeWorkspaceGraph {
+    targets: BTreeMap<String, CmakeTarget>,
+    aliases: BTreeMap<String, String>,
+    /// Workspace-relative file path -> set of CMake targets listing it as a source.
+    file_owners: BTreeMap<String, BTreeSet<String>>,
+    /// Workspace-relative header path -> set of C/C++ files that `#include` it.
+    include_rev: BTreeMap<String, BTreeSet<String>>,
+    /// Unresolved `#include` directives `(includer, line, raw_header_path)`.
+    unresolved_includes: Vec<(String, usize, String)>,
+    /// Macro/dynamic `#include` directives `(includer, line)`.
+    dynamic_includes: Vec<(String, usize)>,
+    /// Directory-level `include_directories` collected per CMakeLists directory.
+    dir_includes: BTreeMap<String, Vec<String>>,
+    tests: Vec<CtestEntry>,
+    issues: Vec<Reason>,
+}
+
+impl CMakeWorkspaceGraph {
+    fn build(workspace: &Workspace, index: &Index, runner: &Runner) -> Self {
+        let mut graph = Self {
+            targets: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            file_owners: BTreeMap::new(),
+            include_rev: BTreeMap::new(),
+            unresolved_includes: Vec::new(),
+            dynamic_includes: Vec::new(),
+            dir_includes: BTreeMap::new(),
+            tests: Vec::new(),
+            issues: Vec::new(),
+        };
+        let root_cmake = join_rel(&runner.root, "CMakeLists.txt");
+        let mut visited_dirs = BTreeSet::new();
+        let initial_ctx = CmakeDirCtx {
+            cur_dir: runner.root.clone(),
+            project_dir: runner.root.clone(),
+            vars: BTreeMap::new(),
+            dir_includes: Vec::new(),
+        };
+        graph.parse_dir(
+            workspace,
+            runner,
+            &root_cmake,
+            initial_ctx,
+            &mut visited_dirs,
+            0,
+        );
+
+        // Resolve aliases and wire internal target dependency edges.
+        let aliases = graph.aliases.clone();
+        let resolve_alias = |raw: &str| -> String {
+            let mut cur = raw;
+            let mut seen = BTreeSet::new();
+            while seen.insert(cur) {
+                match aliases.get(cur) {
+                    Some(real) => cur = real.as_str(),
+                    None => break,
+                }
+            }
+            cur.to_owned()
+        };
+        let target_names: BTreeSet<String> = graph.targets.keys().cloned().collect();
+        for target in graph.targets.values_mut() {
+            let raw_deps = std::mem::take(&mut target.raw_deps);
+            for dep in raw_deps {
+                let resolved = resolve_alias(&dep);
+                if target_names.contains(&resolved) && resolved != target.name {
+                    target.deps.insert(resolved);
+                }
+            }
+        }
+        for test in &mut graph.tests {
+            let resolved = resolve_alias(&test.command_target);
+            if target_names.contains(&resolved) {
+                test.command_target = resolved;
+            } else {
+                graph.issues.push(Reason::new(
+                    "cmake-dynamic",
+                    format!(
+                        "{}: add_test({}) runs `{}` which is not a static CMake target",
+                        test.cmake_file, test.name, test.command_target
+                    ),
+                ));
+            }
+        }
+        if graph.tests.is_empty() && graph.issues.is_empty() {
+            graph.issues.push(Reason::new(
+                "cmake-dynamic",
+                format!(
+                    "{root_cmake} defines no static add_test(...) entries that can be mapped safely"
+                ),
+            ));
+        }
+
+        graph.build_include_graph(workspace, index, runner);
+        graph
+    }
+
+    fn resolve_cmake_path(&self, runner: &Runner, cur_dir: &str, raw: &str) -> Option<String> {
+        let raw = raw.replace('\\', "/");
+        let joined = if raw.starts_with('/') {
+            return None;
+        } else if !runner.root.is_empty()
+            && (raw == runner.root || raw.starts_with(&format!("{}/", runner.root)))
+        {
+            raw
+        } else {
+            join_rel(cur_dir, &raw)
+        };
+        let norm = normalize_rel_path(Path::new(&joined))?;
+        under(&norm, &runner.root).then_some(norm)
+    }
+
+    fn expand_arg(
+        arg: &str,
+        ctx: &CmakeDirCtx,
+        root: &str,
+        depth: usize,
+    ) -> Result<Vec<String>, String> {
+        if depth > 8 {
+            return Err(format!("recursive CMake variable expansion in `{arg}`"));
+        }
+        if !arg.contains("${") {
+            return Ok(vec![arg.to_owned()]);
+        }
+        // If the entire argument is `${VAR}` and `VAR` holds a list, expand to all items.
+        if let Some(var) = arg.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+            && !var.contains(['$', '{', '}'])
+            && let Some(values) = ctx.vars.get(var)
+        {
+            let mut out = Vec::new();
+            for item in values {
+                out.extend(Self::expand_arg(item, ctx, root, depth + 1)?);
+            }
+            return Ok(out);
+        }
+        let mut out = String::new();
+        let mut rest = arg;
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                return Err(format!("unclosed variable reference in `{arg}`"));
+            };
+            let var = &after[..end];
+            if var.contains("${") {
+                return Err(format!("nested variable reference in `{arg}`"));
+            }
+            let val = match var {
+                "CMAKE_CURRENT_SOURCE_DIR" | "CMAKE_CURRENT_LIST_DIR" => {
+                    if ctx.cur_dir.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        ctx.cur_dir.clone()
+                    }
+                }
+                "CMAKE_SOURCE_DIR" => {
+                    if root.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        root.to_owned()
+                    }
+                }
+                "PROJECT_SOURCE_DIR" => {
+                    if ctx.project_dir.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        ctx.project_dir.clone()
+                    }
+                }
+                _ => match ctx.vars.get(var) {
+                    Some(list) if list.len() == 1 => list[0].clone(),
+                    Some(list) if !list.is_empty() => list.join(";"),
+                    _ => return Err(format!("unresolved CMake variable `${{{var}}}`")),
+                },
+            };
+            out.push_str(&val);
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        if out.contains("${") {
+            return Self::expand_arg(&out, ctx, root, depth + 1);
+        }
+        Ok(vec![out])
+    }
+
+    fn expand_args(args: &[String], ctx: &CmakeDirCtx, root: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for arg in args {
+            out.extend(Self::expand_arg(arg, ctx, root, 0)?);
+        }
+        Ok(out)
+    }
+
+    fn parse_dir(
+        &mut self,
+        workspace: &Workspace,
+        runner: &Runner,
+        cmake_file: &str,
+        mut ctx: CmakeDirCtx,
+        visited_dirs: &mut BTreeSet<String>,
+        depth: usize,
+    ) {
+        if depth > 32 || !visited_dirs.insert(ctx.cur_dir.clone()) {
+            return;
+        }
+        let text = match workspace
+            .source_path(cmake_file)
+            .ok()
+            .and_then(|p| justless_core::text::read_regular_to_string(&p).ok())
+        {
+            Some(text) => text,
+            None => {
+                self.issues.push(Reason::new(
+                    "cmake-parse",
+                    format!("{cmake_file} could not be read"),
+                ));
+                return;
+            }
+        };
+        let commands = match parse_cmake_commands(&text) {
+            Ok(cmds) => cmds,
+            Err(err) => {
+                self.issues
+                    .push(Reason::new("cmake-parse", format!("{cmake_file}: {err}")));
+                return;
+            }
+        };
+
+        let mut opaque_depth = 0usize; // foreach / while / macro / function
+        let mut cond_stack = Vec::<bool>::new(); // true = guarded (non-BUILD_TESTING) if
+
+        let is_dynamic_context =
+            |opaque: usize, conds: &[bool]| -> bool { opaque > 0 || conds.iter().any(|&c| c) };
+
+        for cmd in commands {
+            match cmd.name.as_str() {
+                "foreach" | "while" | "macro" | "function" => {
+                    opaque_depth += 1;
+                    continue;
+                }
+                "endforeach" | "endwhile" | "endmacro" | "endfunction" => {
+                    opaque_depth = opaque_depth.saturating_sub(1);
+                    continue;
+                }
+                "if" => {
+                    let allow = matches!(
+                        cmd.args.as_slice(),
+                        [single]
+                            if single.eq_ignore_ascii_case("BUILD_TESTING")
+                                || single.eq_ignore_ascii_case("ENABLE_TESTING")
+                    );
+                    cond_stack.push(!allow);
+                    continue;
+                }
+                "elseif" | "else" => {
+                    if let Some(last) = cond_stack.last_mut() {
+                        *last = true;
+                    }
+                    continue;
+                }
+                "endif" => {
+                    cond_stack.pop();
+                    continue;
+                }
+                "project" => {
+                    ctx.project_dir = ctx.cur_dir.clone();
+                }
+                "set" => {
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        continue;
+                    }
+                    if let Some(var) = cmd.args.first()
+                        && !cmd.args.iter().any(|a| a == "PARENT_SCOPE" || a == "CACHE")
+                        && let Ok(vals) = Self::expand_args(&cmd.args[1..], &ctx, &runner.root)
+                    {
+                        ctx.vars.insert(var.clone(), vals);
+                    }
+                }
+                "list" => {
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        continue;
+                    }
+                    if cmd.args.len() >= 3
+                        && cmd.args[0].eq_ignore_ascii_case("APPEND")
+                        && let Ok(vals) = Self::expand_args(&cmd.args[2..], &ctx, &runner.root)
+                    {
+                        ctx.vars
+                            .entry(cmd.args[1].clone())
+                            .or_default()
+                            .extend(vals);
+                    }
+                }
+                "file" => {
+                    if cmd.args.first().is_some_and(|a| {
+                        a.eq_ignore_ascii_case("GLOB") || a.eq_ignore_ascii_case("GLOB_RECURSE")
+                    }) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} uses file({}), so target sources cannot be verified statically",
+                                cmd.line, cmd.args[0]
+                            ),
+                        ));
+                    }
+                }
+                "include" => {
+                    let Some(first) = cmd.args.first() else {
+                        continue;
+                    };
+                    let safe_std = matches!(
+                        first.as_str(),
+                        "CTest"
+                            | "GNUInstallDirs"
+                            | "CheckCCompilerFlag"
+                            | "CheckCXXCompilerFlag"
+                            | "CheckIncludeFile"
+                            | "CheckSymbolExists"
+                            | "CMakePackageConfigHelpers"
+                            | "GoogleTest"
+                            | "Catch"
+                            | "doctest"
+                    );
+                    if !safe_std {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} includes `{first}`, which may define targets or tests dynamically",
+                                cmd.line
+                            ),
+                        ));
+                    }
+                }
+                "gtest_discover_tests"
+                | "gtest_add_tests"
+                | "catch_discover_tests"
+                | "doctest_discover_tests" => {
+                    self.issues.push(Reason::new(
+                        "cmake-dynamic",
+                        format!(
+                            "{cmake_file}:{} uses {}(...) for dynamic test discovery",
+                            cmd.line, cmd.name
+                        ),
+                    ));
+                }
+                "set_tests_properties" | "set_property" => {
+                    if cmd.args.iter().any(|a| {
+                        a.eq_ignore_ascii_case("DISABLED")
+                            || a.to_ascii_uppercase().starts_with("FIXTURES_")
+                    }) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} configures CTest DISABLED/FIXTURES properties that alter which tests run",
+                                cmd.line
+                            ),
+                        ));
+                    }
+                }
+                "include_directories" => {
+                    if let Ok(expanded) = Self::expand_args(&cmd.args, &ctx, &runner.root) {
+                        for arg in expanded {
+                            if matches!(
+                                arg.to_ascii_uppercase().as_str(),
+                                "AFTER" | "BEFORE" | "SYSTEM"
+                            ) {
+                                continue;
+                            }
+                            if let Some(dir) = self.resolve_cmake_path(runner, &ctx.cur_dir, &arg)
+                                && !ctx.dir_includes.contains(&dir)
+                            {
+                                ctx.dir_includes.push(dir);
+                            }
+                        }
+                    }
+                }
+                "add_subdirectory" => {
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} calls add_subdirectory(...) inside dynamic control flow",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    }
+                    let Some(raw_dir) = cmd.args.first() else {
+                        continue;
+                    };
+                    let sub = match Self::expand_arg(raw_dir, &ctx, &runner.root, 0) {
+                        Ok(mut list) if list.len() == 1 => list.remove(0),
+                        Ok(_) => {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!(
+                                    "{cmake_file}:{} has dynamic add_subdirectory({raw_dir})",
+                                    cmd.line
+                                ),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!("{cmake_file}:{}: {err}", cmd.line),
+                            ));
+                            continue;
+                        }
+                    };
+                    let Some(sub_dir) = self.resolve_cmake_path(runner, &ctx.cur_dir, &sub) else {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} add_subdirectory({sub}) resolves outside the CMake root",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    };
+                    let sub_cmake = join_rel(&sub_dir, "CMakeLists.txt");
+                    let mut sub_ctx = ctx.clone();
+                    sub_ctx.cur_dir = sub_dir;
+                    self.parse_dir(
+                        workspace,
+                        runner,
+                        &sub_cmake,
+                        sub_ctx,
+                        visited_dirs,
+                        depth + 1,
+                    );
+                }
+                "add_library" | "add_executable" => {
+                    let is_exe = cmd.name == "add_executable";
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} defines a target via {} inside dynamic control flow",
+                                cmd.line, cmd.name
+                            ),
+                        ));
+                        continue;
+                    }
+                    let expanded = match Self::expand_args(&cmd.args, &ctx, &runner.root) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!("{cmake_file}:{}: {err}", cmd.line),
+                            ));
+                            continue;
+                        }
+                    };
+                    let Some(name) = expanded.first() else {
+                        continue;
+                    };
+                    if name.contains("$<") {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} uses generator expression in target name",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    }
+                    let rest = &expanded[1..];
+                    if rest.len() >= 2 && rest[0].eq_ignore_ascii_case("ALIAS") {
+                        self.aliases.insert(name.clone(), rest[1].clone());
+                        continue;
+                    }
+                    if rest.iter().any(|a| a.eq_ignore_ascii_case("IMPORTED")) {
+                        continue;
+                    }
+                    let entry = self
+                        .targets
+                        .entry(name.clone())
+                        .or_insert_with(|| CmakeTarget {
+                            name: name.clone(),
+                            is_executable: is_exe,
+                            ..CmakeTarget::default()
+                        });
+                    entry.is_executable |= is_exe;
+                    for item in rest {
+                        let upper = item.to_ascii_uppercase();
+                        if matches!(
+                            upper.as_str(),
+                            "STATIC"
+                                | "SHARED"
+                                | "MODULE"
+                                | "OBJECT"
+                                | "INTERFACE"
+                                | "EXCLUDE_FROM_ALL"
+                                | "WIN32"
+                                | "MACOSX_BUNDLE"
+                        ) {
+                            continue;
+                        }
+                        if item.contains("$<") {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!(
+                                    "{cmake_file}:{} uses generator expression `{item}` in target `{name}` sources",
+                                    cmd.line
+                                ),
+                            ));
+                            continue;
+                        }
+                        if let Some(ws_file) = self.resolve_cmake_path(runner, &ctx.cur_dir, item) {
+                            self.file_owners
+                                .entry(ws_file)
+                                .or_default()
+                                .insert(name.clone());
+                        }
+                    }
+                }
+                "target_sources" => {
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} calls target_sources(...) inside dynamic control flow",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    }
+                    let expanded = match Self::expand_args(&cmd.args, &ctx, &runner.root) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!("{cmake_file}:{}: {err}", cmd.line),
+                            ));
+                            continue;
+                        }
+                    };
+                    let Some(target) = expanded.first() else {
+                        continue;
+                    };
+                    for item in &expanded[1..] {
+                        let upper = item.to_ascii_uppercase();
+                        if matches!(upper.as_str(), "PUBLIC" | "PRIVATE" | "INTERFACE") {
+                            continue;
+                        }
+                        if upper == "FILE_SET" || item.contains("$<") {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!(
+                                    "{cmake_file}:{} uses `{item}` in target_sources({target})",
+                                    cmd.line
+                                ),
+                            ));
+                            break;
+                        }
+                        if let Some(ws_file) = self.resolve_cmake_path(runner, &ctx.cur_dir, item) {
+                            self.file_owners
+                                .entry(ws_file)
+                                .or_default()
+                                .insert(target.clone());
+                        }
+                    }
+                }
+                "target_link_libraries" | "add_dependencies" => {
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} calls {}(...) inside dynamic control flow",
+                                cmd.line, cmd.name
+                            ),
+                        ));
+                        continue;
+                    }
+                    let expanded = match Self::expand_args(&cmd.args, &ctx, &runner.root) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!("{cmake_file}:{}: {err}", cmd.line),
+                            ));
+                            continue;
+                        }
+                    };
+                    let Some(target_name) = expanded.first() else {
+                        continue;
+                    };
+                    let entry =
+                        self.targets
+                            .entry(target_name.clone())
+                            .or_insert_with(|| CmakeTarget {
+                                name: target_name.clone(),
+                                ..CmakeTarget::default()
+                            });
+                    for dep in &expanded[1..] {
+                        let upper = dep.to_ascii_uppercase();
+                        if matches!(
+                            upper.as_str(),
+                            "PUBLIC"
+                                | "PRIVATE"
+                                | "INTERFACE"
+                                | "LINK_PUBLIC"
+                                | "LINK_PRIVATE"
+                                | "DEBUG"
+                                | "OPTIMIZED"
+                                | "GENERAL"
+                        ) {
+                            continue;
+                        }
+                        if dep.contains("$<") {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!(
+                                    "{cmake_file}:{} uses generator expression `{dep}` in {}({target_name})",
+                                    cmd.line, cmd.name
+                                ),
+                            ));
+                            continue;
+                        }
+                        entry.raw_deps.push(dep.clone());
+                    }
+                }
+                "target_include_directories" => {
+                    let Ok(expanded) = Self::expand_args(&cmd.args, &ctx, &runner.root) else {
+                        continue;
+                    };
+                    let Some(target_name) = expanded.first() else {
+                        continue;
+                    };
+                    let mut is_public = false;
+                    let mut dirs_to_add = Vec::<(bool, String)>::new();
+                    for item in &expanded[1..] {
+                        match item.to_ascii_uppercase().as_str() {
+                            "SYSTEM" | "AFTER" | "BEFORE" => continue,
+                            "PRIVATE" => {
+                                is_public = false;
+                                continue;
+                            }
+                            "PUBLIC" | "INTERFACE" => {
+                                is_public = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let cleaned = if let Some(inner) = item
+                            .strip_prefix("$<BUILD_INTERFACE:")
+                            .and_then(|s| s.strip_suffix('>'))
+                        {
+                            inner
+                        } else if item.contains("$<") {
+                            continue;
+                        } else {
+                            item.as_str()
+                        };
+                        if let Some(dir) = self.resolve_cmake_path(runner, &ctx.cur_dir, cleaned) {
+                            dirs_to_add.push((is_public, dir));
+                        }
+                    }
+                    let entry =
+                        self.targets
+                            .entry(target_name.clone())
+                            .or_insert_with(|| CmakeTarget {
+                                name: target_name.clone(),
+                                ..CmakeTarget::default()
+                            });
+                    for (pub_vis, dir) in dirs_to_add {
+                        let bucket = if pub_vis {
+                            &mut entry.public_includes
+                        } else {
+                            &mut entry.private_includes
+                        };
+                        if !bucket.contains(&dir) {
+                            bucket.push(dir);
+                        }
+                    }
+                }
+                "add_test" => {
+                    if is_dynamic_context(opaque_depth, &cond_stack) {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} registers add_test(...) inside dynamic control flow",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    }
+                    let expanded = match Self::expand_args(&cmd.args, &ctx, &runner.root) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!("{cmake_file}:{}: {err}", cmd.line),
+                            ));
+                            continue;
+                        }
+                    };
+                    if expanded.is_empty() {
+                        continue;
+                    }
+                    let (test_name, raw_cmd) = if expanded[0].eq_ignore_ascii_case("NAME") {
+                        let Some(name) = expanded.get(1).cloned() else {
+                            continue;
+                        };
+                        let mut cmd_target = None;
+                        let mut k = 2usize;
+                        while k < expanded.len() {
+                            match expanded[k].to_ascii_uppercase().as_str() {
+                                "CONFIGURATIONS" => {
+                                    self.issues.push(Reason::new(
+                                        "cmake-dynamic",
+                                        format!(
+                                            "{cmake_file}:{} add_test({name}) uses CONFIGURATIONS filter",
+                                            cmd.line
+                                        ),
+                                    ));
+                                    k += 1;
+                                }
+                                "WORKING_DIRECTORY" => {
+                                    k += 2;
+                                }
+                                "COMMAND_EXPAND_LISTS" => {
+                                    k += 1;
+                                }
+                                "COMMAND" => {
+                                    cmd_target = expanded.get(k + 1).cloned();
+                                    break;
+                                }
+                                _ => k += 1,
+                            }
+                        }
+                        let Some(cmd_target) = cmd_target else {
+                            self.issues.push(Reason::new(
+                                "cmake-dynamic",
+                                format!(
+                                    "{cmake_file}:{} add_test({name}) has no static COMMAND",
+                                    cmd.line
+                                ),
+                            ));
+                            continue;
+                        };
+                        (name, cmd_target)
+                    } else if expanded.len() >= 2 {
+                        (expanded[0].clone(), expanded[1].clone())
+                    } else {
+                        continue;
+                    };
+                    if test_name.contains("$<") {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} add_test uses generator expression in test name",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    }
+                    let command_target = if let Some(inner) = raw_cmd
+                        .strip_prefix("$<TARGET_FILE:")
+                        .and_then(|s| s.strip_suffix('>'))
+                    {
+                        inner.to_owned()
+                    } else if raw_cmd.contains("$<") {
+                        self.issues.push(Reason::new(
+                            "cmake-dynamic",
+                            format!(
+                                "{cmake_file}:{} add_test({test_name}) uses generator expression `{raw_cmd}`",
+                                cmd.line
+                            ),
+                        ));
+                        continue;
+                    } else {
+                        raw_cmd
+                    };
+                    self.tests.push(CtestEntry {
+                        name: test_name,
+                        command_target,
+                        cmake_file: cmake_file.to_owned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.dir_includes
+            .insert(ctx.cur_dir.clone(), ctx.dir_includes);
+    }
+
+    fn search_dirs_for_file(&self, runner: &Runner, file: &str) -> Vec<String> {
+        let mut dirs = Vec::<String>::new();
+        let mut push_dir = |d: String| {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        };
+        if let Some(owners) = self.file_owners.get(file) {
+            let mut visited = BTreeSet::<&str>::new();
+            let mut queue = VecDeque::<(&str, bool)>::new();
+            for owner in owners {
+                if visited.insert(owner.as_str()) {
+                    queue.push_back((owner.as_str(), true));
+                }
+            }
+            while let Some((tgt, include_private)) = queue.pop_front() {
+                if let Some(node) = self.targets.get(tgt) {
+                    if include_private {
+                        for d in &node.private_includes {
+                            push_dir(d.clone());
+                        }
+                    }
+                    for d in &node.public_includes {
+                        push_dir(d.clone());
+                    }
+                    for dep in &node.deps {
+                        if visited.insert(dep.as_str()) {
+                            queue.push_back((dep.as_str(), false));
+                        }
+                    }
+                }
+            }
+        }
+        // Directory-level `include_directories` from the nearest CMakeLists dir.
+        let mut dir = file_dir(file).to_owned();
+        loop {
+            if let Some(inc) = self.dir_includes.get(&dir) {
+                for d in inc {
+                    push_dir(d.clone());
+                }
+                break;
+            }
+            if dir == runner.root || dir.is_empty() {
+                break;
+            }
+            dir = file_dir(&dir).to_owned();
+        }
+        // Also collect all public include dirs across project targets so headers
+        // that `#include` sibling headers resolve cleanly even when unowned directly.
+        if is_c_cpp_header(file) {
+            for node in self.targets.values() {
+                for d in &node.public_includes {
+                    push_dir(d.clone());
+                }
+                for d in &node.private_includes {
+                    push_dir(d.clone());
+                }
+            }
+        }
+        push_dir(runner.root.clone());
+        dirs
+    }
+
+    fn build_include_graph(&mut self, workspace: &Workspace, index: &Index, runner: &Runner) {
+        let cc_files: Vec<String> = index
+            .files
+            .keys()
+            .filter(|f| runner.contains(f) && is_c_cpp_file(f))
+            .cloned()
+            .collect();
+        for file in cc_files {
+            let Ok(path) = workspace.source_path(&file) else {
+                continue;
+            };
+            let Ok(text) = justless_core::text::read_regular_to_string(&path) else {
+                continue;
+            };
+            let search_dirs = self.search_dirs_for_file(runner, &file);
+            let mut in_block_comment = false;
+            for (idx, raw) in text.lines().enumerate() {
+                let line_no = idx + 1;
+                let cleaned = strip_c_like_line_comments_keep_strings(raw, &mut in_block_comment);
+                let trimmed = cleaned.trim_start();
+                let Some(after_hash) = trimmed.strip_prefix('#') else {
+                    continue;
+                };
+                let after_hash = after_hash.trim_start();
+                let Some(after_inc) = after_hash.strip_prefix("include").and_then(|rest| {
+                    rest.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '<')
+                        .then_some(rest.trim_start())
+                }) else {
+                    continue;
+                };
+                let (is_quoted, inc_path) = if let Some(rest) = after_inc.strip_prefix('"') {
+                    let Some((p, _)) = rest.split_once('"') else {
+                        continue;
+                    };
+                    (true, p.trim())
+                } else if let Some(rest) = after_inc.strip_prefix('<') {
+                    let Some((p, _)) = rest.split_once('>') else {
+                        continue;
+                    };
+                    (false, p.trim())
+                } else {
+                    // `#include SOME_MACRO`
+                    self.dynamic_includes.push((file.clone(), line_no));
+                    continue;
+                };
+                if inc_path.is_empty() {
+                    continue;
+                }
+                let mut candidates = Vec::<String>::new();
+                if is_quoted {
+                    let rel = join_rel(file_dir(&file), inc_path);
+                    if let Some(norm) = normalize_rel_path(Path::new(&rel)) {
+                        candidates.push(norm);
+                    }
+                }
+                for dir in &search_dirs {
+                    let rel = join_rel(dir, inc_path);
+                    if let Some(norm) = normalize_rel_path(Path::new(&rel))
+                        && !candidates.contains(&norm)
+                    {
+                        candidates.push(norm);
+                    }
+                }
+                let resolved = candidates
+                    .into_iter()
+                    .find(|cand| under(cand, &runner.root) && index.files.contains_key(cand));
+                match resolved {
+                    Some(target_hdr) => {
+                        self.include_rev
+                            .entry(target_hdr)
+                            .or_default()
+                            .insert(file.clone());
+                    }
+                    None => {
+                        self.unresolved_includes
+                            .push((file.clone(), line_no, inc_path.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strips `/* ... */` and `// ...` comments while preserving string literals
+/// and angle-bracket `#include <...>` paths intact.
+fn strip_c_like_line_comments_keep_strings(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *in_block_comment = false;
+                i += 2;
+                out.push(' ');
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            *in_block_comment = true;
+            i += 2;
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn plan_ctest_runner(
+    workspace: &Workspace,
+    index: &Index,
+    runner: &Runner,
+    analysis: &Analysis,
+    shared_schemas: &BTreeSet<String>,
+    no_fallback: bool,
+) -> RunnerPlan {
+    let mut reasons: Vec<Reason> = analysis.file_level.values().cloned().collect();
+    if let Some(why) = &runner.unreadable {
+        reasons.push(Reason::new("test-config", why.clone()));
+    }
+    if let Some(why) = &runner.discovery.custom {
+        reasons.push(Reason::new("test-config", why.clone()));
+    }
+    let Some(ctest_cfg) = &runner.ctest else {
+        reasons.push(Reason::new("runner-facts", "missing CTest configuration"));
+        return escalate(runner, full_plan(runner, Vec::new()), reasons, no_fallback);
+    };
+
+    let explicit_ignored: HashSet<&str> = analysis
+        .ignored
+        .iter()
+        .filter(|note| note.detail == "no test impact (test.ignore)")
+        .map(|note| note.subject.as_str())
+        .collect();
+
+    let mut triggered_files = BTreeSet::<&str>::new();
+    for (file, _) in &analysis.files {
+        if !runner.contains(file) && file.contains('/') {
+            continue;
+        }
+        if explicit_ignored.contains(file.as_str()) {
+            continue;
+        }
+        if let Some(reason) = file_trigger(workspace, index, runner, file) {
+            triggered_files.insert(file.as_str());
+            reasons.push(reason);
+        } else if is_schema_migration_file(file)
+            && (runner.contains(file) || shared_schemas.contains(file))
+        {
+            triggered_files.insert(file.as_str());
+            reasons.push(Reason::new(
+                "schema-migration",
+                format!("{file} is a schema migration file; running the full suite"),
+            ));
+        }
+    }
+
+    let graph = CMakeWorkspaceGraph::build(workspace, index, runner);
+    reasons.extend(graph.issues.iter().cloned());
+
+    // Collect code-index file dependents for changed C/C++ files.
+    let definitions = &index.definitions;
+    let mut index_file_reach = BTreeMap::<String, BTreeSet<String>>::new();
+    for seed in &analysis.seeds {
+        let seed_file = &definitions[seed.id].location.file;
+        if !runner.contains(seed_file) || !is_c_cpp_file(seed_file) {
+            continue;
+        }
+        let bucket = index_file_reach.entry(seed_file.clone()).or_default();
+        for &dep_id in seed.dependents.keys().chain(seed.tests.keys()) {
+            let dep_file = &definitions[dep_id].location.file;
+            if runner.contains(dep_file) && is_c_cpp_file(dep_file) {
+                bucket.insert(dep_file.clone());
+            }
+        }
+        for dep_file in seed.files.keys() {
+            if runner.contains(dep_file) && is_c_cpp_file(dep_file) {
+                bucket.insert(dep_file.clone());
+            }
+        }
+    }
+
+    // Map each changed file under `runner.root` to directly affected CMake targets.
+    let mut direct_targets = BTreeMap::<String, String>::new();
+    for (file, _) in &analysis.files {
+        if !runner.contains(file) {
+            continue;
+        }
+        if explicit_ignored.contains(file.as_str()) || triggered_files.contains(file.as_str()) {
+            continue;
+        }
+        if analysis.deleted.contains(file) {
+            if !graph.file_owners.contains_key(file) && inert(file) {
+                continue;
+            }
+            reasons.push(Reason::new(
+                "deleted-module",
+                format!("{file} was deleted; CMake target impact cannot be verified statically"),
+            ));
+            continue;
+        }
+        if is_c_cpp_header(file) {
+            if let Some((site, line)) = graph.dynamic_includes.first() {
+                reasons.push(Reason::new(
+                    "cmake-dynamic",
+                    format!(
+                        "{site}:{line} uses a macro #include, so header impact for {file} cannot be verified statically"
+                    ),
+                ));
+            }
+            let base = file_name(file);
+            if let Some((site, line, inc)) = graph
+                .unresolved_includes
+                .iter()
+                .find(|(_, _, inc)| file_name(inc) == base)
+            {
+                reasons.push(Reason::new(
+                    "cmake-dynamic",
+                    format!(
+                        "{site}:{line} has unresolved #include \"{inc}\" matching changed header {file}"
+                    ),
+                ));
+            }
+        }
+
+        // BFS over `#include` reverse edges + code-index reachability.
+        let mut reached_files = BTreeSet::<String>::new();
+        let mut queue = VecDeque::<String>::new();
+        reached_files.insert(file.clone());
+        queue.push_back(file.clone());
+        while let Some(cur) = queue.pop_front() {
+            if let Some(includers) = graph.include_rev.get(&cur) {
+                for inc in includers {
+                    if reached_files.insert(inc.clone()) {
+                        queue.push_back(inc.clone());
+                    }
+                }
+            }
+            if let Some(code_deps) = index_file_reach.get(&cur) {
+                for dep in code_deps {
+                    if reached_files.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+
+        let mut mapped_any = false;
+        for rf in &reached_files {
+            if let Some(owners) = graph.file_owners.get(rf) {
+                for tgt in owners {
+                    mapped_any = true;
+                    direct_targets.entry(tgt.clone()).or_insert_with(|| {
+                        if rf == file {
+                            format!("changed {file}")
+                        } else {
+                            format!("{rf} includes/uses changed {file}")
+                        }
+                    });
+                }
+            }
+        }
+        if !mapped_any && !inert(file) {
+            reasons.push(Reason::new(
+                "cmake-unowned",
+                format!("{file} does not map to any static CMake target"),
+            ));
+        }
+    }
+
+    // Reverse BFS over CMake `target_link_libraries` / `add_dependencies`.
+    let mut rev_deps = HashMap::<&str, Vec<&str>>::new();
+    for node in graph.targets.values() {
+        for dep in &node.deps {
+            rev_deps
+                .entry(dep.as_str())
+                .or_default()
+                .push(node.name.as_str());
+        }
+    }
+    for list in rev_deps.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    let mut reached_targets = BTreeMap::<String, (String, Vec<String>)>::new();
+    let mut queue = VecDeque::<String>::new();
+    for (tgt, origin) in &direct_targets {
+        if graph.targets.contains_key(tgt) {
+            reached_targets.insert(tgt.clone(), (origin.clone(), vec![tgt.clone()]));
+            queue.push_back(tgt.clone());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let (origin, chain) = reached_targets[&cur].clone();
+        if let Some(parents) = rev_deps.get(cur.as_str()) {
+            for &parent in parents {
+                if !reached_targets.contains_key(parent) {
+                    let mut next_chain = Vec::with_capacity(chain.len() + 1);
+                    next_chain.push(parent.to_owned());
+                    next_chain.extend(chain.iter().cloned());
+                    reached_targets.insert(parent.to_owned(), (origin.clone(), next_chain));
+                    queue.push_back(parent.to_owned());
+                }
+            }
+        }
+    }
+
+    // Collect affected CTest entries.
+    let mut selected_map = BTreeMap::<String, Selected>::new();
+    let mut selected_cmd_targets = BTreeSet::<String>::new();
+    for entry in &graph.tests {
+        if let Some((origin, chain)) = reached_targets.get(&entry.command_target) {
+            selected_cmd_targets.insert(entry.command_target.clone());
+            let why = if chain.len() == 1 {
+                format!("target {} ({origin})", entry.command_target)
+            } else {
+                format!("{} ({origin})", chain.join(" -> "))
+            };
+            selected_map.entry(entry.name.clone()).or_insert(Selected {
+                id: entry.name.clone(),
+                target: entry.command_target.clone(),
+                confidence: "exact",
+                why,
+            });
+        }
+    }
+
+    // Ensure every affected CMake target is covered transitively by at least one selected test.
+    if !reached_targets.is_empty() {
+        let mut covered = BTreeSet::<&str>::new();
+        let mut fwd = VecDeque::<&str>::new();
+        for tgt in &selected_cmd_targets {
+            if covered.insert(tgt.as_str()) {
+                fwd.push_back(tgt.as_str());
+            }
+        }
+        while let Some(cur) = fwd.pop_front() {
+            if let Some(node) = graph.targets.get(cur) {
+                for dep in &node.deps {
+                    if covered.insert(dep.as_str()) {
+                        fwd.push_back(dep.as_str());
+                    }
+                }
+            }
+        }
+        for tgt in reached_targets.keys() {
+            if !covered.contains(tgt.as_str()) {
+                reasons.push(Reason::new(
+                    "no-tests",
+                    format!("CMake target `{tgt}` changed, but no static CTest test depends on it"),
+                ));
+            }
+        }
+    }
+
+    let indexed = graph.tests.len();
+    let selected_names: Vec<String> = selected_map.keys().cloned().collect();
+    let mut plan = full_plan(runner, Vec::new());
+    plan.indexed = indexed;
+    plan.steps.clear();
+    if selected_names.is_empty() {
+        plan.mode = Mode::Nothing;
+    } else {
+        let pattern = format!(
+            "^({})$",
+            selected_names
+                .iter()
+                .map(|n| regex_escaped(n))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let mut argv = ctest_cfg.prefix.clone();
+        argv.push("-R".into());
+        argv.push(pattern);
+        if selected_names.len() > MAX_NAMES || argv_bytes(&argv) > MAX_ARGV_BYTES {
+            reasons.push(Reason::new(
+                "long-filter",
+                format!(
+                    "{} selected CTest tests make a -R filter too long to pass",
+                    selected_names.len()
+                ),
+            ));
+        }
+        let mut step = Step::new(StepKind::Filtered, argv);
+        step.names.insert("*".into(), selected_names.clone());
+        plan.mode = Mode::Subset;
+        plan.selected = selected_names.len();
+        plan.tests = selected_map.into_values().collect();
+        plan.steps.push(step);
     }
 
     if plan.indexed > 0 && plan.mode == Mode::Subset {
@@ -16702,5 +18814,1019 @@ mod tests {
             "{:?}",
             reason_lines(&p_bz.runners[0])
         );
+    }
+
+    #[test]
+    fn ctest_selects_affected_targets_through_cmake_links_and_headers_and_falls_back_soundly() {
+        let math_hpp = "int vat(int n);\n";
+        let math_cpp = "#include \"math.hpp\"\nint vat(int n) { return n / 5; }\n";
+        let base_cmake = concat!(
+            "cmake_minimum_required(VERSION 3.16)\n",
+            "project(shop CXX)\n",
+            "enable_testing()\n",
+            "add_library(math STATIC src/math.cpp)\n",
+            "target_include_directories(math PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)\n",
+            "add_library(shop::math ALIAS math)\n",
+            "add_library(other STATIC src/other.cpp)\n",
+            "add_executable(math_test tests/math_test.cpp)\n",
+            "target_link_libraries(math_test PRIVATE shop::math)\n",
+            "add_test(NAME math.vat COMMAND $<TARGET_FILE:math_test>)\n",
+            "add_subdirectory(sub)\n",
+        );
+        let sub_cmake = concat!(
+            "add_executable(other_test other_test.cpp)\n",
+            "target_link_libraries(other_test PRIVATE other)\n",
+            "add_test(NAME other_test COMMAND other_test)\n",
+            "add_executable(extra_test extra_test.cpp)\n",
+            "target_link_libraries(extra_test PRIVATE other)\n",
+            "add_test(NAME extra_test COMMAND extra_test)\n",
+        );
+        let (dir, ws) = git_repo(&[
+            ("CMakeLists.txt", base_cmake),
+            ("sub/CMakeLists.txt", sub_cmake),
+            ("CMakePresets.json", "{\"version\": 6}\n"),
+            ("cmake/helpers.cmake", "# helper\n"),
+            ("include/math.hpp", math_hpp),
+            ("src/math.cpp", math_cpp),
+            ("src/other.cpp", "int other_fn() { return 1; }\n"),
+            (
+                "tests/math_test.cpp",
+                "#include \"math.hpp\"\nint main() { return vat(10) == 2 ? 0 : 1; }\n",
+            ),
+            ("sub/other_test.cpp", "int main() { return 0; }\n"),
+            ("sub/extra_test.cpp", "int main() { return 0; }\n"),
+        ]);
+
+        // 1. Source edit (`src/math.cpp`) -> regex-escaped `-R ^(math\.vat)$`, preserving flags.
+        fs::write(
+            dir.path().join("src/math.cpp"),
+            math_cpp.replace("n / 5", "n * 2 / 10"),
+        )
+        .unwrap();
+        let p_src = plan_for(
+            &ws,
+            Some(&["ctest", "--test-dir", "build", "--output-on-failure"]),
+            false,
+        );
+        let r_src = &p_src.runners[0];
+        assert_eq!(r_src.runner, Kind::Ctest);
+        assert_eq!(r_src.mode, Mode::Subset, "{:?}", reason_lines(r_src));
+        assert_eq!(r_src.indexed, 3);
+        assert_eq!(r_src.selected, 1);
+        assert_eq!(
+            r_src.steps[0].argv,
+            [
+                "ctest",
+                "--test-dir",
+                "build",
+                "--output-on-failure",
+                "-R",
+                "^(math\\.vat)$"
+            ]
+        );
+        assert_eq!(
+            r_src.steps[0].names.get("*").map(Vec::as_slice),
+            Some(&["math.vat".to_owned()][..])
+        );
+
+        // Incompatible CTest filter flags keep Mode::Command.
+        for cmd in [
+            &["ctest", "-R", "math"][..],
+            &["ctest", "--rerun-failed"][..],
+            &["ctest", "-E", "other"][..],
+            &["ctest", "-L", "unit"][..],
+            &["ctest", "-I", "1,2"][..],
+        ] {
+            let p_cmd = plan_for(&ws, Some(cmd), false);
+            assert_eq!(p_cmd.runners[0].mode, Mode::Command, "{cmd:?}");
+        }
+        fs::write(dir.path().join("src/math.cpp"), math_cpp).unwrap();
+
+        // 2. Header-only edit (`include/math.hpp`, NOT listed in add_library!) -> traced via `#include`!
+        fs::write(
+            dir.path().join("include/math.hpp"),
+            "int vat(int n);\nint fee(int n);\n",
+        )
+        .unwrap();
+        let p_hdr = plan_for(&ws, None, false);
+        assert_eq!(p_hdr.runners[0].runner, Kind::Ctest);
+        assert_eq!(
+            p_hdr.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_hdr.runners[0])
+        );
+        assert_eq!(
+            p_hdr.runners[0].steps[0].argv,
+            ["ctest", "-R", "^(math\\.vat)$"]
+        );
+        fs::write(dir.path().join("include/math.hpp"), math_hpp).unwrap();
+
+        // 3. Conservative fallbacks: `CMakeLists.txt`, `*.cmake`, `CMakePresets.json`.
+        for (rel, content) in [
+            ("CMakeLists.txt", format!("{base_cmake}# updated\n")),
+            ("cmake/helpers.cmake", "# updated\n".to_owned()),
+            ("CMakePresets.json", "{\"version\": 7}\n".to_owned()),
+        ] {
+            let orig = fs::read_to_string(dir.path().join(rel)).unwrap();
+            fs::write(dir.path().join(rel), content).unwrap();
+            let p_cfg = plan_for(&ws, Some(&["ctest"]), false);
+            assert_eq!(p_cfg.runners[0].mode, Mode::Full, "{rel}");
+            assert!(
+                p_cfg.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "workspace-config"),
+                "{rel}: {:?}",
+                reason_lines(&p_cfg.runners[0])
+            );
+            fs::write(dir.path().join(rel), orig).unwrap();
+        }
+
+        // 4. Dynamic registration (`gtest_discover_tests` / `catch_discover_tests`) -> full fallback!
+        for discovery in [
+            "gtest_discover_tests(math_test)\n",
+            "catch_discover_tests(math_test)\n",
+        ] {
+            let (dir_dyn, ws_dyn) = git_repo(&[
+                ("CMakeLists.txt", &format!("{base_cmake}{discovery}")),
+                ("sub/CMakeLists.txt", sub_cmake),
+                ("include/math.hpp", math_hpp),
+                ("src/math.cpp", math_cpp),
+                ("src/other.cpp", "int other_fn() { return 1; }\n"),
+                (
+                    "tests/math_test.cpp",
+                    "#include \"math.hpp\"\nint main() { return 0; }\n",
+                ),
+                ("sub/other_test.cpp", "int main() { return 0; }\n"),
+                ("sub/extra_test.cpp", "int main() { return 0; }\n"),
+            ]);
+            fs::write(
+                dir_dyn.path().join("src/math.cpp"),
+                math_cpp.replace("n / 5", "n / 4"),
+            )
+            .unwrap();
+            let p_dyn = plan_for(&ws_dyn, Some(&["ctest"]), false);
+            assert_eq!(p_dyn.runners[0].mode, Mode::Full, "{discovery}");
+            assert!(
+                p_dyn.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "cmake-dynamic"),
+                "{discovery}: {:?}",
+                reason_lines(&p_dyn.runners[0])
+            );
+        }
+    }
+
+    #[test]
+    fn sbt_selects_affected_scala_suites_and_falls_back_conservatively() {
+        if !Grammar::Scala.is_available() {
+            return;
+        }
+        let tax_scala = concat!(
+            "package com.acme.billing\n\n",
+            "object Tax {\n",
+            "  def vat(n: Int): Int = n / 5\n",
+            "}\n",
+        );
+        let build_sbt = "name := \"shop\"\nscalaVersion := \"3.4.2\"\n";
+        let (dir, ws) = git_repo(&[
+            ("build.sbt", build_sbt),
+            ("project/build.properties", "sbt.version=1.10.2\n"),
+            ("src/main/scala/com/acme/billing/Tax.scala", tax_scala),
+            (
+                "src/main/scala/com/acme/billing/Fee.scala",
+                "package com.acme.billing\nobject Fee {\n  def flat(): Int = 10\n}\n",
+            ),
+            (
+                "src/test/scala/com/acme/billing/TaxSpec.scala",
+                concat!(
+                    "package com.acme.billing\n",
+                    "class TaxSpec {\n",
+                    "  test(\"computes vat\") {\n",
+                    "    assert(Tax.vat(10) == 2)\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/test/scala/com/acme/billing/FeeSpec.scala",
+                concat!(
+                    "package com.acme.billing\n",
+                    "class FeeSpec {\n",
+                    "  test(\"flat fee\") {\n",
+                    "    assert(Fee.flat() == 10)\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/test/scala/com/acme/billing/OtherSpec.scala",
+                concat!(
+                    "package com.acme.billing\n",
+                    "class OtherSpec {\n",
+                    "  test(\"unrelated\") {\n",
+                    "    assert(1 == 1)\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/test/scala/com/acme/billing/TestHelper.scala",
+                "package com.acme.billing\ntrait TestHelper { def zero: Int = 0 }\n",
+            ),
+        ]);
+
+        // 1. Editing `Tax.scala` selects ONLY `com.acme.billing.TaxSpec` via `testOnly`.
+        fs::write(
+            dir.path().join("src/main/scala/com/acme/billing/Tax.scala"),
+            tax_scala.replace("n / 5", "n * 2 / 10"),
+        )
+        .unwrap();
+        let p_auto = plan_for(&ws, None, false);
+        let r = &p_auto.runners[0];
+        assert_eq!(r.runner, Kind::Sbt);
+        assert_eq!(r.mode, Mode::Subset, "{:?}", reason_lines(r));
+        assert_eq!(r.indexed, 3);
+        assert_eq!(r.selected, 1);
+        assert_eq!(
+            r.steps[0].argv,
+            ["sbt", "testOnly com.acme.billing.TaxSpec"]
+        );
+
+        // Explicit flags (`--batch clean test`) are preserved around `testOnly`.
+        let p_batch = plan_for(&ws, Some(&["sbt", "--batch", "clean", "test"]), false);
+        assert_eq!(p_batch.runners[0].mode, Mode::Subset);
+        assert_eq!(
+            p_batch.runners[0].steps[0].argv,
+            [
+                "sbt",
+                "--batch",
+                "clean",
+                "testOnly com.acme.billing.TaxSpec"
+            ]
+        );
+
+        // `sbt testOnly ...`, `sbt testQuick`, `sbt core/test` stay Mode::Command.
+        for cmd in [
+            &["sbt", "testOnly com.acme.billing.TaxSpec"][..],
+            &["sbt", "testQuick"][..],
+            &["sbt", "core/test"][..],
+        ] {
+            let p_cmd = plan_for(&ws, Some(cmd), false);
+            assert_eq!(p_cmd.runners[0].mode, Mode::Command, "{cmd:?}");
+        }
+        fs::write(
+            dir.path().join("src/main/scala/com/acme/billing/Tax.scala"),
+            tax_scala,
+        )
+        .unwrap();
+
+        // 2. Editing `build.sbt`, `project/build.properties`, or shared `TestHelper.scala` falls back!
+        for (rel, content, expected_code) in [
+            (
+                "build.sbt",
+                format!("{build_sbt}// comment\n"),
+                "workspace-config",
+            ),
+            (
+                "project/build.properties",
+                "sbt.version=1.10.3\n".to_owned(),
+                "workspace-config",
+            ),
+            (
+                "src/test/scala/com/acme/billing/TestHelper.scala",
+                "package com.acme.billing\ntrait TestHelper { def zero: Int = 1 }\n".to_owned(),
+                "test-config",
+            ),
+        ] {
+            let orig = fs::read_to_string(dir.path().join(rel)).unwrap();
+            fs::write(dir.path().join(rel), content).unwrap();
+            let p_fb = plan_for(&ws, Some(&["sbt", "test"]), false);
+            assert_eq!(p_fb.runners[0].mode, Mode::Full, "{rel}");
+            assert!(
+                p_fb.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == expected_code),
+                "{rel}: {:?}",
+                reason_lines(&p_fb.runners[0])
+            );
+            fs::write(dir.path().join(rel), orig).unwrap();
+        }
+
+        // 3. Multi-project `.aggregate(...)` in `build.sbt` falls back with `multi-module`.
+        let (dir_mp, ws_mp) = git_repo(&[
+            (
+                "build.sbt",
+                "lazy val root = (project in file(\".\")).aggregate(core)\nlazy val core = project in file(\"core\")\n",
+            ),
+            ("src/main/scala/com/acme/billing/Tax.scala", tax_scala),
+            (
+                "src/test/scala/com/acme/billing/TaxSpec.scala",
+                "package com.acme.billing\nclass TaxSpec { test(\"vat\") { assert(Tax.vat(10) == 2) } }\n",
+            ),
+            (
+                "src/test/scala/com/acme/billing/OtherSpec.scala",
+                "package com.acme.billing\nclass OtherSpec { test(\"ok\") { assert(true) } }\n",
+            ),
+        ]);
+        fs::write(
+            dir_mp
+                .path()
+                .join("src/main/scala/com/acme/billing/Tax.scala"),
+            tax_scala.replace("n / 5", "n / 4"),
+        )
+        .unwrap();
+        let p_mp = plan_for(&ws_mp, Some(&["sbt", "test"]), false);
+        assert_eq!(p_mp.runners[0].mode, Mode::Full);
+        assert!(
+            p_mp.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "multi-module"),
+            "{:?}",
+            reason_lines(&p_mp.runners[0])
+        );
+    }
+
+    #[test]
+    fn modern_rust_tests_and_orm_sql_schema_edges_select_sound_subsets() {
+        // 1. Rust `#[tokio::test]`, `#[sqlx::test]`, `proptest!`, `#[rstest]`, and `#[test_case]`.
+        let lib_rs = concat!(
+            "pub fn vat_tokio(n: u64) -> u64 { n / 5 }\n",
+            "pub fn vat_sqlx(n: u64) -> u64 { n / 10 }\n",
+            "pub fn vat_prop(n: u64) -> u64 { n / 4 }\n",
+            "pub fn vat_rstest(n: u64) -> u64 { n / 2 }\n",
+            "pub fn vat_case(n: u64) -> u64 { n / 3 }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    #[tokio::test(flavor = \"multi_thread\")]\n",
+            "    async fn t_tokio() { assert_eq!(vat_tokio(10), 2); }\n",
+            "    #[sqlx::test(fixtures(\"orders\"))]\n",
+            "    async fn t_sqlx() { assert_eq!(vat_sqlx(20), 2); }\n",
+            "    proptest::proptest! {\n",
+            "        #[test]\n",
+            "        fn prop_vat(n in 0u64..100u64) {\n",
+            "            assert_eq!(vat_prop(n), n / 4);\n",
+            "        }\n",
+            "    }\n",
+            "    #[rstest::rstest]\n",
+            "    fn t_rstest() { assert_eq!(vat_rstest(8), 4); }\n",
+            "    #[test_case::test_case(9 => 3)]\n",
+            "    fn t_test_case(x: u64) -> u64 { vat_case(x) }\n",
+            "    #[test] fn u1() {}\n",
+            "    #[test] fn u2() {}\n",
+            "    #[test] fn u3() {}\n",
+            "}\n",
+        );
+        let (dir, ws) = git_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"modern_rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", lib_rs),
+        ]);
+
+        // Plain exact-name test macros (`#[tokio::test]`, `#[sqlx::test]`, `proptest!`) keep `--exact`.
+        for (old, new, expected_test) in [
+            ("n / 5", "n * 2 / 10", "tests::t_tokio"),
+            ("n / 10", "n * 1 / 10", "tests::t_sqlx"),
+            (
+                "pub fn vat_prop(n: u64) -> u64 { n / 4 }",
+                "pub fn vat_prop(n: u64) -> u64 { n >> 2 }",
+                "tests::prop_vat",
+            ),
+        ] {
+            fs::write(dir.path().join("src/lib.rs"), lib_rs.replace(old, new)).unwrap();
+            let p = plan_for(&ws, Some(&["cargo", "test", "--offline"]), false);
+            let r = &p.runners[0];
+            assert_eq!(
+                r.mode,
+                Mode::Subset,
+                "{expected_test}: {:?}",
+                reason_lines(r)
+            );
+            let argv = &r.steps[0].argv;
+            assert!(
+                argv.contains(&expected_test.to_owned()),
+                "{expected_test}: {argv:?}"
+            );
+            assert!(
+                argv.contains(&"--exact".to_owned()),
+                "{expected_test} should use --exact: {argv:?}"
+            );
+            fs::write(dir.path().join("src/lib.rs"), lib_rs).unwrap();
+        }
+
+        // Parameterized `#[rstest]` and `#[test_case]` omit `--exact` so generated sub-cases run!
+        for (old, new, expected_test) in [
+            ("n / 2", "n >> 1", "tests::t_rstest"),
+            ("n / 3", "n / 3 + 0", "tests::t_test_case"),
+        ] {
+            fs::write(dir.path().join("src/lib.rs"), lib_rs.replace(old, new)).unwrap();
+            let p = plan_for(&ws, Some(&["cargo", "test", "--offline"]), false);
+            let r = &p.runners[0];
+            assert_eq!(
+                r.mode,
+                Mode::Subset,
+                "{expected_test}: {:?}",
+                reason_lines(r)
+            );
+            let argv = &r.steps[0].argv;
+            assert!(
+                argv.contains(&expected_test.to_owned()),
+                "{expected_test}: {argv:?}"
+            );
+            assert!(
+                !argv.contains(&"--exact".to_owned()),
+                "{expected_test} must omit --exact for parameterized cases: {argv:?}"
+            );
+            fs::write(dir.path().join("src/lib.rs"), lib_rs).unwrap();
+        }
+
+        // 2. Rust `sqlx` / `sea_orm` / `diesel` -> `.sql` schema table edits select bounded subsets,
+        //    while `diesel.toml` / `.sqlx/` / `migrations/` fall back conservatively!
+        if Grammar::Sql.is_available() {
+            let schema_sql = concat!(
+                "CREATE TABLE purchase_orders (\n",
+                "  id BIGINT PRIMARY KEY,\n",
+                "  total_cents INTEGER NOT NULL\n",
+                ");\n\n",
+                "CREATE TABLE billing_invoices (\n",
+                "  id BIGINT PRIMARY KEY,\n",
+                "  status TEXT NOT NULL\n",
+                ");\n\n",
+                "CREATE TABLE warehouse_shipments (\n",
+                "  id BIGINT PRIMARY KEY,\n",
+                "  carrier TEXT NOT NULL\n",
+                ");\n",
+            );
+            let (dir_orm, ws_orm) = git_repo(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"orm_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("db/schema.sql", schema_sql),
+                (
+                    "migrations/001_init.sql",
+                    "ALTER TABLE purchase_orders ADD COLUMN note TEXT;\n",
+                ),
+                (
+                    "src/lib.rs",
+                    concat!(
+                        "pub async fn fetch_order(pool: &Pool) {\n",
+                        "    let _ = sqlx::query!(\"SELECT id FROM purchase_orders\");\n",
+                        "}\n",
+                        "#[sea_orm(table_name = \"billing_invoices\")]\n",
+                        "pub struct InvoiceModel { pub id: i64 }\n",
+                        "pub fn load_invoice(m: InvoiceModel) -> i64 { m.id }\n",
+                        "#[diesel(table_name = crate::schema::warehouse_shipments)]\n",
+                        "pub struct ShipmentRow { pub id: i64 }\n",
+                        "pub fn load_shipment(s: ShipmentRow) -> i64 { s.id }\n",
+                        "#[cfg(test)]\n",
+                        "mod tests {\n",
+                        "    use super::*;\n",
+                        "    #[sqlx::test]\n",
+                        "    async fn test_orders_sqlx() { fetch_order(todo!()).await; }\n",
+                        "    #[test]\n",
+                        "    fn test_invoices_sea_orm() { let _ = load_invoice(InvoiceModel { id: 1 }); }\n",
+                        "    #[test]\n",
+                        "    fn test_shipments_diesel() { let _ = load_shipment(ShipmentRow { id: 1 }); }\n",
+                        "    #[test] fn u1() {}\n",
+                        "    #[test] fn u2() {}\n",
+                        "    #[test] fn u3() {}\n",
+                        "}\n",
+                    ),
+                ),
+            ]);
+
+            for (old, new, expected_test, excluded_test) in [
+                (
+                    "total_cents INTEGER NOT NULL",
+                    "total_cents BIGINT NOT NULL",
+                    "tests::test_orders_sqlx",
+                    "tests::test_invoices_sea_orm",
+                ),
+                (
+                    "status TEXT NOT NULL",
+                    "status VARCHAR(32) NOT NULL",
+                    "tests::test_invoices_sea_orm",
+                    "tests::test_orders_sqlx",
+                ),
+                (
+                    "carrier TEXT NOT NULL",
+                    "carrier VARCHAR(64) NOT NULL",
+                    "tests::test_shipments_diesel",
+                    "tests::test_orders_sqlx",
+                ),
+            ] {
+                fs::write(
+                    dir_orm.path().join("db/schema.sql"),
+                    schema_sql.replace(old, new),
+                )
+                .unwrap();
+                let p = plan_for(&ws_orm, Some(&["cargo", "test", "--offline"]), false);
+                let r = &p.runners[0];
+                assert_eq!(
+                    r.mode,
+                    Mode::Subset,
+                    "{expected_test}: {:?}",
+                    reason_lines(r)
+                );
+                assert!(
+                    r.steps[0].argv.contains(&expected_test.to_owned()),
+                    "{expected_test}: {:?}",
+                    r.steps[0].argv
+                );
+                assert!(
+                    !r.steps[0].argv.contains(&excluded_test.to_owned()),
+                    "{expected_test} should not pull in {excluded_test}: {:?}",
+                    r.steps[0].argv
+                );
+                fs::write(dir_orm.path().join("db/schema.sql"), schema_sql).unwrap();
+            }
+
+            // Migration edit -> conservative `schema-migration` fallback!
+            fs::write(
+                dir_orm.path().join("migrations/001_init.sql"),
+                "ALTER TABLE purchase_orders ADD COLUMN memo TEXT;\n",
+            )
+            .unwrap();
+            let p_mig = plan_for(&ws_orm, Some(&["cargo", "test", "--offline"]), false);
+            assert_eq!(p_mig.runners[0].mode, Mode::Full);
+            assert!(
+                p_mig.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-migration"),
+                "{:?}",
+                reason_lines(&p_mig.runners[0])
+            );
+            fs::write(
+                dir_orm.path().join("migrations/001_init.sql"),
+                "ALTER TABLE purchase_orders ADD COLUMN note TEXT;\n",
+            )
+            .unwrap();
+
+            // `diesel.toml` and `.sqlx/` cache changes fall back with `schema-codegen`.
+            for (rel, body) in [
+                ("diesel.toml", "[print_schema]\nfile = \"src/schema.rs\"\n"),
+                (".sqlx/query-1.json", "{\"db_name\":\"PostgreSQL\"}\n"),
+            ] {
+                let full_path = dir_orm.path().join(rel);
+                if let Some(parent) = full_path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(&full_path, body).unwrap();
+                let p_cg = plan_for(&ws_orm, Some(&["cargo", "test", "--offline"]), false);
+                assert_eq!(p_cg.runners[0].mode, Mode::Full, "{rel}");
+                assert!(
+                    p_cg.runners[0]
+                        .reasons
+                        .iter()
+                        .any(|r| r.code == "schema-codegen"),
+                    "{rel}: {:?}",
+                    reason_lines(&p_cg.runners[0])
+                );
+                fs::remove_file(&full_path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nextjs_sveltekit_routes_and_openapi31_webhooks_and_prisma_at_map_selection() {
+        if !Grammar::TypeScript.is_available() {
+            return;
+        }
+        // 1. Next.js App Router (`src/app/(shop)/api/orders/[id]/route.ts`) &
+        //    SvelteKit (`src/routes/(shop)/api/items/[id]/+server.ts`) bounded subsets
+        //    + conservative fallback on `next.config.*`, `svelte.config.*`, `middleware.ts`,
+        //    and `hooks.server.ts`!
+        let next_route = concat!(
+            "export async function GET(req: Request) {\n",
+            "  return Response.json({ ok: true });\n",
+            "}\n",
+        );
+        let svelte_route = concat!(
+            "export async function POST(event: any) {\n",
+            "  return new Response('created', { status: 201 });\n",
+            "}\n",
+        );
+        let (dir_fw, ws_fw) = git_repo(&[
+            (
+                "package.json",
+                "{\"name\":\"web\",\"devDependencies\":{\"vitest\":\"^2.0.0\"}}\n",
+            ),
+            (
+                "next.config.mjs",
+                "export default { reactStrictMode: true };\n",
+            ),
+            ("svelte.config.js", "export default { kit: {} };\n"),
+            (
+                "src/middleware.ts",
+                "export function middleware() { return null; }\n",
+            ),
+            (
+                "src/hooks.server.ts",
+                "export async function handle({ event, resolve }: any) { return resolve(event); }\n",
+            ),
+            ("src/app/(shop)/api/orders/[id]/route.ts", next_route),
+            ("src/routes/(shop)/api/items/[id]/+server.ts", svelte_route),
+            (
+                "src/orders.test.ts",
+                concat!(
+                    "import { test, expect } from 'vitest';\n",
+                    "test('fetches nextjs order', async () => {\n",
+                    "  const res = await fetch('/api/orders/42');\n",
+                    "  expect(res).toBeTruthy();\n",
+                    "});\n",
+                ),
+            ),
+            (
+                "src/items.test.ts",
+                concat!(
+                    "import { test, expect } from 'vitest';\n",
+                    "test('posts sveltekit item', async () => {\n",
+                    "  const res = await fetch('/api/items/7', { method: 'POST' });\n",
+                    "  expect(res).toBeTruthy();\n",
+                    "});\n",
+                ),
+            ),
+            (
+                "src/unrelated.test.ts",
+                "import { test, expect } from 'vitest';\ntest('u1', () => { expect(1).toBe(1); });\n",
+            ),
+            (
+                "src/unrelated2.test.ts",
+                "import { test, expect } from 'vitest';\ntest('u2', () => { expect(2).toBe(2); });\n",
+            ),
+        ]);
+
+        // Editing Next.js `route.ts` selects ONLY `src/orders.test.ts`.
+        fs::write(
+            dir_fw
+                .path()
+                .join("src/app/(shop)/api/orders/[id]/route.ts"),
+            next_route.replace("ok: true", "ok: true, v: 2"),
+        )
+        .unwrap();
+        let p_next = plan_for(&ws_fw, Some(&["vitest", "run"]), false);
+        assert_eq!(
+            p_next.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_next.runners[0])
+        );
+        assert_eq!(
+            p_next.runners[0].steps[0].argv,
+            ["vitest", "run", "src/orders.test.ts"]
+        );
+        fs::write(
+            dir_fw
+                .path()
+                .join("src/app/(shop)/api/orders/[id]/route.ts"),
+            next_route,
+        )
+        .unwrap();
+
+        // Editing SvelteKit `+server.ts` selects ONLY `src/items.test.ts`.
+        fs::write(
+            dir_fw
+                .path()
+                .join("src/routes/(shop)/api/items/[id]/+server.ts"),
+            svelte_route.replace("201", "202"),
+        )
+        .unwrap();
+        let p_sv = plan_for(&ws_fw, Some(&["vitest", "run"]), false);
+        assert_eq!(
+            p_sv.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_sv.runners[0])
+        );
+        assert_eq!(
+            p_sv.runners[0].steps[0].argv,
+            ["vitest", "run", "src/items.test.ts"]
+        );
+        fs::write(
+            dir_fw
+                .path()
+                .join("src/routes/(shop)/api/items/[id]/+server.ts"),
+            svelte_route,
+        )
+        .unwrap();
+
+        // Conservative fallback on `next.config.mjs`, `svelte.config.js`, `src/middleware.ts`, `src/hooks.server.ts`.
+        for (rel, updated) in [
+            (
+                "next.config.mjs",
+                "export default { reactStrictMode: false };\n",
+            ),
+            (
+                "svelte.config.js",
+                "export default { kit: { paths: { base: '/app' } } };\n",
+            ),
+            (
+                "src/middleware.ts",
+                "export function middleware() { return Response.redirect('/login'); }\n",
+            ),
+            (
+                "src/hooks.server.ts",
+                "export async function handle({ event, resolve }: any) { return resolve(event); } // auth\n",
+            ),
+        ] {
+            let orig = fs::read_to_string(dir_fw.path().join(rel)).unwrap();
+            fs::write(dir_fw.path().join(rel), updated).unwrap();
+            let p_cfg = plan_for(&ws_fw, Some(&["vitest", "run"]), false);
+            assert_eq!(p_cfg.runners[0].mode, Mode::Full, "{rel}");
+            assert!(
+                p_cfg.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "workspace-config"),
+                "{rel}: {:?}",
+                reason_lines(&p_cfg.runners[0])
+            );
+            fs::write(dir_fw.path().join(rel), orig).unwrap();
+        }
+
+        // Uncalled exported route handler (`DELETE`) in `route.ts` falls back conservatively (`no-tests`).
+        fs::write(
+            dir_fw.path().join("src/app/(shop)/api/orders/[id]/route.ts"),
+            format!(
+                "{next_route}export async function DELETE() {{ return new Response(null, {{ status: 204 }}); }}\n"
+            ),
+        )
+        .unwrap();
+        let p_uncalled = plan_for(&ws_fw, Some(&["vitest", "run"]), false);
+        assert_eq!(p_uncalled.runners[0].mode, Mode::Full);
+        assert!(
+            p_uncalled.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "no-tests"),
+            "{:?}",
+            reason_lines(&p_uncalled.runners[0])
+        );
+        fs::write(
+            dir_fw
+                .path()
+                .join("src/app/(shop)/api/orders/[id]/route.ts"),
+            next_route,
+        )
+        .unwrap();
+
+        // Polyglot isolation: `next.config.mjs` / `middleware.ts` do not pollute Cargo/Pytest.
+        assert!(!concerns(Kind::Cargo, "next.config.mjs", "next.config.mjs"));
+        assert!(!concerns(
+            Kind::Pytest,
+            "svelte.config.js",
+            "svelte.config.js"
+        ));
+        assert!(!concerns(Kind::Cargo, "middleware.ts", "src/middleware.ts"));
+        assert!(!concerns(
+            Kind::Pytest,
+            "hooks.server.ts",
+            "src/hooks.server.ts"
+        ));
+        assert!(concerns(Kind::Vitest, "next.config.mjs", "next.config.mjs"));
+        assert!(concerns(
+            Kind::Jest,
+            "hooks.server.ts",
+            "src/hooks.server.ts"
+        ));
+
+        // 2. OpenAPI 3.1 `webhooks` bounded subset vs unlinked webhook fallback!
+        let openapi_31 = concat!(
+            "openapi: 3.1.0\n",
+            "info:\n",
+            "  title: Shop\n",
+            "  version: 1.0.0\n",
+            "webhooks:\n",
+            "  orderCreated:\n",
+            "    post:\n",
+            "      operationId: onOrderCreated\n",
+            "      requestBody:\n",
+            "        content:\n",
+            "          application/json:\n",
+            "            schema:\n",
+            "              $ref: '#/components/schemas/OrderWebhookPayload'\n",
+            "components:\n",
+            "  schemas:\n",
+            "    OrderWebhookPayload:\n",
+            "      type: object\n",
+            "      properties:\n",
+            "        orderId:\n",
+            "          type: string\n",
+            "    UnusedWebhookPayload:\n",
+            "      type: object\n",
+            "      properties:\n",
+            "        flag:\n",
+            "          type: boolean\n",
+        );
+        let (dir_wh, ws_wh) = git_repo(&[
+            (
+                "package.json",
+                "{\"name\":\"hooks\",\"devDependencies\":{\"vitest\":\"^2.0.0\"}}\n",
+            ),
+            ("spec/webhooks.yaml", openapi_31),
+            (
+                "src/webhook.ts",
+                concat!(
+                    "export function handleWebhook(payload: OrderWebhookPayload) {\n",
+                    "  return payload.orderId;\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/webhook.test.ts",
+                concat!(
+                    "import { test, expect } from 'vitest';\n",
+                    "import { handleWebhook } from './webhook';\n",
+                    "test('handles orderCreated webhook', () => {\n",
+                    "  expect(handleWebhook({ orderId: '1' } as any)).toBe('1');\n",
+                    "});\n",
+                ),
+            ),
+            (
+                "src/u1.test.ts",
+                "import { test, expect } from 'vitest';\ntest('u1', () => { expect(1).toBe(1); });\n",
+            ),
+            (
+                "src/u2.test.ts",
+                "import { test, expect } from 'vitest';\ntest('u2', () => { expect(2).toBe(2); });\n",
+            ),
+        ]);
+        fs::write(
+            dir_wh.path().join("spec/webhooks.yaml"),
+            openapi_31.replace("type: string", "type: integer"),
+        )
+        .unwrap();
+        let p_wh = plan_for(&ws_wh, Some(&["vitest", "run"]), false);
+        assert_eq!(
+            p_wh.runners[0].mode,
+            Mode::Subset,
+            "{:?}",
+            reason_lines(&p_wh.runners[0])
+        );
+        assert_eq!(
+            p_wh.runners[0].steps[0].argv,
+            ["vitest", "run", "src/webhook.test.ts"]
+        );
+
+        // Editing unlinked `UnusedWebhookPayload` falls back conservatively with `schema-unbounded`.
+        fs::write(
+            dir_wh.path().join("spec/webhooks.yaml"),
+            openapi_31.replace("type: boolean", "type: string"),
+        )
+        .unwrap();
+        let p_wh_unlinked = plan_for(&ws_wh, Some(&["vitest", "run"]), false);
+        assert_eq!(p_wh_unlinked.runners[0].mode, Mode::Full);
+        assert!(
+            p_wh_unlinked.runners[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == "schema-unbounded"),
+            "{:?}",
+            reason_lines(&p_wh_unlinked.runners[0])
+        );
+
+        // 3. Prisma `@@map("orders")` -> SQL table `orders` edit & Prisma model edit select
+        //    bounded TS test subsets, while renamed unbridged SQL table falls back conservatively
+        //    and `prisma/migrations/...` falls back with `schema-migration`!
+        if Grammar::Sql.is_available() {
+            let orders_sql = concat!(
+                "CREATE TABLE orders (\n  id INTEGER PRIMARY KEY,\n  total INTEGER NOT NULL\n);\n",
+                "CREATE TABLE legacy_entries (\n  id INTEGER PRIMARY KEY,\n  note TEXT NOT NULL\n);\n",
+            );
+            let prisma_schema = concat!(
+                "model Order {\n",
+                "  id    Int @id\n",
+                "  total Int\n",
+                "  @@map(\"orders\")\n",
+                "}\n\n",
+                "model LegacyEntry {\n",
+                "  id   Int @id\n",
+                "  note String\n",
+                "  @@map(\"legacy_entries\")\n",
+                "}\n",
+            );
+            let (dir_pm, ws_pm) = git_repo(&[
+                (
+                    "package.json",
+                    "{\"name\":\"prisma-map\",\"devDependencies\":{\"vitest\":\"^2.0.0\"}}\n",
+                ),
+                ("db/schema.sql", orders_sql),
+                ("prisma/schema.prisma", prisma_schema),
+                (
+                    "prisma/migrations/20260101_init/migration.sql",
+                    "ALTER TABLE orders ADD COLUMN note TEXT;\n",
+                ),
+                (
+                    "src/orders.ts",
+                    concat!(
+                        "import { PrismaClient } from '@prisma/client';\n",
+                        "export function loadOrder(prisma: PrismaClient, id: number) {\n",
+                        "  return prisma.order.findUnique({ where: { id } });\n",
+                        "}\n",
+                    ),
+                ),
+                (
+                    "src/orders.test.ts",
+                    concat!(
+                        "import { test, expect } from 'vitest';\n",
+                        "import { loadOrder } from './orders';\n",
+                        "test('loads order via prisma @@map', () => {\n",
+                        "  expect(loadOrder({} as any, 1)).toBeDefined();\n",
+                        "});\n",
+                    ),
+                ),
+                (
+                    "src/u1.test.ts",
+                    "import { test, expect } from 'vitest';\ntest('u1', () => { expect(1).toBe(1); });\n",
+                ),
+                (
+                    "src/u2.test.ts",
+                    "import { test, expect } from 'vitest';\ntest('u2', () => { expect(2).toBe(2); });\n",
+                ),
+            ]);
+
+            // Editing `db/schema.sql` table `orders` traces through Prisma `model Order` (`@@map("orders")`) -> bounded subset.
+            fs::write(
+                dir_pm.path().join("db/schema.sql"),
+                orders_sql.replace("total INTEGER NOT NULL", "total BIGINT NOT NULL"),
+            )
+            .unwrap();
+            let p_pm = plan_for(&ws_pm, Some(&["vitest", "run"]), false);
+            assert_eq!(
+                p_pm.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_pm.runners[0])
+            );
+            assert_eq!(
+                p_pm.runners[0].steps[0].argv,
+                ["vitest", "run", "src/orders.test.ts"]
+            );
+            fs::write(dir_pm.path().join("db/schema.sql"), orders_sql).unwrap();
+
+            // Editing `prisma/schema.prisma` `model Order` (with `@@map("orders")`) -> bounded subset.
+            fs::write(
+                dir_pm.path().join("prisma/schema.prisma"),
+                prisma_schema.replace("total Int", "total BigInt"),
+            )
+            .unwrap();
+            let p_pm_model = plan_for(&ws_pm, Some(&["vitest", "run"]), false);
+            assert_eq!(
+                p_pm_model.runners[0].mode,
+                Mode::Subset,
+                "{:?}",
+                reason_lines(&p_pm_model.runners[0])
+            );
+            assert_eq!(
+                p_pm_model.runners[0].steps[0].argv,
+                ["vitest", "run", "src/orders.test.ts"]
+            );
+            fs::write(dir_pm.path().join("prisma/schema.prisma"), prisma_schema).unwrap();
+
+            // Editing unlinked SQL table `legacy_entries` falls back conservatively (`schema-unbounded`).
+            fs::write(
+                dir_pm.path().join("db/schema.sql"),
+                orders_sql.replace("note TEXT NOT NULL", "note VARCHAR(255) NOT NULL"),
+            )
+            .unwrap();
+            let p_pm_unlinked = plan_for(&ws_pm, Some(&["vitest", "run"]), false);
+            assert_eq!(p_pm_unlinked.runners[0].mode, Mode::Full);
+            assert!(
+                p_pm_unlinked.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-unbounded"),
+                "{:?}",
+                reason_lines(&p_pm_unlinked.runners[0])
+            );
+            fs::write(dir_pm.path().join("db/schema.sql"), orders_sql).unwrap();
+
+            fs::write(
+                dir_pm
+                    .path()
+                    .join("prisma/migrations/20260101_init/migration.sql"),
+                "ALTER TABLE orders ADD COLUMN memo TEXT;\n",
+            )
+            .unwrap();
+            let p_pm_mig = plan_for(&ws_pm, Some(&["vitest", "run"]), false);
+            assert_eq!(p_pm_mig.runners[0].mode, Mode::Full);
+            assert!(
+                p_pm_mig.runners[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "schema-migration"),
+                "{:?}",
+                reason_lines(&p_pm_mig.runners[0])
+            );
+        }
     }
 }

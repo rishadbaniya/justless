@@ -872,15 +872,15 @@ fn file_runner_ran_zero(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> 
     (outcome.status == 0 && tally.known) || tally.no_tests_matched
 }
 
-/// Why a filtered step of a C#, Java, Kotlin, PHP, Elixir or Swift runner
-/// says nothing about the tests it selected: the runner reported that the
-/// filter matched nothing, ran no test or left a selected class out, or it
-/// passed without a count Justless could read. A failing test or a build
-/// error is a result, and stands.
+/// Why a filtered step of a C#, Java, Kotlin, Scala, PHP, Elixir, Swift, or
+/// CTest runner says nothing about the tests it selected: the runner reported
+/// that the filter matched nothing, ran no test or left a selected class/test
+/// out, or it passed without a count Justless could read. A failing test or a
+/// build error is a result, and stands.
 fn polyglot_mismatch(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> Option<String> {
     if step.kind != StepKind::Filtered
         || outcome.unavailable.is_some()
-        || !runner.runner.is_polyglot()
+        || (!runner.runner.is_polyglot() && runner.runner != Kind::Ctest)
     {
         return None;
     }
@@ -921,21 +921,31 @@ fn polyglot_mismatch(runner: &RunnerPlan, step: &Step, outcome: &Outcome) -> Opt
         })
         .collect();
     let first = missing.first()?;
+    let noun = if runner.runner == Kind::Ctest {
+        "tests"
+    } else {
+        "classes"
+    };
     Some(format!(
-        "{label} reported no result for {} of the selected classes, such as {first}",
+        "{label} reported no result for {} of the selected {noun}, such as {first}",
         missing.len()
     ))
 }
 
-/// Whether a class a runner reported is the selected class or one nested in
-/// it: Java `Outer$Inner`, C# `Outer+Inner`. SwiftPM selects `Target.Type`,
-/// which XCTest on Linux reports as the type alone.
+/// Whether a class or test a runner reported is the selected one (or nested in
+/// it: Java `Outer$Inner`, C# `Outer+Inner`). SwiftPM selects `Target.Type`
+/// and sbt selects `pkg.Suite`, which XCTest on Linux and ScalaTest report by
+/// the simple type name alone. CTest matches exact test names.
 fn ran_as(kind: Kind, reported: &str, selected: &str) -> bool {
+    if kind == Kind::Ctest {
+        return reported == selected;
+    }
     reported == selected
         || reported
             .strip_prefix(selected)
             .is_some_and(|rest| rest.starts_with(['.', '$', '+', '/']))
-        || (kind == Kind::Swift && selected.rsplit('.').next() == Some(reported))
+        || (matches!(kind, Kind::Swift | Kind::Sbt)
+            && selected.rsplit('.').next() == Some(reported))
 }
 
 /// A passing filtered Jest, Vitest, Bun, or Bazel step that reported running
@@ -2429,9 +2439,9 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_json_is_structured_and_deterministic_for_all_23_runner_kinds() {
+    fn dry_run_json_is_structured_and_deterministic_for_all_25_runner_kinds() {
         let kinds = Kind::all();
-        assert_eq!(kinds.len(), 23);
+        assert_eq!(kinds.len(), 25);
 
         let runners: Vec<RunnerPlan> = kinds
             .into_iter()
@@ -2474,7 +2484,7 @@ mod tests {
         assert_eq!(parsed["base"], json!("HEAD abc1234"));
         assert!(parsed.get("note").is_none());
         let arr = parsed["runners"].as_array().expect("runners array");
-        assert_eq!(arr.len(), 23);
+        assert_eq!(arr.len(), 25);
         let mut seen_tags = BTreeSet::new();
         for (kind, entry) in Kind::all().into_iter().zip(arr) {
             let tag = entry["runner"].as_str().expect("runner string");
@@ -2494,7 +2504,179 @@ mod tests {
                 "runner_line missing label for {kind:?}: {rendered}"
             );
         }
-        assert_eq!(seen_tags.len(), 23);
+        assert_eq!(seen_tags.len(), 25);
+    }
+
+    #[test]
+    fn ctest_and_sbt_widening_catches_zero_and_missing_names_without_masking_failures() {
+        let check =
+            |kind: Kind, base: &[&str], selected: &[&str], status: i32, out: &str, err: &str| {
+                let plan = runner_plan(kind, base);
+                let step = filtered(&[("*", selected)], base);
+                let outcome = Outcome {
+                    status,
+                    run: None,
+                    tally: runners::tally(kind, out, err),
+                    elapsed_ms: 0,
+                    shown: 0,
+                    raw: 0,
+                    unavailable: None,
+                };
+                polyglot_mismatch(&plan, &step, &outcome)
+            };
+
+        // CTest: `No tests were found!!!` (exit 0 or `--no-tests=error` exit 8) widens!
+        assert!(
+            check(
+                Kind::Ctest,
+                &["ctest"],
+                &["math_test"],
+                0,
+                "Test project /tmp/b\nNo tests were found!!!\n",
+                "",
+            )
+            .is_some()
+        );
+        assert!(
+            check(
+                Kind::Ctest,
+                &["ctest", "--no-tests=error"],
+                &["math_test"],
+                8,
+                "Test project /tmp/b\nNo tests were found!!!\n",
+                "",
+            )
+            .is_some()
+        );
+        // CTest: missing one of two selected tests widens!
+        assert!(
+            check(
+                Kind::Ctest,
+                &["ctest"],
+                &["math_test", "billing_test"],
+                0,
+                "1/1 Test #1: math_test ...   Passed    0.01 sec\n100% tests passed, 0 tests failed out of 1\n",
+                "",
+            )
+            .is_some()
+        );
+        // CTest: exact match required (`math` must NOT count as `math.extra`).
+        assert!(
+            check(
+                Kind::Ctest,
+                &["ctest"],
+                &["math"],
+                0,
+                "1/1 Test #1: math.extra ...   Passed    0.01 sec\n100% tests passed, 0 tests failed out of 1\n",
+                "",
+            )
+            .is_some()
+        );
+        // CTest: passing all selected tests (including skipped) does NOT widen.
+        assert_eq!(
+            check(
+                Kind::Ctest,
+                &["ctest"],
+                &["math_test", "linux_only"],
+                0,
+                "1/2 Test #1: math_test ...   Passed    0.01 sec\n2/2 Test #2: linux_only ...***Skipped   0.00 sec\n100% tests passed, 0 tests failed out of 2\n",
+                "",
+            ),
+            None
+        );
+        // CTest: failing test, timeout, Not Run, or regex error MUST NOT widen!
+        assert_eq!(
+            check(
+                Kind::Ctest,
+                &["ctest"],
+                &["math_test"],
+                8,
+                "1/1 Test #1: math_test ...***Failed    0.01 sec\n0% tests passed, 1 tests failed out of 1\nThe following tests FAILED:\n\t  1 - math_test (Failed)\n",
+                "",
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                Kind::Ctest,
+                &["ctest"],
+                &["math_test"],
+                8,
+                "",
+                "RegularExpression::compile(): Nested *?+.\nErrors while running CTest\n",
+            ),
+            None
+        );
+
+        // sbt: `No tests to run`, `Total 0`, or missing selected suite widens!
+        assert!(
+            check(
+                Kind::Sbt,
+                &["sbt", "test"],
+                &["com.acme.TaxSpec"],
+                0,
+                "[info] No tests to run for Test / testOnly\n",
+                "",
+            )
+            .is_some()
+        );
+        assert!(
+            check(
+                Kind::Sbt,
+                &["sbt", "test"],
+                &["com.acme.TaxSpec", "com.acme.FeeSpec"],
+                0,
+                "[info] TaxSpec:\n[info] - computes vat\n[info] Passed: Total 1, Failed 0, Errors 0, Passed 1\n",
+                "",
+            )
+            .is_some()
+        );
+        // sbt: passing ScalaTest simple name or MUnit FQCN does NOT widen!
+        assert_eq!(
+            check(
+                Kind::Sbt,
+                &["sbt", "test"],
+                &["com.acme.TaxSpec"],
+                0,
+                "[info] TaxSpec:\n[info] - computes vat\n[info] Passed: Total 1, Failed 0, Errors 0, Passed 1\n",
+                "",
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                Kind::Sbt,
+                &["sbt", "test"],
+                &["com.acme.TaxSuite"],
+                0,
+                "[info] com.acme.TaxSuite:\n[info] + computes vat 0.01s\n[info] Passed: Total 1, Failed 0, Errors 0, Passed 1\n",
+                "",
+            ),
+            None
+        );
+        // sbt: test failure or compile error MUST NOT widen!
+        assert_eq!(
+            check(
+                Kind::Sbt,
+                &["sbt", "test"],
+                &["com.acme.TaxSpec"],
+                1,
+                "[error] Failed: Total 1, Failed 1, Errors 0, Passed 0\n[error] Failed tests:\n[error] \tcom.acme.TaxSpec\n",
+                "",
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                Kind::Sbt,
+                &["sbt", "test"],
+                &["com.acme.TaxSpec"],
+                1,
+                "[error] src/main/scala/com/acme/Tax.scala:2:1: not found\n[error] (Compile / compileIncremental) Compilation failed\n",
+                "",
+            ),
+            None
+        );
     }
 
     #[test]

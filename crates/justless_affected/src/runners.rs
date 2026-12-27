@@ -37,6 +37,7 @@ pub enum Kind {
     Dotnet,
     Maven,
     Gradle,
+    Sbt,
     Phpunit,
     Mix,
     Swift,
@@ -44,11 +45,12 @@ pub enum Kind {
     ZigTest,
     #[serde(rename = "bazel-test")]
     BazelTest,
+    Ctest,
     Command,
 }
 
 impl Kind {
-    const META: [(Self, &'static str, &'static str); 23] = [
+    const META: [(Self, &'static str, &'static str); 25] = [
         (Self::Cargo, "cargo", "cargo test"),
         (Self::Nextest, "cargo nextest", "cargo nextest"),
         (Self::Pytest, "pytest", "pytest"),
@@ -66,15 +68,17 @@ impl Kind {
         (Self::Dotnet, "dotnet test", "dotnet test"),
         (Self::Maven, "maven", "mvn test"),
         (Self::Gradle, "gradle", "gradle test"),
+        (Self::Sbt, "sbt", "sbt test"),
         (Self::Phpunit, "phpunit", "phpunit"),
         (Self::Mix, "mix test", "mix test"),
         (Self::Swift, "swift test", "swift test"),
         (Self::ZigTest, "zig test", "zig test"),
         (Self::BazelTest, "bazel test", "bazel test"),
+        (Self::Ctest, "ctest", "ctest"),
         (Self::Command, "command", ""),
     ];
 
-    pub fn all() -> [Self; 23] {
+    pub fn all() -> [Self; 25] {
         Self::META.map(|(kind, _, _)| kind)
     }
 
@@ -111,12 +115,18 @@ impl Kind {
         matches!(self, Self::Cargo | Self::Nextest)
     }
 
-    /// The runners for C#, Java, Kotlin, PHP, Elixir and Swift, whose subsets
-    /// are checked against the counts the runner prints.
+    /// The runners for C#, Java, Kotlin, Scala, PHP, Elixir and Swift, whose
+    /// subsets are checked against the counts the runner prints.
     pub fn is_polyglot(self) -> bool {
         matches!(
             self,
-            Self::Dotnet | Self::Maven | Self::Gradle | Self::Phpunit | Self::Mix | Self::Swift
+            Self::Dotnet
+                | Self::Maven
+                | Self::Gradle
+                | Self::Sbt
+                | Self::Phpunit
+                | Self::Mix
+                | Self::Swift
         )
     }
 
@@ -124,7 +134,7 @@ impl Kind {
     pub fn selects_classes(self) -> bool {
         matches!(
             self,
-            Self::Dotnet | Self::Maven | Self::Gradle | Self::Swift
+            Self::Dotnet | Self::Maven | Self::Gradle | Self::Sbt | Self::Swift
         )
     }
 
@@ -203,6 +213,15 @@ pub struct BazelConfig {
     pub ignore_workspace_rc: bool,
 }
 
+/// Command-prefix and build-directory facts for CMake's `ctest`.
+#[derive(Clone, Debug, Default)]
+pub struct CtestConfig {
+    /// Base command ready to append `-R ^(name1|name2)$`.
+    pub prefix: Vec<String>,
+    /// Build directory passed to `--test-dir`, if any.
+    pub test_dir: Option<String>,
+}
+
 /// One runner and the directory it starts in.
 pub struct Runner {
     pub kind: Kind,
@@ -226,7 +245,7 @@ pub struct Runner {
     pub python_files: Vec<String>,
     /// pytest's `testpaths`, as workspace-relative directories.
     pub testpaths: Vec<String>,
-    /// Where the C#, Java, Kotlin, PHP, Elixir and Swift runners find tests.
+    /// Where the C#, Java, Kotlin, Scala, PHP, Elixir and Swift runners find tests.
     pub discovery: Discovery,
     /// Mocha configuration and `--require` facts.
     pub mocha: MochaConfig,
@@ -236,6 +255,8 @@ pub struct Runner {
     pub zig: Option<ZigConfig>,
     /// Bazel target scope and command-prefix facts.
     pub bazel: Option<BazelConfig>,
+    /// CTest command-prefix and build-directory facts.
+    pub ctest: Option<CtestConfig>,
 }
 
 /// What a runner's project files say about where its full suite finds tests,
@@ -279,6 +300,7 @@ impl Runner {
             minitest_rake: false,
             zig: None,
             bazel: None,
+            ctest: None,
         }
     }
 
@@ -1421,6 +1443,17 @@ pub fn detect(
     }
     // A Go module directory may hold no indexed go.mod if it is ignored; nothing to do.
     detect_polyglot(workspace, index, &mut runners)?;
+    // CMake / CTest: each outermost `CMakeLists.txt` tree that enables or adds tests.
+    for root in top_dirs(index, |name| name == "CMakeLists.txt") {
+        if cmake_has_tests(workspace, index, &root) {
+            let mut runner = Runner::new(Kind::Ctest, root, words(&["ctest"]));
+            runner.ctest = Some(CtestConfig {
+                prefix: words(&["ctest"]),
+                test_dir: None,
+            });
+            runners.push(runner);
+        }
+    }
     // Bazel: auto-detect only at roots not already claimed by another runner.
     for root in bazel_roots {
         if runners.iter().any(|existing| existing.root == root) {
@@ -1526,6 +1559,15 @@ pub fn jvm_test_source(root: &str, file: &str) -> bool {
     }
 }
 
+/// Whether `file` is Scala or Java under `src/test/scala` or `src/test/java`
+/// of the sbt project at `root`.
+pub fn sbt_test_source(root: &str, file: &str) -> bool {
+    (file.ends_with(".scala") || file.ends_with(".java")) && under(file, root) && {
+        let relative = rel_to(file, root);
+        relative.starts_with("src/test/scala/") || relative.starts_with("src/test/java/")
+    }
+}
+
 /// Surefire's default includes: `Test*`, `*Test`, `*Tests` and `*TestCase`.
 pub fn surefire_class(name: &str) -> bool {
     name.starts_with("Test")
@@ -1569,6 +1611,13 @@ pub fn test_classes(
                     || surefire_class(name)
                     || name.ends_with("Spec")
                     || name.ends_with("IT")
+            }
+            Kind::Sbt => {
+                facts.tested
+                    || surefire_class(name)
+                    || name.ends_with("Spec")
+                    || name.ends_with("Suite")
+                    || name.ends_with("Check")
             }
             Kind::Dotnet => facts.tested || name.ends_with("Test") || name.ends_with("Tests"),
             _ => facts.tested,
@@ -1669,6 +1718,10 @@ pub fn polyglot_collects(index: &Index, runner: &Runner, file: &str) -> bool {
             jvm_test_source(&runner.root, file)
                 && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
         }
+        Kind::Sbt => {
+            sbt_test_source(&runner.root, file)
+                && test_classes(index, runner, file).is_ok_and(|classes| !classes.is_empty())
+        }
         Kind::Dotnet => {
             file.ends_with(".cs")
                 && runner
@@ -1698,7 +1751,7 @@ pub fn in_test_tree(runner: &Runner, file: &str) -> bool {
     }
     let relative = rel_to(file, &runner.root);
     match runner.kind {
-        Kind::Maven | Kind::Gradle => relative.starts_with("src/test/"),
+        Kind::Maven | Kind::Gradle | Kind::Sbt => relative.starts_with("src/test/"),
         Kind::Dotnet | Kind::Phpunit => runner
             .discovery
             .dirs
@@ -1773,6 +1826,20 @@ fn detect_polyglot(workspace: &Workspace, index: &Index, runners: &mut Vec<Runne
         let program = local_wrapper(workspace, root, program).unwrap_or_else(|| "gradle".into());
         let mut runner = Runner::new(Kind::Gradle, root.clone(), vec![program, "test".into()]);
         gradle_facts(workspace, &mut runner);
+        runners.push(runner);
+    }
+    // sbt: the outermost `build.sbt`, with Scala or Java tests under some `src/test`.
+    for root in top_dirs(index, |name| name == "build.sbt") {
+        let has_sbt_tests = index.files.keys().any(|file| {
+            under(file, &root)
+                && (file.ends_with(".scala") || file.ends_with(".java"))
+                && has_test_dir(rel_to(file, &root))
+        });
+        if !has_sbt_tests {
+            continue;
+        }
+        let mut runner = Runner::new(Kind::Sbt, root, words(&["sbt", "test"]));
+        sbt_facts(workspace, index, &mut runner);
         runners.push(runner);
     }
     detect_dotnet(workspace, index, runners)?;
@@ -2481,6 +2548,83 @@ fn swift_facts(workspace: &Workspace, runner: &mut Runner) {
             setting.trim_end_matches(':')
         ));
     }
+}
+
+/// What `build.sbt` says: subproject aggregation / multi-project layouts and
+/// custom test source directories or test filters that `testOnly` cannot follow.
+fn sbt_facts(workspace: &Workspace, index: &Index, runner: &mut Runner) {
+    let file = join_rel(&runner.root, "build.sbt");
+    let text = match read_config(workspace, &file) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            runner.error = Some(format!("no {file} found"));
+            return;
+        }
+        Err(why) => {
+            runner.unreadable = Some(why);
+            return;
+        }
+    };
+    let uncommented: String = text
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let project_defs = uncommented.matches("in file(").count()
+        + uncommented.matches(".in(file(").count()
+        + uncommented.matches("Project(").count();
+    let has_nested_test_tree = index.files.keys().any(|f| {
+        under(f, &runner.root) && (f.ends_with(".scala") || f.ends_with(".java")) && {
+            let rel = rel_to(f, &runner.root);
+            !rel.starts_with("src/test/") && rel.contains("/src/test/")
+        }
+    });
+    if uncommented.contains(".aggregate(")
+        || uncommented.contains("aggregate (")
+        || project_defs > 1
+        || has_nested_test_tree
+    {
+        runner.discovery.modules = Some(format!(
+            "{file} defines multiple subprojects, whose testOnly scope depends on project aggregation"
+        ));
+    }
+    if let Some(setting) = [
+        "Tests.Filter",
+        "Tests.Exclude",
+        "unmanagedSourceDirectories",
+        "scalaSource",
+        "testGrouping",
+        "testFilter",
+        "IntegrationTest",
+    ]
+    .into_iter()
+    .find(|needle| uncommented.contains(needle))
+    {
+        runner.discovery.custom = Some(format!(
+            "{file} configures {setting}, which sbt testOnly cannot follow statically"
+        ));
+    }
+}
+
+/// Whether any `CMakeLists.txt` under `root` enables or declares CTest tests.
+fn cmake_has_tests(workspace: &Workspace, index: &Index, root: &str) -> bool {
+    index.files.keys().any(|file| {
+        basename(file) == "CMakeLists.txt" && under(file, root) && {
+            let Ok(text) = justless_core::text::read_regular_to_string(&workspace.root.join(file))
+            else {
+                return false;
+            };
+            text.lines().any(|raw| {
+                let line = raw.split('#').next().unwrap_or("").to_ascii_lowercase();
+                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.contains("enable_testing(")
+                    || compact.contains("include(ctest)")
+                    || compact.contains("add_test(")
+                    || compact.contains("gtest_discover_tests(")
+                    || compact.contains("catch_discover_tests(")
+            })
+        }
+    })
 }
 
 /// How a strict command-line scan counts each option.
@@ -3329,6 +3473,328 @@ fn swift_command(workspace: &Workspace, cwd: &str, base: Vec<String>, tail: &[&s
     let mut runner = Runner::with_selects(Kind::Swift, cwd, base, selects);
     if runner.selects.is_none() {
         swift_facts(workspace, &mut runner);
+    }
+    runner
+}
+
+const SBT_OPTIONS: Options = Options {
+    plain: &[
+        "-batch",
+        "--batch",
+        "-no-colors",
+        "--no-colors",
+        "-color=never",
+        "--color=never",
+        "-color=always",
+        "--color=always",
+        "-color=auto",
+        "--color=auto",
+        "-error",
+        "--error",
+        "-warn",
+        "--warn",
+        "-info",
+        "--info",
+        "-debug",
+        "--debug",
+        "-v",
+        "--verbose",
+        "-d",
+        "-timings",
+        "--timings",
+        "-traces",
+        "--traces",
+        "-no-share",
+        "--no-share",
+        "-no-global",
+        "--no-global",
+        "-client",
+        "--client",
+        "--supershell=false",
+        "--supershell=never",
+        "--supershell=true",
+        "--supershell=auto",
+    ],
+    values: &[
+        "-mem",
+        "--mem",
+        "-sbt-version",
+        "--sbt-version",
+        "-sbt-dir",
+        "--sbt-dir",
+        "-sbt-boot",
+        "--sbt-boot",
+        "-sbt-cache",
+        "--sbt-cache",
+        "-ivy",
+        "--ivy",
+        "-java-home",
+        "--java-home",
+        "-jvm-opts",
+        "--jvm-opts",
+        "-sbt-opts",
+        "--sbt-opts",
+        "-color",
+        "--color",
+        "--supershell",
+    ],
+    select_values: &["--sbt-script", "-sbt-jar"],
+    unknown: &[
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "--numeric-version",
+        "--script-version",
+        "-sbt-create",
+        "--sbt-create",
+        "-jvm-debug",
+        "--jvm-debug",
+    ],
+};
+
+fn sbt_special_arg(word: &str) -> Option<Word> {
+    if word.starts_with("-J") && word.len() > 2 {
+        return Some(Word::Plain);
+    }
+    if let Some(prop) = word.strip_prefix("-D") {
+        if prop.is_empty() {
+            return Some(Word::Selects);
+        }
+        return Some(if prop.starts_with("test.") {
+            Word::Selects
+        } else {
+            Word::Plain
+        });
+    }
+    None
+}
+
+/// Index of the positional `test` task in an `sbt` command's `argv`, skipping
+/// option values (such as `-mem 2048` or `--sbt-dir test`).
+pub fn sbt_test_task_index(argv: &[String]) -> Option<usize> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let unwrapped = justless_shell::filters::unwrap_tool(&words);
+    let start = words.len().saturating_sub(unwrapped.len()) + 1;
+    let mut index = start;
+    while index < words.len() {
+        let word = words[index];
+        if word == "--" {
+            break;
+        }
+        let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+        let inline = word.contains('=');
+        if SBT_OPTIONS.values.contains(&flag) || SBT_OPTIONS.select_values.contains(&flag) {
+            index += if inline { 1 } else { 2 };
+            continue;
+        }
+        if word.trim() == "test" {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// `sbt [options] [clean] test`.
+fn sbt_command(
+    workspace: &Workspace,
+    index: &Index,
+    cwd: &str,
+    base: Vec<String>,
+    tail: &[&str],
+) -> Runner {
+    let scan = strict_scan(tail, &SBT_OPTIONS, &sbt_special_arg);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("sbt {mode}"));
+    }
+    let tasks = scan.positional;
+    if tasks.is_empty() {
+        return Runner::unknown(cwd, base, "sbt interactive shell");
+    }
+    for task in &tasks {
+        let trimmed = task.trim();
+        if trimmed.starts_with('~') {
+            return Runner::unknown(cwd, base, format!("sbt watch mode ({trimmed})"));
+        }
+    }
+    let mut selects = scan
+        .selects
+        .or_else(|| missing_value_flag(tail, SBT_OPTIONS.values));
+    if selects.is_none() {
+        for task in &tasks {
+            let trimmed = task.trim();
+            if trimmed.starts_with("testOnly")
+                || trimmed.starts_with("testQuick")
+                || trimmed.contains("/test")
+                || trimmed.contains("/ test")
+                || trimmed.contains(":test")
+            {
+                selects = Some(trimmed.to_owned());
+                break;
+            }
+        }
+    }
+    if selects.is_none() {
+        let test_count = tasks.iter().filter(|t| t.trim() == "test").count();
+        let all_supported = tasks.iter().all(|t| matches!(t.trim(), "clean" | "test"));
+        if test_count != 1 || !all_supported {
+            return Runner::unknown(cwd, base, format!("sbt {}", tasks.join(" ")));
+        }
+    }
+    let mut runner = Runner::with_selects(Kind::Sbt, cwd, base, selects);
+    if runner.selects.is_none() {
+        sbt_facts(workspace, index, &mut runner);
+    }
+    runner
+}
+
+const CTEST_OPTIONS: Options = Options {
+    plain: &[
+        "--output-on-failure",
+        "--stop-on-failure",
+        "-V",
+        "--verbose",
+        "-VV",
+        "--extra-verbose",
+        "--debug",
+        "--progress",
+        "--no-compress-output",
+        "--force-new-ctest-process",
+        "--schedule-random",
+    ],
+    values: &[
+        "--test-dir",
+        "-j",
+        "--parallel",
+        "-C",
+        "--build-config",
+        "--timeout",
+        "--stop-time",
+        "--test-load",
+        "-O",
+        "--output-log",
+        "--output-junit",
+        "--test-output-size-passed",
+        "--test-output-size-failed",
+        "--test-output-truncation",
+        "--repeat",
+        "--repeat-until-fail",
+        "--resource-spec-file",
+        "--max-width",
+        "--no-tests",
+    ],
+    select_values: &[
+        "-R",
+        "--tests-regex",
+        "-E",
+        "--exclude-regex",
+        "-L",
+        "--label-regex",
+        "-LE",
+        "--label-exclude",
+        "-I",
+        "--tests-information",
+        "-FA",
+        "--fixture-exclude-any",
+        "-FS",
+        "--fixture-exclude-setup",
+        "-FC",
+        "--fixture-exclude-cleanup",
+        "--preset",
+        "--tests-from-file",
+        "--exclude-from-file",
+        "--test-action",
+        "-T",
+        "--dashboard",
+        "-M",
+        "--test-model",
+        "-S",
+        "--script",
+        "-SP",
+        "--script-new-process",
+        "-D",
+    ],
+    unknown: &[
+        "-N",
+        "--show-only",
+        "-Q",
+        "--quiet",
+        "-h",
+        "-H",
+        "--help",
+        "--help-full",
+        "--help-man",
+        "--version",
+        "--list-presets",
+        "--print-labels",
+        "--build-and-test",
+        "--interactive-debug-mode",
+    ],
+};
+
+fn ctest_special_arg(word: &str) -> Option<Word> {
+    if matches!(word, "--rerun-failed" | "-U" | "--union") {
+        return Some(Word::Selects);
+    }
+    if word.starts_with("--no-tests=") {
+        return Some(Word::Plain);
+    }
+    if word.len() > 2 && word.starts_with('-') && !word.starts_with("--") {
+        let rest = &word[2..];
+        match &word[..2] {
+            "-j" if rest.bytes().all(|b| b.is_ascii_digit()) => return Some(Word::Plain),
+            "-C" | "-O" => return Some(Word::Plain),
+            "-R" | "-E" | "-L" | "-I" | "-T" | "-M" | "-S" | "-D" | "-F" => {
+                return Some(Word::Selects);
+            }
+            "-N" | "-Q" => return Some(Word::Unknown),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Finds the nearest CMake project root (`CMakeLists.txt`) at or above `cwd`.
+fn cmake_workspace_root(workspace: &Workspace, index: &Index, cwd: &str) -> String {
+    let mut dir = cwd.to_owned();
+    loop {
+        let rel = join_rel(&dir, "CMakeLists.txt");
+        if index.files.contains_key(&rel) || workspace.root.join(&rel).is_file() {
+            return dir;
+        }
+        if dir.is_empty() {
+            break;
+        }
+        dir = parent(&dir).to_owned();
+    }
+    cwd.to_owned()
+}
+
+/// `ctest [options]`.
+fn ctest_command(
+    workspace: &Workspace,
+    index: &Index,
+    cwd: &str,
+    base: Vec<String>,
+    tail: &[&str],
+) -> Runner {
+    let scan = strict_scan(tail, &CTEST_OPTIONS, &ctest_special_arg);
+    if let Some(mode) = scan.unknown {
+        return Runner::unknown(cwd, base, format!("ctest {mode}"));
+    }
+    let selects = scan
+        .selects
+        .or_else(|| missing_value_flag(tail, CTEST_OPTIONS.values))
+        .or_else(|| scan.positional.first().map(|word| (*word).to_owned()));
+    let root = cmake_workspace_root(workspace, index, cwd);
+    let test_dir = flag_value(tail, "--test-dir");
+    let mut runner = Runner::with_selects(Kind::Ctest, &root, base.clone(), selects);
+    if runner.selects.is_none() {
+        runner.ctest = Some(CtestConfig {
+            prefix: base,
+            test_dir,
+        });
     }
     runner
 }
@@ -5063,12 +5529,14 @@ fn classify(workspace: &Workspace, index: &Index, cwd: &str, command: &[String])
         ("dotnet", ["test", tail @ ..]) => dotnet_command(workspace, index, cwd, base, tail),
         ("mvn" | "mvnw" | "mvnd", tail) => maven_command(workspace, cwd, base, tail),
         ("gradle" | "gradlew", tail) => gradle_command(workspace, cwd, base, tail),
+        ("sbt", tail) => sbt_command(workspace, index, cwd, base, tail),
         ("phpunit", tail) => phpunit_command(workspace, cwd, base, tail),
         ("php", [script, tail @ ..]) if basename(script) == "phpunit" => {
             phpunit_command(workspace, cwd, base, tail)
         }
         ("mix", ["test", tail @ ..]) => mix_command(workspace, cwd, base, tail),
         ("swift", ["test", tail @ ..]) => swift_command(workspace, cwd, base, tail),
+        ("ctest", tail) => ctest_command(workspace, index, cwd, base, tail),
         ("bazel" | "bazelisk", rest) => {
             bazel_command(workspace, index, cwd, command, offset, program, rest)
         }
@@ -6008,14 +6476,16 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
         Kind::Dotnet => dotnet_tally(&combined()),
         Kind::Maven => maven_tally(&combined()),
         Kind::Gradle => gradle_tally(&combined()),
+        Kind::Sbt => sbt_tally(&combined()),
         Kind::Phpunit => phpunit_tally(&combined()),
         Kind::Mix => mix_tally(&combined()),
         Kind::Swift => swift_tally(&combined()),
         Kind::ZigTest => zig_tally(&combined()),
         Kind::BazelTest => bazel_tally(&combined()),
+        Kind::Ctest => ctest_tally(&combined()),
         Kind::Command => {
             let both = combined();
-            let parsers: [&dyn Fn() -> Tally; 21] = [
+            let parsers: [&dyn Fn() -> Tally; 23] = [
                 &|| cargo_tally(stdout, stderr),
                 &|| nextest_tally(stdout, stderr),
                 &|| pytest_tally(&both),
@@ -6031,11 +6501,13 @@ pub fn tally(kind: Kind, stdout: &str, stderr: &str) -> Tally {
                 &|| dotnet_tally(&both),
                 &|| maven_tally(&both),
                 &|| gradle_tally(&both),
+                &|| sbt_tally(&both),
                 &|| phpunit_tally(&both),
                 &|| mix_tally(&both),
                 &|| swift_tally(&both),
                 &|| zig_tally(&both),
                 &|| bazel_tally(&both),
+                &|| ctest_tally(&both),
                 &|| go_tally(stdout),
             ];
             let mut last = Tally::default();
@@ -7962,13 +8434,395 @@ fn bazel_tally(text: &str) -> Tally {
     tally
 }
 
-/// Where Maven and Gradle write JUnit XML reports, below the project.
+/// Where Maven, Gradle and sbt write JUnit XML reports, below the project.
 pub fn report_dir(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Maven => Some("target/surefire-reports"),
         Kind::Gradle => Some("build/test-results/test"),
+        Kind::Sbt => Some("target/test-reports"),
         _ => None,
     }
+}
+
+fn is_scala_suite_header(body: &str) -> Option<&str> {
+    let name = body.strip_suffix(':')?;
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    if matches!(
+        name,
+        "Passed"
+            | "Failed"
+            | "Total"
+            | "Suites"
+            | "Tests"
+            | "Error"
+            | "Errors"
+            | "Warning"
+            | "Info"
+            | "Success"
+            | "Debug"
+            | "Project"
+            | "ScalaTest"
+    ) {
+        return None;
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    let last = name.rsplit('.').next()?;
+    let starts_upper = last.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    (starts_upper && name.split('.').all(valid_part)).then_some(name)
+}
+
+/// `sbt test` / `sbt "testOnly ..."`: parses sbt's own `Passed:` / `Failed:`
+/// summary lines, `No tests to run for ...`, `[error] Failed tests:`,
+/// ScalaTest/MUnit/JUnit suite lines, and compilation errors.
+fn sbt_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut in_failed_tests = false;
+    let mut summary_ran = 0usize;
+    let mut summary_failed = 0usize;
+    let mut summary_ignored = 0usize;
+    let mut saw_sbt_summary = false;
+    let mut scalatest_summary: Option<(usize, usize, usize)> = None;
+    let mut saw_test_activity = false;
+    let mut suite_headers = Vec::<String>::new();
+
+    for raw in text.lines() {
+        let line = justless_core::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        let (is_error, body) = if let Some(rest) = trimmed.strip_prefix("[error]") {
+            (true, rest.trim())
+        } else if let Some(rest) = trimmed
+            .strip_prefix("[info]")
+            .or_else(|| trimmed.strip_prefix("[warn]"))
+            .or_else(|| trimmed.strip_prefix("[success]"))
+            .or_else(|| trimmed.strip_prefix("[debug]"))
+        {
+            (false, rest.trim())
+        } else {
+            (false, trimmed)
+        };
+        if body.is_empty() {
+            in_failed_tests = false;
+            continue;
+        }
+        if in_failed_tests {
+            if is_error
+                && !body.contains(char::is_whitespace)
+                && !body.starts_with('(')
+                && body
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
+            {
+                tally.push_failed(body);
+                ran_class(&mut tally, body);
+                continue;
+            }
+            in_failed_tests = false;
+        }
+        if body == "Failed tests:" {
+            in_failed_tests = true;
+            tally.known = true;
+            continue;
+        }
+        if body.starts_with("No tests to run for ") || body == "No tests to run." {
+            tally.known = true;
+            tally.no_tests_matched = true;
+            continue;
+        }
+        // `[info] Passed: Total 4, Failed 0, Errors 0, Passed 4`
+        // `[error] Failed: Total 4, Failed 1, Errors 0, Passed 3`
+        if let Some(rest) = body
+            .strip_prefix("Passed: ")
+            .or_else(|| body.strip_prefix("Failed: "))
+            && rest.contains("Total ")
+            && rest.contains("Failed ")
+            && rest.contains("Passed ")
+        {
+            let mut total = 0usize;
+            let mut failed = 0usize;
+            let mut errors = 0usize;
+            let mut passed = 0usize;
+            let mut skipped = 0usize;
+            for part in rest.split(',') {
+                let mut words = part.split_whitespace();
+                let (Some(label), Some(num)) = (words.next(), words.next()) else {
+                    continue;
+                };
+                let Ok(count) = num.parse::<usize>() else {
+                    continue;
+                };
+                match label.to_ascii_lowercase().as_str() {
+                    "total" => total = count,
+                    "failed" => failed = count,
+                    "errors" => errors = count,
+                    "passed" => passed = count,
+                    "skipped" | "ignored" | "pending" | "canceled" => skipped += count,
+                    _ => {}
+                }
+            }
+            saw_sbt_summary = true;
+            tally.known = true;
+            summary_ran += total.saturating_sub(skipped).max(passed + failed + errors);
+            summary_ignored += skipped;
+            summary_failed += failed + errors;
+            continue;
+        }
+        // ScalaTest fallback summary:
+        // `Tests: succeeded 3, failed 1, canceled 0, ignored 0, pending 0`
+        if let Some(rest) = body.strip_prefix("Tests: ")
+            && rest.contains("succeeded ")
+            && rest.contains("failed ")
+        {
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            let mut ignored = 0usize;
+            for part in rest.split(',') {
+                let mut words = part.split_whitespace();
+                let (Some(label), Some(num)) = (words.next(), words.next()) else {
+                    continue;
+                };
+                let Ok(count) = num.parse::<usize>() else {
+                    continue;
+                };
+                match label {
+                    "succeeded" => succeeded = count,
+                    "failed" => failed = count,
+                    "canceled" | "ignored" | "pending" => ignored += count,
+                    _ => {}
+                }
+            }
+            scalatest_summary = Some((succeeded + failed, failed, ignored));
+            saw_test_activity = true;
+            continue;
+        }
+        // JUnit (`sbt-junit-interface`):
+        // `Test run com.acme.TaxTest finished: 0 failed, 0 ignored, 2 total, 0.01s`
+        if let Some(rest) = body.strip_prefix("Test run ")
+            && let Some((class, _)) = rest.split_once(" finished:")
+        {
+            ran_class(&mut tally, class.trim());
+            saw_test_activity = true;
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("Test ")
+            && let Some((name, _)) = rest.split_once(" failed:")
+        {
+            let name = name.trim();
+            tally.push_failed(name);
+            if let Some((class, _)) = name.rsplit_once('.') {
+                ran_class(&mut tally, class);
+            }
+            saw_test_activity = true;
+            continue;
+        }
+        // MUnit failure: `==> X com.acme.TaxSuite.computes vat  0.004s ...`
+        if let Some(rest) = body.strip_prefix("==> X ") {
+            let name = rest.split("  ").next().unwrap_or(rest).trim();
+            tally.push_failed(name);
+            if let Some((class, _)) = name.rsplit_once('.') {
+                ran_class(&mut tally, class);
+            }
+            saw_test_activity = true;
+            continue;
+        }
+        // ScalaTest test failure: `- computes vat *** FAILED ***`
+        if let Some(rest) = body.strip_prefix("- ")
+            && let Some((name, _)) = rest.split_once(" *** FAILED ***")
+        {
+            tally.push_failed(name.trim());
+            saw_test_activity = true;
+            continue;
+        }
+        if body.starts_with("- ") || body.starts_with("+ ") {
+            saw_test_activity = true;
+            continue;
+        }
+        if let Some(suite) = is_scala_suite_header(body) {
+            suite_headers.push(suite.to_owned());
+            continue;
+        }
+        if is_error
+            && (body.contains("Compilation failed")
+                || (body.contains("compileIncremental") && body.contains("failed"))
+                || body.contains(".scala:")
+                || body.contains(".java:"))
+        {
+            tally.errors += 1;
+        }
+    }
+    if saw_sbt_summary {
+        tally.ran = summary_ran;
+        tally.ignored = summary_ignored;
+        count_failures(&mut tally, summary_failed);
+    } else if let Some((ran, failed, ignored)) = scalatest_summary {
+        tally.known = true;
+        tally.ran = ran;
+        tally.ignored = ignored;
+        count_failures(&mut tally, failed);
+    }
+    if saw_sbt_summary || saw_test_activity {
+        for suite in suite_headers {
+            ran_class(&mut tally, &suite);
+        }
+    }
+    tally.mark_empty_if_zero();
+    tally
+}
+
+enum CtestLineOutcome {
+    Passed,
+    Skipped,
+    Failed,
+}
+
+/// Parses one CTest per-test status line such as:
+/// `1/2 Test #1: math_test ........................   Passed    0.01 sec`
+/// `2/2 Test #2: billing_test .....................***Failed    0.02 sec`
+fn parse_ctest_result_line(trimmed: &str) -> Option<(String, CtestLineOutcome)> {
+    let at = trimmed.find("Test #")?;
+    let rest = &trimmed[at + "Test #".len()..];
+    let (num, after) = rest.split_once(": ")?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (before_status, outcome) = if let Some((head, _)) = after.split_once("***Skipped") {
+        (head, CtestLineOutcome::Skipped)
+    } else if let Some((head, _)) = after.split_once("***Not Run (Disabled)") {
+        (head, CtestLineOutcome::Skipped)
+    } else if let Some((head, _)) = after
+        .split_once("***Failed")
+        .or_else(|| after.split_once("***Timeout"))
+        .or_else(|| after.split_once("***Exception"))
+        .or_else(|| after.split_once("***Not Run"))
+    {
+        (head, CtestLineOutcome::Failed)
+    } else if let Some(idx) = after.rfind("Passed")
+        && after[..idx].ends_with(|c: char| c.is_ascii_whitespace() || c == '.')
+        && after[idx + "Passed".len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_whitespace())
+    {
+        (&after[..idx], CtestLineOutcome::Passed)
+    } else {
+        return None;
+    };
+    let mut name = before_status.trim_end();
+    if name.ends_with("..") || name.ends_with(" .") {
+        name = name.trim_end_matches('.').trim_end();
+    }
+    (!name.is_empty()).then(|| (name.to_owned(), outcome))
+}
+
+/// CMake `ctest`: parses per-test result lines, `100% tests passed, 0 tests failed out of N`,
+/// `The following tests FAILED:`, `No tests were found!!!`, and CTest errors.
+fn ctest_tally(text: &str) -> Tally {
+    let mut tally = Tally::default();
+    let mut in_failed_list = false;
+    let mut per_test_passed = 0usize;
+    let mut per_test_failed = 0usize;
+    let mut per_test_skipped = 0usize;
+    let mut summary_total: Option<(usize, usize)> = None;
+    let mut saw_error_banner = false;
+
+    for raw in text.lines() {
+        let line = justless_core::view_util::strip_ansi_cow(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_failed_list = false;
+            continue;
+        }
+        if trimmed == "No tests were found!!!" {
+            tally.known = true;
+            tally.no_tests_matched = true;
+            continue;
+        }
+        if trimmed == "The following tests FAILED:" {
+            in_failed_list = true;
+            tally.known = true;
+            continue;
+        }
+        if trimmed == "The following tests did not run:" {
+            in_failed_list = false;
+            continue;
+        }
+        if in_failed_list {
+            if let Some((num, rest)) = trimmed.split_once(" - ")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                let name = rest.rsplit_once(" (").map_or(rest, |(head, _)| head).trim();
+                if !name.is_empty() {
+                    tally.push_failed(name);
+                    tally
+                        .names
+                        .entry("*".into())
+                        .or_default()
+                        .insert(name.to_owned());
+                }
+                continue;
+            }
+            in_failed_list = false;
+        }
+        if let Some((name, outcome)) = parse_ctest_result_line(trimmed) {
+            tally.known = true;
+            tally
+                .names
+                .entry("*".into())
+                .or_default()
+                .insert(name.clone());
+            match outcome {
+                CtestLineOutcome::Passed => per_test_passed += 1,
+                CtestLineOutcome::Skipped => per_test_skipped += 1,
+                CtestLineOutcome::Failed => {
+                    per_test_failed += 1;
+                    tally.push_failed(&name);
+                }
+            }
+            continue;
+        }
+        // `100% tests passed, 0 tests failed out of 2`
+        if trimmed.contains("% tests passed,")
+            && let Some((_, after_comma)) = trimmed.split_once("% tests passed,")
+            && let Some(failed) = count_before_any(after_comma, &["tests", "test"])
+            && let Some((_, out_of)) = after_comma.split_once("out of ")
+            && let Some(total) = out_of
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+        {
+            tally.known = true;
+            summary_total = Some((total, failed));
+            continue;
+        }
+        if trimmed.starts_with("RegularExpression::compile()")
+            || trimmed.starts_with("CTest error:")
+            || trimmed == "Errors while running CTest"
+        {
+            saw_error_banner = true;
+        }
+    }
+    tally.ignored = per_test_skipped;
+    if let Some((total, failed)) = summary_total {
+        tally.ran = total
+            .saturating_sub(per_test_skipped)
+            .max(per_test_passed + per_test_failed);
+        count_failures(&mut tally, failed.max(per_test_failed));
+    } else if per_test_passed + per_test_failed + per_test_skipped > 0 {
+        tally.ran = per_test_passed + per_test_failed;
+        count_failures(&mut tally, per_test_failed);
+    }
+    if saw_error_banner && tally.ran == 0 && tally.failed.is_empty() && !tally.no_tests_matched {
+        tally.errors += 1;
+    }
+    tally.mark_empty_if_zero();
+    tally
 }
 
 /// The JUnit XML reports in a directory, with their modification times.
@@ -10093,9 +10947,9 @@ error: test run failed
         assert_eq!(cg_ansi.ran, 1);
         assert!(cg_ansi.names["my_cli"].contains("integration_ok"));
 
-        // 5. All 23 runner kinds have distinct non-empty labels, valid units, and deterministic serde tags.
+        // 5. All 25 runner kinds have distinct non-empty labels, valid units, and deterministic serde tags.
         let kinds = Kind::all();
-        assert_eq!(kinds.len(), 23);
+        assert_eq!(kinds.len(), 25);
         let mut serialized = BTreeSet::new();
         for kind in kinds {
             assert!(!kind.label().is_empty(), "{kind:?}");
@@ -10104,5 +10958,275 @@ error: test run failed
             let s = tag.as_str().expect("runner kind must serialize as string");
             assert!(serialized.insert(s.to_owned()), "duplicate kind tag {s}");
         }
+    }
+
+    #[test]
+    fn ctest_and_sbt_command_recognition_flags_auto_detect_and_tallies() {
+        // 1. CMake / CTest auto-detect, flag classification, and tallies.
+        let dir_c = tempfile::TempDir::new().unwrap();
+        fs::write(
+            dir_c.path().join("CMakeLists.txt"),
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(demo CXX)\n",
+                "enable_testing()\n",
+                "add_executable(math_test tests/math_test.cpp)\n",
+                "add_test(NAME math_test COMMAND math_test)\n",
+            ),
+        )
+        .unwrap();
+        let root_c = dir_c.path().canonicalize().unwrap();
+        let ws_c = Workspace {
+            root: root_c.clone(),
+            cwd: root_c.clone(),
+            state: root_c.join(".justless"),
+            origin: root_c.clone(),
+        };
+        let idx_c = Index::open(&ws_c).unwrap();
+        let detected_c = detect(&ws_c, &idx_c, None).unwrap();
+        assert_eq!(detected_c.len(), 1);
+        assert_eq!(detected_c[0].kind, Kind::Ctest);
+        assert_eq!(detected_c[0].base, ["ctest"]);
+
+        for cmd in [
+            &["ctest"][..],
+            &["ctest", "--output-on-failure"][..],
+            &["ctest", "--test-dir", "build", "--output-on-failure", "-j4"][..],
+            &["ctest", "--test-dir=build", "-C", "Release", "--verbose"][..],
+            &["ctest", "--no-tests=error", "--stop-on-failure"][..],
+        ] {
+            let r = classify(&ws_c, &idx_c, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Ctest, "{cmd:?}");
+            assert_eq!(r.selects, None, "{cmd:?}");
+            assert_eq!(r.unknown, None, "{cmd:?}");
+            assert!(r.ctest.is_some(), "{cmd:?}");
+        }
+
+        // Narrowing flags -> Mode::Command (`selects`).
+        for cmd in [
+            &["ctest", "-R", "math"][..],
+            &["ctest", "--tests-regex=math"][..],
+            &["ctest", "-Rmath"][..],
+            &["ctest", "-E", "slow"][..],
+            &["ctest", "--exclude-regex", "slow"][..],
+            &["ctest", "-L", "unit"][..],
+            &["ctest", "-LE", "flaky"][..],
+            &["ctest", "-I", "1,5"][..],
+            &["ctest", "--rerun-failed"][..],
+            &["ctest", "--preset", "ci"][..],
+            &["ctest", "--unknown-flag"][..],
+        ] {
+            let r = classify(&ws_c, &idx_c, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Ctest, "{cmd:?}");
+            assert!(r.selects.is_some(), "{cmd:?} must keep Mode::Command");
+        }
+
+        // Non-run / quiet / list modes -> unknown.
+        for cmd in [
+            &["ctest", "-N"][..],
+            &["ctest", "--show-only=json-v1"][..],
+            &["ctest", "-Q"][..],
+            &["ctest", "--quiet"][..],
+            &["ctest", "--help"][..],
+            &["ctest", "--version"][..],
+            &["ctest", "--list-presets"][..],
+        ] {
+            let r = classify(&ws_c, &idx_c, "", &words(cmd));
+            assert!(r.unknown.is_some(), "{cmd:?} must be unknown");
+        }
+
+        // CTest tallies: passing, failing/timeout/Not Run, skipped, zero-found, regex error.
+        let ct_ok = tally(
+            Kind::Ctest,
+            concat!(
+                "Test project /tmp/build\n",
+                "    Start 1: math.add\n",
+                "1/2 Test #1: math.add .........................   Passed    0.01 sec\n",
+                "    Start 2: billing_test\n",
+                "2/2 Test #2: billing_test .....................   Passed    0.02 sec\n",
+                "\n100% tests passed, 0 tests failed out of 2\n",
+            ),
+            "",
+        );
+        assert!(ct_ok.known);
+        assert_eq!(ct_ok.ran, 2);
+        assert!(ct_ok.failed.is_empty());
+        assert!(!ct_ok.no_tests_matched);
+        assert!(ct_ok.names["*"].contains("math.add"));
+        assert!(ct_ok.names["*"].contains("billing_test"));
+
+        let ct_fail = tally(
+            Kind::Ctest,
+            concat!(
+                "1/3 Test #1: math_test ........................   Passed    0.01 sec\n",
+                "2/3 Test #2: billing_test .....................***Failed    0.02 sec\n",
+                "3/3 Test #3: slow_test ........................***Timeout   5.00 sec\n",
+                "\n33% tests passed, 2 tests failed out of 3\n\n",
+                "The following tests FAILED:\n",
+                "\t  2 - billing_test (Failed)\n",
+                "\t  3 - slow_test (Timeout)\n",
+                "Errors while running CTest\n",
+            ),
+            "",
+        );
+        assert!(ct_fail.known);
+        assert_eq!(ct_fail.ran, 3);
+        assert_eq!(ct_fail.failed, ["billing_test", "slow_test"]);
+        assert!(!ct_fail.no_tests_matched);
+
+        let ct_skip = tally(
+            Kind::Ctest,
+            concat!(
+                "1/2 Test #1: linux_only .......................***Skipped   0.00 sec\n",
+                "2/2 Test #2: math_test ........................   Passed    0.01 sec\n",
+                "100% tests passed, 0 tests failed out of 2\n",
+            ),
+            "",
+        );
+        assert!(ct_skip.known);
+        assert_eq!(ct_skip.ran, 1);
+        assert_eq!(ct_skip.ignored, 1);
+        assert!(ct_skip.names["*"].contains("linux_only"));
+
+        let ct_zero = tally(
+            Kind::Ctest,
+            "Test project /tmp/build\nNo tests were found!!!\n",
+            "",
+        );
+        assert!(ct_zero.known);
+        assert!(ct_zero.no_tests_matched);
+
+        let ct_err = tally(
+            Kind::Ctest,
+            "",
+            "RegularExpression::compile(): Nested *?+.\nErrors while running CTest\n",
+        );
+        assert!(ct_err.errors >= 1);
+        assert!(!ct_err.no_tests_matched);
+
+        // 2. Scala sbt auto-detect, flag classification, facts, and tallies.
+        let dir_s = tempfile::TempDir::new().unwrap();
+        fs::write(
+            dir_s.path().join("build.sbt"),
+            "name := \"demo\"\nscalaVersion := \"3.4.2\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir_s.path().join("src/test/scala/com/acme")).unwrap();
+        fs::write(
+            dir_s.path().join("src/test/scala/com/acme/TaxSpec.scala"),
+            "package com.acme\nclass TaxSpec {\n  test(\"vat\") { assert(true) }\n}\n",
+        )
+        .unwrap();
+        let root_s = dir_s.path().canonicalize().unwrap();
+        let ws_s = Workspace {
+            root: root_s.clone(),
+            cwd: root_s.clone(),
+            state: root_s.join(".justless"),
+            origin: root_s.clone(),
+        };
+        let idx_s = Index::open(&ws_s).unwrap();
+        let detected_s = detect(&ws_s, &idx_s, None).unwrap();
+        assert_eq!(detected_s.len(), 1);
+        assert_eq!(detected_s[0].kind, Kind::Sbt);
+        assert_eq!(detected_s[0].base, ["sbt", "test"]);
+        assert_eq!(report_dir(Kind::Sbt), Some("target/test-reports"));
+
+        for cmd in [
+            &["sbt", "test"][..],
+            &["sbt", "--batch", "--no-colors", "test"][..],
+            &["sbt", "-mem", "2048", "-J-Xmx2g", "clean", "test"][..],
+        ] {
+            let r = classify(&ws_s, &idx_s, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Sbt, "{cmd:?}");
+            assert_eq!(r.selects, None, "{cmd:?}");
+            assert_eq!(r.unknown, None, "{cmd:?}");
+        }
+        assert_eq!(
+            sbt_test_task_index(&words(&["sbt", "--sbt-dir", "test", "clean", "test"])),
+            Some(4)
+        );
+
+        for cmd in [
+            &["sbt", "testOnly com.acme.TaxSpec"][..],
+            &["sbt", "testQuick"][..],
+            &["sbt", "core/test"][..],
+            &["sbt", "-Dtest.only=TaxSpec", "test"][..],
+        ] {
+            let r = classify(&ws_s, &idx_s, "", &words(cmd));
+            assert_eq!(r.kind, Kind::Sbt, "{cmd:?}");
+            assert!(r.selects.is_some(), "{cmd:?} must keep Mode::Command");
+        }
+
+        for cmd in [
+            &["sbt"][..],
+            &["sbt", "~test"][..],
+            &["sbt", "compile"][..],
+            &["sbt", "--help"][..],
+        ] {
+            let r = classify(&ws_s, &idx_s, "", &words(cmd));
+            assert!(r.unknown.is_some(), "{cmd:?} must be unknown");
+        }
+
+        // sbt tallies: passing, failing, no tests, compile error, Kind::Command auto-detect.
+        let sbt_ok = tally(
+            Kind::Sbt,
+            concat!(
+                "[info] TaxSpec:\n",
+                "[info] - computes vat\n",
+                "[info] Passed: Total 2, Failed 0, Errors 0, Passed 2\n",
+                "[success] Total time: 1 s\n",
+            ),
+            "",
+        );
+        assert!(sbt_ok.known);
+        assert_eq!(sbt_ok.ran, 2);
+        assert!(sbt_ok.failed.is_empty());
+        assert!(sbt_ok.names["*"].contains("TaxSpec"));
+        assert!(!sbt_ok.no_tests_matched);
+
+        let sbt_fail = tally(
+            Kind::Sbt,
+            concat!(
+                "[info] com.acme.TaxSuite:\n",
+                "[error] ==> X com.acme.TaxSuite.computes vat  0.01s\n",
+                "[error] Failed: Total 2, Failed 1, Errors 0, Passed 1\n",
+                "[error] Failed tests:\n",
+                "[error] \tcom.acme.TaxSuite\n",
+            ),
+            "",
+        );
+        assert!(sbt_fail.known);
+        assert_eq!(sbt_fail.ran, 2);
+        assert!(sbt_fail.failed.iter().any(|f| f.contains("TaxSuite")));
+        assert!(!sbt_fail.no_tests_matched);
+
+        let sbt_zero = tally(
+            Kind::Sbt,
+            "[info] No tests to run for Test / testOnly\n[success] Total time: 0 s\n",
+            "",
+        );
+        assert!(sbt_zero.known);
+        assert!(sbt_zero.no_tests_matched);
+
+        let sbt_err = tally(
+            Kind::Sbt,
+            "[error] src/main/scala/com/acme/Tax.scala:3:1: not found: value oops\n[error] (Compile / compileIncremental) Compilation failed\n",
+            "",
+        );
+        assert!(sbt_err.errors >= 1);
+        assert!(!sbt_err.no_tests_matched);
+
+        let cmd_ctest = tally(
+            Kind::Command,
+            "1/1 Test #1: math_test ...   Passed    0.01 sec\n100% tests passed, 0 tests failed out of 1\n",
+            "",
+        );
+        assert!(cmd_ctest.known && cmd_ctest.ran == 1);
+        let cmd_sbt = tally(
+            Kind::Command,
+            "[info] Passed: Total 1, Failed 0, Errors 0, Passed 1\n",
+            "",
+        );
+        assert!(cmd_sbt.known && cmd_sbt.ran == 1);
     }
 }
