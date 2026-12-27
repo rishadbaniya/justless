@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -861,7 +861,7 @@ fn held(request: &Value, model: Option<&str>) -> Option<&'static str> {
 fn reasoning_present(request: &Value) -> bool {
     let messages = request["messages"].as_array().into_iter().flatten();
     let input = request["input"].as_array().into_iter().flatten();
-    messages.chain(input).any(|item| {
+    if messages.chain(input).any(|item| {
         item["type"] == "reasoning"
             || item.get("reasoning_details").is_some()
             || item.get("thinking_blocks").is_some()
@@ -873,7 +873,24 @@ fn reasoning_present(request: &Value) -> bool {
                     )
                 })
             })
-    })
+    }) {
+        return true;
+    }
+    request["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|content| {
+            content["parts"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part["thought"] == true
+                        || part
+                            .get("thoughtSignature")
+                            .or_else(|| part.get("thought_signature"))
+                            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                })
+            })
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1397,6 +1414,7 @@ fn extract_target_key(tool: &str, input: Option<&Value>) -> Option<TargetKey> {
                     "path",
                     "Path",
                     "AbsolutePath",
+                    "absolute_path",
                     "file",
                 ],
             )?;
@@ -1430,18 +1448,32 @@ fn extract_target_key(tool: &str, input: Option<&Value>) -> Option<TargetKey> {
             };
             Some(TargetKey::Read { path, range })
         }
-        "bash" | "run_command" | "exec_command" | "shell" | "sh" | "terminal" => {
+        "bash" | "run_command" | "exec_command" | "run_shell_command" | "run_shell" | "shell"
+        | "sh" | "terminal" => {
+            if map.get("is_background") == Some(&Value::Bool(true)) {
+                return None;
+            }
             let raw_cmd = first_str_field(&map, &["command", "CommandLine", "cmd", "script"])?;
             let command = normalize_command(raw_cmd)?;
             if !is_supersedable_bash_command(&command) {
                 return None;
             }
-            let cwd = first_str_field(&map, &["cwd", "workdir", "Cwd", "working_directory"])
-                .and_then(normalize_target_path)
-                .unwrap_or_default();
+            let cwd = first_str_field(
+                &map,
+                &[
+                    "cwd",
+                    "workdir",
+                    "Cwd",
+                    "working_directory",
+                    "dir_path",
+                    "directory",
+                ],
+            )
+            .and_then(normalize_target_path)
+            .unwrap_or_default();
             Some(TargetKey::Bash { command, cwd })
         }
-        "grep" | "grep_search" | "ripgrep" | "rg" => {
+        "grep" | "grep_search" | "search_file_content" | "ripgrep" | "rg" => {
             let pattern = first_str_field(&map, &["pattern", "Query", "query", "regex"])?
                 .trim()
                 .to_owned();
@@ -1450,7 +1482,15 @@ fn extract_target_key(tool: &str, input: Option<&Value>) -> Option<TargetKey> {
             }
             let path = first_str_field(
                 &map,
-                &["path", "SearchPath", "directory", "dir", "cwd", "file"],
+                &[
+                    "path",
+                    "SearchPath",
+                    "dir_path",
+                    "directory",
+                    "dir",
+                    "cwd",
+                    "file",
+                ],
             )
             .and_then(normalize_target_path)
             .unwrap_or_default();
@@ -1491,7 +1531,14 @@ fn extract_target_key(tool: &str, input: Option<&Value>) -> Option<TargetKey> {
             }
             let path = first_str_field(
                 &map,
-                &["path", "SearchDirectory", "directory", "dir", "cwd"],
+                &[
+                    "path",
+                    "SearchDirectory",
+                    "dir_path",
+                    "directory",
+                    "dir",
+                    "cwd",
+                ],
             )
             .and_then(normalize_target_path)
             .unwrap_or_default();
@@ -1509,13 +1556,303 @@ fn extract_target_key(tool: &str, input: Option<&Value>) -> Option<TargetKey> {
     }
 }
 
-// JSON pointers refer only to array indices and fixed field names; no user-provided keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputShape {
+    /// Standard string or text-block-array field at `path`.
+    TextField,
+    /// Gemini `functionResponse.response` object at `path`, archived verbatim and
+    /// replaced with `{"output": "<stub>"}` to keep `response` a valid JSON object.
+    GeminiObject,
+    /// Gemini single-key `{"output": <text>}` at `path` (`.../response/output`):
+    /// on `--restore`, replaces `.../response` if the archived value is an object,
+    /// or `.../response/output` if it is text.
+    GeminiOutputField,
+}
+
 struct Output {
     path: String,
     call: String,
     tool: String,
     protected: bool,
     target: Option<TargetKey>,
+    shape: OutputShape,
+    failed_exit: bool,
+}
+
+fn escape_pointer_segment(segment: &str) -> Cow<'_, str> {
+    if segment.contains('~') || segment.contains('/') {
+        Cow::Owned(segment.replace('~', "~0").replace('/', "~1"))
+    } else {
+        Cow::Borrowed(segment)
+    }
+}
+
+fn is_truthy_error_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(n) => {
+            n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0)
+        }
+    }
+}
+
+fn has_nonzero_exit_code(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("exitCode")
+        .or_else(|| map.get("exit_code"))
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+}
+
+fn gemini_response_has_protected_media_or_cache(
+    part: &Value,
+    fr: &Value,
+    map: &serde_json::Map<String, Value>,
+) -> bool {
+    let has_non_null = |v: &Value, key: &str| v.get(key).is_some_and(|x| !x.is_null());
+    if has_non_null(part, "cache_control")
+        || has_non_null(fr, "cache_control")
+        || map.get("cache_control").is_some_and(|x| !x.is_null())
+    {
+        return true;
+    }
+    if ["inlineData", "inline_data", "fileData", "file_data"]
+        .iter()
+        .any(|k| map.get(*k).is_some_and(|x| !x.is_null()))
+    {
+        return true;
+    }
+    let has_binary_mime = map
+        .get("mimeType")
+        .or_else(|| map.get("mime_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| {
+            let lower = m.to_ascii_lowercase();
+            !lower.starts_with("text/") && lower != "application/json"
+        });
+    if has_binary_mime && map.get("data").is_some_and(|x| !x.is_null()) {
+        return true;
+    }
+    map.values().any(|v| {
+        v.as_array().is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("cache_control").is_some_and(|x| !x.is_null())
+                    || item.get("type").and_then(Value::as_str) == Some("image")
+                    || ["inlineData", "inline_data", "fileData", "file_data"]
+                        .iter()
+                        .any(|k| item.get(*k).is_some_and(|x| !x.is_null()))
+            })
+        })
+    })
+}
+
+fn classify_gemini_response(response_path: &str, response: &Value) -> (String, OutputShape, bool) {
+    let Some(map) = response.as_object() else {
+        return (response_path.to_owned(), OutputShape::GeminiObject, true);
+    };
+
+    // 1. Existing recall marker always takes precedence so re-masking stays idempotent
+    //    and `--restore` locates the stub even when sibling fields are longer.
+    for (k, v) in map {
+        if marker(v).is_some() {
+            let seg = escape_pointer_segment(k);
+            let field_path = format!("{response_path}/{seg}");
+            let shape = if map.len() == 1 && k == "output" {
+                OutputShape::GeminiOutputField
+            } else {
+                OutputShape::TextField
+            };
+            return (field_path, shape, false);
+        }
+    }
+
+    // 2. Single-field text object -> retire the field in place so `response` stays an object.
+    if map.len() == 1
+        && let Some((k, v)) = map.iter().next()
+        && text_kind(v).is_some()
+    {
+        let seg = escape_pointer_segment(k);
+        let field_path = format!("{response_path}/{seg}");
+        let shape = if k == "output" {
+            OutputShape::GeminiOutputField
+        } else {
+            OutputShape::TextField
+        };
+        return (field_path, shape, false);
+    }
+
+    // 3. Multi-field object with one dominant text field (>= 80% of serialized object
+    //    bytes, never targeting `error`) -> retire that field and keep metadata intact.
+    if map.len() > 1 {
+        let mut best: Option<(&str, usize)> = None;
+        for (k, v) in map {
+            if k == "error" || text_kind(v).is_none() {
+                continue;
+            }
+            let Ok(len) = json_len(v) else {
+                continue;
+            };
+            if best.is_none_or(|(_, best_len)| len > best_len) {
+                best = Some((k.as_str(), len));
+            }
+        }
+        if let Some((best_key, best_len)) = best
+            && let Ok(total_len) = json_len(response)
+            && best_len.saturating_mul(5) >= total_len.saturating_mul(4)
+        {
+            let seg = escape_pointer_segment(best_key);
+            return (
+                format!("{response_path}/{seg}"),
+                OutputShape::TextField,
+                false,
+            );
+        }
+    }
+
+    // 4. Structured / multi-field object -> archive entire `response` verbatim and wrap
+    //    in `{"output": "[justless recall ...]"}` to satisfy Gemini's object schema.
+    (response_path.to_owned(), OutputShape::GeminiObject, false)
+}
+
+fn gemini_outputs(contents: &[Value]) -> Vec<Output> {
+    struct PendingCall<'a> {
+        id: Option<&'a str>,
+        args: Option<&'a Value>,
+    }
+    let mut calls_by_id: HashMap<&str, (&str, Option<&Value>)> = HashMap::new();
+    let mut calls_by_name: HashMap<&str, VecDeque<PendingCall<'_>>> = HashMap::new();
+    let mut out = Vec::new();
+
+    for (i, content) in contents.iter().enumerate() {
+        let Some(parts) = content["parts"].as_array() else {
+            continue;
+        };
+        for (j, part) in parts.iter().enumerate() {
+            if let Some(fc) = part
+                .get("functionCall")
+                .or_else(|| part.get("function_call"))
+                .filter(|v| v.is_object())
+            {
+                let fc_name = fc["name"].as_str().unwrap_or("");
+                let fc_id = fc["id"].as_str().filter(|id| !id.is_empty());
+                let fc_args = fc.get("args");
+                if let Some(id) = fc_id {
+                    calls_by_id.insert(id, (fc_name, fc_args));
+                }
+                if !fc_name.is_empty() {
+                    calls_by_name
+                        .entry(fc_name)
+                        .or_default()
+                        .push_back(PendingCall {
+                            id: fc_id,
+                            args: fc_args,
+                        });
+                }
+            }
+
+            let Some((fr_key, fr)) = part
+                .get("functionResponse")
+                .map(|v| ("functionResponse", v))
+                .or_else(|| {
+                    part.get("function_response")
+                        .map(|v| ("function_response", v))
+                })
+            else {
+                continue;
+            };
+            if !fr.is_object() {
+                continue;
+            }
+
+            let fr_id = fr["id"].as_str().filter(|id| !id.is_empty());
+            let fr_name = fr["name"].as_str().unwrap_or("");
+
+            // Pair by explicit `id` when both sides carry it; fall back to an unkeyed
+            // FIFO match by `name` when `functionCall` omitted `id` (classic Gemini and
+            // Gemini CLI) or when `functionResponse` omits `id`.
+            let (matched_name, matched_id, matched_args) = if let Some(id) = fr_id {
+                if let Some(&(fc_name, fc_args)) = calls_by_id.get(id) {
+                    let lookup_name = if !fc_name.is_empty() {
+                        fc_name
+                    } else {
+                        fr_name
+                    };
+                    if let Some(queue) = calls_by_name.get_mut(lookup_name)
+                        && let Some(pos) = queue.iter().position(|call| call.id == Some(id))
+                    {
+                        queue.remove(pos);
+                    }
+                    (lookup_name, Some(id), fc_args)
+                } else if let Some(queue) = calls_by_name.get_mut(fr_name)
+                    && let Some(pos) = queue.iter().position(|call| call.id.is_none())
+                {
+                    let call = queue.remove(pos).unwrap();
+                    (fr_name, Some(id), call.args)
+                } else {
+                    (fr_name, Some(id), None)
+                }
+            } else if let Some(queue) = calls_by_name.get_mut(fr_name) {
+                let pos = queue
+                    .iter()
+                    .position(|call| call.id.is_none())
+                    .or_else(|| (!queue.is_empty()).then_some(0));
+                if let Some(pos) = pos {
+                    let call = queue.remove(pos).unwrap();
+                    (fr_name, call.id, call.args)
+                } else {
+                    (fr_name, None, None)
+                }
+            } else {
+                (fr_name, None, None)
+            };
+
+            let tool_name = if !fr_name.is_empty() {
+                fr_name.to_owned()
+            } else {
+                matched_name.to_owned()
+            };
+            let call_id = matched_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("gemini:{i}:{j}"));
+            let target = if !tool_name.is_empty() {
+                extract_target_key(&tool_name, matched_args)
+            } else {
+                None
+            };
+
+            let response = &fr["response"];
+            let response_path = format!("/contents/{i}/parts/{j}/{fr_key}/response");
+            let (path, shape, non_object) = classify_gemini_response(&response_path, response);
+
+            let response_map = response.as_object();
+            let fr_is_error = fr["isError"] == true
+                || fr["is_error"] == true
+                || fr.get("error").is_some_and(is_truthy_error_value);
+            let resp_is_error = response_map.is_some_and(|map| {
+                map.get("isError").is_some_and(|v| v == true)
+                    || map.get("is_error").is_some_and(|v| v == true)
+                    || map.get("error").is_some_and(is_truthy_error_value)
+            });
+            let media_or_cache = response_map
+                .is_some_and(|map| gemini_response_has_protected_media_or_cache(part, fr, map));
+            let failed_exit = response_map.is_some_and(has_nonzero_exit_code);
+
+            out.push(Output {
+                path,
+                call: call_id,
+                tool: tool_name,
+                protected: non_object || fr_is_error || resp_is_error || media_or_cache,
+                target,
+                shape,
+                failed_exit,
+            });
+        }
+    }
+
+    out
 }
 
 fn outputs(request: &Value) -> Result<Vec<Output>> {
@@ -1525,8 +1862,10 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
         ("input", items)
     } else if request["input"].is_string() {
         return Ok(Vec::new());
+    } else if let Some(contents) = request["contents"].as_array() {
+        return Ok(gemini_outputs(contents));
     } else {
-        anyhow::bail!("expected a request with messages or input");
+        anyhow::bail!("expected a request with messages, input, or contents");
     };
     let mut calls: HashMap<Option<&str>, (&Value, Option<&Value>)> = HashMap::new();
     let mut out = vec![];
@@ -1547,6 +1886,8 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                         tool: tool_name,
                         protected,
                         target,
+                        shape: OutputShape::TextField,
+                        failed_exit: false,
                     });
                 }
             };
@@ -1766,6 +2107,26 @@ fn content_hash(value: &Value) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
+/// Streams a JSON object's serialized bytes directly into SHA-256 without allocating.
+fn object_content_hash(value: &Value) -> Option<[u8; 32]> {
+    if !value.is_object() {
+        return None;
+    }
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.0.finalize().into())
+}
+
 /// Checks whether a `text_kind`-validated value contains `needle` without
 /// serializing the JSON value.
 fn text_contains_char(value: &Value, needle: char) -> bool {
@@ -1777,6 +2138,18 @@ fn text_contains_char(value: &Value, needle: char) -> bool {
             .iter()
             .any(|p| p["text"].as_str().is_some_and(|s| s.contains(needle)))
     })
+}
+
+/// Recursively checks whether any string or object key in `value` contains `needle`.
+fn value_contains_char(value: &Value, needle: char) -> bool {
+    match value {
+        Value::String(s) => s.contains(needle),
+        Value::Array(items) => items.iter().any(|item| value_contains_char(item, needle)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || value_contains_char(v, needle)),
+        _ => false,
+    }
 }
 
 /// Counts serialized JSON bytes of `value` without allocating an intermediate buffer.
@@ -1808,6 +2181,19 @@ fn bare_stub_cost(kind: &str) -> usize {
     debug_assert_eq!(
         cost,
         json_len(&wrap_stub(kind, format!("{PREFIX}{}]", "0".repeat(64)))).unwrap()
+    );
+    cost
+}
+
+/// Exact serialized JSON length of a bare Gemini object wrapper
+/// `{"output":"[justless recall <64-hex>]"}`.
+fn gemini_object_bare_stub_cost() -> usize {
+    let stub_text_len = PREFIX.len() + 64 + 1;
+    // `{"output":"<stub>"}`
+    let cost = 13 + stub_text_len;
+    debug_assert_eq!(
+        cost,
+        json_len(&json!({"output": format!("{PREFIX}{}]", "0".repeat(64))})).unwrap()
     );
     cost
 }
@@ -2241,6 +2627,52 @@ fn build_stub(
     Ok(bare)
 }
 
+fn build_gemini_object_stub(
+    id: &str,
+    original_bytes: usize,
+    redactor: Option<&justless_core::redact::Redactor>,
+    superseded_target: Option<&TargetKey>,
+) -> Result<Value> {
+    let bare = json!({"output": format!("{PREFIX}{id}]")});
+    let Some(target) = superseded_target else {
+        return Ok(bare);
+    };
+    let raw = target.cue_label();
+    let clean = redact_line(redactor, &raw);
+    let detail = truncate_chars(&clean, MAX_CUE_CHARS);
+    let cue = if detail.is_empty() {
+        "superseded".to_owned()
+    } else {
+        let budget = MAX_COMBINED_CUE_CHARS.saturating_sub("superseded ".len());
+        let short = truncate_chars(&detail, budget);
+        if short.is_empty() {
+            "superseded".to_owned()
+        } else {
+            format!("superseded {short}")
+        }
+    };
+    let enriched = json!({"output": format!("{PREFIX}{id} · {cue}]")});
+    let enriched_bytes = json_len(&enriched)?;
+    if enriched_bytes < original_bytes
+        && enriched_bytes.saturating_mul(100) < original_bytes.saturating_mul(MAX_ENRICHED_PERCENT)
+    {
+        debug_assert_eq!(marker(&enriched["output"]), Some(id));
+        return Ok(enriched);
+    }
+    if cue != "superseded" {
+        let compact = json!({"output": format!("{PREFIX}{id} · superseded]")});
+        let compact_bytes = json_len(&compact)?;
+        if compact_bytes < original_bytes
+            && compact_bytes.saturating_mul(100)
+                < original_bytes.saturating_mul(MAX_ENRICHED_PERCENT)
+        {
+            debug_assert_eq!(marker(&compact["output"]), Some(id));
+            return Ok(compact);
+        }
+    }
+    Ok(bare)
+}
+
 fn marker(value: &Value) -> Option<&str> {
     let text = if let Some(s) = value.as_str() {
         s
@@ -2262,6 +2694,39 @@ fn marker(value: &Value) -> Option<&str> {
     (!cue.is_empty() && valid_id(id)).then_some(id)
 }
 
+fn write_recalled_value(
+    value: &Value,
+    as_json: bool,
+    selection: &Selection,
+    out: &mut impl Write,
+) -> Result<()> {
+    // Plain recall prints text: a string, or the parts of an all-text array
+    // joined without a separator. `--json` prints the typed value.
+    if !as_json && text_kind(value).is_some() {
+        if let Some(text) = value.as_str() {
+            return selection.write(out, text.as_bytes());
+        }
+        if let Some(parts) = value.as_array() {
+            if parts.len() == 1
+                && let Some(text) = parts[0]["text"].as_str()
+            {
+                return selection.write(out, text.as_bytes());
+            }
+            let text: String = parts
+                .iter()
+                .map(|part| part["text"].as_str().unwrap_or_default())
+                .collect();
+            return selection.write(out, text.as_bytes());
+        }
+    }
+    ensure!(
+        selection.whole(),
+        "--from, --to and --grep need a text result; use --json for this one"
+    );
+    serde_json::to_writer(out, value)?;
+    Ok(())
+}
+
 /// Prints one archived result, by recall ID or tool_use ID. Returns the bytes
 /// printed.
 fn recall(ws: &Workspace, args: &ArgMatches, selection: &Selection) -> Result<(u64, bool)> {
@@ -2280,30 +2745,9 @@ fn recall(ws: &Workspace, args: &ArgMatches, selection: &Selection) -> Result<(u
         return Ok((recall_tool_use(ws, id, as_json, selection)?, true));
     }
     let value = recover(ws, id)?;
-    // Plain recall prints text: a string, or the parts of an all-text array
-    // joined without a separator. `--json` prints the typed value.
-    if !as_json && text_kind(&value).is_some() {
-        if let Some(text) = value.as_str() {
-            return Ok((selection.print(text.as_bytes())?, false));
-        }
-        if let Some(parts) = value.as_array() {
-            if parts.len() == 1
-                && let Some(text) = parts[0]["text"].as_str()
-            {
-                return Ok((selection.print(text.as_bytes())?, false));
-            }
-            let text: String = parts
-                .iter()
-                .map(|part| part["text"].as_str().unwrap_or_default())
-                .collect();
-            return Ok((selection.print(text.as_bytes())?, false));
-        }
-    }
-    ensure!(
-        selection.whole(),
-        "--from, --to and --grep need a text result; use --json for this one"
-    );
-    Ok((print_json(&value)?, false))
+    let mut out = Counted::new(io::stdout().lock());
+    write_recalled_value(&value, as_json, selection, &mut out)?;
+    Ok((out.written, false))
 }
 
 struct MaskOptions<'a> {
@@ -2316,11 +2760,16 @@ struct MaskOptions<'a> {
 }
 
 enum Change<'a> {
-    Restore(Value),
+    Restore {
+        target_path: &'a str,
+        value: Value,
+    },
     Retire {
+        path: &'a str,
         kind: &'static str,
         bytes: usize,
         superseded: Option<&'a TargetKey>,
+        gemini_object: bool,
     },
 }
 
@@ -2337,8 +2786,8 @@ fn mask_request(
             && !opts.pins.iter().any(|&s| s == c.call)
             && !opts.keep_tools.iter().any(|&s| s == c.tool)
     };
-    let mut digests: Vec<Option<[u8; 32]>> = Vec::new();
-    let mut last_occurrence: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut digests: Vec<Option<(bool, [u8; 32])>> = Vec::new();
+    let mut last_occurrence: HashMap<(bool, [u8; 32]), usize> = HashMap::new();
     let mut superseded: Vec<bool> = Vec::new();
     if !opts.restore {
         digests.reserve(candidates.len());
@@ -2349,7 +2798,12 @@ fn mask_request(
             let value = request
                 .pointer(&c.path)
                 .filter(|value| marker(value).is_none());
-            let digest = value.and_then(content_hash);
+            let digest = match c.shape {
+                OutputShape::GeminiObject => value.and_then(object_content_hash).map(|d| (true, d)),
+                OutputShape::TextField | OutputShape::GeminiOutputField => {
+                    value.and_then(content_hash).map(|d| (false, d))
+                }
+            };
             if let Some(d) = digest {
                 last_occurrence.insert(d, index);
             }
@@ -2363,12 +2817,16 @@ fn mask_request(
                             range: ReadRange::Whole,
                         } if seen_read_paths.contains(path.as_str())
                     );
-                if could_supersede_earlier
-                    && !c.protected
-                    && let Some(text) = value.and_then(text_content)
-                    && !looks_like_error_result(&text, Some(target))
-                {
-                    valid_superseder[index] = true;
+                if could_supersede_earlier && !c.protected && !c.failed_exit {
+                    let is_ok_superseder = match c.shape {
+                        OutputShape::GeminiObject => value.is_some_and(Value::is_object),
+                        OutputShape::TextField | OutputShape::GeminiOutputField => value
+                            .and_then(text_content)
+                            .is_some_and(|text| !looks_like_error_result(&text, Some(target))),
+                    };
+                    if is_ok_superseder {
+                        valid_superseder[index] = true;
+                    }
                 }
                 seen_targets.insert(target);
                 if let TargetKey::Read { path, .. } = target {
@@ -2409,7 +2867,7 @@ fn mask_request(
             }
         }
     }
-    let mut changes: Vec<(&str, Change<'_>)> = Vec::new();
+    let mut changes: Vec<Change<'_>> = Vec::new();
     let mut eligible_bytes: usize = 0;
     let mut saved_bytes: i128 = 0;
     for (index, c) in candidates.iter().enumerate() {
@@ -2420,7 +2878,19 @@ fn mask_request(
             if !c.protected
                 && let Some(id) = marker(value)
             {
-                changes.push((&c.path, Change::Restore(recover(ws, id)?)));
+                let recovered = recover(ws, id)?;
+                let target_path = if c.shape == OutputShape::GeminiOutputField
+                    && value.is_string()
+                    && recovered.is_object()
+                {
+                    c.path.strip_suffix("/output").unwrap_or(&c.path)
+                } else {
+                    c.path.as_str()
+                };
+                changes.push(Change::Restore {
+                    target_path,
+                    value: recovered,
+                });
             }
             continue;
         }
@@ -2437,28 +2907,43 @@ fn mask_request(
         if index >= cutoff && !is_duplicate && !is_superseded {
             continue;
         }
-        let Some(kind) = text_kind(value) else {
-            continue;
+        let (kind, min_stub_cost, gemini_object) = match c.shape {
+            OutputShape::GeminiObject => {
+                if !value.is_object() {
+                    continue;
+                }
+                if let Some(surrogates) = surrogates
+                    && value_contains_char(value, surrogates.marker)
+                {
+                    continue;
+                }
+                ("", gemini_object_bare_stub_cost(), true)
+            }
+            OutputShape::TextField | OutputShape::GeminiOutputField => {
+                let Some(kind) = text_kind(value) else {
+                    continue;
+                };
+                // The archive holds valid JSON, so a result with a lone surrogate stays.
+                if let Some(surrogates) = surrogates
+                    && text_contains_char(value, surrogates.marker)
+                {
+                    continue;
+                }
+                (kind, bare_stub_cost(kind), false)
+            }
         };
-        // The archive holds valid JSON, so a result with a lone surrogate stays.
-        if let Some(surrogates) = surrogates
-            && text_contains_char(value, surrogates.marker)
-        {
-            continue;
-        }
         let bytes = json_len(value)?;
-        if bytes < opts.minimum || bare_stub_cost(kind) >= bytes {
+        if bytes < opts.minimum || min_stub_cost >= bytes {
             continue;
         }
         eligible_bytes += bytes;
-        changes.push((
-            &c.path,
-            Change::Retire {
-                kind,
-                bytes,
-                superseded: is_superseded.then_some(c.target.as_ref()).flatten(),
-            },
-        ));
+        changes.push(Change::Retire {
+            path: &c.path,
+            kind,
+            bytes,
+            superseded: is_superseded.then_some(c.target.as_ref()).flatten(),
+            gemini_object,
+        });
     }
     if !opts.restore && eligible_bytes < opts.trigger {
         changes.clear();
@@ -2467,15 +2952,22 @@ fn mask_request(
     let mut redactor: Option<Option<&justless_core::redact::Redactor>> = None;
     let mut archived_bytes = 0u64;
     let mut keep_obs_owned: Vec<String> = Vec::new();
-    for (path, change) in changes {
-        let original = request.pointer_mut(path).context("missing result field")?;
-        let (before_bytes, next) = match change {
-            Change::Restore(value) => (json_len(original)?, value),
+    for change in changes {
+        let (path, before_bytes, next) = match change {
+            Change::Restore { target_path, value } => {
+                let original = request
+                    .pointer(target_path)
+                    .context("missing result field")?;
+                (target_path, json_len(original)?, value)
+            }
             Change::Retire {
+                path,
                 kind,
                 bytes,
                 superseded,
+                gemini_object,
             } => {
+                let original = request.pointer(path).context("missing result field")?;
                 // Serialize once and archive BEFORE replacing so recall reproduces the exact original.
                 let serialized = serde_json::to_vec(original)?;
                 debug_assert_eq!(serialized.len(), bytes);
@@ -2484,10 +2976,15 @@ fn mask_request(
                 keep_obs_owned.push(id.clone());
                 let redactor =
                     *redactor.get_or_insert_with(|| justless_core::redact::for_workspace(ws));
-                let stub = build_stub(original, kind, &id, bytes, redactor, superseded)?;
-                (bytes, stub)
+                let stub = if gemini_object {
+                    build_gemini_object_stub(&id, bytes, redactor, superseded)?
+                } else {
+                    build_stub(original, kind, &id, bytes, redactor, superseded)?
+                };
+                (path, bytes, stub)
             }
         };
+        let original = request.pointer_mut(path).context("missing result field")?;
         saved_bytes += before_bytes as i128 - json_len(&next)? as i128;
         *original = next;
     }
@@ -4344,5 +4841,626 @@ mod tests {
         assert_eq!(recover(&ws, &id2).unwrap(), v2);
         assert_eq!(recover(&ws, &id3).unwrap(), v3);
         assert_eq!(recover(&ws, &id4).unwrap(), v4);
+    }
+
+    fn whole_selection() -> Selection<'static> {
+        Selection {
+            from: 1,
+            to: usize::MAX,
+            grep: None,
+            limit: 20,
+        }
+    }
+
+    #[test]
+    fn gemini_multi_turn_mask_and_restore_preserves_object_schema_and_exact_round_trip() {
+        let (_dir, ws) = test_workspace();
+        let out_a = "alpha log line from shell\n".repeat(90);
+        let out_b = "beta result payload line\n".repeat(90);
+        let out_c = "gamma output with exit code\n".repeat(90);
+        let out_d = "delta file contents line\n".repeat(90);
+        let out_e = "epsilon key with slash and tilde\n".repeat(90);
+        let out_f = "zeta snake_case function_response\n".repeat(90);
+        let recent = "latest output kept verbatim\n".repeat(90);
+        // Longer than a bare `[justless recall <64-hex>]` stub so `--restore` and
+        // re-masking must locate the marker rather than picking the longest string.
+        let long_path = format!("/workspace/{}/target_module.rs", "nested_dir/".repeat(12));
+        assert!(long_path.len() > 110);
+
+        let original = json!({
+            "systemInstruction": {"parts": [{"text": "be concise"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "inspect repository"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "gc_1", "name": "run_shell_command", "args": {"command": "ls -la"}}},
+                    {"functionCall": {"id": "gc_2", "name": "read_file", "args": {"path": "src/lib.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "gc_1", "name": "run_shell_command", "response": {"output": out_a}}},
+                    {"functionResponse": {"id": "gc_2", "name": "read_file", "response": {"result": out_b}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "gc_3", "name": "run_shell_command", "args": {"command": "cargo check"}}},
+                    {"functionCall": {"id": "gc_4", "name": "read_file", "args": {"path": long_path}}}
+                ]},
+                {"role": "function", "parts": [
+                    {"functionResponse": {"id": "gc_3", "name": "run_shell_command", "response": {"output": out_c, "exitCode": 0}}},
+                    {"functionResponse": {"id": "gc_4", "name": "read_file", "response": {"content": out_d, "path": long_path}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "gc_5", "name": "custom_tool", "args": {}}},
+                    {"function_call": {"id": "gc_6", "name": "snake_tool", "args": {}}},
+                    {"functionCall": {"id": "gc_7", "name": "read_file", "args": {"path": "src/main.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "gc_5", "name": "custom_tool", "response": {"file/output~1": out_e}}},
+                    {"function_response": {"id": "gc_6", "name": "snake_tool", "response": {"output": out_f}}},
+                    {"functionResponse": {"id": "gc_7", "name": "read_file", "response": {"output": recent}}}
+                ]}
+            ]
+        });
+
+        let mut masked = original.clone();
+        let (changed, saved) = mask_request(&ws, &mut masked, None, &default_opts(1)).unwrap();
+        assert_eq!(changed, 6);
+        assert!(saved > 12_000, "saved={saved}");
+
+        // Every functionResponse.response MUST remain a valid JSON object.
+        let r1 = &masked["contents"][2]["parts"][0]["functionResponse"]["response"];
+        let r2 = &masked["contents"][2]["parts"][1]["functionResponse"]["response"];
+        let r3 = &masked["contents"][4]["parts"][0]["functionResponse"]["response"];
+        let r4 = &masked["contents"][4]["parts"][1]["functionResponse"]["response"];
+        let r5 = &masked["contents"][6]["parts"][0]["functionResponse"]["response"];
+        let r6 = &masked["contents"][6]["parts"][1]["function_response"]["response"];
+        let r7 = &masked["contents"][6]["parts"][2]["functionResponse"]["response"];
+        for resp in [r1, r2, r3, r4, r5, r6, r7] {
+            assert!(
+                resp.is_object(),
+                "Gemini response must stay an object: {resp}"
+            );
+        }
+
+        let id1 = marker(&r1["output"]).expect("r1.output retired");
+        let id2 = marker(&r2["result"]).expect("r2.result retired");
+        let id3 = marker(&r3["output"]).expect("r3.output retired");
+        let id4 = marker(&r4["content"]).expect("r4.content retired");
+        let id5 = marker(&r5["file/output~1"]).expect("r5 escaped key retired");
+        let id6 = marker(&r6["output"]).expect("r6 snake_case retired");
+        assert_eq!(r3["exitCode"], json!(0), "sibling metadata preserved");
+        assert_eq!(r4["path"], json!(long_path), "long sibling path preserved");
+        assert_eq!(r7["output"], json!(recent), "newest result inside --keep");
+
+        // Exact archive verification.
+        assert_eq!(recover(&ws, id1).unwrap(), json!(out_a));
+        assert_eq!(recover(&ws, id2).unwrap(), json!(out_b));
+        assert_eq!(recover(&ws, id3).unwrap(), json!(out_c));
+        assert_eq!(recover(&ws, id4).unwrap(), json!(out_d));
+        assert_eq!(recover(&ws, id5).unwrap(), json!(out_e));
+        assert_eq!(recover(&ws, id6).unwrap(), json!(out_f));
+
+        // Idempotent when re-masked (even with long_path longer than the stub).
+        let mut remasked = masked.clone();
+        let (again, saved_again) =
+            mask_request(&ws, &mut remasked, None, &default_opts(1)).unwrap();
+        assert_eq!((again, saved_again), (0, 0));
+        assert_eq!(remasked, masked);
+
+        // Byte-exact restoration under `--restore`.
+        let mut restored = masked.clone();
+        let mut restore_opts = default_opts(1);
+        restore_opts.restore = true;
+        let (restored_count, restored_delta) =
+            mask_request(&ws, &mut restored, None, &restore_opts).unwrap();
+        assert_eq!(restored_count, 6);
+        assert_eq!(restored_delta, -saved);
+        assert_eq!(restored, original);
+        assert_eq!(
+            serde_json::to_vec(&restored).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+    }
+
+    #[test]
+    fn gemini_structured_object_response_masks_to_valid_object_and_restores_exact() {
+        let (_dir, ws) = test_workspace();
+        let rows: Vec<Value> = (0..60)
+            .map(|i| json!({"id": i, "sku": format!("ITEM-{i:04}"), "qty": i * 2}))
+            .collect();
+        let structured = json!({"rows": rows, "meta": {"total": 500, "page": 1}});
+        let nested_output = json!({"output": {"records": rows, "truncated": false}});
+        let small_out_big_items = json!({"output": "ok", "items": rows});
+        let split_streams = json!({
+            "stdout": "stdout line\n".repeat(120),
+            "stderr": "stderr line\n".repeat(120),
+        });
+        let dup_structured = json!({"matches": rows, "engine": "ripgrep"});
+
+        let original = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "s1", "name": "query_orders", "args": {}}},
+                    {"functionCall": {"id": "s2", "name": "nested_tool", "args": {}}},
+                    {"functionCall": {"id": "s3", "name": "list_items", "args": {}}},
+                    {"functionCall": {"id": "s4", "name": "run_job", "args": {}}},
+                    {"functionCall": {"id": "s5", "name": "search_repo", "args": {}}},
+                    {"functionCall": {"id": "s6", "name": "search_repo", "args": {}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "s1", "name": "query_orders", "response": structured}},
+                    {"functionResponse": {"id": "s2", "name": "nested_tool", "response": nested_output}},
+                    {"functionResponse": {"id": "s3", "name": "list_items", "response": small_out_big_items}},
+                    {"functionResponse": {"id": "s4", "name": "run_job", "response": split_streams}},
+                    {"functionResponse": {"id": "s5", "name": "search_repo", "response": dup_structured}},
+                    {"functionResponse": {"id": "s6", "name": "search_repo", "response": dup_structured}}
+                ]}
+            ]
+        });
+
+        // keep=2 protects s5 and s6 by position, yet s5 is an earlier duplicate of s6
+        // so s1..s5 all retire while s6 stays verbatim.
+        let mut masked = original.clone();
+        let (changed, saved) = mask_request(&ws, &mut masked, None, &default_opts(2)).unwrap();
+        assert_eq!(changed, 5);
+        assert!(saved > 10_000, "saved={saved}");
+
+        let expected_originals = [
+            &structured,
+            &nested_output,
+            &small_out_big_items,
+            &split_streams,
+            &dup_structured,
+        ];
+        for (idx, expected) in expected_originals.iter().enumerate() {
+            let resp = &masked["contents"][1]["parts"][idx]["functionResponse"]["response"];
+            let map = resp.as_object().expect("masked response must be an object");
+            assert_eq!(
+                map.len(),
+                1,
+                "wrapper should have single output key: {resp}"
+            );
+            let id = marker(map.get("output").expect("output key")).expect("recall marker");
+            assert_eq!(&recover(&ws, id).unwrap(), *expected);
+        }
+        assert_eq!(
+            masked["contents"][1]["parts"][5]["functionResponse"]["response"], dup_structured,
+            "latest duplicate s6 must stay verbatim"
+        );
+
+        // Idempotent on re-mask.
+        let mut remasked = masked.clone();
+        assert_eq!(
+            mask_request(&ws, &mut remasked, None, &default_opts(2))
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(remasked, masked);
+
+        // Exact byte-for-byte restoration for every structured shape (including `{"output": {...}}`).
+        let mut restored = masked.clone();
+        let mut restore_opts = default_opts(2);
+        restore_opts.restore = true;
+        let (restored_count, restored_delta) =
+            mask_request(&ws, &mut restored, None, &restore_opts).unwrap();
+        assert_eq!(restored_count, 5);
+        assert_eq!(restored_delta, -saved);
+        assert_eq!(restored, original);
+        assert_eq!(
+            serde_json::to_vec(&restored).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+
+        // Lone surrogate inside a nested structured object prevents retirement so encoding stays valid.
+        let raw_with_surrogate = format!(
+            r#"{{"contents":[{{"role":"user","parts":[{{"functionResponse":{{"name":"dump","response":{{"items":["{}cut \uD83D"]}}}}}}]}}]}}"#,
+            "z".repeat(1500)
+        );
+        let (mut parsed_surr, surrogates) = decode_request(raw_with_surrogate.as_bytes()).unwrap();
+        let (changed_surr, _) =
+            mask_request(&ws, &mut parsed_surr, surrogates.as_ref(), &default_opts(0)).unwrap();
+        assert_eq!(changed_surr, 0);
+        let reencoded = encode_request(&parsed_surr, surrogates.as_ref()).unwrap();
+        assert_eq!(String::from_utf8(reencoded).unwrap(), raw_with_surrogate);
+    }
+
+    #[test]
+    fn gemini_unkeyed_fifo_pairing_supersedes_read_file_and_run_shell_command_and_duplicates() {
+        let (_dir, ws) = test_workspace();
+        let a_v1 = "pub fn alpha() -> usize { 1 }\n".repeat(90);
+        let a_v2 = "pub fn alpha() -> usize { 2 }\n".repeat(90);
+        let b_v1 = "pub fn beta() -> usize { 10 }\n".repeat(90);
+        let fail_run = format!(
+            "{}error[E0308]: mismatched types\n\
+             [justless run-Gm01 · 1.2 KB of 8.0 KB shown · exit 101]\n",
+            "   Compiling app v0.1.0\n".repeat(80)
+        );
+        let fail_run_2 = format!(
+            "{}error[E0425]: cannot find value `y`\n\
+             [justless run-Gm02 · 1.2 KB of 8.0 KB shown · exit 101]\n",
+            "   Compiling app v0.1.0\n".repeat(80)
+        );
+        let pass_run = format!(
+            "{}test result: ok. 12 passed; 0 failed\n\
+             [justless run-Gm03 · 1.1 KB of 7.0 KB shown · exit 0]\n",
+            "   Compiling app v0.1.0\n".repeat(80)
+        );
+        let dup_log = "repeated gemini command output line\n".repeat(80);
+
+        // 1. Classic Gemini (no `id` on either side): parallel `read_file` calls pair FIFO by
+        //    `name`; later `read_file` on same path via `absolute_path` supersedes only `a.rs`
+        //    even inside `--keep 6`, and earlier duplicate retires too.
+        let original = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {"path": "src/a.rs"}}},
+                    {"functionCall": {"name": "read_file", "args": {"path": "src/b.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"content": a_v1}}},
+                    {"functionResponse": {"name": "read_file", "response": {"content": b_v1}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "run_shell_command", "args": {"command": "echo status"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "run_shell_command", "response": {"output": dup_log}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {"absolute_path": "./src//a.rs"}}},
+                    {"functionCall": {"name": "run_shell_command", "args": {"command": "echo status"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"content": a_v2}}},
+                    {"functionResponse": {"name": "run_shell_command", "response": {"output": dup_log}}}
+                ]}
+            ]
+        });
+
+        let mut masked = original.clone();
+        let (changed, saved) = mask_request(&ws, &mut masked, None, &default_opts(6)).unwrap();
+        assert_eq!(changed, 2);
+        assert!(saved > 4_000, "saved={saved}");
+
+        let stub_a = masked["contents"][1]["parts"][0]["functionResponse"]["response"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            stub_a.starts_with(PREFIX) && stub_a.contains(" · superseded Read src/a.rs]"),
+            "unexpected superseded stub: {stub_a}"
+        );
+        assert_eq!(
+            masked["contents"][1]["parts"][1]["functionResponse"]["response"]["content"],
+            json!(b_v1),
+            "different file b.rs must stay verbatim"
+        );
+        let stub_dup = &masked["contents"][3]["parts"][0]["functionResponse"]["response"]["output"];
+        assert!(marker(stub_dup).is_some(), "earlier duplicate must retire");
+        assert_eq!(
+            masked["contents"][5]["parts"][0]["functionResponse"]["response"]["content"],
+            json!(a_v2),
+            "latest read of a.rs stays verbatim"
+        );
+        assert_eq!(
+            masked["contents"][5]["parts"][1]["functionResponse"]["response"]["output"],
+            json!(dup_log),
+            "latest duplicate stays verbatim"
+        );
+
+        let mut restored = masked.clone();
+        let mut restore_opts = default_opts(6);
+        restore_opts.restore = true;
+        mask_request(&ws, &mut restored, None, &restore_opts).unwrap();
+        assert_eq!(restored, original);
+
+        // 2. Real Gemini CLI shape (`functionCall` has no `id`, `functionResponse` has `id`):
+        //    failing `run_shell_command` followed by passing one supersedes the failing run,
+        //    while two failing runs (`exitCode: 1` then `exitCode: 2`) do not supersede.
+        let mut two_fails = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "run_shell_command", "args": {"command": "cargo test", "dir_path": "crates/app"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "run_shell_command-1001", "name": "run_shell_command", "response": {"output": fail_run, "exitCode": 1}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "run_shell_command", "args": {"command": "cargo test", "dir_path": "./crates/app/"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "run_shell_command-1002", "name": "run_shell_command", "response": {"output": fail_run_2, "exitCode": 2}}}
+                ]}
+            ]
+        });
+        assert_eq!(
+            mask_request(&ws, &mut two_fails, None, &default_opts(5))
+                .unwrap()
+                .0,
+            0,
+            "a later nonzero-exit run must not supersede an earlier failing run"
+        );
+
+        let mut fail_then_pass = two_fails.clone();
+        fail_then_pass["contents"].as_array_mut().unwrap().extend([
+            json!({"role": "model", "parts": [
+                {"functionCall": {"name": "run_shell_command", "args": {"command": "cargo   test", "dir_path": "crates/app"}}}
+            ]}),
+            json!({"role": "user", "parts": [
+                {"functionResponse": {"id": "run_shell_command-1003", "name": "run_shell_command", "response": {"output": pass_run, "exitCode": 0}}}
+            ]}),
+        ]);
+        let fail_then_pass_orig = fail_then_pass.clone();
+        let (changed, _) = mask_request(&ws, &mut fail_then_pass, None, &default_opts(5)).unwrap();
+        assert_eq!(changed, 2);
+        let s0 =
+            fail_then_pass["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap();
+        assert!(
+            s0.contains(" · superseded run-Gm01 · exit 101 · error[E0308]"),
+            "{s0}"
+        );
+        assert_eq!(
+            fail_then_pass["contents"][1]["parts"][0]["functionResponse"]["response"]["exitCode"],
+            json!(1)
+        );
+        assert_eq!(
+            fail_then_pass["contents"][5]["parts"][0]["functionResponse"]["response"]["output"],
+            json!(pass_run)
+        );
+        let mut restored_run = fail_then_pass.clone();
+        mask_request(&ws, &mut restored_run, None, &restore_opts).unwrap();
+        assert_eq!(restored_run, fail_then_pass_orig);
+
+        // 3. Explicit IDs pair accurately even when functionResponses arrive out of order.
+        let mut out_of_order = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "id_a", "name": "read_file", "args": {"path": "src/a.rs"}}},
+                    {"functionCall": {"id": "id_b", "name": "read_file", "args": {"path": "src/b.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "id_b", "name": "read_file", "response": {"output": b_v1}}},
+                    {"functionResponse": {"id": "id_a", "name": "read_file", "response": {"output": a_v1}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "id_a2", "name": "read_file", "args": {"path": "src/a.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "id_a2", "name": "read_file", "response": {"output": a_v2}}}
+                ]}
+            ]
+        });
+        let (changed, _) = mask_request(&ws, &mut out_of_order, None, &default_opts(5)).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            out_of_order["contents"][1]["parts"][0]["functionResponse"]["response"]["output"],
+            json!(b_v1),
+            "id_b (b.rs) must not be superseded"
+        );
+        let retired_a =
+            out_of_order["contents"][1]["parts"][1]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap();
+        assert!(
+            retired_a.contains(" · superseded Read src/a.rs]"),
+            "{retired_a}"
+        );
+    }
+
+    #[test]
+    fn gemini_errors_pins_keep_tool_trigger_bytes_multimodal_and_reasoning_safety() {
+        let (_dir, ws) = test_workspace();
+        let big = "payload line for gemini guard checks\n".repeat(80);
+        let err_msg = "fatal: permission denied reading file\n".repeat(60);
+
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "e1", "name": "read_file", "args": {"path": "secret.key"}}},
+                    {"functionCall": {"id": "e2", "name": "api_call", "args": {}}},
+                    {"functionCall": {"id": "e3", "name": "run_shell_command", "args": {"command": "false"}}},
+                    {"functionCall": {"id": "e4", "name": "run_shell_command", "args": {"command": "false"}}},
+                    {"functionCall": {"id": "ok_null_err", "name": "run_shell_command", "args": {"command": "echo ok"}}},
+                    {"functionCall": {"id": "pinned_id", "name": "read_file", "args": {"path": "keep.rs"}}},
+                    {"functionCall": {"id": "kept_tool_id", "name": "search_file_content", "args": {"pattern": "foo"}}},
+                    {"functionCall": {"id": "img_id", "name": "screenshot", "args": {}}},
+                    {"functionCall": {"id": "cc_id", "name": "cached_read", "args": {}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "e1", "name": "read_file", "response": {"error": err_msg}}},
+                    {"functionResponse": {"id": "e2", "name": "api_call", "response": {"error": {"code": 500, "detail": big}}}},
+                    {"functionResponse": {"id": "e3", "name": "run_shell_command", "isError": true, "response": {"output": big}}},
+                    {"functionResponse": {"id": "e4", "name": "run_shell_command", "response": {"output": big, "is_error": true}}},
+                    {"functionResponse": {"id": "ok_null_err", "name": "run_shell_command", "response": {"output": big, "error": null}}},
+                    {"functionResponse": {"id": "pinned_id", "name": "read_file", "response": {"output": big}}},
+                    {"functionResponse": {"id": "kept_tool_id", "name": "search_file_content", "response": {"output": big}}},
+                    {"functionResponse": {"id": "img_id", "name": "screenshot", "response": {"mimeType": "image/png", "data": big}}},
+                    {"functionResponse": {"id": "cc_id", "name": "cached_read", "response": {"output": big, "cache_control": {"type": "ephemeral"}}}}
+                ]}
+            ]
+        });
+
+        // With --pin pinned_id and --keep-tool search_file_content and keep=0, ONLY ok_null_err retires!
+        let mut masked = req.clone();
+        let opts = MaskOptions {
+            keep: 0,
+            minimum: 1024,
+            trigger: 0,
+            restore: false,
+            pins: vec!["pinned_id"],
+            keep_tools: vec!["search_file_content"],
+        };
+        let (changed, _) = mask_request(&ws, &mut masked, None, &opts).unwrap();
+        assert_eq!(changed, 1);
+        for protected_idx in [0, 1, 2, 3, 5, 6, 7, 8] {
+            assert_eq!(
+                masked["contents"][1]["parts"][protected_idx],
+                req["contents"][1]["parts"][protected_idx],
+                "part {protected_idx} must stay untouched"
+            );
+        }
+        let retired = &masked["contents"][1]["parts"][4]["functionResponse"]["response"];
+        assert!(marker(&retired["output"]).is_some());
+        assert_eq!(retired["error"], Value::Null);
+
+        // --trigger-bytes gates retirement when eligible bytes are below threshold.
+        let mut triggered = req.clone();
+        let high_trigger = MaskOptions {
+            keep: 0,
+            minimum: 1024,
+            trigger: 100_000,
+            restore: false,
+            pins: Vec::new(),
+            keep_tools: Vec::new(),
+        };
+        assert_eq!(
+            mask_request(&ws, &mut triggered, None, &high_trigger)
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(triggered, req);
+
+        // Gemini reasoning safety in `held()` / `reasoning_present()`:
+        let plain_gemini = json!({
+            "contents": [
+                {"role": "model", "parts": [{"text": "calling tool"}, {"thought": false, "text": "x"}, {"thoughtSignature": "", "functionCall": {"name": "a", "args": {}}}]}
+            ]
+        });
+        assert_eq!(held(&plain_gemini, None), None);
+
+        let thought_part = json!({
+            "contents": [
+                {"role": "model", "parts": [{"thought": true, "text": "reasoning step"}]}
+            ]
+        });
+        assert_eq!(held(&thought_part, None), Some("reasoning-present"));
+        assert_eq!(held(&thought_part, Some("gemini-2.5-pro")), None);
+
+        let thought_sig = json!({
+            "contents": [
+                {"role": "model", "parts": [{"thoughtSignature": "sig_01", "functionCall": {"name": "read_file", "args": {}}}]}
+            ]
+        });
+        assert_eq!(held(&thought_sig, None), Some("reasoning-present"));
+        assert_eq!(held(&thought_sig, Some("gemini-2.5-flash")), None);
+        assert_eq!(
+            held(&thought_sig, Some("claude-opus-5-5")),
+            Some("preserved-thinking")
+        );
+
+        let thought_sig_snake = json!({
+            "model": "gemini-2.5-pro",
+            "contents": [
+                {"role": "model", "parts": [{"thought_signature": "sig_02", "function_call": {"name": "read_file", "args": {}}}]}
+            ]
+        });
+        assert_eq!(held(&thought_sig_snake, None), None);
+
+        // Plain Gemini contents without tool calls succeed with 0 changes; missing payload errors cleanly.
+        let mut plain_chat = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
+        assert_eq!(
+            mask_request(&ws, &mut plain_chat, None, &default_opts(1)).unwrap(),
+            (0, 0)
+        );
+        let err = mask_request(&ws, &mut json!({}), None, &default_opts(1)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected a request with messages, input, or contents"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn gemini_recall_recovers_archived_string_and_object_observations_verbatim() {
+        let (_dir, ws) = test_workspace();
+        // A string that happens to contain JSON text must still recall and restore as a string!
+        let json_as_string = format!(
+            "{{\"note\":\"literal json string\",\"padding\":\"{}\"}}\nline2\nneedle line 3\n",
+            "x".repeat(1200)
+        );
+        let structured_obj = json!({
+            "rows": (0..40).map(|i| json!({"id": i, "label": format!("row-{i}")})).collect::<Vec<_>>(),
+            "total": 40
+        });
+        let blocks_val = json!([
+            {"type": "text", "text": "block one\n".repeat(80)},
+            {"type": "text", "text": "block two\n".repeat(80)}
+        ]);
+
+        let original = json!({
+            "contents": [
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "r_str", "name": "fetch", "response": {"output": json_as_string}}},
+                    {"functionResponse": {"id": "r_obj", "name": "query", "response": structured_obj}},
+                    {"functionResponse": {"id": "r_blk", "name": "mcp_read", "response": {"content": blocks_val}}}
+                ]}
+            ]
+        });
+
+        let mut masked = original.clone();
+        let (changed, _) = mask_request(&ws, &mut masked, None, &default_opts(0)).unwrap();
+        assert_eq!(changed, 3);
+
+        // 1. String containing JSON recalls as exact text, supports --grep / --from..--to, and --json.
+        let str_id =
+            marker(&masked["contents"][0]["parts"][0]["functionResponse"]["response"]["output"])
+                .expect("string marker");
+        let str_val = recover(&ws, str_id).unwrap();
+        assert!(str_val.is_string());
+        let mut buf = Vec::new();
+        write_recalled_value(&str_val, false, &whole_selection(), &mut buf).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), json_as_string);
+
+        let mut grep_buf = Vec::new();
+        let grep_sel = Selection {
+            from: 1,
+            to: usize::MAX,
+            grep: Some("needle"),
+            limit: 10,
+        };
+        write_recalled_value(&str_val, false, &grep_sel, &mut grep_buf).unwrap();
+        assert_eq!(String::from_utf8(grep_buf).unwrap(), "3: needle line 3\n");
+
+        // 2. Structured object recalls verbatim JSON in both default and --json mode, and rejects --grep.
+        let obj_id =
+            marker(&masked["contents"][0]["parts"][1]["functionResponse"]["response"]["output"])
+                .expect("object marker");
+        let obj_val = recover(&ws, obj_id).unwrap();
+        assert_eq!(obj_val, structured_obj);
+        for as_json in [false, true] {
+            let mut obj_buf = Vec::new();
+            write_recalled_value(&obj_val, as_json, &whole_selection(), &mut obj_buf).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&obj_buf).unwrap(),
+                structured_obj
+            );
+        }
+        assert!(write_recalled_value(&obj_val, false, &grep_sel, &mut Vec::new()).is_err());
+
+        // 3. Text-block array inside response.content recalls concatenated plain text and exact JSON.
+        let blk_id =
+            marker(&masked["contents"][0]["parts"][2]["functionResponse"]["response"]["content"])
+                .expect("blocks marker");
+        let blk_val = recover(&ws, blk_id).unwrap();
+        let mut blk_buf = Vec::new();
+        write_recalled_value(&blk_val, false, &whole_selection(), &mut blk_buf).unwrap();
+        assert_eq!(
+            String::from_utf8(blk_buf).unwrap(),
+            format!("{}{}", "block one\n".repeat(80), "block two\n".repeat(80))
+        );
+        let mut blk_json_buf = Vec::new();
+        write_recalled_value(&blk_val, true, &whole_selection(), &mut blk_json_buf).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&blk_json_buf).unwrap(),
+            blocks_val
+        );
+
+        // Full restore reproduces all three shapes (string-containing-JSON, structured object, text blocks) byte-exact.
+        let mut restored = masked.clone();
+        let mut restore_opts = default_opts(0);
+        restore_opts.restore = true;
+        mask_request(&ws, &mut restored, None, &restore_opts).unwrap();
+        assert_eq!(restored, original);
     }
 }
