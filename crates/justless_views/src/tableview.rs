@@ -2747,25 +2747,27 @@ fn parse_mysql_record_header(trimmed: &str) -> Option<usize> {
 }
 
 /// Parse one `mysql \G` field line (`   key: value` or `   key:` for empty value).
+/// Returns `(key, value, colon_col)` where `colon_col` is the character column of `:`.
 /// Requires either end-of-line or an ASCII space right after `:` so URLs, ISO
 /// timestamps, or prose with `:` never masquerade as field definitions.
-fn parse_mysql_vertical_field(line: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
+fn parse_mysql_vertical_field(line: &str) -> Option<(Cow<'_, str>, Cow<'_, str>, usize)> {
     let (raw_key, raw_rest) = line.split_once(':')?;
     if !raw_rest.is_empty() && !raw_rest.starts_with(' ') {
         return None;
     }
-    if raw_key.contains('\t') {
+    if raw_key.contains('\t') || raw_key.ends_with(' ') {
         return None;
     }
-    let key = raw_key.trim_matches(' ');
+    let key = raw_key.trim_start_matches(' ');
     if !is_valid_vertical_key(key) {
         return None;
     }
+    let colon_col = raw_key.chars().count();
     let val = raw_rest
         .strip_prefix(' ')
         .unwrap_or(raw_rest)
         .trim_matches(' ');
-    Some((Cow::Borrowed(key), Cow::Borrowed(val)))
+    Some((Cow::Borrowed(key), Cow::Borrowed(val), colon_col))
 }
 
 fn parse_mysql_vertical<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>> {
@@ -2805,6 +2807,7 @@ fn parse_mysql_vertical<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>>
     let mut cur_end_line = cur_start_line;
     let mut cur_keys: Vec<Cow<'a, str>> = Vec::new();
     let mut cur_vals: Vec<Cow<'a, str>> = Vec::new();
+    let mut expected_colon_col: Option<usize> = None;
     let mut expected_rec_no = 1usize;
     let mut in_record = true;
     idx += 1;
@@ -2863,18 +2866,34 @@ fn parse_mysql_vertical<'a>(lines: &[SourceLine<'a>]) -> Option<ParsedTable<'a>>
             continue;
         }
 
-        if is_valid_footer_line(raw)
-            && !cur_keys.is_empty()
-            && (headers.is_empty() || cur_keys.len() == headers.len())
-        {
+        // Once all columns of a subsequent record are parsed, accept any trailing
+        // table footer (including `Time: ...` / `Total: ...`) before treating the
+        // line as a field.
+        if !headers.is_empty() && cur_keys.len() == headers.len() && is_valid_footer_line(raw) {
             break;
         }
 
-        let (k, v) = parse_mysql_vertical_field(trim_horizontal_end(raw))?;
-        cur_keys.push(k);
-        cur_vals.push(v);
-        cur_end_line = lines[idx].line_no;
-        idx += 1;
+        // Check colon-aligned `parse_mysql_vertical_field` BEFORE footer detection
+        // during Record 1 (and mid-record) so columns like `   Time: 0` in
+        // `SHOW PROCESSLIST\G`, `Total`, `Rows`, `Count`, or `Elapsed` never abort
+        // Record 1 early, while misaligned multi-line `key: val` continuations fail
+        // closed instead of inventing fake columns.
+        if let Some((k, v, colon_col)) = parse_mysql_vertical_field(trim_horizontal_end(raw))
+            && expected_colon_col.is_none_or(|col| col == colon_col)
+        {
+            expected_colon_col.get_or_insert(colon_col);
+            cur_keys.push(k);
+            cur_vals.push(v);
+            cur_end_line = lines[idx].line_no;
+            idx += 1;
+            continue;
+        }
+
+        if headers.is_empty() && !cur_keys.is_empty() && is_valid_footer_line(raw) {
+            break;
+        }
+
+        return None;
     }
 
     if in_record {
@@ -5082,16 +5101,16 @@ worker-1 | 2026-11-25T10:00:06Z INFO job 42 done
             } else {
                 format!("user-{i:04}@acme.example.com")
             };
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "*************************** {i}. row ***************************\n\
-                       id: {i}\n\
-                   region: eu-west-1\n\
-                      env: production\n\
-                   status: {status}\n\
-                    email: {email}\n\
-                 last_error: {last_error}\n"
+                "*************************** {i}. row ***************************"
             );
+            let _ = writeln!(out, "{:>10}: {i}", "id");
+            let _ = writeln!(out, "{:>10}: eu-west-1", "region");
+            let _ = writeln!(out, "{:>10}: production", "env");
+            let _ = writeln!(out, "{:>10}: {status}", "status");
+            let _ = writeln!(out, "{:>10}: {email}", "email");
+            let _ = writeln!(out, "{:>10}: {last_error}", "last_error");
         }
         let _ = writeln!(out, "{count} rows in set (0.01 sec)");
         out
@@ -5354,5 +5373,96 @@ status | ok
         assert!(big_t2.len() <= 1_500);
         assert!(big_t2.contains("deadlock detected on relation orders"));
         assert!(big_t2.contains("[stdout:"));
+    }
+
+    #[test]
+    fn mysql_vertical_handles_show_processlist_time_column_and_rejects_misaligned_continuations() {
+        // 1. Real `SHOW PROCESSLIST\G` includes built-in `   Time: 0` right in the middle of Record 1.
+        let mut proc_raw = String::new();
+        for i in 1..=8 {
+            let cmd = if i == 5 { "Query" } else { "Sleep" };
+            let time = if i == 5 { 47 } else { 0 };
+            let state = if i == 5 { "Sending data" } else { "" };
+            let info = if i == 5 {
+                "SELECT * FROM orders WHERE status = 'pending'"
+            } else {
+                "NULL"
+            };
+            let _ = writeln!(
+                proc_raw,
+                "*************************** {i}. row ***************************"
+            );
+            let _ = writeln!(proc_raw, "{:>7}: {}", "Id", 100 + i);
+            let _ = writeln!(proc_raw, "{:>7}: app_user", "User");
+            let _ = writeln!(proc_raw, "{:>7}: 10.0.1.{i}:5432{i}", "Host");
+            let _ = writeln!(proc_raw, "{:>7}: prod_db", "db");
+            let _ = writeln!(proc_raw, "{:>7}: {cmd}", "Command");
+            let _ = writeln!(proc_raw, "{:>7}: {time}", "Time");
+            let _ = writeln!(proc_raw, "{:>7}: {state}", "State");
+            let _ = writeln!(proc_raw, "{:>7}: {info}", "Info");
+        }
+        proc_raw.push_str("8 rows in set (0.00 sec)\n");
+
+        let parsed = parse_table(&proc_raw).expect("SHOW PROCESSLIST\\G should parse");
+        assert_eq!(parsed.kind, TableKind::MysqlVertical);
+        assert_eq!(parsed.rows.len(), 8);
+        assert_eq!(
+            parsed
+                .headers
+                .iter()
+                .map(|h| h.as_ref())
+                .collect::<Vec<_>>(),
+            [
+                "Id", "User", "Host", "db", "Command", "Time", "State", "Info"
+            ]
+        );
+        let compact = format(&proc_raw, 8192).expect("SHOW PROCESSLIST\\G should compact");
+        assert!(compact.contains("User=app_user"), "{compact}");
+        assert!(compact.contains("db=prod_db"), "{compact}");
+        assert!(compact.contains("Command?=Sleep"), "{compact}");
+        assert!(compact.contains("\tTime\t"), "{compact}");
+        assert!(compact.contains("Query\t47\tSending data"), "{compact}");
+        assert!(compact.ends_with("8 rows in set (0.00 sec)\n"), "{compact}");
+        assert_bijective(&proc_raw, &compact);
+
+        // 2. Columns named `Total`, `Rows`, `Count`, `Elapsed`, and `Time` all parse cleanly.
+        let mut metrics_raw = String::new();
+        for i in 1..=6 {
+            let _ = writeln!(
+                metrics_raw,
+                "*************************** {i}. row ***************************"
+            );
+            let _ = writeln!(metrics_raw, "{:>7}: {i}", "Id");
+            let _ = writeln!(metrics_raw, "{:>7}: {}", "Total", i * 10);
+            let _ = writeln!(metrics_raw, "{:>7}: {}", "Rows", i * 2);
+            let _ = writeln!(metrics_raw, "{:>7}: {i}", "Count");
+            let _ = writeln!(metrics_raw, "{:>7}: 12ms", "Elapsed");
+            let _ = writeln!(metrics_raw, "{:>7}: 0", "Time");
+        }
+        metrics_raw.push_str("6 rows in set (0.01 sec)\n");
+        let m_compact = format(&metrics_raw, 8192).expect("footer-like column names should parse");
+        assert!(m_compact.contains("Elapsed=12ms"), "{m_compact}");
+        assert!(m_compact.contains("Time=0"), "{m_compact}");
+        assert_bijective(&metrics_raw, &m_compact);
+
+        // 3. Misaligned multi-line `key: val` continuation repeated identically in EVERY row must
+        //    fail closed (`None`) so Tier 1 never splits a text value into fake columns!
+        let mut misaligned = String::new();
+        for i in 1..=6 {
+            let _ = writeln!(
+                misaligned,
+                "*************************** {i}. row ***************************"
+            );
+            let _ = writeln!(misaligned, "{:>10}: {i}", "id");
+            let _ = writeln!(misaligned, "{:>10}: Request failed", "message");
+            let _ = writeln!(misaligned, "note: retry later");
+            let _ = writeln!(misaligned, "{:>10}: ok", "status");
+        }
+        misaligned.push_str("6 rows in set (0.00 sec)\n");
+        assert!(
+            parse_table(&misaligned).is_none(),
+            "misaligned multi-line key: val continuation must fail closed"
+        );
+        assert!(format(&misaligned, 8192).is_none());
     }
 }

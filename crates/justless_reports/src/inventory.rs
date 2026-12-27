@@ -3667,6 +3667,36 @@ fn is_tf_refresh_noise(trimmed: &str) -> bool {
         || trimmed.contains(": Preparing import...")
 }
 
+/// Count `{` and `}` outside double-quoted HCL string literals (handling `\"`
+/// and `\\` escapes) and outside `#` comments so an unbalanced `}` or `{`
+/// inside a string attribute value never corrupts Terraform block depth.
+fn count_hcl_braces(line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for b in line.bytes() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'#' => break,
+            b'{' => opens += 1,
+            b'}' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
 /// Format `terraform plan` / `tofu plan` output with risk-first sorting
 /// (`destroy` (`-`) > `replace` (`-/+` / `+/-`) > `update` (`~`) > `create` (`+`)),
 /// folding refresh/read & unchanged-attribute noise cleanly with exact `[stdout:A-B]`
@@ -3800,8 +3830,7 @@ pub fn terraform_plan_diff(text: &str, max_bytes: usize) -> Option<String> {
             {
                 res.symbol = "+/-";
             }
-            let opens = trimmed.bytes().filter(|&b| b == b'{').count();
-            let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+            let (opens, closes) = count_hcl_braces(trimmed);
             let prev_depth = res.depth;
             res.depth = res.depth.saturating_add(opens).saturating_sub(closes);
 
@@ -4090,6 +4119,9 @@ pub fn pulumi_preview_diff(text: &str, max_bytes: usize) -> Option<String> {
     let mut unchanged_first = usize::MAX;
     let mut unchanged_last = 0usize;
     let mut diag_lines: Vec<(String, usize)> = Vec::new();
+    let mut diag_overflow = 0usize;
+    let mut diag_overflow_first = usize::MAX;
+    let mut diag_overflow_last = 0usize;
     let mut output_lines: Vec<(String, usize)> = Vec::new();
     let mut resources_summary: Vec<String> = Vec::new();
     let mut res_first = usize::MAX;
@@ -4148,6 +4180,10 @@ pub fn pulumi_preview_diff(text: &str, max_bytes: usize) -> Option<String> {
             Section::Diagnostics => {
                 if diag_lines.len() < 12 {
                     diag_lines.push((trimmed.to_owned(), line_no));
+                } else {
+                    diag_overflow += 1;
+                    diag_overflow_first = diag_overflow_first.min(line_no);
+                    diag_overflow_last = diag_overflow_last.max(line_no);
                 }
             }
             Section::Tree => {
@@ -4319,10 +4355,21 @@ pub fn pulumi_preview_diff(text: &str, max_bytes: usize) -> Option<String> {
     let mut footers = String::new();
     if !diag_lines.is_empty() {
         let first = diag_lines.iter().map(|(_, l)| *l).min().unwrap_or(1);
-        let last = diag_lines.iter().map(|(_, l)| *l).max().unwrap_or(first);
+        let last = if diag_overflow > 0 {
+            diag_overflow_last
+        } else {
+            diag_lines.iter().map(|(_, l)| *l).max().unwrap_or(first)
+        };
         let _ = writeln!(footers, "Diagnostics {}:", stdout_tag(first, last));
         for (dl, _) in &diag_lines {
             let _ = writeln!(footers, "  {dl}");
+        }
+        if diag_overflow > 0 {
+            let _ = writeln!(
+                footers,
+                "  +{diag_overflow} more diagnostic(s) {}",
+                stdout_tag(diag_overflow_first, diag_overflow_last)
+            );
         }
     }
     for (ol, ln) in output_lines.iter().take(6) {
@@ -6058,5 +6105,87 @@ mod tests {
             "{diff_out}"
         );
         assert!(pulumi_preview_diff("{\"steps\":[]}\n", 4096).is_none());
+    }
+
+    #[test]
+    fn terraform_plan_diff_ignores_braces_inside_quoted_strings_and_escapes() {
+        let mut raw = String::new();
+        for i in 1..=15 {
+            raw.push_str(&format!(
+                "aws_subnet.private[{i}]: Refreshing state... [id=subnet-000{i:02}]\n"
+            ));
+        }
+        raw.push_str(concat!(
+            "\nTerraform will perform the following actions:\n\n",
+            "  # aws_db_instance.primary must be replaced\n",
+            "+/- resource \"aws_db_instance\" \"primary\" {\n",
+            "      ~ description    = \"unbalanced } brace\" -> \"escaped \\\"}\" # comment }\n",
+            "      ~ engine_version = \"15.4\" -> \"16.1\" # forces replacement\n",
+            "      ~ master_pass    = (sensitive value)\n",
+            "        allocated_gb   = 200\n",
+            "    }\n\n",
+            "Plan: 1 to add, 0 to change, 1 to destroy.\n",
+        ));
+
+        let out = terraform_plan_diff(&raw, 4096).expect("terraform_plan_diff compacted");
+        assert!(
+            out.contains("forces replace: engine_version"),
+            "unbalanced `}}` inside string must not end resource before `# forces replacement`:\n{out}"
+        );
+        assert!(
+            out.contains("master_pass=(sensitive value)"),
+            "unbalanced `}}` inside string must not end resource before `(sensitive value)`:\n{out}"
+        );
+        assert!(
+            out.contains("[stdout:19-25]"),
+            "resource span must cover through closing brace on line 25:\n{out}"
+        );
+    }
+
+    #[test]
+    fn pulumi_preview_diff_reports_diagnostic_overflow_count_instead_of_dropping() {
+        let mut raw = String::from(concat!(
+            "Previewing update (prod):\n\n",
+            "     Type                              Name              Plan       Info\n",
+            "     pulumi:pulumi:Stack               infra-prod\n",
+        ));
+        for i in 1..=25 {
+            raw.push_str(&format!(
+                "     ├─ aws:ec2:Subnet                 subnet-{i:02}\n"
+            ));
+        }
+        raw.push_str(concat!(
+            " -   └─ aws:ec2:Instance               legacy-worker     delete\n\n",
+            "Diagnostics:\n",
+        ));
+        // 16 diagnostic lines (> 12 cap): 12 kept + 4 overflowed.
+        for i in 1..=16 {
+            raw.push_str(&format!(
+                "  aws:ec2:Instance (worker-{i:02}): warning: deprecated instance type\n"
+            ));
+        }
+        raw.push_str(concat!(
+            "\nResources:\n",
+            "    - 1 to delete\n",
+            "    1 change. 26 unchanged\n",
+        ));
+
+        let out = pulumi_preview_diff(&raw, 4096).expect("pulumi preview compacted");
+        assert!(
+            out.contains("worker-12"),
+            "first 12 diagnostics should be shown:\n{out}"
+        );
+        assert!(
+            !out.contains("worker-13"),
+            "13th diagnostic should be folded into overflow:\n{out}"
+        );
+        assert!(
+            out.contains("+4 more diagnostic(s) [stdout:45-48]"),
+            "must report exact overflow diagnostic count and stdout line range:\n{out}"
+        );
+        assert!(
+            out.contains("Diagnostics [stdout:33-48]:"),
+            "Diagnostics header span must cover all 16 diagnostic lines:\n{out}"
+        );
     }
 }

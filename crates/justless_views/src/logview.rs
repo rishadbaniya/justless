@@ -5030,7 +5030,17 @@ fn split_date_time(ts: &str) -> Option<(&str, &str)> {
     let idx = ts.rfind(' ')?;
     let date = ts[..idx].trim();
     let time = ts[idx + 1..].trim();
-    if time.len() >= 8 && time.as_bytes()[2] == b':' && time.as_bytes()[5] == b':' {
+    let b = time.as_bytes();
+    if b.len() >= 8
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5] == b':'
+        && b[6].is_ascii_digit()
+        && b[7].is_ascii_digit()
+    {
         Some((date, &time[..8]))
     } else {
         None
@@ -7494,5 +7504,21 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("×5000 INFO leaderelection.go:<num>] successfully renewed lease kube-system/controller-manager"), "{out}");
+    }
+
+    #[test]
+    fn split_date_time_rejects_multibyte_utf8_time_without_panicking() {
+        assert_eq!(
+            split_date_time("2026-11-25 10:00:01"),
+            Some(("2026-11-25", "10:00:01"))
+        );
+        assert_eq!(
+            split_date_time("Nov 25 12:34:56.789"),
+            Some(("Nov 25", "12:34:56"))
+        );
+        // Byte 8 falls inside the 2-byte UTF-8 sequence `é` (`0xC3 0xA9`).
+        assert_eq!(split_date_time("2026-11-25 12:34:5é"), None);
+        assert_eq!(split_date_time("2026-11-25 12:34:é5"), None);
+        assert_eq!(split_date_time("Nov 25 ab:cd:ef"), None);
     }
 }

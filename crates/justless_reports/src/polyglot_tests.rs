@@ -1148,13 +1148,13 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
     let same_stream = group.iter().all(|f| f.stream == head.stream);
     let min_start = group.iter().map(|f| f.start).min().unwrap_or(head.start);
     let max_end = group.iter().map(|f| f.end).max().unwrap_or(head.end);
+    let (span_start, span_end) = if same_stream {
+        (min_start, max_end)
+    } else {
+        (head.start, head.end)
+    };
 
     if let Some(stem) = shared_stem {
-        let (span_start, span_end) = if same_stream {
-            (min_start, max_end)
-        } else {
-            (head.start, head.end)
-        };
         let tag = StreamRangeTag(head.stream.name(), span_start, span_end);
         if shown_cause.is_empty() {
             let _ = writeln!(out, "{} test(s): {stem} {tag}", group.len());
@@ -1201,7 +1201,7 @@ fn render_group(out: &mut String, group: &[&RawFailure], level: RenderLevel) {
             group.len(),
             head.test,
             group.len() - 1,
-            StreamRangeTag(head.stream.name(), min_start, max_end)
+            StreamRangeTag(head.stream.name(), span_start, span_end)
         );
         return;
     }
@@ -4129,6 +4129,12 @@ fn observe_ctest_detail(
     }
 }
 
+fn is_ctest_test_header(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("test ")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl CtestScan {
     fn observe(&mut self, line: &str, n: usize, stream: Stream) {
         let trimmed = line.trim();
@@ -4155,7 +4161,7 @@ impl CtestScan {
             || trimmed.starts_with("Updating test list for fixtures")
             || trimmed.starts_with("Added ")
             || trimmed.starts_with("Checking test dependency graph")
-            || trimmed.starts_with("test ")
+            || is_ctest_test_header(trimmed)
         {
             self.open = None;
             if trimmed == "Errors while running CTest" && stream == Stream::Stderr {
@@ -4421,7 +4427,9 @@ impl MixScan {
         {
             self.open = None;
             self.saw_total = true;
-            self.reported_failures = cap[2].parse::<usize>().unwrap_or(0);
+            self.reported_failures = self
+                .reported_failures
+                .saturating_add(cap[2].parse::<usize>().unwrap_or(0));
             self.totals.push(short(trimmed, 220));
             return;
         }
@@ -10186,5 +10194,145 @@ FAILED: Build did NOT complete successfully\n";
             );
         }
         assert!(dart_rep.text.len() < dart_out.len(), "{}", dart_rep.text);
+    }
+
+    #[test]
+    fn render_group_headlines_guards_cross_stream_line_ranges() {
+        let mut f1 = RawFailure::new("tests/alpha.rs::case_one".to_owned(), Stream::Stdout, 10);
+        f1.end = 15;
+        f1.error = "connection refused".to_owned();
+        let mut f2 = RawFailure::new("tests/beta.rs::case_two".to_owned(), Stream::Stderr, 200);
+        f2.end = 210;
+        f2.error = "connection refused".to_owned();
+
+        // Cross-stream group at Headlines level must emit head's own span (`[stdout:10-15]`),
+        // never an out-of-range `[stdout:10-210]`.
+        let mut cross_out = String::new();
+        render_group(&mut cross_out, &[&f1, &f2], RenderLevel::Headlines);
+        assert!(
+            cross_out.contains("[stdout:10-15]"),
+            "cross-stream headline must keep head span:\n{cross_out}"
+        );
+        assert!(
+            !cross_out.contains("[stdout:10-210]"),
+            "cross-stream headline must not leak stderr end line into stdout tag:\n{cross_out}"
+        );
+
+        // Same-stream group still spans `[stdout:10-210]`.
+        let mut f3 = RawFailure::new("tests/gamma.rs::case_three".to_owned(), Stream::Stdout, 200);
+        f3.end = 210;
+        f3.error = "connection refused".to_owned();
+        let mut same_out = String::new();
+        render_group(&mut same_out, &[&f1, &f3], RenderLevel::Headlines);
+        assert!(
+            same_out.contains("[stdout:10-210]"),
+            "same-stream headline should cover full range:\n{same_out}"
+        );
+    }
+
+    #[test]
+    fn mix_scan_sums_umbrella_child_app_failures_without_overwriting() {
+        // 1. Umbrella run: app A has 1 failure, app B has 0 failures -> total is 1 (not overwritten to 0).
+        let mut umbrella_ok = String::from("==> billing\n");
+        for _ in 0..8 {
+            umbrella_ok.push_str("........................................\n");
+        }
+        umbrella_ok.push_str(concat!(
+            "\n  1) test charges card (Billing.ChargeTest)\n",
+            "     test/billing/charge_test.exs:14\n",
+            "     Assertion with == failed\n",
+            "     code:  assert Charge.run(10) == :ok\n",
+            "     left:  :error\n",
+            "     right: :ok\n",
+            "Finished in 0.4 seconds\n",
+            "120 tests, 1 failure\n\n",
+            "==> web\n",
+        ));
+        for _ in 0..8 {
+            umbrella_ok.push_str("........................................\n");
+        }
+        umbrella_ok.push_str("Finished in 0.2 seconds\n80 tests, 0 failures\n");
+
+        let rep = format(Runner::Mix, &umbrella_ok, "", Some(2), DEFAULT_BUDGET)
+            .expect("umbrella run with app B clean should not be rejected as contradictory");
+        assert_eq!(rep.items.len(), 1, "{:#?}", rep.items);
+        assert!(rep.text.contains("test charges card (Billing.ChargeTest)"));
+        assert_valid_pointers(&rep, &umbrella_ok, "");
+
+        // 2. Umbrella run: app A reports 2 failures (only 1 parsed) + app B reports 1 failure (1 parsed).
+        //    Summing gives reported_failures = 3 > 2 parsed -> must fail closed (`None`) instead of
+        //    silently dropping app A's unparsed failure!
+        let mut umbrella_unparsed = String::from("==> billing\n");
+        for _ in 0..8 {
+            umbrella_unparsed.push_str("........................................\n");
+        }
+        umbrella_unparsed.push_str(concat!(
+            "\n  1) test charges card (Billing.ChargeTest)\n",
+            "     test/billing/charge_test.exs:14\n",
+            "     Assertion with == failed\n",
+            "Finished in 0.4 seconds\n",
+            "120 tests, 2 failures\n\n",
+            "==> web\n",
+            "\n  1) test renders home (Web.PageTest)\n",
+            "     test/web/page_test.exs:9\n",
+            "     Assertion with == failed\n",
+            "Finished in 0.2 seconds\n",
+            "80 tests, 1 failure\n",
+        ));
+        assert!(
+            format(Runner::Mix, &umbrella_unparsed, "", Some(2), DEFAULT_BUDGET).is_none(),
+            "umbrella run with unparsed failure in app A must fail closed when summing child app failures"
+        );
+    }
+
+    #[test]
+    fn ctest_scan_does_not_close_output_on_failure_block_on_diagnostic_starting_with_test_space() {
+        let mut ctest_out = String::from("Test project /repo/build\n");
+        for i in 1..=16 {
+            let tag = format!("#{i}");
+            ctest_out.push_str(&format!(
+                "test {i}\n\
+                       Start {i:>2}: test_ok_{i:02}\n\
+                 {i:>2}/17 Test {tag:>3}: test_ok_{i:02} ........................   Passed    0.01 sec\n"
+            ));
+        }
+        ctest_out.push_str(concat!(
+            "test 17\n",
+            "      Start 17: helper_suite\n",
+            "17/17 Test #17: helper_suite ......................***Failed    0.05 sec\n",
+            "test helper failed: bad token in fixture\n",
+            "/repo/tests/helper_test.cpp:73: Failure\n",
+            "Expected: 200\n",
+            "Actual: 500\n\n",
+            "94% tests passed, 1 tests failed out of 17\n\n",
+            "Total Test time (real) =   0.25 sec\n\n",
+            "The following tests FAILED:\n",
+            "\t 17 - helper_suite (Failed)\n",
+        ));
+        let rep = format(
+            Runner::Ctest,
+            &ctest_out,
+            "Errors while running CTest\n",
+            Some(8),
+            DEFAULT_BUDGET,
+        )
+        .expect("ctest report should compact");
+        assert_eq!(rep.items.len(), 1, "{:#?}", rep.items);
+        assert_valid_pointers(&rep, &ctest_out, "Errors while running CTest\n");
+        for expected in [
+            "helper_suite",
+            "/repo/tests/helper_test.cpp:73: Failure",
+            "Expected: 200",
+            "Actual: 500",
+        ] {
+            assert!(
+                rep.text.contains(expected),
+                "ctest diagnostic after `test helper failed:` must be preserved (`{expected}`):\n{}",
+                rep.text
+            );
+        }
+        assert!(is_ctest_test_header("test 17"));
+        assert!(!is_ctest_test_header("test helper failed: bad token"));
+        assert!(!is_ctest_test_header("test 17 failed"));
     }
 }

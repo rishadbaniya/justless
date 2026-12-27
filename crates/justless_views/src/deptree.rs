@@ -4570,11 +4570,16 @@ fn parse_dotnet_pkg_row(
                 && line.is_char_boundary(alt_col)
                 && line.as_bytes()[alt_col.saturating_sub(1)].is_ascii_whitespace()
             {
-                let res_end_in_line = line.len() - rest_after_resolved.len();
-                if alt_col > res_end_in_line {
-                    let r = line[res_end_in_line..alt_col].trim();
-                    let a = line[alt_col..].trim();
-                    let a_clean = a.strip_suffix("(A)").map_or(a, str::trim_end);
+                let res_end_in_line = gt_pos + 2 + (body.len() - rest_after_resolved.len());
+                let body_end_in_line = gt_pos + 2 + body.len();
+                if alt_col > res_end_in_line && line.is_char_boundary(res_end_in_line) {
+                    let reason_end = alt_col.min(body_end_in_line);
+                    let r = line[res_end_in_line..reason_end].trim();
+                    let a_clean = if alt_col < body_end_in_line {
+                        line[alt_col..body_end_in_line].trim()
+                    } else {
+                        ""
+                    };
                     (
                         (!r.is_empty()).then(|| r.to_owned()),
                         (!a_clean.is_empty()).then(|| a_clean.to_owned()),
@@ -9773,5 +9778,75 @@ my-api v0.2.0
         assert!(df_out.contains("2000 reverse paths"), "{df_out}");
         assert!(df_out.contains("… (+1991 hops)"), "{df_out}");
         assert!(df_out.contains("[stdout:2-4001]"), "{df_out}");
+    }
+
+    #[test]
+    fn dotnet_deprecated_auto_referenced_preserves_full_reason_and_utf8_safety() {
+        // 1. `(A)` row with short spacing before `Reason(s)`: previously `line.len() - rest_after_resolved.len()`
+        //    shifted right by the stripped `"   (A)"` bytes and silently truncated `Critical Bugs`!
+        let dep_raw = concat!(
+            "Project `MyApp` has the following deprecated packages\n",
+            "   [net8.0]:\n",
+            "   Top-level Package      Requested   Resolved   Reason(s)         Alternative\n",
+            "   > Legacy.Alpha         1.0.0       1.0.0      Critical Bugs     Modern.Alpha >= 2.0.0   (A)\n",
+            "   > Legacy.Beta          1.0.0       1.0.0      Legacy                                    (A)\n",
+            "   > Legacy.Utf8          1.0.0       1.0.0      Échec critique    Modern.Utf8 >= 2.0.0    (A)\n",
+        );
+        let hdr = parse_dotnet_table_header(
+            "   Top-level Package      Requested   Resolved   Reason(s)         Alternative",
+        )
+        .expect("header parses");
+
+        let alpha = parse_dotnet_pkg_row(
+            "   > Legacy.Alpha         1.0.0       1.0.0      Critical Bugs     Modern.Alpha >= 2.0.0   (A)",
+            hdr,
+            4,
+        )
+        .expect("alpha row parses");
+        assert!(alpha.auto_referenced);
+        assert_eq!(alpha.deprecation_reason.as_deref(), Some("Critical Bugs"));
+        assert_eq!(alpha.alternative.as_deref(), Some("Modern.Alpha >= 2.0.0"));
+
+        let beta = parse_dotnet_pkg_row(
+            "   > Legacy.Beta          1.0.0       1.0.0      Legacy                                    (A)",
+            hdr,
+            5,
+        )
+        .expect("beta row parses");
+        assert!(beta.auto_referenced);
+        assert_eq!(beta.deprecation_reason.as_deref(), Some("Legacy"));
+        assert_eq!(beta.alternative, None);
+
+        // 2. Direct multibyte UTF-8 panic reproducer: stripping `   (A)` shifts old offset right into
+        //    the middle of `É` (`0xC3 0x89`) immediately after `Resolved`.
+        let utf8_tight = "   > Pkg.Utf8             1.0.0       1.0.0      ÉÉÉÉ              Modern.Utf8 >= 2.0.0 (A)";
+        let utf8_row = parse_dotnet_pkg_row(utf8_tight, hdr, 6).expect("utf8 row parses");
+        assert!(utf8_row.auto_referenced);
+        assert_eq!(utf8_row.deprecation_reason.as_deref(), Some("ÉÉÉÉ"));
+        assert_eq!(
+            utf8_row.alternative.as_deref(),
+            Some("Modern.Utf8 >= 2.0.0")
+        );
+
+        let dep_out = format_words(
+            &["dotnet", "list", "package", "--deprecated"],
+            dep_raw,
+            4000,
+        )
+        .expect("dotnet deprecated with (A) rows should compact");
+        assert!(
+            dep_out
+                .contains("Legacy.Alpha 1.0.0 — Critical Bugs -> Modern.Alpha >= 2.0.0 [stdout:4]"),
+            "{dep_out}"
+        );
+        assert!(
+            dep_out.contains("Legacy.Beta 1.0.0 — Legacy [stdout:5]"),
+            "{dep_out}"
+        );
+        assert!(
+            dep_out
+                .contains("Legacy.Utf8 1.0.0 — Échec critique -> Modern.Utf8 >= 2.0.0 [stdout:6]"),
+            "{dep_out}"
+        );
     }
 }

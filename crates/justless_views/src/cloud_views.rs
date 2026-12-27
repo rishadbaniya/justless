@@ -370,7 +370,9 @@ fn classify_words(words: &[&str]) -> Option<ViewKind> {
                 return None;
             }
             if !all_flag_values_ok(args, &["--format"], false, |fmt| {
-                fmt.len() >= 5 && fmt[..5].eq_ignore_ascii_case("table")
+                fmt.as_bytes()
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"table"))
             }) {
                 return None;
             }
@@ -4860,7 +4862,10 @@ fn is_helm_attention(status: &str) -> bool {
     status.eq_ignore_ascii_case("failed")
         || status.eq_ignore_ascii_case("uninstalling")
         || status.eq_ignore_ascii_case("unknown")
-        || (status.len() >= 8 && status[..8].eq_ignore_ascii_case("pending-"))
+        || status
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"pending-"))
 }
 
 fn format_helm_history_row(row: &HelmHistoryRow<'_>) -> String {
@@ -8101,5 +8106,36 @@ Name               Location    ResourceGroup    ProvisioningState    RunningStat
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn gcloud_format_and_helm_status_handle_multibyte_utf8_without_panicking() {
+        // Byte 5 falls inside multibyte UTF-8 in `gcloud --format`.
+        assert_eq!(
+            kind_tag(&["gcloud", "compute", "instances", "list", "--format", "ééé"]),
+            None
+        );
+        assert_eq!(
+            kind_tag(&["gcloud", "compute", "instances", "list", "--format=abéé"]),
+            None
+        );
+        assert!(
+            kind_tag(&[
+                "gcloud",
+                "compute",
+                "instances",
+                "list",
+                "--format",
+                "table(name,status)"
+            ])
+            .is_some()
+        );
+
+        // Byte 8 falls inside multibyte UTF-8 in `is_helm_attention`.
+        assert!(!is_helm_attention("pendingé"));
+        assert!(!is_helm_attention("aéééé"));
+        assert!(is_helm_attention("pending-upgrade"));
+        assert!(is_helm_attention("PENDING-ROLLBACK"));
+        assert!(is_helm_attention("failed"));
     }
 }
