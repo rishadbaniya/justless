@@ -191,10 +191,53 @@ struct Replays {
     stderr: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+struct MeasuredRecalls {
+    #[serde(default)]
+    range: u64,
+    #[serde(default)]
+    search: u64,
+    #[serde(default)]
+    excerpts: u64,
+}
+
+#[derive(Default, Deserialize)]
 struct Recalls {
     #[serde(default)]
     full: u64,
+    #[serde(default)]
+    range: u64,
+    #[serde(default)]
+    search: u64,
+    #[serde(default)]
+    excerpts: u64,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    measured: MeasuredRecalls,
+}
+
+/// Retrieval signals for one run read from `replays.json` and `recalls.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecallInfo {
+    /// Streams replayed in full (`[stdout, stderr]`).
+    full: [bool; 2],
+    /// Run had heavy targeted retrieval (`>= 4` `search`/`range`/`excerpt` calls,
+    /// or retrieved at least a full `budget` of bytes via targeted excerpts).
+    heavy_excerpt: bool,
+    /// Run had at least one measured `search`/`log --from/--to`/excerpt retrieval.
+    measured_excerpt: bool,
+}
+
+impl RecallInfo {
+    #[cfg(test)]
+    fn from_full(full: [bool; 2]) -> Self {
+        Self {
+            full,
+            heavy_excerpt: false,
+            measured_excerpt: false,
+        }
+    }
 }
 
 fn read_into(path: &Path, buf: &mut Vec<u8>) -> bool {
@@ -204,30 +247,74 @@ fn read_into(path: &Path, buf: &mut Vec<u8>) -> bool {
         .is_ok()
 }
 
-/// Which streams of run `id` under `runs_dir` the agent replayed in full,
-/// reusing `path` and `buf` to avoid per-run allocations. A run replayed before
-/// streams were recorded counts both when `recalls.json` has a full replay.
-fn replayed_in(path: &mut PathBuf, buf: &mut Vec<u8>, id: &str) -> [bool; 2] {
+/// Retrieval signals of run `id` under `runs_dir`, reusing `path` and `buf` to
+/// avoid per-run allocations. Reads `replays.json` for per-stream full replays
+/// and `recalls.json` for legacy full replays plus targeted `search`/`log`
+/// excerpt activity so frequent excerpt digging never causes a false shrink.
+fn recall_in(path: &mut PathBuf, buf: &mut Vec<u8>, id: &str, budget: u64) -> RecallInfo {
     let mut components = Path::new(id).components();
     if !matches!(components.next(), Some(std::path::Component::Normal(_)))
         || components.next().is_some()
     {
-        return [false, false];
+        return RecallInfo::default();
     }
     path.push(id);
     path.push(REPLAYS);
-    if read_into(path, buf) {
-        path.pop();
-        path.pop();
+    let replay_streams = read_into(path, buf).then(|| {
         let replays: Replays = serde_json::from_slice(buf).unwrap_or_default();
-        return [replays.stdout > 0, replays.stderr > 0];
+        [replays.stdout > 0, replays.stderr > 0]
+    });
+    if let Some(full) = replay_streams
+        && full == [true, true]
+    {
+        path.pop();
+        path.pop();
+        return RecallInfo {
+            full,
+            heavy_excerpt: false,
+            measured_excerpt: false,
+        };
     }
     path.set_file_name("recalls.json");
-    let full = read_into(path, buf)
-        && serde_json::from_slice::<Recalls>(buf).is_ok_and(|recalls| recalls.full > 0);
+    let recalls = read_into(path, buf)
+        .then(|| serde_json::from_slice::<Recalls>(buf).ok())
+        .flatten();
     path.pop();
     path.pop();
-    [full, full]
+
+    let full = replay_streams.unwrap_or_else(|| {
+        let any = recalls.as_ref().is_some_and(|r| r.full > 0);
+        [any, any]
+    });
+    let (heavy_excerpt, measured_excerpt) = match recalls {
+        Some(recalls) => {
+            let excerpt_calls = recalls
+                .range
+                .saturating_add(recalls.search)
+                .saturating_add(recalls.excerpts);
+            let measured_calls = recalls
+                .measured
+                .range
+                .saturating_add(recalls.measured.search)
+                .saturating_add(recalls.measured.excerpts);
+            let heavy = excerpt_calls >= 4
+                || (recalls.full == 0 && excerpt_calls > 0 && recalls.bytes >= budget);
+            let measured =
+                measured_calls > 0 || (recalls.full == 0 && excerpt_calls > 0 && recalls.bytes > 0);
+            (heavy, measured)
+        }
+        None => (false, false),
+    };
+    RecallInfo {
+        full,
+        heavy_excerpt,
+        measured_excerpt,
+    }
+}
+
+#[cfg(test)]
+fn replayed_in(path: &mut PathBuf, buf: &mut Vec<u8>, id: &str) -> [bool; 2] {
+    recall_in(path, buf, id, 4096).full
 }
 
 /// Records that `justless log` replayed `stream` (`stdout`, `stderr` or `both`) of
@@ -270,11 +357,23 @@ struct Decision {
     /// were replayed in full where it does.
     over: usize,
     over_reopened: usize,
+    /// Runs over the lowering threshold where the agent ran measured `search` /
+    /// `log` range excerpts (and those with heavy excerpt digging), preventing
+    /// false shrinks without falsely raising the budget.
+    over_excerpts: usize,
+    over_heavy_excerpts: usize,
     /// The runs needed to lower.
     window: usize,
     /// Among the newest runs, those replayed in full only where nothing was
     /// limited, such as a summarized stdout.
     uncounted: usize,
+}
+
+impl Decision {
+    fn blocked_by_excerpts(&self) -> bool {
+        self.over_heavy_excerpts > 0
+            || (self.over > 0 && self.over_excerpts.saturating_mul(4) >= self.over)
+    }
 }
 
 /// The size a run's stream must exceed to count toward lowering the budget at
@@ -294,19 +393,38 @@ fn lowering_threshold(limits: Limits, level: i32) -> u64 {
 /// Decides the next step from the runs made since the last change, newest first.
 /// Raise when at least a quarter of five or more clipped runs were replayed in
 /// full where they were clipped. Lower after `window` runs over the lowering
-/// threshold that nobody replayed in full. Targeted lookups count toward
-/// neither: they mean the preview's line markers led to what was needed. Runs
-/// reported as unchanged, and runs whose preview did not come from this budget,
-/// are left out.
+/// threshold that nobody replayed in full and that did not require frequent or
+/// heavy `search`/`log` excerpt digging. Light targeted lookups do not raise
+/// the budget; heavy or frequent excerpts hold it so it does not shrink falsely.
+/// Runs reported as unchanged, and runs whose preview did not come from this
+/// budget, are left out.
 #[cfg(test)]
 fn decide(
     limits: Limits,
     level: i32,
     window: usize,
     runs: &[Brief],
-    replayed: impl FnMut(&Brief) -> [bool; 2],
+    mut replayed: impl FnMut(&Brief) -> [bool; 2],
 ) -> Decision {
-    decide_inner(limits, level, window, runs, replayed, true)
+    decide_inner(
+        limits,
+        level,
+        window,
+        runs,
+        |run, _| RecallInfo::from_full(replayed(run)),
+        true,
+    )
+}
+
+#[cfg(test)]
+fn decide_recalls(
+    limits: Limits,
+    level: i32,
+    window: usize,
+    runs: &[Brief],
+    recalls: impl FnMut(&Brief, u64) -> RecallInfo,
+) -> Decision {
+    decide_inner(limits, level, window, runs, recalls, true)
 }
 
 fn decide_inner(
@@ -314,7 +432,7 @@ fn decide_inner(
     level: i32,
     window: usize,
     runs: &[Brief],
-    mut replayed: impl FnMut(&Brief) -> [bool; 2],
+    mut recalls: impl FnMut(&Brief, u64) -> RecallInfo,
     need_details: bool,
 ) -> Decision {
     let budget = limits.budget(level) as u64;
@@ -329,7 +447,8 @@ fn decide_inner(
         let here = run.limited(budget, budget);
         let below = run.limited(threshold, budget);
         let count_here = here.contains(&true) && decision.clipped < WINDOW;
-        let check_below = can_lower && (need_details || decision.over_reopened == 0);
+        let check_below = can_lower
+            && (need_details || (decision.over_reopened == 0 && decision.over_heavy_excerpts == 0));
         let count_below = check_below && below.contains(&true) && decision.over < window;
         let recent = need_details && index < WINDOW;
         if !(count_here || count_below || recent) {
@@ -338,7 +457,8 @@ fn decide_inner(
             }
             continue;
         }
-        let replay = replayed(run);
+        let info = recalls(run, budget);
+        let replay = info.full;
         let hit = |limited: [bool; 2]| (limited[0] && replay[0]) || (limited[1] && replay[1]);
         if count_here {
             decision.clipped += 1;
@@ -346,7 +466,12 @@ fn decide_inner(
         }
         if count_below {
             decision.over += 1;
-            decision.over_reopened += usize::from(hit(below));
+            let reopened_below = hit(below);
+            decision.over_reopened += usize::from(reopened_below);
+            if !reopened_below {
+                decision.over_excerpts += usize::from(info.measured_excerpt);
+                decision.over_heavy_excerpts += usize::from(info.heavy_excerpt);
+            }
         }
         if recent && replay.contains(&true) && !hit(here) && !hit(below) {
             decision.uncounted += 1;
@@ -356,7 +481,11 @@ fn decide_inner(
         && limits.budget(level.saturating_add(1)) > budget as usize
     {
         Step::Raise
-    } else if can_lower && decision.over >= window && decision.over_reopened == 0 {
+    } else if can_lower
+        && decision.over >= window
+        && decision.over_reopened == 0
+        && !decision.blocked_by_excerpts()
+    {
         Step::Lower
     } else {
         Step::Hold
@@ -403,53 +532,69 @@ fn key(family: &str, label: &str) -> Option<String> {
 }
 
 /// Whether a key names a runner rather than the work it runs: a shell or
-/// interpreter given a script, a `run` or `exec` subcommand such as `npm run` or
-/// `cargo run`, or a program that takes subcommands labeled without one because
-/// options came first, such as `make -j8 lint` or `git -C dir log`. Its runs mix
-/// unrelated scripts and targets. A key that selects a command profile, such as
-/// the linter `golangci-lint run`, names the work.
+/// interpreter given a script, `justless exec`, a `run` or `exec` subcommand
+/// such as `npm run`, `cargo run`, `docker compose run`, or `docker compose exec`,
+/// or a program that takes subcommands labeled without one because options came
+/// first, such as `make -j8 lint`, `git -C dir log`, or bare `docker compose`.
+/// Its runs mix unrelated scripts and targets. A key that selects a command
+/// profile, such as the linter `golangci-lint run`, names the work.
 fn runner(key: &str) -> bool {
-    let looks_like_runner = match key.split_once(' ') {
-        Some((_, subcommand)) => matches!(subcommand, "run" | "exec" | "dlx" | "x"),
-        None => {
-            key.starts_with("python")
-                || key.starts_with("pypy")
-                || matches!(
-                    key,
-                    "sh" | "bash"
-                        | "zsh"
-                        | "dash"
-                        | "ksh"
-                        | "fish"
-                        | "pwsh"
-                        | "powershell"
-                        | "env"
-                        | "time"
-                        | "nice"
-                        | "nohup"
-                        | "timeout"
-                        | "xargs"
-                        | "sudo"
-                        | "doas"
-                        | "watch"
-                        | "ssh"
-                        | "node"
-                        | "tsx"
-                        | "ts-node"
-                        | "ruby"
-                        | "perl"
-                        | "php"
-                        | "lua"
-                        | "java"
-                        | "julia"
-                        | "Rscript"
-                        | "osascript"
-                        | "just"
-                        | "task"
-                )
-                || crate::history::label(&[key, "build"]) != key
-        }
-    };
+    let looks_like_runner =
+        if key.starts_with("exec ") || matches!(key, "docker compose" | "podman compose") {
+            true
+        } else {
+            match key.rsplit_once(' ') {
+                Some((_, subcommand)) => matches!(subcommand, "run" | "exec" | "dlx" | "x"),
+                None => {
+                    key.starts_with("python")
+                        || key.starts_with("pypy")
+                        || matches!(
+                            key,
+                            "sh" | "bash"
+                                | "zsh"
+                                | "dash"
+                                | "ksh"
+                                | "fish"
+                                | "pwsh"
+                                | "powershell"
+                                | "env"
+                                | "time"
+                                | "nice"
+                                | "nohup"
+                                | "timeout"
+                                | "stdbuf"
+                                | "caffeinate"
+                                | "xargs"
+                                | "sudo"
+                                | "doas"
+                                | "watch"
+                                | "ssh"
+                                | "node"
+                                | "tsx"
+                                | "ts-node"
+                                | "npx"
+                                | "bunx"
+                                | "pnpx"
+                                | "uvx"
+                                | "pipx"
+                                | "ruby"
+                                | "perl"
+                                | "php"
+                                | "lua"
+                                | "elixir"
+                                | "erl"
+                                | "java"
+                                | "julia"
+                                | "Rscript"
+                                | "osascript"
+                                | "exec"
+                                | "just"
+                                | "task"
+                        )
+                        || crate::history::label(&[key, "build"]) != key
+                }
+            }
+        };
     if !looks_like_runner {
         return false;
     }
@@ -665,9 +810,9 @@ fn recorded_all(workspace: &Workspace, save: bool) -> BTreeMap<String, Vec<Brief
 fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
     let entries = fs::read_dir(directory).ok()?;
     let before_runs = index.runs.len();
-    index.runs.retain(|key, _| !key.trim().is_empty());
+    index.runs.retain(|key, _| is_valid_state_key(key));
     let before_truncated = index.truncated.len();
-    index.truncated.retain(|key| !key.trim().is_empty());
+    index.truncated.retain(|key| is_valid_state_key(key));
     let mut changed = index.runs.len() != before_runs || index.truncated.len() != before_truncated;
     let seen_text = std::mem::take(&mut index.seen);
     let mut seen: HashMap<&str, bool> = HashMap::new();
@@ -683,8 +828,12 @@ fn refresh(directory: &Path, mut index: Index) -> Option<(Index, bool)> {
         }
     }
     if index.runs.values().any(|list| {
+        let mut ids = HashSet::with_capacity(list.len());
         list.iter()
-            .any(|brief| !seen.contains_key(brief.id.as_str()))
+            .any(|brief| !seen.contains_key(brief.id.as_str()) || !ids.insert(brief.id.as_str()))
+            || !list
+                .windows(2)
+                .all(|pair| pair[0].completed_ms >= pair[1].completed_ms)
     }) {
         return None;
     }
@@ -851,12 +1000,19 @@ impl Entry {
 
 type State = BTreeMap<String, Entry>;
 
+fn is_valid_state_key(key: &str) -> bool {
+    !key.trim().is_empty()
+        && key.trim() == key
+        && !matches!(key, "other" | "legacy")
+        && !runner(key)
+}
+
 fn parse_state(bytes: &[u8]) -> State {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return State::new();
     }
     if let Ok(mut state) = serde_json::from_slice::<State>(bytes) {
-        state.retain(|key, _| !key.trim().is_empty());
+        state.retain(|key, _| is_valid_state_key(key));
         return state;
     }
     let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) else {
@@ -864,7 +1020,7 @@ fn parse_state(bytes: &[u8]) -> State {
     };
     let mut state = State::new();
     for (key, value) in map {
-        if key.trim().is_empty() {
+        if !is_valid_state_key(&key) {
             continue;
         }
         if let Ok(entry) = serde_json::from_value::<Entry>(value) {
@@ -892,21 +1048,39 @@ struct Advice {
     decision: Decision,
 }
 
+#[cfg(test)]
 fn advise(
     limits: Limits,
     entry: Option<&Entry>,
     runs: &[Brief],
-    replayed: impl FnMut(&Brief) -> [bool; 2],
+    mut replayed: impl FnMut(&Brief) -> [bool; 2],
     now: u64,
 ) -> Advice {
-    advise_inner(limits, entry, runs, replayed, now, true)
+    advise_inner(
+        limits,
+        entry,
+        runs,
+        |run, _| RecallInfo::from_full(replayed(run)),
+        now,
+        true,
+    )
+}
+
+fn advise_recalls(
+    limits: Limits,
+    entry: Option<&Entry>,
+    runs: &[Brief],
+    recalls: impl FnMut(&Brief, u64) -> RecallInfo,
+    now: u64,
+) -> Advice {
+    advise_inner(limits, entry, runs, recalls, now, true)
 }
 
 fn advise_inner(
     limits: Limits,
     entry: Option<&Entry>,
     runs: &[Brief],
-    replayed: impl FnMut(&Brief) -> [bool; 2],
+    recalls: impl FnMut(&Brief, u64) -> RecallInfo,
     now: u64,
     need_details: bool,
 ) -> Advice {
@@ -922,7 +1096,7 @@ fn advise_inner(
         saved,
         window,
         &runs[..recent],
-        replayed,
+        recalls,
         need_details,
     );
     let level = match decision.step {
@@ -1013,10 +1187,14 @@ fn hold_reason(limits: Limits, level: i32, entry: Option<&Entry>, decision: &Dec
         reopened,
         over,
         over_reopened,
+        over_excerpts,
+        over_heavy_excerpts,
         window,
         uncounted,
         ..
     } = *decision;
+    let blocked_by_excerpts = decision.blocked_by_excerpts();
+    let excerpt_hits = over_excerpts.max(over_heavy_excerpts);
     if clipped > 0 {
         if clipped < MIN_SAMPLE {
             let _ = write!(
@@ -1038,6 +1216,11 @@ fn hold_reason(limits: Limits, level: i32, entry: Option<&Entry>, decision: &Dec
             text.push_str(" · at the cap");
         } else if !can_lower && clipped >= WINDOW && reopened == 0 {
             text.push_str(" · at the floor");
+        } else if can_lower && over >= window && over_reopened == 0 && blocked_by_excerpts {
+            let _ = write!(
+                text,
+                " · held: {excerpt_hits} of the last {over} runs used search/log excerpts"
+            );
         } else if can_lower && over_reopened == 0 && window > WINDOW {
             let _ = write!(
                 text,
@@ -1052,6 +1235,12 @@ fn hold_reason(limits: Limits, level: i32, entry: Option<&Entry>, decision: &Dec
                 "no run was clipped · {over} of the {window} runs over {over_text} \
                  needed to lower, none reopened in full"
             );
+            if over >= window && blocked_by_excerpts {
+                let _ = write!(
+                    text,
+                    " · held: {excerpt_hits} of the last {over} runs used search/log excerpts"
+                );
+            }
         } else {
             let _ = write!(
                 text,
@@ -1182,14 +1371,14 @@ fn preview_budget_inner(workspace: &Workspace, args: &[OsString]) -> Result<usiz
         return Ok(limits.default);
     };
     let runs = recorded_for(workspace, &key, true);
-    let mut state = read_state(workspace);
+    let state = read_state(workspace);
     let mut path_buf = workspace.state.join("runs");
     let mut read_buf = Vec::new();
     let advice = advise_inner(
         limits,
         state.get(&key),
         &runs,
-        |run| replayed_in(&mut path_buf, &mut read_buf, &run.id),
+        |run, budget| recall_in(&mut path_buf, &mut read_buf, &run.id, budget),
         now_ms(),
         false,
     );
@@ -1197,10 +1386,16 @@ fn preview_budget_inner(workspace: &Workspace, args: &[OsString]) -> Result<usiz
         if forget_baselines(workspace, &key).is_err() {
             return Ok(advice.saved_bytes);
         }
-        // Written without a lock: a concurrent change to another family can be
-        // lost, and the next run of that family makes the same decision again.
-        state.insert(key, entry);
-        let _ = write_json(&workspace.state.join(STATE), &state);
+        let state_path = workspace.state.join(STATE);
+        let Ok(_guard) = lock_state(&state_path.with_extension("lock")) else {
+            return Ok(advice.saved_bytes);
+        };
+        // Re-read under lock so concurrent budget moves for other families are preserved.
+        let mut latest = read_state(workspace);
+        latest.insert(key, entry);
+        if write_json(&state_path, &latest).is_err() {
+            return Ok(advice.saved_bytes);
+        }
     }
     Ok(advice.bytes)
 }
@@ -1250,11 +1445,11 @@ fn report(workspace: &Workspace) -> Result<Report> {
         let mut read_buf = Vec::new();
         let now = now_ms();
         for (key, runs) in runs {
-            let advice = advise(
+            let advice = advise_recalls(
                 limits,
                 state.get(&key),
                 &runs,
-                |run| replayed_in(&mut path_buf, &mut read_buf, &run.id),
+                |run, budget| recall_in(&mut path_buf, &mut read_buf, &run.id, budget),
                 now,
             );
             families.push(Row {
@@ -2244,5 +2439,416 @@ mod tests {
         let recovered = load_index(&workspace, true).expect("rebuild recovers older runs");
         assert_eq!(recovered.runs["gen.sh"].len(), 4 + WINDOW - 1);
         assert!(recovered.runs["gen.sh"].iter().any(|b| b.id == "run-0002"));
+    }
+
+    #[test]
+    fn wave4_refined_command_keys_separate_subcommands_and_filter_compose_and_exec_runners() {
+        let cmd = |parts: &[&str]| -> Option<String> {
+            let args: Vec<OsString> = parts.iter().map(OsString::from).collect();
+            command_key(&args)
+        };
+
+        // Distinct subcommands must keep distinct budget keys (never conflated).
+        assert_eq!(cmd(&["cargo", "test"]).as_deref(), Some("cargo test"));
+        assert_eq!(cmd(&["cargo", "clippy"]).as_deref(), Some("cargo clippy"));
+        assert_eq!(
+            cmd(&["cargo", "+nightly", "clippy"]).as_deref(),
+            Some("cargo clippy")
+        );
+        assert_eq!(cmd(&["cargo", "build"]).as_deref(), Some("cargo build"));
+        assert_eq!(cmd(&["cargo", "tree"]).as_deref(), Some("cargo tree"));
+        assert_eq!(cmd(&["git", "log"]).as_deref(), Some("git log"));
+        assert_eq!(cmd(&["git", "diff"]).as_deref(), Some("git diff"));
+        assert_eq!(cmd(&["git", "status"]).as_deref(), Some("git status"));
+        assert_eq!(
+            cmd(&["git", "--no-pager", "log"]).as_deref(),
+            Some("git log")
+        );
+        assert_eq!(
+            cmd(&["git", "-c", "color.ui=always", "diff"]).as_deref(),
+            Some("git diff")
+        );
+        assert_eq!(
+            cmd(&["cargo", "--locked", "--color=never", "build"]).as_deref(),
+            Some("cargo build")
+        );
+        assert_eq!(
+            cmd(&["pnpm", "-F", "web", "build"]).as_deref(),
+            Some("pnpm build")
+        );
+        assert_eq!(cmd(&["git", "-C", "sub", "log"]), None);
+        assert_eq!(
+            cmd(&["docker", "stats", "--no-stream"]).as_deref(),
+            Some("docker stats")
+        );
+        assert_eq!(
+            cmd(&["docker", "build", "."]).as_deref(),
+            Some("docker build")
+        );
+        assert_eq!(cmd(&["docker", "ps"]).as_deref(), Some("docker ps"));
+        assert_eq!(
+            cmd(&["docker", "compose", "build"]).as_deref(),
+            Some("docker compose build")
+        );
+        assert_eq!(
+            cmd(&["docker", "compose", "ps"]).as_deref(),
+            Some("docker compose ps")
+        );
+        assert_eq!(
+            cmd(&["kubectl", "get", "pods"]).as_deref(),
+            Some("kubectl get pods")
+        );
+        assert_eq!(
+            cmd(&["kubectl", "get", "events"]).as_deref(),
+            Some("kubectl get events")
+        );
+        assert_eq!(
+            cmd(&["kubectl", "describe", "pod", "web"]).as_deref(),
+            Some("kubectl describe")
+        );
+        assert_eq!(
+            cmd(&["kubectl", "top", "pods"]).as_deref(),
+            Some("kubectl top")
+        );
+        assert_eq!(
+            cmd(&["bazel", "test", "//..."]).as_deref(),
+            Some("bazel test")
+        );
+        assert_eq!(
+            cmd(&["bazel", "build", "//..."]).as_deref(),
+            Some("bazel build")
+        );
+        assert_eq!(cmd(&["zig", "test", "a.zig"]).as_deref(), Some("zig test"));
+        assert_eq!(cmd(&["zig", "build"]).as_deref(), Some("zig build"));
+        assert_eq!(cmd(&["uv", "tree"]).as_deref(), Some("uv tree"));
+        assert_eq!(
+            cmd(&["golangci-lint", "run"]).as_deref(),
+            Some("golangci-lint run")
+        );
+
+        // Multi-word compose runners, `justless exec`, and package runners stay on default.
+        for runner_cmd in [
+            &["docker", "compose", "run", "--rm", "web", "pytest"][..],
+            &["docker", "compose", "exec", "-T", "web", "env"],
+            &["podman", "compose", "run", "api", "sh"],
+            &["podman", "compose", "exec", "api", "env"],
+            &["docker", "compose", "unknown-svc"],
+            &["uv", "run", "python", "script.py"],
+            &["poetry", "run", "python", "script.py"],
+            &["bazel", "run", "//app"],
+            &["uvx", "--from", "pkg", "some-tool"],
+            &["pipx", "run", "black"],
+            &["npx", "-c", "echo hi"],
+        ] {
+            assert_eq!(cmd(runner_cmd), None, "expected runner: {runner_cmd:?}");
+        }
+        assert_eq!(
+            cmd(&["npx", "-y", "some-tool"]).as_deref(),
+            Some("some-tool")
+        );
+        assert_eq!(cmd(&["uvx", "some-tool"]).as_deref(), Some("some-tool"));
+        assert_eq!(key("other", "npx"), None);
+        assert_eq!(key("other", "bunx"), None);
+        assert_eq!(key("other", "uvx"), None);
+        assert_eq!(key("exec sh", "exec"), None);
+        assert_eq!(key("exec python3", "exec"), None);
+        assert_eq!(key("other", "docker compose run"), None);
+        assert_eq!(key("other", "docker compose exec"), None);
+        assert_eq!(key("other", "docker compose"), None);
+    }
+
+    #[test]
+    fn frequent_or_heavy_search_and_log_excerpts_prevent_false_shrinks() {
+        let sample = runs(20, 4096);
+
+        // 1. Frequent measured search/log excerpts (>= 25% of clipped runs) hold the
+        //    budget at 4 KB instead of shrinking to 2 KB, and NEVER falsely raise.
+        let five_excerpts = decide_recalls(LIMITS, 0, WINDOW, &sample, |run, _| {
+            let idx: usize = run.id["run-".len()..].parse().unwrap();
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: false,
+                measured_excerpt: idx < 5,
+            }
+        });
+        assert_eq!(five_excerpts.step, Step::Hold);
+        assert_eq!(five_excerpts.over_excerpts, 5);
+        assert_eq!(five_excerpts.reopened, 0);
+
+        let advice = advise_recalls(
+            LIMITS,
+            None,
+            &sample,
+            |run, _| {
+                let idx: usize = run.id["run-".len()..].parse().unwrap();
+                RecallInfo {
+                    full: [false, false],
+                    heavy_excerpt: false,
+                    measured_excerpt: idx < 6,
+                }
+            },
+            100,
+        );
+        assert_eq!(advice.bytes, 4096);
+        assert!(advice.change.is_none());
+        assert!(
+            advice
+                .reason
+                .contains("held: 6 of the last 20 runs used search/log excerpts"),
+            "{}",
+            advice.reason
+        );
+
+        // 2. Even 1 heavy excerpt run (>= 4 calls or >= budget bytes) blocks shrinking.
+        let one_heavy = decide_recalls(LIMITS, 1, WINDOW, &runs(20, 8192), |run, _| {
+            let idx: usize = run.id["run-".len()..].parse().unwrap();
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: idx == 3,
+                measured_excerpt: idx == 3,
+            }
+        });
+        assert_eq!(one_heavy.step, Step::Hold);
+        assert_eq!(one_heavy.over_heavy_excerpts, 1);
+
+        // 3. Rare lightweight excerpts (< 25%, e.g. 3 of 20) still allow lowering cleanly.
+        let rare_excerpts = decide_recalls(LIMITS, 0, WINDOW, &sample, |run, _| {
+            let idx: usize = run.id["run-".len()..].parse().unwrap();
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: false,
+                measured_excerpt: idx < 3,
+            }
+        });
+        assert_eq!(rare_excerpts.step, Step::Lower);
+
+        // 4. End-to-end `recall_in` parsing of `recalls.json` and `replays.json`.
+        let temp = tempfile::tempdir().unwrap();
+        let runs_dir = temp.path().join("runs");
+        let write_recalls = |id: &str, replays: Option<&str>, recalls: &str| {
+            let dir = runs_dir.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(r) = replays {
+                fs::write(dir.join(REPLAYS), r).unwrap();
+            }
+            fs::write(dir.join("recalls.json"), recalls).unwrap();
+        };
+        // Real `justless search` / `log --from/--to` sets measured + bytes.
+        write_recalls(
+            "run-search",
+            None,
+            r#"{"full":0,"range":0,"search":1,"bytes":640,"measured":{"search":1}}"#,
+        );
+        // Heavy paging (>= budget bytes).
+        write_recalls(
+            "run-heavy-bytes",
+            None,
+            r#"{"full":0,"range":2,"search":0,"bytes":4500,"measured":{"range":2}}"#,
+        );
+        // Heavy repeated search calls (>= 4 calls, even unmeasured).
+        write_recalls(
+            "run-heavy-calls",
+            None,
+            r#"{"full":0,"range":2,"search":2,"excerpts":0}"#,
+        );
+        // Legacy lightweight unmeasured targeted lookup (as in tests/cli.rs).
+        write_recalls(
+            "run-legacy-light",
+            None,
+            r#"{"full":0,"range":2,"search":1}"#,
+        );
+        // Full replay of summarized stdout (zero search/range calls) is NOT an excerpt.
+        write_recalls(
+            "run-summary-full",
+            Some(r#"{"stdout":1,"stderr":0}"#),
+            r#"{"full":1,"range":0,"search":0,"bytes":5000,"measured":{"full":1}}"#,
+        );
+
+        let mut path = runs_dir.clone();
+        let mut buf = Vec::new();
+        assert_eq!(
+            recall_in(&mut path, &mut buf, "run-search", 4096),
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: false,
+                measured_excerpt: true,
+            }
+        );
+        assert_eq!(
+            recall_in(&mut path, &mut buf, "run-heavy-bytes", 4096),
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: true,
+                measured_excerpt: true,
+            }
+        );
+        assert_eq!(
+            recall_in(&mut path, &mut buf, "run-heavy-calls", 4096),
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: true,
+                measured_excerpt: false,
+            }
+        );
+        assert_eq!(
+            recall_in(&mut path, &mut buf, "run-legacy-light", 4096),
+            RecallInfo {
+                full: [false, false],
+                heavy_excerpt: false,
+                measured_excerpt: false,
+            }
+        );
+        assert_eq!(
+            recall_in(&mut path, &mut buf, "run-summary-full", 4096),
+            RecallInfo {
+                full: [true, false],
+                heavy_excerpt: false,
+                measured_excerpt: false,
+            }
+        );
+        assert_eq!(path, runs_dir);
+    }
+
+    #[test]
+    fn truncated_state_runner_keys_and_unsorted_cache_fail_safe_and_preserve_siblings() {
+        // 1. Truncated, binary, non-UTF-8, runner-polluted, and padded `budgets.json` fail safe.
+        assert!(parse_state(br#"{"cargo test":{"level":1,"since_m"#).is_empty());
+        assert!(parse_state(b"\x00\xff\xfe").is_empty());
+        let polluted = br#"{
+            "sh": {"level": 2, "since_ms": 100},
+            "docker compose exec": {"level": 1, "since_ms": 100},
+            "exec sh": {"level": 1, "since_ms": 100},
+            "other": {"level": 1, "since_ms": 100},
+            "legacy": {"level": 1, "since_ms": 100},
+            " cargo test ": {"level": 1, "since_ms": 100},
+            "git log": {"level": 1, "since_ms": 500, "reason": "raised"}
+        }"#;
+        let cleaned = parse_state(polluted);
+        let keys: Vec<&str> = cleaned.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["git log"]);
+
+        // 2. Unsorted or duplicate cached `budget-runs.json` triggers a clean rebuild.
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join(".justless");
+        let runs_dir = state_dir.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        for (id, ms) in [("run-a", 100u64), ("run-b", 200u64)] {
+            let dir = runs_dir.join(id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("stdout"), "x".repeat(9_000)).unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+            fs::write(
+                dir.join("record.json"),
+                serde_json::json!({
+                    "id": id,
+                    "status": 0,
+                    "raw_bytes": 9_000,
+                    "preview_bytes": 2_000,
+                    "completed_ms": ms,
+                    "family": "other",
+                    "label": "gen.sh"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let unsorted_cache = Index {
+            version: INDEX_VERSION,
+            seen: "run-a\nrun-b\n".into(),
+            runs: BTreeMap::from([(
+                "gen.sh".into(),
+                vec![
+                    Brief {
+                        id: "run-a".into(),
+                        completed_ms: 100,
+                        stdout: 9_000,
+                        stderr: 0,
+                        shown: 2_000,
+                        replaced: Replaced::Nothing,
+                        budget: None,
+                        explicit: false,
+                    },
+                    Brief {
+                        id: "run-b".into(),
+                        completed_ms: 200,
+                        stdout: 9_000,
+                        stderr: 0,
+                        shown: 2_000,
+                        replaced: Replaced::Nothing,
+                        budget: None,
+                        explicit: false,
+                    },
+                ],
+            )]),
+            truncated: BTreeSet::new(),
+        };
+        assert!(
+            refresh(&runs_dir, unsorted_cache).is_none(),
+            "unsorted cached briefs must trigger rebuild"
+        );
+
+        let workspace = Workspace {
+            root: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            state: state_dir.clone(),
+            origin: temp.path().to_path_buf(),
+        };
+        let rebuilt = load_index(&workspace, true).expect("rebuild succeeds");
+        let ids: Vec<&str> = rebuilt.runs["gen.sh"]
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        assert_eq!(ids, ["run-b", "run-a"]);
+
+        // 3. Budget move preserves sibling family state in `budgets.json` and forgets
+        //    only the moving family's baselines.
+        write_json(
+            &state_dir.join(STATE),
+            &serde_json::json!({
+                "cargo clippy": {"level": 1, "since_ms": 50, "reason": "sibling"}
+            }),
+        )
+        .unwrap();
+        let baselines = state_dir.join("baselines");
+        fs::create_dir_all(&baselines).unwrap();
+        fs::write(baselines.join("gen-baseline"), "run-a\n").unwrap();
+        for i in 0..5 {
+            let id = format!("run-r{i}");
+            let dir = runs_dir.join(&id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("stdout"), "x".repeat(9_000)).unwrap();
+            fs::write(dir.join("stderr"), "").unwrap();
+            fs::write(
+                dir.join("record.json"),
+                serde_json::json!({
+                    "id": id,
+                    "status": 0,
+                    "raw_bytes": 9_000,
+                    "preview_bytes": 2_000,
+                    "completed_ms": 300 + i as u64,
+                    "family": "other",
+                    "label": "gen.sh"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(dir.join(REPLAYS), r#"{"stdout":1,"stderr":0}"#).unwrap();
+        }
+        let gen_args = vec![OsString::from("gen.sh")];
+        let next = preview_budget(&workspace, &gen_args).unwrap();
+        assert_eq!(next, 8192);
+        assert!(take_advised(&workspace, &gen_args, 8192));
+        // Second take returns false so an explicit `--max-bytes 8192` is never misread.
+        assert!(!take_advised(&workspace, &gen_args, 8192));
+        assert!(
+            !baselines.join("gen-baseline").exists(),
+            "moving family's baseline must be forgotten"
+        );
+        let saved = read_state(&workspace);
+        assert_eq!(saved["gen.sh"].level, 1);
+        assert_eq!(
+            saved["cargo clippy"].level, 1,
+            "sibling family state must be preserved"
+        );
     }
 }

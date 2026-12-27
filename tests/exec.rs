@@ -1220,3 +1220,254 @@ printf '{"time":1712001790000,"level":40,"service":"gateway","msg":"slow upstrea
         "{\"level\":\"error\",\"ts\":1712001690.500000,\"service\":\"billing\",\"caller\":\"billing/charge.go:91\",\"msg\":\"stripe charge declined\",\"error\":\"card_declined\",\"req_id\":\"req-9001\"}\n"
     );
 }
+
+/// Ad-hoc scripts emitting dependency trees (`cargo tree`, `go mod graph`, `dotnet list package`)
+/// auto-compact through `deptree` with exact `[stdout:A-B]` pointers and exact `justless log` replay.
+#[test]
+fn exec_compacts_deptree_outputs_with_exact_replay_and_secret_redaction() {
+    let (_directory, root) = workspace();
+    let secret = format!("ghp_{}", "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC3eF6");
+    let script = format!(
+        r#"
+echo "acme-app v0.1.0 (/workspace)"
+i=1
+while [ $i -le 35 ]; do
+  printf '├── svc_%02d v1.0.%d\n' "$i" "$i"
+  echo "│   ├── serde v1.0.219"
+  echo "│   │   └── serde_derive v1.0.219 (proc-macro)"
+  echo "│   ├── tokio v1.42.0"
+  echo "│   │   ├── bytes v1.9.0"
+  echo "│   │   ├── mio v1.0.3"
+  echo "│   │   └── pin-project-lite v0.2.15"
+  echo "│   ├── reqwest v0.12.9"
+  echo "│   │   ├── hyper v1.5.1"
+  echo "│   │   └── rustls v0.23.19"
+  echo "│   └── syn v2.0.98 (*)"
+  i=$((i + 1))
+done
+echo "warning: auth token {secret} expired"
+echo "└── anyhow v1.0.95"
+"#
+    );
+    let output = sh(&root, &script);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = stdout(&output);
+    assert!(shown.len() <= 4096, "len={}", shown.len());
+    contains(&shown, "cargo tree");
+    contains(&shown, "[stdout:");
+    assert!(!shown.contains(&secret), "secret leaked:\n{shown}");
+    contains(&shown, "[redacted:");
+
+    let id = run_id(&output);
+    let replay = cli(&root, &["log", &id, "--stream", "stdout"]);
+    assert!(replay.status.success(), "{}", stderr(&replay));
+    assert!(
+        shown.len() * 4 < replay.stdout.len(),
+        "expected >75% deptree compaction: shown={} raw={}",
+        shown.len(),
+        replay.stdout.len()
+    );
+    let unredacted = cli(&root, &["log", &id, "--stream", "stdout", "--unredacted"]);
+    assert!(unredacted.status.success(), "{}", stderr(&unredacted));
+    contains(&stdout(&unredacted), &secret);
+    assert_eq!(stdout(&unredacted).lines().count(), 1 + 35 * 11 + 2);
+}
+
+/// Ad-hoc scripts emitting `logfmt` and CLF HTTP access logs auto-compact via `logview`,
+/// fold routine chatter, pin errors/5xx verbatim, redact secrets first, and replay exact lines.
+#[test]
+fn exec_compacts_logfmt_and_clf_access_logs_with_exact_replay() {
+    let (_directory, root) = workspace();
+    let secret = format!("ghp_{}", "zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE9dC8");
+
+    // 1. Logfmt stream
+    let logfmt_script = format!(
+        r#"
+i=1
+while [ $i -le 140 ]; do
+  printf 'time=2026-12-27T10:00:%02dZ level="info" component=billing msg="synced ledger" batch=%d dur=%dms\n' "$((i % 60))" "$i" "$((4 + i % 10))"
+  i=$((i + 1))
+done
+printf 'time=2026-12-27T10:04:00Z level="error" component=billing msg="ledger lock timeout" token=%s shard=7\n' '{secret}'
+"#
+    );
+    let out = sh(&root, &logfmt_script);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.len() <= 4096);
+    contains(&shown, "ledger lock timeout");
+    contains(&shown, "[stdout:141]");
+    assert!(!shown.contains(&secret), "secret leaked:\n{shown}");
+    contains(&shown, "[redacted:");
+    let id = run_id(&out);
+    let raw = cli(&root, &["log", &id, "--stream", "stdout", "--unredacted"]);
+    assert!(shown.len() * 8 < raw.stdout.len());
+    let line141 = stdout(&cli(
+        &root,
+        &[
+            "log",
+            &id,
+            "--stream",
+            "stdout",
+            "--from",
+            "141",
+            "--to",
+            "141",
+            "--unredacted",
+        ],
+    ));
+    contains(&line141, &secret);
+
+    // 2. CLF / Combined HTTP access log stream
+    let clf_script = r#"
+i=1
+while [ $i -le 180 ]; do
+  printf '10.0.0.%d - - [27/Dec/2026:10:00:%02d +0000] "GET /api/v1/orders/%d HTTP/1.1" 200 %d "-" "curl/8.7.1"\n' "$((i % 30 + 1))" "$((i % 60))" "$((1000 + i))" "$((400 + i))"
+  i=$((i + 1))
+done
+echo '10.0.0.9 - - [27/Dec/2026:10:03:05 +0000] "POST /api/v1/checkout HTTP/1.1" 503 190 "-" "curl/8.7.1"'
+"#;
+    let out = sh(&root, clf_script);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.len() <= 4096);
+    contains(&shown, "503");
+    contains(&shown, "[stdout:181]");
+    let id = run_id(&out);
+    let raw = cli(&root, &["log", &id, "--stream", "stdout"]);
+    assert!(shown.len() * 8 < raw.stdout.len());
+    let line181 = stdout(&cli(
+        &root,
+        &[
+            "log", &id, "--stream", "stdout", "--from", "181", "--to", "181",
+        ],
+    ));
+    contains(&line181, "\"POST /api/v1/checkout HTTP/1.1\" 503");
+}
+
+/// Ad-hoc scripts emitting unified diffs and Wave 15-17 stacktraces (.NET/PHP/Elixir)
+/// compact cleanly, keep failure-first diagnostics on stderr-only failures, and archive exact bytes.
+#[test]
+fn exec_compacts_unified_diffs_modern_stacktraces_and_stderr_failures() {
+    let (_directory, root) = workspace();
+
+    // 1. Unified diff on stdout
+    let diff_script = r#"
+f=0
+while [ $f -lt 8 ]; do
+  printf 'diff --git a/src/file_%d.rs b/src/file_%d.rs\nindex 1111111..2222222 100644\n--- a/src/file_%d.rs\n+++ b/src/file_%d.rs\n@@ -1,20 +1,20 @@\n' "$f" "$f" "$f" "$f"
+  l=0
+  while [ $l -lt 18 ]; do
+    printf ' fn unchanged_%d_%d() { /* context padding text */ }\n' "$f" "$l"
+    l=$((l + 1))
+  done
+  printf -- '-let old_%d = 1;\n+let new_%d = 2;\n' "$f" "$f"
+  f=$((f + 1))
+done
+"#;
+    let out = sh(&root, diff_script);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.len() <= 4096);
+    contains(&shown, "src/file_0.rs");
+    let id = run_id(&out);
+    let raw = cli(&root, &["log", &id, "--stream", "stdout"]);
+    assert!(shown.len() < raw.stdout.len());
+
+    // 2. Stderr-only failing script with deep .NET stacktrace (exit 9 preserved,
+    //    external frames collapsed, workspace frames kept, exact stderr replay).
+    let dotnet_err_script = format!(
+        r#"
+cat >&2 <<'EOF'
+Unhandled exception. System.InvalidOperationException: Ledger batch locked
+   at Acme.Billing.Ledger.Commit(String id) in {}/src/Ledger.cs:line 88
+EOF
+i=1
+while [ $i -le 55 ]; do
+  printf '   at Microsoft.AspNetCore.Mvc.Executor.Execute(Object o) in /_/src/Mvc/Executor.cs:line %d\n' "$((100 + i))" >&2
+  i=$((i + 1))
+done
+printf '   at Acme.Billing.Program.Main(String[] args) in %s/src/Program.cs:line 14\n' '{}' >&2
+exit 9
+"#,
+        root.display(),
+        root.display()
+    );
+    let out = sh(&root, &dotnet_err_script);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    let err_shown = stderr(&out);
+    contains(
+        &err_shown,
+        "System.InvalidOperationException: Ledger batch locked",
+    );
+    contains(&err_shown, "Ledger.cs:line 88");
+    contains(&err_shown, "Program.cs:line 14");
+    contains(&err_shown, "runtime/dependency frames");
+    let id = run_id(&out);
+    let replay_err = cli(&root, &["log", &id, "--stream", "stderr"]);
+    assert_eq!(stderr(&replay_err).lines().count(), 58);
+    assert!(err_shown.len() * 3 < replay_err.stderr.len());
+}
+
+/// Edge cases: multi-stream stdout+stderr budgets, empty output, and binary/non-UTF-8 output
+/// preserve exact archived bytes and exit status without panicking.
+#[test]
+fn exec_handles_multistream_budgets_empty_output_and_binary_bytes_safely() {
+    let (_directory, root) = workspace();
+
+    // 1. Empty output
+    let before = runs(&root);
+    let empty = sh(&root, ":");
+    assert!(empty.status.success());
+    assert_eq!(empty.stdout, b"");
+    assert_eq!(empty.stderr, b"");
+    let empty_id = new_run(&root, &before);
+    assert_eq!(
+        cli(&root, &["log", &empty_id, "--stream", "both"]).stdout,
+        b""
+    );
+
+    // 2. Multi-stream stdout + stderr budgets (each stream bounded by --max-bytes 1024)
+    let multi_script = r#"
+i=1
+while [ $i -le 400 ]; do
+  printf 'stdout row %04d payload_padding_0123456789\n' "$i"
+  printf 'stderr row %04d warning_padding_0123456789\n' "$i" >&2
+  i=$((i + 1))
+done
+exit 5
+"#;
+    let multi = exec(
+        &root,
+        &["--lang", "sh", "--max-bytes", "1024", multi_script],
+    );
+    assert_eq!(multi.status.code(), Some(5));
+    assert!(multi.stdout.len() <= 1024, "stdout={}", multi.stdout.len());
+    // Stderr holds preview (<= 1024) plus one short footer line.
+    assert!(multi.stderr.len() <= 1200, "stderr={}", multi.stderr.len());
+    let id = run_id(&multi);
+    let replay_out = cli(&root, &["log", &id, "--stream", "stdout"]);
+    let replay_err = cli(&root, &["log", &id, "--stream", "stderr"]);
+    assert_eq!(stdout(&replay_out).lines().count(), 400);
+    assert_eq!(stderr(&replay_err).lines().count(), 400);
+
+    // 3. Binary / NUL / invalid UTF-8 stdout (> 4 KB) does not panic and archives exact bytes.
+    if have("python3") {
+        let bin_script = "import sys; sys.stdout.buffer.write(b'\\x00\\xff\\xfeHDR\\n' + b'A\\x00\\xffB\\n' * 1200)";
+        let bin = exec(
+            &root,
+            &["--lang", "python3", "--max-bytes", "1024", bin_script],
+        );
+        assert!(bin.status.success(), "{}", stderr(&bin));
+        assert!(bin.stdout.len() <= 1024, "bin stdout={}", bin.stdout.len());
+        let id = run_id(&bin);
+        let replay = cli(&root, &["log", &id, "--stream", "stdout"]);
+        assert!(replay.status.success());
+        let mut expected = b"\x00\xff\xfeHDR\n".to_vec();
+        for _ in 0..1200 {
+            expected.extend_from_slice(b"A\x00\xffB\n");
+        }
+        assert_eq!(replay.stdout, expected);
+    }
+}

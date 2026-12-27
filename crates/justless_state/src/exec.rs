@@ -289,6 +289,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
     let pass_stdin = !code_on_stdin && !io::stdin().is_terminal();
     let timed_out = Cell::new(false);
     let left_running = Cell::new(false);
+    let exit_status = Cell::new(None);
     let run_id = RefCell::new(String::new());
     let spawn = |directory: &Path, stdout: Stdio, stderr: Stdio| -> Result<i32> {
         if let Some(name) = directory.file_name() {
@@ -335,11 +336,13 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
             supervise(command, timeout).with_context(|| format!("start {}", lang.label()))?;
         timed_out.set(outcome.expired);
         left_running.set(outcome.left_running);
-        Ok(if outcome.expired {
+        let code = if outcome.expired {
             124
         } else {
             capture::exit_code(outcome.status)
-        })
+        };
+        exit_status.set(Some(code));
+        Ok(code)
     };
     let session = std::env::var("JUSTLESS_SESSION").unwrap_or_else(|_| "terminal".into());
     let justless = workspace.justless();
@@ -348,6 +351,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
     let json_grouping = settings.json_grouping;
     let lossless_only = settings.lossless_only;
     let intent_owned = intent.map(str::to_owned);
+    let exit_status_ref = &exit_status;
     let status = capture::execute_shaped(
         workspace,
         &key,
@@ -367,7 +371,9 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
             family: Some(format!("exec {}", lang.label())),
             merge: false,
             // Shape long redacted stdout via lossless deep-schema `jsonview`,
-            // workspace-aware `stacktrace` collapsing, structured `logview` folding,
+            // `tableview`, `csvview`, unified diffs, 15-ecosystem `deptree`,
+            // `buildkit`, structured `logview` folding (JSON/klog/logfmt/CLF),
+            // 10-runtime `stacktrace` collapsing, failure-first diagnostics,
             // dedup-aware `--intent` ranking, or whole-line `focus::outline`.
             stdout_preview: Some(Box::new(move |stdout: &Path, id: &str| {
                 shape_stdout_with_mode(
@@ -379,6 +385,7 @@ pub fn run(workspace: &Workspace, matches: &ArgMatches) -> Result<i32> {
                     &justless,
                     json_grouping,
                     lossless_only,
+                    exit_status_ref.get(),
                 )
             })),
             spawn: Some(Box::new(spawn)),
@@ -760,10 +767,10 @@ fn wait(
     })
 }
 
-/// Leading ISO-8601 / RFC3339 timestamp, optionally bracketed.
+/// Leading ISO-8601 / RFC3339 / Go slash-dated timestamp, optionally bracketed.
 static LOG_ISO_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?(?:\s+|$)",
+        r"^\[?\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s+(?:UTC|GMT))?\]?(?:\s+|$)",
     )
     .expect("iso log timestamp pattern")
 });
@@ -778,20 +785,31 @@ static LOG_SYSLOG_TS: LazyLock<Regex> = LazyLock::new(|| {
 static LOG_CLOCK_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\[?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\]?\s+").expect("clock timestamp pattern")
 });
-/// Leading klog/glog header (`I1125 10:00:01.123456 1 `).
+/// Leading klog/glog header (`I1125 10:00:01.123456 1 file.go:42] `).
 static LOG_KLOG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+").expect("klog pattern")
+    Regex::new(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+(?:0x[0-9a-fA-F]+|\d+)\s+\S+\]")
+        .expect("klog pattern")
 });
-/// Explicit log level prefix (`[INFO]`, `ERROR:`, `WARN `, etc.).
+/// Explicit log level prefix (`[INFO]`, `(WARN)`, `ERROR:`, `WARN `, etc.).
 static LOG_LEVEL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:\[(?i:trace|trc|debug|dbg|info|inf|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|severe)\]|(?:TRACE|TRC|DEBUG|DBG|INFO|INF|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|SEVERE)(?:\s*[:|\-]\s*|\s+))",
+        r"^(?:[\[(](?i:trace|trc|debug|dbg|info|inf|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|panic|emerg|alert|severe)[\])](?:\s*[:|\-]\s*|\s+)|(?:TRACE|TRC|DEBUG|DBG|INFO|INF|NOTICE|WARN|WARNING|WRN|ERROR|ERR|ERRO|FATAL|FATA|CRIT|CRITICAL|PANIC|EMERG|ALERT|SEVERE)(?:\s*[:|\-]\s*|\s+))",
     )
     .expect("log level prefix pattern")
 });
-/// Logfmt severity field (`level=info`, `lvl=warn`, `severity=ERROR`).
+/// Logfmt severity field (`level=info`, `level="warn"`, `lvl=error`, `severity=ERROR`).
 static LOG_LOGFMT_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|\s)(?:level|lvl|severity)=[A-Za-z]+").expect("logfmt level pattern")
+    Regex::new(r#"(?:^|\s)(?:level|lvl|severity|log\.level)="?(?i:trace|trc|debug|dbg|info|inf|log|notice|warn|warning|wrn|error|err|erro|fatal|fata|crit|critical|panic|emerg|alert|severe)"?(?:\s|$)"#)
+        .expect("logfmt level pattern")
+});
+/// Logfmt timestamp key (`ts=...`, `time=...`, `timestamp=...`, `t=...`).
+static LOG_LOGFMT_TS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|\s)(?:ts|time|timestamp|t)="?(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{2}:\d{2}:\d{2}|\d{9,19})"#)
+        .expect("logfmt ts pattern")
+});
+/// Logfmt message/error key (`msg=...`, `message=...`, `err=...`, `error=...`, `event=...`).
+static LOG_LOGFMT_MSG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s)(?:msg|message|err|error|event)=\S").expect("logfmt msg pattern")
 });
 /// Kubernetes `--prefix` pod/container prefix (`[pod/container] ...`).
 static LOG_K8S_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -801,11 +819,6 @@ static LOG_K8S_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 static LOG_COMPOSE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z0-9._-]{1,48})\s*\|\s+(.*)$").expect("compose prefix pattern")
 });
-/// Ruby backtrace continuation frame (`\tfrom path:line:in \`method'`).
-static RUBY_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([ \t]+)from ([^\r\n]+?):(\d+):in [`'].*").expect("ruby frame pattern")
-});
-
 /// Outcome of shaping a captured text stream for `justless exec`.
 enum ShapedText {
     /// Compacted preview ready to display (guaranteed `<= max_bytes`).
@@ -814,9 +827,7 @@ enum ShapedText {
     /// `max_bytes`, so `capture`'s stacktrace-collapsed `head + [diagnostics] + tail`
     /// preview should be kept instead of overwriting with a plain outline.
     UseCaptureStacktrace,
-    /// Ruby stacktrace collapsed frames, still exceeding `max_bytes`, ready to outline.
-    OutlineCollapsed(String),
-    /// Output is not JSON, structured logs, or a collapsible stack trace.
+    /// Output did not match a structured shaper.
     Fallback,
 }
 
@@ -824,8 +835,10 @@ enum ShapedText {
 ///
 /// With `--intent`, ranks matching lines and windows with boilerplate and window
 /// deduplication. Without `--intent`, tries lossless deep-schema `jsonview` (routing
-/// NDJSON structured logs to `logview` first), structured `logview` folding, and
-/// workspace-aware `stacktrace` collapsing before falling back to `focus::outline`.
+/// NDJSON structured logs to `logview` first), `tableview`, `csvview`, unified diffs,
+/// 15-ecosystem `deptree`, `buildkit`, structured `logview` folding (JSON/klog/logfmt/CLF),
+/// 10-runtime `stacktrace` collapsing, and failure-first compaction on non-zero exits
+/// before falling back to `focus::outline`.
 #[cfg(test)]
 fn shape_stdout(
     stdout: &Path,
@@ -845,6 +858,7 @@ fn shape_stdout(
         justless,
         json_grouping,
         false,
+        None,
     )
 }
 
@@ -858,6 +872,7 @@ fn shape_stdout_with_mode(
     justless: &str,
     json_grouping: bool,
     lossless_only: bool,
+    exit_status: Option<i32>,
 ) -> Result<Option<Vec<u8>>> {
     if !lossless_only && let Some(intent) = intent {
         return intent_preview(stdout, intent, max_bytes, justless, run_id)
@@ -866,13 +881,14 @@ fn shape_stdout_with_mode(
     }
 
     let size = fs::metadata(stdout)?.len();
+    let mut loaded_text: Option<String> = None;
     if size > 0 && size <= justless_views::jsonview::LIMIT as u64 {
         let head = read_prefix(stdout, 64)?;
         let can_read = size <= TEXT_SHAPE_LIMIT || could_be_json_prefix(&head);
         if can_read {
             let bytes = fs::read(stdout)?;
             if let Ok(text) = String::from_utf8(bytes) {
-                match shape_text_preview_with_mode(
+                match shape_text_preview_with_exit(
                     &text,
                     max_bytes,
                     workspace_root,
@@ -880,6 +896,7 @@ fn shape_stdout_with_mode(
                     json_grouping,
                     None,
                     lossless_only,
+                    exit_status,
                 ) {
                     ShapedText::Ready(preview)
                         if preview.len() <= max_bytes
@@ -888,15 +905,9 @@ fn shape_stdout_with_mode(
                         return Ok(Some(preview));
                     }
                     ShapedText::UseCaptureStacktrace if !lossless_only => return Ok(None),
-                    ShapedText::OutlineCollapsed(collapsed) if !lossless_only => {
-                        if let Some(outlined) =
-                            outline_collapsed_text(&collapsed, max_bytes, justless, run_id)
-                        {
-                            return Ok(Some(outlined));
-                        }
-                    }
                     _ => {}
                 }
+                loaded_text = Some(text);
             }
         }
     }
@@ -905,13 +916,36 @@ fn shape_stdout_with_mode(
         return Ok(None);
     }
 
+    // When a failing script prints error diagnostics or a runtime exception to
+    // stdout without matching a structured view above, preserve failure-first
+    // diagnostics instead of blindly truncating the middle via `focus::outline`.
+    if exit_status.is_some_and(|code| code != 0)
+        && let Some(ref text) = loaded_text
+        && !text.contains('\0')
+    {
+        if capture::failure_lines(text).into_iter().any(|hit| hit) {
+            return Ok(None);
+        }
+        if let Some(failure_first) = shape_failure_first(
+            text,
+            max_bytes,
+            workspace_root,
+            "stdout",
+            Some(justless),
+            Some(run_id),
+        ) {
+            return Ok(Some(failure_first.into_bytes()));
+        }
+    }
+
     justless_core::focus::outline(stdout, max_bytes, justless, run_id)
         .context("could not outline stdout")
 }
 
-/// Shapes UTF-8 stream text using the Wave-1/Wave-2 engines (`jsonview`,
-/// `tableview`, `csvview`, `logview`, `stacktrace`), applying `redactor` first
-/// whenever one is provided.
+/// Shapes UTF-8 stream text using the Wave-1..Wave-17 engines (`jsonview`,
+/// `tableview`, `csvview`, unified diffs, `deptree`, `buildkit`, `logview`,
+/// 10-runtime `stacktrace`, and failure-first stderr compaction), applying
+/// `redactor` first whenever one is provided.
 #[cfg(test)]
 fn shape_text_preview(
     raw: &str,
@@ -932,6 +966,7 @@ fn shape_text_preview(
     )
 }
 
+#[cfg(test)]
 fn shape_text_preview_with_mode(
     raw: &str,
     max_bytes: usize,
@@ -941,6 +976,30 @@ fn shape_text_preview_with_mode(
     redactor: Option<&justless_core::redact::Redactor>,
     lossless_only: bool,
 ) -> ShapedText {
+    shape_text_preview_with_exit(
+        raw,
+        max_bytes,
+        workspace_root,
+        stream,
+        json_grouping,
+        redactor,
+        lossless_only,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_text_preview_with_exit(
+    raw: &str,
+    max_bytes: usize,
+    workspace_root: &Path,
+    stream: &str,
+    json_grouping: bool,
+    redactor: Option<&justless_core::redact::Redactor>,
+    lossless_only: bool,
+    exit_status: Option<i32>,
+) -> ShapedText {
+    // Always redact secrets BEFORE any shaping, detection, or compaction.
     let text = match redactor {
         Some(redactor) => redactor.text(raw),
         None => Cow::Borrowed(raw),
@@ -994,22 +1053,49 @@ fn shape_text_preview_with_mode(
         return ShapedText::Fallback;
     }
 
+    if stream == "stdout"
+        && let Some(diff_view) = shape_unified_diff(text, max_bytes)
+    {
+        return ShapedText::Ready(diff_view.into_bytes());
+    }
+
+    if stream == "stdout"
+        && let Some(dep_view) = shape_deptree(text, max_bytes)
+    {
+        return ShapedText::Ready(dep_view.into_bytes());
+    }
+
+    if let Some(build_view) = shape_buildkit(stream, text, exit_status, max_bytes) {
+        return ShapedText::Ready(build_view.into_bytes());
+    }
+
     if looks_like_structured_logs(text)
         && let Some(folded) = format_logview(stream, text, max_bytes)
     {
         return ShapedText::Ready(folded.into_bytes());
     }
 
-    if let Some((collapsed, native)) = collapse_stacktrace(text, Some(workspace_root), Some(stream))
+    if let Some(collapsed) =
+        justless_views::stacktrace::collapse(text, Some(workspace_root), Some(stream))
     {
         if collapsed.len() <= max_bytes {
             return ShapedText::Ready(collapsed.into_bytes());
         }
-        return if native {
-            ShapedText::UseCaptureStacktrace
-        } else {
-            ShapedText::OutlineCollapsed(collapsed)
-        };
+        if stream == "stderr"
+            && let Some(failure_first) =
+                shape_failure_first(text, max_bytes, workspace_root, stream, None, None)
+        {
+            return ShapedText::Ready(failure_first.into_bytes());
+        }
+        return ShapedText::UseCaptureStacktrace;
+    }
+
+    if stream == "stderr"
+        && text.len() > max_bytes
+        && let Some(failure_first) =
+            shape_failure_first(text, max_bytes, workspace_root, stream, None, None)
+    {
+        return ShapedText::Ready(failure_first.into_bytes());
     }
 
     ShapedText::Fallback
@@ -1087,12 +1173,518 @@ fn clip_json_view(view: String, max_bytes: usize) -> Option<Vec<u8>> {
 }
 
 fn format_logview(stream: &str, text: &str, max_bytes: usize) -> Option<String> {
-    let folded = if stream == "stderr" {
-        justless_views::logview::format("", text, max_bytes)?
-    } else {
-        justless_views::logview::format(text, "", max_bytes)?
-    };
+    let folded = justless_views::logview::format_stream(stream, text, max_bytes)?;
     (folded.len() <= max_bytes && folded.len() < text.len()).then_some(folded)
+}
+
+/// Compacts Git unified diffs (`diff --git` / `diff --cc` / `commit <sha>` + patch)
+/// emitted by an `exec` script using `justless_reports::summary`'s tiered diff
+/// compactor, strictly gated on `<= max_bytes && < text.len()`.
+fn shape_unified_diff(text: &str, max_bytes: usize) -> Option<String> {
+    let has_ansi = text.contains('\x1b');
+    let mut first_non_empty: Option<Cow<'_, str>> = None;
+    let mut saw_diff_header = false;
+    let mut sampled = 0usize;
+    for raw in text.lines() {
+        let clean = if has_ansi {
+            strip_ansi(raw)
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let line = clean.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(Cow::Owned(line.to_owned()));
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("diff --cc ")
+            || line.starts_with("diff --combined ")
+        {
+            saw_diff_header = true;
+            break;
+        }
+        sampled += 1;
+        if sampled >= 64 {
+            break;
+        }
+    }
+    if !saw_diff_header {
+        return None;
+    }
+    let first = first_non_empty.as_deref().unwrap_or("");
+    let family = if let Some(rest) = first.strip_prefix("commit ")
+        && let Some(sha) = rest.split_whitespace().next()
+        && (7..=64).contains(&sha.len())
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        "git show"
+    } else {
+        "git diff"
+    };
+
+    let mut parser = justless_reports::summary::Parser::new(family, None);
+    for (idx, raw) in text.split_inclusive('\n').enumerate() {
+        let clean = if has_ansi {
+            strip_ansi(raw)
+        } else {
+            Cow::Borrowed(raw)
+        };
+        parser.observe(&clean, idx + 1);
+    }
+    let summary = parser.finish();
+    if summary.kind != "diff" || summary.items.is_empty() {
+        return None;
+    }
+    let rendered = summary.render_with_budget(None, 0, max_bytes)?;
+    (rendered.len() <= max_bytes && rendered.len() < text.len()).then_some(rendered)
+}
+
+/// Compacts BuildKit or classic Docker/Podman build transcripts emitted by an `exec`
+/// script via `justless_views::buildkit::format`, strictly gated on size.
+fn shape_buildkit(
+    stream: &str,
+    text: &str,
+    exit_status: Option<i32>,
+    max_bytes: usize,
+) -> Option<String> {
+    if !looks_like_buildkit(text) {
+        return None;
+    }
+    let (stdout, stderr) = if stream == "stderr" {
+        ("", text)
+    } else {
+        (text, "")
+    };
+    let rendered = justless_views::buildkit::format(stdout, stderr, exit_status, max_bytes)?;
+    (rendered.len() <= max_bytes && rendered.len() < text.len()).then_some(rendered)
+}
+
+fn looks_like_buildkit(text: &str) -> bool {
+    let has_ansi = text.contains('\x1b');
+    let mut bk_steps = 0usize;
+    let mut classic_steps = 0usize;
+    for raw in text.lines().take(120) {
+        let clean = if has_ansi {
+            strip_ansi(raw)
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let line = clean.trim();
+        if let Some(rest) = line.strip_prefix('#') {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && rest.as_bytes().get(digits) == Some(&b' ') {
+                let tail = &rest[digits + 1..];
+                if tail.starts_with('[')
+                    || tail.starts_with("DONE")
+                    || tail.starts_with("CACHED")
+                    || tail.starts_with("ERROR:")
+                    || tail.contains("transferring ")
+                    || tail.contains("load metadata")
+                    || tail.contains("exporting ")
+                {
+                    bk_steps += 1;
+                    if bk_steps >= 3 {
+                        return true;
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Step ") {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && rest[digits..].starts_with('/') && rest.contains(" : ") {
+                classic_steps += 1;
+                if classic_steps >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Auto-detects dependency tree / graph output across all 15 ecosystems supported
+/// by `justless_views::deptree` and formats it via `deptree::format`, failing closed
+/// on any non-dependency output or when not strictly smaller within `max_bytes`.
+fn shape_deptree(text: &str, max_bytes: usize) -> Option<String> {
+    let candidates = detect_deptree_candidates(text);
+    for (tool, args) in candidates {
+        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(view) = justless_views::deptree::format(tool, &owned_args, text, max_bytes)
+            && view.len() <= max_bytes
+            && view.len() < text.len()
+        {
+            return Some(view);
+        }
+    }
+    None
+}
+
+fn has_deptree_connector(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '│', '|']);
+    trimmed.starts_with("├── ")
+        || trimmed.starts_with("└── ")
+        || trimmed.starts_with("├─ ")
+        || trimmed.starts_with("└─ ")
+        || trimmed.starts_with("├─┬ ")
+        || trimmed.starts_with("└─┬ ")
+        || trimmed.starts_with("+--- ")
+        || trimmed.starts_with("\\--- ")
+        || trimmed.starts_with("+-- ")
+        || trimmed.starts_with("|-- ")
+        || trimmed.starts_with("`-- ")
+        || trimmed.starts_with("\\-- ")
+        || trimmed.starts_with("+- ")
+        || trimmed.starts_with("\\- ")
+        || (line.starts_with("  ")
+            && trimmed.starts_with("- ")
+            && (trimmed.contains("==")
+                || trimmed.contains("[required:")
+                || trimmed.contains("[requires:")))
+}
+
+fn looks_like_cargo_depth_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 2 || digits >= bytes.len() {
+        return false;
+    }
+    let rest = &line[digits..];
+    rest.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+        && rest.contains(" v")
+}
+
+fn detect_deptree_candidates(text: &str) -> Vec<(&'static str, &'static [&'static str])> {
+    let has_ansi = text.contains('\x1b');
+    let mut non_empty = 0usize;
+    let mut connector_lines = 0usize;
+    let mut cargo_depth_lines = 0usize;
+
+    let mut dotnet_project = false;
+    let mut dotnet_table = false;
+    let mut go_edge_lines = 0usize;
+    let mut go_versioned = 0usize;
+    let mut go_rejected = false;
+
+    let mut mvn_signal = false;
+    let mut gradle_signal = false;
+    let mut swift_signal = false;
+    let mut flutter_sdk = false;
+    let mut dart_sdk = false;
+    let mut pub_section = false;
+    let mut mix_signal = false;
+    let mut pip_signal = false;
+    let mut pip_reverse = false;
+    let mut composer_signal = false;
+    let mut yarn_signal = false;
+    let mut pnpm_signal = false;
+    let mut npm_signal = false;
+    let mut uv_signal = false;
+    let mut cargo_signal = false;
+    let mut cargo_roots: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut poetry_signal = false;
+
+    for raw in text.lines() {
+        let clean = if has_ansi {
+            strip_ansi(raw)
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let line = clean.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if non_empty > 120 {
+            break;
+        }
+
+        // .NET `dotnet list package`
+        if trimmed.starts_with("Project ") && trimmed.contains(" has ") {
+            dotnet_project = true;
+        }
+        if (trimmed.starts_with("Top-level Package") || trimmed.starts_with("Transitive Package"))
+            && trimmed.contains("Resolved")
+        {
+            dotnet_table = true;
+        }
+
+        // Connectors (strip `[INFO] ` prefix for Maven)
+        let body = line.strip_prefix("[INFO] ").unwrap_or(line);
+        let is_conn = has_deptree_connector(body);
+        if is_conn {
+            connector_lines += 1;
+        } else if looks_like_cargo_depth_line(line) {
+            cargo_depth_lines += 1;
+        }
+
+        // `go mod graph` (strict 2-token `<mod>[@ver] <mod>@ver` lines)
+        if !go_rejected && !is_conn && !trimmed.starts_with("go: ") && non_empty <= 40 {
+            let mut parts = trimmed.split_whitespace();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(a), Some(b), None)
+                    if !trimmed.bytes().any(|ch| {
+                        matches!(ch, b'{' | b'}' | b'[' | b']' | b'"' | b',' | b';' | b'=')
+                    }) =>
+                {
+                    let a_ok = a.contains('/') || a.contains('.') || a.contains('@');
+                    let b_ok = b.contains('/') || b.contains('.') || b.contains('@');
+                    if a_ok && b_ok {
+                        go_edge_lines += 1;
+                        if a.contains('@') || b.contains('@') {
+                            go_versioned += 1;
+                        }
+                    } else {
+                        go_rejected = true;
+                    }
+                }
+                _ => go_rejected = true,
+            }
+        }
+
+        // Maven (`[INFO] +- group:art:jar:ver:scope`)
+        if (line.starts_with("[INFO] ") && (is_conn || body.matches(':').count() >= 3))
+            || (is_conn && body.matches(':').count() >= 3 && !body.contains("://"))
+        {
+            mvn_signal = true;
+        }
+
+        // Gradle (`+--- group:art:ver`, `compileClasspath`, `> Task :dependencies`)
+        if trimmed.starts_with("> Task ")
+            || trimmed.contains("Classpath - ")
+            || ((trimmed.starts_with("+--- ")
+                || trimmed.starts_with("\\--- ")
+                || body.contains("+--- ")
+                || body.contains("\\--- "))
+                && body.matches(':').count() >= 2
+                && !body.contains("://"))
+        {
+            gradle_signal = true;
+        }
+
+        // Swift (`pkg<https://...@1.0.0>` or `App</path>`)
+        if trimmed.ends_with('>')
+            && (trimmed.contains("<https://")
+                || trimmed.contains("<http://")
+                || trimmed.contains("<git@")
+                || trimmed.contains("<file://")
+                || trimmed.contains("</"))
+        {
+            swift_signal = true;
+        }
+
+        // Dart / Flutter pub deps
+        if trimmed.starts_with("Flutter SDK ") {
+            flutter_sdk = true;
+        } else if trimmed.starts_with("Dart SDK ") {
+            dart_sdk = true;
+        } else if matches!(
+            trimmed,
+            "dev dependencies:" | "transitive dependencies:" | "dependency overrides:"
+        ) {
+            pub_section = true;
+        }
+
+        // Mix (`mix deps.tree`)
+        if trimmed.contains("(Hex package)")
+            || trimmed.starts_with("Dependencies have diverged:")
+            || trimmed.starts_with("==> ")
+            || (is_conn && trimmed.contains(" ~> "))
+        {
+            mix_signal = true;
+        }
+
+        // Pipdeptree (`pkg==ver`, `[required:`, `[requires:`)
+        if trimmed.contains("[requires:") {
+            pip_signal = true;
+            pip_reverse = true;
+        } else if trimmed.contains("[required:") && trimmed.contains("installed:") {
+            pip_signal = true;
+        } else if !is_conn && !line.starts_with(' ') && trimmed.contains("==") {
+            let (left, right) = trimmed.split_once("==").unwrap_or(("", ""));
+            if !left.is_empty() && !left.contains(' ') && !right.is_empty() && !right.contains(' ')
+            {
+                pip_signal = true;
+            }
+        }
+
+        // Composer (`vendor/pkg ver` without leading `@` or URL)
+        let node_text = if is_conn {
+            body.trim_start_matches([' ', '│', '|', '├', '└', '─', '┬', '+', '`', '\\', '-'])
+                .trim_start()
+        } else {
+            trimmed
+        };
+        if let Some((first_tok, rest_tok)) = node_text.split_once(char::is_whitespace) {
+            if !first_tok.starts_with('@')
+                && !first_tok.contains("://")
+                && let Some((vendor, pkg)) = first_tok.split_once('/')
+                && !vendor.is_empty()
+                && !pkg.is_empty()
+                && !pkg.contains('/')
+                && vendor
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                && pkg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                && !rest_tok.trim().is_empty()
+            {
+                composer_signal = true;
+            }
+
+            let ver_head = rest_tok.trim_start();
+            // Cargo / uv (`name vX.Y.Z`)
+            if let Some(after_v) = ver_head.strip_prefix('v')
+                && after_v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                if node_text.contains("(group:")
+                    || node_text.contains("(extra:")
+                    || node_text.contains("[required:")
+                    || node_text.contains("(editable)")
+                {
+                    uv_signal = true;
+                } else {
+                    cargo_signal = true;
+                }
+                if !is_conn && !line.starts_with(' ') {
+                    let ver = ver_head.split_whitespace().next().unwrap_or("");
+                    cargo_roots
+                        .entry(first_tok.to_owned())
+                        .or_default()
+                        .insert(ver.to_owned());
+                }
+            }
+
+            // Poetry constraints (`>=`, `^`, `~`, `*`, `!=`) on connector lines
+            if is_conn
+                && (ver_head.starts_with(">=")
+                    || ver_head.starts_with("<=")
+                    || ver_head.starts_with("^")
+                    || ver_head.starts_with("~")
+                    || ver_head.starts_with("!=")
+                    || ver_head == "*"
+                    || ver_head.ends_with("(circular dependency aborted here)"))
+            {
+                poetry_signal = true;
+            }
+        }
+
+        if matches!(
+            trimmed,
+            "[dev-dependencies]" | "[build-dependencies]" | "[dependencies]"
+        ) || trimmed.contains("(proc-macro)")
+        {
+            cargo_signal = true;
+        }
+
+        // JS trees (`npm ls`, `pnpm list`, `yarn list`)
+        if trimmed.starts_with("yarn list v") {
+            yarn_signal = true;
+        }
+        if matches!(
+            trimmed,
+            "dependencies:" | "devDependencies:" | "optionalDependencies:" | "peerDependencies:"
+        ) || trimmed.contains(" link:")
+        {
+            pnpm_signal = true;
+        }
+        if node_text.contains(" deduped")
+            || node_text.contains("UNMET ")
+            || trimmed.starts_with("npm ERR!")
+            || (is_conn && {
+                let tok = node_text.split_whitespace().next().unwrap_or("");
+                let after_scope = tok
+                    .strip_prefix('@')
+                    .and_then(|s| s.find('/').map(|i| &s[i + 1..]))
+                    .unwrap_or(tok);
+                after_scope.split_once('@').is_some_and(|(n, v)| {
+                    !n.is_empty() && v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                })
+            })
+        {
+            npm_signal = true;
+        }
+    }
+
+    let mut out: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+    let mut push = |tool: &'static str, args: &'static [&'static str]| {
+        if !out.contains(&(tool, args)) {
+            out.push((tool, args));
+        }
+    };
+
+    if dotnet_project && dotnet_table {
+        push("dotnet", &["list", "package"]);
+        return out;
+    }
+
+    if connector_lines == 0 && cargo_depth_lines == 0 {
+        if !go_rejected && go_edge_lines >= 6 && go_versioned >= 4 {
+            push("go", &["mod", "graph"]);
+        }
+        return out;
+    }
+
+    if mvn_signal {
+        push("mvn", &["dependency:tree"]);
+    }
+    if gradle_signal {
+        push("gradle", &["dependencies"]);
+    }
+    if swift_signal {
+        push("swift", &["package", "show-dependencies"]);
+    }
+    if flutter_sdk {
+        push("flutter", &["pub", "deps"]);
+    } else if dart_sdk || pub_section {
+        push("dart", &["pub", "deps"]);
+    }
+    if mix_signal {
+        push("mix", &["deps.tree"]);
+    }
+    if pip_signal {
+        if pip_reverse {
+            push("pipdeptree", &["-r"]);
+        }
+        push("pipdeptree", &[]);
+    }
+    if composer_signal {
+        push("composer", &["show", "--tree"]);
+    }
+    if yarn_signal {
+        push("yarn", &["list"]);
+    }
+    if pnpm_signal {
+        push("pnpm", &["list"]);
+    }
+    if npm_signal {
+        push("npm", &["ls"]);
+        push("yarn", &["list"]);
+        push("pnpm", &["list"]);
+    }
+    if uv_signal {
+        push("uv", &["tree"]);
+        push("uv", &["pip", "tree"]);
+        push("cargo", &["tree"]);
+    }
+    if cargo_signal || cargo_depth_lines >= 2 {
+        let has_dup_roots = cargo_roots.values().any(|vers| vers.len() >= 2);
+        if has_dup_roots {
+            push("cargo", &["tree", "-d"]);
+        }
+        push("cargo", &["tree"]);
+        push("uv", &["tree"]);
+        push("uv", &["pip", "tree"]);
+    }
+    if poetry_signal {
+        push("poetry", &["show", "--tree"]);
+    }
+
+    out
 }
 
 fn has_json_key(line: &str, quoted_key: &str) -> bool {
@@ -1193,9 +1785,48 @@ fn is_level_word_upper(word: &str) -> bool {
         .any(|level| word.eq_ignore_ascii_case(level))
 }
 
-/// Whether `text` looks like repetitive timestamped, JSON, level-prefixed, or
-/// container-prefixed structured logs eligible for `logview` folding. Plain numbered
-/// lines, CSV rows, and data exports return `false`.
+/// Whether `line` looks like a `logfmt` structured log line (`level=info ...`,
+/// `level="warn" ...`, or `ts=... msg=...`).
+fn is_logfmt_log_line(line: &str) -> bool {
+    if !line.contains('=') {
+        return false;
+    }
+    LOG_LOGFMT_LEVEL.is_match(line)
+        || (LOG_LOGFMT_TS.is_match(line) && LOG_LOGFMT_MSG.is_match(line))
+}
+
+/// Whether `line` looks like an Apache/Nginx/Gunicorn CLF or Combined HTTP access
+/// log (`<host> <ident> <user> [DD/Mon/YYYY:HH:MM:SS ±ZZZZ] "METHOD /path..." STATUS`).
+fn is_clf_access_log_line(line: &str) -> bool {
+    let Some((prefix, after_bracket)) = line.split_once(" [") else {
+        return false;
+    };
+    let Some((ts, after_ts)) = after_bracket.split_once("] \"") else {
+        return false;
+    };
+    if prefix.split_ascii_whitespace().count() != 3 {
+        return false;
+    }
+    let tb = ts.as_bytes();
+    if tb.len() < 20
+        || !tb[0].is_ascii_digit()
+        || !tb[1].is_ascii_digit()
+        || tb[2] != b'/'
+        || tb[6] != b'/'
+    {
+        return false;
+    }
+    let method = after_ts.split_ascii_whitespace().next().unwrap_or("");
+    matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE"
+    )
+}
+
+/// Whether `text` looks like repetitive timestamped, JSON, klog, `logfmt`,
+/// CLF/Combined/Envoy HTTP access, level-prefixed, or container-prefixed
+/// structured logs eligible for `logview` folding. Plain numbered lines, CSV
+/// rows, and data exports return `false`.
 fn looks_like_structured_logs(text: &str) -> bool {
     let has_ansi = text.contains('\x1b');
     let mut non_empty = 0usize;
@@ -1226,13 +1857,16 @@ fn looks_like_structured_logs(text: &str) -> bool {
             } else {
                 line
             };
+            let after_ts = strip_leading_timestamp(body).trim_start();
             let is_structured = is_json_log_line(body)
                 || LOG_KLOG.is_match(body)
+                || LOG_KLOG.is_match(after_ts)
                 || LOG_ISO_TS.is_match(body)
                 || LOG_SYSLOG_TS.is_match(body)
                 || LOG_CLOCK_TS.is_match(body)
                 || LOG_LEVEL_PREFIX.is_match(body)
-                || LOG_LOGFMT_LEVEL.is_match(body);
+                || is_logfmt_log_line(body)
+                || is_clf_access_log_line(body);
             if is_structured {
                 structured += 1;
             }
@@ -1244,239 +1878,312 @@ fn looks_like_structured_logs(text: &str) -> bool {
     non_empty >= 8 && structured >= 4 && structured * 5 >= sampled * 2
 }
 
-/// Collapses external runtime/package stack frames across Python, Node/V8/Deno/Bun,
-/// Java/Kotlin/Scala, Go, Rust (via `justless_views::stacktrace`), and Ruby, keeping 100% of
-/// error headers, throw-site frames, workspace/script frames, and redacted frames.
-/// Returns `(collapsed, used_native_stacktrace)`.
-fn collapse_stacktrace(
-    text: &str,
-    workspace_root: Option<&Path>,
-    stream: Option<&str>,
-) -> Option<(String, bool)> {
-    if let Some(collapsed) = justless_views::stacktrace::collapse(text, workspace_root, stream) {
-        return Some((collapsed, true));
+/// Whether an unindented or diagnostic line starts a multi-runtime failure block
+/// (covering .NET, PHP, Elixir, Ruby, Dart, Python, Node, Java, Go, Rust, and compilers).
+fn is_failure_header_line(plain: &str) -> bool {
+    let trimmed = plain.trim_start();
+    if trimmed.is_empty() {
+        return false;
     }
-    collapse_ruby_stacktrace(text, workspace_root, stream).map(|collapsed| (collapsed, false))
+    let unindented = trimmed.len() == plain.len();
+    if trimmed.starts_with("Unhandled exception")
+        || trimmed.starts_with("Fatal error:")
+        || trimmed.starts_with("Parse error:")
+        || trimmed.starts_with("PHP Fatal error:")
+        || trimmed.starts_with("PHP Parse error:")
+        || trimmed.starts_with("** (")
+        || trimmed.starts_with("Traceback")
+        || trimmed.starts_with("panic:")
+        || trimmed.starts_with("fatal error:")
+        || trimmed.starts_with("Exception in thread ")
+        || trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("thread '")
+        || trimmed.starts_with("stack backtrace:")
+        || trimmed.starts_with("FAILED")
+        || trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("error[")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("ERROR")
+        || trimmed.starts_with("[ERROR]")
+        || trimmed.starts_with("FATAL")
+        || trimmed.starts_with("[FATAL]")
+    {
+        return true;
+    }
+    if unindented
+        && (trimmed.contains("Error:")
+            || trimmed.contains("Exception:")
+            || (trimmed.contains(":in `") || trimmed.contains(":in '"))
+                && (trimmed.ends_with("Error)") || trimmed.ends_with("Exception)")))
+    {
+        return true;
+    }
+    false
 }
 
-fn ruby_workspace_roots(workspace_root: Option<&Path>) -> Vec<String> {
-    let mut roots = Vec::new();
-    if let Some(root) = workspace_root {
-        let norm = root.to_string_lossy().replace('\\', "/");
-        if !norm.is_empty() {
-            roots.push(norm);
-        }
-        if let Ok(canon) = root.canonicalize() {
-            let canon_norm = canon.to_string_lossy().replace('\\', "/");
-            if !canon_norm.is_empty() && !roots.contains(&canon_norm) {
-                roots.push(canon_norm);
-            }
-        }
-    }
-    roots
-}
-
-fn classify_ruby_frame(raw_path: &str, roots: &[String]) -> (bool, String) {
-    let trimmed = raw_path.trim();
-    let path_cow = if trimmed.contains('\\') {
-        Cow::Owned(trimmed.replace('\\', "/"))
-    } else {
-        Cow::Borrowed(trimmed)
-    };
-    let path = path_cow.as_ref();
-    if path.starts_with("<internal:") || path.starts_with("(eval") {
-        return (false, "ruby:internal".to_owned());
-    }
-    if let Some(after) = path.rsplit_once("/gems/").map(|(_, rest)| rest) {
-        let seg = after.split('/').next().unwrap_or("ruby");
-        let pkg = strip_gem_version(seg);
-        return (false, pkg.to_owned());
-    }
-    let external_markers = [
-        "/ruby/",
-        "/site_ruby/",
-        "/vendor_ruby/",
-        "/vendor/bundle/",
-        "/bundler/",
-        "/.rbenv/",
-        "/.rvm/",
-        "/.asdf/",
-        "/.mise/",
-    ];
-    if external_markers.iter().any(|m| path.contains(m)) {
-        return (false, "ruby".to_owned());
-    }
-    let is_abs = path.starts_with('/')
-        || (path.len() >= 3
-            && path.as_bytes()[0].is_ascii_alphabetic()
-            && path.as_bytes()[1] == b':'
-            && path.as_bytes()[2] == b'/');
-    if is_abs {
-        for root in roots {
-            let root = root.trim_end_matches('/');
-            if let Some(rest) = path.strip_prefix(root)
-                && let Some(rel) = rest.strip_prefix('/')
-            {
-                if rel.starts_with("vendor/") || rel.contains("/vendor/bundle/") {
-                    return (false, "ruby".to_owned());
-                }
-                return (true, String::new());
-            }
-        }
-        return (false, "ruby".to_owned());
-    }
-    if path.starts_with("vendor/") {
-        return (false, "ruby".to_owned());
-    }
-    (true, String::new())
-}
-
-fn strip_gem_version(segment: &str) -> &str {
-    for (idx, _) in segment.match_indices('-') {
-        if segment[idx + 1..]
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_digit())
-        {
-            return &segment[..idx];
-        }
-    }
-    segment
-}
-
-fn collapse_ruby_stacktrace(
-    text: &str,
-    workspace_root: Option<&Path>,
-    stream: Option<&str>,
-) -> Option<String> {
-    if !text.contains(":in ") {
-        return None;
-    }
-    let has_ansi = text.contains('\x1b');
-    let roots = ruby_workspace_roots(workspace_root);
-    let mut out = String::with_capacity(text.len());
-    let mut run: Vec<(usize, &str, String, String)> = Vec::new();
-    let mut collapsed_any = false;
-
-    let flush_run =
-        |run: &mut Vec<(usize, &str, String, String)>, out: &mut String, collapsed: &mut bool| {
-            if run.is_empty() {
-                return;
-            }
-            if run.len() >= justless_views::stacktrace::MIN_COLLAPSE_FRAMES {
-                let first_line = run.first().map_or(0, |r| r.0);
-                let last_line = run.last().map_or(0, |r| r.0);
-                let indent = run.first().map_or("", |r| r.2.as_str());
-                let orig_bytes: usize = run.iter().map(|r| r.1.len()).sum();
-                let mut counts: HashMap<&str, usize> = HashMap::new();
-                for (_, _, _, pkg) in run.iter() {
-                    if !pkg.is_empty() {
-                        *counts.entry(pkg.as_str()).or_insert(0) += 1;
-                    }
-                }
-                let mut pkgs: Vec<(&str, usize)> = counts.into_iter().collect();
-                pkgs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                let pkg_list: Vec<&str> = pkgs.into_iter().take(2).map(|(p, _)| p).collect();
-                let pkg_part = if pkg_list.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", pkg_list.join(", "))
-                };
-                let loc_part = match stream {
-                    Some(stream) => format!(" in {stream}:{first_line}-{last_line}"),
-                    None => String::new(),
-                };
-                let summary = format!(
-                    "{indent}[… {} runtime/dependency frames{pkg_part}{loc_part}]\n",
-                    run.len()
-                );
-                if summary.len() < orig_bytes {
-                    out.push_str(&summary);
-                    *collapsed = true;
-                    run.clear();
-                    return;
-                }
-            }
-            for (_, raw, _, _) in run.drain(..) {
-                out.push_str(raw);
-            }
-        };
-
-    for (idx, raw) in text.split_inclusive('\n').enumerate() {
-        let line_no = idx + 1;
-        let stripped_nl = raw.strip_suffix('\n').unwrap_or(raw);
-        let plain_cow = if has_ansi {
-            strip_ansi(stripped_nl)
+/// Rewinds a truncation byte offset so it never splits a `[redacted:...]` marker.
+fn rewind_unclosed_redaction(text: &str, end: usize) -> usize {
+    let end = text.floor_char_boundary(end.min(text.len()));
+    let slice = &text[..end];
+    if let Some(open) = slice.rfind('[') {
+        let tail = &slice[open..];
+        let prefix = "[redacted:";
+        let incomplete = if tail.len() >= prefix.len() {
+            tail.starts_with(prefix) && !tail.contains(']')
         } else {
-            Cow::Borrowed(stripped_nl)
+            prefix.starts_with(tail)
         };
-        let plain = plain_cow.trim_end_matches('\r');
-
-        if plain.starts_with([' ', '\t'])
-            && plain.contains(":in ")
-            && let Some(caps) = RUBY_FRAME.captures(plain)
-        {
-            let indent = caps.get(1).map_or("", |m| m.as_str()).to_owned();
-            let path = caps.get(2).map_or("", |m| m.as_str());
-            let has_redacted = plain.contains("[redacted:");
-            let (is_workspace, pkg) = classify_ruby_frame(path, &roots);
-            if !is_workspace && !has_redacted {
-                run.push((line_no, raw, indent, pkg));
-                continue;
-            }
+        if incomplete {
+            return open;
         }
-        flush_run(&mut run, &mut out, &mut collapsed_any);
-        out.push_str(raw);
     }
-    flush_run(&mut run, &mut out, &mut collapsed_any);
-
-    (collapsed_any && out.len() < text.len()).then_some(out)
+    end
 }
 
-/// Outlines already-collapsed text (such as a very large Ruby backtrace) to fit
-/// within `max_bytes`, keeping whole lines from both ends and a pointer to the log.
-fn outline_collapsed_text(
+fn clip_failure_line(line: &str, max_len: usize) -> Cow<'_, str> {
+    if line.len() <= max_len {
+        return Cow::Borrowed(line);
+    }
+    let has_nl = line.ends_with('\n');
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let suffix = if has_nl { "…\n" } else { "…" };
+    if max_len <= suffix.len() {
+        return Cow::Borrowed("");
+    }
+    let cut = rewind_unclosed_redaction(body, max_len - suffix.len());
+    let mut out = String::with_capacity(cut + suffix.len());
+    out.push_str(&body[..cut]);
+    out.push_str(suffix);
+    Cow::Owned(out)
+}
+
+/// Compacts already-redacted error/diagnostic/stacktrace output failure-first
+/// within `max_bytes`, collapsing external stack frames across all 10 runtimes,
+/// pinning failure blocks and stack traces before trailing context, and tagging
+/// each block with exact 1-based `[stream:A-B]` archive pointers.
+fn shape_failure_first(
     text: &str,
     max_bytes: usize,
-    justless: &str,
-    run_id: &str,
-) -> Option<Vec<u8>> {
-    let marker =
-        format!("[justless] stdout trace clipped · {justless} log {run_id} --stream stdout\n");
-    let body = max_bytes.saturating_sub(marker.len());
-    if body < 64 {
+    workspace_root: &Path,
+    stream: &str,
+    justless: Option<&str>,
+    run_id: Option<&str>,
+) -> Option<String> {
+    if text.is_empty() || max_bytes < 128 {
         return None;
     }
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut head = String::with_capacity(max_bytes);
-    let mut head_count = 0usize;
-    for &line in &lines {
-        if head.len() + line.len() > body / 2 {
-            break;
-        }
-        head.push_str(line);
-        head_count += 1;
+
+    let mut collapser =
+        justless_views::stacktrace::StreamCollapser::new(Some(workspace_root), Some(stream));
+    let mut lines = Vec::new();
+    for (idx, raw) in text.split_inclusive('\n').enumerate() {
+        collapser.push(raw, idx + 1, false, &mut lines);
     }
-    let tail_budget = body - head.len();
-    let mut tail_lines = Vec::new();
-    let mut tail_bytes = 0usize;
-    for &line in lines[head_count..].iter().rev() {
-        if tail_bytes + line.len() > tail_budget {
-            break;
-        }
-        tail_bytes += line.len();
-        tail_lines.push(line);
-    }
-    tail_lines.reverse();
-    if head.is_empty() && tail_lines.is_empty() {
+    collapser.flush(&mut lines);
+    if lines.is_empty() {
         return None;
     }
-    let mut out = head;
-    out.push_str(&marker);
-    for line in tail_lines {
-        out.push_str(line);
+
+    let capture_flags = capture::failure_lines(text);
+    let mut blocks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut open_idx: Option<usize> = None;
+    let mut open_follow = 0usize;
+    let mut in_failure_block = vec![false; lines.len()];
+
+    for (idx, item) in lines.iter().enumerate() {
+        let stripped = strip_ansi(&item.text);
+        let plain = stripped.trim_end_matches(['\n', '\r']);
+        let trimmed = plain.trim_start();
+        let line_no = item.range.0;
+        let is_capture_fail = line_no
+            .checked_sub(1)
+            .and_then(|i| capture_flags.get(i).copied())
+            .unwrap_or(false);
+        let is_frame = item.summary
+            || justless_views::stacktrace::is_inline_frame(plain)
+            || justless_views::stacktrace::is_rust_at_line(plain)
+            || justless_views::stacktrace::is_rust_frame_start(plain, open_idx.is_some())
+            || justless_views::stacktrace::is_go_location_line(plain)
+            || (open_idx.is_some() && justless_views::stacktrace::is_go_func_line(plain))
+            || trimmed.starts_with("File \"")
+            || trimmed.starts_with("Stack trace:")
+            || trimmed.starts_with("Caused by:")
+            || trimmed.starts_with("Suppressed:")
+            || trimmed.starts_with("goroutine ");
+        let is_header = is_failure_header_line(plain) || is_capture_fail;
+
+        if let Some(b_idx) = open_idx {
+            let indented_follow =
+                !trimmed.is_empty() && trimmed.len() < plain.len() && open_follow < 4;
+            if is_frame || indented_follow || (is_capture_fail && !is_failure_header_line(plain)) {
+                blocks[b_idx].1 = item.range.1;
+                blocks[b_idx].2.push(idx);
+                in_failure_block[idx] = true;
+                if !is_frame {
+                    open_follow += 1;
+                }
+                continue;
+            }
+            open_idx = None;
+            open_follow = 0;
+        }
+
+        if is_header || is_frame {
+            let b_idx = blocks.len();
+            blocks.push((item.range.0, item.range.1, vec![idx]));
+            in_failure_block[idx] = true;
+            open_idx = Some(b_idx);
+            open_follow = 0;
+        }
     }
-    (out.len() <= max_bytes).then(|| out.into_bytes())
+
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let footer = match (justless, run_id) {
+        (Some(cmd), Some(id)) => {
+            format!(
+                "[justless] {stream} compacted failure-first · {cmd} log {id} --stream {stream}\n"
+            )
+        }
+        _ => format!("[justless] {stream} compacted failure-first (exact output in full log)\n"),
+    };
+    let body_budget = max_bytes.saturating_sub(footer.len());
+    if body_budget < 64 {
+        return None;
+    }
+
+    // Reserve a small tail slice only when non-failure trailing lines exist.
+    let has_non_failure_tail = in_failure_block
+        .iter()
+        .rev()
+        .take(4)
+        .any(|&is_fail| !is_fail);
+    let tail_reserve = if has_non_failure_tail {
+        (body_budget / 4).min(512)
+    } else {
+        0
+    };
+    let diag_budget = body_budget.saturating_sub(tail_reserve);
+
+    let mut out = String::with_capacity(max_bytes);
+    let mut emitted_indices: HashSet<usize> = HashSet::new();
+    let mut seen_headers: HashSet<String> = HashSet::new();
+    let mut omitted_blocks = 0usize;
+
+    for (first_line, last_line, member_indices) in &blocks {
+        let Some(&first_idx) = member_indices.first() else {
+            continue;
+        };
+        let header_key = strip_ansi(&lines[first_idx].text).trim().to_owned();
+        if !seen_headers.insert(header_key) {
+            omitted_blocks += 1;
+            continue;
+        }
+
+        let tag = if first_line == last_line {
+            format!(" [{stream}:{first_line}]")
+        } else {
+            format!(" [{stream}:{first_line}-{last_line}]")
+        };
+
+        let mut block_text = String::new();
+        for (pos, &member_idx) in member_indices.iter().enumerate() {
+            let line = &lines[member_idx].text;
+            let mut formatted = if pos == 0 && !line.contains(&format!("[{stream}:")) {
+                let body = line.trim_end_matches(['\n', '\r']);
+                format!("{body}{tag}\n")
+            } else if line.ends_with('\n') {
+                line.clone()
+            } else {
+                format!("{line}\n")
+            };
+            if formatted.len() > 280 {
+                formatted = clip_failure_line(&formatted, 280).into_owned();
+            }
+            if out.len() + block_text.len() + formatted.len() > diag_budget {
+                if pos == 0 {
+                    // Try fitting at least the clipped header of the first block.
+                    let room = diag_budget.saturating_sub(out.len());
+                    if out.is_empty() && room >= 48 {
+                        let clipped = clip_failure_line(&formatted, room);
+                        if !clipped.is_empty() {
+                            block_text.push_str(&clipped);
+                            emitted_indices.insert(member_idx);
+                        }
+                    }
+                }
+                break;
+            }
+            block_text.push_str(&formatted);
+            emitted_indices.insert(member_idx);
+        }
+
+        if block_text.is_empty() {
+            omitted_blocks += 1;
+        } else {
+            out.push_str(&block_text);
+        }
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+
+    if omitted_blocks > 0 {
+        let note = format!(
+            "[… {omitted_blocks} additional/duplicate diagnostic block(s) in full {stream}]\n"
+        );
+        if out.len() + note.len() <= body_budget {
+            out.push_str(&note);
+        }
+    }
+
+    // Append concise non-failure tail lines when room remains.
+    if has_non_failure_tail {
+        let mut tail_lines: Vec<String> = Vec::new();
+        let mut tail_bytes = 0usize;
+        let tail_header = "[tail]\n";
+        let avail = body_budget.saturating_sub(out.len() + tail_header.len());
+        if avail >= 48 {
+            for (idx, item) in lines.iter().enumerate().rev().take(6) {
+                if emitted_indices.contains(&idx) {
+                    continue;
+                }
+                let raw = if item.text.ends_with('\n') {
+                    item.text.as_str()
+                } else {
+                    item.text.trim_end_matches('\r')
+                };
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let formatted = if raw.ends_with('\n') {
+                    clip_failure_line(raw, 200).into_owned()
+                } else {
+                    let mut s = clip_failure_line(raw, 199).into_owned();
+                    s.push('\n');
+                    s
+                };
+                if tail_bytes + formatted.len() > avail {
+                    break;
+                }
+                tail_bytes += formatted.len();
+                tail_lines.push(formatted);
+            }
+            if !tail_lines.is_empty() {
+                tail_lines.reverse();
+                out.push_str(tail_header);
+                for line in tail_lines {
+                    out.push_str(&line);
+                }
+            }
+        }
+    }
+
+    out.push_str(&footer);
+    (out.len() <= max_bytes && out.len() < text.len()).then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3730,7 +4437,7 @@ done
         fs::write(&log_file, &logs).unwrap();
         assert!(
             shape_stdout_with_mode(
-                &log_file, "run-1", 1024, None, root, "justless", false, true
+                &log_file, "run-1", 1024, None, root, "justless", false, true, None
             )
             .unwrap()
             .is_none()
@@ -3912,5 +4619,637 @@ done
             shape_text_preview_with_mode(&dart_trace, 4096, root, "stderr", false, None, true),
             ShapedText::Fallback
         ));
+    }
+
+    #[test]
+    fn wave15_to_17_stacktraces_dotnet_php_elixir_and_ruby34_collapse_cleanly() {
+        let root = Path::new("/workspace");
+        let redactor = test_redactor();
+        let secret = format!("ghp_{}", "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2");
+
+        // 1. .NET / C# stacktrace
+        let mut dotnet = String::from(
+            "Unhandled exception. System.InvalidOperationException: Ledger batch locked\n",
+        );
+        dotnet.push_str("   at Acme.Billing.LedgerService.Commit(String id) in /workspace/src/LedgerService.cs:line 88\n");
+        for i in 0..35 {
+            dotnet.push_str(&format!(
+                "   at Microsoft.AspNetCore.Mvc.Infrastructure.ActionMethodExecutor.Execute(Object target, Object[] args) in /_/src/Mvc/Executor.cs:line {}\n",
+                100 + i
+            ));
+        }
+        dotnet.push_str(
+            "   at Acme.Billing.Program.Main(String[] args) in /workspace/src/Program.cs:line 14\n",
+        );
+        let dotnet_shaped = match shape_text_preview(&dotnet, 4096, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected .NET stacktrace collapse"),
+        };
+        assert!(dotnet_shaped.len() * 4 < dotnet.len(), "{dotnet_shaped}");
+        assert!(
+            dotnet_shaped.contains("LedgerService.cs:line 88"),
+            "{dotnet_shaped}"
+        );
+        assert!(
+            dotnet_shaped.contains("Program.cs:line 14"),
+            "{dotnet_shaped}"
+        );
+        assert!(
+            dotnet_shaped.contains("runtime/dependency frames"),
+            "{dotnet_shaped}"
+        );
+        assert!(dotnet_shaped.contains("in stdout:"), "{dotnet_shaped}");
+
+        // 2. PHP / Laravel / Symfony stacktrace
+        let mut php = String::from(
+            "Fatal error: Uncaught RuntimeException: Invoice lock failed in /workspace/app/Services/Billing.php:42\nStack trace:\n",
+        );
+        php.push_str(
+            "#0 /workspace/app/Services/Billing.php(42): App\\Services\\Billing->commit()\n",
+        );
+        for i in 1..=35 {
+            php.push_str(&format!(
+                "#{i} /workspace/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php({}): Illuminate\\Pipeline\\Pipeline->Illuminate\\Pipeline\\{{closure}}()\n",
+                140 + i
+            ));
+        }
+        php.push_str("#36 /workspace/public/index.php(17): Illuminate\\Foundation\\Application->handleRequest()\n#37 {main}\n");
+        let php_shaped = match shape_text_preview(&php, 4096, root, "stderr", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected PHP stacktrace collapse"),
+        };
+        assert!(php_shaped.len() * 4 < php.len(), "{php_shaped}");
+        assert!(
+            php_shaped.contains("/workspace/app/Services/Billing.php(42)"),
+            "{php_shaped}"
+        );
+        assert!(
+            php_shaped.contains("/workspace/public/index.php(17)"),
+            "{php_shaped}"
+        );
+        assert!(php_shaped.contains("in stderr:"), "{php_shaped}");
+
+        // 3. Elixir / OTP stacktrace
+        let mut elixir = String::from("** (RuntimeError) checkout timeout\n");
+        elixir.push_str("    (my_app 0.1.0) lib/my_app/checkout.ex:48: MyApp.Checkout.submit/2\n");
+        for i in 0..35 {
+            elixir.push_str(&format!(
+                "    (phoenix 1.7.14) lib/phoenix/router.ex:{}: Phoenix.Router.__call__/5\n",
+                420 + i
+            ));
+        }
+        elixir.push_str(
+            "    (my_app 0.1.0) lib/my_app_web/endpoint.ex:12: MyAppWeb.Endpoint.call/2\n",
+        );
+        let elixir_shaped = match shape_text_preview(&elixir, 4096, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected Elixir stacktrace collapse"),
+        };
+        assert!(elixir_shaped.len() * 4 < elixir.len(), "{elixir_shaped}");
+        assert!(
+            elixir_shaped.contains("lib/my_app/checkout.ex:48"),
+            "{elixir_shaped}"
+        );
+        assert!(
+            elixir_shaped.contains("lib/my_app_web/endpoint.ex:12"),
+            "{elixir_shaped}"
+        );
+        assert!(elixir_shaped.contains("phoenix"), "{elixir_shaped}");
+        assert!(elixir_shaped.contains("in stdout:"), "{elixir_shaped}");
+
+        // 4. Ruby 3.4 single-quoted frames + secret redaction BEFORE collapsing
+        let mut ruby34 =
+            format!("app/checkout.rb:12:in 'Checkout#charge': auth={secret} (RuntimeError)\n");
+        ruby34.push_str("\tfrom /workspace/app/worker.rb:31:in 'Worker#perform'\n");
+        for i in 0..35 {
+            ruby34.push_str(&format!(
+                "\tfrom /usr/local/bundle/gems/sidekiq-7.2.0/lib/sidekiq/processor.rb:{}:in 'Sidekiq::Processor#dispatch'\n",
+                200 + i
+            ));
+        }
+        ruby34.push_str("\tfrom /workspace/bin/worker:9:in '<main>'\n");
+        let ruby_shaped =
+            match shape_text_preview(&ruby34, 4096, root, "stderr", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected Ruby 3.4 stacktrace collapse"),
+            };
+        assert!(
+            !ruby_shaped.contains(&secret),
+            "secret leaked:\n{ruby_shaped}"
+        );
+        assert!(ruby_shaped.contains("[redacted:"), "{ruby_shaped}");
+        assert!(ruby_shaped.contains("sidekiq"), "{ruby_shaped}");
+        assert!(
+            ruby_shaped.contains("/workspace/app/worker.rb:31"),
+            "{ruby_shaped}"
+        );
+        assert!(ruby_shaped.contains("in stderr:"), "{ruby_shaped}");
+    }
+
+    #[test]
+    fn wave15_to_17_logview_handles_logfmt_clf_envoy_and_slash_timestamps() {
+        let root = Path::new("/workspace");
+        let redactor = test_redactor();
+        let secret = format!("ghp_{}", "kL3mN4oP5qR6sT7uV8wX9yZ0aB1cD2eF3gH4");
+
+        // 1. Logfmt (quoted level + unquoted level + ts+msg without level) with pinned error
+        let mut logfmt = String::new();
+        for i in 1..=120 {
+            logfmt.push_str(&format!(
+                "time=2026-12-27T10:00:{:02}Z level=\"info\" component=ingester msg=\"flushed batch\" batch_id=b-{i:04} latency={}ms\n",
+                i % 60,
+                5 + i % 15
+            ));
+        }
+        logfmt.push_str(&format!(
+            "time=2026-12-27T10:03:01Z level=\"error\" component=ingester msg=\"parquet write failed\" err=\"disk_full\" token={secret}\n"
+        ));
+        assert!(looks_like_structured_logs(&logfmt));
+        let folded_lf =
+            match shape_text_preview(&logfmt, 2048, root, "stdout", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected logview for logfmt stream"),
+            };
+        assert!(folded_lf.len() <= 2048);
+        assert!(folded_lf.len() * 8 < logfmt.len(), "{folded_lf}");
+        assert!(folded_lf.contains("parquet write failed"), "{folded_lf}");
+        assert!(folded_lf.contains("[stdout:121]"), "{folded_lf}");
+        assert!(!folded_lf.contains(&secret), "secret leaked:\n{folded_lf}");
+        assert!(folded_lf.contains("[redacted:"), "{folded_lf}");
+
+        // 2. CLF / Combined HTTP access logs (Nginx/Apache) pinning 503 while folding 200s
+        let mut clf = String::new();
+        for i in 1..=160 {
+            clf.push_str(&format!(
+                "10.0.1.{} - - [27/Dec/2026:10:00:{:02} +0000] \"GET /api/v1/orders/{} HTTP/1.1\" 200 {} \"-\" \"curl/8.7.1\"\n",
+                (i % 40) + 1,
+                i % 60,
+                1000 + i,
+                400 + i
+            ));
+        }
+        clf.push_str(&format!(
+            "10.0.1.9 - - [27/Dec/2026:10:03:11 +0000] \"POST /api/v1/checkout?key={secret} HTTP/1.1\" 503 182 \"-\" \"curl/8.7.1\"\n"
+        ));
+        assert!(looks_like_structured_logs(&clf));
+        let folded_clf = match shape_text_preview(&clf, 2048, root, "stdout", false, Some(redactor))
+        {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for CLF HTTP access logs"),
+        };
+        assert!(folded_clf.len() <= 2048);
+        assert!(folded_clf.len() * 8 < clf.len(), "{folded_clf}");
+        assert!(folded_clf.contains("503"), "{folded_clf}");
+        assert!(folded_clf.contains("[stdout:161]"), "{folded_clf}");
+        assert!(
+            !folded_clf.contains(&secret),
+            "secret leaked:\n{folded_clf}"
+        );
+        assert!(folded_clf.contains("[redacted:"), "{folded_clf}");
+
+        // 3. Envoy timestamped access logs & Go slash-dated logs
+        let mut envoy = String::new();
+        for i in 1..=80 {
+            envoy.push_str(&format!(
+                "[2026-12-27T10:00:{:02}.123Z] \"GET /api/items/{i} HTTP/1.1\" 200 - 0 512 4 3 \"-\" \"envoy\"\n",
+                i % 60
+            ));
+        }
+        envoy.push_str(
+            "[2026-12-27T10:01:40.456Z] \"POST /api/charge HTTP/1.1\" 502 UF 0 98 102 100 \"-\" \"envoy\"\n",
+        );
+        assert!(looks_like_structured_logs(&envoy));
+        let folded_envoy = match shape_text_preview(&envoy, 2048, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for Envoy access logs"),
+        };
+        assert!(folded_envoy.contains("502"), "{folded_envoy}");
+        assert!(folded_envoy.contains("[stdout:81]"), "{folded_envoy}");
+
+        let mut go_slash = String::new();
+        for i in 1..=80 {
+            go_slash.push_str(&format!(
+                "2026/12/27 10:00:{:02} worker synced shard={i} ok\n",
+                i % 60
+            ));
+        }
+        go_slash.push_str("2026/12/27 10:02:00 ERROR shard-9 checksum mismatch\n");
+        assert!(looks_like_structured_logs(&go_slash));
+        let folded_go = match shape_text_preview(&go_slash, 2048, root, "stdout", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected logview for Go slash-dated logs"),
+        };
+        assert!(folded_go.contains("checksum mismatch"), "{folded_go}");
+        assert!(folded_go.contains("[stdout:81]"), "{folded_go}");
+    }
+
+    #[test]
+    fn deptree_auto_shaping_covers_all_15_ecosystems_and_fails_closed_on_non_trees() {
+        let root = Path::new("/workspace");
+
+        // 1. cargo tree (forward)
+        let mut cargo = String::from("acme-app v0.1.0 (/workspace)\n");
+        for i in 0..25 {
+            cargo.push_str(&format!(
+                "├── service_{i:02} v1.0.{i}\n│   ├── serde v1.0.219\n│   │   └── serde_derive v1.0.219 (proc-macro)\n│   └── syn v2.0.98 (*)\n"
+            ));
+        }
+        cargo.push_str("└── anyhow v1.0.95\n");
+
+        // 2. npm ls
+        let mut npm = String::from("acme-web@1.0.0 /workspace\n");
+        for i in 0..25 {
+            npm.push_str(&format!(
+                "├── pkg-{i:02}@1.2.{i}\n│   ├── lodash@4.17.21 deduped\n│   └── chalk@5.3.0\n"
+            ));
+        }
+        npm.push_str("└── UNMET PEER DEPENDENCY react@^19.0.0\n");
+
+        // 3. pnpm list
+        let mut pnpm = String::from("acme-web@1.0.0 /workspace\n\ndependencies:\n");
+        for i in 0..25 {
+            pnpm.push_str(&format!(
+                "├── mod-{i:02} 1.0.{i}\n│   ├── debug 4.3.7\n│   └── ms 2.1.3\n"
+            ));
+        }
+        pnpm.push_str("└── zod 3.24.1\n");
+
+        // 4. yarn list
+        let mut yarn = String::from("yarn list v1.22.22\n");
+        for i in 0..25 {
+            yarn.push_str(&format!(
+                "├─ lib-{i:02}@2.0.{i}\n│  ├─ tslib@2.8.1\n│  └─ semver@7.6.3\n"
+            ));
+        }
+        yarn.push_str("└─ express@4.21.1\n");
+
+        // 5. pipdeptree
+        let mut pip = String::new();
+        for i in 0..20 {
+            pip.push_str(&format!(
+                "service-{i:02}==1.0.{i}\n├── requests [required: >=2.31, installed: 2.32.3]\n│   ├── urllib3 [required: >=1.21.1, installed: 2.2.3]\n│   └── certifi [required: >=2017.4.17, installed: 2024.8.30]\n└── pydantic [required: >=2.0, installed: 2.9.2]\n"
+            ));
+        }
+
+        // 6. uv tree
+        let mut uv = String::from("acme-py v0.1.0\n");
+        for i in 0..25 {
+            uv.push_str(&format!(
+                "├── svc-{i:02} v1.0.{i} (group: dev)\n│   ├── httpx v0.27.2\n│   └── anyio v4.6.2 (*)\n"
+            ));
+        }
+        uv.push_str("└── pytest v8.3.4\n");
+
+        // 7. go mod graph
+        let mut gomod = String::new();
+        for i in 0..45 {
+            gomod.push_str(&format!(
+                "github.com/acme/app github.com/acme/mod{i:02}@v1.2.{i}\n"
+            ));
+            gomod.push_str(&format!(
+                "github.com/acme/mod{i:02}@v1.2.{i} golang.org/x/sys@v0.27.0\n"
+            ));
+            gomod.push_str(&format!(
+                "github.com/acme/mod{i:02}@v1.2.{i} golang.org/x/net@v0.31.0\n"
+            ));
+        }
+
+        // 8. mvn dependency:tree (must route to deptree, NOT logview!)
+        let mut mvn = String::from(
+            "[INFO] Scanning for projects...\n[INFO] --- dependency:3.8.0:tree (default-cli) @ billing ---\n[INFO] com.acme:billing:jar:1.0.0\n",
+        );
+        for i in 0..25 {
+            mvn.push_str(&format!(
+                "[INFO] +- com.acme:mod-{i:02}:jar:1.0.{i}:compile\n[INFO] |  +- org.slf4j:slf4j-api:jar:2.0.16:compile\n[INFO] |  \\- com.fasterxml.jackson.core:jackson-databind:jar:2.18.1:compile\n"
+            ));
+        }
+        mvn.push_str("[INFO] \\- junit:junit:jar:4.13.2:test\n[INFO] BUILD SUCCESS\n");
+
+        // 9. gradle dependencies
+        let mut gradle = String::from(
+            "> Task :dependencies\ncompileClasspath - Compile classpath for source set 'main'.\n",
+        );
+        for i in 0..25 {
+            gradle.push_str(&format!(
+                "+--- com.acme:mod-{i:02}:1.0.{i}\n|    +--- org.slf4j:slf4j-api:2.0.16\n|    \\--- com.google.guava:guava:32.1.3-jre -> 33.3.1-jre\n"
+            ));
+        }
+        gradle.push_str("\\--- org.jetbrains.kotlin:kotlin-stdlib:2.0.21\n");
+
+        // 10. dart pub deps
+        let mut dart = String::from("Dart SDK 3.6.0\nacme_app 1.0.0\n\ndependencies:\n");
+        for i in 0..25 {
+            dart.push_str(&format!(
+                "|-- pkg_{i:02} 1.0.{i}\n|   |-- collection 1.19.0\n|   `-- meta 1.16.0\n"
+            ));
+        }
+        dart.push_str("`-- http 1.2.2\n");
+
+        // 11. poetry show --tree
+        let mut poetry = String::new();
+        for i in 0..20 {
+            poetry.push_str(&format!(
+                "service-{i:02} 1.0.{i} Internal microservice package\n├── requests >=2.31,<3.0\n│   ├── urllib3 >=1.21.1,<3\n│   └── certifi >=2017.4.17\n└── typing-extensions >=4.12.0\n"
+            ));
+        }
+
+        // 12. composer show --tree
+        let mut composer = String::new();
+        for i in 0..20 {
+            composer.push_str(&format!(
+                "acme/service-{i:02} v1.0.{i} Service module\n├── psr/log ^3.0\n├── symfony/http-foundation ^7.1\n│   └── symfony/polyfill-mbstring ~1.15\n└── php >=8.2\n"
+            ));
+        }
+
+        // 13. mix deps.tree
+        let mut mix = String::from("acme_app\n");
+        for i in 0..25 {
+            mix.push_str(&format!(
+                "├── svc_{i:02} ~> 1.0 (Hex package)\n│   ├── jason ~> 1.4 (Hex package)\n│   └── telemetry ~> 1.2 (Hex package)\n"
+            ));
+        }
+        mix.push_str("└── phoenix ~> 1.7 (Hex package)\n");
+
+        // 14. swift package show-dependencies
+        let mut swift = String::from("AcmeApp</workspace>\n");
+        for i in 0..25 {
+            swift.push_str(&format!(
+                "├── svc-{i:02}<https://github.com/acme/svc-{i:02}.git@1.0.{i}>\n│   ├── swift-nio<https://github.com/apple/swift-nio.git@2.70.0>\n│   └── swift-log<https://github.com/apple/swift-log.git@1.6.1>\n"
+            ));
+        }
+        swift.push_str(
+            "└── swift-argument-parser<https://github.com/apple/swift-argument-parser.git@1.5.0>\n",
+        );
+
+        // 15. dotnet list package
+        let mut dotnet = String::from(
+            "Project 'Acme.Billing' has the following package references\n   [net8.0]:\n   Top-level Package                     Requested   Resolved\n",
+        );
+        for i in 0..20 {
+            dotnet.push_str(&format!(
+                "   > Acme.Module.{i:02}                       1.0.{i}       1.0.{i}\n"
+            ));
+        }
+        dotnet.push_str("\n   Transitive Package                    Resolved\n");
+        for i in 0..45 {
+            dotnet.push_str(&format!(
+                "   > System.Runtime.Helper.{i:02}             8.0.{}\n",
+                i % 10
+            ));
+        }
+
+        for (name, sample, expected_marker) in [
+            ("cargo tree", cargo.as_str(), "cargo tree"),
+            ("npm ls", npm.as_str(), "npm ls"),
+            ("pnpm list", pnpm.as_str(), "pnpm list"),
+            ("yarn list", yarn.as_str(), "yarn list"),
+            ("pipdeptree", pip.as_str(), "pipdeptree"),
+            ("uv tree", uv.as_str(), "uv tree"),
+            ("go mod graph", gomod.as_str(), "go mod graph"),
+            ("mvn dependency:tree", mvn.as_str(), "mvn dependency:tree"),
+            (
+                "gradle dependencies",
+                gradle.as_str(),
+                "gradle dependencies",
+            ),
+            ("dart pub deps", dart.as_str(), "dart pub deps"),
+            ("poetry show --tree", poetry.as_str(), "poetry show --tree"),
+            (
+                "composer show --tree",
+                composer.as_str(),
+                "composer show --tree",
+            ),
+            ("mix deps.tree", mix.as_str(), "mix deps.tree"),
+            (
+                "swift deps",
+                swift.as_str(),
+                "swift package show-dependencies",
+            ),
+            (
+                "dotnet list package",
+                dotnet.as_str(),
+                "dotnet list package",
+            ),
+        ] {
+            let shaped = match shape_text_preview(sample, 1600, root, "stdout", false, None) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected deptree view for {name}"),
+            };
+            assert!(
+                shaped.len() <= 1600 && shaped.len() < sample.len(),
+                "{name}: len={} raw={}",
+                shaped.len(),
+                sample.len()
+            );
+            assert!(
+                shaped.contains(expected_marker),
+                "{name}: expected {expected_marker:?} in:\n{shaped}"
+            );
+            assert!(
+                shaped.contains("[stdout:"),
+                "{name}: expected archive pointer in:\n{shaped}"
+            );
+            // lossless_only mode skips lossy deptree compaction.
+            assert!(
+                matches!(
+                    shape_text_preview_with_mode(sample, 1600, root, "stdout", false, None, true),
+                    ShapedText::Fallback
+                ),
+                "{name}: lossless_only must skip deptree"
+            );
+        }
+
+        // Negative control: plain filesystem `tree` listing must NOT trigger deptree.
+        let mut fs_tree = String::from(".\n");
+        for i in 0..40 {
+            fs_tree.push_str(&format!(
+                "├── dir_{i:02}\n│   ├── main.rs\n│   └── mod.rs\n"
+            ));
+        }
+        fs_tree.push_str("└── Cargo.toml\n");
+        assert!(matches!(
+            shape_text_preview(&fs_tree, 1024, root, "stdout", false, None),
+            ShapedText::Fallback
+        ));
+
+        // Secret redaction runs BEFORE deptree formatting.
+        let redactor = test_redactor();
+        let secret = format!("ghp_{}", "pQ5rS6tU7vW8xY9zA0bC1dE2fG3hI4jK5lM6");
+        let npm_secret = npm.replace("react@^19.0.0", &format!("token={secret}"));
+        let safe_npm =
+            match shape_text_preview(&npm_secret, 1600, root, "stdout", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected redacted npm deptree"),
+            };
+        assert!(!safe_npm.contains(&secret), "secret leaked:\n{safe_npm}");
+        assert!(safe_npm.contains("[redacted:"), "{safe_npm}");
+    }
+
+    #[test]
+    fn unified_diff_buildkit_and_failure_first_stderr_edge_cases() {
+        let root = Path::new("/workspace");
+        let redactor = test_redactor();
+        let secret = format!("ghp_{}", "uV7wX8yZ9aB0cD1eF2gH3iJ4kL5mN6oP7qR8");
+
+        // 1. Unified diff emitted on stdout compacts with archive pointers and redacts secrets first.
+        let mut diff = String::new();
+        for f in 0..8 {
+            diff.push_str(&format!(
+                "diff --git a/src/mod_{f}.rs b/src/mod_{f}.rs\nindex 1111111..2222222 100644\n--- a/src/mod_{f}.rs\n+++ b/src/mod_{f}.rs\n@@ -1,22 +1,22 @@\n"
+            ));
+            for line in 0..18 {
+                diff.push_str(&format!(
+                    " fn unchanged_{f}_{line}() {{ /* context padding */ }}\n"
+                ));
+            }
+            if f == 0 {
+                diff.push_str(&format!(
+                    "-const TOKEN: &str = \"{secret}\";\n+const TOKEN: &str = \"\";\n"
+                ));
+            } else {
+                diff.push_str(&format!("-let v = {f};\n+let v = {};\n", f + 1));
+            }
+        }
+        assert!(diff.len() > 5000);
+        let shaped_diff =
+            match shape_text_preview(&diff, 2048, root, "stdout", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected unified diff compaction"),
+            };
+        assert!(shaped_diff.len() <= 2048 && shaped_diff.len() < diff.len());
+        assert!(shaped_diff.contains("src/mod_0.rs"), "{shaped_diff}");
+        assert!(
+            !shaped_diff.contains(&secret),
+            "secret leaked:\n{shaped_diff}"
+        );
+
+        // 2. BuildKit transcript compacts cleanly on stdout and stderr.
+        let mut bk = String::from(
+            "#1 [internal] load build definition from Dockerfile\n#1 transferring dockerfile: 412B done\n#1 DONE 0.0s\n#2 [internal] load metadata for docker.io/library/rust:1.91\n#2 DONE 0.4s\n#3 [builder 1/4] FROM docker.io/library/rust:1.91\n#3 CACHED\n#4 [builder 2/4] RUN cargo build --release\n",
+        );
+        for i in 0..80 {
+            bk.push_str(&format!(
+                "#4 1.{i:02}    Compiling crate_dep_{i:02} v1.0.{i} (/usr/local/cargo/registry/src)\n"
+            ));
+        }
+        bk.push_str("#4 DONE 12.3s\n#5 exporting to image\n#5 DONE 0.2s\n");
+        let shaped_bk = match shape_text_preview(&bk, 1024, root, "stderr", false, None) {
+            ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected BuildKit compaction"),
+        };
+        assert!(shaped_bk.len() <= 1024 && shaped_bk.len() < bk.len());
+        assert!(shaped_bk.contains("[stderr:"), "{shaped_bk}");
+
+        // 3. Oversized stderr error + stacktrace compacts failure-first instead of blind Fallback.
+        let mut stderr_dump = String::new();
+        for i in 1..=140 {
+            stderr_dump.push_str(&format!(
+                "processing item {i:03} payload_chunk_abcdefghijklmnopqrstuvwxyz_0123456789\n"
+            ));
+        }
+        stderr_dump.push_str(&format!(
+            "Fatal error: Uncaught RuntimeException: upstream token={secret} rejected in /workspace/app/Pay.php:91\nStack trace:\n"
+        ));
+        stderr_dump.push_str("#0 /workspace/app/Pay.php(91): App\\Pay->charge()\n");
+        for i in 1..=20 {
+            stderr_dump.push_str(&format!(
+                "#{i} /workspace/vendor/guzzlehttp/guzzle/src/Client.php({}): GuzzleHttp\\Client->send()\n",
+                100 + i
+            ));
+        }
+        stderr_dump.push_str("#21 /workspace/app/Cli.php(12): App\\Pay->run()\n#22 {main}\n");
+        for i in 1..=60 {
+            stderr_dump.push_str(&format!(
+                "cleanup step {i:03} trailing_noise_abcdefghijklmnopqrstuvwxyz_0123456789\n"
+            ));
+        }
+        assert!(stderr_dump.len() > 10_000);
+        let shaped_err =
+            match shape_text_preview(&stderr_dump, 1536, root, "stderr", false, Some(redactor)) {
+                ShapedText::Ready(bytes) => String::from_utf8(bytes).unwrap(),
+                _ => panic!("expected failure-first stderr compaction"),
+            };
+        assert!(shaped_err.len() <= 1536, "len={}", shaped_err.len());
+        assert!(
+            shaped_err.contains("Fatal error: Uncaught RuntimeException"),
+            "{shaped_err}"
+        );
+        assert!(
+            shaped_err.contains("/workspace/app/Pay.php(91)"),
+            "{shaped_err}"
+        );
+        assert!(shaped_err.contains("[stderr:141-"), "{shaped_err}");
+        assert!(
+            !shaped_err.contains(&secret),
+            "secret leaked:\n{shaped_err}"
+        );
+        assert!(shaped_err.contains("[redacted:"), "{shaped_err}");
+
+        // 4. Failing stdout (exit != 0) with embedded diagnostics does NOT blindly truncate the middle.
+        let dir = tempfile::tempdir().unwrap();
+        let failing_out = dir.path().join("failing.out");
+        let mut out_body = String::new();
+        for i in 1..=120 {
+            out_body.push_str(&format!(
+                "step {i:03} normal progress output padding_0123456789\n"
+            ));
+        }
+        out_body.push_str("** (RuntimeError) checkout invariant broken\n");
+        out_body.push_str("    (my_app 0.1.0) lib/checkout.ex:19: MyApp.Checkout.run/1\n");
+        for i in 1..=120 {
+            out_body.push_str(&format!(
+                "after {i:03} normal teardown output padding_0123456789\n"
+            ));
+        }
+        fs::write(&failing_out, &out_body).unwrap();
+        let shaped_fail = shape_stdout_with_mode(
+            &failing_out,
+            "run-fail",
+            1024,
+            None,
+            root,
+            "justless",
+            false,
+            false,
+            Some(1),
+        )
+        .unwrap()
+        .expect("failure-first stdout preview");
+        let shaped_fail_str = String::from_utf8(shaped_fail).unwrap();
+        assert!(shaped_fail_str.len() <= 1024);
+        assert!(
+            shaped_fail_str.contains("** (RuntimeError) checkout invariant broken"),
+            "{shaped_fail_str}"
+        );
+        assert!(
+            shaped_fail_str.contains("justless log run-fail --stream stdout"),
+            "{shaped_fail_str}"
+        );
+
+        // 5. Empty and binary/NUL inputs fail safe without panicking.
+        assert!(matches!(
+            shape_text_preview("", 1024, root, "stdout", false, None),
+            ShapedText::Fallback
+        ));
+        assert!(matches!(
+            shape_text_preview("{\"a\":1}\0binary", 1024, root, "stdout", false, None),
+            ShapedText::Fallback
+        ));
+        let bin_file = dir.path().join("bin.out");
+        let mut bin_bytes = vec![0xffu8, 0xfe, 0x00, b'\n'];
+        bin_bytes.extend_from_slice(&[b'x'; 2048]);
+        fs::write(&bin_file, &bin_bytes).unwrap();
+        let _ = shape_stdout_with_mode(
+            &bin_file,
+            "run-bin",
+            1024,
+            None,
+            root,
+            "justless",
+            false,
+            false,
+            Some(0),
+        )
+        .unwrap();
     }
 }
