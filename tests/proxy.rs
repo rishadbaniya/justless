@@ -141,6 +141,12 @@ enum Reply {
         gate: Option<Receiver<()>>,
         piece: usize,
     },
+    /// Server-sent events framed with `Transfer-Encoding: chunked` over keep-alive.
+    /// With a gate, nothing after the first event is written until the gate opens.
+    ChunkedEvents {
+        events: Vec<String>,
+        gate: Option<Receiver<()>>,
+    },
 }
 
 type Script = Box<dyn FnMut(&Message) -> Reply + Send>;
@@ -232,6 +238,27 @@ fn serve_mock(stream: TcpStream, seen: &Mutex<Vec<Message>>, script: &Mutex<Scri
                     }
                 }
                 return;
+            }
+            Reply::ChunkedEvents { events, gate } => {
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\n\r\n";
+                writer.write_all(head.as_bytes()).unwrap();
+                writer.flush().unwrap();
+                for (i, event) in events.iter().enumerate() {
+                    let chunk = format!("{:x}\r\n{}\r\n", event.len(), event);
+                    if writer
+                        .write_all(chunk.as_bytes())
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if i == 0
+                        && let Some(gate) = &gate
+                    {
+                        let _ = gate.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                let _ = writer.write_all(b"0\r\n\r\n");
             }
         }
         writer.flush().unwrap();
@@ -5222,4 +5249,813 @@ fn live_zone_compacts_deptree_outputs_with_range_recall_and_fails_closed_on_pros
     assert!(range.status.success(), "{}", text(&range.stderr));
     contains(&text(&range.stdout), "service-pkg-00 1.0.0");
     contains(&text(&range.stdout), "pydantic >=1.7.4,<3.0.0");
+}
+
+#[test]
+fn live_zone_wave28_outlines_sticky_replay_and_secret_path_redaction_e2e() {
+    let (dir, mock, proxy) = session(|_| ok_json(), "--compact-live");
+    let root = dir.path();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-wave28-test"),
+    ];
+
+    // 1. Build realistic Wave 28-3 oversized payloads (> 8 KiB each).
+    let mut just_raw = String::from(
+        "set shell := [\"bash\", \"-euo\", \"pipefail\", \"-c\"]\nset dotenv-load\n\n",
+    );
+    for i in 0..42 {
+        just_raw.push_str(&format!(
+            "deploy_stage_{i:02} target=\"staging\":\n\
+             \x20   @echo \"Deploying billing stage {i:02} to {{{{target}}}}\"\n\
+             \x20   cargo build --release --package billing-worker-{i:02}\n\
+             \x20   ./scripts/verify_rollout.sh --stage {i:02} --env {{{{target}}}}\n\n"
+        ));
+    }
+    let just_guttered: String = just_raw
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| format!("{:>6}→{line}\n", idx + 10))
+        .collect();
+
+    let mut nginx_raw = String::from(
+        "worker_processes auto;\nhttp {\n\
+         \x20   upstream billing_backend {\n\
+         \x20       server 10.0.1.10:8080;\n\
+         \x20       keepalive 64;\n\
+         \x20   }\n\
+         \x20   server {\n\
+         \x20       listen 443 ssl http2;\n\
+         \x20       server_name api.billing.example.com;\n",
+    );
+    for i in 0..42 {
+        nginx_raw.push_str(&format!(
+            "        location /v1/service-{i:02}/ {{\n\
+             \x20           proxy_pass http://billing_backend;\n\
+             \x20           proxy_set_header Host $host;\n\
+             \x20           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+             \x20           proxy_read_timeout 30s;\n\
+             \x20       }}\n"
+        ));
+    }
+    nginx_raw.push_str("    }\n}\n");
+
+    let mut gitlab_raw = String::from(
+        "stages:\n  - lint\n  - test\n  - deploy\n\n\
+         .rust_base:\n  image: rust:1.91-bookworm\n\n",
+    );
+    for i in 0..55 {
+        gitlab_raw.push_str(&format!(
+            "verify_service_{i:02}:\n\
+             \x20 extends: .rust_base\n\
+             \x20 stage: test\n\
+             \x20 script:\n\
+             \x20   - cargo clippy --locked -p billing-service-{i:02} -- -D warnings\n\
+             \x20   - cargo test --locked -p billing-service-{i:02}\n\n"
+        ));
+    }
+
+    let mut openapi_yaml =
+        String::from("openapi: 3.1.0\ninfo:\n  title: Billing API\n  version: 2.0.0\npaths:\n");
+    for i in 0..32 {
+        openapi_yaml.push_str(&format!(
+            "  /v1/ledgers/{i:02}:\n\
+             \x20   get:\n\
+             \x20     operationId: getLedger{i:02}\n\
+             \x20     summary: Fetch billing ledger shard {i:02}\n\
+             \x20     responses:\n\
+             \x20       '200':\n\
+             \x20         description: Ledger shard payload for partition {i:02}\n\
+             \x20   post:\n\
+             \x20     operationId: syncLedger{i:02}\n\
+             \x20     summary: Sync billing ledger shard {i:02}\n\
+             \x20     responses:\n\
+             \x20       '202':\n\
+             \x20         description: Queued sync for partition {i:02}\n"
+        ));
+    }
+
+    let mut openapi_paths = Map::new();
+    for i in 0..36 {
+        openapi_paths.insert(
+            format!("/v1/invoices/{i:02}"),
+            json!({
+                "get": {
+                    "operationId": format!("listInvoices{i:02}"),
+                    "summary": format!("List invoices in shard {i:02}"),
+                    "parameters": [
+                        {"name": "cursor", "in": "query", "schema": {"type": "string"}, "description": format!("Pagination cursor for shard {i:02}")},
+                        {"name": "limit", "in": "query", "schema": {"type": "integer"}, "description": "Page size limit"}
+                    ],
+                    "responses": {"200": {"description": format!("Invoices page for shard {i:02}")}}
+                },
+                "post": {
+                    "operationId": format!("createInvoice{i:02}"),
+                    "summary": format!("Create invoice in shard {i:02}"),
+                    "responses": {"201": {"description": format!("Created invoice for shard {i:02}")}}
+                }
+            }),
+        );
+    }
+    let openapi_json = serde_json::to_string_pretty(&json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Invoice Gateway", "version": "3.0.0"},
+        "paths": openapi_paths
+    }))
+    .unwrap();
+
+    let mut sql_raw = String::from("CREATE SCHEMA IF NOT EXISTS billing;\n\n");
+    for i in 0..36 {
+        sql_raw.push_str(&format!(
+            "CREATE TABLE billing.settlement_batch_{i:02} (\n\
+             \x20   id BIGSERIAL PRIMARY KEY,\n\
+             \x20   tenant_id UUID NOT NULL,\n\
+             \x20   amount_cents BIGINT NOT NULL DEFAULT 0,\n\
+             \x20   status TEXT NOT NULL DEFAULT 'pending',\n\
+             \x20   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\
+             );\n\
+             CREATE INDEX idx_settlement_batch_{i:02}_tenant ON billing.settlement_batch_{i:02} (tenant_id);\n\n"
+        ));
+    }
+
+    let plain_json = serde_json::to_string_pretty(
+        &(0..180)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "service": "billing-api",
+                    "region": "us-east-1",
+                    "status": if i == 42 { "degraded" } else { "healthy" },
+                    "latency_ms": 10 + (i % 40)
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    for (name, len) in [
+        ("just_guttered", just_guttered.len()),
+        ("nginx_raw", nginx_raw.len()),
+        ("gitlab_raw", gitlab_raw.len()),
+        ("openapi_yaml", openapi_yaml.len()),
+        ("openapi_json", openapi_json.len()),
+        ("sql_raw", sql_raw.len()),
+        ("plain_json", plain_json.len()),
+    ] {
+        assert!(len > 8_192, "{name} too small ({len} bytes)");
+    }
+
+    let wave28_cases = [
+        (
+            "tu_just",
+            "Justfile",
+            just_guttered.as_str(),
+            "[outline: Justfile · L10-L",
+            "deploy_stage_00",
+        ),
+        (
+            "tu_nginx",
+            "nginx.conf",
+            nginx_raw.as_str(),
+            "[outline: nginx.conf · ",
+            "billing_backend",
+        ),
+        (
+            "tu_gitlab",
+            ".gitlab-ci.yml",
+            gitlab_raw.as_str(),
+            "[outline: .gitlab-ci.yml · ",
+            "verify_service_00",
+        ),
+        (
+            "tu_oa_yaml",
+            "api/openapi.yaml",
+            openapi_yaml.as_str(),
+            "[outline: api/openapi.yaml · ",
+            "GET /v1/ledgers/00",
+        ),
+        (
+            "tu_oa_json",
+            "api/openapi.json",
+            openapi_json.as_str(),
+            "[outline: api/openapi.json · ",
+            "GET /v1/invoices/00",
+        ),
+        (
+            "tu_sql",
+            "db/migrations/001_schema.sql",
+            sql_raw.as_str(),
+            "[outline: db/migrations/001_schema.sql · ",
+            "billing.settlement_batch_00",
+        ),
+    ];
+
+    let mut t1_uses: Vec<Value> = wave28_cases
+        .iter()
+        .map(|(id, path, _, _, _)| {
+            json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": path}})
+        })
+        .collect();
+    t1_uses.push(json!({"type": "tool_use", "id": "tu_plain", "name": "Read", "input": {"file_path": "data/payload.json"}}));
+    let mut t1_results: Vec<Value> = wave28_cases
+        .iter()
+        .map(|(id, _, content, _, _)| {
+            json!({"type": "tool_result", "tool_use_id": id, "content": content})
+        })
+        .collect();
+    t1_results
+        .push(json!({"type": "tool_result", "tool_use_id": "tu_plain", "content": plain_json}));
+
+    let t1_req = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "assistant", "content": t1_uses},
+            {"role": "user", "content": t1_results}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t1_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent1 = mock.seen().pop().unwrap().json();
+    let mut t1_wire = Vec::new();
+    let mut recall_ids = Vec::new();
+    for (idx, (_, path, orig, prefix, sym)) in wave28_cases.iter().enumerate() {
+        let out = sent1["messages"][1]["content"][idx]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            out.starts_with(prefix),
+            "{path} outline header mismatch:\n{out}"
+        );
+        contains(&out, sym);
+        contains(&out, " --from A --to B · compacted ");
+        let id = extract_recall_id(&out);
+        recall_ids.push((path.to_owned(), id, orig.as_bytes().to_vec()));
+        t1_wire.push(out);
+    }
+    let plain_out = sent1["messages"][1]["content"][6]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !plain_out.starts_with("[outline:"),
+        "plain JSON must use lossless jsonview:\n{plain_out}"
+    );
+    contains(&plain_out, "degraded");
+    let plain_id = extract_recall_id(&plain_out);
+    t1_wire.push(plain_out);
+
+    // 2. Turn 2: StickyCache replays all 7 Turn 1 items verbatim AND secret paths
+    //    (`.env-prod`, `.npmrc`, `certs/server.pem`) are NEVER outlined and ALWAYS redacted!
+    let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
+    let fake_npm = format!("{}{}A7kM2pQ9xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "npm", "_");
+    let fake_pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7v9xK2mP7wR4q";
+    let mut env_raw = format!("GITHUB_TOKEN={fake_gh}\n");
+    let mut npmrc_raw = format!("//registry.npmjs.org/:_authToken={fake_npm}\n");
+    let mut pem_raw = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{fake_pem_body}\n{fake_pem_body}\n-----END RSA PRIVATE KEY-----\n"
+    );
+    for i in 0..220 {
+        env_raw.push_str(&format!("BILLING_FEATURE_{i:03}=enabled_us_east_{i:03}\n"));
+        npmrc_raw.push_str(&format!(
+            "@acme-pkg-{i:03}:registry=https://npm.internal/\n"
+        ));
+        pem_raw.push_str(&format!(
+            "# certificate metadata comment line number {i:03} for tls cluster\n"
+        ));
+    }
+    assert!(env_raw.len() > 8_192 && npmrc_raw.len() > 8_192 && pem_raw.len() > 8_192);
+
+    let mut t2_req = t1_req.clone();
+    t2_req["messages"].as_array_mut().unwrap().push(json!({
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "tu_env_dash", "name": "Read", "input": {"file_path": "deploy/.env-prod"}},
+            {"type": "tool_use", "id": "tu_npmrc", "name": "Read", "input": {"file_path": "/home/alice/.npmrc"}},
+            {"type": "tool_use", "id": "tu_pem", "name": "Read", "input": {"file_path": "certs/server.pem"}}
+        ]
+    }));
+    t2_req["messages"].as_array_mut().unwrap().push(json!({
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tu_env_dash", "content": env_raw},
+            {"type": "tool_result", "tool_use_id": "tu_npmrc", "content": npmrc_raw},
+            {"type": "tool_result", "tool_use_id": "tu_pem", "content": pem_raw}
+        ]
+    }));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &headers,
+                &serde_json::to_vec(&t2_req).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent2 = mock.seen().pop().unwrap().json();
+    for (idx, expected) in t1_wire.iter().enumerate() {
+        assert_eq!(
+            sent2["messages"][1]["content"][idx]["content"]
+                .as_str()
+                .unwrap(),
+            expected,
+            "Turn 2 StickyCache replay mismatch at index {idx}"
+        );
+    }
+
+    let secret_assertions = [
+        (0, ".env-prod", fake_gh.as_str(), "github-token", &env_raw),
+        (1, ".npmrc", fake_npm.as_str(), "npm-token", &npmrc_raw),
+        (2, "server.pem", fake_pem_body, "private-key", &pem_raw),
+    ];
+    let mut secret_recalls = Vec::new();
+    for (idx, label, raw_secret, kind, orig) in secret_assertions {
+        let out = sent2["messages"][3]["content"][idx]["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !out.starts_with("[outline:"),
+            "{label} must NEVER be outlined:\n{out}"
+        );
+        assert!(!out.contains(raw_secret), "{label} leaked secret:\n{out}");
+        assert!(
+            out.contains(&format!("[redacted:{kind}]"))
+                || out.contains(&format!("[redacted:{kind}:")),
+            "{label} missing redaction marker {kind}:\n{out}"
+        );
+        secret_recalls.push((label, extract_recall_id(out), orig.as_bytes().to_vec()));
+    }
+
+    proxy.stop();
+
+    // 3. Exact byte-for-byte recall for all Wave 28-3 outlines, plain JSON, and unredacted secrets!
+    for (path, id, orig) in &recall_ids {
+        assert_eq!(recall(root, id).stdout, *orig, "recall mismatch for {path}");
+    }
+    assert_eq!(recall(root, &plain_id).stdout, plain_json.as_bytes());
+    for (label, id, orig) in &secret_recalls {
+        assert_eq!(
+            recall(root, id).stdout,
+            *orig,
+            "exact unredacted recall mismatch for {label}"
+        );
+    }
+    // Verify `--from A --to B` range recall against the Justfile outline!
+    let range = justless(
+        root,
+        &["recall", &recall_ids[0].1, "--from", "1", "--to", "3"],
+    );
+    assert!(range.status.success(), "{}", text(&range.stderr));
+    contains(&text(&range.stdout), "set dotenv-load");
+
+    // Zero prefix drift between Turn 1 and Turn 2!
+    for (idx, rec) in ledger(root).iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}
+
+#[test]
+fn http_proxy_resilience_chunked_compaction_multi_provider_sse_errors_hop_headers_and_fail_open() {
+    // -----------------------------------------------------------------------
+    // Part 1: Chunked request compaction with accurate forwarded Content-Length,
+    //         upstream 429/502/503/529 passthrough, hop-by-hop + Host + X-Justless-*,
+    //         malformed JSON / non-JSON / gzip fail-open, and clean --verbose stderr.
+    let error_429 =
+        br#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+    let error_503 = br#"{"error":{"code":503,"message":"service temporarily unavailable"}}"#;
+    let error_529 =
+        br#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+
+    let (dir, mock, proxy) = session(
+        move |req| match req.header("x-mock-mode") {
+            Some("429") => Reply::Raw {
+                status: 429,
+                headers: vec![
+                    ("content-type", "application/json".into()),
+                    ("retry-after", "17".into()),
+                ],
+                body: error_429.to_vec(),
+            },
+            Some("502") => Reply::Raw {
+                status: 502,
+                headers: vec![("content-type", "application/json".into())],
+                body: br#"{"error":"bad gateway"}"#.to_vec(),
+            },
+            Some("503") => Reply::Raw {
+                status: 503,
+                headers: vec![("content-type", "application/json".into())],
+                body: error_503.to_vec(),
+            },
+            Some("529") => Reply::Raw {
+                status: 529,
+                headers: vec![("content-type", "application/json".into())],
+                body: error_529.to_vec(),
+            },
+            Some("hop") => Reply::Raw {
+                status: 200,
+                headers: vec![
+                    ("content-type", "application/json".into()),
+                    ("connection", "close, X-Resp-Hop".into()),
+                    ("x-resp-hop", "must-be-stripped".into()),
+                    ("keep-alive", "timeout=5".into()),
+                    ("proxy-authenticate", "Basic realm=\"internal\"".into()),
+                    ("x-justless-upstream", "preserved-ok".into()),
+                ],
+                body: br#"{"ok":true}"#.to_vec(),
+            },
+            _ => ok_json(),
+        },
+        "--compact-live --verbose",
+    );
+    let root = dir.path();
+
+    // 1A. Transfer-Encoding: chunked request with oversized live-zone output -> compacted
+    //     with Transfer-Encoding removed and accurate forwarded Content-Length!
+    let big_items: Vec<Value> = (0..180)
+        .map(|i| {
+            json!({
+                "id": i,
+                "service": "checkout-api",
+                "region": "eu-west-1",
+                "status": if i == 55 { "failing" } else { "healthy" },
+                "latency_ms": 12 + (i % 35)
+            })
+        })
+        .collect();
+    let big_json = serde_json::to_string_pretty(&big_items).unwrap();
+    assert!(big_json.len() > 8_192);
+
+    let chunked_chat = serde_json::to_vec(&json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_chunk_1", "type": "function", "function": {"name": "list_health", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_chunk_1", "content": big_json}
+        ]
+    }))
+    .unwrap();
+    {
+        let mut stream = connect(proxy.port, 10);
+        stream
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\n\
+                  Host: 127.0.0.1\r\n\
+                  Content-Type: application/json\r\n\
+                  Transfer-Encoding: chunked\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .unwrap();
+        for part in chunked_chat.chunks(777) {
+            let chunk_head = format!("{:x}\r\n", part.len());
+            stream.write_all(chunk_head.as_bytes()).unwrap();
+            stream.write_all(part).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        let resp = read_message(&mut BufReader::new(stream), false).unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    let fwd_chunked = mock.seen().pop().unwrap();
+    assert!(fwd_chunked.header("transfer-encoding").is_none());
+    let expected_cl = fwd_chunked.body.len().to_string();
+    assert_eq!(
+        fwd_chunked.header("content-length"),
+        Some(expected_cl.as_str()),
+        "forwarded Content-Length must exactly match compacted body length"
+    );
+    assert!(
+        fwd_chunked.body.len() < chunked_chat.len(),
+        "chunked request should have been live-compacted"
+    );
+    let fwd_chunked_json = fwd_chunked.json();
+    let compacted_tool = fwd_chunked_json["messages"][1]["content"].as_str().unwrap();
+    contains(compacted_tool, "failing");
+    let chunked_recall_id = extract_recall_id(compacted_tool);
+
+    // 1B. Upstream 429, 502, 503, 529 error responses forwarded verbatim with exact status,
+    //     headers, and error JSON; AND a failed 429 live-compacted turn must NOT commit StickyCache!
+    let err_live_req = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_err_429", "type": "function", "function": {"name": "list_health", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_err_429", "content": big_json}
+        ]
+    });
+    let r429 = proxy.send(
+        "POST",
+        "/v1/chat/completions",
+        &[("content-type", "application/json"), ("x-mock-mode", "429")],
+        &serde_json::to_vec(&err_live_req).unwrap(),
+    );
+    assert_eq!(r429.status(), 429);
+    assert_eq!(r429.header("retry-after"), Some("17"));
+    assert_eq!(r429.body, error_429);
+
+    // Follow-up turn referencing `call_err_429` as a PRIOR turn: because Turn 1 failed with 429,
+    // StickyCache was NOT committed so `call_err_429` stays unmutated!
+    let mut after_429 = err_live_req.clone();
+    after_429["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "retrying"}));
+    after_429["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "continue"}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &[("content-type", "application/json")],
+                &serde_json::to_vec(&after_429).unwrap(),
+            )
+            .status(),
+        200
+    );
+    assert_eq!(
+        mock.seen().pop().unwrap().json()["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+        big_json,
+        "429 failed turn must not commit StickyCache"
+    );
+
+    for (mode, expected_status, expected_body) in [
+        ("502", 502u16, br#"{"error":"bad gateway"}"#.as_slice()),
+        ("503", 503u16, error_503.as_slice()),
+        ("529", 529u16, error_529.as_slice()),
+    ] {
+        let resp = proxy.send(
+            "POST",
+            "/v1/messages",
+            &[("content-type", "application/json"), ("x-mock-mode", mode)],
+            br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(resp.status(), expected_status, "mode {mode}");
+        assert_eq!(resp.body, expected_body, "mode {mode}");
+    }
+
+    // 1C. Hop-by-hop headers (fixed + Connection-nominated + Proxy-Auth*), Host rewrite
+    //     to upstream authority, and X-Justless-* pass-through!
+    {
+        let mut stream = connect(proxy.port, 10);
+        let payload =
+            br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}"#;
+        let raw_req = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: local-client.invalid:9999\r\n\
+             Content-Type: application/json\r\n\
+             Connection: close, X-Custom-Hop\r\n\
+             Keep-Alive: timeout=5, max=100\r\n\
+             Proxy-Connection: keep-alive\r\n\
+             TE: trailers\r\n\
+             Trailer: X-Sum\r\n\
+             Upgrade: h2c\r\n\
+             Proxy-Authorization: Basic c2VjcmV0\r\n\
+             X-Custom-Hop: drop-me\r\n\
+             X-Justless-Trace: trace-w30\r\n\
+             X-Mock-Mode: hop\r\n\
+             Content-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(raw_req.as_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+        let resp = read_message(&mut BufReader::new(stream), false).unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body, br#"{"ok":true}"#);
+        assert_eq!(resp.header("x-justless-upstream"), Some("preserved-ok"));
+        for stripped in ["x-resp-hop", "keep-alive", "proxy-authenticate"] {
+            assert!(
+                resp.header(stripped).is_none(),
+                "response leaked hop-by-hop header {stripped}: {:?}",
+                resp.headers
+            );
+        }
+    }
+    let fwd_hop = mock.seen().pop().unwrap();
+    let expected_host = mock.addr.to_string();
+    assert_eq!(
+        fwd_hop.header("host"),
+        Some(expected_host.as_str()),
+        "Host header must forward upstream authority, not client Host"
+    );
+    assert_eq!(fwd_hop.header("x-justless-trace"), Some("trace-w30"));
+    for stripped in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "proxy-authorization",
+        "x-custom-hop",
+    ] {
+        assert!(
+            fwd_hop.header(stripped).is_none(),
+            "request leaked hop-by-hop header {stripped}: {:?}",
+            fwd_hop.headers
+        );
+    }
+
+    // 1D. Clean fail-open for malformed JSON, non-JSON Content-Type, and gzip-compressed
+    //     request bodies across providers!
+    let malformed = b"{\"messages\":[{\"role\":\"user\"";
+    let resp_bad_json = proxy.send(
+        "POST",
+        "/v1/chat/completions",
+        &[("content-type", "application/json")],
+        malformed,
+    );
+    assert_eq!(resp_bad_json.status(), 200);
+    assert_eq!(mock.seen().pop().unwrap().body, malformed);
+
+    let plain_text_body = serde_json::to_vec(&err_live_req).unwrap();
+    let resp_non_json = proxy.send(
+        "POST",
+        "/v1/chat/completions",
+        &[("content-type", "text/plain; charset=utf-8")],
+        &plain_text_body,
+    );
+    assert_eq!(resp_non_json.status(), 200);
+    assert_eq!(mock.seen().pop().unwrap().body, plain_text_body);
+
+    // Gzip magic + compressed bytes with `Content-Encoding: gzip` on Anthropic + Gemini!
+    let gzip_bytes: &[u8] = &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03];
+    for target in [
+        "/v1/messages",
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+    ] {
+        let resp_gz = proxy.send(
+            "POST",
+            target,
+            &[
+                ("content-type", "application/json"),
+                ("content-encoding", "gzip"),
+            ],
+            gzip_bytes,
+        );
+        assert_eq!(resp_gz.status(), 200, "{target}");
+        let fwd_gz = mock.seen().pop().unwrap();
+        assert_eq!(fwd_gz.header("content-encoding"), Some("gzip"));
+        assert_eq!(fwd_gz.body, gzip_bytes);
+    }
+
+    let stop_out = proxy.stop();
+    let stderr = text(&stop_out.stderr);
+    // `--verbose` logs cleanly to stderr, one line per request, with no leaked credentials!
+    contains(
+        &stderr,
+        "200 chat_completions gpt-4o - · compact · live compacted 1",
+    );
+    contains(&stderr, "429 chat_completions gpt-4o");
+    contains(&stderr, "529 messages claude-haiku-4-5");
+    contains(&stderr, "encoded-request");
+    contains(&stderr, "non-json");
+    assert!(!stderr.contains("c2VjcmV0"), "leaked Proxy-Authorization");
+    // Exact recall of the chunked compacted request!
+    assert_eq!(recall(root, &chunked_recall_id).stdout, big_json.as_bytes());
+    let reasons: Vec<String> = ledger(root)
+        .iter()
+        .filter_map(|r| r["reason"].as_str().map(str::to_owned))
+        .collect();
+    assert!(reasons.contains(&"unparsed".to_owned()), "{reasons:?}");
+    assert!(reasons.contains(&"non-json".to_owned()), "{reasons:?}");
+    assert!(
+        reasons
+            .iter()
+            .filter(|r| r.as_str() == "encoded-request")
+            .count()
+            == 2,
+        "{reasons:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // Part 2: Gated `Transfer-Encoding: chunked` SSE streaming passthrough with
+    //         ZERO buffering stalls across Anthropic, OpenAI Chat/Responses,
+    //         and Google Gemini `:streamGenerateContent?alt=sse`!
+    let sse_cases = [
+        (
+            "anthropic",
+            "/v1/messages",
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sse\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n".to_owned(),
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n".to_owned(),
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned(),
+            ],
+            "message_start",
+            "message_stop",
+        ),
+        (
+            "openai_chat",
+            "/v1/chat/completions",
+            vec![
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk-1\"}}]}\n\n".to_owned(),
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk-2\"}}]}\n\n".to_owned(),
+                "data: [DONE]\n\n".to_owned(),
+            ],
+            "chunk-1",
+            "data: [DONE]",
+        ),
+        (
+            "openai_responses",
+            "/v1/responses",
+            vec![
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"resp-1\"}\n\n".to_owned(),
+                "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n".to_owned(),
+            ],
+            "resp-1",
+            "response.completed",
+        ),
+        (
+            "gemini",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            vec![
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem-first\"}]}}]}\n\n".to_owned(),
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem-final\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_owned(),
+            ],
+            "gem-first",
+            "gem-final",
+        ),
+    ];
+
+    for (label, target, sse_events, first_marker, last_marker) in sse_cases {
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(Some(gate_rx)));
+        let events_for_mock = sse_events.clone();
+        let (_sdir, _smock, sproxy) = session(
+            move |_| Reply::ChunkedEvents {
+                events: events_for_mock.clone(),
+                gate: gate.lock().unwrap().take(),
+            },
+            "--compact-live",
+        );
+
+        let mut stream = connect(sproxy.port, 5);
+        let req_body = b"{\"stream\":true}";
+        let req = request_bytes(
+            "POST",
+            target,
+            &[("content-type", "application/json")],
+            req_body,
+        );
+        stream.write_all(&req).unwrap();
+
+        let started = Instant::now();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !text(&received).contains(first_marker) {
+            let n = stream
+                .read(&mut buf)
+                .unwrap_or_else(|e| panic!("{label}: stalled waiting for first SSE event: {e}"));
+            assert!(n > 0, "{label}: closed before first SSE event");
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{label}: first SSE event buffered"
+        );
+        let so_far = text(&received);
+        contains(&so_far, "text/event-stream");
+        contains(&so_far, "transfer-encoding: chunked");
+        assert!(
+            !so_far.contains(last_marker),
+            "{label}: gate had not opened yet"
+        );
+
+        gate_tx.send(()).unwrap();
+        stream.read_to_end(&mut received).unwrap();
+        let full = text(&received);
+        assert!(
+            full.ends_with("0\r\n\r\n"),
+            "{label}: missing chunked terminator:\n{full}"
+        );
+        // Decode the HTTP response and verify exact verbatim SSE byte parity!
+        let decoded = read_message(&mut BufReader::new(received.as_slice()), false).unwrap();
+        assert_eq!(decoded.status(), 200, "{label}");
+        assert_eq!(
+            text(&decoded.body),
+            sse_events.concat(),
+            "{label}: SSE stream bytes were mutated"
+        );
+        sproxy.stop();
+    }
 }

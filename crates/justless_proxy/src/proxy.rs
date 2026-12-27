@@ -1060,6 +1060,100 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
     headers.get(name).map(|value| value.as_bytes())
 }
 
+/// Whether the request declares a non-identity `Content-Encoding` (such as
+/// `gzip`, `deflate`, `br`, or `zstd`). Compressed request bodies are relayed
+/// verbatim without parsing or compaction.
+fn has_encoded_body(head: &Head) -> bool {
+    head.headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, v)| v.split(|&b| b == b','))
+        .any(|part| {
+            let token = part.trim_ascii();
+            !token.is_empty() && !token.eq_ignore_ascii_case(b"identity")
+        })
+}
+
+/// Whether the request declares an explicit non-JSON `Content-Type` (such as
+/// `text/plain`, `multipart/form-data`, or `application/octet-stream`). Absent
+/// or blank `Content-Type` headers are still allowed as JSON candidates.
+fn has_non_json_content_type(head: &Head) -> bool {
+    let Some(raw) = head.header("content-type") else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return true;
+    };
+    let media = text.split(';').next().unwrap_or_default().trim();
+    if media.is_empty() {
+        return false;
+    }
+    let lower = media.to_ascii_lowercase();
+    !(lower == "application/json"
+        || lower == "text/json"
+        || (lower.contains('/') && lower.ends_with("+json")))
+}
+
+/// Extracts custom header names nominated as hop-by-hop by `Connection` headers
+/// (RFC 9110 §7.6.1).
+fn connection_nominated_names<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+    let mut names = Vec::new();
+    for raw in values {
+        for part in raw.split(|&b| b == b',') {
+            let trimmed = part.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(token) = std::str::from_utf8(trimmed)
+                && !http::hop_by_hop(token)
+                && !token.eq_ignore_ascii_case("close")
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(token))
+            {
+                names.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    names
+}
+
+fn is_extra_hop_by_hop(name: &str, nominated: &[String]) -> bool {
+    name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || nominated.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Prepares outbound request headers for `Upstream::send`, stripping RFC 9110
+/// `Proxy-Authenticate` / `Proxy-Authorization` and any headers nominated by
+/// `Connection`, and optionally merging Anthropic's context-management beta.
+fn outbound_headers<'a>(
+    headers: &'a [(String, Vec<u8>)],
+    add_beta: bool,
+) -> std::borrow::Cow<'a, [(String, Vec<u8>)]> {
+    let nominated = connection_nominated_names(
+        headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+            .map(|(_, v)| v.as_slice()),
+    );
+    let needs_strip = headers
+        .iter()
+        .any(|(n, _)| is_extra_hop_by_hop(n, &nominated));
+    if !add_beta && !needs_strip {
+        return std::borrow::Cow::Borrowed(headers);
+    }
+    let mut filtered: Vec<(String, Vec<u8>)> = headers
+        .iter()
+        .filter(|(n, _)| !is_extra_hop_by_hop(n, &nominated))
+        .cloned()
+        .collect();
+    if add_beta {
+        plan::merge_beta(&mut filtered);
+    }
+    std::borrow::Cow::Owned(filtered)
+}
+
 /// Handles one request and returns whether the connection can be reused.
 fn handle(
     shared: &Shared,
@@ -1100,7 +1194,10 @@ fn handle(
     }
     let too_large = body.len() as u64 > MAX_BODY;
     let browser = head.header("origin").is_some();
-    let candidate = endpoint != Endpoint::Other && !too_large && !browser;
+    let encoded_req = has_encoded_body(head);
+    let non_json_req = has_non_json_content_type(head);
+    let candidate =
+        endpoint != Endpoint::Other && !too_large && !browser && !encoded_req && !non_json_req;
     let mut planned = if too_large {
         Planned::pass("too-large")
     } else if endpoint == Endpoint::Other {
@@ -1109,12 +1206,22 @@ fn handle(
         // A browser page could reach a loopback port; relay it, but never plan or
         // archive its requests.
         Planned::pass("browser-origin")
+    } else if encoded_req {
+        // Compressed or otherwise encoded request bodies are relayed verbatim
+        // without attempting JSON parsing or compaction.
+        Planned::pass("encoded-request")
+    } else if non_json_req {
+        Planned::pass("non-json")
     } else {
         // Fail open: a planning bug forwards the original request.
         catch_unwind(AssertUnwindSafe(|| shared.plan(head, &body, endpoint, now)))
             .unwrap_or_else(|_| Planned::pass("internal-error"))
     };
-    let keep_alive = head.keep_alive() && !too_large;
+    // Per RFC 9112 §6.3, never reuse a connection that sent both
+    // Transfer-Encoding and Content-Length on the same request.
+    let ambiguous_framing =
+        matches!(framing, Framing::Chunked) && head.header("content-length").is_some();
+    let keep_alive = head.keep_alive() && !too_large && !ambiguous_framing;
     let sent = if too_large {
         // The declared length is forwarded with the streamed body, so the
         // upstream sees the framing the client chose.
@@ -1122,38 +1229,27 @@ fn handle(
             Framing::Length(length) => Some(*length),
             Framing::Empty | Framing::Chunked => None,
         };
+        let headers = outbound_headers(&head.headers, false);
         let mut rest = io::Cursor::new(std::mem::take(&mut body)).chain(&mut source);
         shared.upstream.send(
             &head.method,
             &head.target,
-            &head.headers,
+            &headers,
             Outbound::Stream(&mut rest, length),
         )
     } else if let Some(edited) = &planned.body {
-        if planned.clearing_added {
-            let mut headers = head.headers.clone();
-            plan::merge_beta(&mut headers);
-            shared.upstream.send(
-                &head.method,
-                &head.target,
-                &headers,
-                Outbound::Bytes(edited),
-            )
-        } else {
-            shared.upstream.send(
-                &head.method,
-                &head.target,
-                &head.headers,
-                Outbound::Bytes(edited),
-            )
-        }
-    } else {
+        let headers = outbound_headers(&head.headers, planned.clearing_added);
         shared.upstream.send(
             &head.method,
             &head.target,
-            &head.headers,
-            Outbound::Bytes(&body),
+            &headers,
+            Outbound::Bytes(edited),
         )
+    } else {
+        let headers = outbound_headers(&head.headers, false);
+        shared
+            .upstream
+            .send(&head.method, &head.target, &headers, Outbound::Bytes(&body))
     };
     drop(source);
     let mut record = Record {
@@ -1204,10 +1300,11 @@ fn handle(
             });
             planned.movement = None;
             planned.boundary = None;
+            let retry_headers = outbound_headers(&head.headers, false);
             match shared.upstream.send(
                 &head.method,
                 &head.target,
-                &head.headers,
+                &retry_headers,
                 Outbound::Bytes(&body),
             ) {
                 Ok(retry) => {
@@ -1325,12 +1422,24 @@ fn finish(
     let _ = shared.jobs.send(Job::Done(Box::new((record, archive))));
 }
 
+fn sanitize_log_token(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "-".into();
+    };
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(96)
+        .collect();
+    if clean.is_empty() { "-".into() } else { clean }
+}
+
 fn verbose_line(record: &Record, planned: &Planned, elapsed: Duration) -> String {
     let mut parts = vec![format!(
         "{} {} {} {}",
         record.status,
         record.path,
-        record.model.as_deref().unwrap_or("-"),
+        sanitize_log_token(record.model.as_deref()),
         record.class.as_deref().unwrap_or("-"),
     )];
     if let Some(uses) = record.uses {
@@ -1346,11 +1455,10 @@ fn verbose_line(record: &Record, planned: &Planned, elapsed: Duration) -> String
             Some(held) => format!("cleared {boundary}, held {held}"),
             None => format!("cleared {boundary}"),
         }),
-        (None, _) => parts.push(format!(
-            "{} {}",
-            record.mode,
-            record.reason.as_deref().unwrap_or_default()
-        )),
+        (None, _) => match &record.reason {
+            Some(reason) => parts.push(format!("{} {reason}", record.mode)),
+            None => parts.push(record.mode.clone()),
+        },
     }
     if let Some(ratio) = planned.ratio.filter(|_| planned.movement.is_none()) {
         match planned.threshold {
@@ -1394,17 +1502,33 @@ fn relay(
     keep_alive: bool,
 ) -> io::Result<()> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut length = None;
+    let nominated = connection_nominated_names(
+        headers
+            .get_all("connection")
+            .iter()
+            .map(|value| value.as_bytes()),
+    );
+    let mut length: Option<u64> = None;
+    let mut bad_length = false;
     let mut chunked = false;
     for (name, value) in headers {
         match name.as_str() {
             "content-length" => {
-                length = std::str::from_utf8(value.as_bytes())
+                match std::str::from_utf8(value.as_bytes())
                     .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok());
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    Some(n) if !bad_length && length.is_none_or(|prev| prev == n) => {
+                        length = Some(n);
+                    }
+                    _ => {
+                        length = None;
+                        bad_length = true;
+                    }
+                }
             }
             "transfer-encoding" => chunked = true,
-            name if http::hop_by_hop(name) => {}
+            name if http::hop_by_hop(name) || is_extra_hop_by_hop(name, &nominated) => {}
             name => out.push((name.to_owned(), value.as_bytes().to_vec())),
         }
     }
@@ -1414,13 +1538,16 @@ fn relay(
     }
     let bodiless = head.method == "HEAD" || matches!(status, 100..=199 | 204 | 304);
     if bodiless {
-        if let Some(length) = length {
+        if !matches!(status, 100..=199 | 204)
+            && !bad_length
+            && let Some(length) = length
+        {
             out.push(("content-length".into(), length.to_string().into_bytes()));
         }
         return http::write_head(writer, status, &out);
     }
     // Content-Length is kept only when exactly that many bytes are relayed.
-    let fixed = length.filter(|_| !chunked);
+    let fixed = length.filter(|_| !chunked && !bad_length);
     let rechunk = fixed.is_none() && !head.http10;
     if let Some(length) = fixed {
         out.push(("content-length".into(), length.to_string().into_bytes()));
@@ -1630,5 +1757,113 @@ mod tests {
         ] {
             assert_eq!(gemini_model_from_path(invalid), None, "{invalid}");
         }
+    }
+
+    fn test_head(headers: &[(&str, &[u8])]) -> Head {
+        Head {
+            method: "POST".into(),
+            target: "/v1/messages".into(),
+            http10: false,
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_vec()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn detects_encoded_and_non_json_requests() {
+        assert!(!has_encoded_body(&test_head(&[])));
+        assert!(!has_encoded_body(&test_head(&[(
+            "Content-Encoding",
+            b"identity"
+        )])));
+        assert!(!has_encoded_body(&test_head(&[(
+            "Content-Encoding",
+            b"  "
+        )])));
+        assert!(has_encoded_body(&test_head(&[(
+            "Content-Encoding",
+            b"gzip"
+        )])));
+        assert!(has_encoded_body(&test_head(&[(
+            "Content-Encoding",
+            b"identity, br"
+        )])));
+        assert!(has_encoded_body(&test_head(&[(
+            "Content-Encoding",
+            b"deflate"
+        )])));
+
+        assert!(!has_non_json_content_type(&test_head(&[])));
+        assert!(!has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"application/json"
+        )])));
+        assert!(!has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"Application/JSON; charset=utf-8"
+        )])));
+        assert!(!has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"application/problem+json; charset=utf-8"
+        )])));
+        assert!(has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"text/plain; charset=utf-8"
+        )])));
+        assert!(has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"multipart/form-data; boundary=abc"
+        )])));
+        assert!(has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"application/octet-stream"
+        )])));
+        assert!(has_non_json_content_type(&test_head(&[(
+            "Content-Type",
+            b"\xff\xfe"
+        )])));
+    }
+
+    #[test]
+    fn outbound_headers_strips_connection_nominated_and_proxy_auth_headers() {
+        let headers = vec![
+            ("Content-Type".into(), b"application/json".to_vec()),
+            ("Connection".into(), b"keep-alive, X-Custom-Hop".to_vec()),
+            ("X-Custom-Hop".into(), b"strip-me".to_vec()),
+            ("Proxy-Authorization".into(), b"Basic dGVzdA==".to_vec()),
+            ("Proxy-Authenticate".into(), b"Basic realm=x".to_vec()),
+            ("X-Justless-Trace".into(), b"trace-42".to_vec()),
+            ("X-Api-Key".into(), b"sk-ant-test".to_vec()),
+        ];
+        let out = outbound_headers(&headers, true);
+        let has = |name: &str| out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+        assert!(has("content-type"));
+        assert!(has("x-justless-trace"));
+        assert!(has("x-api-key"));
+        assert!(has("anthropic-beta"));
+        assert!(!has("x-custom-hop"));
+        assert!(!has("proxy-authorization"));
+        assert!(!has("proxy-authenticate"));
+    }
+
+    #[test]
+    fn verbose_line_sanitizes_model_and_formats_compact_without_trailing_space() {
+        let record = Record {
+            status: 200,
+            path: "chat_completions".into(),
+            model: Some("gpt-4o\r\nFAKE LOG".into()),
+            mode: "compact".into(),
+            reason: None,
+            ..Default::default()
+        };
+        let line = verbose_line(&record, &Planned::default(), Duration::from_millis(250));
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+        assert!(
+            line.starts_with("200 chat_completions gpt-4oFAKELOG - · compact · 0.2s")
+                || line.starts_with("200 chat_completions gpt-4oFAKELOG - · compact · 0.3s"),
+            "{line}"
+        );
     }
 }

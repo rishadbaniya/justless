@@ -2282,6 +2282,7 @@ fn compact_string_raw(
         ws,
         &raw_text,
         safe.as_ref(),
+        active_redactor,
         options,
         effective_target,
         file_hint,
@@ -2692,6 +2693,7 @@ fn compact_json_envelope_for_live(
     ws: &Workspace,
     raw_text: &str,
     safe: &str,
+    active_redactor: Option<&justless_core::redact::Redactor>,
     options: &Options,
     effective_target: usize,
     file_hint: Option<&str>,
@@ -2699,7 +2701,13 @@ fn compact_json_envelope_for_live(
 ) -> Option<String> {
     let env = find_json_envelope(safe)?;
     let env_path = envelope_file_hint(&env.members);
-    let inner_file_hint = file_hint.or(env_path.as_deref());
+    let inner_file_hint = merge_envelope_file_hint(file_hint, env_path.as_deref());
+    // Re-redact the decoded string so secrets obfuscated by JSON escapes
+    // (such as `\u0067hp_...` or `\/`) are always redacted before compaction.
+    let safe_inner: Cow<'_, str> = match active_redactor {
+        Some(r) => r.text(&env.inner),
+        None => Cow::Borrowed(&env.inner),
+    };
     let before = raw_text.len();
     let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
     // `\n` inside JSON encodes as `\\n` (+1 byte over raw footer length).
@@ -2716,7 +2724,7 @@ fn compact_json_envelope_for_live(
 
     for _ in 0..3 {
         let Some(compacted) = compact_payload_depth(
-            &env.inner,
+            safe_inner.as_ref(),
             try_budget,
             &ws.root,
             1,
@@ -2801,7 +2809,7 @@ fn try_compact_json_envelope_inner(
     }
     let env = find_json_envelope(text)?;
     let env_path = envelope_file_hint(&env.members);
-    let inner_file_hint = file_hint.or(env_path.as_deref());
+    let inner_file_hint = merge_envelope_file_hint(file_hint, env_path.as_deref());
     let empty_envelope = encode_json_envelope(&env.members, env.dominant_idx, "")?;
     let json_content_budget = budget.saturating_sub(empty_envelope.len());
     if json_content_budget < 128 {
@@ -2943,7 +2951,33 @@ fn strip_line_number_gutter(text: &str) -> (String, usize) {
     (clean, start_line)
 }
 
+/// Whether `path` names a credential or dotenv file (`.env`, `.env.*`, `.env-*`,
+/// `.env_*`, `*.env`, `.ssh/`, `.aws/`, `.kube/`, `.docker/`, `.gnupg/`, `.git/`,
+/// `*.pem`, `*.key`, `.npmrc`, `.netrc`, etc.) that must NEVER be outlined in the
+/// proxy live zone.
+fn is_secret_path(path: &str) -> bool {
+    justless_core::text::secret_path(Path::new(path))
+}
+
+/// Preserves any secret path hint across a tool call and its JSON envelope so a
+/// non-secret outer hint can never mask a secret inner path or vice versa.
+fn merge_envelope_file_hint<'a>(outer: Option<&'a str>, inner: Option<&'a str>) -> Option<&'a str> {
+    if outer.is_some_and(is_secret_path) {
+        outer
+    } else if inner.is_some_and(is_secret_path) {
+        inner
+    } else {
+        outer.or(inner)
+    }
+}
+
 fn is_outline_supported_path(path: &str) -> bool {
+    // Defense-in-depth: never structurally outline dotenv or credential paths
+    // (`.env`, `.env.*`, `.env-*`, `.env_*`, `*.env`, `.ssh/`, `.aws/`, `*.pem`,
+    // `*.key`, `.npmrc`, `.netrc`, etc.) in the proxy live-zone path.
+    if is_secret_path(path) {
+        return false;
+    }
     let p = Path::new(path);
     let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let lower_name = file_name.to_ascii_lowercase();
@@ -2951,13 +2985,10 @@ fn is_outline_supported_path(path: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    // Defense-in-depth: never structurally outline dotenv files (`.env`,
-    // `.env.*`, `*.env`) in the proxy live-zone path alongside redaction.
-    if lower_name == ".env" || lower_name.starts_with(".env.") || ext.as_deref() == Some("env") {
-        return false;
-    }
     // HTML/DOM payloads use our dedicated `html::compact_html` compactor instead
-    // of raw XML tag line outlines; plain JSON uses lossless `jsonview` first.
+    // of raw XML tag line outlines; plain JSON tries lossless `jsonview` first
+    // (OpenAPI JSON specs fall back to `compact_openapi_json_outline` when
+    // lossless `jsonview` does not fit within budget or when line-numbered).
     if matches!(ext.as_deref(), Some("html" | "htm" | "json")) {
         return false;
     }
@@ -2988,6 +3019,7 @@ fn is_outline_supported_path(path: &str) -> bool {
             | ".editorconfig"
             | "jenkinsfile"
     ) || lower_name.starts_with("makefile.")
+        || lower_name.starts_with("justfile.")
         || lower_name.starts_with("dockerfile.")
         || lower_name.starts_with("containerfile.")
         || lower_name.starts_with("caddyfile.")
@@ -3065,12 +3097,42 @@ fn compact_source_outline(
     budget: usize,
     workspace_root: &Path,
 ) -> Option<String> {
-    if text.is_empty()
-        || text.len() > MAX_STRUCTURED_BYTES
-        || budget < 160
-        || text.contains('\0')
-        || !is_outline_supported_path(path)
-    {
+    if !is_outline_supported_path(path) {
+        return None;
+    }
+    outline_snapshot(path, text, budget, workspace_root, false)
+}
+
+/// Outlines an OpenAPI 3.x / Swagger 2.0 `.json` spec when lossless `jsonview`
+/// exceeds budget (or when line-number gutters prevented raw JSON parsing),
+/// leaving plain `.json` payloads untouched.
+fn compact_openapi_json_outline(
+    path: &str,
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+) -> Option<String> {
+    if is_secret_path(path) {
+        return None;
+    }
+    let is_json = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json || (!text.contains("\"openapi\"") && !text.contains("\"swagger\"")) {
+        return None;
+    }
+    outline_snapshot(path, text, budget, workspace_root, true)
+}
+
+fn outline_snapshot(
+    path: &str,
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+    require_openapi: bool,
+) -> Option<String> {
+    if text.is_empty() || text.len() > MAX_STRUCTURED_BYTES || budget < 160 || text.contains('\0') {
         return None;
     }
 
@@ -3082,6 +3144,14 @@ fn compact_source_outline(
     if snap.parse_error.is_some()
         || snap.entries.is_empty()
         || snap.entries.iter().any(|e| e.kind == "text")
+    {
+        return None;
+    }
+    if require_openapi
+        && !snap
+            .entries
+            .iter()
+            .any(|e| matches!(e.kind.as_str(), "operation" | "path" | "webhook"))
     {
         return None;
     }
@@ -3245,6 +3315,15 @@ fn compact_payload_depth(
                 ) {
                     return Some(CompactedPayload::plain(unwrapped));
                 }
+                if let Some(path) = file_hint
+                    && let Some(outline) =
+                        compact_openapi_json_outline(path, text, budget, workspace_root)
+                {
+                    return Some(CompactedPayload {
+                        body: outline,
+                        recall_range_hint: depth == 0,
+                    });
+                }
                 if let Some(clipped) = bound_json_view(&best, budget) {
                     return Some(CompactedPayload::plain(clipped));
                 }
@@ -3260,6 +3339,21 @@ fn compact_payload_depth(
         ) {
             return Some(CompactedPayload::plain(unwrapped));
         }
+        if let Some(path) = file_hint
+            && let Some(outline) = compact_openapi_json_outline(path, text, budget, workspace_root)
+        {
+            return Some(CompactedPayload {
+                body: outline,
+                recall_range_hint: depth == 0,
+            });
+        }
+    } else if let Some(path) = file_hint
+        && let Some(outline) = compact_openapi_json_outline(path, text, budget, workspace_root)
+    {
+        return Some(CompactedPayload {
+            body: outline,
+            recall_range_hint: depth == 0,
+        });
     }
 
     // 2. Deterministic HTML / browser DOM snapshot compactor (strictly fail-closed).
@@ -3318,7 +3412,9 @@ fn compact_payload_depth(
     //       so embedded failure tracebacks stay grouped in test/lint reports).
     //       `compact_deptree` runs before `compact_listing` so dependency trees
     //       are deduplicated by package/version rather than treated as `tree`.
-    if !file_hint.is_some_and(is_outline_supported_path) && text.len() <= MAX_STRUCTURED_BYTES {
+    if !file_hint.is_some_and(|p| is_outline_supported_path(p) || is_secret_path(p))
+        && text.len() <= MAX_STRUCTURED_BYTES
+    {
         if let Some(tests) = tool_views::compact_tests(text, budget)
             && tests.len() <= budget
         {
@@ -6903,5 +6999,541 @@ mod tests {
             "Rust source must not be classified as deptree:\n{}",
             code_compacted.body
         );
+    }
+
+    fn large_justfile() -> String {
+        let mut out = String::from(
+            "set shell := [\"bash\", \"-euo\", \"pipefail\", \"-c\"]\n\
+             set dotenv-load\n\n\
+             default_env := \"staging\"\n\n",
+        );
+        for i in 0..32 {
+            out.push_str(&format!(
+                "# Run billing pipeline stage {i:02}\n\
+                 [group('pipeline')]\n\
+                 deploy_stage_{i:02} target=default_env:\n\
+                 \x20   @echo \"Deploying billing stage {i:02} to {{{{target}}}}\"\n\
+                 \x20   cargo build --release --package billing-worker-{i:02}\n\
+                 \x20   ./scripts/verify_rollout.sh --stage {i:02} --env {{{{target}}}}\n\
+                 \x20   ./scripts/publish_metrics.sh --stage {i:02} --status ok\n\n"
+            ));
+        }
+        out
+    }
+
+    fn large_nginx_conf() -> String {
+        let mut out = String::from(
+            "worker_processes auto;\n\
+             events {\n\
+             \x20   worker_connections 4096;\n\
+             }\n\n\
+             http {\n\
+             \x20   upstream billing_backend {\n\
+             \x20       server 10.0.1.10:8080 weight=5;\n\
+             \x20       server 10.0.1.11:8080 weight=5;\n\
+             \x20       keepalive 64;\n\
+             \x20   }\n\n\
+             \x20   server {\n\
+             \x20       listen 443 ssl http2;\n\
+             \x20       server_name api.billing.example.com;\n\n",
+        );
+        for i in 0..34 {
+            out.push_str(&format!(
+                "        location /v1/service-{i:02}/ {{\n\
+                 \x20           proxy_pass http://billing_backend;\n\
+                 \x20           proxy_set_header Host $host;\n\
+                 \x20           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+                 \x20           proxy_read_timeout 30s;\n\
+                 \x20           proxy_connect_timeout 5s;\n\
+                 \x20       }}\n\n"
+            ));
+        }
+        out.push_str("    }\n}\n");
+        out
+    }
+
+    fn large_gitlab_ci() -> String {
+        let mut out = String::from(
+            "stages:\n\
+             \x20 - lint\n\
+             \x20 - test\n\
+             \x20 - deploy\n\n\
+             variables:\n\
+             \x20 CARGO_TERM_COLOR: \"always\"\n\
+             \x20 RUST_BACKTRACE: \"1\"\n\n\
+             .rust_template:\n\
+             \x20 image: rust:1.91-bookworm\n\
+             \x20 cache:\n\
+             \x20   key: $CI_COMMIT_REF_SLUG\n\
+             \x20   paths:\n\
+             \x20     - target/\n\n",
+        );
+        for i in 0..32 {
+            out.push_str(&format!(
+                "verify_service_{i:02}:\n\
+                 \x20 extends: .rust_template\n\
+                 \x20 stage: test\n\
+                 \x20 script:\n\
+                 \x20   - cargo clippy --locked -p billing-service-{i:02} -- -D warnings\n\
+                 \x20   - cargo test --locked -p billing-service-{i:02} -- --nocapture\n\
+                 \x20 artifacts:\n\
+                 \x20   when: on_failure\n\
+                 \x20   expire_in: 3 days\n\n"
+            ));
+        }
+        out
+    }
+
+    fn large_openapi_yaml() -> String {
+        let mut out = String::from(
+            "openapi: 3.1.0\n\
+             info:\n\
+             \x20 title: Billing Settlement API\n\
+             \x20 version: 2.4.0\n\
+             paths:\n",
+        );
+        for i in 0..30 {
+            out.push_str(&format!(
+                "  /v1/ledgers/{i:02}:\n\
+                 \x20   get:\n\
+                 \x20     operationId: getLedger{i:02}\n\
+                 \x20     summary: Fetch billing ledger shard {i:02}\n\
+                 \x20     responses:\n\
+                 \x20       '200':\n\
+                 \x20         description: Ledger shard payload for partition {i:02}\n\
+                 \x20   post:\n\
+                 \x20     operationId: reconcileLedger{i:02}\n\
+                 \x20     summary: Reconcile billing ledger shard {i:02}\n\
+                 \x20     responses:\n\
+                 \x20       '202':\n\
+                 \x20         description: Reconciliation job queued for partition {i:02}\n"
+            ));
+        }
+        out.push_str(
+            "components:\n\
+             \x20 schemas:\n\
+             \x20   LedgerEntry:\n\
+             \x20     type: object\n\
+             \x20     properties:\n\
+             \x20       id:\n\
+             \x20         type: string\n",
+        );
+        out
+    }
+
+    fn large_openapi_json() -> String {
+        let mut paths = serde_json::Map::new();
+        for i in 0..36 {
+            paths.insert(
+                format!("/v1/invoices/{i:02}"),
+                json!({
+                    "get": {
+                        "operationId": format!("listInvoices{i:02}"),
+                        "summary": format!("List invoices for shard {i:02}"),
+                        "parameters": [
+                            {"name": "cursor", "in": "query", "schema": {"type": "string"}, "description": format!("Pagination cursor for invoice shard {i:02}")},
+                            {"name": "limit", "in": "query", "schema": {"type": "integer"}, "description": "Maximum number of invoices returned per page"}
+                        ],
+                        "responses": {
+                            "200": {"description": format!("Paginated invoice collection for shard {i:02}")}
+                        }
+                    },
+                    "post": {
+                        "operationId": format!("createInvoice{i:02}"),
+                        "summary": format!("Create invoice in shard {i:02}"),
+                        "responses": {
+                            "201": {"description": format!("Created invoice record for shard {i:02}")}
+                        }
+                    }
+                }),
+            );
+        }
+        serde_json::to_string_pretty(&json!({
+            "openapi": "3.1.0",
+            "info": {"title": "Invoice Gateway API", "version": "3.2.0"},
+            "paths": paths,
+            "components": {
+                "schemas": {
+                    "Invoice": {"type": "object", "properties": {"id": {"type": "string"}, "cents": {"type": "integer"}}}
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn large_sql_ddl() -> String {
+        let mut out = String::from("CREATE SCHEMA IF NOT EXISTS billing;\n\n");
+        for i in 0..24 {
+            out.push_str(&format!(
+                "CREATE TABLE billing.settlement_batch_{i:02} (\n\
+                 \x20   id BIGSERIAL PRIMARY KEY,\n\
+                 \x20   tenant_id UUID NOT NULL,\n\
+                 \x20   currency_code CHAR(3) NOT NULL,\n\
+                 \x20   amount_cents BIGINT NOT NULL DEFAULT 0,\n\
+                 \x20   status TEXT NOT NULL DEFAULT 'pending',\n\
+                 \x20   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\
+                 );\n\
+                 CREATE INDEX idx_settlement_batch_{i:02}_tenant\n\
+                 \x20   ON billing.settlement_batch_{i:02} (tenant_id, created_at DESC);\n\n"
+            ));
+        }
+        out.push_str(
+            "CREATE VIEW billing.active_settlements AS\n\
+             SELECT id, tenant_id, amount_cents\n\
+             FROM billing.settlement_batch_00\n\
+             WHERE status = 'pending';\n\n\
+             CREATE FUNCTION billing.reconcile_batch(batch_id BIGINT)\n\
+             RETURNS BIGINT LANGUAGE SQL AS $$\n\
+             \x20   SELECT amount_cents FROM billing.settlement_batch_00 WHERE id = batch_id;\n\
+             $$;\n",
+        );
+        out
+    }
+
+    #[test]
+    fn wave28_outline_formats_sticky_replay_and_secret_path_guards() {
+        // 1. Path classification: Wave 28-3 formats supported, ALL secret paths & plain JSON excluded.
+        for supported in [
+            "Justfile",
+            "justfile",
+            ".justfile",
+            "Justfile.ci",
+            "scripts/deploy.just",
+            "nginx.conf",
+            "nginx.prod.conf",
+            "conf.d/upstream.conf",
+            ".gitlab-ci.yml",
+            ".gitlab-ci.yaml",
+            "ci/deploy.gitlab-ci.yml",
+            "ci/service.gitlab-ci.yaml",
+            ".gitlab/ci/build.yml",
+            "api/openapi.yaml",
+            "api/openapi.yml",
+            "db/migrations/001_schema.sql",
+        ] {
+            assert!(
+                is_outline_supported_path(supported),
+                "expected Wave 28-3 outline support for {supported}"
+            );
+        }
+        for excluded in [
+            ".env",
+            ".env.local",
+            "deploy/.env-prod",
+            "deploy/.env_staging",
+            "config/prod.env",
+            "config/.env-local.yaml",
+            "config/.env_prod.toml",
+            ".envrc",
+            "justfile.env",
+            ".ssh/config",
+            "/home/alice/.ssh/id_rsa",
+            ".aws/credentials",
+            ".aws/config.ini",
+            ".kube/config.yaml",
+            ".docker/config.json",
+            ".gnupg/gpg.conf",
+            ".git/config",
+            "certs/server.pem",
+            "tls/private.key",
+            ".npmrc",
+            "/home/alice/.npmrc",
+            ".netrc",
+            "_netrc",
+            r"C:\Users\alice\.aws\config.ini",
+            r"secrets\.env-prod",
+            "data/payload.json",
+            "api/openapi.json",
+        ] {
+            assert!(
+                !is_outline_supported_path(excluded),
+                "must NOT outline excluded/secret path {excluded}"
+            );
+        }
+
+        // 2. Live-zone outlining of Justfile, nginx.conf, .gitlab-ci.yml, openapi.yaml,
+        //    openapi.json (through config_outline when lossless jsonview exceeds budget),
+        //    and .sql DDL — while plain data/payload.json still uses lossless jsonview first!
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        let just = add_gutter(&large_justfile(), 15, "arrow");
+        let nginx = large_nginx_conf();
+        let gitlab = large_gitlab_ci();
+        let openapi_yaml = large_openapi_yaml();
+        let openapi_json = large_openapi_json();
+        let sql = large_sql_ddl();
+        let plain_json = large_json_array();
+        assert!(
+            just.len() > 8_192
+                && nginx.len() > 8_192
+                && gitlab.len() > 8_192
+                && openapi_yaml.len() > 8_192
+                && openapi_json.len() > 8_192
+                && sql.len() > 8_192
+                && plain_json.len() > 8_192
+        );
+
+        let outline_cases = [
+            (
+                "tu_just",
+                "Justfile",
+                just,
+                "[outline: Justfile · L15-L",
+                "deploy_stage_00",
+            ),
+            (
+                "tu_nginx",
+                "nginx.conf",
+                nginx,
+                "[outline: nginx.conf · ",
+                "billing_backend",
+            ),
+            (
+                "tu_gitlab",
+                ".gitlab-ci.yml",
+                gitlab,
+                "[outline: .gitlab-ci.yml · ",
+                "verify_service_00",
+            ),
+            (
+                "tu_openapi_yaml",
+                "api/openapi.yaml",
+                openapi_yaml,
+                "[outline: api/openapi.yaml · ",
+                "GET /v1/ledgers/00",
+            ),
+            (
+                "tu_openapi_json",
+                "api/openapi.json",
+                openapi_json,
+                "[outline: api/openapi.json · ",
+                "GET /v1/invoices/00",
+            ),
+            (
+                "tu_sql",
+                "db/migrations/001_schema.sql",
+                sql,
+                "[outline: db/migrations/001_schema.sql · ",
+                "billing.settlement_batch_00",
+            ),
+        ];
+
+        let mut tool_uses: Vec<Value> = outline_cases
+            .iter()
+            .map(|(id, path, _, _, _)| {
+                json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": path}})
+            })
+            .collect();
+        tool_uses.push(json!({"type": "tool_use", "id": "tu_plain_json", "name": "Read", "input": {"file_path": "data/payload.json"}}));
+
+        let mut tool_results: Vec<Value> = outline_cases
+            .iter()
+            .map(|(id, _, content, _, _)| {
+                json!({"type": "tool_result", "tool_use_id": id, "content": content})
+            })
+            .collect();
+        tool_results.push(
+            json!({"type": "tool_result", "tool_use_id": "tu_plain_json", "content": plain_json}),
+        );
+
+        let t1_req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": tool_uses},
+                {"role": "user", "content": tool_results}
+            ]
+        });
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Wave 28-3 formats + plain JSON should all compact");
+        assert_eq!(r1.stats.results, 7);
+
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let mut t1_wire = Vec::new();
+        for (idx, (_, path, orig, expected_prefix, expected_symbol)) in
+            outline_cases.iter().enumerate()
+        {
+            let compacted = out1["messages"][1]["content"][idx]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                compacted.starts_with(expected_prefix),
+                "{path} outline header mismatch:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(expected_symbol),
+                "{path} missing symbol `{expected_symbol}`:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(" --from A --to B · compacted "),
+                "{path} missing range recall hint:\n{compacted}"
+            );
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" --from A --to B · compacted "))
+                .unwrap_or_else(|| panic!("{path} missing recall footer:\n{compacted}"))
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{path} archive recall mismatch");
+            t1_wire.push(compacted);
+        }
+
+        // Plain `data/payload.json` must use lossless jsonview, NEVER `[outline:`!
+        let plain_out = out1["messages"][1]["content"][6]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            !plain_out.starts_with("[outline:"),
+            "plain JSON must use lossless jsonview, not outline:\n{plain_out}"
+        );
+        assert!(plain_out.contains("billing-api"), "{plain_out}");
+        t1_wire.push(plain_out);
+
+        // 3. Commit Turn 1 -> Turn 2 replays ALL 7 results verbatim via StickyCache AND
+        //    proves `.env-prod`, `.npmrc`, `certs/server.pem`, `.aws/credentials`, and
+        //    envelope-wrapped `.env_staging` are NEVER outlined and ALWAYS redacted!
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+
+        let fake_gh = format!("{}{}Q9mK2wP7xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "gh", "p_");
+        let fake_npm = format!("{}{}A7kM2pQ9xR4vL8nT3yJ6cF5bH0dZ1gS8qW2e", "npm", "_");
+        // Valid AWS access-key charset (`[A-Z2-7]{16}`) with high Shannon entropy.
+        let fake_aws = format!("{}{}Q7M2K4P6R3W5T7X2", "AK", "IA");
+        let fake_pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7v9xK2mP7wR4q";
+        let fake_pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{fake_pem_body}\n{fake_pem_body}\n-----END RSA PRIVATE KEY-----\n"
+        );
+
+        let mut env_dash_raw = format!("GITHUB_TOKEN={fake_gh}\n");
+        let mut npmrc_raw = format!("//registry.npmjs.org/:_authToken={fake_npm}\n");
+        let mut pem_raw = fake_pem.clone();
+        let mut aws_raw = format!("[default]\naws_access_key_id = {fake_aws}\n");
+        for i in 0..220 {
+            env_dash_raw.push_str(&format!("FEATURE_SWITCH_{i:03}=enabled_cluster_{i:03}\n"));
+            npmrc_raw.push_str(&format!(
+                "@acme-pkg-{i:03}:registry=https://npm.internal/\n"
+            ));
+            pem_raw.push_str(&format!(
+                "# certificate metadata comment line number {i:03}\n"
+            ));
+            aws_raw.push_str(&format!("# profile_note_{i:03}=us-east-1-billing-{i:03}\n"));
+        }
+        assert!(
+            env_dash_raw.len() > 8_192
+                && npmrc_raw.len() > 8_192
+                && pem_raw.len() > 8_192
+                && aws_raw.len() > 8_192
+        );
+
+        let secret_cases = [
+            (
+                "tu_env_dash",
+                "deploy/.env-prod",
+                env_dash_raw,
+                fake_gh.as_str(),
+                "github-token",
+            ),
+            (
+                "tu_npmrc",
+                "/home/alice/.npmrc",
+                npmrc_raw,
+                fake_npm.as_str(),
+                "npm-token",
+            ),
+            (
+                "tu_pem",
+                "certs/server.pem",
+                pem_raw,
+                fake_pem_body,
+                "private-key",
+            ),
+            (
+                "tu_aws",
+                ".aws/credentials",
+                aws_raw,
+                fake_aws.as_str(),
+                "aws-access-key",
+            ),
+        ];
+
+        let mut t2_req = t1_req.clone();
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "content": secret_cases
+                .iter()
+                .map(|(id, path, _, _, _)| {
+                    json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": path}})
+                })
+                .collect::<Vec<_>>()
+        }));
+        t2_req["messages"].as_array_mut().unwrap().push(json!({
+            "role": "user",
+            "content": secret_cases
+                .iter()
+                .map(|(id, _, content, _, _)| {
+                    json!({"type": "tool_result", "tool_use_id": id, "content": content})
+                })
+                .collect::<Vec<_>>()
+        }));
+
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2_req).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 should replay 7 sticky items and redact+compact 4 secret files");
+        assert_eq!(r2.sticky_replayed, 7);
+        assert_eq!(r2.stats.results, 4);
+
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        for (idx, expected) in t1_wire.iter().enumerate() {
+            assert_eq!(
+                out2["messages"][1]["content"][idx]["content"]
+                    .as_str()
+                    .unwrap(),
+                expected,
+                "Turn 2 sticky replay mismatch at index {idx}"
+            );
+        }
+        for (idx, (_, path, orig, secret_val, marker_kind)) in secret_cases.iter().enumerate() {
+            let compacted = out2["messages"][3]["content"][idx]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !compacted.starts_with("[outline:"),
+                "{path} must NEVER be outlined:\n{compacted}"
+            );
+            assert!(
+                !compacted.contains(secret_val),
+                "{path} leaked raw secret `{secret_val}`:\n{compacted}"
+            );
+            let bare = format!("[redacted:{marker_kind}]");
+            let hashed = format!("[redacted:{marker_kind}:");
+            assert!(
+                compacted.contains(&bare) || compacted.contains(&hashed),
+                "{path} missing redaction marker {bare}/{hashed}:\n{compacted}"
+            );
+            let footer = compacted.lines().last().unwrap();
+            let id = footer
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" · compacted "))
+                .unwrap_or_else(|| panic!("{path} missing recall footer:\n{compacted}"))
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(
+                &recovered, orig,
+                "{path} recall must reproduce exact unredacted original"
+            );
+        }
     }
 }
