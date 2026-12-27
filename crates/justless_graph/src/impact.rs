@@ -9,10 +9,10 @@ use anyhow::{Result, bail, ensure};
 use clap::{Arg, ArgGroup, ArgMatches, Command};
 use serde_json::{Map, json};
 
+use crate::cargo_cmd::{CargoWorkspaceInfo, cargo_test_cmd, clip_name, format_cargo_command};
 use crate::context::{Change, Deletion, Since, changes, relationship};
 use crate::index::{Definition, Edge, Index};
 use crate::map::{Fill, Section, emit_measured, is_test_file, label, name, node, plural};
-use crate::review::{CargoWorkspaceInfo, cargo_test_cmd, clip_name, format_cargo_command};
 use justless_core::workspace::{Location, Workspace};
 use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::Kind;

@@ -17,9 +17,9 @@ use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 
+use crate::cargo_cmd::clip_name;
 use crate::context::{CachedSource, Report, Since, SourceCache, relationship};
 use crate::index::{Definition, Edge, Fingerprint, Index, RustModuleInfo};
-use crate::review::clip_name;
 use justless_core::workspace::{Location, Workspace, display_path, shell_path};
 use justless_syntax::polyglot::Grammar;
 use justless_syntax::rust_syntax::Kind;
@@ -5196,6 +5196,7 @@ impl UnusedVisibility {
 
 #[derive(Clone, Debug)]
 struct UnusedItem {
+    def_id: usize,
     name: String,
     qualified: String,
     kind: String,
@@ -7169,6 +7170,15 @@ fn polyglot_source_references(
 fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
     let files = FileIndex::new(index);
     let degrees = Degrees::new(index, &files);
+    build_unused_with_graph(Some(workspace), index, &files, &degrees)
+}
+
+fn build_unused_with_graph(
+    workspace: Option<&Workspace>,
+    index: &Index,
+    files: &FileIndex<'_>,
+    degrees: &Degrees,
+) -> UnusedReport {
     let route_handlers: HashSet<usize> = index.routes().map(|(_, id)| id).collect();
 
     // 1. Track `(qualified, kind)` pairs that already have >= 1 dependent
@@ -7343,7 +7353,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
         let meta = &files.files[fid];
         let lang = meta.indexed_lang.unwrap_or("text");
         if lang == "Rust" {
-            if let Some(src) = cache.get_or_try_read(workspace, meta.path) {
+            if let Some(src) = workspace.and_then(|ws| cache.get_or_try_read(ws, meta.path)) {
                 let rust_facts = scan_rust_file(&src.text);
                 for id in ids {
                     let def = &index.definitions[id];
@@ -7379,6 +7389,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
                         continue;
                     }
                     private.push(UnusedItem {
+                        def_id: id,
                         name: name(def).to_owned(),
                         qualified: def.qualified.clone(),
                         kind: def.kind.clone(),
@@ -7389,7 +7400,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
                     });
                 }
             }
-        } else if let Some(src) = cache.get_or_try_read(workspace, meta.path) {
+        } else if let Some(src) = workspace.and_then(|ws| cache.get_or_try_read(ws, meta.path)) {
             for id in ids {
                 let def = &index.definitions[id];
                 let short = short_symbol_name(def);
@@ -7410,6 +7421,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
                     polyglot_cross_file.push((id, lang, visibility));
                 } else {
                     private.push(UnusedItem {
+                        def_id: id,
                         name: name(def).to_owned(),
                         qualified: def.qualified.clone(),
                         kind: def.kind.clone(),
@@ -7426,6 +7438,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
                 let short = short_symbol_name(def);
                 let visibility = classify_polyglot_visibility(lang, def, "", short);
                 let item = UnusedItem {
+                    def_id: id,
                     name: name(def).to_owned(),
                     qualified: def.qualified.clone(),
                     kind: def.kind.clone(),
@@ -7478,7 +7491,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
                 continue;
             }
             if !rust_facts_cache.contains_key(other_file)
-                && let Some(src) = cache.get_or_try_read(workspace, other_file)
+                && let Some(src) = workspace.and_then(|ws| cache.get_or_try_read(ws, other_file))
             {
                 rust_facts_cache.insert(other_file.clone(), scan_rust_file(&src.text));
             }
@@ -7494,6 +7507,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
             continue;
         }
         let item = UnusedItem {
+            def_id: id,
             name: name(def).to_owned(),
             qualified: def.qualified.clone(),
             kind: def.kind.clone(),
@@ -7524,7 +7538,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
             if def_grammar_family.is_some() && other_family != def_grammar_family {
                 continue;
             }
-            if let Some(src) = cache.get_or_try_read(workspace, other_file)
+            if let Some(src) = workspace.and_then(|ws| cache.get_or_try_read(ws, other_file))
                 && polyglot_source_references(&src.text, lang, short, &def.kind, None)
             {
                 referenced_elsewhere = true;
@@ -7536,6 +7550,7 @@ fn build_unused(workspace: &Workspace, index: &Index) -> UnusedReport {
             continue;
         }
         let item = UnusedItem {
+            def_id: id,
             name: name(def).to_owned(),
             qualified: def.qualified.clone(),
             kind: def.kind.clone(),
@@ -7866,6 +7881,7 @@ const HTML_MAX_EDGES: usize = 1200;
 const HTML_MAX_BRIDGES: usize = 40;
 const HTML_MAX_ROUTES: usize = 48;
 const HTML_MAX_CYCLES: usize = 32;
+const HTML_MAX_UNUSED: usize = 100;
 const HTML_MAX_COMMUNITIES: usize = 48;
 const HTML_FOCUS_NEIGHBORS: usize = 60;
 
@@ -7941,6 +7957,13 @@ fn build_html_with_workspace(
     changed: Option<&ChangedView>,
 ) -> HtmlOutput {
     let graph = Graph::new(index, MAX_RANKED * 40);
+    let unused_report = build_unused_with_graph(workspace, index, &graph.files, &graph.degrees);
+    let unused_vis_by_def: HashMap<usize, UnusedVisibility> = unused_report
+        .private
+        .iter()
+        .chain(&unused_report.exported)
+        .map(|item| (item.def_id, item.visibility))
+        .collect();
     let all_bridges = find_bridges(&graph);
     let routes_by_def = route_templates_by_def(index);
     let total_route_entries: usize = routes_by_def.values().map(Vec::len).sum();
@@ -8006,15 +8029,15 @@ fn build_html_with_workspace(
         true
     }
 
-    // With `--changed`, each node's role, numbered as in `ROLES`.
+    // With `--changed`, each node's role, numbered as in `ROLES`, plus
+    // changed non-test callable symbols with 0 reachable tests (coverage gaps).
     let mut role = Vec::<u8>::new();
+    let mut coverage_gap_defs = HashSet::<usize>::new();
     let mut capped = false;
     if let Some(view) = changed {
         // The changed symbols, then their direct callers as `affected` walks
         // them and the tests `review` lists, then what the changed symbols use.
         let seeds: HashSet<usize> = view.seeds.iter().copied().collect();
-        let mut changed_ids = view.seeds.clone();
-        changed_ids.sort_by_key(|&id| graph.rank(id));
         let walk = crate::impact::walk(index, &view.seeds, 1);
         let mut callers: Vec<(bool, usize)> = walk
             .levels
@@ -8029,11 +8052,17 @@ fn build_html_with_workspace(
         callers.sort_by_key(|&(possible, id)| (possible, graph.rank(id)));
         let mut nearest = BTreeMap::<usize, (usize, bool)>::new();
         for &id in &view.seeds {
-            for (test, hops, possible) in crate::review::changed_symbol_tests(index, id) {
+            let (sym_tests, is_gap) = crate::review::changed_symbol_coverage(index, id);
+            if is_gap {
+                coverage_gap_defs.insert(id);
+            }
+            for (test, hops, possible) in sym_tests {
                 let entry = nearest.entry(test).or_insert((hops, possible));
                 *entry = (*entry).min((hops, possible));
             }
         }
+        let mut changed_ids = view.seeds.clone();
+        changed_ids.sort_by_key(|&id| (!coverage_gap_defs.contains(&id), graph.rank(id)));
         let mut tests: Vec<(usize, bool, usize)> = nearest
             .into_iter()
             .map(|(test, (hops, possible))| (hops, possible, test))
@@ -8230,8 +8259,13 @@ fn build_html_with_workspace(
     });
 
     let mut def_to_node = vec![usize::MAX; def_count];
+    let mut file_rep = vec![None::<usize>; graph.files.files.len()];
     for (idx, &def_id) in selected.iter().enumerate() {
         def_to_node[def_id] = idx;
+        let fid = graph.files.def_file[def_id];
+        if file_rep[fid].is_none() {
+            file_rep[fid] = Some(idx);
+        }
     }
     let focus_idx = focus
         .filter(|&id| id < def_count && def_to_node[id] != usize::MAX)
@@ -8396,13 +8430,6 @@ fn build_html_with_workspace(
     // Project file-level import cycle edges onto representative symbols when a
     // file imports another at file scope without an explicit symbol-to-symbol call.
     if !cycle_chains.is_empty() {
-        let mut file_rep = vec![None::<usize>; graph.files.files.len()];
-        for (node_idx, &def_id) in selected.iter().enumerate() {
-            let fid = graph.files.def_file[def_id];
-            if file_rep[fid].is_none() {
-                file_rep[fid] = Some(node_idx);
-            }
-        }
         for chain in cycle_chains.iter().take(HTML_MAX_CYCLES) {
             for at in 0..chain.len() {
                 let from_fid = chain[at];
@@ -8594,6 +8621,12 @@ fn build_html_with_workspace(
             if let Some(&number) = role.get(def_id) {
                 node["role"] = json!(ROLES[usize::from(number)]);
             }
+            if coverage_gap_defs.contains(&def_id) {
+                node["coverage_gap"] = json!(true);
+            }
+            if let Some(&vis) = unused_vis_by_def.get(&def_id) {
+                node["unused"] = json!(vis.as_str());
+            }
             let is_handler = routes_by_def.contains_key(&def_id);
             let is_client = route_clients.contains(&def_id);
             if let Some(paths) = routes_by_def.get(&def_id) {
@@ -8613,6 +8646,32 @@ fn build_html_with_workspace(
         .collect();
 
     // Repository summary metrics & language breakdown.
+    // Conservative unreferenced symbols for the Unused inspector panel,
+    // prioritizing private/internal items before exported API items.
+    let unused_json: Vec<Value> = unused_report
+        .private
+        .iter()
+        .chain(unused_report.exported.iter())
+        .take(HTML_MAX_UNUSED)
+        .map(|item| {
+            let mut entry = json!({
+                "name": item.name,
+                "kind": item.kind,
+                "file": item.file,
+                "line": item.line,
+                "end_line": item.end_line,
+                "visibility": item.visibility.as_str(),
+            });
+            let node_idx = def_to_node[item.def_id];
+            if node_idx != usize::MAX {
+                entry["node"] = json!(node_idx);
+            } else if let Some(rep_idx) = file_rep[graph.files.def_file[item.def_id]] {
+                entry["file_node"] = json!(rep_idx);
+            }
+            entry
+        })
+        .collect();
+
     let total_symbols = index
         .definitions
         .iter()
@@ -8655,6 +8714,11 @@ fn build_html_with_workspace(
             "cycles": cycle_chains.len() + cycle_more,
             "cycle_sccs": cycle_components.len(),
             "cycle_files": cycle_files_count,
+            "unused": unused_report.total(),
+            "unused_private_count": unused_report.private.len(),
+            "unused_exported_count": unused_report.exported.len(),
+            "unused_files": unused_report.total_files,
+            "unused_caveat": UNUSED_CAVEAT,
             "languages": languages,
             "invocation": invocation,
             "focus_symbol": focus_symbol,
@@ -8665,6 +8729,7 @@ fn build_html_with_workspace(
         "bridges": bridges_json,
         "routes": routes_json,
         "cycles": cycles_json,
+        "unused": unused_json,
         "nodes": nodes_json,
         "edges": edges_json,
     });
@@ -8676,6 +8741,7 @@ fn build_html_with_workspace(
             "changed": shown_changed,
             "impacted": impacted,
             "context": context,
+            "coverage_gaps": coverage_gap_defs.len(),
             "capped": capped,
             "note": view.note,
         });
@@ -8747,8 +8813,8 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
 <title>__JUSTLESS_TITLE__</title>
 <style>
-:root{color-scheme:dark;--bg:#0b0f17;--panel:#111827;--panel2:#182133;--border:#243044;--text:#e5edf7;--muted:#8a99b2;--accent:#5b8def;--bridge:#f59e0b;--route:#10b981;--cycle:#f43f5e;--in:#2dd4bf;--out:#818cf8;--iso:#7b8798;--pill:#162033}
-:root[data-theme="light"]{color-scheme:light;--bg:#f6f8fb;--panel:#ffffff;--panel2:#eef2f7;--border:#d4dce8;--text:#0f172a;--muted:#526077;--accent:#2563eb;--bridge:#d97706;--route:#059669;--cycle:#e11d48;--in:#0d9488;--out:#4f46e5;--iso:#64748b;--pill:#edf2fa}
+:root{color-scheme:dark;--bg:#0b0f17;--panel:#111827;--panel2:#182133;--border:#243044;--text:#e5edf7;--muted:#8a99b2;--accent:#5b8def;--bridge:#f59e0b;--route:#10b981;--cycle:#f43f5e;--unused:#c084fc;--gap:#ec4899;--in:#2dd4bf;--out:#818cf8;--iso:#7b8798;--pill:#162033}
+:root[data-theme="light"]{color-scheme:light;--bg:#f6f8fb;--panel:#ffffff;--panel2:#eef2f7;--border:#d4dce8;--text:#0f172a;--muted:#526077;--accent:#2563eb;--bridge:#d97706;--route:#059669;--cycle:#e11d48;--unused:#9333ea;--gap:#db2777;--in:#0d9488;--out:#4f46e5;--iso:#64748b;--pill:#edf2fa}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font:13px/1.4 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .app{display:flex;flex-direction:column;height:100%}
@@ -8765,6 +8831,9 @@ input[type="search"]:focus{border-color:var(--accent)}
 .btn.bridge.active{background:var(--bridge);border-color:var(--bridge);color:#111}
 .btn.route.active{background:var(--route);border-color:var(--route);color:#06120e}
 .btn.cycle.active{background:var(--cycle);border-color:var(--cycle);color:#fff}
+.btn.unused.active{background:var(--unused);border-color:var(--unused);color:#fff}
+.btn.muted-btn{opacity:.58}
+.btn.xs{padding:2px 6px;font-size:11px}
 .bar{display:flex;align-items:center;gap:6px;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--border);overflow-x:auto;scrollbar-width:thin}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--pill);color:var(--text);font-size:12px;cursor:pointer;white-space:nowrap}
 .pill.active{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
@@ -8789,6 +8858,9 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
 .badge{padding:2px 7px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);font-size:11px}
 .badge.route{border-color:var(--route);color:var(--route)}
 .badge.cycle{border-color:var(--cycle);color:var(--cycle)}
+.badge.unused-priv{border-color:var(--unused);color:var(--unused);font-weight:600}
+.badge.unused-exp{border-color:var(--muted);color:var(--muted)}
+.badge.gap{border-color:var(--gap);color:var(--gap);font-weight:600}
 .cmd-row{display:flex;align-items:center;gap:6px;padding:5px 7px;border-radius:6px;background:var(--panel2);border:1px solid var(--border);margin-bottom:5px}
 .cmd-row code{flex:1;font:11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto;white-space:nowrap}
 .list{display:flex;flex-direction:column;gap:4px}
@@ -8799,6 +8871,15 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
 .tag-b{color:var(--bridge);font-weight:600}
 .tag-r{color:var(--route);font-weight:600}
 .tag-c{color:var(--cycle);font-weight:600}
+.tag-u{color:var(--unused);font-weight:600}
+.tag-g{color:var(--gap);font-weight:600}
+.pill-row{display:flex;flex-wrap:wrap;gap:5px}
+.unused-card{padding:7px 8px;border-radius:7px;background:var(--panel2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px}
+.unused-card.active{border-color:var(--unused)}
+.unused-head{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:0;border:0;background:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.unused-head:hover .title{color:var(--accent)}
+.unused-head .title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.unused-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
 @media(max-width:860px){.main{flex-direction:column}aside{width:100%;max-width:none;height:38vh;border-left:0;border-top:1px solid var(--border)}}
 </style>
 </head>
@@ -8812,9 +8893,10 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       <input id="search" type="search" placeholder="Search symbol, route, file (/)..." aria-label="Search symbols and routes">
       <span class="stats" id="matchCount"></span>
     </div>
-    <button class="btn bridge" id="bridgeBtn" type="button"></button>
-    <button class="btn route" id="routeBtn" type="button"></button>
-    <button class="btn cycle" id="cycleBtn" type="button"></button>
+    <button class="btn bridge" id="bridgeBtn" type="button" aria-pressed="false"></button>
+    <button class="btn route" id="routeBtn" type="button" aria-pressed="false"></button>
+    <button class="btn cycle" id="cycleBtn" type="button" aria-pressed="false"></button>
+    <button class="btn unused" id="unusedBtn" type="button" aria-pressed="false"></button>
     <button class="btn" id="resetBtn" type="button">Reset</button>
     <button class="btn" id="themeBtn" type="button"></button>
   </header>
@@ -8833,13 +8915,19 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
 (() => {
   const DATA = JSON.parse(document.getElementById('justless-graph').textContent);
   const PALETTE = ['#5b8def','#38bdf8','#34d399','#a78bfa','#f472b6','#fbbf24','#fb7185','#2dd4bf','#818cf8','#a3e635','#f97316','#e879f9'];
-  const nodes = DATA.nodes, edges = DATA.edges, comms = DATA.communities, bridges = DATA.bridges, routes = DATA.routes || [], cycles = DATA.cycles || [], sum = DATA.summary;
+  const nodes = DATA.nodes, edges = DATA.edges, comms = DATA.communities, bridges = DATA.bridges, routes = DATA.routes || [], cycles = DATA.cycles || [], unused = DATA.unused || [], sum = DATA.summary;
   const outEdges = nodes.map(() => []), inEdges = nodes.map(() => []), nbrs = nodes.map(() => new Set());
-  const bridgeNodes = new Set(), routeNodes = new Set(), cycleNodes = new Set();
+  const bridgeNodes = new Set(), routeNodes = new Set(), cycleNodes = new Set(), unusedNodes = new Set();
+  const unusedTotal = sum.unused || unused.length, unusedPrivateCount = sum.unused_private_count || 0, unusedExportedCount = sum.unused_exported_count || 0;
   let bridgeEdgeCount = 0, routeEdgeCount = 0, cycleEdgeCount = 0;
   for (const n of nodes) {
     if (n.route_role) routeNodes.add(n.id);
     if (n.cycle_scc !== undefined) cycleNodes.add(n.id);
+    if (n.unused) unusedNodes.add(n.id);
+  }
+  for (const u of unused) {
+    if (u.node !== undefined && u.node !== null) unusedNodes.add(u.node);
+    else if (u.file_node !== undefined && u.file_node !== null) unusedNodes.add(u.file_node);
   }
   for (const e of edges) {
     outEdges[e.from].push(e); inEdges[e.to].push(e);
@@ -8857,18 +8945,20 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   const stage = document.getElementById('stage'), tip = document.getElementById('tip');
   const sidebar = document.getElementById('sidebar'), commBar = document.getElementById('commBar');
   const searchEl = document.getElementById('search'), matchCount = document.getElementById('matchCount');
-  const bridgeBtn = document.getElementById('bridgeBtn'), routeBtn = document.getElementById('routeBtn'), cycleBtn = document.getElementById('cycleBtn');
+  const bridgeBtn = document.getElementById('bridgeBtn'), routeBtn = document.getElementById('routeBtn'), cycleBtn = document.getElementById('cycleBtn'), unusedBtn = document.getElementById('unusedBtn');
   const resetBtn = document.getElementById('resetBtn'), themeBtn = document.getElementById('themeBtn');
 
   document.getElementById('brand').textContent = 'Justless · ' + sum.title;
   const capNote = sum.symbols > sum.shown_nodes ? ' (top ' + sum.shown_nodes + ' shown)' : '';
-  const extraStats = (sum.routes ? ' · ' + sum.routes + (sum.routes === 1 ? ' route' : ' routes') : '') + (sum.cycles ? ' · ' + sum.cycles + (sum.cycles === 1 ? ' cycle' : ' cycles') : '');
+  const extraStats = (sum.routes ? ' · ' + sum.routes + (sum.routes === 1 ? ' route' : ' routes') : '') + (sum.cycles ? ' · ' + sum.cycles + (sum.cycles === 1 ? ' cycle' : ' cycles') : '') + (unusedTotal ? ' · ' + unusedTotal + ' unused' : '');
   document.getElementById('stats').textContent = sum.files + ' files · ' + sum.symbols + ' symbols' + capNote + ' · ' + sum.links + ' links · ' + sum.communities + ' communities' + extraStats;
   bridgeBtn.textContent = 'Bridges (' + bridgeEdgeCount + ')';
   routeBtn.textContent = 'Routes (' + (sum.routes || routeEdgeCount) + ')';
   cycleBtn.textContent = 'Cycles (' + (sum.cycles || cycleEdgeCount) + ')';
+  unusedBtn.textContent = 'Unused (' + unusedTotal + ')';
+  if (!unusedTotal) { unusedBtn.classList.add('muted-btn'); unusedBtn.title = 'No unreferenced symbols detected'; }
 
-  const state = { selected: DATA.focus, hovered: null, comm: null, bridgesOnly: false, routesOnly: false, cyclesOnly: false, query: '', matches: new Set(), theme: 'dark' };
+  const state = { selected: DATA.focus, hovered: null, comm: null, bridgesOnly: false, routesOnly: false, cyclesOnly: false, unusedOnly: false, unusedTier: 'all', unusedFocusFile: null, query: '', matches: new Set(), theme: 'dark' };
   const cam = { x: 0, y: 0, k: 1 };
   let W = 800, H = 600, dpr = 1;
 
@@ -8961,6 +9051,10 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     if (state.bridgesOnly && !bridgeNodes.has(n.id)) return true;
     if (state.routesOnly && !routeNodes.has(n.id)) return true;
     if (state.cyclesOnly && !cycleNodes.has(n.id)) return true;
+    if (state.unusedOnly) {
+      if (state.unusedFocusFile) { if (n.file !== state.unusedFocusFile) return true; }
+      else if (!unusedNodes.has(n.id)) return true;
+    }
     if (state.query && !state.matches.has(n.id)) return true;
     const focus = state.hovered !== null ? state.hovered : state.selected;
     if (focus !== null && n.id !== focus && !nbrs[focus].has(n.id)) return true;
@@ -8977,7 +9071,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       return;
     }
     const textCol = getCss('--text'), mutedCol = getCss('--muted'), bgCol = getCss('--bg');
-    const bridgeCol = getCss('--bridge'), routeCol = getCss('--route'), cycleCol = getCss('--cycle');
+    const bridgeCol = getCss('--bridge'), routeCol = getCss('--route'), cycleCol = getCss('--cycle'), unusedCol = getCss('--unused');
     const inCol = getCss('--in'), outCol = getCss('--out'), accCol = getCss('--accent');
     const focus = state.hovered !== null ? state.hovered : state.selected;
 
@@ -9005,7 +9099,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     for (const e of edges) {
       const a = nodes[e.from], b = nodes[e.to];
       const touchesFocus = focus !== null && (e.from === focus || e.to === focus);
-      const dimmed = state.bridgesOnly ? !e.bridge : state.routesOnly ? !e.route : state.cyclesOnly ? !e.cycle : (nodeDimmed(a) && nodeDimmed(b) && !touchesFocus);
+      const dimmed = state.bridgesOnly ? !e.bridge : state.routesOnly ? !e.route : state.cyclesOnly ? !e.cycle : state.unusedOnly ? !touchesFocus : (nodeDimmed(a) && nodeDimmed(b) && !touchesFocus);
       const isBridge = e.bridge, isRoute = e.route, isCycle = e.cycle;
       const activeMode = (state.routesOnly && isRoute) || (state.cyclesOnly && isCycle) || (state.bridgesOnly && isBridge);
       ctx.save();
@@ -9054,11 +9148,16 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.2 / cam.k, 0, Math.PI * 2);
         ctx.strokeStyle = cycleCol; ctx.lineWidth = (state.cyclesOnly ? 2.4 : 1.5) / cam.k; ctx.stroke();
       }
+      const isUnusedHit = !!n.unused || (state.unusedOnly && (unusedNodes.has(n.id) || (state.unusedFocusFile && n.file === state.unusedFocusFile)));
+      if (isUnusedHit && !dim && (state.unusedOnly || sel || hov)) {
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.2 / cam.k, 0, Math.PI * 2);
+        ctx.strokeStyle = unusedCol; ctx.lineWidth = (state.unusedOnly ? 2.4 : 1.5) / cam.k; ctx.stroke();
+      }
       if (sel) {
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 5 / cam.k, 0, Math.PI * 2);
         ctx.strokeStyle = accCol; ctx.lineWidth = 1.6 / cam.k; ctx.stroke();
       }
-      const showLabel = sel || hov || matched || (focus !== null && nbrs[focus].has(n.id)) || (!dim && (n.id < 16 || cam.k > 1.15 || (state.routesOnly && routeNodes.has(n.id)) || (state.cyclesOnly && cycleNodes.has(n.id))));
+      const showLabel = sel || hov || matched || (focus !== null && nbrs[focus].has(n.id)) || (!dim && (n.id < 16 || cam.k > 1.15 || (state.routesOnly && routeNodes.has(n.id)) || (state.cyclesOnly && cycleNodes.has(n.id)) || (state.unusedOnly && isUnusedHit)));
       if (showLabel) {
         ctx.font = (sel || hov ? '600 ' : '') + (11.5 / Math.sqrt(Math.max(0.55, cam.k))) + 'px system-ui,sans-serif';
         ctx.textAlign = 'center'; ctx.textBaseline = 'top';
@@ -9110,20 +9209,118 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     state.bridgesOnly = mode === 'bridges' && !state.bridgesOnly;
     state.routesOnly = mode === 'routes' && !state.routesOnly;
     state.cyclesOnly = mode === 'cycles' && !state.cyclesOnly;
+    state.unusedOnly = mode === 'unused' && !state.unusedOnly;
+    state.unusedFocusFile = null;
+    if (state.unusedOnly) state.selected = null;
     bridgeBtn.classList.toggle('active', state.bridgesOnly);
     routeBtn.classList.toggle('active', state.routesOnly);
     cycleBtn.classList.toggle('active', state.cyclesOnly);
+    unusedBtn.classList.toggle('active', state.unusedOnly);
+    bridgeBtn.setAttribute('aria-pressed', String(state.bridgesOnly));
+    routeBtn.setAttribute('aria-pressed', String(state.routesOnly));
+    cycleBtn.setAttribute('aria-pressed', String(state.cyclesOnly));
+    unusedBtn.setAttribute('aria-pressed', String(state.unusedOnly));
+    renderSidebar();
     if (state.routesOnly && routeNodes.size) fitView(nodes.filter(n => routeNodes.has(n.id)));
     else if (state.cyclesOnly && cycleNodes.size) fitView(nodes.filter(n => cycleNodes.has(n.id)));
     else if (state.bridgesOnly && bridgeNodes.size) fitView(nodes.filter(n => bridgeNodes.has(n.id)));
+    else if (state.unusedOnly && unusedNodes.size) fitView(nodes.filter(n => unusedNodes.has(n.id)));
     else draw();
+  }
+
+  function renderUnusedPanel() {
+    const inv = sum.invocation || 'justless';
+    const back = el('button', 'btn', '← Overview'); back.type = 'button';
+    back.onclick = () => setMode('unused');
+    const head = el('div', 'sym-head');
+    head.append(el('div', 'sym-name', 'Unused Symbols (' + unusedTotal + ')'), back);
+    sidebar.appendChild(head);
+    if (!unusedTotal) {
+      const empty = el('div', 'card');
+      empty.append(el('div', 'val', 'No unreferenced symbols detected'), el('div', 'label', 'Conservative static-graph scan found no unreferenced code symbols.'));
+      sidebar.appendChild(empty);
+      return;
+    }
+    const grid = el('div', 'kv-grid');
+    const card = (k, v) => { const c = el('div', 'card'); c.append(el('div', 'label', k), el('div', 'val', String(v))); return c; };
+    grid.append(card('Private / internal', unusedPrivateCount), card('Exported', unusedExportedCount));
+    sidebar.appendChild(grid);
+    const tierRow = el('div', 'pill-row');
+    const mkTier = (label, val) => {
+      const b = el('button', 'pill' + (state.unusedTier === val ? ' active' : ''), label); b.type = 'button';
+      b.setAttribute('aria-pressed', String(state.unusedTier === val));
+      b.onclick = () => { state.unusedTier = val; renderSidebar(); };
+      tierRow.appendChild(b);
+    };
+    mkTier('All (' + unused.length + ')', 'all');
+    mkTier('Private/internal (' + unused.filter(u => u.visibility !== 'exported').length + ')', 'private');
+    mkTier('Exported (' + unused.filter(u => u.visibility === 'exported').length + ')', 'exported');
+    sidebar.appendChild(tierRow);
+    sidebar.appendChild(el('div', 'stats', sum.unused_caveat || 'Static graph only — verify before deleting.'));
+    if (unusedTotal > unused.length) {
+      const note = el('div', 'stats', 'Showing top ' + unused.length + ' of ' + unusedTotal + ' (private/internal first).');
+      const cmd = inv + ' map --unused';
+      const row = el('div', 'cmd-row');
+      const cp = el('button', 'btn xs', 'Copy'); cp.type = 'button'; cp.onclick = () => copyText(cmd, cp);
+      row.append(el('code', '', cmd), cp);
+      sidebar.append(note, row);
+    }
+    const q = state.query;
+    const filtered = unused.filter(u => {
+      if (state.unusedTier === 'private' && u.visibility === 'exported') return false;
+      if (state.unusedTier === 'exported' && u.visibility !== 'exported') return false;
+      if (q && !(u.name.toLowerCase().includes(q) || u.file.toLowerCase().includes(q) || u.kind.toLowerCase().includes(q) || u.visibility.toLowerCase().includes(q))) return false;
+      return true;
+    });
+    if (!filtered.length) {
+      sidebar.appendChild(el('div', 'stats', 'No unused symbols match the current filter.'));
+      return;
+    }
+    const box = el('div', 'list');
+    for (const u of filtered) {
+      const hasNode = u.node !== undefined && u.node !== null && !!nodes[u.node];
+      const hasFile = !hasNode && u.file_node !== undefined && u.file_node !== null && !!nodes[u.file_node];
+      const isActive = state.unusedFocusFile === u.file && hasFile;
+      const item = el('div', 'unused-card' + (isActive ? ' active' : ''));
+      const focusItem = () => {
+        if (hasNode) { state.selected = u.node; renderSidebar(); centerOn(u.node); }
+        else if (hasFile) {
+          state.unusedFocusFile = state.unusedFocusFile === u.file ? null : u.file;
+          renderSidebar();
+          const fn = nodes.filter(x => x.file === u.file);
+          if (state.unusedFocusFile && fn.length) fitView(fn);
+          else draw();
+        }
+      };
+      const hdr = el('button', 'unused-head'); hdr.type = 'button';
+      const visCls = u.visibility === 'exported' ? 'badge unused-exp' : 'badge unused-priv';
+      hdr.append(el('span', 'title', u.name), el('span', visCls, u.visibility));
+      hdr.onclick = focusItem;
+      const span = u.file + ':' + u.line + (u.end_line > u.line ? '-' + u.end_line : '') + ' · ' + u.kind;
+      const acts = el('div', 'unused-actions');
+      if (hasNode) {
+        const fb = el('button', 'btn xs', 'Focus node'); fb.type = 'button'; fb.onclick = focusItem;
+        acts.appendChild(fb);
+      } else if (hasFile) {
+        const fb = el('button', 'btn xs', isActive ? 'Clear file' : 'Focus file'); fb.type = 'button'; fb.onclick = focusItem;
+        acts.appendChild(fb);
+      }
+      const qCmd = inv + ' query -- ' + shQuote(u.name);
+      const eCmd = inv + ' expand -- ' + shQuote(u.file) + ' L' + u.line + '-' + u.end_line;
+      const qb = el('button', 'btn xs', 'Copy query'); qb.type = 'button'; qb.title = qCmd; qb.onclick = () => copyText(qCmd, qb);
+      const eb = el('button', 'btn xs', 'Copy expand'); eb.type = 'button'; eb.title = eCmd; eb.onclick = () => copyText(eCmd, eb);
+      acts.append(qb, eb);
+      item.append(hdr, el('div', 'mono', span), acts);
+      box.appendChild(item);
+    }
+    sidebar.appendChild(box);
   }
 
   function renderSidebar() {
     sidebar.replaceChildren();
     if (state.selected !== null && nodes[state.selected]) {
       const n = nodes[state.selected];
-      const back = el('button', 'btn', '← Overview'); back.type = 'button';
+      const back = el('button', 'btn', state.unusedOnly ? '← Unused' : '← Overview'); back.type = 'button';
       back.onclick = () => { state.selected = null; renderSidebar(); draw(); };
       const head = el('div', 'sym-head');
       head.append(el('div', 'sym-name', n.name), back);
@@ -9135,6 +9332,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       badges.append(el('span', 'badge', n.kind), el('span', 'badge', n.lang));
       if (n.route_role) badges.append(el('span', 'badge route', 'HTTP ' + n.route_role));
       if (n.cycle_scc !== undefined) badges.append(el('span', 'badge cycle', 'import cycle'));
+      if (n.unused) badges.append(el('span', 'badge ' + (n.unused === 'exported' ? 'unused-exp' : 'unused-priv'), 'unused · ' + n.unused));
       if (n.comm !== null && comms[n.comm]) {
         const cb = el('button', 'pill', ''); cb.type = 'button';
         const d = el('span', 'dot'); d.style.background = PALETTE[n.comm % PALETTE.length];
@@ -9204,6 +9402,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       ];
       if (n.routes && n.routes.length) cmds.push(inv + ' lookup --graph -- ' + shQuote(n.routes[0]));
       if (n.cycle_scc !== undefined) cmds.push(inv + ' map --cycles');
+      if (n.unused) cmds.push(inv + ' map --unused');
       for (const cmd of cmds) {
         const row = el('div', 'cmd-row');
         const code = el('code', '', cmd);
@@ -9237,12 +9436,16 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       addRelList('Outgoing callees', outEdges[n.id], false, n.out_deg);
       return;
     }
+    if (state.unusedOnly) { renderUnusedPanel(); return; }
 
     const grid = el('div', 'kv-grid');
     const card = (k, v) => { const c = el('div', 'card'); c.append(el('div', 'label', k), el('div', 'val', String(v))); return c; };
     grid.append(card('Files', sum.files), card('Symbols', sum.symbols), card('Links', sum.links), card('Bridges', sum.bridges));
     if (sum.routes || sum.cycles) {
       grid.append(card('HTTP Routes', sum.routes || 0), card('Import Cycles', sum.cycles || 0));
+    }
+    if (unusedTotal) {
+      grid.append(card('Unused (priv / exp)', unusedPrivateCount + ' / ' + unusedExportedCount));
     }
     sidebar.appendChild(grid);
 
@@ -9281,6 +9484,26 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
         };
         box.appendChild(b);
       }
+      sec.appendChild(box); sidebar.appendChild(sec);
+    }
+
+    if (unused.length) {
+      const sec = el('div'); sec.appendChild(el('div', 'section-title', 'Unused Symbols (' + unusedTotal + ')'));
+      const box = el('div', 'list');
+      for (const u of unused.slice(0, 8)) {
+        const b = el('button', 'item'); b.type = 'button';
+        const subCls = u.visibility === 'exported' ? 'sub' : 'sub tag-u';
+        b.append(el('span', 'title', u.name), el('span', subCls, u.visibility + ' · ' + u.file + ':' + u.line));
+        b.onclick = () => {
+          if (u.node !== undefined && u.node !== null && nodes[u.node]) {
+            state.selected = u.node; renderSidebar(); centerOn(u.node);
+          } else setMode('unused');
+        };
+        box.appendChild(b);
+      }
+      const moreBtn = el('button', 'btn', 'Inspect all ' + unusedTotal + ' unused →'); moreBtn.type = 'button';
+      moreBtn.onclick = () => setMode('unused');
+      box.appendChild(moreBtn);
       sec.appendChild(box); sidebar.appendChild(sec);
     }
 
@@ -9345,7 +9568,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       tip.style.display = 'block';
       tip.style.left = Math.min(W - 220, sx + 14) + 'px';
       tip.style.top = Math.max(8, sy - 28) + 'px';
-      const extra = (hit.routes && hit.routes.length ? ' · ' + hit.routes[0] : '') + (hit.cycle_scc !== undefined ? ' · cycle' : '');
+      const extra = (hit.routes && hit.routes.length ? ' · ' + hit.routes[0] : '') + (hit.cycle_scc !== undefined ? ' · cycle' : '') + (hit.unused ? ' · unused (' + hit.unused + ')' : '') + (hit.coverage_gap ? ' · 0 tests' : '');
       tip.textContent = hit.name + ' [' + hit.kind + '] · ' + hit.file + ':' + hit.start + extra;
     } else tip.style.display = 'none';
     if (next !== state.hovered) { state.hovered = next; draw(); }
@@ -9384,6 +9607,7 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
       }
       matchCount.textContent = state.matches.size + ' match' + (state.matches.size === 1 ? '' : 'es');
     } else matchCount.textContent = '';
+    if (state.unusedOnly && state.selected === null) renderSidebar();
     draw();
   });
   searchEl.addEventListener('keydown', e => {
@@ -9395,7 +9619,8 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
   bridgeBtn.onclick = () => setMode('bridges');
   routeBtn.onclick = () => setMode('routes');
   cycleBtn.onclick = () => setMode('cycles');
-  resetBtn.onclick = () => { state.comm = null; state.bridgesOnly = false; state.routesOnly = false; state.cyclesOnly = false; state.query = ''; state.matches.clear(); searchEl.value = ''; matchCount.textContent = ''; bridgeBtn.classList.remove('active'); routeBtn.classList.remove('active'); cycleBtn.classList.remove('active'); renderCommBar(); fitView(nodes); };
+  unusedBtn.onclick = () => setMode('unused');
+  resetBtn.onclick = () => { state.comm = null; state.bridgesOnly = false; state.routesOnly = false; state.cyclesOnly = false; state.unusedOnly = false; state.unusedTier = 'all'; state.unusedFocusFile = null; state.query = ''; state.matches.clear(); searchEl.value = ''; matchCount.textContent = ''; for (const b of [bridgeBtn, routeBtn, cycleBtn, unusedBtn]) { b.classList.remove('active'); b.setAttribute('aria-pressed', 'false'); } renderCommBar(); renderSidebar(); fitView(nodes); };
   const setTheme = t => { state.theme = t; document.documentElement.dataset.theme = t; themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark'; renderCommBar(); draw(); };
   themeBtn.onclick = () => setTheme(state.theme === 'dark' ? 'light' : 'dark');
 
@@ -9405,8 +9630,9 @@ aside{width:340px;max-width:42vw;background:var(--panel);border-left:1px solid v
     else if (e.key === 'Escape') {
       let cleared = false;
       if (searchEl.value) { searchEl.value = ''; searchEl.dispatchEvent(new Event('input')); cleared = true; }
+      if (state.unusedFocusFile) { state.unusedFocusFile = null; renderSidebar(); draw(); cleared = true; }
       if (state.selected !== null) { state.selected = null; renderSidebar(); draw(); cleared = true; }
-      if (!cleared && (state.bridgesOnly || state.routesOnly || state.cyclesOnly || state.comm !== null)) resetBtn.click();
+      if (!cleared && (state.bridgesOnly || state.routesOnly || state.cyclesOnly || state.unusedOnly || state.comm !== null || state.role || state.gapsOnly)) resetBtn.click();
       searchEl.blur();
     } else if ((e.key === 'r' || e.key === 'R') && document.activeElement !== searchEl) resetBtn.click();
   });
@@ -9435,25 +9661,43 @@ const HTML_CHANGED_ANCHOR: &str = "  const initTheme = window.matchMedia";
 const HTML_CHANGED_SCRIPT: &str = r##"  const ROLE_PILLS = [['changed', 'Changed', '#ef4444'], ['impacted', 'Impacted', '#f59e0b'], ['context', 'Context', '#94a3b8']];
   const roleColor = Object.fromEntries(ROLE_PILLS.map(r => [r[0], r[2]]));
   const changes = sum.changes;
+  const gapNodes = nodes.filter(n => n.coverage_gap);
+  const gapCount = changes.coverage_gaps || gapNodes.length;
   state.role = null;
+  state.gapsOnly = false;
   const overviewBar = renderCommBar, overviewDimmed = nodeDimmed, overviewDraw = draw, overviewSidebar = renderSidebar, overviewReset = resetBtn.onclick;
   renderCommBar = () => {
     overviewBar();
     const pills = [el('span', 'stats', 'Changes against ' + changes.against + ' · ' + changes.files + (changes.files === 1 ? ' file' : ' files'))];
     for (const [role, label, color] of ROLE_PILLS) {
       const b = el('button', 'pill' + (state.role === role ? ' active' : '')); b.type = 'button';
+      b.setAttribute('aria-pressed', String(state.role === role));
       const d = el('span', 'dot'); d.style.background = color;
       b.append(d, document.createTextNode(label + ' (' + nodes.filter(n => n.role === role).length + ')'));
       b.onclick = () => {
+        state.gapsOnly = false;
         state.role = state.role === role ? null : role;
         renderCommBar();
         fitView(state.role === null ? nodes : nodes.filter(n => n.role === state.role));
       };
       pills.push(b);
     }
+    if (gapCount > 0) {
+      const gb = el('button', 'pill' + (state.gapsOnly ? ' active' : '')); gb.type = 'button';
+      gb.setAttribute('aria-pressed', String(state.gapsOnly));
+      const gd = el('span', 'dot'); gd.style.background = getCss('--gap');
+      gb.append(gd, document.createTextNode('Coverage gaps (' + gapCount + ')'));
+      gb.onclick = () => {
+        state.role = null;
+        state.gapsOnly = !state.gapsOnly;
+        renderCommBar();
+        fitView(state.gapsOnly && gapNodes.length ? gapNodes : nodes);
+      };
+      pills.push(gb);
+    }
     commBar.prepend(...pills);
   };
-  nodeDimmed = n => (state.role !== null && n.role !== state.role) || overviewDimmed(n);
+  nodeDimmed = n => (state.gapsOnly && !n.coverage_gap) || (state.role !== null && n.role !== state.role) || overviewDimmed(n);
   draw = () => {
     if (!nodes.length) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -9463,12 +9707,21 @@ const HTML_CHANGED_SCRIPT: &str = r##"  const ROLE_PILLS = [['changed', 'Changed
       return;
     }
     overviewDraw();
+    const gapCol = getCss('--gap');
     ctx.save(); ctx.translate(cam.x, cam.y); ctx.scale(cam.k, cam.k);
     for (const n of nodes) {
       ctx.globalAlpha = nodeDimmed(n) ? 0.16 : 1;
       ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.5 / cam.k, 0, Math.PI * 2);
       ctx.strokeStyle = roleColor[n.role] || getCss('--iso');
       ctx.lineWidth = (n.role === 'changed' ? 2.8 : 1.6) / cam.k; ctx.stroke();
+      if (n.coverage_gap) {
+        ctx.save();
+        ctx.setLineDash([4 / cam.k, 3 / cam.k]);
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 6.8 / cam.k, 0, Math.PI * 2);
+        ctx.strokeStyle = gapCol;
+        ctx.lineWidth = (state.gapsOnly ? 2.6 : 1.9) / cam.k; ctx.stroke();
+        ctx.restore();
+      }
     }
     ctx.restore();
   };
@@ -9477,9 +9730,13 @@ const HTML_CHANGED_SCRIPT: &str = r##"  const ROLE_PILLS = [['changed', 'Changed
     const n = state.selected !== null ? nodes[state.selected] : null;
     if (n) {
       const badges = sidebar.querySelector('.badges');
-      if (badges) badges.prepend(el('span', 'badge', n.role));
+      if (badges) {
+        if (n.coverage_gap) badges.prepend(el('span', 'badge gap', 'coverage gap · 0 tests'));
+        badges.prepend(el('span', 'badge', n.role));
+      }
       return;
     }
+    if (state.unusedOnly) return;
     const sec = el('div');
     sec.appendChild(el('div', 'section-title', 'Changed symbols'));
     const changed = nodes.filter(m => m.role === 'changed');
@@ -9487,14 +9744,36 @@ const HTML_CHANGED_SCRIPT: &str = r##"  const ROLE_PILLS = [['changed', 'Changed
     const box = el('div', 'list');
     for (const m of changed.slice(0, 24)) {
       const b = el('button', 'item'); b.type = 'button';
-      b.append(el('span', 'title', m.name), el('span', 'sub', m.file + ':' + m.start));
+      const subCls = m.coverage_gap ? 'sub tag-g' : 'sub';
+      const subText = m.coverage_gap ? '0 tests · ' + m.file + ':' + m.start : m.file + ':' + m.start;
+      b.append(el('span', 'title', m.name), el('span', subCls, subText));
       b.onclick = () => { state.selected = m.id; renderSidebar(); centerOn(m.id); };
       box.appendChild(b);
     }
     sec.appendChild(box);
     sidebar.prepend(sec);
+    if (gapCount > 0) {
+      const gSec = el('div');
+      gSec.appendChild(el('div', 'section-title', 'Coverage gaps (' + gapCount + ')'));
+      if (!gapNodes.length) {
+        gSec.appendChild(el('div', 'stats', 'Outside top ' + nodes.length + ' shown nodes.'));
+      } else {
+        const gBox = el('div', 'list');
+        for (const m of gapNodes.slice(0, 24)) {
+          const b = el('button', 'item'); b.type = 'button';
+          b.append(el('span', 'title', m.name), el('span', 'sub tag-g', '0 tests · ' + m.file + ':' + m.start));
+          b.onclick = () => { state.selected = m.id; renderSidebar(); centerOn(m.id); };
+          gBox.appendChild(b);
+        }
+        if (gapCount > Math.min(24, gapNodes.length)) {
+          gBox.appendChild(el('div', 'stats', 'Showing ' + Math.min(24, gapNodes.length) + ' of ' + gapCount + ' coverage gaps'));
+        }
+        gSec.appendChild(gBox);
+      }
+      sidebar.prepend(gSec);
+    }
   };
-  resetBtn.onclick = () => { state.role = null; overviewReset(); };
+  resetBtn.onclick = () => { state.role = null; state.gapsOnly = false; overviewReset(); };
 "##;
 
 #[cfg(test)]
@@ -10530,10 +10809,11 @@ mod tests {
             ])
         );
         assert_eq!(payload["nodes"][0]["name"], "compute_total");
+        assert!(payload["nodes"][0].get("coverage_gap").is_none());
         assert_eq!(
             payload["summary"]["changes"],
             json!({"against": "HEAD", "files": 1, "symbols": 1, "changed": 1, "impacted": 2,
-                "context": 1, "capped": false, "note": null})
+                "context": 1, "coverage_gaps": 0, "capped": false, "note": null})
         );
 
         // Without --changed the page has no roles and no role script.
@@ -11762,5 +12042,287 @@ def list_orders():
         assert_eq!(clean_json["total"], 0);
         assert_eq!(clean_json["private"], json!([]));
         assert_eq!(clean_json["exported"], json!([]));
+    }
+
+    #[test]
+    fn map_html_embeds_unused_panel_prioritizes_private_and_escapes_xss() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"html_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/main.rs",
+            concat!(
+                "fn dead_private() -> usize { 1 }\n",
+                "pub(crate) fn dead_internal() -> usize { 2 }\n",
+                "pub fn dead_exported() -> usize { 3 }\n",
+                "fn live_helper() -> usize { 4 }\n",
+                "fn main() { let _ = live_helper(); }\n",
+            ),
+        );
+        write(
+            "app/worker.py",
+            concat!(
+                "def _dead_py_priv():\n    return 1\n",
+                "def dead_py_exported():\n    return 2\n",
+            ),
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let rendered =
+            build_html_with_workspace(Some(&ws), &index, "unused-html", "justless", None, None);
+        let html = &rendered.html;
+
+        // Offline, zero-CDN, zero-innerHTML, exactly 2 closing script tags.
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("<script src") && !html.contains("<link "));
+        assert!(!html.contains("innerHTML"));
+        assert_eq!(html.matches("</script>").count(), 2);
+
+        // Unused toolbar button, empty-state text, and CLI copy helpers present.
+        assert!(html.contains(r#"id="unusedBtn""#));
+        assert!(html.contains("No unreferenced symbols detected"));
+        assert!(html.contains("Copy query"));
+        assert!(html.contains("Copy expand"));
+
+        let payload = extract_embedded_json(html);
+        assert_eq!(payload["summary"]["unused"], 5, "{payload:#}");
+        assert_eq!(payload["summary"]["unused_private_count"], 3, "{payload:#}");
+        assert_eq!(
+            payload["summary"]["unused_exported_count"], 2,
+            "{payload:#}"
+        );
+        let unused_items = payload["unused"].as_array().unwrap();
+        assert_eq!(unused_items.len(), 5, "{unused_items:?}");
+
+        // Private/internal items precede exported items.
+        let vis_order: Vec<&str> = unused_items
+            .iter()
+            .map(|u| u["visibility"].as_str().unwrap())
+            .collect();
+        let first_exported = vis_order
+            .iter()
+            .position(|&v| v == "exported")
+            .expect("exported items present");
+        assert_eq!(
+            first_exported, 3,
+            "expected 3 private/internal first: {vis_order:?}"
+        );
+        assert!(
+            vis_order[..first_exported]
+                .iter()
+                .all(|&v| v == "private" || v == "internal"),
+            "{vis_order:?}"
+        );
+        assert!(
+            vis_order[first_exported..].iter().all(|&v| v == "exported"),
+            "{vis_order:?}"
+        );
+
+        // Plotted unused symbols link directly to their canvas node and carry `unused` visibility.
+        let dead_priv = unused_items
+            .iter()
+            .find(|u| u["name"] == "dead_private")
+            .expect("dead_private in unused list");
+        assert_eq!(dead_priv["visibility"], "private");
+        assert_eq!(dead_priv["kind"], "function");
+        assert_eq!(dead_priv["file"], "src/main.rs");
+        let node_idx = dead_priv["node"].as_u64().expect("linked to plotted node") as usize;
+        assert_eq!(payload["nodes"][node_idx]["name"], "dead_private");
+        assert_eq!(payload["nodes"][node_idx]["unused"], "private");
+        assert!(
+            !unused_items
+                .iter()
+                .any(|u| u["name"] == "live_helper" || u["name"] == "main"),
+            "live symbols must not appear in unused list: {unused_items:?}"
+        );
+
+        // Adversarial XSS payload in unused symbol name & file path is safely escaped.
+        let mut hostile_index = index;
+        let xss = "</script><img src=x onerror=alert(1)><!--";
+        let hostile_file = format!("src/{xss}.rs");
+        if let Some(content) = hostile_index.files.remove("src/main.rs") {
+            hostile_index.files.insert(hostile_file.clone(), content);
+        }
+        for def in &mut hostile_index.definitions {
+            if def.location.file == "src/main.rs" {
+                def.location.file = hostile_file.clone();
+                if def.qualified.ends_with("::dead_private") {
+                    def.qualified = format!("html_unused_bin::{xss}");
+                }
+            }
+        }
+        for edge in &mut hostile_index.edges {
+            if edge.location.file == "src/main.rs" {
+                edge.location.file = hostile_file.clone();
+            }
+        }
+        let hostile_html = render_html(&hostile_index, xss, "justless", None);
+        assert!(!hostile_html.contains(xss));
+        assert!(!hostile_html.contains("<img src=x"));
+        assert!(!hostile_html.contains("<!--"));
+        assert_eq!(hostile_html.matches("</script>").count(), 2);
+        let hostile_payload = extract_embedded_json(&hostile_html);
+        assert!(
+            hostile_payload["unused"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["file"] == hostile_file && u["name"] == xss),
+            "hostile unused symbol must round-trip losslessly: {hostile_payload:#}"
+        );
+
+        // Clean repo with 0 unused symbols embeds empty unused array and 0 counts.
+        let clean_dir = TempDir::new().unwrap();
+        let clean_root = clean_dir.path().canonicalize().unwrap();
+        fs::create_dir_all(clean_root.join("src")).unwrap();
+        fs::write(
+            clean_root.join("src/app.py"),
+            "def _helper():\n    return 1\n\ndef main():\n    return _helper()\n",
+        )
+        .unwrap();
+        let clean_ws = Workspace::discover(Some(&clean_root)).unwrap();
+        let clean_idx = Index::open(&clean_ws).unwrap();
+        let clean_html =
+            build_html_with_workspace(Some(&clean_ws), &clean_idx, "clean", "justless", None, None)
+                .html;
+        let clean_payload = extract_embedded_json(&clean_html);
+        assert_eq!(clean_payload["summary"]["unused"], 0);
+        assert_eq!(clean_payload["summary"]["unused_private_count"], 0);
+        assert_eq!(clean_payload["summary"]["unused_exported_count"], 0);
+        assert_eq!(clean_payload["unused"], json!([]));
+
+        // Bounding: >HTML_MAX_UNUSED items cap payload to HTML_MAX_UNUSED, private first.
+        let cap_dir = TempDir::new().unwrap();
+        let cap_root = cap_dir.path().canonicalize().unwrap();
+        fs::create_dir_all(cap_root.join("src")).unwrap();
+        let mut many_py = String::new();
+        for i in 0..60 {
+            many_py.push_str(&format!("def _priv_{i:02}():\n    return {i}\n"));
+            many_py.push_str(&format!("def pub_{i:02}():\n    return {i}\n"));
+        }
+        fs::write(cap_root.join("src/many.py"), &many_py).unwrap();
+        let cap_ws = Workspace::discover(Some(&cap_root)).unwrap();
+        let cap_idx = Index::open(&cap_ws).unwrap();
+        let cap_html =
+            build_html_with_workspace(Some(&cap_ws), &cap_idx, "capped", "justless", None, None)
+                .html;
+        let cap_payload = extract_embedded_json(&cap_html);
+        assert_eq!(cap_payload["summary"]["unused"], 120);
+        assert_eq!(cap_payload["summary"]["unused_private_count"], 60);
+        assert_eq!(cap_payload["summary"]["unused_exported_count"], 60);
+        let cap_items = cap_payload["unused"].as_array().unwrap();
+        assert_eq!(cap_items.len(), HTML_MAX_UNUSED);
+        assert_eq!(
+            cap_items
+                .iter()
+                .filter(|u| u["visibility"] == "private")
+                .count(),
+            60,
+            "all 60 private items should be kept before exported items"
+        );
+        assert_eq!(
+            cap_items
+                .iter()
+                .filter(|u| u["visibility"] == "exported")
+                .count(),
+            HTML_MAX_UNUSED - 60
+        );
+    }
+
+    #[test]
+    fn map_html_changed_flags_coverage_gaps_and_leaves_tested_symbols_unmarked() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(
+            "src/pricing.py",
+            concat!(
+                "def tested_calc(x):\n    return x * 2\n\n",
+                "def untested_discount(x):\n    return x - 1\n\n",
+                "def main():\n    return tested_calc(1)\n",
+            ),
+        );
+        write(
+            "src/api.py",
+            "from src.pricing import tested_calc\n\ndef handle_quote():\n    return tested_calc(10)\n",
+        );
+        write(
+            "tests/test_api.py",
+            "from src.api import handle_quote\n\ndef test_handle_quote():\n    assert handle_quote() == 20\n",
+        );
+
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let index = Index::open(&ws).unwrap();
+        let tested_id = index.select("tested_calc").unwrap();
+        let untested_id = index.select("untested_discount").unwrap();
+        let test_id = index.select("test_handle_quote").unwrap();
+        let main_id = index.select("main").unwrap();
+
+        let view = ChangedView {
+            against: "HEAD".into(),
+            files: 2,
+            seeds: vec![tested_id, untested_id, test_id, main_id],
+            note: None,
+        };
+        let rendered =
+            build_html_with_workspace(Some(&ws), &index, "gap-demo", "justless", None, Some(&view));
+        let html = &rendered.html;
+
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("innerHTML"));
+        assert_eq!(html.matches("</script>").count(), 2);
+        assert!(html.contains("Coverage gaps ("));
+        assert!(html.contains("coverage gap · 0 tests"));
+
+        let payload = extract_embedded_json(html);
+        assert_eq!(
+            payload["summary"]["changes"]["coverage_gaps"], 1,
+            "{payload:#}"
+        );
+
+        let nodes = payload["nodes"].as_array().unwrap();
+        let by_name = |sym: &str| {
+            nodes
+                .iter()
+                .find(|n| n["name"] == sym)
+                .unwrap_or_else(|| panic!("missing node {sym}: {nodes:?}"))
+        };
+        let gap_node = by_name("untested_discount");
+        assert_eq!(gap_node["role"], "changed");
+        assert_eq!(gap_node["coverage_gap"], true);
+
+        let tested_node = by_name("tested_calc");
+        assert_eq!(tested_node["role"], "changed");
+        assert!(
+            tested_node.get("coverage_gap").is_none(),
+            "tested changed symbol must not be marked as a coverage gap: {tested_node}"
+        );
+
+        let test_node = by_name("test_handle_quote");
+        assert_eq!(test_node["role"], "changed");
+        assert!(
+            test_node.get("coverage_gap").is_none(),
+            "changed test symbol must not be marked as a coverage gap: {test_node}"
+        );
+
+        let main_node = by_name("main");
+        assert_eq!(main_node["role"], "changed");
+        assert!(
+            main_node.get("coverage_gap").is_none(),
+            "changed main entrypoint must not be marked as a coverage gap: {main_node}"
+        );
     }
 }
