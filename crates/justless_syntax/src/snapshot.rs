@@ -575,8 +575,27 @@ impl Snapshot {
         }
     }
 
+    fn signature_text(&self, entry: &Entry) -> String {
+        collapse_signature(
+            &self.text[entry.signature_start..entry.header_end],
+            self.is_rust,
+        )
+    }
+
     fn row_for(&self, index: usize, entry: &Entry, raw_signature: String) -> Row {
-        let signature = self.slim_signature(entry, raw_signature);
+        let mut signature = self.slim_signature(entry, raw_signature);
+        if self.is_rust
+            && entry.kind != "import"
+            && entry.signature_start > entry.bytes.start
+            && let Some(prefix) = self.text.get(entry.bytes.start..entry.signature_start)
+            && let Some(cfg) = rust_cfg_prefix(prefix)
+        {
+            signature = if signature.is_empty() {
+                cfg
+            } else {
+                format!("{cfg} {signature}")
+            };
+        }
         let max_name = if self.is_notebook { 160 } else { 100 };
         let name = if entry.kind == "import" && entry.name == "import" {
             String::new()
@@ -632,7 +651,6 @@ impl Snapshot {
         let mut last = None;
         let filter = filter.to_lowercase();
         let terms = parse_match_terms(&filter);
-        let words = |raw: &str| raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut index = start;
         while index < self.entries.len() {
             let e = &self.entries[index];
@@ -642,13 +660,13 @@ impl Snapshot {
             // Individual `#N` entry IDs stay unchanged for `expand` and `edit`, and
             // folded blocks expand directly with `#A..#B`.
             let (row, end_index) = if filter.is_empty() {
-                self.folded_row(index, e, &words)
+                self.folded_row(index, e)
             } else {
-                if !terms.is_empty() && !self.matches_terms(e, &terms, &words) {
+                if !terms.is_empty() && !self.matches_terms(e, &terms) {
                     index += 1;
                     continue;
                 }
-                let signature = words(&self.text[e.signature_start..e.header_end]);
+                let signature = self.signature_text(e);
                 (self.row_for(index, e, signature), index)
             };
             let mut row = row;
@@ -694,7 +712,6 @@ impl Snapshot {
     pub fn skeleton_rows(&self, filter: &str) -> Vec<Row> {
         let filter_lower = filter.to_lowercase();
         let terms = parse_match_terms(&filter_lower);
-        let words = |raw: &str| raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut rows = Vec::new();
         let mut index = 0usize;
         while index < self.entries.len() {
@@ -722,14 +739,14 @@ impl Snapshot {
                     };
                     (row, run_end - 1)
                 } else {
-                    self.folded_row(index, e, &words)
+                    self.folded_row(index, e)
                 }
             } else {
-                if !self.matches_terms(e, &terms, &words) {
+                if !self.matches_terms(e, &terms) {
                     index += 1;
                     continue;
                 }
-                let signature = words(&self.text[e.signature_start..e.header_end]);
+                let signature = self.signature_text(e);
                 (self.row_for(index, e, signature), index)
             };
             rows.push(row);
@@ -751,7 +768,7 @@ impl Snapshot {
     /// The row for entry `index`, folded with the entries after it into one
     /// `#A..#B` row when it starts a long enough run of its fold group, and the
     /// index of the last entry the row covers.
-    fn folded_row(&self, index: usize, e: &Entry, words: &impl Fn(&str) -> String) -> (Row, usize) {
+    fn folded_row(&self, index: usize, e: &Entry) -> (Row, usize) {
         if let Some((group, min_run)) = self.fold_group(e) {
             let mut run_end = index + 1;
             while run_end < self.entries.len()
@@ -775,15 +792,16 @@ impl Snapshot {
                 return (row, run_end - 1);
             }
         }
-        let row = self.row_for(index, e, words(&self.text[e.signature_start..e.header_end]));
+        let row = self.row_for(index, e, self.signature_text(e));
         (row, index)
     }
 
     /// Whether a filter term is in the entry's name or anywhere in its header,
     /// the docs and attributes that its row leaves out included.
-    fn matches_terms(&self, e: &Entry, terms: &[&str], words: &impl Fn(&str) -> String) -> bool {
+    fn matches_terms(&self, e: &Entry, terms: &[&str]) -> bool {
         let name = e.name.to_lowercase();
-        let header = words(&self.text[e.bytes.start..e.header_end]).to_lowercase();
+        let header = collapse_signature(&self.text[e.bytes.start..e.header_end], self.is_rust)
+            .to_lowercase();
         terms
             .iter()
             .any(|term| name.contains(term) || header.contains(term))
@@ -833,7 +851,6 @@ impl Snapshot {
         if !held.iter().all(|&count| count * 2 <= span) {
             return None;
         }
-        let words = |raw: &str| raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut rows = Vec::with_capacity(overlapping.len());
         let mut pos = 0;
         while pos < overlapping.len() {
@@ -867,11 +884,7 @@ impl Snapshot {
                     continue;
                 }
             }
-            rows.push(self.row_for(
-                entry_index,
-                entry,
-                words(&self.text[entry.signature_start..entry.header_end]),
-            ));
+            rows.push(self.row_for(entry_index, entry, self.signature_text(entry)));
             pos += 1;
         }
         Some(Window {
@@ -1380,6 +1393,367 @@ fn slim_polyglot_signature(grammar: Grammar, kind: &str, short: &str, signature:
     signature
 }
 
+/// Collapses a raw declaration header into a clean single-line signature:
+/// normalizes whitespace runs to a single space, removes redundant spaces
+/// inside `(...)` and `[...]` (and multi-line generic `<...>`), removes spaces
+/// before `,`, and drops trailing `,` before a whitespace-separated closing
+/// `)`, `]`, or multi-line generic `>` while preserving compact single-element
+/// tuples like `(T,)` and text inside string/char literals.
+fn collapse_signature(raw: &str, is_rust: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut pending_ws = false;
+    let mut pending_newline = false;
+    let mut last_was_code_comma = false;
+    // Stack of open generic `<` brackets: `true` when followed by a newline.
+    let mut angle_stack: Vec<bool> = Vec::new();
+    // Last non-whitespace character emitted outside a literal.
+    let mut prev_code: Option<char> = None;
+
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap();
+
+        if ch.is_whitespace() {
+            pending_ws = true;
+            if matches!(ch, '\n' | '\r') {
+                pending_newline = true;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Rust raw strings: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        if is_rust && let Some(end) = rust_raw_string_end(raw, i, prev_code, pending_ws) {
+            if pending_ws && should_emit_space(&out, prev_code, pending_newline, &angle_stack) {
+                out.push(' ');
+            }
+            push_literal_single_line(&mut out, &raw[i..end]);
+            pending_ws = false;
+            pending_newline = false;
+            last_was_code_comma = false;
+            prev_code = None;
+            i = end;
+            continue;
+        }
+
+        // Double-quoted strings across all languages.
+        if ch == '"'
+            && let Some(end) = quoted_literal_end(raw, i, b'"', true)
+        {
+            if pending_ws && should_emit_space(&out, prev_code, pending_newline, &angle_stack) {
+                out.push(' ');
+            }
+            push_literal_single_line(&mut out, &raw[i..end]);
+            pending_ws = false;
+            pending_newline = false;
+            last_was_code_comma = false;
+            prev_code = None;
+            i = end;
+            continue;
+        }
+
+        // Single-quoted literals: Rust char literals (never lifetimes like `'a` / `'static`)
+        // or non-Rust single-quoted strings (excluding apostrophes like `don't`).
+        if ch == '\''
+            && let Some(end) = if is_rust {
+                rust_char_literal_end(raw, i)
+            } else {
+                non_rust_single_quote_end(raw, i, prev_code, pending_ws)
+            }
+        {
+            if pending_ws && should_emit_space(&out, prev_code, pending_newline, &angle_stack) {
+                out.push(' ');
+            }
+            push_literal_single_line(&mut out, &raw[i..end]);
+            pending_ws = false;
+            pending_newline = false;
+            last_was_code_comma = false;
+            prev_code = None;
+            i = end;
+            continue;
+        }
+
+        // Backtick literals (JS/TS template strings, Go raw strings, SQL identifiers).
+        if !is_rust
+            && ch == '`'
+            && let Some(end) = quoted_literal_end(raw, i, b'`', true)
+        {
+            if pending_ws && should_emit_space(&out, prev_code, pending_newline, &angle_stack) {
+                out.push(' ');
+            }
+            push_literal_single_line(&mut out, &raw[i..end]);
+            pending_ws = false;
+            pending_newline = false;
+            last_was_code_comma = false;
+            prev_code = None;
+            i = end;
+            continue;
+        }
+
+        let next_byte = bytes.get(i + ch.len_utf8()).copied();
+        let closing_multiline_angle = ch == '>'
+            && next_byte != Some(b'=')
+            && !matches!(prev_code, Some('-' | '='))
+            && pending_newline
+            && angle_stack.last() == Some(&true);
+
+        if (matches!(ch, ')' | ']') && pending_ws) || closing_multiline_angle {
+            if last_was_code_comma {
+                out.pop();
+            }
+            pending_ws = false;
+            pending_newline = false;
+        } else if ch == ',' && pending_ws {
+            pending_ws = false;
+            pending_newline = false;
+        }
+
+        if pending_ws && should_emit_space(&out, prev_code, pending_newline, &angle_stack) {
+            out.push(' ');
+        }
+
+        if ch == '<'
+            && !pending_ws
+            && !matches!(
+                prev_code,
+                None | Some('<' | '=' | '!' | '-' | '+' | '*' | '/' | '&' | '|' | '^')
+            )
+            && !matches!(next_byte, Some(b'=' | b'<'))
+        {
+            angle_stack.push(whitespace_run_has_newline(&raw[i + 1..]));
+        } else if ch == '>'
+            && next_byte != Some(b'=')
+            && !matches!(prev_code, Some('-' | '='))
+            && !angle_stack.is_empty()
+        {
+            angle_stack.pop();
+        }
+
+        last_was_code_comma =
+            ch == ',' && !out.is_empty() && !matches!(prev_code, Some('(' | '[' | '<' | ','));
+        out.push(ch);
+        prev_code = Some(ch);
+        pending_ws = false;
+        pending_newline = false;
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn should_emit_space(
+    out: &str,
+    prev_code: Option<char>,
+    pending_newline: bool,
+    angle_stack: &[bool],
+) -> bool {
+    let suppress_after_open = matches!(prev_code, Some('(' | '['))
+        || (prev_code == Some('<') && pending_newline && angle_stack.last() == Some(&true));
+    !out.is_empty() && !suppress_after_open
+}
+
+fn whitespace_run_has_newline(rest: &str) -> bool {
+    for ch in rest.chars() {
+        if matches!(ch, '\n' | '\r') {
+            return true;
+        }
+        if !ch.is_whitespace() {
+            return false;
+        }
+    }
+    false
+}
+
+fn push_literal_single_line(out: &mut String, lit: &str) {
+    if !lit.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t')) {
+        out.push_str(lit);
+        return;
+    }
+    let mut in_break = false;
+    for ch in lit.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !in_break {
+                out.push(' ');
+                in_break = true;
+            }
+        } else if in_break && ch == ' ' {
+            continue;
+        } else {
+            in_break = false;
+            out.push(ch);
+        }
+    }
+}
+
+fn quoted_literal_end(raw: &str, start: usize, quote: u8, allow_escape: bool) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if allow_escape && b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += raw[i..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if b == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rust_raw_string_end(
+    raw: &str,
+    start: usize,
+    prev_code: Option<char>,
+    pending_ws: bool,
+) -> Option<usize> {
+    if !pending_ws && prev_code.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = start;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) && bytes.get(i + 1) == Some(&b'r') {
+        i += 2;
+    } else if bytes.get(i) == Some(&b'r') {
+        i += 1;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let after_quote = i + 1;
+            if after_quote + hashes <= bytes.len()
+                && bytes[after_quote..after_quote + hashes]
+                    .iter()
+                    .all(|&b| b == b'#')
+            {
+                return Some(after_quote + hashes);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rust_char_literal_end(raw: &str, start: usize) -> Option<usize> {
+    let rest = raw.get(start + 1..)?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if first == '\\' {
+        let esc = chars.next()?;
+        let mut after_esc = start + 2 + esc.len_utf8();
+        match esc {
+            'x' => {
+                for _ in 0..2 {
+                    let h = raw[after_esc..].chars().next()?;
+                    if !h.is_ascii_hexdigit() {
+                        return None;
+                    }
+                    after_esc += 1;
+                }
+            }
+            'u' => {
+                if raw.as_bytes().get(after_esc) != Some(&b'{') {
+                    return None;
+                }
+                after_esc += 1;
+                let close = raw[after_esc..].find('}')?;
+                let inner = &raw[after_esc..after_esc + close];
+                if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_') {
+                    return None;
+                }
+                after_esc += close + 1;
+            }
+            _ => {}
+        }
+        (raw.as_bytes().get(after_esc) == Some(&b'\'')).then_some(after_esc + 1)
+    } else if !matches!(first, '\'' | '\n' | '\r') {
+        let after_ch = start + 1 + first.len_utf8();
+        (raw.as_bytes().get(after_ch) == Some(&b'\'')).then_some(after_ch + 1)
+    } else {
+        None
+    }
+}
+
+fn non_rust_single_quote_end(
+    raw: &str,
+    start: usize,
+    prev_code: Option<char>,
+    pending_ws: bool,
+) -> Option<usize> {
+    if !pending_ws && prev_code.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        let ident_start = raw[..start]
+            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+            .map_or(0, |idx| idx + raw[idx..].chars().next().unwrap().len_utf8());
+        let prefix = &raw[ident_start..start];
+        let is_py_prefix = matches!(prefix.len(), 1 | 2)
+            && prefix
+                .bytes()
+                .all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'));
+        if !is_py_prefix {
+            return None;
+        }
+    }
+    quoted_literal_end(raw, start, b'\'', true)
+}
+
+/// Extracts `#[cfg(...)]` outer attributes from a Rust item's attribute/doc
+/// prefix so platform- or feature-gated items with the same name remain
+/// distinguishable in outlines without altering `entry.bytes` spans.
+fn rust_cfg_prefix(prefix: &str) -> Option<String> {
+    use proc_macro2::{Delimiter, TokenTree};
+    if !prefix.contains("cfg") {
+        return None;
+    }
+    let Ok(tokens) = prefix.parse::<proc_macro2::TokenStream>() else {
+        return None;
+    };
+    let tokens: Vec<_> = tokens.into_iter().collect();
+    let mut cfgs = Vec::new();
+    let mut i = 0;
+    while let Some(TokenTree::Punct(hash)) = tokens.get(i)
+        && hash.as_char() == '#'
+        && let Some(TokenTree::Group(group)) = tokens.get(i + 1)
+        && group.delimiter() == Delimiter::Bracket
+    {
+        let mut inner = group.stream().into_iter();
+        if let Some(TokenTree::Ident(ident)) = inner.next()
+            && ident == "cfg"
+            && let Some(TokenTree::Group(parens)) = inner.next()
+            && parens.delimiter() == Delimiter::Parenthesis
+            && inner.next().is_none()
+        {
+            let start = hash.span().byte_range().start;
+            let end = group.span_close().byte_range().end;
+            if let Some(raw_attr) = prefix.get(start..end) {
+                let compact = collapse_signature(raw_attr, true);
+                if !compact.is_empty() {
+                    cfgs.push(compact);
+                }
+            }
+        }
+        i += 2;
+    }
+    if cfgs.is_empty() {
+        None
+    } else {
+        Some(clipped(&cfgs.join(" "), 100))
+    }
+}
+
 /// Offsets within a Rust declaration where its signature starts, after outer
 /// attributes and doc comments, and where its body begins. Token groups
 /// distinguish a declaration's body from braces inside attributes, types,
@@ -1654,4 +2028,294 @@ pub fn prefers_hcl_config_outline(file: &str) -> bool {
                 "terragrunt.hcl" | ".terraform.lock.hcl" | "terraform.lock.hcl"
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_signature_collapsing_cleans_delimiters_without_mangling_literals_or_tuples() {
+        // Multi-line Rust method parameters and return type.
+        assert_eq!(
+            collapse_signature(
+                "pub fn resolve(\n    &self,\n    selector: &str,\n    revision: Option<&str>,\n    guarded: bool,\n) -> Result<Range<usize>>",
+                true,
+            ),
+            "pub fn resolve(&self, selector: &str, revision: Option<&str>, guarded: bool) -> Result<Range<usize>>"
+        );
+
+        // Multi-line Rust generics, lifetimes (`'a`), nested multi-line generics,
+        // and compact single-element tuple `(T,)` preservation.
+        assert_eq!(
+            collapse_signature(
+                "pub fn build<\n    'a,\n    T: Clone + 'a,\n>(\n    x: &'a (T,),\n    arr: [\n        u8;\n        4\n    ],\n) -> Result<\n    Vec<\n        (T,),\n    >,\n    Error,\n>",
+                true,
+            ),
+            "pub fn build<'a, T: Clone + 'a>(x: &'a (T,), arr: [u8; 4]) -> Result<Vec<(T,)>, Error>"
+        );
+
+        // Quoted strings, Rust raw strings, char literals, comparison operators,
+        // arrows, closure pipes, and empty delimiters remain intact.
+        assert_eq!(
+            collapse_signature("const X: &str = \"( foo , )\";", true),
+            "const X: &str = \"( foo , )\";"
+        );
+        assert_eq!(
+            collapse_signature("const R: &str = r#\"[ a , b , ]\"#;", true),
+            "const R: &str = r#\"[ a , b , ]\"#;"
+        );
+        assert_eq!(
+            collapse_signature("const C: char = '('; const D: char = '\\'';", true),
+            "const C: char = '('; const D: char = '\\'';"
+        );
+        assert_eq!(
+            collapse_signature(
+                "const CMP: bool = a < b && c > d && e <= f && g >= h;",
+                true
+            ),
+            "const CMP: bool = a < b && c > d && e <= f && g >= h;"
+        );
+        assert_eq!(
+            collapse_signature(
+                "fn apply<F: Fn(usize) -> bool>(f: F) -> impl FnOnce() -> ()",
+                true
+            ),
+            "fn apply<F: Fn(usize) -> bool>(f: F) -> impl FnOnce() -> ()"
+        );
+        assert_eq!(
+            collapse_signature("const F: fn(i32) -> i32 = |x| x + 1;", true),
+            "const F: fn(i32) -> i32 = |x| x + 1;"
+        );
+        assert_eq!(
+            collapse_signature("fn spaced( a: i32 , b: i32 , ) -> (   )", true),
+            "fn spaced(a: i32, b: i32) -> ()"
+        );
+        assert_eq!(
+            collapse_signature("const ARR: [u8; 2] = [\n    1,\n    2,\n];", true),
+            "const ARR: [u8; 2] = [1, 2];"
+        );
+        assert_eq!(
+            collapse_signature("fn tuple_ret(x: (i32,)) -> (i32,)", true),
+            "fn tuple_ret(x: (i32,)) -> (i32,)"
+        );
+
+        // End-to-end Rust Snapshot outline, window, skeleton, and `--match`.
+        let rs = concat!(
+            "pub fn resolve(\n",
+            "    &self,\n",
+            "    selector: &str,\n",
+            "    guarded: bool,\n",
+            ") -> (\n",
+            "    usize,\n",
+            "    (u8,),\n",
+            ") {\n",
+            "    (selector.len(), (u8::from(guarded),))\n",
+            "}\n\n",
+            "const MSG: &str = \"( foo , )\";\n",
+        );
+        let mut rs_snap = Snapshot::from_text("src/lib.rs", rs.into());
+        rs_snap.index("src/lib.rs").unwrap();
+        let page = rs_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            page.contains(
+                "#1 L1-10 function resolve  pub fn resolve(&self, selector: &str, guarded: bool) -> (usize, (u8,))\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("#2 L12-12 constant MSG  const MSG: &str = \"( foo , )\";\n"),
+            "{page}"
+        );
+        let matched = rs_snap
+            .page("resolve(&self", None, 40, 4096)
+            .unwrap()
+            .display();
+        assert!(matched.contains("#1 L1-10 function resolve"), "{matched}");
+
+        // End-to-end TypeScript multi-line function with single-quoted default,
+        // multi-line arrow callback, and multi-line Promise<...> return.
+        let ts = concat!(
+            "export async function fetchOrders(\n",
+            "  page: number,\n",
+            "  label: string = '( foo , )',\n",
+            "  cb: (\n",
+            "    n: number,\n",
+            "  ) => boolean,\n",
+            "): Promise<\n",
+            "  Array<Order>,\n",
+            "> {\n",
+            "  return [];\n",
+            "}\n",
+        );
+        let mut ts_snap = Snapshot::from_text("src/orders.ts", ts.into());
+        ts_snap.index("src/orders.ts").unwrap();
+        let ts_page = ts_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            ts_page.contains(
+                "#1 L1-11 function fetchOrders  export async (page: number, label: string = '( foo , )', cb: (n: number) => boolean): Promise<Array<Order>>\n"
+            ),
+            "{ts_page}"
+        );
+
+        // End-to-end Python multi-line def preserving default strings, raw string,
+        // apostrophes in comments, and compact single-element `tuple[int,]`.
+        let py = concat!(
+            "def compute(\n",
+            "    items: list[\n",
+            "        str,\n",
+            "    ],\n",
+            "    label: str = \"( foo , )\",\n",
+            "    raw: str = r'[ a , ]',\n",
+            ") -> tuple[int,]:\n",
+            "    return (len(items),)\n",
+        );
+        let mut py_snap = Snapshot::from_text("app.py", py.into());
+        py_snap.index("app.py").unwrap();
+        let py_page = py_snap.page("", None, 40, 4096).unwrap().display();
+        assert!(
+            py_page.contains(
+                "#1 L1-8 function compute  (items: list[str], label: str = \"( foo , )\", raw: str = r'[ a , ]') -> tuple[int,]:\n"
+            ),
+            "{py_page}"
+        );
+        // Non-Rust English apostrophe must not open a string literal.
+        assert_eq!(
+            collapse_signature("def f(\n    # don't drop\n    x: int,\n):", false),
+            "def f(# don't drop x: int):"
+        );
+    }
+
+    #[test]
+    fn rust_outline_surfaces_cfg_attributes_and_preserves_exact_spans_and_test_folding() {
+        let unix_exec = concat!(
+            "/// Handles — unicode … docs mentioning #[cfg(windows)].\n",
+            "#[inline]\n",
+            "#[cfg(unix)]\n",
+            "#[must_use]\n",
+            "fn executable(path: &Path) -> bool {\n",
+            "    true\n",
+            "}",
+        );
+        let other_exec = concat!(
+            "#[cfg(not(unix))]\n",
+            "fn executable(path: &Path) -> bool {\n",
+            "    false\n",
+            "}",
+        );
+        let proxy_on = concat!(
+            "#[cfg(feature = \"proxy\")]\n",
+            "fn proxy_has_requests(since: u64) -> bool {\n",
+            "    since > 0\n",
+            "}",
+        );
+        let proxy_off = concat!(
+            "#[cfg(not(feature = \"proxy\"))]\n",
+            "fn proxy_has_requests(_since: u64) -> bool {\n",
+            "    false\n",
+            "}",
+        );
+        let multiline_cfg = concat!(
+            "#[cfg(all(\n",
+            "    unix,\n",
+            "    not(target_os = \"macos\"),\n",
+            "))]\n",
+            "#[cfg(feature = \"tls\")]\n",
+            "fn stacked() {}",
+        );
+        let cfg_attr_only = concat!(
+            "#[cfg_attr(test, allow(dead_code))]\n",
+            "fn plain_helper() {}",
+        );
+        let unix_handle = "#[cfg(unix)]\nstruct Handle {\n    fd: i32,\n}";
+        let other_handle = "#[cfg(not(unix))]\npub struct Handle {\n    raw: usize,\n}";
+        let tests_mod = concat!(
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn checks() {}\n",
+            "}",
+        );
+        let src = format!(
+            "{unix_exec}\n\n{other_exec}\n\n{proxy_on}\n\n{proxy_off}\n\n{multiline_cfg}\n\n{cfg_attr_only}\n\n{unix_handle}\n\n{other_handle}\n\n{tests_mod}\n"
+        );
+
+        let mut snap = Snapshot::from_text("src/platform.rs", src);
+        snap.index("src/platform.rs").unwrap();
+        let rev = snap.revision.clone();
+        let page = snap.page("", None, 40, 8192).unwrap().display();
+
+        // Both platform and feature twins are unambiguously tagged in the outline.
+        assert!(
+            page.contains(
+                "#1 L1-7 function executable  #[cfg(unix)] fn executable(path: &Path) -> bool\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "#2 L9-12 function executable  #[cfg(not(unix))] fn executable(path: &Path) -> bool\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "#3 L14-17 function proxy_has_requests  #[cfg(feature = \"proxy\")] fn proxy_has_requests(since: u64) -> bool\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "#4 L19-22 function proxy_has_requests  #[cfg(not(feature = \"proxy\"))] fn proxy_has_requests(_since: u64) -> bool\n"
+            ),
+            "{page}"
+        );
+        // Multi-line and stacked `#[cfg(...)]` attributes collapse cleanly.
+        assert!(
+            page.contains(
+                "#5 L24-29 function stacked  #[cfg(all(unix, not(target_os = \"macos\")))] #[cfg(feature = \"tls\")] fn stacked()\n"
+            ),
+            "{page}"
+        );
+        // `#[cfg_attr(...)]` and doc-comment `#[cfg(...)]` mentions do NOT leak.
+        assert!(
+            page.contains("#6 L31-32 function plain_helper  fn plain_helper()\n"),
+            "{page}"
+        );
+        assert!(!page.contains("cfg(windows)"), "{page}");
+        // Plain and `pub` structs keep their `#[cfg(...)]` disambiguation.
+        assert!(
+            page.contains("#7 L34-37 struct Handle  #[cfg(unix)]\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("#8 L39-42 struct Handle  #[cfg(not(unix))] pub struct Handle\n"),
+            "{page}"
+        );
+        // `#[cfg(test)] mod tests` shows `#[cfg(test)]` in `page` while still folding in `skeleton_rows`.
+        assert!(
+            page.contains("#9 L44-48 module tests  #[cfg(test)] mod tests\n"),
+            "{page}"
+        );
+        let skeleton: String = snap
+            .skeleton_rows("")
+            .into_iter()
+            .map(|r| r.display())
+            .collect();
+        assert!(
+            skeleton.contains("#9 L44-48 module tests  (1 inner)\n"),
+            "{skeleton}"
+        );
+        assert!(!skeleton.contains("tests::checks"), "{skeleton}");
+
+        // Exact `expand` byte spans remain completely untouched (including docs & attributes).
+        let span1 = snap.resolve(&format!("{rev}#1"), None, true).unwrap();
+        assert_eq!(&snap.text[span1], unix_exec);
+        let span2 = snap.resolve(&format!("{rev}#2"), None, true).unwrap();
+        assert_eq!(&snap.text[span2], other_exec);
+        let span5 = snap.resolve(&format!("{rev}#5"), None, true).unwrap();
+        assert_eq!(&snap.text[span5], multiline_cfg);
+        let span9 = snap.resolve(&format!("{rev}#9"), None, true).unwrap();
+        assert_eq!(&snap.text[span9], tests_mod);
+    }
 }

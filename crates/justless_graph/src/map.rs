@@ -2618,14 +2618,68 @@ fn area_section(graph: &Graph) -> Section {
     section
 }
 
+/// Minimum number of multi-file production hubs (`caller_files >= 2`) before
+/// `hub_section` excludes single-caller-file spokes from the hub pool. Matches
+/// the section's round-robin priority so small repos still fill out their hub
+/// table while large repos report true multi-file architectural hubs.
+const MIN_MULTI_FILE_HUBS: usize = 6;
+
 /// Hubs rank by weighted PageRank centrality so symbols referenced across
 /// multiple areas and by other important hubs outrank single-file utilities.
+/// Only symbols with incoming dependents (`in > 0`) qualify — uncalled callers
+/// belong in `entry_section`, not `hub_section`.
 fn hub_section(graph: &Graph) -> Section {
     let degrees = &graph.degrees;
     let centrality = &graph.centrality;
-    let mut hubs: Vec<usize> = (0..graph.index.definitions.len())
-        .filter(|&id| central(graph.definition(id)) && degrees.rank(id).1 > 0)
-        .collect();
+    let mut multi_file_prod = Vec::new();
+    let mut cross_file_prod = Vec::new();
+    let mut local_multi_prod = Vec::new();
+    let mut any_in_prod = Vec::new();
+    let mut cross_file_any = Vec::new();
+    let mut local_multi = Vec::new();
+    let mut any_in = Vec::new();
+    for id in 0..graph.index.definitions.len() {
+        let in_deg = degrees.dependents[id];
+        if in_deg == 0 || !central(graph.definition(id)) {
+            continue;
+        }
+        let caller_files = centrality.caller_files[id];
+        let is_support = graph.def_meta(id).is_support;
+        if caller_files >= 1 {
+            cross_file_any.push(id);
+            if !is_support {
+                cross_file_prod.push(id);
+                if caller_files >= 2 {
+                    multi_file_prod.push(id);
+                }
+            }
+        }
+        if !is_support {
+            any_in_prod.push(id);
+            if in_deg >= 2 {
+                local_multi_prod.push(id);
+            }
+        }
+        if in_deg >= 2 {
+            local_multi.push(id);
+        }
+        any_in.push(id);
+    }
+    let mut hubs = if multi_file_prod.len() >= MIN_MULTI_FILE_HUBS {
+        multi_file_prod
+    } else if !cross_file_prod.is_empty() {
+        cross_file_prod
+    } else if !local_multi_prod.is_empty() {
+        local_multi_prod
+    } else if !any_in_prod.is_empty() {
+        any_in_prod
+    } else if !cross_file_any.is_empty() {
+        cross_file_any
+    } else if !local_multi.is_empty() {
+        local_multi
+    } else {
+        any_in
+    };
     let limit = graph.ranked_limit;
     let hub_key = |id: usize| (graph.def_meta(id).is_support, graph.rank(id));
     if hubs.len() > limit {
@@ -7705,5 +7759,124 @@ def list_orders():
         let fa_id = index.select("fa").unwrap();
         let (_, _, fa_summary) = build_explain(&index, fa_id, 2400);
         assert_eq!(fa_summary["in_import_cycle"], true);
+    }
+
+    #[test]
+    fn hub_section_excludes_uncalled_symbols_and_tightens_large_graphs_to_multi_file_hubs() {
+        // 1. Large multi-file production repo: 7 multi-file production hubs, plus
+        // single-caller-file spokes, same-file helpers, uncalled leaf callers (`in 0`),
+        // and cross-file test helpers. Only the 7 multi-file production hubs count.
+        let mut core_src = String::new();
+        for i in 0..7 {
+            core_src.push_str(&format!(
+                "def hub_{i}(x):\n    return local_helper(x + {i})\n"
+            ));
+        }
+        core_src.push_str("def single_spoke(x):\n    return local_helper(x)\n");
+        core_src.push_str("def local_helper(x):\n    return x * 2\n");
+
+        let mut caller_a = String::from(
+            "from core.model import hub_0, hub_1, hub_2, hub_3, hub_4, hub_5, hub_6, single_spoke\n",
+        );
+        caller_a.push_str("def uncalled_a():\n");
+        for i in 0..7 {
+            caller_a.push_str(&format!("    hub_{i}(1)\n"));
+        }
+        caller_a.push_str("    single_spoke(1)\n");
+
+        let mut caller_b = String::from(
+            "from core.model import hub_0, hub_1, hub_2, hub_3, hub_4, hub_5, hub_6\n",
+        );
+        caller_b.push_str("def uncalled_b():\n");
+        for i in 0..7 {
+            caller_b.push_str(&format!("    hub_{i}(2)\n"));
+        }
+
+        let (_dir, large) = write_repo(&[
+            ("core/model.py", &core_src),
+            ("api/a.py", &caller_a),
+            ("worker/b.py", &caller_b),
+            ("tests/helpers.py", "def test_helper():\n    return 1\n"),
+            (
+                "tests/test_a.py",
+                "from tests.helpers import test_helper\ndef test_one():\n    return test_helper()\n",
+            ),
+            (
+                "tests/test_b.py",
+                "from tests.helpers import test_helper\ndef test_two():\n    return test_helper()\n",
+            ),
+        ]);
+        let (_, sections, _, _) = build(&large, 4096);
+        let hubs = sections.iter().find(|s| s.key == "hubs").unwrap();
+        assert_eq!(hubs.title, "Hubs · 7 · in/out");
+        assert_eq!(hubs.values.len() + hubs.unlisted, 7);
+        let names: BTreeSet<&str> = hubs
+            .values
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        for i in 0..7 {
+            let expected = format!("hub_{i}");
+            assert!(names.contains(expected.as_str()), "{names:?}");
+        }
+        for excluded in [
+            "single_spoke",
+            "local_helper",
+            "uncalled_a",
+            "uncalled_b",
+            "test_helper",
+        ] {
+            assert!(
+                !names.contains(excluded),
+                "{excluded} leaked into hubs: {names:?}"
+            );
+        }
+        assert!(
+            hubs.values.iter().all(|v| {
+                v["in"].as_u64().unwrap() > 0 && v["caller_files"].as_u64().unwrap() >= 2
+            }),
+            "every large-graph hub must have in > 0 and caller_files >= 2: {:?}",
+            hubs.values
+        );
+
+        // 2. Single-file library crate with multi-file `tests/`: production symbol
+        // called by tests stays in `hubs` instead of being displaced by test helpers.
+        let (_dir2, lib_with_tests) = write_repo(&[
+            ("src/core.py", "def prod_api(x):\n    return x + 1\n"),
+            ("tests/helpers.py", "def make_input():\n    return 41\n"),
+            (
+                "tests/test_one.py",
+                "from src.core import prod_api\nfrom tests.helpers import make_input\ndef test_one():\n    assert prod_api(make_input()) == 42\n",
+            ),
+            (
+                "tests/test_two.py",
+                "from src.core import prod_api\nfrom tests.helpers import make_input\ndef test_two():\n    assert prod_api(make_input()) == 42\n",
+            ),
+        ]);
+        let lib_hubs = hub_names(&lib_with_tests, 2400);
+        assert_eq!(lib_hubs, vec!["prod_api"]);
+
+        // 3. Single-file repo falls back to local multi-caller hubs while excluding
+        // `in 0` callers and single-use helpers.
+        let (_dir3, single_file) = write_repo(&[(
+            "src/app.py",
+            concat!(
+                "def core_util(x):\n    return x + 1\n",
+                "def once_helper(x):\n    return x\n",
+                "def entry_a():\n    return core_util(once_helper(1))\n",
+                "def entry_b():\n    return core_util(2)\n",
+            ),
+        )]);
+        assert_eq!(hub_names(&single_file, 2400), vec!["core_util"]);
+
+        // 4. Isolated repo with zero links reports `Hubs · no indexed links`.
+        let (_dir4, isolated) = write_repo(&[(
+            "src/lonely.py",
+            "def alpha():\n    return 1\ndef beta():\n    return 2\n",
+        )]);
+        let (_, iso_sections, _, _) = build(&isolated, 2400);
+        let iso_hubs = iso_sections.iter().find(|s| s.key == "hubs").unwrap();
+        assert_eq!(iso_hubs.title, "Hubs · no indexed links");
+        assert!(iso_hubs.values.is_empty());
     }
 }
