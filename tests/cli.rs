@@ -8500,7 +8500,8 @@ fn inferred_method_calls_stay_within_reachable_crates() {
     let callers = success(root, &["query", "abi::Function::name", "--view", "callers"]);
     assert!(
         callers.contains("call from abi::describe")
-            && callers.contains("possible call from app::label at app/src/lib.rs:2"),
+            && callers.contains("call from app::label at app/src/lib.rs:2")
+            && !callers.contains("possible call from app::label"),
         "{callers}"
     );
     assert!(!callers.contains("spawn_listener"), "{callers}");
@@ -8565,12 +8566,14 @@ fn method_calls_on_wrapped_or_generic_receivers_link_by_name_after_their_own_imp
             ),
         ],
     );
-    // `Box`, `Arc` and a generic `T` deref to `Widget`, so their calls are
-    // possible calls by name; a `Vec` cannot reach `Widget::launch`.
+    // `Box` and `Arc` auto-deref to `Widget` as certain calls; a generic `T`
+    // stays a possible call by name; a `Vec` cannot reach `Widget::launch`.
     let launch = success(root, &["query", "fx::Widget::launch", "--view", "callers"]);
     assert!(
-        launch.contains("possible call from fx::boxed at src/lib.rs:8")
-            && launch.contains("possible call from fx::shared at src/lib.rs:11")
+        launch.contains("call from fx::boxed at src/lib.rs:8")
+            && !launch.contains("possible call from fx::boxed")
+            && launch.contains("call from fx::shared at src/lib.rs:11")
+            && !launch.contains("possible call from fx::shared")
             && launch.contains("possible call from fx::generic at src/lib.rs:14"),
         "{launch}"
     );
