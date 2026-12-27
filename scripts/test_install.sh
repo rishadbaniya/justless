@@ -26,7 +26,8 @@ echo "$*" >> "$CARGO_LOG"
 echo "${CARGO_NET_GIT_FETCH_WITH_CLI-unset}" >> "$CARGO_LOG.cli"
 root=
 while [ "$#" -gt 0 ]; do
-    if [ "$1" = --root ]; then root=$2; fi
+    if [ "$1" = --root ]; then root=$2; printf '%s\n' "$2" >> "$CARGO_LOG.root"; fi
+    if [ "$1" = --path ]; then printf '%s\n' "$2" >> "$CARGO_LOG.path"; fi
     shift
 done
 mkdir -p "$root/bin"
@@ -191,6 +192,95 @@ check old-rust '[ "$status" -eq 1 ] && grep -qF "Justless requires Rust 1.91 or 
 
 run usage "" --unknown
 check usage '[ "$status" -eq 2 ] && grep -q "Usage:" "$work/usage/out" && [ ! -e "$work/usage/cargo.log" ]'
+
+# -h / --help prints Usage and exits 0 without calling Cargo.
+run help "" --help
+check help '[ "$status" -eq 0 ] && grep -q "Usage:" "$work/help/out" && [ ! -e "$work/help/cargo.log" ]'
+
+# Bare X.Y.Z and prerelease versions normalize to tag vX.Y.Z.
+run bare-ver 2.3.4 --cli-only
+check bare-ver '[ "$status" -eq 0 ] && cargo_ran bare-ver "$git_install --tag v2.3.4 justless"'
+
+run prerelease 1.2.3-rc.1 --cli-only
+check prerelease '[ "$status" -eq 0 ] && cargo_ran prerelease "$git_install --tag v1.2.3-rc.1 justless"'
+
+# Invalid JUSTLESS_VERSION values fail with exit 2 before calling Cargo.
+for bad_case in "bad-ver-v:v" "bad-ver-space:1.2.3 --branch evil" "bad-ver-dotdot:1.2..3" "bad-ver-flag:--branch"; do
+    cname=${bad_case%%:*}
+    cval=${bad_case#*:}
+    run "$cname" "$cval" --cli-only
+    check "$cname" '[ "$status" -eq 2 ] && grep -qF "Invalid JUSTLESS_VERSION:" "$work/'"$cname"'/out" && [ ! -e "$work/'"$cname"'/cargo.log" ]'
+done
+
+# Paths with spaces (install root, project dir, and checkout source_dir) stay intact.
+mkdir -p "$work/spaces/my project" "$work/spaces/repo with spaces/crates/justless_hooks/src"
+cp "$repo/install.sh" "$work/spaces/repo with spaces/install.sh"
+printf '[package]\nname = "justless"\n' > "$work/spaces/repo with spaces/Cargo.toml"
+: > "$work/spaces/repo with spaces/crates/justless_hooks/src/agents.rs"
+status=0
+(
+    cd "$work/spaces/my project"
+    env PATH="$work/stub:$PATH" CARGO_INSTALL_ROOT="$work/spaces/my root/" \
+        CARGO_LOG="$work/spaces/cargo.log" FAKE_LOG="$work/spaces/fake.log" \
+        "$shell_path" "$work/spaces/repo with spaces/install.sh" claude claude
+) > "$work/spaces/out" 2>&1 || status=$?
+check spaces '[ "$status" -eq 0 ]'
+check spaces '[ "$(cat "$work/spaces/cargo.log.root")" = "$work/spaces/my root" ]'
+check spaces '[ "$(cat "$work/spaces/cargo.log.path")" = "$work/spaces/repo with spaces" ]'
+check spaces '[ -x "$work/spaces/my root/bin/justless" ]'
+check spaces 'grep -qx "init --hooks --agent claude" "$work/spaces/fake.log"'
+check spaces 'grep -qF "Project hooks configured for claude." "$work/spaces/out"'
+
+# Failing opencode --version does not abort installation under set -e.
+mkdir -p "$work/broken-opencode-bin"
+ln -s "$work/stub/cargo" "$work/broken-opencode-bin/cargo"
+ln -s "$(command -v mkdir)" "$work/broken-opencode-bin/mkdir"
+ln -s "$(command -v chmod)" "$work/broken-opencode-bin/chmod"
+printf '#!/bin/sh\nexit 1\n' > "$work/broken-opencode-bin/opencode"
+chmod 755 "$work/broken-opencode-bin/opencode"
+run_path="$work/broken-opencode-bin"
+run broken-opencode ""
+unset run_path
+check broken-opencode '[ "$status" -eq 0 ] && [ ! -e "$work/broken-opencode/fake.log" ]'
+
+# Unset HOME works cleanly when CARGO_INSTALL_ROOT is provided (no set -u crash).
+mkdir -p "$work/no-home/project"
+status=0
+(
+    cd "$work/no-home/project"
+    env -u HOME PATH="$work/stub:$PATH" CARGO_INSTALL_ROOT="$work/no-home/root" \
+        CARGO_LOG="$work/no-home/cargo.log" FAKE_LOG="$work/no-home/fake.log" \
+        "$shell_path" -s -- claude < "$repo/install.sh"
+) > "$work/no-home/out" 2>&1 || status=$?
+check no-home '[ "$status" -eq 0 ] && grep -qx "init --hooks --agent claude" "$work/no-home/fake.log"'
+
+# rustc pre-release & unusual version strings are handled without false rejections.
+mkdir -p "$work/nightly-rust-bin"
+ln -s "$work/stub/cargo" "$work/nightly-rust-bin/cargo"
+printf '#!/bin/sh\necho "rustc 1.91.0-nightly (abc1234 2025-11-01)"\n' > "$work/nightly-rust-bin/rustc"
+chmod 755 "$work/nightly-rust-bin/rustc"
+run_path="$work/nightly-rust-bin:$PATH"
+run nightly-rust "" --cli-only
+unset run_path
+check nightly-rust '[ "$status" -eq 0 ] && cargo_ran nightly-rust "$git_install justless"'
+
+mkdir -p "$work/old-nightly-rust-bin"
+ln -s "$work/stub/cargo" "$work/old-nightly-rust-bin/cargo"
+printf '#!/bin/sh\necho "rustc 1.82-nightly (abc1234 2024-10-01)"\n' > "$work/old-nightly-rust-bin/rustc"
+chmod 755 "$work/old-nightly-rust-bin/rustc"
+run_path="$work/old-nightly-rust-bin:$PATH"
+run old-nightly-rust "" --cli-only
+unset run_path
+check old-nightly-rust '[ "$status" -eq 1 ] && grep -qF "Justless requires Rust 1.91 or newer (found 1.82-nightly)" "$work/old-nightly-rust/out" && [ ! -e "$work/old-nightly-rust/cargo.log" ]'
+
+mkdir -p "$work/nodot-rust-bin"
+ln -s "$work/stub/cargo" "$work/nodot-rust-bin/cargo"
+printf '#!/bin/sh\necho "rustc 1"\n' > "$work/nodot-rust-bin/rustc"
+chmod 755 "$work/nodot-rust-bin/rustc"
+run_path="$work/nodot-rust-bin:$PATH"
+run nodot-rust "" --cli-only
+unset run_path
+check nodot-rust '[ "$status" -eq 0 ] && cargo_ran nodot-rust "$git_install justless"'
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures install.sh check(s) failed with $shell." >&2

@@ -300,13 +300,30 @@ pub fn unwrap_tool<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
     runners(words).0
 }
 
+/// Strip only documented boolean prefix flags (plus optional `--`) for a
+/// specific package runner, stopping at the first non-matching token.
+fn strip_runner_flags<'a, 'b>(mut args: &'a [&'b str], allowed: &[&str]) -> &'a [&'b str] {
+    while let Some((&word, rest)) = args.split_first() {
+        if word == "--" {
+            return rest;
+        }
+        if allowed.contains(&word) {
+            args = rest;
+        } else {
+            break;
+        }
+    }
+    args
+}
+
 /// The tool behind any package-runner prefixes, and whether a prefix may download
 /// the tool or install packages before it runs.
 fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
     let mut fetches = false;
     loop {
-        // `uv/pdm/pixi/volta/poetry/pipenv run`, `fnm/asdf/pyenv/rbenv exec`,
-        // `fvm`, and `corepack` sync or switch toolchains.
+        // `uv/pdm/pixi/volta/poetry/pipenv/dotenvx/doppler run`,
+        // `fnm/asdf/pyenv/rbenv exec`, `fvm`, and `corepack` sync or switch
+        // toolchains or inject environment state.
         let wrapped = match words {
             ["uv", "run", rest @ ..] => Some(crate::wrappers::uv_run_rest(rest)),
             ["pdm", "run", rest @ ..] => Some(crate::wrappers::pdm_run_rest(rest)),
@@ -322,6 +339,8 @@ fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
             }
             ["poetry", "run", rest @ ..] => Some(crate::wrappers::poetry_run_rest(rest)),
             ["pipenv", "run", rest @ ..] => Some(crate::wrappers::pipenv_run_rest(rest)),
+            ["dotenvx", "run", rest @ ..] => Some(crate::wrappers::dotenvx_run_rest(rest)),
+            ["doppler", "run", rest @ ..] => Some(crate::wrappers::doppler_run_rest(rest)),
             _ => None,
         };
         if let Some(resolved) = wrapped {
@@ -335,31 +354,48 @@ fn runners<'a, 'b>(mut words: &'a [&'b str]) -> (&'a [&'b str], bool) {
             }
         }
         let (rest, downloads) = match words {
-            ["npx" | "bunx" | "uvx" | "pnpx", rest @ ..]
-            | ["pnpm" | "yarn" | "bun", "dlx", rest @ ..]
-            | ["hatch" | "rye", "run", rest @ ..]
-            | ["mise", "exec" | "x", "--", rest @ ..] => (rest, true),
+            ["npx", rest @ ..] => (
+                strip_runner_flags(
+                    rest,
+                    &["-y", "--yes", "-q", "--quiet", "--no", "--no-install"],
+                ),
+                true,
+            ),
+            ["bunx", rest @ ..] => (
+                strip_runner_flags(rest, &["-y", "--yes", "-q", "--quiet", "--bun"]),
+                true,
+            ),
+            ["pnpx", rest @ ..] | ["pnpm" | "yarn" | "bun", "dlx", rest @ ..] => {
+                (strip_runner_flags(rest, &["-q", "--quiet"]), true)
+            }
+            ["uvx", rest @ ..] => (
+                strip_runner_flags(rest, &["-q", "--quiet", "--offline"]),
+                true,
+            ),
+            ["hatch" | "rye", "run", rest @ ..] => (strip_runner_flags(rest, &[]), true),
+            ["mise", "exec" | "x", "--", rest @ ..] => (rest, true),
             ["direnv", "exec", dir, rest @ ..] if is_local_dir(dir) => (rest, true),
-            // These run a tool the project already installed.
+            // These run a tool the project already installed; only `--` separates
+            // runner options from the command.
             ["pnpm" | "yarn" | "bun", "exec", rest @ ..] | ["bundle", "exec", rest @ ..] => {
-                (rest, false)
+                (strip_runner_flags(rest, &[]), false)
             }
             ["pnpm" | "yarn", rest @ ..] => match js_workspace_args(words[0], rest) {
-                Some(["exec", tail @ ..]) => (tail, false),
+                Some(["exec", tail @ ..]) => (strip_runner_flags(tail, &[]), false),
                 _ => return (words, fetches),
             },
-            ["python" | "python3", "-m", tool, ..] if !matches!(*tool, "pytest" | "unittest") => {
+            ["python" | "python3", "-m", tool, ..]
+                if !tool.is_empty()
+                    && !tool.starts_with('-')
+                    && !matches!(*tool, "pytest" | "unittest") =>
+            {
                 (&words[2..], false)
             }
             _ => return (words, fetches),
         };
-        let rest = match rest {
-            ["-y" | "--yes" | "--quiet" | "-q", tail @ ..] => tail,
-            _ => rest,
-        };
         fetches |= downloads;
-        // An option such as `uv run --with PKG` stays with its runner.
-        if rest.is_empty() || rest[0].starts_with('-') {
+        // An option such as `uv run --with PKG` or `npx -p PKG` stays with its runner.
+        if rest.is_empty() || rest[0].is_empty() || rest[0].starts_with('-') {
             return (words, fetches);
         }
         words = rest;
@@ -812,11 +848,71 @@ fn cargo_deny_check_display(args: &[&str]) -> bool {
     saw_check
 }
 
+/// Whether `oxlint` arguments run a read-only human-readable lint (`default`
+/// format or no format flag), leaving machine/alternate formats (`json`,
+/// `github`, `gitlab`, `unix`, `checkstyle`, `junit`, `stylish`, etc.),
+/// `--init`, `--print-config`, `--rules`, `--lsp`, and help/version untouched.
+fn oxlint_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().peekable();
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = extract_format_value(arg, "-f", "--format", &mut iter) {
+            if val != Some("default") {
+                return false;
+            }
+            continue;
+        }
+        let (flag, inline) = split_flag(arg);
+        if matches!(
+            flag,
+            "--init"
+                | "--print-config"
+                | "--rules"
+                | "--lsp"
+                | "--output"
+                | "-o"
+                | "--json"
+                | "--watch"
+                | "-w"
+                | "-h"
+                | "--help"
+                | "-V"
+                | "--version"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "-c" | "--config"
+                    | "--tsconfig"
+                    | "--ignore-path"
+                    | "--ignore-pattern"
+                    | "--threads"
+                    | "-A"
+                    | "--allow"
+                    | "-W"
+                    | "--warn"
+                    | "-D"
+                    | "--deny"
+                    | "--max-warnings"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+        }
+    }
+    true
+}
+
 fn lint_profile(program: &str, args: &[&str]) -> bool {
     match program {
         "tflint" => tflint_display(args),
         "bandit" => bandit_display(args),
         "semgrep" => semgrep_display(args),
+        "oxlint" => oxlint_display(args),
         "helm" => matches!(args, ["lint", rest @ ..] if helm_lint_display(rest)),
         "cargo" if cargo_args(args).first() == Some(&"deny") => {
             cargo_deny_check_display(&cargo_args(args)[1..])
@@ -2682,7 +2778,13 @@ pub fn approvable(words: &[&str]) -> bool {
                 "--write" | "--unsafe" | "--fix" | "--apply" | "--apply-unsafe" | "--config-path"
             )
         }),
-        "oxlint" => !args.iter().any(|arg| flag_name(arg).starts_with("--fix")),
+        "oxlint" => {
+            oxlint_display(args)
+                && !args.iter().any(|arg| {
+                    let flag = flag_name(arg);
+                    flag.starts_with("--fix") || matches!(flag, "--init" | "--lsp")
+                })
+        }
         // Only standard `test` / `run test` scripts auto-approve; custom
         // `test:*` / `test-*` package scripts always run only when asked.
         "pnpm" | "npm" | "yarn" => matches!(
@@ -3447,11 +3549,20 @@ impl<'a> LineFilter<'a> {
         if let Some(max_line) = self.config.max_line_bytes {
             let has_nl = owned.ends_with('\n');
             let body = owned.strip_suffix('\n').unwrap_or(&owned);
+            let body = body.strip_suffix('\r').unwrap_or(body);
             if body.len() > max_line {
-                let cut = body.floor_char_boundary(max_line.saturating_sub(3));
-                let mut truncated = String::with_capacity(cut + 4);
-                truncated.push_str(&body[..cut]);
-                truncated.push('…');
+                let ellipsis_len = '…'.len_utf8();
+                let mut truncated = String::with_capacity(max_line + usize::from(has_nl));
+                if max_line >= ellipsis_len {
+                    let cut = body.floor_char_boundary(max_line - ellipsis_len);
+                    let cut = rewind_unclosed_marker(body.as_bytes(), cut);
+                    truncated.push_str(&body[..cut]);
+                    truncated.push('…');
+                } else {
+                    let cut = body.floor_char_boundary(max_line);
+                    let cut = rewind_unclosed_marker(body.as_bytes(), cut);
+                    truncated.push_str(&body[..cut]);
+                }
                 if has_nl {
                     truncated.push('\n');
                 }
@@ -3466,10 +3577,18 @@ impl<'a> LineFilter<'a> {
             let window_cap = self.limit.max(4096);
             if let Some(head_limit) = self.config.head
                 && self.window_head.len() < head_limit
-                && self.window_head_bytes + shown.len() <= window_cap
             {
-                self.window_head_bytes += shown.len();
-                self.window_head.push((retained_idx, shown.to_owned()));
+                if self.window_head_bytes + shown.len() <= window_cap {
+                    self.window_head_bytes += shown.len();
+                    self.window_head.push((retained_idx, shown.to_owned()));
+                } else if self.window_head.is_empty() {
+                    let mut item = String::new();
+                    append(&mut item, shown, window_cap);
+                    if !item.is_empty() {
+                        self.window_head_bytes += item.len();
+                        self.window_head.push((retained_idx, item));
+                    }
+                }
             }
             if let Some(tail_limit) = self.config.tail {
                 let mut item = String::new();
@@ -3571,7 +3690,7 @@ impl<'a> LineFilter<'a> {
             let omitted_window = self.retained.saturating_sub(head_shown + tail_shown);
             let marker = if omitted_window == 0 {
                 String::new()
-            } else if head_shown > 0 && tail_shown > 0 {
+            } else if (head_shown > 0 && tail_shown > 0) || (head_shown == 0 && tail_shown == 0) {
                 format!("[… {omitted_window} lines omitted …]\n")
             } else if head_shown > 0 {
                 format!("[… {omitted_window} more lines omitted …]\n")
@@ -3751,8 +3870,28 @@ pub fn diagnostic(line: &str) -> bool {
     false
 }
 
+/// Rewind a truncation index before any unclosed `[redacted:...]` marker (or
+/// trailing prefix of `[redacted:`) so truncation never chops a redaction tag.
+fn rewind_unclosed_marker(bytes: &[u8], end: usize) -> usize {
+    const PREFIX: &[u8] = b"[redacted:";
+    let slice = &bytes[..end];
+    if let Some(open) = slice.iter().rposition(|&b| b == b'[') {
+        let tail = &slice[open..];
+        let is_marker_prefix = if tail.len() >= PREFIX.len() {
+            tail.starts_with(PREFIX) && !tail.contains(&b']')
+        } else {
+            PREFIX.starts_with(tail)
+        };
+        if is_marker_prefix {
+            return open;
+        }
+    }
+    end
+}
+
 /// Append whole lines that fit. A single line that does not fit is cut and ends
-/// with `…`, so a fragment never reads as a complete line.
+/// with `…`, so a fragment never reads as a complete line, while keeping UTF-8
+/// boundaries and `[redacted:...]` markers intact.
 fn append(out: &mut String, text: &str, budget: usize) {
     let available = budget.saturating_sub(out.len());
     if text.len() <= available {
@@ -3763,7 +3902,9 @@ fn append(out: &mut String, text: &str, budget: usize) {
     if let Some(end) = fit.rfind('\n') {
         out.push_str(&fit[..=end]);
     } else if available >= 20 {
-        out.push_str(&fit[..fit.floor_char_boundary(available - "…\n".len())]);
+        let cut = fit.floor_char_boundary(available - "…\n".len());
+        let cut = rewind_unclosed_marker(fit.as_bytes(), cut);
+        out.push_str(&fit[..cut]);
         out.push_str("…\n");
     }
 }
@@ -5229,5 +5370,279 @@ mod tests {
             let words: Vec<&str> = rejected.split(' ').collect();
             assert_eq!(profile(&words), None, "rejected: {rejected}");
         }
+    }
+
+    #[test]
+    fn oxlint_display_gating_and_wave19_27_runner_unwrapping_preserve_contracts() {
+        // 1. `oxlint` default human output (and explicit `default` format) routes to `Profile::Lint`.
+        for (cmd, expected_approvable) in [
+            ("oxlint", true),
+            ("oxlint src", true),
+            ("oxlint -D correctness src", true),
+            ("oxlint --format default src", true),
+            ("oxlint --format=default src", true),
+            ("oxlint -f default src", true),
+            ("oxlint -fdefault src", true),
+            ("oxlint --fix src", false),
+            ("oxlint --fix-suggestions src", false),
+            ("oxlint --fix-dangerously src", false),
+            ("npx oxlint", false),
+            ("npx -y -q oxlint src", false),
+            ("npx --no-install oxlint src", false),
+            ("pnpm exec oxlint", true),
+            ("pnpm exec -- oxlint src", true),
+            ("pnpm -F web exec oxlint src", true),
+            ("pnpm exec oxlint --fix src", false),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(profile(&words), Some(Profile::Lint), "profile: {cmd}");
+            assert_eq!(approvable(&words), expected_approvable, "approvable: {cmd}");
+            let label = tool_label_words(&words);
+            assert!(
+                label == "oxlint" || label.starts_with("oxlint "),
+                "label for {cmd}: {label}"
+            );
+        }
+
+        // Machine/alternate formats, mutating `--init`, config dumps, LSP, and help/version stay unrouted.
+        for rejected in [
+            "oxlint --format json src",
+            "oxlint --format=json src",
+            "oxlint -f json src",
+            "oxlint -fjson src",
+            "oxlint --format github src",
+            "oxlint --format=github src",
+            "oxlint -fgithub src",
+            "oxlint --format gitlab src",
+            "oxlint --format=gitlab src",
+            "oxlint --format unix src",
+            "oxlint --format=unix src",
+            "oxlint --format checkstyle src",
+            "oxlint --format=checkstyle src",
+            "oxlint --format junit src",
+            "oxlint --format=junit src",
+            "oxlint --format stylish src",
+            "oxlint --format",
+            "oxlint --init",
+            "oxlint --print-config",
+            "oxlint --rules",
+            "oxlint --lsp",
+            "oxlint -V",
+            "oxlint --version",
+            "oxlint -h",
+            "oxlint --help",
+            "oxlint -o report.txt src",
+            "oxlint -oreport.txt src",
+            "oxlint --watch src",
+            "npx oxlint --format json src",
+            "pnpm exec oxlint --format=github src",
+        ] {
+            let words: Vec<&str> = rejected.split(' ').collect();
+            assert_eq!(profile(&words), None, "must stay unrouted: {rejected}");
+            assert!(!approvable(&words), "must never auto-approve: {rejected}");
+        }
+
+        // 2. Modern Wave 19-27 tools behind runners unwrap cleanly and respect approval bounds.
+        for (cmd, expected_label, expected_approvable) in [
+            ("npx oxlint", "oxlint", false),
+            ("pnpm exec oxlint", "oxlint", true),
+            ("uv run pytest", "pytest", false),
+            ("poetry run bandit -r .", "bandit", false),
+            ("bundle exec rails test", "rails test", false),
+            ("bundle exec -- rails test", "rails test", false),
+            ("npx mocha test/", "mocha", false),
+            ("cargo +nightly clippy", "cargo clippy", true),
+            ("cargo +nightly deny check", "cargo deny", true),
+            ("dotenvx run -- pytest", "pytest", false),
+            ("doppler run -p api -c dev -- pytest", "pytest", false),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(tool_label_words(&words), expected_label, "label: {cmd}");
+            assert_eq!(approvable(&words), expected_approvable, "approvable: {cmd}");
+            let routed =
+                profile(&words).is_some() || legacy_hook(&words) || crate::known::routes(&words);
+            assert!(routed, "must route: {cmd}");
+        }
+
+        // 3. Flag-eating traps: runners NEVER eat undocumented flags or option values as commands.
+        for ununwrapped in [
+            "bundle exec -y rspec",
+            "bundle exec -q rails test",
+            "pnpm exec -y oxlint",
+            "pnpm exec -q eslint src",
+            "yarn exec -y jest",
+            "bun exec -q jest",
+            "python3 -m -y ruff check .",
+            "python3 -m -q bandit -r .",
+            "mise exec -- -y cargo test",
+            "direnv exec . -y pytest",
+            "npx -p evil oxlint",
+            "npx --package=evil oxlint",
+            "npx -c evil",
+            "uvx --from evil ruff check .",
+            "pnpm dlx -y oxlint",
+        ] {
+            let words: Vec<&str> = ununwrapped.split(' ').collect();
+            assert_eq!(profile(&words), None, "must not unwrap: {ununwrapped}");
+            assert!(!legacy_hook(&words), "must not legacy-route: {ununwrapped}");
+            assert!(
+                !crate::known::routes(&words),
+                "must not known-route: {ununwrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_filter_max_line_bytes_preserves_utf8_and_redaction_markers_and_on_empty_safety() {
+        let selection_with_max = |max_line: usize| -> Selection {
+            if max_line >= 16 {
+                let rules = [Rule {
+                    command: vec!["mytool".into()],
+                    max_line_bytes: Some(max_line),
+                    ..Default::default()
+                }];
+                let args: Vec<OsString> = ["mytool"].iter().map(OsString::from).collect();
+                Selection::for_run(&args, &rules).unwrap()
+            } else {
+                Selection {
+                    profile: None,
+                    omit: None,
+                    keep: None,
+                    replace: Vec::new(),
+                    max_line_bytes: Some(max_line),
+                    on_empty: None,
+                    dedupe: DedupeMode::Off,
+                    head: None,
+                    tail: None,
+                    strip_empty: false,
+                    on_success: None,
+                    on_failure: None,
+                    built_in: false,
+                    custom: true,
+                    on_empty_on_failure: false,
+                }
+            }
+        };
+
+        // 1. Multi-byte UTF-8 safety across every tiny and mid-sized `max_line_bytes`.
+        let utf8_samples = [
+            "🦀🦀🦀🦀🦀🦀\n",
+            "日本語テスト文字列\r\n",
+            "🚀αβγδεζηθικλμν\n",
+            "abcdef\n",
+        ];
+        for sample in utf8_samples {
+            let raw_body = sample.trim_end_matches(['\r', '\n']);
+            for max_line in 0..=raw_body.len() + 2 {
+                let sel = selection_with_max(max_line);
+                let mut filter = LineFilter::new(&sel, 4096);
+                filter.observe(sample, 1);
+                if raw_body.len() > max_line {
+                    let (bytes, whole) = filter.finish(0).expect("truncated");
+                    assert!(whole);
+                    let out = String::from_utf8(bytes).expect("valid utf8");
+                    let out_body = out.strip_suffix('\n').unwrap_or(&out);
+                    assert!(
+                        out_body.len() <= max_line,
+                        "sample={sample:?} max={max_line} got={out_body:?} ({} bytes)",
+                        out_body.len()
+                    );
+                } else {
+                    assert!(filter.finish(0).is_none());
+                }
+            }
+        }
+
+        // 2. `[redacted:...]` marker integrity across EVERY possible `max_line_bytes` cut point.
+        let redacted_samples = [
+            "token=[redacted:github-token:4f1c] trailing text\n",
+            "🦀 key=[redacted:url-password:01be] suffix\n",
+            "[redacted:secret:abcd] after\n",
+        ];
+        for sample in redacted_samples {
+            let raw_body = sample.trim_end_matches('\n');
+            for max_line in 0..=raw_body.len() {
+                let sel = selection_with_max(max_line);
+                let mut filter = LineFilter::new(&sel, 4096);
+                filter.observe(sample, 1);
+                if let Some((bytes, _)) = filter.finish(0) {
+                    let out = String::from_utf8(bytes).expect("valid utf8");
+                    let out_body = out.strip_suffix('\n').unwrap_or(&out);
+                    assert!(
+                        out_body.len() <= max_line,
+                        "max={max_line} out={out_body:?}"
+                    );
+                    if let Some(open) = out_body.rfind('[') {
+                        let tail = &out_body[open..];
+                        let partial_prefix = b"[redacted:"
+                            .starts_with(tail.trim_end_matches('…').as_bytes())
+                            && !tail.trim_end_matches('…').is_empty();
+                        let unclosed_marker = tail.starts_with("[redacted:") && !tail.contains(']');
+                        assert!(
+                            !partial_prefix && !unclosed_marker,
+                            "chopped redaction marker at max={max_line}: {out_body:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. `append()` also keeps `[redacted:...]` markers intact when clipping a long single line.
+        let mut buf = String::new();
+        let long = "prefix value [redacted:github-token:4f1c] trailing payload\n";
+        for budget in 20..long.len() {
+            buf.clear();
+            append(&mut buf, long, budget);
+            if let Some(open) = buf.rfind('[') {
+                let tail = buf[open..].trim_end_matches(['\n', '…']);
+                let partial_prefix = b"[redacted:".starts_with(tail.as_bytes()) && !tail.is_empty();
+                let unclosed_marker = tail.starts_with("[redacted:") && !tail.contains(']');
+                assert!(
+                    !partial_prefix && !unclosed_marker,
+                    "append chopped marker at budget={budget}: {buf:?}"
+                );
+            }
+        }
+
+        // 4. `on_empty` only fires when output becomes empty AFTER filtering (never on 0 input
+        // lines, never when a diagnostic/error survives, and never on exit != 0 unless under `on_failure`).
+        let rules = [Rule {
+            command: vec!["mytool".into()],
+            omit: Some("^INFO ".into()),
+            on_empty: Some("nothing to report".into()),
+            ..Default::default()
+        }];
+        let args: Vec<OsString> = ["mytool"].iter().map(OsString::from).collect();
+        let sel = Selection::for_run(&args, &rules).unwrap();
+
+        // Already-empty stream (0 lines observed): `finish` returns None.
+        let zero = LineFilter::new(&sel, 4096);
+        assert!(zero.finish(0).is_none());
+
+        // Diagnostic/error line survives `omit` and prevents `on_empty`.
+        let mut with_err = LineFilter::new(&sel, 4096);
+        with_err.observe("INFO starting\n", 1);
+        with_err.observe("INFO error: disk full\n", 2);
+        let (bytes, _) = with_err.finish(0).expect("filtered");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("INFO error: disk full"), "{text}");
+        assert!(!text.contains("nothing to report"), "{text}");
+
+        // Oversized first line with `head = 1` keeps clipped line 1 instead of skipping to line 2.
+        let head_rules = [Rule {
+            command: vec!["big".into()],
+            head: Some(1),
+            ..Default::default()
+        }];
+        let big_args: Vec<OsString> = ["big"].iter().map(OsString::from).collect();
+        let big_sel = Selection::for_run(&big_args, &head_rules).unwrap();
+        let mut big_filter = LineFilter::new(&big_sel, 256);
+        let huge = format!("FIRST_LINE {}\n", "x".repeat(5000));
+        big_filter.observe(&huge, 1);
+        big_filter.observe("SECOND_LINE\n", 2);
+        let (bytes, _) = big_filter.finish(0).expect("windowed");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("FIRST_LINE"), "{text}");
+        assert!(!text.contains("SECOND_LINE"), "{text}");
     }
 }

@@ -17,12 +17,22 @@ check_rustc_version() {
         return 0
     fi
     rustc_line=$(rustc --version 2>/dev/null || true)
-    # shellcheck disable=SC2086
-    set -- $rustc_line
-    rustc_ver=${2-}
+    case "$rustc_line" in
+        *" "*) rustc_rest=${rustc_line#* } ;;
+        *) return 0 ;;
+    esac
+    while [ "$rustc_rest" != "${rustc_rest# }" ]; do
+        rustc_rest=${rustc_rest# }
+    done
+    rustc_ver=${rustc_rest%% *}
+    case "$rustc_ver" in
+        *.*) ;;
+        *) return 0 ;;
+    esac
     rustc_major=${rustc_ver%%.*}
     rustc_rest=${rustc_ver#*.}
     rustc_minor=${rustc_rest%%.*}
+    rustc_minor=${rustc_minor%%-*}
     case "$rustc_major:$rustc_minor" in
         *[!0-9:]*|:*|*:) return 0 ;;
     esac
@@ -85,7 +95,7 @@ main() {
             *) set -- "$@" "$arg" ;;
         esac
     done
-    case ${1-} in
+    case "${1-}" in
         -h|--help) usage; return ;;
     esac
     if [ "$#" -eq 0 ]; then
@@ -98,7 +108,7 @@ main() {
             set -- "$@" cursor
         fi
         if command -v opencode >/dev/null 2>&1; then
-            case "$(opencode --version 2>/dev/null)" in
+            case "$(opencode --version 2>/dev/null || true)" in
                 1.*|2.*|v1.*|v2.*|"opencode 1."*|"opencode 2."*|"opencode v1."*|"opencode v2."*)
                     set -- "$@" opencode
                     ;;
@@ -116,19 +126,44 @@ main() {
     agents=
     for agent do
         case "$agent" in
-            codex|claude|agy|opencode|cursor|gemini|copilot|windsurf|cline|roo|kiro|kilo) agents="$agents $agent" ;;
+            codex|claude|agy|opencode|cursor|gemini|copilot|windsurf|cline|roo|kiro|kilo)
+                case " $agents " in
+                    *" $agent "*) ;;
+                    *) agents="$agents $agent" ;;
+                esac
+                ;;
             *) usage >&2; return 2 ;;
         esac
     done
 
-    prefix=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-"$HOME/.cargo"}}
+    if [ -n "${CARGO_INSTALL_ROOT-}" ]; then
+        prefix=$CARGO_INSTALL_ROOT
+    elif [ -n "${CARGO_HOME-}" ]; then
+        prefix=$CARGO_HOME
+    elif [ -n "${HOME-}" ]; then
+        prefix="$HOME/.cargo"
+    else
+        echo "Set HOME, CARGO_HOME, or CARGO_INSTALL_ROOT before running this installer." >&2
+        exit 1
+    fi
+    while [ "$prefix" != "/" ] && [ "${prefix%/}" != "$prefix" ]; do
+        prefix=${prefix%/}
+    done
     binary="$prefix/bin/justless"
-    version=${JUSTLESS_VERSION-}
-    version=${version#v}
+    raw_version=${JUSTLESS_VERSION-}
+    version=${raw_version#v}
+    if [ -n "$raw_version" ]; then
+        case "$version" in
+            ""|*..*|*[!0-9A-Za-z._-]*|[!0-9]*)
+                printf 'Invalid JUSTLESS_VERSION: %s (expected X.Y.Z, for example 0.1.0).\n' "$raw_version" >&2
+                return 2
+                ;;
+        esac
+    fi
     source_dir=
     case "$0" in
         */install.sh|install.sh)
-            source_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+            source_dir=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
             ;;
     esac
     if [ -z "$source_dir" ] || [ ! -f "$source_dir/crates/justless_hooks/src/agents.rs" ] || [ ! -f "$source_dir/Cargo.toml" ]; then
@@ -141,7 +176,7 @@ main() {
     fi
     # Hooks belong to a project. In the home directory they would land in the user's
     # global agent settings, so ask for a project folder instead.
-    if [ -n "$agents" ] && { [ "$PWD" = "$HOME" ] || [ "$PWD" = "/" ]; }; then
+    if [ -n "$agents" ] && { { [ -n "${HOME-}" ] && [ "$PWD" = "$HOME" ]; } || [ "$PWD" = "/" ]; }; then
         echo "Justless CLI installed. Run this again inside a project folder to turn it on there,"
         echo "or run justless init --hooks --agent NAME from the project."
         return 0

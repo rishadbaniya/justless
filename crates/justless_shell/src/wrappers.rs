@@ -25,20 +25,202 @@ fn slice_tail<'a, 'b>(words: &'a [&'b str], n: usize) -> Option<&'a [&'b str]> {
 
 fn env_rest_slice<'a, 'b>(words: &'a [&'b str]) -> Option<&'a [&'b str]> {
     let mut i = 1;
+    let mut saw_assignment = false;
     while let Some(&word) = words.get(i) {
+        if saw_assignment {
+            if word == "--" {
+                i += 1;
+                break;
+            }
+            if assignment(word) {
+                i += 1;
+                continue;
+            }
+            if word.starts_with('-') {
+                return None;
+            }
+            break;
+        }
         match word {
             "-i" | "--ignore-environment" | "-0" | "--null" => i += 1,
-            "-u" | "--unset" => i += 2,
+            "-u" | "--unset" => {
+                let &var = words.get(i + 1)?;
+                if var.is_empty() || var.starts_with('-') {
+                    return None;
+                }
+                i += 2;
+            }
             "--" => {
                 i += 1;
                 break;
             }
-            word if word.starts_with("--unset=") => i += 1,
-            word if assignment(word) => i += 1,
+            word if word.starts_with("--unset=") => {
+                let var = &word["--unset=".len()..];
+                if var.is_empty() || var.starts_with('-') {
+                    return None;
+                }
+                i += 1;
+            }
+            word if word.starts_with("-u") && word.len() > 2 => {
+                let var = &word[2..];
+                if var.starts_with('-') {
+                    return None;
+                }
+                i += 1;
+            }
+            word if assignment(word) => {
+                saw_assignment = true;
+                i += 1;
+            }
+            word if word.starts_with('-') => return None,
             _ => break,
         }
     }
-    slice_tail(words, i)
+    let tail = slice_tail(words, i)?;
+    (!tail[0].is_empty()).then_some(tail)
+}
+
+fn timeout_rest_slice<'a, 'b>(refs: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut i = 1;
+    while let Some(&word) = refs.get(i) {
+        match word {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-s" | "--signal" => {
+                if !refs.get(i + 1).is_some_and(|sig| is_timeout_signal(sig)) {
+                    return None;
+                }
+                i += 2;
+            }
+            "-k" | "--kill-after" => {
+                if !refs.get(i + 1).is_some_and(|dur| is_timeout_duration(dur)) {
+                    return None;
+                }
+                i += 2;
+            }
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => i += 1,
+            _ if word.starts_with("--signal=") => {
+                if !is_timeout_signal(&word["--signal=".len()..]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if word.starts_with("--kill-after=") => {
+                if !is_timeout_duration(&word["--kill-after=".len()..]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if word.starts_with("-s") && word.len() > 2 => {
+                if !is_timeout_signal(&word[2..]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if word.starts_with("-k") && word.len() > 2 => {
+                if !is_timeout_duration(&word[2..]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if word.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    let duration = refs.get(i)?;
+    if !is_timeout_duration(duration) {
+        return None;
+    }
+    let tail = slice_tail(refs, i + 1)?;
+    (!tail[0].is_empty()).then_some(tail)
+}
+
+fn nice_rest_slice<'a, 'b>(refs: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut i = 1;
+    while let Some(&word) = refs.get(i) {
+        match word {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-n" | "--adjustment" => {
+                if !refs.get(i + 1).is_some_and(|n| is_signed_int(n)) {
+                    return None;
+                }
+                i += 2;
+            }
+            _ if word.starts_with("--adjustment=") => {
+                if !is_signed_int(&word["--adjustment=".len()..]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if word.starts_with("-n") && word.len() > 2 => {
+                if !is_signed_int(&word[2..]) {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if word
+                .strip_prefix('-')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                i += 1;
+            }
+            _ if word.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    let tail = slice_tail(refs, i)?;
+    (!tail[0].is_empty()).then_some(tail)
+}
+
+fn stdbuf_rest_slice<'a, 'b>(refs: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut i = 1;
+    let mut saw_mode = false;
+    while let Some(&word) = refs.get(i) {
+        match word {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-i" | "-o" | "-e" | "--input" | "--output" | "--error" => {
+                if !refs.get(i + 1).is_some_and(|mode| is_stdbuf_mode(mode)) {
+                    return None;
+                }
+                saw_mode = true;
+                i += 2;
+            }
+            _ if word
+                .strip_prefix("--input=")
+                .or_else(|| word.strip_prefix("--output="))
+                .or_else(|| word.strip_prefix("--error="))
+                .is_some_and(is_stdbuf_mode) =>
+            {
+                saw_mode = true;
+                i += 1;
+            }
+            _ if word
+                .strip_prefix("-i")
+                .or_else(|| word.strip_prefix("-o"))
+                .or_else(|| word.strip_prefix("-e"))
+                .filter(|rest| !rest.is_empty())
+                .is_some_and(is_stdbuf_mode) =>
+            {
+                saw_mode = true;
+                i += 1;
+            }
+            _ if word.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    if !saw_mode {
+        return None;
+    }
+    let tail = slice_tail(refs, i)?;
+    (!tail[0].is_empty()).then_some(tail)
 }
 
 /// Information about safe wrappers unwrapped by [`hook_effective_detail`] so
@@ -222,7 +404,7 @@ pub fn uv_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
             _ => break,
         }
     }
-    (!args.is_empty() && !args[0].starts_with('-')).then_some(args)
+    (!args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-')).then_some(args)
 }
 
 /// Remaining command words after `pixi run` and safe read-only/env-selection flags.
@@ -254,7 +436,7 @@ pub fn pixi_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
             _ => break,
         }
     }
-    (!args.is_empty() && !args[0].starts_with('-')).then_some(args)
+    (!args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-')).then_some(args)
 }
 
 /// Remaining command words after `fvm` (`fvm flutter ...` / `fvm dart ...`),
@@ -318,7 +500,7 @@ pub fn volta_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> 
             _ => break,
         }
     }
-    (!args.is_empty() && !args[0].starts_with('-')).then_some(args)
+    (!args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-')).then_some(args)
 }
 
 /// Remaining command words after `fnm exec [--using=X | --using X] -- CMD...`.
@@ -349,7 +531,8 @@ pub fn fnm_exec_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
             _ => return None,
         }
     }
-    (saw_sep && !args.is_empty() && !args[0].starts_with('-')).then_some(args)
+    (saw_sep && !args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-'))
+        .then_some(args)
 }
 
 /// Remaining command words after shim-exec wrappers (`asdf exec`, `pyenv exec`,
@@ -403,7 +586,76 @@ pub fn pdm_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
             _ => break,
         }
     }
-    (!args.is_empty() && !args[0].starts_with('-')).then_some(args)
+    (!args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-')).then_some(args)
+}
+
+/// Remaining command words after `dotenvx run` and safe quiet/local-env-file
+/// flags, requiring `--` before the command.
+pub fn dotenvx_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut saw_sep = false;
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                saw_sep = true;
+                break;
+            }
+            "-q" | "--quiet" | "--overload" | "--strict" => args = rest,
+            "-f" | "--env-file" => {
+                let (&value, tail) = rest.split_first()?;
+                if !crate::filters::is_local_dir(value) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word.starts_with("--env-file=") => {
+                let (_, value) = word.split_once('=')?;
+                if !crate::filters::is_local_dir(value) {
+                    return None;
+                }
+                args = rest;
+            }
+            _ => return None,
+        }
+    }
+    (saw_sep && !args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-'))
+        .then_some(args)
+}
+
+/// Remaining command words after `doppler run` and safe project/config/mode
+/// flags, requiring `--` before the command (never `--command`, `--mount`,
+/// `--token`, or `--fallback`).
+pub fn doppler_run_rest<'a, 'b>(mut args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut saw_sep = false;
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                saw_sep = true;
+                break;
+            }
+            "--silent" | "--preserve-env" | "--no-fallback" | "--fallback-only" => {
+                args = rest;
+            }
+            "-p" | "--project" | "-c" | "--config" => {
+                let (&value, tail) = rest.split_first()?;
+                if !is_safe_runner_name(value) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word.starts_with("--project=") || word.starts_with("--config=") => {
+                let (_, value) = word.split_once('=')?;
+                if !is_safe_runner_name(value) {
+                    return None;
+                }
+                args = rest;
+            }
+            _ => return None,
+        }
+    }
+    (saw_sep && !args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-'))
+        .then_some(args)
 }
 
 /// Remaining command words after `poetry run`, skipping only `-q`/`--quiet`
@@ -630,146 +882,34 @@ fn unwrap_hook_slice<'a, 'b>(
                 runner_unapprovable = true;
                 container_exec_rest(tail, true)?
             }
-            "timeout" => {
-                let mut i = 1;
-                while let Some(&word) = refs.get(i) {
-                    match word {
-                        "--" => {
-                            i += 1;
-                            break;
-                        }
-                        "-s" | "--signal" => {
-                            if !refs.get(i + 1).is_some_and(|sig| is_timeout_signal(sig)) {
-                                return None;
-                            }
-                            i += 2;
-                        }
-                        "-k" | "--kill-after" => {
-                            if !refs.get(i + 1).is_some_and(|dur| is_timeout_duration(dur)) {
-                                return None;
-                            }
-                            i += 2;
-                        }
-                        "--preserve-status" | "--foreground" | "-v" | "--verbose" => i += 1,
-                        _ if word.starts_with("--signal=") => {
-                            if !is_timeout_signal(&word["--signal=".len()..]) {
-                                return None;
-                            }
-                            i += 1;
-                        }
-                        _ if word.starts_with("--kill-after=") => {
-                            if !is_timeout_duration(&word["--kill-after=".len()..]) {
-                                return None;
-                            }
-                            i += 1;
-                        }
-                        _ if word.starts_with("-s") && word.len() > 2 => {
-                            if !is_timeout_signal(&word[2..]) {
-                                return None;
-                            }
-                            i += 1;
-                        }
-                        _ if word.starts_with("-k") && word.len() > 2 => {
-                            if !is_timeout_duration(&word[2..]) {
-                                return None;
-                            }
-                            i += 1;
-                        }
-                        _ if word.starts_with('-') => return None,
-                        _ => break,
-                    }
-                }
-                let duration = refs.get(i)?;
-                if !is_timeout_duration(duration) {
-                    return None;
-                }
-                slice_tail(refs, i + 1)?
-            }
-            "nice" => {
-                let mut i = 1;
-                while let Some(&word) = refs.get(i) {
-                    match word {
-                        "--" => {
-                            i += 1;
-                            break;
-                        }
-                        "-n" | "--adjustment" => {
-                            if !refs.get(i + 1).is_some_and(|n| is_signed_int(n)) {
-                                return None;
-                            }
-                            i += 2;
-                        }
-                        _ if word.starts_with("--adjustment=") => {
-                            if !is_signed_int(&word["--adjustment=".len()..]) {
-                                return None;
-                            }
-                            i += 1;
-                        }
-                        _ if word.starts_with("-n") && word.len() > 2 => {
-                            if !is_signed_int(&word[2..]) {
-                                return None;
-                            }
-                            i += 1;
-                        }
-                        _ if word.strip_prefix('-').is_some_and(|n| {
-                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                        }) =>
-                        {
-                            i += 1;
-                        }
-                        _ if word.starts_with('-') => return None,
-                        _ => break,
-                    }
-                }
-                slice_tail(refs, i)?
-            }
-            "stdbuf" => {
-                let mut i = 1;
-                let mut saw_mode = false;
-                while let Some(&word) = refs.get(i) {
-                    match word {
-                        "--" => {
-                            i += 1;
-                            break;
-                        }
-                        "-i" | "-o" | "-e" | "--input" | "--output" | "--error" => {
-                            if !refs.get(i + 1).is_some_and(|mode| is_stdbuf_mode(mode)) {
-                                return None;
-                            }
-                            saw_mode = true;
-                            i += 2;
-                        }
-                        _ if word
-                            .strip_prefix("--input=")
-                            .or_else(|| word.strip_prefix("--output="))
-                            .or_else(|| word.strip_prefix("--error="))
-                            .is_some_and(is_stdbuf_mode) =>
-                        {
-                            saw_mode = true;
-                            i += 1;
-                        }
-                        _ if word
-                            .strip_prefix("-i")
-                            .or_else(|| word.strip_prefix("-o"))
-                            .or_else(|| word.strip_prefix("-e"))
-                            .filter(|rest| !rest.is_empty())
-                            .is_some_and(is_stdbuf_mode) =>
-                        {
-                            saw_mode = true;
-                            i += 1;
-                        }
-                        _ if word.starts_with('-') => return None,
-                        _ => break,
-                    }
-                }
-                if !saw_mode {
-                    return None;
-                }
-                slice_tail(refs, i)?
-            }
+            "timeout" => timeout_rest_slice(refs)?,
+            "nice" => nice_rest_slice(refs)?,
+            "stdbuf" => stdbuf_rest_slice(refs)?,
             "env" => {
                 let mut i = 1;
+                let mut saw_assignment = false;
                 while let Some(&word) = refs.get(i) {
+                    if saw_assignment {
+                        if word == "--" {
+                            i += 1;
+                            break;
+                        }
+                        if assignment(word) {
+                            let (name, value) = word.split_once('=')?;
+                            if crate::shell_form::steers(name) {
+                                return None;
+                            }
+                            if collect_env {
+                                env_assignments.push((name, value));
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if word.starts_with('-') {
+                            return None;
+                        }
+                        break;
+                    }
                     match word {
                         "--" => {
                             i += 1;
@@ -817,13 +957,15 @@ fn unwrap_hook_slice<'a, 'b>(
                             if collect_env {
                                 env_assignments.push((name, value));
                             }
+                            saw_assignment = true;
                             i += 1;
                         }
                         _ if word.starts_with('-') => return None,
                         _ => break,
                     }
                 }
-                slice_tail(refs, i)?
+                let tail = slice_tail(refs, i)?;
+                (!tail[0].is_empty()).then_some(tail)?
             }
             "uv" if refs.get(1) == Some(&"run") => {
                 runner_unapprovable = true;
@@ -832,7 +974,11 @@ fn unwrap_hook_slice<'a, 'b>(
             "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => {
                 // Only `mise exec -- <cmd>` / `mise x -- <cmd>` without tool@version
                 // installs or directory-changing flags before `--`.
-                if refs.get(2) != Some(&"--") || refs.get(3).is_none_or(|w| w.starts_with('-')) {
+                if refs.get(2) != Some(&"--")
+                    || refs
+                        .get(3)
+                        .is_none_or(|w| w.is_empty() || w.starts_with('-'))
+                {
                     return None;
                 }
                 runner_unapprovable = true;
@@ -846,12 +992,22 @@ fn unwrap_hook_slice<'a, 'b>(
                 if !refs
                     .get(2)
                     .is_some_and(|dir| crate::filters::is_local_dir(dir))
-                    || refs.get(3).is_none_or(|cmd| cmd.starts_with('-'))
+                    || refs
+                        .get(3)
+                        .is_none_or(|cmd| cmd.is_empty() || cmd.starts_with('-'))
                 {
                     return None;
                 }
                 runner_unapprovable = true;
                 slice_tail(refs, 3)?
+            }
+            "dotenvx" if refs.get(1) == Some(&"run") => {
+                runner_unapprovable = true;
+                dotenvx_run_rest(&refs[2..])?
+            }
+            "doppler" if refs.get(1) == Some(&"run") => {
+                runner_unapprovable = true;
+                doppler_run_rest(&refs[2..])?
             }
             "pixi" if refs.get(1) == Some(&"run") => {
                 runner_unapprovable = true;
@@ -930,58 +1086,34 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
                 container_exec_rest(tail, true)?
             }
             "env" => env_rest_slice(refs)?,
-            "time" | "nohup" | "command" => match refs.get(1).copied() {
-                Some("-p") | Some("--") => slice_tail(refs, 2)?,
-                Some(word) if word.starts_with('-') => return None,
-                _ => slice_tail(refs, 1)?,
-            },
-            "nice" => match refs.get(1).copied() {
-                Some("-n") | Some("--adjustment") => slice_tail(refs, 3)?,
-                Some(word) if word.starts_with("--adjustment=") => slice_tail(refs, 2)?,
-                Some(word) if word.starts_with('-') => slice_tail(refs, 2)?,
-                _ => slice_tail(refs, 1)?,
-            },
-            "timeout" => {
+            "time" | "command" => {
                 let mut i = 1;
                 while let Some(&word) = refs.get(i) {
-                    if word == "-s" || word == "--signal" || word == "-k" || word == "--kill-after"
-                    {
-                        i += 2;
-                    } else if word.starts_with("--signal=")
-                        || word.starts_with("--kill-after=")
-                        || (word.starts_with('-') && word.len() > 1)
-                    {
-                        i += 1;
-                    } else {
-                        break;
+                    match word {
+                        "-p" => i += 1,
+                        "--" => {
+                            i += 1;
+                            break;
+                        }
+                        _ if word.starts_with('-') => return None,
+                        _ => break,
                     }
                 }
-                let duration = refs.get(i)?;
-                if !duration.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                    return None;
-                }
-                slice_tail(refs, i + 1)?
+                let tail = slice_tail(refs, i)?;
+                (!tail[0].is_empty() && !tail[0].starts_with('-')).then_some(tail)?
             }
-            "stdbuf" => {
-                let mut i = 1;
-                while let Some(&word) = refs.get(i) {
-                    if word == "--" {
-                        i += 1;
-                        break;
-                    }
-                    if matches!(
-                        word,
-                        "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
-                    ) {
-                        i += 2;
-                    } else if word.starts_with('-') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                slice_tail(refs, i)?
+            "nohup" => {
+                let i = match refs.get(1).copied() {
+                    Some("--") => 2,
+                    Some(word) if word.starts_with('-') => return None,
+                    _ => 1,
+                };
+                let tail = slice_tail(refs, i)?;
+                (!tail[0].is_empty() && !tail[0].starts_with('-')).then_some(tail)?
             }
+            "nice" => nice_rest_slice(refs)?,
+            "timeout" => timeout_rest_slice(refs)?,
+            "stdbuf" => stdbuf_rest_slice(refs)?,
             "bash" | "sh" | "zsh" | "dash" => {
                 let mut i = 1;
                 let mut found = false;
@@ -991,20 +1123,27 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
                         i += 1;
                         break;
                     }
-                    if word
-                        .strip_prefix('-')
-                        .is_some_and(|flags| !word.starts_with("--") && flags.contains('c'))
+                    if word == "-o" || word == "+o" {
+                        if refs.get(i + 1).is_none_or(|opt| opt.starts_with('-')) {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if word.starts_with("--") || !word.starts_with('-') {
+                        return None;
+                    }
+                    if let Some(flags) = word.strip_prefix('-')
+                        && !flags.is_empty()
+                        && flags.contains('c')
                     {
                         found = true;
                         i += 1;
                         break;
                     }
-                    if word.starts_with("--") {
-                        return None;
-                    }
                     i += 1;
                 }
-                if !found || refs.len() != i + 1 {
+                if !found || refs.len() != i + 1 || refs[i].contains(['`', '\n', '\r']) {
                     return None;
                 }
                 let inner = shlex::split(refs[i])?;
@@ -1022,7 +1161,10 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
                 while let Some(&word) = refs.get(i) {
                     match word {
                         "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
-                        | "--exec-path" | "--config-env" => i += 2,
+                        | "--exec-path" | "--config-env" => {
+                            refs.get(i + 1)?;
+                            i += 2;
+                        }
                         "--no-pager"
                         | "-P"
                         | "--paginate"
@@ -1057,7 +1199,11 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
             }
             "uv" if refs.get(1) == Some(&"run") => uv_run_rest(&refs[2..])?,
             "mise" if matches!(refs.get(1), Some(&"exec" | &"x")) => {
-                if refs.get(2) != Some(&"--") || refs.get(3).is_none_or(|w| w.starts_with('-')) {
+                if refs.get(2) != Some(&"--")
+                    || refs
+                        .get(3)
+                        .is_none_or(|w| w.is_empty() || w.starts_with('-'))
+                {
                     return None;
                 }
                 slice_tail(refs, 3)?
@@ -1069,12 +1215,16 @@ pub fn effective_words<'a, 'b>(mut refs: &'a [&'b str]) -> Option<EffectiveWords
                 if !refs
                     .get(2)
                     .is_some_and(|dir| crate::filters::is_local_dir(dir))
-                    || refs.get(3).is_none_or(|cmd| cmd.starts_with('-'))
+                    || refs
+                        .get(3)
+                        .is_none_or(|cmd| cmd.is_empty() || cmd.starts_with('-'))
                 {
                     return None;
                 }
                 slice_tail(refs, 3)?
             }
+            "dotenvx" if refs.get(1) == Some(&"run") => dotenvx_run_rest(&refs[2..])?,
+            "doppler" if refs.get(1) == Some(&"run") => doppler_run_rest(&refs[2..])?,
             "pixi" if refs.get(1) == Some(&"run") => pixi_run_rest(&refs[2..])?,
             "fvm" if matches!(refs.get(1), Some(&"flutter" | &"dart")) => fvm_rest(refs)?,
             "volta" if refs.get(1) == Some(&"run") => volta_run_rest(&refs[2..])?,
@@ -1812,6 +1962,147 @@ mod tests {
         ] {
             let words = shlex::split(untouched).unwrap();
             assert_eq!(effective_words(untouched), Some(words), "{untouched}");
+        }
+    }
+
+    #[test]
+    fn env_secret_runners_and_wrapper_option_traps_fail_closed_consistently() {
+        // `dotenvx run --` and `doppler run --` unwrap cleanly with `runner_unapprovable = true`.
+        for (command, expected) in [
+            ("dotenvx run -- pytest -q", &["pytest", "-q"][..]),
+            (
+                "dotenvx run -f .env.test --quiet --overload -- cargo test",
+                &["cargo", "test"][..],
+            ),
+            (
+                "dotenvx run --env-file=config/.env.local --strict -- oxlint src",
+                &["oxlint", "src"][..],
+            ),
+            ("doppler run -- pytest", &["pytest"][..]),
+            (
+                "doppler run -p api -c dev --silent --preserve-env -- cargo test",
+                &["cargo", "test"][..],
+            ),
+            (
+                "doppler run --project=web --config=stg --no-fallback -- poetry run bandit -r .",
+                &["bandit", "-r", "."][..],
+            ),
+            (
+                "timeout 60 poetry run bandit -r .",
+                &["bandit", "-r", "."][..],
+            ),
+            (
+                "timeout 60 cargo +nightly clippy -- -D warnings",
+                &["cargo", "+nightly", "clippy", "--", "-D", "warnings"][..],
+            ),
+            (
+                "timeout 60 cargo +nightly deny check",
+                &["cargo", "+nightly", "deny", "check"][..],
+            ),
+            ("env NO_COLOR=1 uv run pytest", &["pytest"][..]),
+        ] {
+            let words = shlex::split(command).unwrap();
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            let detail = super::hook_effective_detail(&refs).expect(command);
+            assert_eq!(detail.words, expected, "{command}");
+            if command.contains("dotenvx")
+                || command.contains("doppler")
+                || command.contains("poetry")
+                || command.contains("uv")
+            {
+                assert!(detail.runner_unapprovable, "{command}");
+                assert!(!crate::filters::approvable(&refs), "{command}");
+            }
+            assert_eq!(effective_words(command).unwrap(), expected, "{command}");
+        }
+
+        // Reject unsafe `dotenvx`/`doppler` flags, missing `--`, escaping paths, and
+        // wrapper option traps in BOTH `hook_effective` and `effective`.
+        for rejected in [
+            "dotenvx run pytest",
+            "dotenvx run --",
+            "dotenvx run -- ''",
+            "dotenvx run -- -q",
+            "dotenvx run -f /etc/passwd -- pytest",
+            "dotenvx run -f ../.env -- pytest",
+            "dotenvx run --env-file=/tmp/.env -- pytest",
+            "dotenvx run --env-keys-file .env.keys -- pytest",
+            "dotenvx run --help -- pytest",
+            "doppler run pytest",
+            "doppler run --",
+            "doppler run -- ''",
+            "doppler run -- -q",
+            "doppler run --command 'pytest'",
+            "doppler run --mount secrets.json -- pytest",
+            "doppler run --token dp.st.secret -- pytest",
+            "doppler run --fallback /tmp/f -- pytest",
+            "doppler run -p ../bad -- pytest",
+            "doppler run -c ../bad -- pytest",
+            "doppler run --help -- pytest",
+            // Options after NAME=VALUE fail closed (only `--` ends assignments).
+            "env FOO=1 -u HOME cargo test",
+            "env FOO=1 -i cargo test",
+            "env -S 'cargo test'",
+            "env -C /tmp cargo test",
+            "env --unknown cargo test",
+            "env FOO=1 ''",
+            // Validated `nice`, `timeout`, `stdbuf` fail closed identically in `effective`.
+            "nice --help cat",
+            "nice -x cargo test",
+            "nice -n bad cargo test",
+            "nice ''",
+            "timeout --unknown 60 cargo test",
+            "timeout -s -bad 60 cargo test",
+            "timeout 60 ''",
+            "stdbuf cargo test",
+            "stdbuf -z cargo test",
+            "stdbuf -oX cargo test",
+            // Empty command targets after runners fail closed.
+            "uv run -- ''",
+            "mise exec -- ''",
+            "direnv exec . ''",
+            "pdm run -- ''",
+            "pixi run -- ''",
+            "volta run -- ''",
+            "fnm exec -- ''",
+        ] {
+            assert_eq!(hook_effective_words(rejected), None, "hook: {rejected}");
+            assert_eq!(effective_words(rejected), None, "effective: {rejected}");
+        }
+
+        // `effective`-only wrapper edge cases: no panics on missing git option values,
+        // strict `nohup`/`command`/`time` option parsing, and `bash` script/option traps.
+        assert_eq!(effective(&["git", "-C"]), None);
+        assert_eq!(effective(&["git", "-c"]), None);
+        assert_eq!(effective(&["git", "--git-dir"]), None);
+        assert_eq!(effective(&["git", "--work-tree"]), None);
+        assert_eq!(effective_words("nohup -p cat f"), None);
+        assert_eq!(effective_words("nohup -- cat f").unwrap(), ["cat", "f"]);
+        assert_eq!(
+            effective_words("command -p -- cat f").unwrap(),
+            ["cat", "f"]
+        );
+        assert_eq!(effective_words("time -p -- cat f").unwrap(), ["cat", "f"]);
+        assert_eq!(effective_words("command -p -v cat"), None);
+        assert_eq!(effective_words("time -p -v cat"), None);
+        assert_eq!(effective_words("bash script.sh -c 'cat f'"), None);
+        assert_eq!(effective_words("bash -o -c 'cat f'"), None);
+        assert_eq!(effective_words("bash -c 'echo `id`'"), None);
+        assert_eq!(effective(&["bash", "-c", "cargo test\nrm -rf /"]), None);
+        assert_eq!(
+            effective_words("bash -o errexit -c 'cat f'").unwrap(),
+            ["cat", "f"]
+        );
+
+        // Non-`run` subcommands and relative paths stay untouched.
+        for untouched in [
+            "dotenvx get FOO",
+            "doppler secrets",
+            "./dotenvx run -- pytest",
+            "./doppler run -- pytest",
+        ] {
+            let words = shlex::split(untouched).unwrap();
+            assert_eq!(hook_effective_words(untouched), Some(words), "{untouched}");
         }
     }
 }
