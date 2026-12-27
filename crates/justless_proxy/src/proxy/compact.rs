@@ -954,7 +954,9 @@ pub fn compact_gemini_live_zone(
             let Some(resp_members) = plan::parse_members(resp_raw.get()) else {
                 continue;
             };
-            if has_non_null_member(&resp_members, "cache_control") {
+            if has_non_null_member(&resp_members, "cache_control")
+                || raw_has_k8s_secret_object(resp_raw.get())
+            {
                 continue;
             }
             let resp_path_hint = envelope_file_hint(&resp_members);
@@ -2315,7 +2317,10 @@ fn compact_string_raw(
     if already_justless_payload(&raw_text) || raw_text.contains('\0') {
         return None;
     }
-    if envelope_has_secret_path(&raw_text) {
+    if envelope_has_secret_path(&raw_text)
+        || contains_k8s_secret_manifest(&raw_text, file_hint)
+        || envelope_has_k8s_secret(&raw_text, file_hint)
+    {
         return None;
     }
 
@@ -2472,7 +2477,7 @@ fn compact_gemini_structured_response_raw(
         return None;
     }
     let orig_val: Value = serde_json::from_str(raw_obj).ok()?;
-    if !orig_val.is_object() {
+    if !orig_val.is_object() || json_value_is_k8s_secret(&orig_val) {
         return None;
     }
 
@@ -3082,6 +3087,430 @@ fn envelope_has_secret_path(raw_text: &str) -> bool {
     envelope_file_hint(&env.members).is_some_and(|p| is_secret_path(&p))
 }
 
+/// Whether `raw_text` is a JSON tool-output envelope whose unwrapped dominant
+/// string payload contains a Kubernetes Secret manifest.
+fn envelope_has_k8s_secret(raw_text: &str, outer_file_hint: Option<&str>) -> bool {
+    let trimmed = raw_text.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let Some(env) = find_json_envelope_raw(trimmed, 1) else {
+        return false;
+    };
+    let env_path = envelope_file_hint(&env.members);
+    let hint = merge_envelope_file_hint(outer_file_hint, env_path.as_deref());
+    contains_k8s_secret_manifest(&env.inner, hint)
+}
+
+fn is_non_manifest_source_path(path: &str) -> bool {
+    let p = Path::new(path);
+    let lower_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        lower_name.as_str(),
+        "makefile" | "gnumakefile" | "justfile" | ".justfile" | "dockerfile" | "containerfile"
+    ) || lower_name.starts_with("makefile.")
+    {
+        return true;
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        None => false,
+        Some(
+            "yaml" | "yml" | "json" | "jsonc" | "json5" | "tpl" | "tmpl" | "manifest" | "k8s"
+            | "txt",
+        ) => false,
+        Some(_) => true,
+    }
+}
+
+fn is_explicit_manifest_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "yaml" | "yml" | "json" | "jsonc" | "json5" | "tpl" | "tmpl" | "k8s"
+            )
+        })
+}
+
+fn is_package_json_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("package.json"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum K8sKindMatch {
+    None,
+    Secret,
+    Obfuscated,
+}
+
+fn classify_k8s_kind(value: &str) -> K8sKindMatch {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return K8sKindMatch::None;
+    }
+    if trimmed.starts_with(['*', '|', '>', '{', '[', '!', '&']) || trimmed.contains('\\') {
+        return K8sKindMatch::Obfuscated;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("secret") || lower.ends_with("secretlist") {
+        K8sKindMatch::Secret
+    } else {
+        K8sKindMatch::None
+    }
+}
+
+fn json_value_is_k8s_secret(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            let has_secret_kind = map.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("kind")
+                    && v.as_str()
+                        .is_some_and(|s| classify_k8s_kind(s) != K8sKindMatch::None)
+            });
+            if has_secret_kind
+                && (map.contains_key("apiVersion")
+                    || map.contains_key("metadata")
+                    || map.contains_key("data")
+                    || map.contains_key("stringData")
+                    || map.contains_key("encryptedData")
+                    || map.contains_key("items")
+                    || map.contains_key("spec"))
+            {
+                return true;
+            }
+            map.values().any(json_value_is_k8s_secret)
+        }
+        Value::Array(items) => items.iter().any(json_value_is_k8s_secret),
+        _ => false,
+    }
+}
+
+fn raw_has_k8s_secret_object(raw: &str) -> bool {
+    if !contains_ascii_ci(raw, "kind") && !raw.contains("\\u") {
+        return false;
+    }
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .is_some_and(|val| json_value_is_k8s_secret(&val))
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(b'"') => {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            _ => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => return &s[..i],
+                _ => {}
+            },
+        }
+    }
+    s
+}
+
+fn strip_yaml_line_prefixes(line: &str) -> &str {
+    let mut t = line.trim_start_matches('\u{feff}').trim();
+    if let Some(rest) = t.strip_prefix("---")
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        t = rest.trim_start();
+    }
+    while let Some(rest) = t.strip_prefix('-')
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        t = rest.trim_start();
+    }
+    t
+}
+
+fn strip_yaml_node_props(raw: &str) -> &str {
+    let mut rest = raw.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("!<") {
+            let Some(end) = after.find('>') else {
+                break;
+            };
+            rest = after[end + 1..].trim_start();
+        } else if rest.starts_with(['&', '!']) {
+            let end = rest.find([' ', '\t', ',', ']', '}']).unwrap_or(rest.len());
+            if rest
+                .as_bytes()
+                .get(end)
+                .is_some_and(|b| matches!(b, b',' | b']' | b'}'))
+            {
+                rest = &rest[end..];
+                break;
+            }
+            rest = rest[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn unquote_yaml_scalar(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn yaml_split_kv(line: &str) -> Option<(&str, &str, bool)> {
+    let s = strip_yaml_node_props(line);
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut escaped = false;
+        let mut end = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                end = Some(i);
+                break;
+            }
+        }
+        let close = end?;
+        let key = &rest[..close];
+        let after = rest[close + 1..].trim_start();
+        let val = after.strip_prefix(':')?;
+        if !val.is_empty() && !val.starts_with([' ', '\t']) {
+            return None;
+        }
+        return Some((key, val.trim_start(), key.contains('\\')));
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let close = rest.find('\'')?;
+        let key = &rest[..close];
+        let after = rest[close + 1..].trim_start();
+        let val = after.strip_prefix(':')?;
+        if !val.is_empty() && !val.starts_with([' ', '\t']) {
+            return None;
+        }
+        return Some((key, val.trim_start(), false));
+    }
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
+            let key = s[..i].trim();
+            if key.is_empty() {
+                return None;
+            }
+            return Some((key, s[i + 1..].trim_start(), false));
+        }
+    }
+    None
+}
+
+fn is_k8s_context_key(key: &str) -> bool {
+    matches!(
+        key,
+        "apiVersion"
+            | "metadata"
+            | "data"
+            | "stringData"
+            | "encryptedData"
+            | "secretStoreRef"
+            | "spec"
+            | "items"
+    )
+}
+
+/// Whether `text` looks like a Kubernetes manifest (single-doc, multi-doc,
+/// `List`, flow YAML, line-numbered read, or JSON) declaring a Secret-like
+/// resource (`kind: Secret`, `kind: ExternalSecret`, `kind: SealedSecret`,
+/// `kind: SecretList`, or any `*Secret` / `*SecretList` / obfuscated `kind:`).
+///
+/// Proxy live compaction fails open (never compacts, never archives to
+/// `.justless/observations/`, never caches in `StickyCache`) when this returns
+/// `true`, matching `.tfvars` / `terraform.tfstate*`.
+fn contains_k8s_secret_manifest(text: &str, file_hint: Option<&str>) -> bool {
+    if file_hint.is_some_and(is_non_manifest_source_path) {
+        return false;
+    }
+    if !contains_ascii_ci(text, "kind") && !text.contains("\\u") {
+        return false;
+    }
+    let is_explicit_manifest = file_hint.is_some_and(is_explicit_manifest_path);
+
+    let owned_clean: Option<String> = text
+        .split_inclusive('\n')
+        .next()
+        .is_some_and(|first| parse_gutter_line(first, None, true).is_some())
+        .then(|| strip_line_number_gutter(text).0);
+    let clean = owned_clean.as_deref().unwrap_or(text);
+
+    // 1. JSON K8s Secret / SecretList / List containing a Secret item.
+    if could_be_json_prefix(clean.as_bytes())
+        && clean.len() <= MAX_STRUCTURED_BYTES
+        && let Ok(val) = serde_json::from_str::<Value>(clean)
+    {
+        return json_value_is_k8s_secret(&val);
+    }
+
+    // 2. YAML / flow-YAML / multi-doc K8s Secret scan (fails closed on Secret-like
+    //    kinds, multi-line `kind:\n  Secret`, flow `{kind: Secret}`, explicit
+    //    `? kind`, aliases `*`, and escaped quoted kinds `"Sec\u0072et"`).
+    let mut has_k8s_context = false;
+    let mut pending_kind = false;
+    let mut found_secret_kind = false;
+    let mut found_obfuscated_kind = false;
+
+    let inspect_kv = |key: &str,
+                      raw_val: &str,
+                      key_escaped: bool,
+                      has_k8s: &mut bool,
+                      pending: &mut bool,
+                      secret: &mut bool,
+                      obf: &mut bool| {
+        if is_k8s_context_key(key) {
+            *has_k8s = true;
+        }
+        if key.eq_ignore_ascii_case("kind") || key_escaped {
+            let no_comment = strip_yaml_inline_comment(raw_val).trim();
+            let stripped = strip_yaml_node_props(no_comment);
+            let trimmed = stripped.trim_end_matches(|c: char| {
+                matches!(c, ',' | '}' | ']') || c.is_ascii_whitespace()
+            });
+            let clean_val = unquote_yaml_scalar(trimmed).trim();
+            if clean_val.is_empty() {
+                if key.eq_ignore_ascii_case("kind") {
+                    *pending = true;
+                }
+            } else {
+                match classify_k8s_kind(clean_val) {
+                    K8sKindMatch::Secret => *secret = true,
+                    K8sKindMatch::Obfuscated => *obf = true,
+                    K8sKindMatch::None => {}
+                }
+            }
+        }
+    };
+
+    for raw_line in clean.lines() {
+        let t = strip_yaml_line_prefixes(raw_line);
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let stripped_t = strip_yaml_node_props(t);
+        if stripped_t == "?" || stripped_t.starts_with("? ") || stripped_t.starts_with("?\t") {
+            if contains_ascii_ci(stripped_t, "kind") || stripped_t == "?" {
+                found_obfuscated_kind = true;
+            }
+            continue;
+        }
+
+        if std::mem::take(&mut pending_kind) {
+            let no_comment = strip_yaml_inline_comment(t).trim();
+            let stripped = strip_yaml_node_props(no_comment);
+            let trimmed = stripped.trim_end_matches(|c: char| {
+                matches!(c, ',' | '}' | ']') || c.is_ascii_whitespace()
+            });
+            let clean_val = unquote_yaml_scalar(trimmed).trim();
+            if clean_val.is_empty() && no_comment.starts_with(['!', '&']) {
+                pending_kind = true;
+            } else {
+                match classify_k8s_kind(clean_val) {
+                    K8sKindMatch::Secret => found_secret_kind = true,
+                    K8sKindMatch::Obfuscated => found_obfuscated_kind = true,
+                    K8sKindMatch::None => {}
+                }
+            }
+        }
+
+        if let Some((key, raw_val, key_escaped)) = yaml_split_kv(t) {
+            inspect_kv(
+                key,
+                raw_val,
+                key_escaped,
+                &mut has_k8s_context,
+                &mut pending_kind,
+                &mut found_secret_kind,
+                &mut found_obfuscated_kind,
+            );
+        }
+
+        if t.contains(['{', '[']) {
+            let no_comment = strip_yaml_inline_comment(t);
+            for part in no_comment.split(['{', '[', ',', '}', ']']) {
+                let seg = part.trim();
+                if let Some((key, raw_val, key_escaped)) = yaml_split_kv(seg) {
+                    inspect_kv(
+                        key,
+                        raw_val,
+                        key_escaped,
+                        &mut has_k8s_context,
+                        &mut pending_kind,
+                        &mut found_secret_kind,
+                        &mut found_obfuscated_kind,
+                    );
+                }
+            }
+            if contains_ascii_ci(no_comment, "kind")
+                && (contains_ascii_ci(no_comment, "secret")
+                    || no_comment.contains('*')
+                    || no_comment.contains("\\u"))
+            {
+                found_obfuscated_kind = true;
+            }
+        }
+    }
+
+    (found_secret_kind && (has_k8s_context || is_explicit_manifest))
+        || (found_obfuscated_kind && has_k8s_context)
+}
+
 /// Preserves any secret path hint across a tool call and its JSON envelope so a
 /// non-secret outer hint can never mask a secret inner path or vice versa.
 fn merge_envelope_file_hint<'a>(outer: Option<&'a str>, inner: Option<&'a str>) -> Option<&'a str> {
@@ -3210,6 +3639,13 @@ fn compact_display_path(path: &str, workspace_root: &Path) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlineFilter {
+    Any,
+    ApiSpec,
+    PackageJson,
+}
+
 /// Outlines a large source/Markdown/config tool result using `justless_syntax::snapshot::Snapshot`
 /// (Tree-sitter / `syn` / Markdown / config sections), shifting line ranges when a
 /// uniform line-number gutter was stripped so printed `L` ranges match the original file.
@@ -3219,10 +3655,10 @@ fn compact_source_outline(
     budget: usize,
     workspace_root: &Path,
 ) -> Option<String> {
-    if !is_outline_supported_path(path) {
+    if !is_outline_supported_path(path) || contains_k8s_secret_manifest(text, Some(path)) {
         return None;
     }
-    outline_snapshot(path, text, budget, workspace_root, false)
+    outline_snapshot(path, text, budget, workspace_root, OutlineFilter::Any)
 }
 
 /// Outlines an OpenAPI 3.x / Swagger 2.0 / AsyncAPI 2.x–3.x `.json` spec when
@@ -3234,7 +3670,7 @@ fn compact_openapi_json_outline(
     budget: usize,
     workspace_root: &Path,
 ) -> Option<String> {
-    if is_secret_path(path) {
+    if is_secret_path(path) || contains_k8s_secret_manifest(text, Some(path)) {
         return None;
     }
     let is_json = Path::new(path)
@@ -3248,7 +3684,31 @@ fn compact_openapi_json_outline(
     {
         return None;
     }
-    outline_snapshot(path, text, budget, workspace_root, true)
+    outline_snapshot(path, text, budget, workspace_root, OutlineFilter::ApiSpec)
+}
+
+/// Outlines a large multi-line `package.json` manifest (metadata, scripts,
+/// exports, workspaces, dependencies/devDependencies) via Wave 34's
+/// `config_outline` sections, both for raw JSON and line-numbered reads.
+fn compact_package_json_outline(
+    path: &str,
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+) -> Option<String> {
+    if is_secret_path(path)
+        || !is_package_json_path(path)
+        || contains_k8s_secret_manifest(text, Some(path))
+    {
+        return None;
+    }
+    outline_snapshot(
+        path,
+        text,
+        budget,
+        workspace_root,
+        OutlineFilter::PackageJson,
+    )
 }
 
 fn outline_snapshot(
@@ -3256,7 +3716,7 @@ fn outline_snapshot(
     text: &str,
     budget: usize,
     workspace_root: &Path,
-    require_api_spec: bool,
+    filter: OutlineFilter,
 ) -> Option<String> {
     if text.is_empty() || text.len() > MAX_STRUCTURED_BYTES || budget < 160 || text.contains('\0') {
         return None;
@@ -3273,15 +3733,28 @@ fn outline_snapshot(
     {
         return None;
     }
-    if require_api_spec
-        && !snap.entries.iter().any(|e| {
-            matches!(
-                e.kind.as_str(),
-                "operation" | "path" | "webhook" | "channel"
-            )
-        })
-    {
-        return None;
+    match filter {
+        OutlineFilter::Any => {}
+        OutlineFilter::ApiSpec => {
+            if !snap.entries.iter().any(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "operation" | "path" | "webhook" | "channel"
+                )
+            }) {
+                return None;
+            }
+        }
+        OutlineFilter::PackageJson => {
+            if !snap.entries.iter().any(|e| {
+                matches!(e.kind.as_str(), "script" | "deps" | "export")
+                    || e.name.starts_with("metadata")
+                    || e.name.starts_with("scripts")
+                    || e.name.starts_with("workspaces")
+            }) {
+                return None;
+            }
+        }
     }
 
     let display_path = compact_display_path(path, workspace_root);
@@ -3447,6 +3920,7 @@ fn compact_payload_depth(
         }
         if let Some(path) = file_hint
             && let Some(outline) = compact_openapi_json_outline(path, text, budget, workspace_root)
+                .or_else(|| compact_package_json_outline(path, text, budget, workspace_root))
         {
             return Some(CompactedPayload {
                 body: outline,
@@ -3466,6 +3940,7 @@ fn compact_payload_depth(
         }
     } else if let Some(path) = file_hint
         && let Some(outline) = compact_openapi_json_outline(path, text, budget, workspace_root)
+            .or_else(|| compact_package_json_outline(path, text, budget, workspace_root))
     {
         return Some(CompactedPayload {
             body: outline,
@@ -3484,17 +3959,22 @@ fn compact_payload_depth(
         .is_some_and(|p| is_outline_supported_path(p) || is_secret_path(p))
         && text.len() <= MAX_STRUCTURED_BYTES;
 
-    // 3. Cloud/K8s/IaC views (`cloud_views`), compose ps (`cli_views::ComposePs`),
-    //    and security audits (`cli_views::SecurityAudit`) run before generic
-    //    diff/table/CSV/lint compactors so cloud tables, Helm history/status,
-    //    compose container lists, Terraform validate boxes, rollout histories,
-    //    and audit reports keep domain-specific failure/severity pinning and
-    //    `[LA-LB]` pointers.
+    // 3. Cloud/K8s/IaC views (`cloud_views`), `kubectl events` / `oc events`
+    //    (`cli_views::KubeEvents`), compose ps (`cli_views::ComposePs`),
+    //    security audits (`cli_views::SecurityAudit`), and `gh pr|issue|run list`
+    //    (`cli_views::ForgeList`) run before generic diff/table/CSV/lint
+    //    compactors so domain-specific failure/warning/severity pinning and
+    //    `[LA-LB]` / `[LN]` pointers are preserved.
     if allow_tool_views {
         if let Some(cloud) = tool_views::compact_cloud_view(text, budget, cmd_hint)
             && cloud.len() <= budget
         {
             return Some(CompactedPayload::plain(cloud));
+        }
+        if let Some(events) = tool_views::compact_kube_events(text, budget, cmd_hint)
+            && events.len() <= budget
+        {
+            return Some(CompactedPayload::plain(events));
         }
         if let Some(compose) = tool_views::compact_compose_ps(text, budget, cmd_hint)
             && compose.len() <= budget
@@ -3505,6 +3985,11 @@ fn compact_payload_depth(
             && audit.len() <= budget
         {
             return Some(CompactedPayload::plain(audit));
+        }
+        if let Some(gh_list) = tool_views::compact_gh_list(text, budget, cmd_hint)
+            && gh_list.len() <= budget
+        {
+            return Some(CompactedPayload::plain(gh_list));
         }
     }
 
@@ -3563,7 +4048,8 @@ fn compact_payload_depth(
         {
             return Some(CompactedPayload::plain(tests));
         }
-        if let Some(lint) = tool_views::compact_lint(text, budget, workspace_root)
+        if let Some(lint) =
+            tool_views::compact_lint_with_hint(text, budget, workspace_root, cmd_hint)
             && lint.len() <= budget
         {
             return Some(CompactedPayload::plain(lint));
@@ -9651,6 +10137,726 @@ mod tests {
         assert!(
             second_out.starts_with("[outline: src/second.rs · "),
             "FIFO call context must align to src/second.rs after skipped protected part:\n{second_out}"
+        );
+    }
+
+    #[test]
+    fn wave34_outlines_makefile_package_json_k8s_and_strict_k8s_secret_isolation() {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        // 1. Large `Makefile` (> 8 KiB)
+        let mut makefile = String::from(
+            ".PHONY: all build test lint fmt check clean deploy\n\n\
+             APP_NAME := billing-service\n\
+             GO_FLAGS := -race -count=1\n\
+             REGISTRY := ghcr.io/acme\n\n",
+        );
+        for i in 0..50 {
+            makefile.push_str(&format!(
+                "service-target-{i:02}: build\n\
+                 \t@echo \"Running workflow step {i:02} for $(APP_NAME)\"\n\
+                 \t@cargo check --package service_{i:02} --all-targets\n\
+                 \t@cargo test --package service_{i:02} --lib -- --nocapture\n\n"
+            ));
+        }
+
+        // 2. Large `package.json` (> 8 KiB) — raw and line-numbered
+        let mut scripts_map = serde_json::Map::new();
+        scripts_map.insert("dev".into(), json!("vite --port 3000"));
+        scripts_map.insert("build".into(), json!("tsc -b && vite build"));
+        scripts_map.insert("test".into(), json!("vitest run"));
+        scripts_map.insert("lint".into(), json!("oxlint --deny-warnings src"));
+        for i in 0..22 {
+            scripts_map.insert(
+                format!("codegen:module-{i:02}"),
+                json!(format!("tsx scripts/codegen.ts --module mod-{i:02}")),
+            );
+        }
+        let mut deps_map = serde_json::Map::new();
+        let mut dev_deps_map = serde_json::Map::new();
+        for i in 0..95 {
+            deps_map.insert(
+                format!("@acme/runtime-pkg-{i:03}"),
+                json!(format!("^{}.2.0", i % 5 + 1)),
+            );
+            dev_deps_map.insert(
+                format!("@acme/tooling-pkg-{i:03}"),
+                json!(format!("^{}.0.1", i % 4 + 1)),
+            );
+        }
+        let package_json = serde_json::to_string_pretty(&json!({
+            "name": "@acme/web-console",
+            "version": "4.2.0",
+            "private": true,
+            "type": "module",
+            "packageManager": "pnpm@9.15.0",
+            "workspaces": ["apps/*", "packages/*"],
+            "exports": {
+                ".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"},
+                "./client": {"types": "./dist/client.d.ts", "import": "./dist/client.js"}
+            },
+            "scripts": Value::Object(scripts_map),
+            "dependencies": Value::Object(deps_map),
+            "devDependencies": Value::Object(dev_deps_map)
+        }))
+        .unwrap();
+        let package_json_guttered: String = package_json
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{:>5}→{l}\n", i + 1))
+            .collect();
+
+        // 3. Multi-doc non-secret Kubernetes manifest (Deployment + Service + HPA + Deployments,
+        //    intentionally referencing secrets by `secretKeyRef`/`secretName` which MUST still outline!)
+        let mut k8s_stack = String::from(
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+  namespace: prod
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: billing-api
+  template:
+    metadata:
+      labels:
+        app: billing-api
+    spec:
+      imagePullSecrets:
+        - name: regcred
+      containers:
+        - name: api
+          image: ghcr.io/acme/billing-api:2.4.0
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: billing-db-creds
+                  key: url
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-api
+  namespace: prod
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: billing-api
+  namespace: prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: billing-api
+  minReplicas: 2
+  maxReplicas: 12
+",
+        );
+        for i in 0..32 {
+            k8s_stack.push_str(&format!(
+                "\
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-shard-{i:02}
+  namespace: prod
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/acme/worker:2.4.{i}
+          ports:
+            - containerPort: 90{i:02}
+"
+            ));
+        }
+
+        // 4. Secret Kubernetes manifests (ALL MUST FAIL OPEN: zero leak, zero observations, zero StickyCache!)
+        let secret_sentinel = ["K8S_SECRET_", "RAW_VAL_", "DO_NOT_LEAK"].concat();
+        let mut k8s_secret = String::from(
+            "\
+apiVersion: v1
+kind: Secret
+metadata:
+  name: billing-db-creds
+  namespace: prod
+type: Opaque
+stringData:
+",
+        );
+        for i in 0..170 {
+            k8s_secret.push_str(&format!(
+                "  CRED_ENTRY_{i:03}: \"{secret_sentinel}_entry_{i:03}_padding_value\"\n"
+            ));
+        }
+
+        let mut k8s_ext_secret = String::from(
+            "\
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: billing-ext-creds
+  namespace: prod
+spec:
+  refreshInterval: 1h
+  data:
+",
+        );
+        for i in 0..140 {
+            k8s_ext_secret.push_str(&format!(
+                "    - secretKey: KEY_{i:03}\n      remoteRef:\n        key: vault/prod/{secret_sentinel}_{i:03}\n"
+            ));
+        }
+
+        let mut k8s_sealed_secret = String::from(
+            "\
+apiVersion: bitnami.com/v1alpha1
+kind: SealedSecret
+metadata:
+  name: billing-sealed
+  namespace: prod
+spec:
+  encryptedData:
+",
+        );
+        for i in 0..170 {
+            k8s_sealed_secret.push_str(&format!(
+                "    SEALED_{i:03}: \"{secret_sentinel}_sealed_cipher_{i:03}\"\n"
+            ));
+        }
+
+        let k8s_mixed_with_secret = format!("{k8s_stack}\n---\n{k8s_secret}");
+        let k8s_secret_guttered: String = k8s_secret
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{:>4}→{l}\n", i + 1))
+            .collect();
+        let k8s_secret_flow = format!(
+            "{{apiVersion: v1, kind: Secret, metadata: {{name: flow-creds}}, stringData: {{{}}}}}",
+            (0..185)
+                .map(|i| format!("K_{i:03}: \"{secret_sentinel}_flow_{i:03}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let k8s_secret_envelope = serde_json::to_string(&json!({
+            "file_path": "k8s/app-creds.yaml",
+            "content": k8s_secret
+        }))
+        .unwrap();
+        let mut k8s_secret_json_data = serde_json::Map::new();
+        for i in 0..185 {
+            k8s_secret_json_data.insert(
+                format!("SECRET_KEY_{i:03}"),
+                json!(format!("{secret_sentinel}_json_{i:03}")),
+            );
+        }
+        let k8s_secret_json_obj = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "billing-db-creds", "namespace": "prod"},
+            "stringData": Value::Object(k8s_secret_json_data.clone())
+        });
+        let k8s_secret_json_str = serde_json::to_string_pretty(&k8s_secret_json_obj).unwrap();
+
+        for (label, s) in [
+            ("Makefile", &makefile),
+            ("package.json", &package_json),
+            ("k8s_stack", &k8s_stack),
+            ("k8s_secret", &k8s_secret),
+            ("k8s_ext_secret", &k8s_ext_secret),
+            ("k8s_sealed_secret", &k8s_sealed_secret),
+            ("k8s_secret_flow", &k8s_secret_flow),
+            ("k8s_secret_json_str", &k8s_secret_json_str),
+        ] {
+            assert!(s.len() > 8_192, "{label} too small: {}", s.len());
+        }
+
+        // Defense-in-depth: direct outline calls on K8s secret payloads MUST return None.
+        assert!(compact_source_outline("k8s/secret.yaml", &k8s_secret, 4096, &ws.root).is_none());
+        assert!(compact_source_outline("k8s/ext.yaml", &k8s_ext_secret, 4096, &ws.root).is_none());
+        assert!(
+            compact_source_outline("k8s/sealed.yaml", &k8s_sealed_secret, 4096, &ws.root).is_none()
+        );
+        assert!(
+            compact_source_outline("k8s/mixed.yaml", &k8s_mixed_with_secret, 4096, &ws.root)
+                .is_none()
+        );
+
+        // Turn 1: 5 safe Wave 34 outlines + 8 K8s Secret variants in one Anthropic request.
+        let t1 = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_mk", "name": "Read", "input": {"file_path": "Makefile"}},
+                    {"type": "tool_use", "id": "tu_gmk", "name": "Read", "input": {"file_path": "mk/rules.mk"}},
+                    {"type": "tool_use", "id": "tu_pkg", "name": "Read", "input": {"file_path": "package.json"}},
+                    {"type": "tool_use", "id": "tu_pkg_g", "name": "Read", "input": {"file_path": "apps/web/package.json"}},
+                    {"type": "tool_use", "id": "tu_k8s", "name": "Read", "input": {"file_path": "k8s/stack.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_1", "name": "Read", "input": {"file_path": "k8s/db-secret.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_2", "name": "Read", "input": {"file_path": "k8s/ext-secret.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_3", "name": "Read", "input": {"file_path": "k8s/sealed-secret.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_4", "name": "Read", "input": {"file_path": "k8s/mixed.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_5", "name": "Read", "input": {"file_path": "k8s/gutter-secret.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_6", "name": "Read", "input": {"file_path": "k8s/flow-secret.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_7", "name": "Read", "input": {"file_path": "k8s/app-creds.yaml"}},
+                    {"type": "tool_use", "id": "tu_sec_8", "name": "Bash", "input": {"command": "cat k8s/db-secret.json"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_mk", "content": makefile},
+                    {"type": "tool_result", "tool_use_id": "tu_gmk", "content": makefile},
+                    {"type": "tool_result", "tool_use_id": "tu_pkg", "content": package_json},
+                    {"type": "tool_result", "tool_use_id": "tu_pkg_g", "content": package_json_guttered},
+                    {"type": "tool_result", "tool_use_id": "tu_k8s", "content": k8s_stack},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_1", "content": k8s_secret},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_2", "content": k8s_ext_secret},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_3", "content": k8s_sealed_secret},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_4", "content": k8s_mixed_with_secret},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_5", "content": k8s_secret_guttered},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_6", "content": k8s_secret_flow},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_7", "content": k8s_secret_envelope},
+                    {"type": "tool_result", "tool_use_id": "tu_sec_8", "content": k8s_secret_json_str}
+                ]}
+            ]
+        });
+        let r1 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t1).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("5 Wave 34 safe outlines must compact while all 8 K8s secrets pass through");
+        assert_eq!(r1.stats.results, 5);
+        assert_eq!(
+            r1.pending_sticky.len(),
+            5,
+            "K8s secrets must NEVER enter StickyCache"
+        );
+        let out1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let blocks = out1["messages"][1]["content"].as_array().unwrap();
+
+        let safe_checks = [
+            (0usize, "Makefile", &makefile, "service-target-00"),
+            (1, "mk/rules.mk", &makefile, ".PHONY"),
+            (2, "package.json", &package_json, "@acme/web-console@4.2.0"),
+            (
+                3,
+                "apps/web/package.json",
+                &package_json_guttered,
+                "scripts [26 scripts]",
+            ),
+            (4, "k8s/stack.yaml", &k8s_stack, "prod/billing-api"),
+        ];
+        let mut t1_wire = Vec::new();
+        for (idx, path, orig, sym) in safe_checks {
+            let compacted = blocks[idx]["content"].as_str().unwrap().to_owned();
+            assert!(
+                compacted.starts_with(&format!("[outline: {path} · ")),
+                "{path}:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(sym),
+                "{path} missing `{sym}`:\n{compacted}"
+            );
+            assert!(
+                compacted.contains(" --from A --to B · compacted "),
+                "{compacted}"
+            );
+            assert!(!compacted.contains(&secret_sentinel), "{compacted}");
+            let id = compacted
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("[justless recall ")
+                .and_then(|s| s.split_once(" --from A --to B · compacted "))
+                .expect("recall footer")
+                .0;
+            let archived = std::fs::read(ws.state.join(format!("observations/{id}.json"))).unwrap();
+            let recovered: String = serde_json::from_slice(&archived).unwrap();
+            assert_eq!(&recovered, orig, "{path} exact recall mismatch");
+            t1_wire.push(compacted);
+        }
+        // Check K8s outline includes deployment, service, and hpa sections.
+        assert!(
+            t1_wire[4].contains("deployment")
+                && t1_wire[4].contains("service")
+                && t1_wire[4].contains("hpa"),
+            "k8s/stack.yaml outline:\n{}",
+            t1_wire[4]
+        );
+        // All 8 K8s secret variants passed through 100% byte-for-byte untouched!
+        assert_eq!(blocks[5]["content"].as_str().unwrap(), k8s_secret);
+        assert_eq!(blocks[6]["content"].as_str().unwrap(), k8s_ext_secret);
+        assert_eq!(blocks[7]["content"].as_str().unwrap(), k8s_sealed_secret);
+        assert_eq!(
+            blocks[8]["content"].as_str().unwrap(),
+            k8s_mixed_with_secret
+        );
+        assert_eq!(blocks[9]["content"].as_str().unwrap(), k8s_secret_guttered);
+        assert_eq!(blocks[10]["content"].as_str().unwrap(), k8s_secret_flow);
+        assert_eq!(blocks[11]["content"].as_str().unwrap(), k8s_secret_envelope);
+        assert_eq!(blocks[12]["content"].as_str().unwrap(), k8s_secret_json_str);
+
+        // ZERO observation files written for K8s secrets (only unique safe originals archived)!
+        let obs_files: Vec<_> = std::fs::read_dir(ws.state.join("observations"))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(
+            obs_files.len(),
+            4,
+            "Makefile + package.json + guttered + k8s_stack only"
+        );
+        assert!(
+            obs_files
+                .iter()
+                .all(|body| !body.contains(&secret_sentinel)),
+            "K8s secret sentinel MUST NEVER be archived to observations!"
+        );
+
+        // Turn 2: StickyCache replays ONLY the 5 safe outlines; zero secrets cached!
+        sticky.lock().unwrap().commit_all(r1.pending_sticky);
+        let mut t2 = t1.clone();
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "assistant", "content": "Checked build and manifests."}));
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Proceed."}));
+        let r2 = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&t2).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Turn 2 replays the 5 safe Wave 34 outlines");
+        assert_eq!(r2.sticky_replayed, 5);
+        assert_eq!(r2.stats.results, 0);
+        let out2: Value = serde_json::from_slice(&r2.body).unwrap();
+        for (idx, expected) in t1_wire.iter().enumerate() {
+            assert_eq!(out2["messages"][1]["content"][idx]["content"], *expected);
+        }
+        assert_eq!(out2["messages"][1]["content"][5]["content"], k8s_secret);
+        assert_eq!(
+            out2["messages"][1]["content"][8]["content"],
+            k8s_mixed_with_secret
+        );
+
+        // Gemini structured-object read of a K8s `kind: Secret` MUST ALSO pass through untouched!
+        let gem_secret = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "gem_k8s_sec", "name": "kubectl_get", "args": {"resource": "secret"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "gem_k8s_sec", "name": "kubectl_get", "response": k8s_secret_json_obj}}
+                ]}
+            ]
+        });
+        assert!(
+            compact_gemini_live_zone(
+                &ws,
+                &Body::parse(&serde_json::to_vec(&gem_secret).unwrap()).unwrap(),
+                &live_options(),
+                Some(&sticky),
+            )
+            .is_none(),
+            "Gemini structured-object K8s Secret must NEVER compact or enter StickyCache"
+        );
+    }
+
+    #[test]
+    fn wave34_devops_views_kube_events_cargo_audit_deny_gh_list_and_wrappers_across_all_four_providers()
+     {
+        let (_dir, ws) = workspace();
+        let sticky = Mutex::new(StickyCache::default());
+
+        // Oversized (> 8 KiB) fixtures for all Wave 34 views.
+        let mut kube_events = String::from(
+            "NAMESPACE   LAST SEEN              TYPE      REASON             OBJECT                         MESSAGE\n",
+        );
+        for i in 1..=30 {
+            let pod = format!("Pod/api-7f9b8c-p{i:02}x9");
+            let age = format!("{}m", i + 2);
+            kube_events.push_str(&format!(
+                "prod        {age:<22} Normal    Scheduled          {pod:<30} Successfully assigned prod/api-{i:02} to node-01\n\
+                 prod        {age:<22} Normal    Pulled             {pod:<30} Container image \"ghcr.io/acme/api:1.4\" already present on machine\n\
+                 prod        {age:<22} Normal    Created            {pod:<30} Created container app\n\
+                 prod        {age:<22} Normal    Started            {pod:<30} Started container app\n"
+            ));
+        }
+        kube_events.push_str(
+            "prod        4m12s                  Warning   BackOff            Pod/api-01                     Back-off restarting failed container app\n\
+             prod        1m02s                  Warning   FailedMount        Pod/db-0                       MountVolume.SetUp failed for volume \"pgdata\"\n",
+        );
+
+        let mut cargo_audit_raw = String::new();
+        for i in 0..42 {
+            cargo_audit_raw.push_str(&format!(
+                "Crate:     dep-{i:02}\nVersion:   0.1.{i}\nWarning:   unmaintained\nTitle:     Unmaintained crate {i:02} in transitive tree\nID:        RUSTSEC-2024-{i:04}\nDependency tree:\ndep-{i:02} 0.1.{i}\n└── app 1.0.0\n\n"
+            ));
+        }
+        cargo_audit_raw.push_str(
+            "Crate:     tls-core\nVersion:   2.0.0\nTitle:     Certificate validation bypass\nID:        RUSTSEC-2026-0001\nSeverity:  9.1\nSolution:  Upgrade to >=2.0.1\nDependency tree:\ntls-core 2.0.0\n└── app 1.0.0\n\nerror: 1 vulnerability found!\n",
+        );
+
+        let mut cargo_deny_raw = String::new();
+        for i in 0..45 {
+            cargo_deny_raw.push_str(&format!(
+                "error[unlicensed]: failed to satisfy license requirements\n   ┌─ Cargo.lock:{}:1\n   │\n{} │ dep_{i:02} 1.0.0 registry+https://github.com/rust-lang/crates.io-index\n   │ ─── license expression was not encountered\n\n",
+                10 + i * 4,
+                10 + i * 4
+            ));
+        }
+        cargo_deny_raw.push_str("advisories ok, bans ok, licenses FAILED, sources ok\n");
+
+        let mut gh_runs = String::from(
+            "STATUS  TITLE                                            WORKFLOW  BRANCH  EVENT  ID          ELAPSED  AGE\n",
+        );
+        for i in 1..=95 {
+            let (status, title) = if i == 68 {
+                ("X", "fix(billing): reject negative invoice total")
+            } else {
+                ("✓", "chore(deps): sync workspace lockfile")
+            };
+            gh_runs.push_str(&format!(
+                "{status:<7} {title:<48} CI        main    push   {}  2m14s    {}m\n",
+                9_800_000_000u64 + i as u64,
+                i
+            ));
+        }
+
+        let mut gh_prs = String::from(
+            "Showing 95 of 240 open pull requests in acme/widget\n\nID      TITLE                                                      BRANCH                          CREATED AT\n",
+        );
+        for i in 1..=95 {
+            gh_prs.push_str(&format!(
+                "#{:<6} {:<58} {:<31} about {} hours ago\n",
+                500 + i,
+                format!("feat(api): add cursor pagination batch {i:02}"),
+                format!("feat/cursor-page-{i:02}"),
+                i
+            ));
+        }
+
+        let machine_json = serde_json::to_string_pretty(&json!({
+            "items": (0..220).map(|i| json!({"id": i, "status": "ok"})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+
+        for (label, s) in [
+            ("kube_events", &kube_events),
+            ("cargo_audit", &cargo_audit_raw),
+            ("cargo_deny", &cargo_deny_raw),
+            ("gh_runs", &gh_runs),
+            ("gh_prs", &gh_prs),
+            ("machine_json", &machine_json),
+        ] {
+            assert!(s.len() > 8_192, "{label} too small: {}", s.len());
+        }
+
+        // 1. Anthropic: Wave 34 wrapped display views compact cleanly while bypass flags pass through!
+        let anth = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "w34_ke", "name": "Bash", "input": {"command": "kubectl events -A"}},
+                    {"type": "tool_use", "id": "w34_ca", "name": "Bash", "input": {"command": "mise exec -- cargo audit"}},
+                    {"type": "tool_use", "id": "w34_cd", "name": "Bash", "input": {"command": "mise x -C packages/api -- cargo-deny check"}},
+                    {"type": "tool_use", "id": "w34_ghr", "name": "Bash", "input": {"command": "volta run --node 20 gh run list"}},
+                    {"type": "tool_use", "id": "w34_ke_json", "name": "Bash", "input": {"command": "kubectl events -o json"}},
+                    {"type": "tool_use", "id": "w34_ke_watch", "name": "Bash", "input": {"command": "kubectl events -w"}},
+                    {"type": "tool_use", "id": "w34_ca_json", "name": "Bash", "input": {"command": "mise exec -- cargo audit --json"}},
+                    {"type": "tool_use", "id": "w34_ca_fix", "name": "Bash", "input": {"command": "cargo audit fix"}},
+                    {"type": "tool_use", "id": "w34_cd_json", "name": "Bash", "input": {"command": "cargo deny check --format json"}},
+                    {"type": "tool_use", "id": "w34_gh_json", "name": "Bash", "input": {"command": "gh run list --json databaseId"}},
+                    {"type": "tool_use", "id": "w34_gh_web", "name": "Bash", "input": {"command": "gh pr list -w"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "w34_ke", "content": kube_events},
+                    {"type": "tool_result", "tool_use_id": "w34_ca", "content": cargo_audit_raw},
+                    {"type": "tool_result", "tool_use_id": "w34_cd", "content": cargo_deny_raw},
+                    {"type": "tool_result", "tool_use_id": "w34_ghr", "content": gh_runs},
+                    {"type": "tool_result", "tool_use_id": "w34_ke_json", "content": machine_json},
+                    {"type": "tool_result", "tool_use_id": "w34_ke_watch", "content": kube_events},
+                    {"type": "tool_result", "tool_use_id": "w34_ca_json", "content": machine_json},
+                    {"type": "tool_result", "tool_use_id": "w34_ca_fix", "content": cargo_audit_raw},
+                    {"type": "tool_result", "tool_use_id": "w34_cd_json", "content": machine_json},
+                    {"type": "tool_result", "tool_use_id": "w34_gh_json", "content": machine_json},
+                    {"type": "tool_result", "tool_use_id": "w34_gh_web", "content": gh_prs}
+                ]}
+            ]
+        });
+        let ra = compact_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&anth).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("4 Wave 34 views compact while 7 bypasses pass through");
+        assert_eq!(ra.stats.results, 4);
+        assert_eq!(ra.pending_sticky.len(), 4);
+        let out_a: Value = serde_json::from_slice(&ra.body).unwrap();
+        let ab = out_a["messages"][1]["content"].as_array().unwrap();
+        for (idx, needle) in [
+            (0usize, "Warning   BackOff"),
+            (1, "RUSTSEC-2026-0001"),
+            (2, "error unlicensed ×45"),
+            (3, "fix(billing): reject negative invoice total"),
+        ] {
+            let s = ab[idx]["content"].as_str().unwrap();
+            assert!(s.contains(needle), "idx {idx}:\n{s}");
+            assert!(
+                s.contains("[L") && !s.contains("[stdout:") && !s.contains("[stderr:"),
+                "idx {idx}:\n{s}"
+            );
+        }
+        assert_eq!(ab[4]["content"].as_str().unwrap(), machine_json);
+        assert_eq!(ab[5]["content"].as_str().unwrap(), kube_events);
+        assert_eq!(ab[6]["content"].as_str().unwrap(), machine_json);
+        assert_eq!(ab[7]["content"].as_str().unwrap(), cargo_audit_raw);
+        assert_eq!(ab[8]["content"].as_str().unwrap(), machine_json);
+        assert_eq!(ab[9]["content"].as_str().unwrap(), machine_json);
+        assert_eq!(ab[10]["content"].as_str().unwrap(), gh_prs);
+
+        // 2. OpenAI Chat: `asdf exec kubectl events` + `asdf exec gh pr list`
+        let oai_chat = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "Check events and PRs."},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c_ev", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"asdf exec kubectl events -A\"}"}},
+                    {"id": "c_pr", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"asdf exec gh pr list\"}"}},
+                    {"id": "c_rej", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"asdf exec cargo audit -f Cargo.lock\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c_ev", "content": kube_events},
+                {"role": "tool", "tool_call_id": "c_pr", "content": gh_prs},
+                {"role": "tool", "tool_call_id": "c_rej", "content": cargo_audit_raw}
+            ]
+        });
+        let rc = compact_openai_chat_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&oai_chat).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("OpenAI Chat Wave 34 views compact");
+        assert_eq!(rc.stats.results, 2);
+        let out_c: Value = serde_json::from_slice(&rc.body).unwrap();
+        assert!(
+            out_c["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("kubectl events:")
+        );
+        assert!(
+            out_c["messages"][3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("#501")
+        );
+        assert_eq!(
+            out_c["messages"][4]["content"].as_str().unwrap(),
+            cargo_audit_raw
+        );
+
+        // 3. OpenAI Responses (stateful delta -> hintless content detection!)
+        let oai_delta = json!({
+            "model": "o3",
+            "previous_response_id": "resp_w34_prev",
+            "input": [
+                {"type": "function_call_output", "call_id": "fc_ke", "output": kube_events},
+                {"type": "function_call_output", "call_id": "fc_ghr", "output": gh_runs}
+            ]
+        });
+        let rd = compact_openai_responses_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&oai_delta).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("OpenAI Responses stateful delta compacts Wave 34 views hintlessly");
+        assert_eq!(rd.stats.results, 2);
+        let out_d: Value = serde_json::from_slice(&rd.body).unwrap();
+        assert!(
+            out_d["input"][0]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("kubectl events:")
+                && !out_d["input"][0]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[stdout:")
+        );
+        assert!(
+            out_d["input"][1]["output"]
+                .as_str()
+                .unwrap()
+                .contains("fix(billing): reject negative invoice total")
+                && !out_d["input"][1]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[stdout:")
+        );
+
+        // 4. Google Gemini `:generateContent`
+        let gem = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "g_oc", "name": "run_shell", "args": {"command": "oc -n prod events"}}},
+                    {"functionCall": {"id": "g_ca", "name": "run_shell", "args": {"command": "mise exec -- cargo audit"}}},
+                    {"functionCall": {"id": "g_rej", "name": "run_shell", "args": {"command": "cargo-deny check -f json"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "g_oc", "name": "run_shell", "response": {"output": kube_events}}},
+                    {"functionResponse": {"id": "g_ca", "name": "run_shell", "response": {"output": cargo_audit_raw}}},
+                    {"functionResponse": {"id": "g_rej", "name": "run_shell", "response": {"output": machine_json}}}
+                ]}
+            ]
+        });
+        let rg = compact_gemini_live_zone(
+            &ws,
+            &Body::parse(&serde_json::to_vec(&gem).unwrap()).unwrap(),
+            &live_options(),
+            Some(&sticky),
+        )
+        .expect("Gemini Wave 34 views compact while cargo-deny -f json passes through");
+        assert_eq!(rg.stats.results, 2);
+        let out_g: Value = serde_json::from_slice(&rg.body).unwrap();
+        assert!(
+            out_g["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("oc events:")
+        );
+        assert!(
+            out_g["contents"][1]["parts"][1]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("cargo audit:")
+        );
+        assert_eq!(
+            out_g["contents"][1]["parts"][2]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap(),
+            machine_json
         );
     }
 }

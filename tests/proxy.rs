@@ -7472,3 +7472,611 @@ fn provider_block_resilience_thinking_redacted_clearing_fallback_and_cache_contr
         );
     }
 }
+
+#[test]
+fn wave34_outlines_kube_events_audit_deny_gh_list_and_k8s_secret_isolation_e2e() {
+    let (dir, mock, proxy) = session(|_| ok_json(), "--no-clear --compact-live");
+    let root = dir.path();
+    let anth_headers = [
+        ("content-type", "application/json"),
+        ("x-api-key", "sk-ant-w34"),
+    ];
+    let oai_headers = [
+        ("content-type", "application/json"),
+        ("authorization", "Bearer sk-oai-w34"),
+    ];
+    let gem_headers = [
+        ("content-type", "application/json"),
+        ("x-goog-api-key", "gem-w34"),
+    ];
+
+    // Wave 34 fixtures (> 8 KiB each).
+    let mut makefile = String::from(
+        ".PHONY: all build test lint fmt check clean deploy\n\n\
+         APP_NAME := billing-service\n\
+         GO_FLAGS := -race -count=1\n\n",
+    );
+    for i in 0..50 {
+        makefile.push_str(&format!(
+            "service-target-{i:02}: build\n\
+             \t@echo \"Running workflow step {i:02} for $(APP_NAME)\"\n\
+             \t@cargo check --package service_{i:02} --all-targets\n\
+             \t@cargo test --package service_{i:02} --lib -- --nocapture\n\n"
+        ));
+    }
+
+    let mut scripts_map = Map::new();
+    scripts_map.insert("dev".into(), json!("vite --port 3000"));
+    scripts_map.insert("build".into(), json!("tsc -b && vite build"));
+    scripts_map.insert("test".into(), json!("vitest run"));
+    for i in 0..22 {
+        scripts_map.insert(
+            format!("codegen:module-{i:02}"),
+            json!(format!("tsx scripts/codegen.ts --module mod-{i:02}")),
+        );
+    }
+    let mut deps_map = Map::new();
+    let mut dev_deps_map = Map::new();
+    for i in 0..95 {
+        deps_map.insert(format!("@acme/runtime-pkg-{i:03}"), json!("^2.1.0"));
+        dev_deps_map.insert(format!("@acme/tooling-pkg-{i:03}"), json!("^1.4.0"));
+    }
+    let package_json = serde_json::to_string_pretty(&json!({
+        "name": "@acme/web-console",
+        "version": "4.2.0",
+        "private": true,
+        "type": "module",
+        "packageManager": "pnpm@9.15.0",
+        "workspaces": ["apps/*", "packages/*"],
+        "exports": {
+            ".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"},
+            "./client": {"types": "./dist/client.d.ts", "import": "./dist/client.js"}
+        },
+        "scripts": Value::Object(scripts_map),
+        "dependencies": Value::Object(deps_map),
+        "devDependencies": Value::Object(dev_deps_map)
+    }))
+    .unwrap();
+
+    let mut k8s_stack = String::from(
+        "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+  namespace: prod
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/acme/billing-api:2.4.0
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: billing-db-creds
+                  key: url
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-api
+  namespace: prod
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: billing-api
+  namespace: prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: billing-api
+  minReplicas: 2
+  maxReplicas: 12
+",
+    );
+    for i in 0..32 {
+        k8s_stack.push_str(&format!(
+            "\
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-shard-{i:02}
+  namespace: prod
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/acme/worker:2.4.{i}
+          ports:
+            - containerPort: 90{i:02}
+"
+        ));
+    }
+
+    let secret_sentinel = ["K8S_E2E_SECRET_", "VALUE_", "NEVER_LEAK"].concat();
+    let mut k8s_secret = String::from(
+        "\
+apiVersion: v1
+kind: Secret
+metadata:
+  name: billing-db-creds
+  namespace: prod
+type: Opaque
+stringData:
+",
+    );
+    for i in 0..170 {
+        k8s_secret.push_str(&format!(
+            "  CRED_{i:03}: \"{secret_sentinel}_item_{i:03}_padding\"\n"
+        ));
+    }
+    let k8s_mixed_secret = format!("{k8s_stack}\n---\n{k8s_secret}");
+    let mut secret_json_data = Map::new();
+    for i in 0..160 {
+        secret_json_data.insert(
+            format!("KEY_{i:03}"),
+            json!(format!("{secret_sentinel}_json_{i:03}")),
+        );
+    }
+    let k8s_secret_json_obj = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "billing-db-creds", "namespace": "prod"},
+        "stringData": Value::Object(secret_json_data)
+    });
+
+    let mut kube_events = String::from(
+        "NAMESPACE   LAST SEEN              TYPE      REASON             OBJECT                         MESSAGE\n",
+    );
+    for i in 1..=30 {
+        let pod = format!("Pod/api-7f9b8c-p{i:02}x9");
+        let age = format!("{}m", i + 2);
+        kube_events.push_str(&format!(
+            "prod        {age:<22} Normal    Scheduled          {pod:<30} Successfully assigned prod/api-{i:02} to node-01\n\
+             prod        {age:<22} Normal    Pulled             {pod:<30} Container image \"ghcr.io/acme/api:1.4\" already present on machine\n\
+             prod        {age:<22} Normal    Created            {pod:<30} Created container app\n\
+             prod        {age:<22} Normal    Started            {pod:<30} Started container app\n"
+        ));
+    }
+    kube_events.push_str(
+        "prod        4m12s                  Warning   BackOff            Pod/api-01                     Back-off restarting failed container app\n\
+         prod        1m02s                  Warning   FailedMount        Pod/db-0                       MountVolume.SetUp failed for volume \"pgdata\"\n",
+    );
+
+    let mut cargo_audit_raw = String::new();
+    for i in 0..42 {
+        cargo_audit_raw.push_str(&format!(
+            "Crate:     dep-{i:02}\nVersion:   0.1.{i}\nWarning:   unmaintained\nTitle:     Unmaintained crate {i:02} in transitive tree\nID:        RUSTSEC-2024-{i:04}\nDependency tree:\ndep-{i:02} 0.1.{i}\n└── app 1.0.0\n\n"
+        ));
+    }
+    cargo_audit_raw.push_str(
+        "Crate:     tls-core\nVersion:   2.0.0\nTitle:     Certificate validation bypass\nID:        RUSTSEC-2026-0001\nSeverity:  9.1\nSolution:  Upgrade to >=2.0.1\nDependency tree:\ntls-core 2.0.0\n└── app 1.0.0\n\nerror: 1 vulnerability found!\n",
+    );
+
+    let mut cargo_deny_raw = String::new();
+    for i in 0..45 {
+        cargo_deny_raw.push_str(&format!(
+            "error[unlicensed]: failed to satisfy license requirements\n   ┌─ Cargo.lock:{}:1\n   │\n{} │ dep_{i:02} 1.0.0 registry+https://github.com/rust-lang/crates.io-index\n   │ ─── license expression was not encountered\n\n",
+            10 + i * 4,
+            10 + i * 4
+        ));
+    }
+    cargo_deny_raw.push_str("advisories ok, bans ok, licenses FAILED, sources ok\n");
+
+    let mut gh_runs = String::from(
+        "STATUS  TITLE                                            WORKFLOW  BRANCH  EVENT  ID          ELAPSED  AGE\n",
+    );
+    for i in 1..=95 {
+        let (status, title) = if i == 68 {
+            ("X", "fix(billing): reject negative invoice total")
+        } else {
+            ("✓", "chore(deps): sync workspace lockfile")
+        };
+        gh_runs.push_str(&format!(
+            "{status:<7} {title:<48} CI        main    push   {}  2m14s    {}m\n",
+            9_800_000_000u64 + i as u64,
+            i
+        ));
+    }
+
+    let mut gh_prs = String::from(
+        "Showing 95 of 240 open pull requests in acme/widget\n\nID      TITLE                                                      BRANCH                          CREATED AT\n",
+    );
+    for i in 1..=95 {
+        gh_prs.push_str(&format!(
+            "#{:<6} {:<58} {:<31} about {} hours ago\n",
+            500 + i,
+            format!("feat(api): add cursor pagination batch {i:02}"),
+            format!("feat/cursor-page-{i:02}"),
+            i
+        ));
+    }
+
+    let machine_json = serde_json::to_string_pretty(&json!({
+        "items": (0..220).map(|i| json!({"id": i, "status": "ok"})).collect::<Vec<_>>()
+    }))
+    .unwrap();
+
+    let mut recalls: Vec<(&str, String, &[u8])> = Vec::new();
+
+    // -----------------------------------------------------------------------
+    // 1. Anthropic `/v1/messages`: Wave 34 outlines + views + K8s Secret isolation + bypasses + Turn 2 StickyCache
+    let anth_t1 = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a_mk", "name": "Read", "input": {"file_path": "Makefile"}},
+                {"type": "tool_use", "id": "a_pkg", "name": "Read", "input": {"file_path": "package.json"}},
+                {"type": "tool_use", "id": "a_k8s", "name": "Read", "input": {"file_path": "k8s/stack.yaml"}},
+                {"type": "tool_use", "id": "a_sec", "name": "Read", "input": {"file_path": "k8s/db-secret.yaml"}},
+                {"type": "tool_use", "id": "a_mix_sec", "name": "Read", "input": {"file_path": "k8s/mixed.yaml"}},
+                {"type": "tool_use", "id": "a_ke", "name": "Bash", "input": {"command": "kubectl events -A"}},
+                {"type": "tool_use", "id": "a_ca", "name": "Bash", "input": {"command": "mise exec -- cargo audit"}},
+                {"type": "tool_use", "id": "a_cd", "name": "Bash", "input": {"command": "mise x -C packages/api -- cargo-deny check"}},
+                {"type": "tool_use", "id": "a_ghr", "name": "Bash", "input": {"command": "volta run --node 20 gh run list"}},
+                {"type": "tool_use", "id": "a_ke_rej", "name": "Bash", "input": {"command": "kubectl events -o json"}},
+                {"type": "tool_use", "id": "a_ca_rej", "name": "Bash", "input": {"command": "mise exec -- cargo audit --json"}},
+                {"type": "tool_use", "id": "a_cd_rej", "name": "Bash", "input": {"command": "cargo deny check --format json"}},
+                {"type": "tool_use", "id": "a_gh_rej", "name": "Bash", "input": {"command": "gh run list --json databaseId"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a_mk", "content": makefile},
+                {"type": "tool_result", "tool_use_id": "a_pkg", "content": package_json},
+                {"type": "tool_result", "tool_use_id": "a_k8s", "content": k8s_stack},
+                {"type": "tool_result", "tool_use_id": "a_sec", "content": k8s_secret},
+                {"type": "tool_result", "tool_use_id": "a_mix_sec", "content": k8s_mixed_secret},
+                {"type": "tool_result", "tool_use_id": "a_ke", "content": kube_events},
+                {"type": "tool_result", "tool_use_id": "a_ca", "content": cargo_audit_raw},
+                {"type": "tool_result", "tool_use_id": "a_cd", "content": cargo_deny_raw},
+                {"type": "tool_result", "tool_use_id": "a_ghr", "content": gh_runs},
+                {"type": "tool_result", "tool_use_id": "a_ke_rej", "content": machine_json},
+                {"type": "tool_result", "tool_use_id": "a_ca_rej", "content": machine_json},
+                {"type": "tool_result", "tool_use_id": "a_cd_rej", "content": machine_json},
+                {"type": "tool_result", "tool_use_id": "a_gh_rej", "content": machine_json}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_a1 = mock.seen().pop().unwrap().json();
+    let ab1 = sent_a1["messages"][1]["content"].as_array().unwrap();
+    for (idx, label, prefix, needle, orig) in [
+        (
+            0usize,
+            "Makefile",
+            "[outline: Makefile · ",
+            "service-target-00",
+            makefile.as_bytes(),
+        ),
+        (
+            1,
+            "package.json",
+            "[outline: package.json · ",
+            "@acme/web-console@4.2.0",
+            package_json.as_bytes(),
+        ),
+        (
+            2,
+            "k8s/stack.yaml",
+            "[outline: k8s/stack.yaml · ",
+            "prod/billing-api",
+            k8s_stack.as_bytes(),
+        ),
+        (
+            5,
+            "kubectl events",
+            "kubectl events:",
+            "Warning   BackOff",
+            kube_events.as_bytes(),
+        ),
+        (
+            6,
+            "mise exec -- cargo audit",
+            "cargo audit:",
+            "RUSTSEC-2026-0001",
+            cargo_audit_raw.as_bytes(),
+        ),
+        (
+            7,
+            "mise x -- cargo-deny check",
+            "lint:",
+            "error unlicensed ×45",
+            cargo_deny_raw.as_bytes(),
+        ),
+        (
+            8,
+            "volta run gh run list",
+            "gh run list:",
+            "fix(billing): reject negative invoice total",
+            gh_runs.as_bytes(),
+        ),
+    ] {
+        let s = ab1[idx]["content"].as_str().unwrap();
+        assert!(s.starts_with(prefix), "{label}:\n{s}");
+        contains(s, needle);
+        assert!(
+            !s.contains("[stdout:") && !s.contains("[stderr:"),
+            "{label} leaked stream ref:\n{s}"
+        );
+        assert!(
+            !s.contains(&secret_sentinel),
+            "{label} leaked secret sentinel:\n{s}"
+        );
+        recalls.push((label, extract_recall_id(s), orig));
+    }
+    // K8s Secret manifests AND all 4 rejected bypass commands passed through 100% untouched!
+    assert_eq!(ab1[3]["content"].as_str().unwrap(), k8s_secret);
+    assert_eq!(ab1[4]["content"].as_str().unwrap(), k8s_mixed_secret);
+    assert_eq!(ab1[9]["content"].as_str().unwrap(), machine_json);
+    assert_eq!(ab1[10]["content"].as_str().unwrap(), machine_json);
+    assert_eq!(ab1[11]["content"].as_str().unwrap(), machine_json);
+    assert_eq!(ab1[12]["content"].as_str().unwrap(), machine_json);
+
+    // Anthropic Turn 2: StickyCache replays all 7 compacted items verbatim; K8s secrets stay uncached!
+    let mut anth_t2 = anth_t1.clone();
+    anth_t2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "Audited stack."}));
+    anth_t2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Continue."}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/messages",
+                &anth_headers,
+                &serde_json::to_vec(&anth_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_a2 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_a2["messages"][1], sent_a1["messages"][1]);
+
+    // -----------------------------------------------------------------------
+    // 2. OpenAI Chat `/v1/chat/completions`: `asdf exec gh pr list` + `asdf exec kubectl events`
+    let chat_t1 = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "Check PRs and cluster events."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "c_pr", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"asdf exec gh pr list\"}"}},
+                {"id": "c_ev", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"asdf exec kubectl events -A\"}"}},
+                {"id": "c_bypass", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":\"kubectl events -w\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c_pr", "content": gh_prs},
+            {"role": "tool", "tool_call_id": "c_ev", "content": kube_events},
+            {"role": "tool", "tool_call_id": "c_bypass", "content": kube_events}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &oai_headers,
+                &serde_json::to_vec(&chat_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_c1 = mock.seen().pop().unwrap().json();
+    let c_pr = sent_c1["messages"][2]["content"].as_str().unwrap();
+    let c_ev = sent_c1["messages"][3]["content"].as_str().unwrap();
+    assert!(
+        c_pr.contains("#501") && !c_pr.contains("[stdout:"),
+        "{c_pr}"
+    );
+    assert!(
+        c_ev.starts_with("kubectl events:") && !c_ev.contains("[stdout:"),
+        "{c_ev}"
+    );
+    assert_eq!(
+        sent_c1["messages"][4]["content"].as_str().unwrap(),
+        kube_events
+    );
+    recalls.push((
+        "chat gh pr list",
+        extract_recall_id(c_pr),
+        gh_prs.as_bytes(),
+    ));
+
+    // -----------------------------------------------------------------------
+    // 3. OpenAI Responses `/v1/responses`: `oc -n prod events` + `mise exec -- cargo audit` + Turn 2 StickyCache
+    let resp_t1 = json!({
+        "model": "o3",
+        "input": [
+            {"type": "message", "role": "user", "content": "Inspect OpenShift events and audit."},
+            {"type": "function_call", "call_id": "fc_oc", "name": "shell", "arguments": "{\"command\":\"oc -n prod events\"}"},
+            {"type": "function_call", "call_id": "fc_ca", "name": "shell", "arguments": "{\"command\":\"mise exec -- cargo audit\"}"},
+            {"type": "function_call_output", "call_id": "fc_oc", "output": kube_events},
+            {"type": "function_call_output", "call_id": "fc_ca", "output": cargo_audit_raw}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &oai_headers,
+                &serde_json::to_vec(&resp_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_r1 = mock.seen().pop().unwrap().json();
+    let r_oc = sent_r1["input"][3]["output"].as_str().unwrap();
+    let r_ca = sent_r1["input"][4]["output"].as_str().unwrap();
+    assert!(
+        r_oc.starts_with("oc events:") && r_oc.contains("[L") && !r_oc.contains("[stdout:"),
+        "{r_oc}"
+    );
+    assert!(
+        r_ca.starts_with("cargo audit:") && !r_ca.contains("[stdout:"),
+        "{r_ca}"
+    );
+
+    let mut resp_t2 = resp_t1.clone();
+    resp_t2["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "message", "role": "user", "content": "Next."}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1/responses",
+                &oai_headers,
+                &serde_json::to_vec(&resp_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_r2 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_r2["input"][3], sent_r1["input"][3]);
+    assert_eq!(sent_r2["input"][4], sent_r1["input"][4]);
+
+    // -----------------------------------------------------------------------
+    // 4. Google Gemini `:generateContent`: `package.json` outline + `volta run gh run list` + K8s JSON Secret untouched
+    let gem_t1 = json!({
+        "contents": [
+            {"role": "model", "parts": [
+                {"functionCall": {"id": "g_pkg", "name": "read_file", "args": {"file_path": "apps/web/package.json"}}},
+                {"functionCall": {"id": "g_ghr", "name": "run_shell", "args": {"command": "volta run --node 20 gh run list"}}},
+                {"functionCall": {"id": "g_k8s_sec", "name": "kubectl_get", "args": {"resource": "secret"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "g_pkg", "name": "read_file", "response": {"content": package_json}}},
+                {"functionResponse": {"id": "g_ghr", "name": "run_shell", "response": {"output": gh_runs}}},
+                {"functionResponse": {"id": "g_k8s_sec", "name": "kubectl_get", "response": k8s_secret_json_obj.clone()}}
+            ]}
+        ]
+    });
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gem_headers,
+                &serde_json::to_vec(&gem_t1).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_g1 = mock.seen().pop().unwrap().json();
+    let g_pkg = sent_g1["contents"][1]["parts"][0]["functionResponse"]["response"]["content"]
+        .as_str()
+        .unwrap();
+    let g_ghr = sent_g1["contents"][1]["parts"][1]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap();
+    assert!(
+        g_pkg.starts_with("[outline: apps/web/package.json · ")
+            && g_pkg.contains("@acme/web-console@4.2.0"),
+        "{g_pkg}"
+    );
+    assert!(
+        g_ghr.starts_with("gh run list:")
+            && g_ghr.contains("fix(billing): reject negative invoice total")
+            && !g_ghr.contains("[stdout:"),
+        "{g_ghr}"
+    );
+    assert_eq!(
+        sent_g1["contents"][1]["parts"][2]["functionResponse"]["response"],
+        k8s_secret_json_obj
+    );
+    recalls.push((
+        "gemini package.json",
+        extract_recall_id(g_pkg),
+        package_json.as_bytes(),
+    ));
+
+    let mut gem_t2 = gem_t1.clone();
+    gem_t2["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "model", "parts": [{"text": "Done."}]}));
+    gem_t2["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "parts": [{"text": "Next."}]}));
+    assert_eq!(
+        proxy
+            .send(
+                "POST",
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                &gem_headers,
+                &serde_json::to_vec(&gem_t2).unwrap()
+            )
+            .status(),
+        200
+    );
+    let sent_g2 = mock.seen().pop().unwrap().json();
+    assert_eq!(sent_g2["contents"][1], sent_g1["contents"][1]);
+
+    proxy.stop();
+
+    // Exact byte-for-byte recall for every compacted result!
+    for (label, id, orig) in &recalls {
+        assert_eq!(
+            recall(root, id).stdout,
+            *orig,
+            "exact recall mismatch for {label}"
+        );
+    }
+    // Range recall on `Makefile` outline!
+    let range = justless(root, &["recall", &recalls[0].1, "--from", "1", "--to", "3"]);
+    assert!(range.status.success(), "{}", text(&range.stderr));
+    contains(&text(&range.stdout), ".PHONY: all build test lint");
+
+    // ZERO live-compaction observation written for Gemini's K8s Secret JSON object
+    // (Anthropic's separate `--tool-use` history archiver archives raw tool results,
+    // while live compaction & StickyCache NEVER touch any K8s Secret payload).
+    let gemini_secret_marker = format!("{secret_sentinel}_json_");
+    let obs_dir = root.join(".justless/observations");
+    for entry in fs::read_dir(&obs_dir).unwrap() {
+        let body = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(
+            !body.contains(&gemini_secret_marker),
+            "Gemini K8s secret MUST NEVER be archived by live compaction"
+        );
+    }
+
+    // ZERO prefix_drift across all 7 requests!
+    let records = ledger(root);
+    assert_eq!(records.len(), 7);
+    for (idx, rec) in records.iter().enumerate() {
+        assert!(
+            rec.get("prefix_drift").is_none(),
+            "record {idx} reported unexpected prefix_drift: {rec}"
+        );
+    }
+}

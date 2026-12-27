@@ -23,7 +23,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use justless_core::text::Stream;
-use justless_core::view_util::strip_ansi_cow;
+use justless_core::view_util::{KUBECTL_VALUE_FLAGS, skip_global_flags, strip_ansi_cow};
 use justless_reports::cargo_tests;
 use justless_reports::js_tests;
 use justless_reports::lint::{Lint, Tool};
@@ -459,15 +459,120 @@ pub(super) fn compact_compose_ps(
     None
 }
 
-/// Returns `true` when `cmd_hint` explicitly invokes a cloud, compose-ps, or
-/// security-audit command in a machine-formatted, mutating, debug, quiet, or
-/// secret-bearing mode (such as `pip-audit -fjson`, `pip-audit --fix`,
+/// Attempts to compact `kubectl events` and `oc events` outputs by delegating
+/// directly to `justless_views::cli_views` (`ViewKind::KubeEvents`) and
+/// rewriting `[stdout:A-B]` / `[stdout:N]` pointers to proxy-native `[LA-LB]`
+/// / `[LN]` spans.
+///
+/// Every non-`Normal` row (warnings, unknown types, unparsed rows) is pinned
+/// verbatim with `[LN]`, while `Normal` rows fold by reason with `[LA-LB]`.
+/// Strictly fail-closed: rejects JSON/YAML machine payloads, `-o`/`--output`,
+/// `-w`/`--watch`/`--watch-only`, `--raw`, `--json`, `--yaml`, `--no-headers`,
+/// `-h`/`--help`, prose, and non-events tables.
+pub(super) fn compact_kube_events(
+    text: &str,
+    budget: usize,
+    cmd_hint: Option<&str>,
+) -> Option<String> {
+    if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
+        return None;
+    }
+    let first_trimmed = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if first_trimmed == "---" || first_trimmed.starts_with("--- ") {
+        return None;
+    }
+
+    if let Some(cmd) = cmd_hint {
+        match classify_kube_events_cmd_hint(cmd) {
+            KubeEventsCmdHint::Supported(words) => {
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let report = justless_views::cli_views::format(&refs, text, budget)?;
+                let normalized = normalize_proxy_refs(&report);
+                return (!normalized.is_empty()
+                    && normalized.len() <= budget
+                    && normalized.len() < text.len())
+                .then_some(normalized);
+            }
+            KubeEventsCmdHint::ExplicitMachineMode => return None,
+            KubeEventsCmdHint::Unknown => {}
+        }
+    }
+
+    if let Some(words) = detect_kube_events_candidate(text)
+        && let Some(report) = justless_views::cli_views::format(words, text, budget)
+    {
+        let normalized = normalize_proxy_refs(&report);
+        if !normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len() {
+            return Some(normalized);
+        }
+    }
+
+    None
+}
+
+/// Attempts to compact `gh pr list`, `gh issue list`, and `gh run list` (plus
+/// `ls` aliases and `glab` list views when paired via `cmd_hint`) by delegating
+/// directly to `justless_views::cli_views` (`ViewKind::ForgeList`) and
+/// rewriting `[stdout:A-B]` / `[stdout:N]` pointers to proxy-native `[LA-LB]`
+/// / `[LN]` spans.
+///
+/// Strictly fail-closed: rejects JSON/YAML machine payloads and explicit
+/// machine/template/browser flags (`--json`, `-q`/`--jq`, `-t`/`--template`,
+/// `-w`/`--web`, `-h`/`--help`) via the shared `known::is_gh_list_display_args`
+/// gate.
+pub(super) fn compact_gh_list(text: &str, budget: usize, cmd_hint: Option<&str>) -> Option<String> {
+    if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
+        return None;
+    }
+    let first_trimmed = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if first_trimmed == "---" || first_trimmed.starts_with("--- ") {
+        return None;
+    }
+
+    if let Some(cmd) = cmd_hint {
+        match classify_gh_list_cmd_hint(cmd) {
+            GhListCmdHint::Supported(words) => {
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let report = justless_views::cli_views::format(&refs, text, budget)?;
+                let normalized = normalize_proxy_refs(&report);
+                return (!normalized.is_empty()
+                    && normalized.len() <= budget
+                    && normalized.len() < text.len())
+                .then_some(normalized);
+            }
+            GhListCmdHint::ExplicitMachineMode => return None,
+            GhListCmdHint::Unknown => {}
+        }
+    }
+
+    if let Some(words) = detect_gh_list_candidate(text)
+        && let Some(report) = justless_views::cli_views::format(words, text, budget)
+    {
+        let normalized = normalize_proxy_refs(&report);
+        if !normalized.is_empty() && normalized.len() <= budget && normalized.len() < text.len() {
+            return Some(normalized);
+        }
+    }
+
+    None
+}
+
+/// Returns `true` when `cmd_hint` explicitly invokes a cloud, compose-ps,
+/// `kubectl events`, `gh` list, `cargo deny` / `cargo-deny`, or security-audit
+/// command in a machine-formatted, mutating, debug, quiet, watch, headerless,
+/// or secret-bearing mode (such as `pip-audit -fjson`, `pip-audit --fix`,
 /// `bundle-audit check -Fjson`, `bundle-audit check -lu`, `bundle-audit update`,
+/// `cargo audit --json`, `cargo audit fix`, `cargo audit fetch`,
+/// `cargo audit -f Cargo.lock`, `cargo deny check --format json`,
+/// `cargo-deny check -f json`, `kubectl events -o json`, `kubectl events -w`,
+/// `kubectl events --no-headers`, `gh pr list --json number`,
+/// `gh run list -q .[].id`, `gh issue list --template {{.}}`, `gh run list -w`,
 /// `helm history web -ojson`, `helm status web --debug`,
 /// `docker compose ps --format json`, `docker compose ps -q`,
 /// `gcloud run services list --format json`, `az webapp list -ojson`,
-/// `aws sts ...`, `gcloud secrets ...`, `az keyvault ...`) so proxy live
-/// compaction fails closed and passes the output through completely untouched.
+/// `aws sts ...`, `gcloud secrets ...`, `az keyvault ...`,
+/// `kubectl get secret ...`) so proxy live compaction fails closed and passes
+/// the output through completely untouched.
 pub(super) fn cmd_hint_rejects_live_compaction(cmd: &str) -> bool {
     matches!(
         classify_security_audit_cmd_hint(cmd),
@@ -475,7 +580,14 @@ pub(super) fn cmd_hint_rejects_live_compaction(cmd: &str) -> bool {
     ) || matches!(
         classify_compose_ps_cmd_hint(cmd),
         ComposePsCmdHint::ExplicitMachineMode
-    ) || is_strictly_rejected_cloud_cmd_hint(cmd)
+    ) || matches!(
+        classify_kube_events_cmd_hint(cmd),
+        KubeEventsCmdHint::ExplicitMachineMode
+    ) || matches!(
+        classify_gh_list_cmd_hint(cmd),
+        GhListCmdHint::ExplicitMachineMode
+    ) || is_rejected_cargo_deny_cmd_hint(cmd)
+        || is_strictly_rejected_cloud_cmd_hint(cmd)
 }
 
 /// Attempts to compact recognized security audit outputs (`pip-audit`,
@@ -593,6 +705,21 @@ pub(super) fn compact_tests(text: &str, budget: usize) -> Option<String> {
 /// Strictly fail-closed: rejects plain grep output (`path:line: arbitrary code`),
 /// JSON/SARIF/XML machine reports, prose/logs quoting isolated warnings, or
 /// outputs where explicit errors failed to parse cleanly.
+/// Command-hint-aware wrapper around [`compact_lint`] that fails closed on
+/// explicit machine/mutating `cargo deny` / `cargo-deny` invocations
+/// (`--format json`, `-f json`, `--json`, `-g`, `fetch`, `init`, etc.).
+pub(super) fn compact_lint_with_hint(
+    text: &str,
+    budget: usize,
+    workspace_root: &Path,
+    cmd_hint: Option<&str>,
+) -> Option<String> {
+    if cmd_hint.is_some_and(is_rejected_cargo_deny_cmd_hint) {
+        return None;
+    }
+    compact_lint(text, budget, workspace_root)
+}
+
 pub(super) fn compact_lint(text: &str, budget: usize, workspace_root: &Path) -> Option<String> {
     if !eligible_input(text, budget) || looks_like_machine_lint_payload(text) {
         return None;
@@ -3548,34 +3675,14 @@ fn extract_final_simple_command(cmd: &str, depth: usize) -> Option<Vec<String>> 
 }
 
 fn is_rejected_deptree_command(words: &[&str]) -> bool {
-    let mut idx = 0usize;
-    while idx < words.len() {
-        let w = words[idx];
-        if (w.contains('=') && !w.starts_with('-') && !w.starts_with('='))
-            || matches!(w, "env" | "command" | "nice" | "nohup" | "time")
-        {
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-    let Some(&prog_raw) = words.get(idx) else {
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
         return false;
     };
-    let rest = &words[idx + 1..];
-    let prog = Path::new(prog_raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(prog_raw)
-        .to_ascii_lowercase();
-    let prog = prog
-        .strip_suffix(".exe")
-        .or_else(|| prog.strip_suffix(".cmd"))
-        .or_else(|| prog.strip_suffix(".bat"))
-        .unwrap_or(&prog);
+    let prog = normalized_prog_name(prog_raw);
 
-    match prog {
-        "cargo" => rest.contains(&"tree"),
+    match prog.as_str() {
+        "cargo" => matches!(cargo_subcommand_args(rest), ["tree", ..]),
         "npm" | "pnpm" | "yarn" => rest.iter().any(|&a| matches!(a, "ls" | "list")),
         "pipdeptree" => true,
         "python" | "python3" => matches!(rest, ["-m", "pipdeptree", ..]),
@@ -4298,7 +4405,178 @@ enum CloudCmdHint {
     Unknown,
 }
 
-fn skip_leading_cmd_wrappers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+fn wrapper_prog_name(raw: &str) -> &str {
+    if !raw.as_bytes().iter().any(|&b| b == b'/' || b == b'\\') {
+        return raw;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(raw)
+    } else {
+        raw
+    }
+}
+
+fn is_safe_runner_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_local_runner_dir(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && !arg.starts_with(['/', '\\', '~'])
+        && !arg.contains(['$', '\\'])
+        && arg.as_bytes().get(1) != Some(&b':')
+        && !Path::new(arg).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+}
+
+/// Safe `mise exec` / `mise x` unwrapping matching `justless_shell::wrappers::mise_exec_rest`:
+/// allows only `-q`/`--quiet` and local `-C`/`--cd`/`--cd=`, requires `--`, and rejects
+/// `tool@version` specs (e.g. `mise exec python@3.12 --`), `-E`/`--env`, non-local paths,
+/// missing `--`, and unknown flags.
+fn mise_exec_rest<'a>(mut args: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut saw_sep = false;
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                saw_sep = true;
+                break;
+            }
+            "-q" | "--quiet" => args = rest,
+            "-C" | "--cd" => {
+                let (&value, tail) = rest.split_first()?;
+                if !is_local_runner_dir(value) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word.starts_with("--cd=") => {
+                let (_, value) = word.split_once('=')?;
+                if !is_local_runner_dir(value) {
+                    return None;
+                }
+                args = rest;
+            }
+            _ => return None,
+        }
+    }
+    (saw_sep && !args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-'))
+        .then_some(args)
+}
+
+/// Safe `volta run` unwrapping matching `justless_shell::wrappers::volta_run_rest`:
+/// allows only `--bundled-npm`, `--no-yarn`, `--quiet`, `--verbose`, and safe
+/// `--node`/`--npm`/`--yarn`/`--pnpm` selectors; rejects `--env`/`--env=`,
+/// unsafe paths, help, and unknown flags.
+fn volta_run_rest<'a>(mut args: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                break;
+            }
+            "--bundled-npm" | "--no-yarn" | "--quiet" | "--verbose" => args = rest,
+            "--node" | "--npm" | "--yarn" | "--pnpm" => {
+                let (&value, tail) = rest.split_first()?;
+                if !is_safe_runner_name(value) {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word.starts_with("--node=")
+                || word.starts_with("--npm=")
+                || word.starts_with("--yarn=")
+                || word.starts_with("--pnpm=") =>
+            {
+                let (_, value) = word.split_once('=')?;
+                if !is_safe_runner_name(value) {
+                    return None;
+                }
+                args = rest;
+            }
+            _ if word.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    (!args.is_empty() && !args[0].is_empty() && !args[0].starts_with('-')).then_some(args)
+}
+
+/// Safe shim-exec unwrapping (`asdf exec`, `pyenv exec`, `rbenv exec`) matching
+/// `justless_shell::wrappers::shim_exec_rest`: requires a non-empty bare command
+/// name with no leading `-`, `/` or `\`.
+fn shim_exec_rest<'a>(args: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    args.first()
+        .is_some_and(|cmd| !cmd.is_empty() && !cmd.starts_with('-') && !cmd.contains(['/', '\\']))
+        .then_some(args)
+}
+
+fn is_timeout_duration(text: &str) -> bool {
+    let num = text.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(text);
+    if num.is_empty() {
+        return false;
+    }
+    let (mut digits, mut dots) = (0usize, 0usize);
+    for b in num.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+        } else {
+            return false;
+        }
+    }
+    digits > 0 && dots <= 1
+}
+
+fn timeout_rest<'a>(mut args: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    while let Some((&word, rest)) = args.split_first() {
+        match word {
+            "--" => {
+                args = rest;
+                break;
+            }
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => args = rest,
+            "-s" | "--signal" | "-k" | "--kill-after" => {
+                let (&val, tail) = rest.split_first()?;
+                if val.is_empty() || val.starts_with('-') {
+                    return None;
+                }
+                args = tail;
+            }
+            _ if word.starts_with("--signal=")
+                || word.starts_with("--kill-after=")
+                || (word.starts_with("-s") && word.len() > 2 && !word.starts_with("--"))
+                || (word.starts_with("-k") && word.len() > 2 && !word.starts_with("--")) =>
+            {
+                args = rest;
+            }
+            _ if word.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    let (&duration, tail) = args.split_first()?;
+    if !is_timeout_duration(duration) || tail.is_empty() || tail[0].is_empty() {
+        return None;
+    }
+    Some(tail)
+}
+
+fn skip_leading_cmd_wrappers<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
     const RUNNER_VALUED_FLAGS: [&str; 26] = [
         "-C",
         "--directory",
@@ -4327,30 +4605,55 @@ fn skip_leading_cmd_wrappers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
         "--color",
         "-e",
     ];
-    let mut idx = 0usize;
-    while idx < words.len() {
-        let w = words[idx];
+    while let Some(&w) = words.first() {
         if (w.contains('=') && !w.starts_with('-') && !w.starts_with('='))
             || matches!(
                 w,
                 "env" | "command" | "nice" | "nohup" | "time" | "uvx" | "npx"
             )
         {
-            idx += 1;
+            words = &words[1..];
+            continue;
+        }
+        let prog = wrapper_prog_name(w);
+        if prog == "timeout" {
+            let Some(rest) = timeout_rest(&words[1..]) else {
+                break;
+            };
+            words = rest;
+            continue;
+        }
+        if prog == "mise" && matches!(words.get(1).copied(), Some("exec" | "x")) {
+            let Some(rest) = mise_exec_rest(&words[2..]) else {
+                break;
+            };
+            words = rest;
+            continue;
+        }
+        if prog == "volta" && words.get(1).copied() == Some("run") {
+            let Some(rest) = volta_run_rest(&words[2..]) else {
+                break;
+            };
+            words = rest;
+            continue;
+        }
+        if matches!(prog, "asdf" | "pyenv" | "rbenv") && words.get(1).copied() == Some("exec") {
+            let Some(rest) = shim_exec_rest(&words[2..]) else {
+                break;
+            };
+            words = rest;
             continue;
         }
         let is_exec_runner = matches!(
-            (w, words.get(idx + 1).copied()),
-            (
-                "bundle" | "bundler" | "fnm" | "asdf" | "pyenv" | "rbenv",
-                Some("exec")
-            ) | (
-                "uv" | "poetry" | "pipenv" | "pdm" | "pixi" | "volta" | "dotenvx" | "doppler",
-                Some("run")
-            )
+            (prog, words.get(1).copied()),
+            ("bundle" | "bundler" | "fnm", Some("exec"))
+                | (
+                    "uv" | "poetry" | "pipenv" | "pdm" | "pixi" | "dotenvx" | "doppler",
+                    Some("run")
+                )
         );
         if is_exec_runner {
-            idx += 2;
+            let mut idx = 2usize;
             while idx < words.len() {
                 let flag = words[idx];
                 if flag == "--" {
@@ -4369,11 +4672,31 @@ fn skip_leading_cmd_wrappers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
                     idx += 1;
                 }
             }
+            words = &words[idx..];
             continue;
         }
         break;
     }
-    &words[idx..]
+    words
+}
+
+fn is_cargo_toolchain(word: &str) -> bool {
+    let Some(name) = word.strip_prefix('+') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn cargo_subcommand_args<'a>(args: &'a [&'a str]) -> &'a [&'a str] {
+    match args {
+        [toolchain, rest @ ..] if is_cargo_toolchain(toolchain) => rest,
+        _ => args,
+    }
 }
 
 fn normalized_prog_name(raw: &str) -> String {
@@ -4403,6 +4726,18 @@ fn classify_cloud_cmd_hint(cmd: &str) -> CloudCmdHint {
     CloudCmdHint::Unknown
 }
 
+fn is_kube_secret_resource(resource: &str) -> bool {
+    resource.split(',').any(|item| {
+        let base = item.split_once('/').map_or(item, |(k, _)| k);
+        base.eq_ignore_ascii_case("secret")
+            || base.eq_ignore_ascii_case("secrets")
+            || base.eq_ignore_ascii_case("externalsecret")
+            || base.eq_ignore_ascii_case("externalsecrets")
+            || base.eq_ignore_ascii_case("sealedsecret")
+            || base.eq_ignore_ascii_case("sealedsecrets")
+    })
+}
+
 fn is_secret_bearing_cloud_command(words: &[&str]) -> bool {
     let tail = skip_leading_cmd_wrappers(words);
     let Some((&prog_raw, rest)) = tail.split_first() else {
@@ -4414,6 +4749,11 @@ fn is_secret_bearing_cloud_command(words: &[&str]) -> bool {
             .any(|&a| matches!(a, "sts" | "secretsmanager" | "ssm" | "kms")),
         "gcloud" => rest.iter().any(|&a| matches!(a, "secrets" | "auth")),
         "az" => rest.iter().any(|&a| matches!(a, "keyvault" | "ad")),
+        "kubectl" | "oc" => {
+            let args =
+                skip_global_flags(rest, KUBECTL_VALUE_FLAGS, &["--insecure-skip-tls-verify"]);
+            matches!(args, ["get" | "describe", res, ..] if is_kube_secret_resource(res))
+        }
         _ => false,
     }
 }
@@ -5260,7 +5600,8 @@ fn is_rejected_security_audit_command(words: &[&str]) -> bool {
     match normalized_prog_name(prog_raw).as_str() {
         "pip-audit" | "bundle-audit" | "bundler-audit" => true,
         "bundle" | "bundler" => rest.contains(&"audit"),
-        "npm" | "pnpm" | "yarn" | "cargo" => rest.contains(&"audit"),
+        "cargo" => matches!(cargo_subcommand_args(rest), ["audit", ..]),
+        "npm" | "pnpm" | "yarn" => rest.contains(&"audit"),
         _ => false,
     }
 }
@@ -5487,6 +5828,451 @@ fn detect_security_audit_candidates(text: &str) -> Vec<&'static [&'static str]> 
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 9. `kubectl events` / `oc events` (`justless_views::cli_views::ViewKind::KubeEvents`)
+
+enum KubeEventsCmdHint {
+    Supported(Vec<String>),
+    ExplicitMachineMode,
+    Unknown,
+}
+
+fn classify_kube_events_cmd_hint(cmd: &str) -> KubeEventsCmdHint {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return KubeEventsCmdHint::Unknown;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::cli_views::kind_tag(&refs) == Some("kube_events") {
+        return KubeEventsCmdHint::Supported(words);
+    }
+    if is_rejected_kube_events_command(&refs) {
+        return KubeEventsCmdHint::ExplicitMachineMode;
+    }
+    KubeEventsCmdHint::Unknown
+}
+
+fn kube_events_tail_has_rejected_flag(tail: &[&str]) -> bool {
+    const EXCEPT: &[&str] = &[
+        "-w",
+        "--watch",
+        "--watch-only",
+        "-o",
+        "--output",
+        "--raw",
+        "--json",
+        "--yaml",
+        "--no-headers",
+        "-h",
+        "--help",
+    ];
+    for &arg in tail.iter().take_while(|&&a| a != "--") {
+        let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+        if EXCEPT.contains(&flag) {
+            return true;
+        }
+        if let Some(short) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for ch in short.chars() {
+                if matches!(ch, 'o' | 'w' | 'h') {
+                    return true;
+                }
+                if matches!(ch, 'n' | 'l' | 'v' | 'f') {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_rejected_kube_events_command(words: &[&str]) -> bool {
+    if is_secret_bearing_cloud_command(words) {
+        return true;
+    }
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    if !matches!(normalized_prog_name(prog_raw).as_str(), "kubectl" | "oc") {
+        return false;
+    }
+    let args = skip_global_flags(rest, KUBECTL_VALUE_FLAGS, &["--insecure-skip-tls-verify"]);
+    match args {
+        // `cli_views::kind_tag` already rejected this `events` invocation.
+        ["events", ..] => true,
+        ["get", "ev" | "event" | "events", get_tail @ ..] => {
+            kube_events_tail_has_rejected_flag(get_tail)
+        }
+        _ => false,
+    }
+}
+
+fn detect_kube_events_candidate(text: &str) -> Option<&'static [&'static str]> {
+    let clean_lines: Vec<Cow<'_, str>> = text
+        .lines()
+        .map(|l| strip_ansi_cow(l.trim_end_matches('\r')))
+        .collect();
+    let (header_idx, header_cow) = clean_lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| !line.trim().is_empty())?;
+    let header = header_cow.as_ref().trim_end();
+    let col = |name: &str| {
+        header.match_indices(name).map(|(at, _)| at).find(|&at| {
+            (at == 0 || header[..at].ends_with(' '))
+                && header[at + name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == ' ')
+        })
+    };
+    let namespace = col("NAMESPACE");
+    let last_seen = col("LAST SEEN")?;
+    let kind_col = col("TYPE")?;
+    let reason_col = col("REASON")?;
+    let object_col = col("OBJECT")?;
+    let message_col = col("MESSAGE")?;
+    if !(namespace.is_none_or(|at| at == 0)
+        && (last_seen == 0 || namespace.is_some())
+        && last_seen < kind_col
+        && kind_col < reason_col
+        && reason_col < object_col
+        && object_col < message_col)
+    {
+        return None;
+    }
+
+    let mut data_rows = 0usize;
+    let mut normal_rows = 0usize;
+    for cow in clean_lines.iter().skip(header_idx + 1) {
+        let row = cow.as_ref().trim_end();
+        if row.trim().is_empty() {
+            continue;
+        }
+        data_rows += 1;
+        let bytes = row.as_bytes();
+        let starts_cell = |at: usize| {
+            bytes.get(at).is_some_and(|b| *b != b' ')
+                && (at == 0 || bytes.get(at - 1) == Some(&b' '))
+        };
+        if starts_cell(kind_col)
+            && starts_cell(reason_col)
+            && starts_cell(object_col)
+            && row
+                .get(kind_col..reason_col)
+                .is_some_and(|cell| cell.trim() == "Normal")
+        {
+            normal_rows += 1;
+        }
+    }
+    (data_rows >= 3 && normal_rows >= 1).then_some(&["kubectl", "events"])
+}
+
+// ---------------------------------------------------------------------------
+// 10. `gh pr|issue|run list` (`justless_views::cli_views::ViewKind::ForgeList`)
+
+enum GhListCmdHint {
+    Supported(Vec<String>),
+    ExplicitMachineMode,
+    Unknown,
+}
+
+fn classify_gh_list_cmd_hint(cmd: &str) -> GhListCmdHint {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return GhListCmdHint::Unknown;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if justless_views::cli_views::kind_tag(&refs) == Some("forge_list") {
+        return GhListCmdHint::Supported(words);
+    }
+    if is_rejected_gh_list_command(&refs) {
+        return GhListCmdHint::ExplicitMachineMode;
+    }
+    GhListCmdHint::Unknown
+}
+
+fn is_rejected_gh_list_command(words: &[&str]) -> bool {
+    let tail = skip_leading_cmd_wrappers(words);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    if normalized_prog_name(prog_raw) != "gh" {
+        return false;
+    }
+    let mut args = rest;
+    while let Some((&arg, next)) = args.split_first() {
+        if ["-R", "--repo", "--hostname"].contains(&arg)
+            && next.first().is_some_and(|v| !v.starts_with('-'))
+        {
+            args = &next[1..];
+        } else if arg.starts_with("--repo=") || arg.starts_with("--hostname=") {
+            args = next;
+        } else {
+            break;
+        }
+    }
+    matches!(args, ["pr" | "issue" | "run", "list" | "ls", ..])
+}
+
+fn looks_like_iso_utc_ts(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+}
+
+fn detect_gh_list_candidate(text: &str) -> Option<&'static [&'static str]> {
+    let clean_lines: Vec<Cow<'_, str>> = text
+        .lines()
+        .map(|l| strip_ansi_cow(l.trim_end_matches('\r')))
+        .collect();
+    let non_empty: Vec<&str> = clean_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.len() < 5 {
+        return None;
+    }
+
+    let mut idx = 0usize;
+    let mut preamble_kind: Option<&'static [&'static str]> = None;
+    if non_empty[0].starts_with("Showing ") {
+        let lower = non_empty[0].to_ascii_lowercase();
+        if lower.contains(" pull request") {
+            preamble_kind = Some(&["gh", "pr", "list"]);
+        } else if lower.contains(" issue") {
+            preamble_kind = Some(&["gh", "issue", "list"]);
+        }
+        idx = 1;
+    }
+
+    if let Some(&hdr) = non_empty.get(idx) {
+        let cols: Vec<&str> = if hdr.contains('\t') {
+            hdr.split('\t').map(str::trim).collect()
+        } else {
+            CLOUD_TABLE_COL_RE
+                .find_iter(hdr)
+                .map(|m| m.as_str())
+                .collect()
+        };
+        let has = |name: &str| cols.contains(&name);
+        let rows = &non_empty[idx + 1..];
+
+        // 1. TTY `gh run list` header (`STATUS  TITLE  WORKFLOW  BRANCH  EVENT  ID  ...`)
+        if has("STATUS")
+            && has("TITLE")
+            && has("WORKFLOW")
+            && has("BRANCH")
+            && has("EVENT")
+            && has("ID")
+            && rows.len() >= 4
+        {
+            return Some(&["gh", "run", "list"]);
+        }
+
+        // 2. TTY `gh pr list` / `gh issue list` header (`ID  TITLE  BRANCH|LABELS  ...`)
+        if has("ID") && has("TITLE") && rows.len() >= 4 {
+            let hash_rows = rows
+                .iter()
+                .filter(|r| {
+                    r.strip_prefix('#')
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .count();
+            if hash_rows.saturating_mul(5) >= rows.len().saturating_mul(4) {
+                if let Some(kind) = preamble_kind {
+                    return Some(kind);
+                }
+                if has("BRANCH") {
+                    return Some(&["gh", "pr", "list"]);
+                }
+                if has("LABELS") && has("UPDATED") {
+                    return Some(&["gh", "issue", "list"]);
+                }
+            }
+        }
+    }
+
+    // 3. Non-TTY tab-separated `gh run list` / `gh pr list` / `gh issue list`.
+    if non_empty.len() < 6 {
+        return None;
+    }
+    let mut run_rows = 0usize;
+    let mut pr_rows = 0usize;
+    let mut issue_rows = 0usize;
+    for &line in &non_empty {
+        if !line.contains('\t') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() >= 7
+            && matches!(
+                cols[0],
+                "completed" | "in_progress" | "queued" | "waiting" | "requested" | "pending"
+            )
+            && matches!(
+                cols[1],
+                "" | "success"
+                    | "failure"
+                    | "cancelled"
+                    | "skipped"
+                    | "timed_out"
+                    | "action_required"
+                    | "startup_failure"
+                    | "neutral"
+                    | "stale"
+            )
+            && cols
+                .get(6)
+                .or_else(|| cols.get(5))
+                .is_some_and(|id| id.len() >= 6 && id.bytes().all(|b| b.is_ascii_digit()))
+        {
+            run_rows += 1;
+            continue;
+        }
+        if cols.len() >= 4
+            && !cols[0].is_empty()
+            && cols[0].bytes().all(|b| b.is_ascii_digit())
+            && cols.last().is_some_and(|ts| looks_like_iso_utc_ts(ts))
+        {
+            if matches!(cols[3], "OPEN" | "CLOSED" | "MERGED" | "DRAFT") {
+                pr_rows += 1;
+            } else if matches!(cols[1], "OPEN" | "CLOSED") {
+                issue_rows += 1;
+            }
+        }
+    }
+    let total = non_empty.len();
+    if run_rows >= 6 && run_rows.saturating_mul(5) >= total.saturating_mul(4) {
+        return Some(&["gh", "run", "list"]);
+    }
+    if pr_rows >= 6 && pr_rows.saturating_mul(5) >= total.saturating_mul(4) {
+        return Some(&["gh", "pr", "list"]);
+    }
+    if issue_rows >= 6 && issue_rows.saturating_mul(5) >= total.saturating_mul(4) {
+        return Some(&["gh", "issue", "list"]);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 11. `cargo deny check` / `cargo-deny check` display gate (parity with `filters.rs`)
+
+fn cargo_deny_extract_format<'a>(
+    arg: &'a str,
+    iter: &mut std::iter::Peekable<std::slice::Iter<'a, &'a str>>,
+) -> Option<Option<&'a str>> {
+    let (flag, inline) = arg
+        .split_once('=')
+        .map_or((arg, None), |(f, v)| (f, Some(v)));
+    if flag == "--format" || flag == "-f" {
+        let val = inline.or_else(|| iter.next_if(|next| !next.starts_with('-')).copied());
+        return Some(val);
+    }
+    if let Some(attached) = arg.strip_prefix("-f")
+        && !attached.is_empty()
+        && !arg.starts_with("--")
+    {
+        return Some(Some(attached));
+    }
+    None
+}
+
+/// Mirrors `justless_shell::filters::cargo_deny_check_display`: returns `true`
+/// only for human-readable `check` invocations (rejecting `-f`/`--format` other
+/// than `human`, `--json`, `-o`/`--output`, `-g`/`--graph`, non-`check`
+/// subcommands such as `fetch`/`init`/`list`/`repair`, and `-h`/`--help`/`-V`).
+fn cargo_deny_check_display(args: &[&str]) -> bool {
+    let mut iter = args.iter().peekable();
+    let mut saw_check = false;
+    while let Some(&arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = cargo_deny_extract_format(arg, &mut iter) {
+            if val != Some("human") {
+                return false;
+            }
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if matches!(
+            flag,
+            "-h" | "--help" | "-V" | "--version" | "--json" | "-o" | "--output" | "-g" | "--graph"
+        ) || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
+            || (arg.starts_with("-g") && arg.len() > 2 && !arg.starts_with("--"))
+        {
+            return false;
+        }
+        if inline.is_none()
+            && matches!(
+                flag,
+                "-L" | "--log-level"
+                    | "--manifest-path"
+                    | "-c"
+                    | "--config"
+                    | "--feature-depth"
+                    | "--target"
+                    | "-F"
+                    | "--features"
+                    | "--color"
+                    | "-A"
+                    | "--allow"
+                    | "-W"
+                    | "--warn"
+                    | "-D"
+                    | "--deny"
+            )
+        {
+            let _ = iter.next_if(|next| !next.starts_with('-'));
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if !saw_check {
+            if arg == "check" {
+                saw_check = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_check
+}
+
+fn is_rejected_cargo_deny_cmd_hint(cmd: &str) -> bool {
+    let Some(words) = extract_final_simple_command(cmd, 0) else {
+        return false;
+    };
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let tail = skip_leading_cmd_wrappers(&refs);
+    let Some((&prog_raw, rest)) = tail.split_first() else {
+        return false;
+    };
+    match normalized_prog_name(prog_raw).as_str() {
+        "cargo-deny" => !cargo_deny_check_display(rest),
+        "cargo" => match cargo_subcommand_args(rest) {
+            ["deny", deny_args @ ..] => !cargo_deny_check_display(deny_args),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8027,5 +8813,468 @@ WARNING: Legacy webhook endpoint /v1/hook is deprecated.\n",
                 "allowed display command must NOT be rejected: `{allowed}`"
             );
         }
+    }
+
+    #[test]
+    fn wave34_dev_env_wrappers_unwrap_safely_and_reject_unsafe_forms() {
+        // Safe Wave 34 dev-env wrappers (`mise exec --`, `mise x --`, `asdf exec`,
+        // `volta run`, plus chaining with `timeout`/`env`) unwrap to the inner tool.
+        for (cmd, expected) in [
+            ("mise exec -- cargo audit", &["cargo", "audit"][..]),
+            (
+                "mise exec -q -- kubectl events -A",
+                &["kubectl", "events", "-A"][..],
+            ),
+            (
+                "mise x -C packages/api -- cargo-deny check",
+                &["cargo-deny", "check"][..],
+            ),
+            (
+                "mise x --cd=apps/web -- gh pr list",
+                &["gh", "pr", "list"][..],
+            ),
+            (
+                "asdf exec kubectl events -A",
+                &["kubectl", "events", "-A"][..],
+            ),
+            ("asdf exec cargo audit", &["cargo", "audit"][..]),
+            ("volta run gh run list", &["gh", "run", "list"][..]),
+            (
+                "volta run --node 20 gh issue list",
+                &["gh", "issue", "list"][..],
+            ),
+            (
+                "volta run --node=20.18.0 --npm=10 --bundled-npm --quiet -- npm audit",
+                &["npm", "audit"][..],
+            ),
+            (
+                "timeout 30 volta run --node 20 --no-yarn gh pr list",
+                &["gh", "pr", "list"][..],
+            ),
+            (
+                "env RUST_LOG=warn mise exec -- cargo deny check",
+                &["cargo", "deny", "check"][..],
+            ),
+        ] {
+            let words: Vec<&str> = cmd.split(' ').collect();
+            assert_eq!(skip_leading_cmd_wrappers(&words), expected, "{cmd}");
+        }
+
+        // Unsafe / env-mutating / path-escaping forms MUST NOT unwrap!
+        for unsafe_cmd in [
+            "mise exec python@3.12 -- cargo audit",
+            "mise x node@20 -- gh pr list",
+            "mise exec -q python@3.12 -- kubectl events",
+            "mise exec -C /tmp -- cargo audit",
+            "mise exec -C ../outside -- cargo audit",
+            "mise x --cd /etc -- cargo deny check",
+            "mise x --cd=../outside -- cargo deny check",
+            "mise x --cd ~/project -- kubectl events",
+            "mise exec -E prod -- cargo audit",
+            "mise exec --env prod -- cargo audit",
+            "mise exec --help -- cargo audit",
+            "mise exec cargo audit",
+            "mise x kubectl events",
+            "mise exec -q --",
+            "mise exec -- -v cargo audit",
+            "asdf exec",
+            "asdf exec -- cargo audit",
+            "asdf exec --help",
+            "asdf exec ./local-script.sh",
+            "asdf exec /usr/bin/cargo audit",
+            "volta run",
+            "volta run --env NODE_OPTIONS=--require=x.js gh pr list",
+            "volta run --env=PATH=/tmp gh pr list",
+            "volta run --node ../20 gh pr list",
+            "volta run --node /tmp/node gh pr list",
+            "volta run --unknown gh pr list",
+            "volta run --help",
+            "volta run -- -v",
+        ] {
+            let words: Vec<&str> = unsafe_cmd.split(' ').collect();
+            assert_eq!(
+                skip_leading_cmd_wrappers(&words),
+                words.as_slice(),
+                "must NOT unwrap unsafe wrapper: `{unsafe_cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wave34_kube_events_cargo_audit_deny_and_gh_list_views_and_gates() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. `kubectl events` / `oc events` (`ViewKind::KubeEvents`)
+        let mut kube_events = String::from(
+            "NAMESPACE   LAST SEEN              TYPE      REASON             OBJECT                         MESSAGE\n",
+        );
+        for i in 1..=28 {
+            let pod = format!("Pod/api-7f9b8c-p{i:02}x9");
+            let age = format!("{}m", i + 2);
+            kube_events.push_str(&format!(
+                "prod        {age:<22} Normal    Scheduled          {pod:<30} Successfully assigned prod/api-{i:02} to node-01\n\
+                 prod        {age:<22} Normal    Pulled             {pod:<30} Container image \"ghcr.io/acme/api:1.4\" already present on machine\n\
+                 prod        {age:<22} Normal    Created            {pod:<30} Created container app\n\
+                 prod        {age:<22} Normal    Started            {pod:<30} Started container app\n"
+            ));
+        }
+        kube_events.push_str(
+            "prod        4m12s                  Warning   BackOff            Pod/api-01                     Back-off restarting failed container app\n\
+             prod        2m10s                  Warning   FailedMount        Pod/db-0                       MountVolume.SetUp failed for volume \"pgdata\"\n\
+             prod        1m02s (x4 over 3m)     Warning   Unhealthy          Pod/api-02                     Readiness probe failed: HTTP 503\n",
+        );
+
+        for cmd in [
+            "kubectl events -A",
+            "kubectl -n prod events --for pod/api-01",
+            "oc -n prod events",
+            "mise exec -- kubectl events -A",
+            "asdf exec kubectl events",
+        ] {
+            let out = compact_kube_events(&kube_events, 4096, Some(cmd))
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            let expected_prefix = if cmd.starts_with("oc ") {
+                "oc events:"
+            } else {
+                "kubectl events:"
+            };
+            assert!(out.starts_with(expected_prefix), "{cmd}:\n{out}");
+            assert!(out.contains("Warning   BackOff"), "{out}");
+            assert!(out.contains("Warning   FailedMount"), "{out}");
+            assert!(out.contains("Warning   Unhealthy"), "{out}");
+            assert!(out.contains("Normal ×112 in 4 reasons [L2-L113]:"), "{out}");
+            assert!(out.contains("Scheduled ×28 [L2-L110]"), "{out}");
+            assert!(out.contains("[L114]"), "{out}");
+            assert!(
+                !out.contains("[stdout:") && !out.contains("[stderr:"),
+                "{cmd} leaked stream ref:\n{out}"
+            );
+        }
+        // Hintless detection works for stateful delta requests too.
+        let hintless_ev =
+            compact_kube_events(&kube_events, 4096, None).expect("hintless kubectl events");
+        assert!(hintless_ev.starts_with("kubectl events:"), "{hintless_ev}");
+        assert!(hintless_ev.contains("Warning   BackOff"), "{hintless_ev}");
+        assert!(!hintless_ev.contains("[stdout:"), "{hintless_ev}");
+
+        // Rejected `kubectl events` / `oc events` / `kubectl get events` flags fail closed!
+        for rejected in [
+            "kubectl events -o json",
+            "kubectl events -o yaml",
+            "kubectl events -ojson",
+            "kubectl events -oyaml",
+            "kubectl events --output=wide",
+            "kubectl events -w",
+            "kubectl events --watch",
+            "kubectl events --watch-only",
+            "kubectl events -Aw",
+            "kubectl events --no-headers",
+            "kubectl events --raw",
+            "kubectl events --json",
+            "kubectl events --yaml",
+            "kubectl events -h",
+            "kubectl events --help",
+            "oc events -o json",
+            "oc events -w",
+            "oc events --no-headers",
+            "mise exec -- kubectl events -o json",
+            "asdf exec kubectl events --watch",
+            "kubectl get events -o json",
+            "kubectl get ev -w",
+            "kubectl get events --no-headers",
+            "kubectl get secret db-creds -o yaml",
+            "kubectl get secrets -A -o json",
+            "oc describe secret tls-cert",
+        ] {
+            assert!(
+                compact_kube_events(&kube_events, 4096, Some(rejected)).is_none(),
+                "compact_kube_events must fail closed for `{rejected}`"
+            );
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected),
+                "cmd_hint_rejects_live_compaction must reject `{rejected}`"
+            );
+        }
+        // Display `kubectl get events` / `kubectl get pods` MUST NOT be rejected.
+        for allowed in [
+            "kubectl events",
+            "kubectl events -A",
+            "oc -n prod events",
+            "mise exec -- kubectl events -A",
+            "asdf exec kubectl events",
+            "kubectl get events",
+            "kubectl get pods",
+        ] {
+            assert!(
+                !cmd_hint_rejects_live_compaction(allowed),
+                "must NOT reject `{allowed}`"
+            );
+        }
+
+        // 2. `cargo audit` & `cargo deny check` / `cargo-deny check`
+        let mut cargo_audit_raw = String::new();
+        for i in 0..10 {
+            cargo_audit_raw.push_str(&format!(
+                "Crate:     dep-{i:02}\nVersion:   0.1.{i}\nWarning:   unmaintained\nTitle:     Unmaintained crate {i:02}\nID:        RUSTSEC-2024-{i:04}\nDependency tree:\ndep-{i:02} 0.1.{i}\n└── app 1.0.0\n\n"
+            ));
+        }
+        cargo_audit_raw.push_str(
+            "Crate:     tls-core\nVersion:   2.0.0\nTitle:     Certificate validation bypass\nID:        RUSTSEC-2026-0001\nSeverity:  9.1\nSolution:  Upgrade to >=2.0.1\nDependency tree:\ntls-core 2.0.0\n└── app 1.0.0\n\nerror: 1 vulnerability found!\n",
+        );
+        for cmd in [
+            "cargo audit",
+            "cargo +nightly audit --deny warnings",
+            "mise exec -- cargo audit",
+            "mise x -q -- cargo audit",
+            "asdf exec cargo audit",
+        ] {
+            let out = compact_security_audit(&cargo_audit_raw, 4096, Some(cmd))
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(out.starts_with("cargo audit:"), "{cmd}:\n{out}");
+            assert!(out.contains("RUSTSEC-2026-0001"), "{out}");
+            assert!(!out.contains("[stdout:"), "{out}");
+            assert!(!cmd_hint_rejects_live_compaction(cmd), "{cmd}");
+        }
+        for rejected in [
+            "cargo audit --json",
+            "cargo audit fix",
+            "cargo audit --fix",
+            "cargo audit fetch",
+            "cargo audit bin target/release/app",
+            "cargo audit -f Cargo.lock",
+            "cargo audit -fCargo.lock",
+            "cargo audit --file=Cargo.lock",
+            "cargo audit -h",
+            "cargo audit --help",
+            "cargo audit -V",
+            "cargo +nightly audit --json",
+            "mise exec -- cargo audit --json",
+            "mise exec -- cargo audit fix",
+            "mise exec -- cargo audit fetch",
+            "asdf exec cargo audit -f other.lock",
+        ] {
+            assert!(
+                compact_security_audit(&cargo_audit_raw, 4096, Some(rejected)).is_none(),
+                "compact_security_audit must fail closed for `{rejected}`"
+            );
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected),
+                "cmd_hint_rejects_live_compaction must reject `{rejected}`"
+            );
+        }
+        // `cargo test audit` runs tests named "audit" and MUST NOT be misrejected!
+        assert!(!cmd_hint_rejects_live_compaction("cargo test audit"));
+
+        let mut deny_raw = String::new();
+        for i in 0..8 {
+            deny_raw.push_str(&format!(
+                "error[unlicensed]: failed to satisfy license requirements\n   ┌─ Cargo.lock:{}:1\n   │\n{} │ dep_{i:02} 1.0.0 registry+https://github.com/rust-lang/crates.io-index\n   │ ─── license expression was not encountered\n\n",
+                10 + i * 4,
+                10 + i * 4
+            ));
+        }
+        deny_raw.push_str("advisories ok, bans ok, licenses FAILED, sources ok\n");
+        for allowed in [
+            "cargo deny check",
+            "cargo +nightly deny check advisories bans",
+            "cargo deny check --format human",
+            "cargo-deny check",
+            "cargo-deny check -f human",
+            "mise exec -- cargo deny check",
+            "mise x -C packages/api -- cargo-deny check",
+            "asdf exec cargo-deny check",
+        ] {
+            let out = compact_lint_with_hint(&deny_raw, 4096, dir.path(), Some(allowed))
+                .unwrap_or_else(|| panic!("{allowed} should compact"));
+            assert!(out.contains("error unlicensed ×8"), "{allowed}:\n{out}");
+            assert!(!out.contains("[stdout:"), "{out}");
+            assert!(!cmd_hint_rejects_live_compaction(allowed), "{allowed}");
+        }
+        for rejected in [
+            "cargo deny check --format json",
+            "cargo deny check -f json",
+            "cargo deny check -fjson",
+            "cargo deny check --format=json",
+            "cargo deny check --format sarif",
+            "cargo deny check --json",
+            "cargo deny check -g graph.dot",
+            "cargo deny check -o out.txt",
+            "cargo deny check --help",
+            "cargo deny fetch",
+            "cargo deny init",
+            "cargo deny list",
+            "cargo-deny check --format json",
+            "cargo-deny check -f json",
+            "cargo-deny check -fjson",
+            "cargo-deny check --format=json",
+            "cargo-deny check --json",
+            "cargo-deny check -g graph.dot",
+            "cargo-deny check --help",
+            "cargo-deny fetch",
+            "cargo-deny init",
+            "mise exec -- cargo deny check --format json",
+            "mise exec -- cargo-deny check -f json",
+            "asdf exec cargo-deny fetch",
+        ] {
+            assert!(
+                compact_lint_with_hint(&deny_raw, 4096, dir.path(), Some(rejected)).is_none(),
+                "compact_lint_with_hint must fail closed for `{rejected}`"
+            );
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected),
+                "cmd_hint_rejects_live_compaction must reject `{rejected}`"
+            );
+        }
+
+        // 3. `gh pr list` / `gh issue list` / `gh run list`
+        let mut gh_prs = String::from(
+            "Showing 60 of 120 open pull requests in acme/widget\n\nID      TITLE                                                      BRANCH                          CREATED AT\n",
+        );
+        for i in 1..=60 {
+            gh_prs.push_str(&format!(
+                "#{:<6} {:<58} {:<31} about {} hours ago\n",
+                500 + i,
+                format!("feat(api): add cursor pagination batch {i:02}"),
+                format!("feat/cursor-page-{i:02}"),
+                i
+            ));
+        }
+        let mut gh_issues = String::from(
+            "Showing 60 of 180 open issues in acme/widget\n\nID      TITLE                                                      LABELS                          UPDATED\n",
+        );
+        for i in 1..=60 {
+            gh_issues.push_str(&format!(
+                "#{:<6} {:<58} {:<31} about {} hours ago\n",
+                1000 + i,
+                format!("bug(worker): timeout handling under burst load {i:02}"),
+                "bug, backend",
+                i
+            ));
+        }
+        let mut gh_runs = String::from(
+            "STATUS  TITLE                                            WORKFLOW  BRANCH  EVENT  ID          ELAPSED  AGE\n",
+        );
+        for i in 1..=60 {
+            let (status, title) = if i == 42 {
+                ("X", "fix(billing): reject negative invoice total")
+            } else {
+                ("✓", "chore(deps): sync workspace lockfile")
+            };
+            gh_runs.push_str(&format!(
+                "{status:<7} {title:<48} CI        main    push   {}  2m14s    {}m\n",
+                9_800_000_000u64 + i as u64,
+                i
+            ));
+        }
+
+        for (cmd, fixture, needle) in [
+            ("gh pr list", &gh_prs, "#501"),
+            ("gh -R acme/widget pr ls -L 60", &gh_prs, "#501"),
+            ("asdf exec gh pr list", &gh_prs, "#501"),
+            ("gh issue list", &gh_issues, "#1001"),
+            (
+                "volta run --node 20 gh issue list -A octocat",
+                &gh_issues,
+                "#1001",
+            ),
+            (
+                "gh run list",
+                &gh_runs,
+                "fix(billing): reject negative invoice total",
+            ),
+            (
+                "mise exec -- gh run list -L 60",
+                &gh_runs,
+                "fix(billing): reject negative invoice total",
+            ),
+            (
+                "volta run --node 20 gh run list",
+                &gh_runs,
+                "fix(billing): reject negative invoice total",
+            ),
+        ] {
+            let out = compact_gh_list(fixture, 2048, Some(cmd))
+                .unwrap_or_else(|| panic!("{cmd} should compact"));
+            assert!(out.contains(needle), "{cmd}:\n{out}");
+            assert!(out.contains("more items [L"), "{cmd}:\n{out}");
+            assert!(
+                !out.contains("[stdout:") && !out.contains("[stderr:"),
+                "{cmd} leaked stream ref:\n{out}"
+            );
+            assert!(!cmd_hint_rejects_live_compaction(cmd), "{cmd}");
+        }
+        // Hintless detection works for TTY and non-TTY tab-separated `gh run list`.
+        let run_hintless = compact_gh_list(&gh_runs, 2048, None).expect("hintless gh run list");
+        assert!(
+            run_hintless.contains("fix(billing): reject negative invoice total")
+                && run_hintless.contains("[L43]")
+                && !run_hintless.contains("[stdout:"),
+            "{run_hintless}"
+        );
+        let mut gh_runs_tsv = String::new();
+        for i in 1..=60 {
+            let (conclusion, title) = if i == 45 {
+                ("failure", "fix(checkout): retry idempotency key")
+            } else {
+                ("success", "chore: routine build check")
+            };
+            gh_runs_tsv.push_str(&format!(
+                "completed\t{conclusion}\t{title}\tCI\tmain\tpush\t{}\t1m40s\t2026-12-27T10:{:02}:00Z\n",
+                9_900_000_000u64 + i as u64,
+                i % 60
+            ));
+        }
+        let tsv_out = compact_gh_list(&gh_runs_tsv, 2048, None).expect("hintless TSV gh run list");
+        assert!(
+            tsv_out.contains("fix(checkout): retry idempotency key")
+                && tsv_out.contains("[L45]")
+                && !tsv_out.contains("[stdout:"),
+            "{tsv_out}"
+        );
+
+        for rejected in [
+            "gh pr list --json number,title",
+            "gh pr list -q .[].number",
+            "gh pr list -q.[].number",
+            "gh pr list --jq .[].number",
+            "gh pr list -t {{.}}",
+            "gh pr list -t{{.}}",
+            "gh pr list --template {{.}}",
+            "gh pr list -w",
+            "gh pr list --web",
+            "gh pr list -h",
+            "gh pr list --help",
+            "gh issue list --json number",
+            "gh issue list -q .[].number",
+            "gh issue list --template {{.}}",
+            "gh issue list -w",
+            "gh issue list -h",
+            "gh run list --json databaseId",
+            "gh run list -q .[].id",
+            "gh run list -q.[].id",
+            "gh run list --jq .[].id",
+            "gh run list --template {{.}}",
+            "gh run list -w",
+            "gh run list --web",
+            "gh run list --help",
+            "mise exec -- gh run list --json databaseId",
+            "volta run --node 20 gh pr list -q .[].number",
+            "asdf exec gh issue list --template {{.}}",
+        ] {
+            assert!(
+                compact_gh_list(&gh_runs, 2048, Some(rejected)).is_none(),
+                "compact_gh_list must fail closed for `{rejected}`"
+            );
+            assert!(
+                cmd_hint_rejects_live_compaction(rejected),
+                "cmd_hint_rejects_live_compaction must reject `{rejected}`"
+            );
+        }
+
+        // Fail closed on unrelated TSV/prose/JSON payloads.
+        let generic_tsv =
+            "col_a\tcol_b\tcol_c\tcol_d\n".to_owned() + &"alpha\tbeta\tgamma\tdelta\n".repeat(40);
+        assert!(compact_gh_list(&generic_tsv, 2048, None).is_none());
+        assert!(compact_kube_events(&generic_tsv, 2048, None).is_none());
     }
 }
